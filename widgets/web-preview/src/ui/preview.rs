@@ -245,36 +245,117 @@ fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Option<InputEvent> 
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Press {
+    #[default]
+    Up,
+    OnThisPicture,
+    OnAnEarlierOne,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Composing {
+    #[default]
+    Nothing,
+    ForThisPicture,
+    ForAnEarlierOne,
+    EndedForAnEarlierOne,
+}
+
+impl Composing {
+    fn is_for_an_earlier_picture(self) -> bool {
+        matches!(
+            self,
+            Composing::ForAnEarlierOne | Composing::EndedForAnEarlierOne
+        )
+    }
+}
+
 #[derive(Default)]
-struct PageArea {
-    annotating: bool,
-    takes: Takes,
-    turn: u64,
-    uploaded: Option<(ImageId, Rect)>,
+struct Begun {
     moved: Option<(Point, Mods)>,
     wheeled: Vec<WheelTurn>,
     hover_is_due: bool,
     pressed_at: Point,
+    press: Press,
+    composing: Composing,
+}
+
+impl Begun {
+    fn let_go(&mut self, press_goes_on: bool) {
+        *self = Self {
+            press: match self.press {
+                Press::OnThisPicture if !press_goes_on => Press::OnAnEarlierOne,
+                press => press,
+            },
+            composing: match self.composing {
+                Composing::ForThisPicture => Composing::ForAnEarlierOne,
+                composing => composing,
+            },
+            ..Self::default()
+        };
+    }
+}
+
+#[derive(Default)]
+struct PageArea {
+    annotating: bool,
+    takes: Takes,
+    turn: Turn,
+    uploaded: Option<(ImageId, Rect)>,
+    begun: Begun,
 }
 
 impl PageArea {
-    fn serve(&mut self, display: &Display) {
+    fn serve(&mut self, display: &Display) -> bool {
         self.annotating = display.annotating;
         self.takes = display.takes;
-        if self.turn != display.turn {
-            self.turn = display.turn;
-            self.moved = None;
-            self.wheeled.clear();
+        let last = std::mem::replace(&mut self.turn, display.turn);
+        if last != display.turn {
+            self.begun.let_go(!display.touch.held.is_empty());
         }
+        last.input != display.turn.input
     }
 
     fn flush(&mut self, cx: &mut EventCx) {
-        if let Some((pos, mods)) = self.moved.take() {
+        if let Some((pos, mods)) = self.begun.moved.take() {
             cx.emit(PageInput::Moved { pos, mods });
         }
-        if !self.wheeled.is_empty() {
-            cx.emit(PageInput::Wheeled(std::mem::take(&mut self.wheeled)));
+        if !self.begun.wheeled.is_empty() {
+            let turns = std::mem::take(&mut self.begun.wheeled);
+            cx.emit(PageInput::Wheeled(turns));
         }
+    }
+
+    fn takes_composition(&self) -> bool {
+        self.takes == Takes::Input && !self.begun.composing.is_for_an_earlier_picture()
+    }
+
+    fn compose(&mut self, cx: &mut EventCx, text: &str) {
+        let is_over = text.is_empty();
+        if self.takes_composition() {
+            self.begun.composing = if is_over {
+                Composing::Nothing
+            } else {
+                Composing::ForThisPicture
+            };
+            cx.emit(PageInput::Composed(text.into()));
+        } else if is_over {
+            self.begun.composing = Composing::EndedForAnEarlierOne;
+            cx.request_animation_frame();
+        } else {
+            self.begun.composing = Composing::ForAnEarlierOne;
+        }
+    }
+
+    fn write(&mut self, cx: &mut EventCx, text: &str) {
+        if self.begun.composing.is_for_an_earlier_picture() {
+            self.compose(cx, "");
+            return;
+        }
+        self.flush(cx);
+        self.compose(cx, "");
+        cx.emit(PageInput::Typed(typed(text, cx.modifiers())));
     }
 
     fn key(&mut self, cx: &mut EventCx, key: Key, held: Modifiers) {
@@ -327,19 +408,24 @@ impl Widget for PageArea {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) {
         match event {
-            Event::PointerMove { .. } if self.takes == Takes::Nothing => cx.set_handled(),
+            Event::PointerMove { .. }
+                if self.takes == Takes::Nothing || self.begun.press == Press::OnAnEarlierOne =>
+            {
+                cx.set_handled();
+            }
             Event::PointerMove { pos } => {
-                self.moved = Some((*pos, mods(cx.modifiers())));
+                self.begun.moved = Some((*pos, mods(cx.modifiers())));
                 cx.request_animation_frame();
-                if self.takes == Takes::Marks && !self.hover_is_due {
-                    self.hover_is_due = true;
+                if self.takes == Takes::Marks && !self.begun.hover_is_due {
+                    self.begun.hover_is_due = true;
                     cx.request_timer(HOVER_INTERVAL);
                 }
                 cx.set_handled();
             }
             Event::PointerDown { pos, button } => {
                 self.flush(cx);
-                self.pressed_at = cx.local(*pos);
+                self.begun.press = Press::OnThisPicture;
+                self.begun.pressed_at = cx.local(*pos);
                 cx.capture_pointer();
                 cx.emit(PageInput::Pressed {
                     pos: *pos,
@@ -351,6 +437,7 @@ impl Widget for PageArea {
             }
             Event::PointerUp { pos, button } => {
                 self.flush(cx);
+                self.begun.press = Press::Up;
                 cx.emit(PageInput::Released {
                     pos: *pos,
                     button: mouse_button(*button),
@@ -360,6 +447,7 @@ impl Widget for PageArea {
             }
             Event::CaptureLost => {
                 self.flush(cx);
+                self.begun.press = Press::Up;
                 cx.emit(PageInput::CaptureLost);
             }
             Event::HoverChanged(false) => {
@@ -368,7 +456,7 @@ impl Widget for PageArea {
             }
             Event::Wheel { .. } if self.takes != Takes::Input => cx.set_handled(),
             Event::Wheel { pos, delta } => {
-                self.wheeled.push(WheelTurn {
+                self.begun.wheeled.push(WheelTurn {
                     pos: *pos,
                     delta: *delta,
                     mods: mods(cx.modifiers()),
@@ -376,25 +464,29 @@ impl Widget for PageArea {
                 cx.request_animation_frame();
                 cx.set_handled();
             }
-            Event::AnimationFrame { .. } => self.flush(cx),
+            Event::AnimationFrame { .. } => {
+                if self.begun.composing == Composing::EndedForAnEarlierOne {
+                    self.begun.composing = Composing::Nothing;
+                }
+                self.flush(cx);
+            }
             Event::Timer { .. } => {
-                self.hover_is_due = false;
+                self.begun.hover_is_due = false;
                 self.flush(cx);
                 cx.emit(PageInput::Rested);
             }
             Event::KeyDown { key, modifiers } if !self.annotating => self.key(cx, *key, *modifiers),
             Event::Text(text) if !self.annotating => {
-                self.flush(cx);
-                cx.emit(PageInput::Composed(String::new()));
-                cx.emit(PageInput::Typed(typed(text, cx.modifiers())));
+                self.write(cx, text);
                 cx.set_handled();
             }
             Event::Composition { text, .. } if !self.annotating => {
-                cx.emit(PageInput::Composed(text.clone()));
+                self.compose(cx, text);
                 cx.set_handled();
             }
             Event::FocusChanged(focused) => {
                 if !focused {
+                    self.begun.composing = Composing::Nothing;
                     cx.emit(PageInput::Composed(String::new()));
                 }
                 cx.emit(PageInput::FocusMoved);
@@ -412,8 +504,9 @@ impl Widget for PageArea {
     }
 
     fn text_input_area(&self) -> Option<Rect> {
-        let Point { x, y } = self.pressed_at;
-        (!self.annotating).then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
+        let Point { x, y } = self.begun.pressed_at;
+        self.takes_composition()
+            .then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
     }
 
     fn accessibility_role(&self) -> Option<accesskit::Role> {
@@ -530,8 +623,21 @@ struct Draft {
     outline: Option<CssRect>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Turn {
+    input: u64,
+    scale: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ends {
+    Input,
+    Scale,
+}
+
 #[derive(Default)]
 struct Touch {
+    composition: String,
     clicks_before: Option<u32>,
     held: Vec<(MouseButton, u32)>,
     last_css: (f64, f64),
@@ -547,7 +653,7 @@ struct Display {
     undecoded: Option<Undecoded>,
     picture: Option<Picture>,
     takes: Takes,
-    turn: u64,
+    turn: Turn,
     touch: Touch,
     draft: Option<Draft>,
     map: Option<PageMap>,
@@ -601,21 +707,14 @@ impl Display {
         match &self.picture {
             Some(last) if last.shows == shows => {
                 if !last.has_the_scale_of(&next) {
-                    self.change_scale();
+                    self.let_go(Ends::Scale);
+                    self.map = None;
                 }
             }
             _ => self.leave(),
         }
         self.picture = Some(next);
         self.decide();
-    }
-
-    fn change_scale(&mut self) {
-        let Touch { held, last_css, .. } = std::mem::take(&mut self.touch);
-        self.let_go();
-        self.touch.held = held;
-        self.touch.last_css = last_css;
-        self.map = None;
     }
 
     fn end_live(&mut self) {
@@ -639,13 +738,20 @@ impl Display {
         };
         if self.takes != takes {
             self.takes = takes;
-            self.let_go();
+            self.let_go(Ends::Input);
         }
     }
 
-    fn let_go(&mut self) {
-        self.touch = Touch::default();
-        self.turn += 1;
+    fn let_go(&mut self, ends: Ends) {
+        let Touch { held, last_css, .. } = std::mem::take(&mut self.touch);
+        match ends {
+            Ends::Input => self.turn.input += 1,
+            Ends::Scale => {
+                self.turn.scale += 1;
+                self.touch.held = held;
+                self.touch.last_css = last_css;
+            }
+        }
     }
 
     fn clicks_on_this_picture(&mut self, count: u32) -> u32 {
@@ -658,7 +764,7 @@ impl Display {
     }
 
     fn leave(&mut self) {
-        self.let_go();
+        self.let_go(Ends::Input);
         self.draft = None;
         self.map = None;
     }
@@ -859,7 +965,6 @@ pub(crate) struct Preview {
     trouble: Option<String>,
     display: Display,
     marks: Marks,
-    composition: String,
     outdated_element: Option<ElementInfo>,
     submitted: Option<Submitted>,
     sent_earlier: Vec<SentMark>,
@@ -1048,10 +1153,6 @@ impl Preview {
         state: &UiState,
     ) -> Vec<Action> {
         match page_input {
-            PageInput::Composed(text) => {
-                self.composition.clone_from(text);
-                Vec::new()
-            }
             PageInput::FocusMoved => Vec::new(),
             PageInput::FocusLeaves => {
                 tree.focus_next(false);
@@ -1129,14 +1230,15 @@ impl Preview {
                 .into_iter()
                 .collect(),
             PageInput::Typed(event) => vec![input(event.clone())],
+            PageInput::Composed(text) => {
+                self.display.touch.composition.clone_from(text);
+                Vec::new()
+            }
             PageInput::Left => {
                 self.display.touch.clicks_before = None;
                 Vec::new()
             }
-            PageInput::Rested
-            | PageInput::Composed(_)
-            | PageInput::FocusMoved
-            | PageInput::FocusLeaves => Vec::new(),
+            PageInput::Rested | PageInput::FocusMoved | PageInput::FocusLeaves => Vec::new(),
         }
     }
 
@@ -1402,8 +1504,9 @@ impl Preview {
     }
 
     fn hint(&self, tree: &UiTree, state: &UiState) -> String {
-        if !self.composition.is_empty() {
-            return format!("変換中: {}", self.composition);
+        let composition = &self.display.touch.composition;
+        if !composition.is_empty() {
+            return format!("変換中: {composition}");
         }
         self.trouble
             .clone()
@@ -1441,6 +1544,14 @@ impl Preview {
             return "追加しています。追加されないときは、もう一度選んでください".into();
         }
         "コメントを書いて Return で追加します".into()
+    }
+
+    fn serve_area(&self, tree: &mut UiTree) {
+        let input_ended =
+            tree.update::<PageArea, _>(self.area, |area, _| area.serve(&self.display));
+        if input_ended == Some(true) && tree.focused() == Some(self.area) {
+            tree.set_focus(None);
+        }
     }
 
     fn sync_editor(&self, tree: &mut UiTree, state: &UiState) {
@@ -1675,7 +1786,6 @@ impl Panel for Preview {
             trouble: None,
             display: Display::default(),
             marks: Marks::default(),
-            composition: String::new(),
             outdated_element: None,
             submitted: None,
             sent_earlier: Vec::new(),
@@ -1685,6 +1795,7 @@ impl Panel for Preview {
 
     fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
         self.display.look(state);
+        self.serve_area(tree);
         if let Some(picture) = &mut self.display.picture {
             picture.natural = Self::natural_size(picture, state);
         }
@@ -1694,7 +1805,6 @@ impl Panel for Preview {
         self.show(state);
         let hint = self.hint(tree, state);
         say(tree, self.hint, &hint);
-        tree.update::<PageArea, _>(self.area, |area, _| area.serve(&self.display));
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -1924,6 +2034,23 @@ mod tests {
             Takes::Nothing
         }
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum InputEnd {
+        Freeze,
+        FailedLoad,
+        Crash,
+        Loss,
+        Scale,
+    }
+
+    const INPUT_ENDS: [InputEnd; 5] = [
+        InputEnd::Freeze,
+        InputEnd::FailedLoad,
+        InputEnd::Crash,
+        InputEnd::Loss,
+        InputEnd::Scale,
+    ];
 
     impl Bench {
         fn new(demo: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -2176,6 +2303,18 @@ mod tests {
             self.settle();
         }
 
+        fn compose(&mut self, text: &str) -> Vec<Action> {
+            self.send(Event::Composition {
+                text: text.into(),
+                cursor: None,
+            })
+        }
+
+        fn wheel(&mut self, pos: Point) -> Vec<Action> {
+            let delta = Point::new(0.0, 10.0);
+            self.send(Event::Wheel { pos, delta })
+        }
+
         fn click_counts(&mut self, pos: Point) -> Vec<u32> {
             inputs(&self.click(pos))
                 .iter()
@@ -2184,6 +2323,40 @@ mod tests {
                     other => panic!("{other:?}"),
                 })
                 .collect()
+        }
+
+        fn end_input(&mut self, end: InputEnd) {
+            match end {
+                InputEnd::Freeze => self.view().frozen = Some(frozen(2)),
+                InputEnd::FailedLoad => self.view().load = refused(),
+                InputEnd::Crash => {
+                    self.view().phase = Phase::Crashed {
+                        reason: "シグナル 9".into(),
+                    };
+                }
+                InputEnd::Loss => {
+                    self.state.view = None;
+                    self.state.lost = Some("終了しました".into());
+                }
+                InputEnd::Scale => {
+                    let wide = FrameMeta {
+                        css_width: WIDE_CSS.0,
+                        css_height: WIDE_CSS.1,
+                        ..meta(2, None)
+                    };
+                    self.preview.receive(Ok((wide, picture())));
+                }
+            }
+            self.settle();
+        }
+
+        fn resume_input(&mut self, end: InputEnd) {
+            if end != InputEnd::Scale {
+                (self.state.view, self.state.lost) = (Some(view()), None);
+                self.settle();
+                self.receive(None);
+            }
+            assert_eq!(self.preview.display.takes, Takes::Input);
         }
 
         fn comment(&self) -> &str {
@@ -3036,6 +3209,129 @@ mod tests {
         assert_eq!(bench.tree.overlays().count(), 0);
         assert_eq!(bench.click_counts(pos), [1, 1]);
         assert_eq!(bench.click_counts(pos), [2, 2]);
+    }
+
+    #[test]
+    fn what_was_begun_before_input_ended_does_not_reach_the_page_that_takes_it_again() {
+        type Act = fn(&mut Bench, Point) -> Vec<Action>;
+        let begin_text: Act = |bench, _| {
+            bench.focus_page();
+            bench.compose("にほん")
+        };
+        let press: Act = |bench, pos| bench.press(pos);
+        let release: Act = |bench, pos| bench.release(pos);
+        let next_frame: Act = |bench, _| bench.wait(0.1);
+        let acts: [(&str, Act, Act); 9] = [
+            ("click", |bench, pos| bench.click(pos), |_, _| Vec::new()),
+            ("commit", begin_text, |bench, _| bench.write("日本")),
+            ("end and commit", begin_text, |bench, _| {
+                let mut actions = bench.compose("");
+                actions.extend(bench.write("日本"));
+                actions
+            }),
+            ("move", |bench, pos| bench.move_to(pos), next_frame),
+            ("wheel", |bench, pos| bench.wheel(pos), next_frame),
+            ("press", press, release),
+            (
+                "drag",
+                |bench, pos| {
+                    bench.press(pos);
+                    bench.move_to(Point::new(pos.x + 20.0, pos.y))
+                },
+                release,
+            ),
+            ("capture", press, |bench, _| {
+                bench.tree.set_hidden(bench.preview.area, true);
+                let actions = bench.send(Event::PointerLeave);
+                bench.tree.set_hidden(bench.preview.area, false);
+                bench.settle();
+                actions
+            }),
+            (
+                "focus",
+                |bench, _| {
+                    bench.focus_page();
+                    Vec::new()
+                },
+                |bench, _| {
+                    let mut actions = bench.write("a");
+                    actions.extend(bench.key(Key::Enter, Modifiers::on_apple()));
+                    actions
+                },
+            ),
+        ];
+        for end in INPUT_ENDS {
+            for (name, begin, finish) in acts {
+                let mut bench = Bench::browsing();
+                let pos = bench.at(150.0, 60.0);
+                begin(&mut bench, pos);
+                bench.end_input(end);
+                bench.resume_input(end);
+                let sent = inputs(&finish(&mut bench, pos)).len();
+                let expected = match (end, name) {
+                    (InputEnd::Scale, "press" | "drag" | "capture") => 1,
+                    (InputEnd::Scale, "focus") => 2,
+                    _ => 0,
+                };
+                assert_eq!(sent, expected, "{end:?} {name}");
+                assert_eq!(bench.click_counts(pos), [1, 1], "{end:?} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_pressed_before_input_ended_moves_over_the_page_once_it_is_released() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        bench.end_input(InputEnd::Freeze);
+        bench.resume_input(InputEnd::Freeze);
+        bench.move_to(pos);
+        assert_eq!(bench.wait(0.02), []);
+        bench.move_to(pos);
+        assert_eq!(bench.release(pos), []);
+        bench.move_to(pos);
+        let events = inputs(&bench.wait(0.02));
+        assert!(matches!(events[..], [InputEvent::Move { held: None, .. }]));
+    }
+
+    #[test]
+    fn the_input_method_is_on_only_while_the_page_takes_input() {
+        for end in INPUT_ENDS {
+            let mut bench = Bench::browsing();
+            let pos = bench.at(200.0, 100.0);
+            bench.click(pos);
+            bench.compose("にほん");
+            assert_eq!(bench.hint(), "変換中: にほん");
+            assert!(bench.tree.text_input_area().is_some());
+
+            bench.end_input(end);
+            assert_eq!(bench.tree.text_input_area(), None, "{end:?}");
+            assert!(!bench.hint().contains("変換中"), "{end:?}");
+            if end == InputEnd::Scale {
+                bench.compose("");
+                bench.wait(0.02);
+            } else {
+                bench.focus_page();
+                assert_eq!(bench.tree.text_input_area(), None, "{end:?}");
+                bench.compose("あ");
+                assert!(!bench.hint().contains("変換中"), "{end:?}");
+                assert_eq!(bench.write("亜"), [], "{end:?}");
+            }
+
+            bench.resume_input(end);
+            assert!(!bench.hint().contains("変換中"), "{end:?}");
+            bench.focus_page();
+            let origin = bench.tree.window_origin(bench.preview.area).unwrap();
+            let area = bench.tree.text_input_area().unwrap();
+            assert_eq!((area.x, area.y), (origin.x, origin.y), "{end:?}");
+            bench.compose("にほ");
+            assert_eq!(bench.hint(), "変換中: にほ");
+            let inserted = InputEvent::Insert {
+                text: "日本".into(),
+            };
+            assert_eq!(inputs(&bench.write("日本")), [inserted], "{end:?}");
+        }
     }
 
     #[test]

@@ -636,6 +636,7 @@ struct Submitted {
     selected_before: Option<u64>,
     listed_before: u64,
     replaced: bool,
+    rewritten: bool,
 }
 
 fn between(a: (f64, f64), b: (f64, f64)) -> CssRect {
@@ -1180,7 +1181,9 @@ impl Preview {
             mark,
             outline: None,
         });
-        self.allow_another_add();
+        if let Some(submitted) = &mut self.submitted {
+            submitted.replaced = true;
+        }
         tree.set_hidden(self.editor.row, false);
         tree.set_focus(Some(self.editor.comment));
         if looks_up {
@@ -1194,12 +1197,6 @@ impl Preview {
         self.submitted
             .as_ref()
             .is_some_and(|submitted| !submitted.replaced)
-    }
-
-    fn allow_another_add(&mut self) {
-        if let Some(submitted) = &mut self.submitted {
-            submitted.replaced = true;
-        }
     }
 
     fn comment<'a>(&self, tree: &'a UiTree) -> &'a str {
@@ -1233,6 +1230,7 @@ impl Preview {
             selected_before: state.selected,
             listed_before: self.newest_listed,
             replaced: false,
+            rewritten: false,
         });
         vec![Action::Request(Request::FeedbackAdd {
             frame,
@@ -1246,8 +1244,11 @@ impl Preview {
         self.sent_earlier.extend(sent);
     }
 
-    fn clear_comment(&mut self, tree: &mut UiTree) {
+    fn clear_comment(&self, tree: &mut UiTree) {
         tree.update::<TextField, _>(self.editor.comment, |field, cx| field.set_text(cx, ""));
+    }
+
+    fn leave_comment(&self, tree: &mut UiTree) {
         if tree.focused() == Some(self.editor.comment) {
             tree.set_focus(Some(self.area));
         }
@@ -1312,14 +1313,15 @@ impl Preview {
     }
 
     fn finish_submitted(&mut self, tree: &mut UiTree) {
-        let Some(Submitted { sent, replaced, .. }) = self.submitted.take() else {
+        let Some(submitted) = self.submitted.take() else {
             return;
         };
-        if !replaced {
-            self.display.draft = None;
-        }
-        if self.comment(tree) == sent.comment {
+        if !submitted.rewritten {
             self.clear_comment(tree);
+        }
+        if !submitted.replaced {
+            self.display.draft = None;
+            self.leave_comment(tree);
         }
     }
 
@@ -1643,8 +1645,11 @@ impl Panel for Preview {
             };
         }
         if message.downcast_ref::<TextChanged>().is_some() {
-            if source == editor.comment {
-                self.allow_another_add();
+            if source == editor.comment
+                && let Some(submitted) = &mut self.submitted
+            {
+                submitted.replaced = true;
+                submitted.rewritten = true;
             }
             return Vec::new();
         }
@@ -1658,6 +1663,7 @@ impl Panel for Preview {
             self.display.draft = None;
             self.let_go_of_the_sent_mark();
             self.clear_comment(tree);
+            self.leave_comment(tree);
             return Vec::new();
         }
         match widgets.ways.iter().position(|way| *way == source) {
@@ -2992,6 +2998,29 @@ mod tests {
         bench.list(1, 1, marked_element(BOX), "一つ目");
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.display.draft.is_some());
+        assert_eq!(bench.tree.focused(), Some(bench.preview.editor.comment));
+        bench.write("二つ目");
+        assert_eq!(bench.comment(), "二つ目");
+        let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].2, "二つ目");
+    }
+
+    #[test]
+    fn a_comment_written_for_the_next_mark_stays_even_if_it_repeats_the_last_one() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        bench.key(Key::Enter, Modifiers::on_apple());
+        bench.click(bench.at(10.0, 10.0));
+        for _ in 0..2 {
+            bench.key(Key::Backspace, Modifiers::on_apple());
+        }
+        bench.write("余白");
+        bench.list(1, 1, marked_element(BOX), "余白");
+        assert_eq!(bench.comment(), "余白");
+        assert_eq!(bench.tree.focused(), Some(bench.preview.editor.comment));
+        assert_eq!(adds(bench.key(Key::Enter, Modifiers::on_apple())).len(), 1);
     }
 
     #[test]

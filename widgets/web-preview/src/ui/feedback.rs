@@ -439,7 +439,7 @@ struct Delivery {
     hint: WidgetId,
     outcome: WidgetId,
     chosen: Option<AgentPane>,
-    sending: Option<u64>,
+    sending: Option<AgentPane>,
     result: Option<Look>,
     start: StartPost,
     post: Option<Box<dyn Post>>,
@@ -496,14 +496,17 @@ impl Delivery {
         tree.set_enabled(self.copy, copyable);
         tree.set_enabled(
             self.send,
-            sendable && self.chosen.is_some() && self.sending.is_none(),
+            sendable && self.usable_pane().is_some() && self.sending.is_none(),
         );
-        let hint = if self.sending.is_some() {
-            "送信しています…"
+        let refusal = self.chosen.as_ref().and_then(|pane| pane.refusal.as_ref());
+        let hint = if let Some(pane) = &self.sending {
+            format!("{}へ送信しています…", title_of(pane))
+        } else if let Some(refusal) = refusal {
+            format!("送信できません: {refusal}。ペインの一覧を開くと調べ直します")
         } else if sendable && self.chosen.is_none() {
-            "送信先のペインを選ぶと送信できます"
+            "送信先のペインを選ぶと送信できます".into()
         } else {
-            ""
+            String::new()
         };
         tree.set_hidden(self.hint, hint.is_empty());
         set_label(tree, self.hint, hint);
@@ -515,6 +518,10 @@ impl Delivery {
             set_label(tree, self.outcome, words);
             tree.update::<Label, _>(self.outcome, |label, cx| label.set_color(cx, ink));
         }
+    }
+
+    fn usable_pane(&self) -> Option<&AgentPane> {
+        self.chosen.as_ref().filter(|pane| pane.refusal.is_none())
     }
 
     fn show_listing(&mut self, tree: &mut UiTree, text: &mut TextStore) {
@@ -572,10 +579,10 @@ impl Delivery {
         } else if pressed(message, self.send)
             && self.sending.is_none()
             && let (Some(post), Some(pane), Some(text)) =
-                (&self.post, &self.chosen, prompt.to_send(tree))
+                (&self.post, self.usable_pane(), prompt.to_send(tree))
         {
             post.send(pane, text);
-            self.sending = Some(pane.id);
+            self.sending = Some(pane.clone());
             self.result = None;
         }
         Vec::new()
@@ -622,13 +629,14 @@ impl Delivery {
                     self.show(Listing::Failed(error.message));
                 }
                 CourierEvent::Sent { pane, result } => {
-                    if self.sending == Some(pane) {
-                        self.sending = None;
-                    }
-                    self.result = Some(outcome(&result));
+                    let Some(sent) = self.sending.take_if(|sent| sent.id == pane) else {
+                        continue;
+                    };
+                    let title = title_of(&sent);
                     if result.is_ok() {
-                        actions.push(Action::Notice("プロンプトを送信しました".into()));
+                        actions.push(Action::Notice(format!("{title}へプロンプトを送信しました")));
                     }
+                    self.result = Some(outcome(&title, &result));
                 }
             }
         }
@@ -636,14 +644,15 @@ impl Delivery {
     }
 }
 
-fn outcome(result: &Result<()>) -> Look {
-    match result {
-        Ok(()) => Look::new(Tone::Success, "送信しました"),
+fn outcome(title: &str, result: &Result<()>) -> Look {
+    let (tone, words) = match result {
+        Ok(()) => (Tone::Success, "送信しました"),
         Err(error) if error.code == ErrorCode::OutcomeUnknown => {
-            Look::new(Tone::Warning, error.message.clone())
+            (Tone::Warning, error.message.as_str())
         }
-        Err(error) => Look::new(Tone::Critical, error.message.clone()),
-    }
+        Err(error) => (Tone::Critical, error.message.as_str()),
+    };
+    Look::new(tone, format!("{title}: {words}"))
 }
 
 fn same_pane(one: &AgentPane, other: &AgentPane) -> bool {
@@ -1285,6 +1294,57 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_pane_that_turns_unusable_gets_nothing_until_it_is_usable_again() {
+        for closed_while_waiting in [false, true] {
+            let mut bench = Bench::new();
+            bench.choose(vec![pane(1, None)], 0);
+            let (menu, send) = (bench.panel.delivery.menu, bench.panel.delivery.send);
+            bench.press(menu);
+            if closed_while_waiting {
+                bench.press(menu);
+            }
+            let busy = pane(1, Some("作業中です"));
+            bench.receive(CourierEvent::Panes(Ok(vec![busy])));
+
+            assert!(!bench.tree.is_enabled(send));
+            let message = click(&mut bench, send);
+            bench.panel.handle(&message, &mut bench.tree, &bench.state);
+            bench.sync();
+            assert!(bench.letters.borrow().sent.is_empty());
+            let hint = bench.panel.delivery.hint;
+            assert!(!bench.tree.is_hidden(hint));
+            assert!(bench.label(hint).contains("作業中です"));
+
+            bench.receive(CourierEvent::Panes(Ok(vec![pane(1, None)])));
+            bench.press(send);
+            assert_eq!(bench.letters.borrow().sent, [(1, "本文".to_owned())]);
+        }
+    }
+
+    #[test]
+    fn a_result_names_the_pane_it_is_about_when_another_is_chosen_meanwhile() {
+        let refused = Error::new(ErrorCode::Conflict, "入力欄に下書きがあります");
+        for (result, words) in [
+            (Ok(()), "claude #1 担当: 送信しました"),
+            (Err(refused), "claude #1 担当: 入力欄に下書きがあります"),
+        ] {
+            let mut bench = Bench::new();
+            bench.choose(vec![pane(1, None), pane(2, None)], 0);
+            bench.press(bench.panel.delivery.send);
+            bench.choose(vec![pane(1, None), pane(2, None)], 1);
+            assert_eq!(bench.panel.delivery.chosen, Some(pane(2, None)));
+            let hint = bench.panel.delivery.hint;
+            assert_eq!(bench.label(hint), "claude #1 担当へ送信しています…");
+
+            let succeeded = result.is_ok();
+            let actions = bench.receive(CourierEvent::Sent { pane: 1, result });
+            assert_eq!(bench.label(bench.panel.delivery.outcome), words);
+            let notice = Action::Notice("claude #1 担当へプロンプトを送信しました".into());
+            assert_eq!(actions, Vec::from_iter(succeeded.then_some(notice)));
+        }
+    }
+
+    #[test]
     fn a_pane_list_that_fails_disables_sending_and_leaves_copying() {
         for closed_while_waiting in [false, true] {
             let mut bench = Bench::new();
@@ -1340,7 +1400,10 @@ mod tests {
             result: Err(refused.clone()),
         });
         assert_eq!(actions, []);
-        assert_eq!(bench.label(outcome), refused.message);
+        assert_eq!(
+            bench.label(outcome),
+            format!("claude #1 担当: {}", refused.message)
+        );
         assert_eq!(bench.letters.borrow().sent.len(), 1, "nothing is repeated");
 
         bench.press(send);
@@ -1350,7 +1413,7 @@ mod tests {
             result: Ok(()),
         });
         assert!(matches!(actions[..], [Action::Notice(_)]));
-        assert_eq!(bench.label(outcome), "送信しました");
+        assert_eq!(bench.label(outcome), "claude #1 担当: 送信しました");
     }
 
     #[test]

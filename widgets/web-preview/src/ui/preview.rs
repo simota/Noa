@@ -1075,6 +1075,7 @@ impl Preview {
                 mods,
             } => {
                 let Some((x, y)) = map.and_then(|map| map.to_css(*pos)) else {
+                    self.display.touch.clicks_before = None;
                     return Vec::new();
                 };
                 let count = self.display.clicks_on_this_picture(*count);
@@ -1128,8 +1129,11 @@ impl Preview {
                 .into_iter()
                 .collect(),
             PageInput::Typed(event) => vec![input(event.clone())],
+            PageInput::Left => {
+                self.display.touch.clicks_before = None;
+                Vec::new()
+            }
             PageInput::Rested
-            | PageInput::Left
             | PageInput::Composed(_)
             | PageInput::FocusMoved
             | PageInput::FocusLeaves => Vec::new(),
@@ -2172,6 +2176,16 @@ mod tests {
             self.settle();
         }
 
+        fn click_counts(&mut self, pos: Point) -> Vec<u32> {
+            inputs(&self.click(pos))
+                .iter()
+                .map(|event| match event {
+                    InputEvent::Press { count, .. } | InputEvent::Release { count, .. } => *count,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+
         fn comment(&self) -> &str {
             self.preview.comment(&self.tree)
         }
@@ -2984,6 +2998,44 @@ mod tests {
         bench.now += 60.0;
         bench.tree.set_now(bench.now);
         assert_eq!(counts(&mut bench), [1, 1]);
+    }
+
+    #[test]
+    fn a_press_that_the_page_did_not_get_does_not_count_on_the_next_one() {
+        for has_clicked_before in [false, true] {
+            let mut bench = Bench::browsing();
+            let page = bench.page();
+            let beside = Point::new(page.x - 1.0, page.y + 60.0);
+            let inside = Point::new(page.x + 1.0, page.y + 60.0);
+            if has_clicked_before {
+                assert_eq!(bench.click_counts(inside), [1, 1]);
+                bench.now += 1.0;
+                bench.tree.set_now(bench.now);
+            }
+            assert_eq!(bench.click(beside), []);
+            for count in 1..=3 {
+                let counted = bench.click_counts(inside);
+                assert_eq!(counted, [count, count], "{has_clicked_before}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_that_closed_a_menu_does_not_count_on_the_page() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        assert_eq!(bench.click_counts(pos), [1, 1]);
+        bench.now += 1.0;
+        bench.tree.set_now(bench.now);
+        bench.send(Event::PointerLeave);
+        let menu = Container::column().width(60.0).height(60.0);
+        let corner = Placement::At(Point::new(0.0, 0.0));
+        bench.tree.open_overlay(menu, corner, OverlayOptions::MENU);
+        bench.settle();
+        assert_eq!(bench.click(pos), []);
+        assert_eq!(bench.tree.overlays().count(), 0);
+        assert_eq!(bench.click_counts(pos), [1, 1]);
+        assert_eq!(bench.click_counts(pos), [2, 2]);
     }
 
     #[test]

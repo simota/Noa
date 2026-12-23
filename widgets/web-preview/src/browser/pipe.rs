@@ -1,39 +1,701 @@
-use std::os::fd::OwnedFd;
-use std::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use super::{CallId, Cdp, CdpSignal};
+use super::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
+use crate::limits::MAX_TEXT_CHARS;
+use crate::redact;
 
-pub struct PipeCdp;
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const MAX_QUEUED: usize = 1024;
+const CHUNK: usize = 64 * 1024;
 
-fn unavailable() -> Error {
-    Error::new(ErrorCode::Unavailable, "ブラウザとの通信は利用できません")
-}
+pub struct PipeCdp(Arc<Connection>);
 
 impl PipeCdp {
-    pub fn new(_input: OwnedFd, _output: OwnedFd) -> Result<PipeCdp> {
-        Err(unavailable())
+    pub fn new(input: OwnedFd, output: OwnedFd) -> Result<PipeCdp> {
+        let failed = |error: io::Error| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("ブラウザとの通信を開始できません: {error}"),
+            )
+        };
+        let (interrupted, interrupt) = io::pipe().map_err(failed)?;
+        let (outgoing, queued) = sync_channel(MAX_QUEUED);
+        let connection = Arc::new(Connection {
+            state: Mutex::new(State {
+                last_id: 0,
+                open: Some(Open {
+                    outgoing,
+                    _interrupt: interrupt,
+                }),
+                waiting: BTreeMap::new(),
+                answers: BTreeMap::new(),
+                signals: VecDeque::new(),
+                closed: None,
+            }),
+            changed: Condvar::new(),
+        });
+        let cdp = PipeCdp(connection.clone());
+        let writing = connection.clone();
+        thread::Builder::new()
+            .name("cdp-writer".into())
+            .spawn(move || write_messages(File::from(input), &queued, &writing))
+            .map_err(failed)?;
+        thread::Builder::new()
+            .name("cdp-reader".into())
+            .spawn(move || {
+                let reason = read_messages(File::from(output), &interrupted, &connection);
+                connection.close(&reason);
+            })
+            .map_err(failed)?;
+        Ok(cdp)
+    }
+
+    pub(super) fn connection(&self) -> Arc<Connection> {
+        self.0.clone()
     }
 }
 
 impl Cdp for PipeCdp {
-    fn send(&mut self, _session: Option<&str>, _method: &str, _params: Value) -> Result<CallId> {
-        Err(unavailable())
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.0
+            .post(session, method, params, Some(AnswerTo::Signals))
     }
 
     fn call(
         &mut self,
-        _session: Option<&str>,
-        _method: &str,
-        _params: Value,
-        _timeout: Duration,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
     ) -> Result<Value> {
-        Err(unavailable())
+        let id = self
+            .0
+            .post(session, method, params, Some(AnswerTo::Caller))?;
+        self.0
+            .wait_until(timeout, |state| state.answers.remove(&id))
+            .unwrap_or_else(|| {
+                let mut state = self.0.state();
+                state.waiting.remove(&id);
+                state.answers.remove(&id).unwrap_or_else(|| {
+                    Err(Error::new(
+                        ErrorCode::Timeout,
+                        format!("{method}: ブラウザが {timeout:?} 以内に応答しませんでした"),
+                    ))
+                })
+            })
     }
 
-    fn next(&mut self, _wait: Duration) -> Option<CdpSignal> {
-        None
+    fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+        self.0.wait_until(wait, |state| state.signals.pop_front())
+    }
+}
+
+impl Drop for PipeCdp {
+    fn drop(&mut self) {
+        self.0.close("ブラウザとの通信を閉じました");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerTo {
+    Signals,
+    Caller,
+}
+
+struct Waiting {
+    method: String,
+    to: AnswerTo,
+}
+
+struct Open {
+    outgoing: SyncSender<Vec<u8>>,
+    _interrupt: PipeWriter,
+}
+
+struct Closed {
+    reason: String,
+    at: Instant,
+}
+
+struct State {
+    last_id: CallId,
+    open: Option<Open>,
+    waiting: BTreeMap<CallId, Waiting>,
+    answers: BTreeMap<CallId, Result<Value>>,
+    signals: VecDeque<CdpSignal>,
+    closed: Option<Closed>,
+}
+
+impl State {
+    fn answer(&mut self, id: CallId, result: impl FnOnce(&str) -> Result<Value>) {
+        if let Some(waiting) = self.waiting.remove(&id) {
+            let result = result(&waiting.method);
+            match waiting.to {
+                AnswerTo::Signals => self.signals.push_back(CdpSignal::Answer { id, result }),
+                AnswerTo::Caller => {
+                    self.answers.insert(id, result);
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Connection {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Connection {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_until<T>(
+        &self,
+        timeout: Duration,
+        mut look: impl FnMut(&mut State) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state();
+        loop {
+            if let Some(found) = look(&mut state) {
+                return Some(found);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn post(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        answer: Option<AnswerTo>,
+    ) -> Result<CallId> {
+        let mut state = self.state();
+        if let Some(closed) = &state.closed {
+            return Err(Error::new(ErrorCode::BrowserCrashed, &closed.reason));
+        }
+        let id = state.last_id + 1;
+        let mut message = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = session.into();
+        }
+        let mut bytes = message.to_string().into_bytes();
+        bytes.push(0);
+        let queued = state
+            .open
+            .as_ref()
+            .is_some_and(|open| open.outgoing.try_send(bytes).is_ok());
+        if !queued {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                format!("{method}: ブラウザが要求を受け取りません"),
+            ));
+        }
+        state.last_id = id;
+        if let Some(to) = answer {
+            let method = method.to_owned();
+            state.waiting.insert(id, Waiting { method, to });
+        }
+        Ok(id)
+    }
+
+    pub(super) fn ask_to_quit(&self) -> Result<()> {
+        self.post(None, "Browser.close", json!({}), None).map(drop)
+    }
+
+    pub(super) fn closed_at(&self) -> Option<Instant> {
+        self.state().closed.as_ref().map(|closed| closed.at)
+    }
+
+    pub(super) fn close(&self, reason: &str) {
+        let mut state = self.state();
+        if state.closed.is_some() {
+            return;
+        }
+        state.closed = Some(Closed {
+            reason: reason.to_owned(),
+            at: Instant::now(),
+        });
+        state.open = None;
+        let waiting: Vec<CallId> = state.waiting.keys().copied().collect();
+        for id in waiting {
+            state.answer(id, |_| Err(Error::new(ErrorCode::BrowserCrashed, reason)));
+        }
+        state.signals.push_back(CdpSignal::Closed {
+            reason: reason.to_owned(),
+        });
+        self.changed.notify_all();
+    }
+
+    fn deliver(&self, bytes: &[u8]) -> std::result::Result<(), serde_json::Error> {
+        let incoming = Incoming::parse(bytes)?;
+        let mut state = self.state();
+        if state.closed.is_some() {
+            return Ok(());
+        }
+        match (incoming.id, incoming.method) {
+            (Some(id), _) => state.answer(id, |method| {
+                incoming.answer.map_err(|refusal| {
+                    let (text, _) = redact::clip(&refusal.message, MAX_TEXT_CHARS);
+                    Error::new(refusal.code, format!("{method}: {text}"))
+                })
+            }),
+            (None, Some(method)) => state.signals.push_back(CdpSignal::Event(CdpEvent {
+                session: incoming.session,
+                method,
+                params: incoming.params,
+            })),
+            (None, None) => {}
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+}
+
+fn write_messages(mut input: File, queued: &Receiver<Vec<u8>>, connection: &Connection) {
+    for message in queued {
+        if let Err(error) = input.write_all(&message) {
+            connection.close(&format!("ブラウザへ送信できません: {error}"));
+            return;
+        }
+    }
+}
+
+fn read_messages(mut output: File, interrupted: &PipeReader, connection: &Connection) -> String {
+    let mut messages = Messages::new(MAX_MESSAGE);
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        match readable(&output, interrupted) {
+            Ok(true) => {}
+            Ok(false) => return "ブラウザとの通信を閉じました".into(),
+            Err(error) => return format!("ブラウザから受信できません: {error}"),
+        }
+        let read = match output.read(&mut chunk) {
+            Ok(0) => return "ブラウザとの接続が切れました".into(),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return format!("ブラウザから受信できません: {error}"),
+        };
+        let mut rest = &chunk[..read];
+        loop {
+            match messages.take(&mut rest) {
+                Ok(None) => break,
+                Ok(Some(message)) => {
+                    if let Err(error) = connection.deliver(&message) {
+                        return format!("ブラウザの応答を読み取れません: {error}");
+                    }
+                }
+                Err(TooLong) => {
+                    return format!(
+                        "ブラウザの応答が上限の {} MiB を超えました",
+                        MAX_MESSAGE / 1024 / 1024
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn readable(output: &File, interrupted: &PipeReader) -> io::Result<bool> {
+    let watch = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut watched = [watch(output.as_raw_fd()), watch(interrupted.as_raw_fd())];
+    loop {
+        // SAFETY: `watched` holds two valid entries whose descriptors the arguments keep open.
+        if unsafe { libc::poll(watched.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(watched[1].revents == 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TooLong;
+
+struct Messages {
+    pending: Vec<u8>,
+    limit: usize,
+}
+
+impl Messages {
+    fn new(limit: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            limit,
+        }
+    }
+
+    fn take(&mut self, input: &mut &[u8]) -> std::result::Result<Option<Vec<u8>>, TooLong> {
+        let end = input.iter().position(|byte| *byte == 0);
+        let part = &input[..end.unwrap_or(input.len())];
+        if self.pending.len() + part.len() > self.limit {
+            return Err(TooLong);
+        }
+        self.pending.extend_from_slice(part);
+        *input = &input[end.map_or(input.len(), |end| end + 1)..];
+        Ok(end.map(|_| std::mem::take(&mut self.pending)))
+    }
+}
+
+struct Refusal {
+    code: ErrorCode,
+    message: String,
+}
+
+struct Incoming {
+    id: Option<CallId>,
+    session: Option<String>,
+    method: Option<String>,
+    params: Value,
+    answer: std::result::Result<Value, Refusal>,
+}
+
+impl Incoming {
+    fn parse(bytes: &[u8]) -> std::result::Result<Incoming, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct Head {
+            id: Option<CallId>,
+            #[serde(rename = "sessionId")]
+            session: Option<String>,
+            method: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Failure {
+            message: String,
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            params: Value,
+            #[serde(default)]
+            result: Value,
+            error: Option<Failure>,
+        }
+        let head: Head = serde_json::from_slice(bytes)?;
+        let body = serde_json::from_slice::<Body>(bytes)
+            .or_else(|_| serde_json::from_slice(&replace_lone_surrogates(bytes)));
+        let (params, answer) = match body {
+            Ok(Body {
+                error: Some(failure),
+                ..
+            }) => (
+                Value::Null,
+                Err(Refusal {
+                    code: ErrorCode::Unavailable,
+                    message: failure.message,
+                }),
+            ),
+            Ok(body) => (body.params, Ok(body.result)),
+            Err(error) => (
+                Value::Null,
+                Err(Refusal {
+                    code: ErrorCode::TooLarge,
+                    message: format!("応答を読み取れません: {error}"),
+                }),
+            ),
+        };
+        Ok(Incoming {
+            id: head.id,
+            session: head.session,
+            method: head.method,
+            params,
+            answer,
+        })
+    }
+}
+
+fn replace_lone_surrogates(json: &[u8]) -> Vec<u8> {
+    let mut json = json.to_vec();
+    let mut at = 0;
+    while at < json.len() {
+        if json[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match escaped_unit(&json, at) {
+            None => 2,
+            Some(0xD800..=0xDBFF)
+                if matches!(escaped_unit(&json, at + 6), Some(0xDC00..=0xDFFF)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                json[at + 2..at + 6].copy_from_slice(b"fffd");
+                6
+            }
+            Some(_) => 6,
+        };
+    }
+    json
+}
+
+fn escaped_unit(json: &[u8], at: usize) -> Option<u16> {
+    let digits = json.get(at..at + 6)?.strip_prefix(b"\\u")?;
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(30);
+    const SOON: Duration = Duration::from_millis(20);
+
+    struct Browser {
+        input: BufReader<PipeReader>,
+        output: PipeWriter,
+    }
+
+    impl Browser {
+        fn connect() -> (PipeCdp, Browser) {
+            let (input, to_browser) = io::pipe().unwrap();
+            let (from_browser, output) = io::pipe().unwrap();
+            let cdp = PipeCdp::new(to_browser.into(), from_browser.into()).unwrap();
+            let input = BufReader::new(input);
+            (cdp, Browser { input, output })
+        }
+
+        fn asked(&mut self) -> Value {
+            let mut message = Vec::new();
+            self.input.read_until(0, &mut message).unwrap();
+            assert_eq!(message.pop(), Some(0));
+            serde_json::from_slice(&message).unwrap()
+        }
+
+        fn say(&mut self, bytes: &[u8]) {
+            self.output.write_all(bytes).unwrap();
+        }
+    }
+
+    fn event(method: &str) -> CdpSignal {
+        CdpSignal::Event(CdpEvent {
+            session: None,
+            method: method.into(),
+            params: Value::Null,
+        })
+    }
+
+    fn code<T>(result: Result<T>) -> Option<ErrorCode> {
+        result.err().map(|error| error.code)
+    }
+
+    #[test]
+    fn a_request_is_one_message_with_its_session() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let first = cdp.send(None, "Target.getTargets", json!({})).unwrap();
+        let second = cdp.send(Some("s"), "Page.enable", json!({"a": 1})).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            browser.asked(),
+            json!({"id": first, "method": "Target.getTargets", "params": {}})
+        );
+        assert_eq!(
+            browser.asked(),
+            json!({"id": second, "method": "Page.enable", "params": {"a": 1}, "sessionId": "s"})
+        );
+    }
+
+    #[test]
+    fn split_and_joined_messages_arrive_one_by_one() {
+        let (mut cdp, mut browser) = Browser::connect();
+        browser.say(b"{\"method\":\"A\"}\0{\"method\":\"B\"}\0{\"met");
+        assert_eq!(cdp.next(LONG), Some(event("A")));
+        assert_eq!(cdp.next(LONG), Some(event("B")));
+        assert_eq!(cdp.next(SOON), None);
+        browser.say(b"hod\":\"C\"}");
+        assert_eq!(cdp.next(SOON), None);
+        browser.say(b"\0");
+        assert_eq!(cdp.next(LONG), Some(event("C")));
+    }
+
+    #[test]
+    fn a_message_over_the_limit_is_refused_before_its_end() {
+        let mut messages = Messages::new(4);
+        let mut input: &[u8] = b"1234\012";
+        assert_eq!(messages.take(&mut input), Ok(Some(b"1234".to_vec())));
+        assert_eq!(messages.take(&mut input), Ok(None));
+        assert_eq!(messages.take(&mut b"345".as_slice()), Err(TooLong));
+    }
+
+    #[test]
+    fn an_answer_that_arrives_during_another_call_stays_queued() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let sent = cdp.send(None, "Runtime.evaluate", json!({})).unwrap();
+        let peer = thread::spawn(move || {
+            browser.asked();
+            let called = browser.asked()["id"].clone();
+            browser.say(format!("{{\"id\":{sent},\"result\":{{\"late\":1}}}}\0").as_bytes());
+            browser.say(b"{\"method\":\"A\"}\0");
+            browser.say(format!("{{\"id\":{called},\"result\":{{\"mine\":1}}}}\0").as_bytes());
+            browser
+        });
+        assert_eq!(
+            cdp.call(None, "Page.enable", json!({}), LONG),
+            Ok(json!({"mine": 1}))
+        );
+        assert_eq!(
+            cdp.next(LONG),
+            Some(CdpSignal::Answer {
+                id: sent,
+                result: Ok(json!({"late": 1}))
+            })
+        );
+        assert_eq!(cdp.next(LONG), Some(event("A")));
+        assert_eq!(cdp.next(SOON), None);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn eof_ends_every_waiting_call() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let first = cdp.send(None, "A", json!({})).unwrap();
+        let second = cdp.send(None, "B", json!({})).unwrap();
+        let peer = thread::spawn(move || {
+            for _ in 0..3 {
+                browser.asked();
+            }
+        });
+        assert_eq!(
+            code(cdp.call(None, "C", json!({}), LONG)),
+            Some(ErrorCode::BrowserCrashed)
+        );
+        peer.join().unwrap();
+        for expected in [first, second] {
+            assert!(matches!(
+                cdp.next(LONG),
+                Some(CdpSignal::Answer { id, result: Err(error) })
+                    if id == expected && error.code == ErrorCode::BrowserCrashed
+            ));
+        }
+        assert!(matches!(cdp.next(LONG), Some(CdpSignal::Closed { .. })));
+        assert_eq!(cdp.next(SOON), None);
+        assert_eq!(
+            code(cdp.send(None, "D", json!({}))),
+            Some(ErrorCode::BrowserCrashed)
+        );
+    }
+
+    #[test]
+    fn a_browser_that_stops_reading_closes_the_connection() {
+        let (mut cdp, browser) = Browser::connect();
+        drop(browser.input);
+        let sent = cdp.send(None, "Page.enable", json!({})).unwrap();
+        assert!(matches!(
+            cdp.next(LONG),
+            Some(CdpSignal::Answer { id, result: Err(_) }) if id == sent
+        ));
+        assert!(matches!(cdp.next(LONG), Some(CdpSignal::Closed { .. })));
+    }
+
+    #[test]
+    fn an_answer_after_the_time_limit_is_dropped() {
+        let (mut cdp, mut browser) = Browser::connect();
+        assert_eq!(
+            code(cdp.call(None, "Page.enable", json!({}), SOON)),
+            Some(ErrorCode::Timeout)
+        );
+        let id = browser.asked()["id"].clone();
+        browser.say(format!("{{\"id\":{id},\"result\":{{}}}}\0{{\"method\":\"A\"}}\0").as_bytes());
+        assert_eq!(cdp.next(LONG), Some(event("A")));
+    }
+
+    #[test]
+    fn a_refused_call_names_the_method_and_the_reason() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let id = cdp.send(None, "DOM.getBoxModel", json!({})).unwrap();
+        browser.say(
+            format!("{{\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"No box\"}}}}\0")
+                .as_bytes(),
+        );
+        assert_eq!(
+            cdp.next(LONG),
+            Some(CdpSignal::Answer {
+                id,
+                result: Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "DOM.getBoxModel: No box"
+                ))
+            })
+        );
+    }
+
+    #[test]
+    fn page_text_with_a_lone_surrogate_keeps_the_connection() {
+        let (mut cdp, mut browser) = Browser::connect();
+        browser.say(br#"{"method":"A","params":["a\ud800b","\ud83d\ude00","\\ud800"]}"#);
+        browser.say(b"\0");
+        assert_eq!(
+            cdp.next(LONG),
+            Some(CdpSignal::Event(CdpEvent {
+                session: None,
+                method: "A".into(),
+                params: json!(["a\u{fffd}b", "😀", "\\ud800"]),
+            }))
+        );
+    }
+
+    #[test]
+    fn an_answer_nested_too_deeply_fails_only_its_own_call() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let id = cdp.send(None, "Runtime.evaluate", json!({})).unwrap();
+        let nested = "[".repeat(200) + &"]".repeat(200);
+        browser.say(format!("{{\"id\":{id},\"result\":{nested}}}\0").as_bytes());
+        assert!(matches!(
+            cdp.next(LONG),
+            Some(CdpSignal::Answer { id: answered, result: Err(error) })
+                if answered == id && error.code == ErrorCode::TooLarge
+        ));
+        browser.say(b"{\"method\":\"A\"}\0");
+        assert_eq!(cdp.next(LONG), Some(event("A")));
+    }
+
+    #[test]
+    fn bytes_that_are_no_message_close_the_connection() {
+        let (mut cdp, mut browser) = Browser::connect();
+        browser.say(b"not json\0");
+        assert!(matches!(cdp.next(LONG), Some(CdpSignal::Closed { .. })));
+    }
+
+    #[test]
+    fn a_dropped_connection_closes_both_pipes() {
+        let (cdp, mut browser) = Browser::connect();
+        drop(cdp);
+        let mut rest = Vec::new();
+        browser.input.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"");
+        let deadline = Instant::now() + LONG;
+        while browser.output.write_all(b"x").is_ok() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

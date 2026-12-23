@@ -303,13 +303,13 @@ impl JsonCopy<'_> {
         Err(Unread::Cut)
     }
 
-    fn hide(&mut self, mark: &str, depth: usize) -> Read<()> {
+    fn hide(&mut self, mark: &str, depth: usize) -> Read<Option<String>> {
         let from = self.place()?;
         let read = self.value(depth);
         self.hide_since(&from, mark);
-        read?;
+        let text = read?;
         self.shown.push_str(from.quote);
-        Ok(())
+        Ok(text)
     }
 
     fn place(&mut self) -> Read<Place> {
@@ -332,12 +332,14 @@ impl JsonCopy<'_> {
         self.shown.push_str(mark);
     }
 
-    fn hide_shown(&mut self, value: Range<usize>, mark: &str) {
+    fn hide_shown(&mut self, values: &mut Vec<Range<usize>>, mark: &str) {
         let hidden = format!("\"{mark}\"");
-        if let Some(secret) = &mut self.open_secret {
-            secret.shown = secret.shown - value.len() + hidden.len();
+        for value in values.drain(..).rev() {
+            if let Some(secret) = &mut self.open_secret {
+                secret.shown = secret.shown - value.len() + hidden.len();
+            }
+            self.shown.replace_range(value, &hidden);
         }
-        self.shown.replace_range(value, &hidden);
     }
 
     fn opens_empty(&mut self, end: char) -> Read<bool> {
@@ -361,33 +363,31 @@ impl JsonCopy<'_> {
 
     fn array(&mut self, depth: usize) -> Read<()> {
         let mut has_items = !self.opens_empty(']')?;
-        let mut mark: Option<String> = None;
+        let mut is_after_a_name = false;
         while has_items {
-            mark = if let Some(mark) = mark {
-                self.hide(&mark, depth)?;
-                None
+            let text = if is_after_a_name {
+                self.hide(&mark_of_a_secret(), depth)?
             } else {
                 self.value(depth)?
-                    .filter(|text| !text.contains(char::is_whitespace))
-                    .and_then(|name| mark_if_secret(&name))
             };
+            is_after_a_name = text
+                .filter(|text| !is_after_a_name || !text.contains('='))
+                .is_some_and(|name| mark_if_secret(&name).is_some());
             has_items = self.goes_on(']')?;
         }
         Ok(())
     }
 
     fn object(&mut self, depth: usize) -> Read<()> {
-        let mut shown_value = None;
-        let read = self.members(depth, &mut shown_value);
-        if read.is_err()
-            && let Some(value) = shown_value
-        {
-            self.hide_shown(value, &mark_of_a_secret());
+        let mut shown_values = Vec::new();
+        let read = self.members(depth, &mut shown_values);
+        if read.is_err() {
+            self.hide_shown(&mut shown_values, &mark_of_a_secret());
         }
         read
     }
 
-    fn members(&mut self, depth: usize, shown_value: &mut Option<Range<usize>>) -> Read<()> {
+    fn members(&mut self, depth: usize, shown_values: &mut Vec<Range<usize>>) -> Read<()> {
         let mut has_members = !self.opens_empty('}')?;
         let mut mark_of_value = None;
         while has_members {
@@ -409,14 +409,14 @@ impl JsonCopy<'_> {
                     self.hide_since(&from, &mark_of_a_secret());
                     return Err(unread);
                 }
-                *shown_value = Some(from.shown..self.shown.len());
+                shown_values.push(from.shown..self.shown.len());
             } else {
                 let text = self.value(depth)?;
                 if ["name", "key"].iter().any(|n| key.eq_ignore_ascii_case(n)) {
                     let mark = text.and_then(|name| mark_if_secret(&name));
                     mark_of_value = mark.or(mark_of_value);
-                    if let (Some(mark), Some(value)) = (&mark_of_value, shown_value.take()) {
-                        self.hide_shown(value, mark);
+                    if let Some(mark) = &mark_of_value {
+                        self.hide_shown(shown_values, mark);
                     }
                 }
             }
@@ -1416,6 +1416,87 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_hidden_wherever_its_name_stands_among_the_members() {
+        let members = [
+            r#""value":"dummy""#,
+            r#""key":"row-1""#,
+            r#""name":"Authorization""#,
+            r#""n":{"value":"x","name":"y"}"#,
+            r#""Value":["dummy"]"#,
+        ];
+        let mut tried = 0;
+        for order in 0..members.len().pow(5) {
+            let order: Vec<usize> = (0..5).map(|place| order / 5_usize.pow(place) % 5).collect();
+            if (0..5).any(|member| !order.contains(&member)) {
+                continue;
+            }
+            tried += 1;
+            let object: Vec<&str> = order.iter().map(|&member| members[member]).collect();
+            let shown = shown_text(&format!("{{{}}} ok", object.join(",")));
+            assert!(!shown.contains("dummy"), "{shown}");
+            for kept in [members[1], members[2], members[3], "} ok"] {
+                assert!(shown.contains(kept), "{shown}");
+            }
+        }
+        assert_eq!(tried, 120);
+    }
+
+    #[test]
+    fn a_list_of_names_and_values_shows_no_value_of_a_secret() {
+        for (raw, shown) in [
+            (
+                r#"["Vary","Cookie","Authorization","dummy"]"#,
+                r#"["Vary","Cookie","[非表示]","[非表示]"]"#,
+            ),
+            (
+                r#"["Accept","application/token","Cookie","dummy","Host","h"]"#,
+                r#"["Accept","application/token","[非表示]","[非表示]","Host","h"]"#,
+            ),
+            (
+                r#"["Cookie","session=dummy","Host","h","token",["dummy"],"n",1]"#,
+                r#"["Cookie","[非表示]","Host","h","token",[非表示],"n",1]"#,
+            ),
+            (
+                r#"["sent","Cookie","session id","dummy","end"]"#,
+                r#"["sent","Cookie","[非表示]","[非表示]","end"]"#,
+            ),
+            (
+                r#"["set-cookie","session","dummy"]"#,
+                r#"["set-cookie","[非表示]","[非表示]"]"#,
+            ),
+            (
+                r#"[["session id","dummy"],["Vary","Cookie"],["user id","u"]]"#,
+                r#"[["session id","[非表示]"],["Vary","Cookie"],["user id","u"]]"#,
+            ),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+        }
+        let pairs = [
+            r#""Vary","Cookie""#,
+            r#""Accept","application/token""#,
+            r#""Authorization","dummy""#,
+            r#""Cookie","session=dummy""#,
+            r#""Set-Cookie",["session","dummy"]"#,
+            r#""Host","h""#,
+        ];
+        for order in 0..pairs.len().pow(4) {
+            let list: Vec<&str> = (0..4)
+                .map(|at| pairs[order / 6_usize.pow(at) % 6])
+                .collect();
+            let list = list.join(",");
+            for text in [
+                format!("[{list}] ok"),
+                format!(r#"["sent",{list}] ok"#),
+                format!(r#"["sent",{list},"end"] ok"#),
+                format!(r#"["sent",{list},"ok""#),
+            ] {
+                let shown = shown_text(&text);
+                assert!(!shown.contains("dummy"), "{text} became {shown}");
+            }
+        }
+    }
+
+    #[test]
     fn json_that_is_cut_off_or_broken_shows_no_secret() {
         for (raw, shown) in [
             (
@@ -1603,7 +1684,7 @@ mod tests {
         for text in [
             "{ \"a\" : 1.0,\n\t\"big\": 123456789012345678901234567890, \"u\": \"\\u00e9\\/\" }",
             "[HMR] connected [1, 2] {} [] [object Object] \"it's\" { a: 1 }",
-            r#"["GET","http://h/a","no secret here","x"]"#,
+            r#"["GET","http://h/a","nothing to hide","x"]"#,
         ] {
             assert_eq!(shown_text(text), text);
         }

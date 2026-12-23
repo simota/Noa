@@ -2,7 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::de::{IgnoredAny, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::browser::CdpEvent;
@@ -18,6 +19,9 @@ const MAX_NAME_CHARS: usize = 128;
 const READ_AHEAD: usize = 4;
 const MAX_JSON_DEPTH: usize = 64;
 const LONGEST_ESCAPE: usize = "\\ud83d\\ude00".len();
+// v8/src/inspector/value-mirror.cc, abbreviateString: the first 50 units, an ellipsis, the last 49.
+const V8_ABBREVIATED_UNITS: usize = 100;
+const V8_UNITS_BEFORE_ELLIPSIS: usize = 50;
 const CUT: char = '…';
 
 const _: () = assert!(MAX_RING_BYTES + MAX_ENTRY_BYTES < MAX_HOST_JSON);
@@ -73,6 +77,10 @@ pub(super) fn shown_text(raw: &str) -> String {
 pub(super) fn shown_title(raw: &str) -> String {
     let (raw, is_cut) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
     short(&with_shown_urls(&raw, is_cut), MAX_TEXT_CHARS)
+}
+
+fn mark_of_a_secret() -> String {
+    mark_if_secret("cookie").unwrap_or_default()
 }
 
 fn mark_if_secret(name: &str) -> Option<String> {
@@ -169,6 +177,12 @@ struct JsonCopy<'a> {
     open_secret: Option<OpenSecret>,
 }
 
+struct Place {
+    quote: &'static str,
+    shown: usize,
+    rest: usize,
+}
+
 struct OpenSecret {
     mark: String,
     shown: usize,
@@ -183,6 +197,9 @@ fn json_without_secrets(text: &str, start: usize, is_cut: bool) -> Option<(Strin
         open_secret: None,
     };
     let read = copy.value(0);
+    if matches!(&read, Ok(Some(quoted)) if opens_more_than_it_closes(quoted)) {
+        return None;
+    }
     let mut shown = copy.shown;
     let mut end = text.len() - copy.rest.len();
     if let (Err(Unread::NotJson), Some(secret)) = (read, copy.open_secret) {
@@ -192,6 +209,25 @@ fn json_without_secrets(text: &str, start: usize, is_cut: bool) -> Option<(Strin
         end = from + end_of_lines(&text[from..], 0, indent_at(text, from));
     }
     (end > start).then_some((shown, end))
+}
+
+fn depths(json: &str) -> impl Iterator<Item = (usize, usize)> {
+    let (mut depth, mut is_quoted, mut is_escaped) = (0_usize, false, false);
+    json.char_indices().map(move |(at, character)| {
+        match character {
+            _ if is_escaped => is_escaped = false,
+            '\\' => is_escaped = is_quoted,
+            '"' => is_quoted = !is_quoted,
+            '{' | '[' if !is_quoted => depth += 1,
+            '}' | ']' if !is_quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (at, depth)
+    })
+}
+
+fn opens_more_than_it_closes(text: &str) -> bool {
+    depths(text).last().is_some_and(|(_, depth)| depth > 0)
 }
 
 impl JsonCopy<'_> {
@@ -209,9 +245,10 @@ impl JsonCopy<'_> {
 
     fn value(&mut self, depth: usize) -> Read<Option<String>> {
         match self.next()? {
-            '"' => self.string().map(Some),
-            '{' if depth < MAX_JSON_DEPTH => self.object(depth + 1).map(|()| None),
-            '[' if depth < MAX_JSON_DEPTH => self.array(depth + 1).map(|()| None),
+            '"' => self.string(depth > 0).map(Some),
+            '{' | '[' if depth == MAX_JSON_DEPTH => self.leave_out().map(|()| None),
+            '{' => self.object(depth + 1).map(|()| None),
+            '[' => self.array(depth + 1).map(|()| None),
             _ => self.number_or_word().map(|()| None),
         }
     }
@@ -219,7 +256,7 @@ impl JsonCopy<'_> {
     fn number_or_word(&mut self) -> Read<()> {
         let in_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
         let length = self.rest.len() - self.rest.trim_start_matches(in_token).len();
-        let is_whole = serde_json::from_str::<Value>(&self.rest[..length]).is_ok();
+        let is_whole = serde_json::from_str::<IgnoredAny>(&self.rest[..length]).is_ok();
         let is_at_the_end = length == self.rest.len();
         if !is_whole && !is_at_the_end {
             return Err(Unread::NotJson);
@@ -228,17 +265,31 @@ impl JsonCopy<'_> {
         if is_whole { Ok(()) } else { Err(Unread::Cut) }
     }
 
-    fn string(&mut self) -> Read<String> {
+    fn leave_out(&mut self) -> Read<()> {
+        self.shown.push(CUT);
+        let end = depths(self.rest).find_map(|(at, depth)| (depth == 0).then_some(at + 1));
+        self.rest = &self.rest[end.unwrap_or(self.rest.len())..];
+        end.map(|_| ()).ok_or(Unread::Cut)
+    }
+
+    fn string(&mut self, is_inside: bool) -> Read<String> {
         let mut is_escaped = false;
         for (at, character) in self.rest.char_indices().skip(1) {
             match character {
                 _ if is_escaped => is_escaped = false,
                 '\\' => is_escaped = true,
                 '"' => {
-                    let raw = &self.rest[..=at];
-                    let text: String = serde_json::from_str(raw).map_err(|_| Unread::NotJson)?;
+                    let (raw, rest) = self.rest.split_at(at + 1);
+                    let next = rest
+                        .trim_start_matches([' ', '\t', '\n', '\r'])
+                        .chars()
+                        .next();
+                    if is_inside && next.is_some_and(|next| !",:]}".contains(next)) {
+                        return Err(Unread::NotJson);
+                    }
+                    let text = string_in(raw).ok_or(Unread::NotJson)?;
                     self.shown.push_str(&shown_string(raw, &text, false, "\""));
-                    self.rest = &self.rest[at + 1..];
+                    self.rest = rest;
                     return Ok(text);
                 }
                 '\0'..='\u{1f}' => return Err(Unread::NotJson),
@@ -253,20 +304,40 @@ impl JsonCopy<'_> {
     }
 
     fn hide(&mut self, mark: &str, depth: usize) -> Read<()> {
-        let quote = if self.next()? == '"' { "\"" } else { "" };
-        let (start, rest) = (self.shown.len(), self.rest.len());
+        let from = self.place()?;
         let read = self.value(depth);
+        self.hide_since(&from, mark);
+        read?;
+        self.shown.push_str(from.quote);
+        Ok(())
+    }
+
+    fn place(&mut self) -> Read<Place> {
+        let quote = if self.next()? == '"' { "\"" } else { "" };
+        Ok(Place {
+            quote,
+            shown: self.shown.len(),
+            rest: self.rest.len(),
+        })
+    }
+
+    fn hide_since(&mut self, from: &Place, mark: &str) {
         self.open_secret = Some(OpenSecret {
             mark: mark.to_owned(),
-            shown: start,
-            rest,
+            shown: from.shown,
+            rest: from.rest,
         });
-        self.shown.truncate(start);
-        self.shown.push_str(quote);
+        self.shown.truncate(from.shown);
+        self.shown.push_str(from.quote);
         self.shown.push_str(mark);
-        read?;
-        self.shown.push_str(quote);
-        Ok(())
+    }
+
+    fn hide_shown(&mut self, value: Range<usize>, mark: &str) {
+        let hidden = format!("\"{mark}\"");
+        if let Some(secret) = &mut self.open_secret {
+            secret.shown = secret.shown - value.len() + hidden.len();
+        }
+        self.shown.replace_range(value, &hidden);
     }
 
     fn opens_empty(&mut self, end: char) -> Read<bool> {
@@ -306,33 +377,46 @@ impl JsonCopy<'_> {
     }
 
     fn object(&mut self, depth: usize) -> Read<()> {
+        let mut shown_value = None;
+        let read = self.members(depth, &mut shown_value);
+        if read.is_err()
+            && let Some(value) = shown_value
+        {
+            self.hide_shown(value, &mark_of_a_secret());
+        }
+        read
+    }
+
+    fn members(&mut self, depth: usize, shown_value: &mut Option<Range<usize>>) -> Read<()> {
         let mut has_members = !self.opens_empty('}')?;
         let mut mark_of_value = None;
-        let mut shown_value = None;
         while has_members {
             if self.next()? != '"' {
                 return Err(Unread::NotJson);
             }
-            let key = self.string()?;
+            let key = self.string(true)?;
             if self.next()? != ':' {
                 return Err(Unread::NotJson);
             }
             self.keep(1);
-            self.next()?;
-            let start = self.shown.len();
             let is_value = key.eq_ignore_ascii_case("value");
-            let mark = mark_if_secret(&key);
-            if let Some(mark) = mark.or_else(|| mark_of_value.clone().filter(|_| is_value)) {
+            let mark_of_key = mark_if_secret(&key);
+            if let Some(mark) = mark_of_key.or_else(|| mark_of_value.clone().filter(|_| is_value)) {
                 self.hide(&mark, depth)?;
+            } else if is_value {
+                let from = self.place()?;
+                if let Err(unread) = self.value(depth) {
+                    self.hide_since(&from, &mark_of_a_secret());
+                    return Err(unread);
+                }
+                *shown_value = Some(from.shown..self.shown.len());
             } else {
                 let text = self.value(depth)?;
-                if is_value {
-                    shown_value = Some(start..self.shown.len());
-                } else if ["name", "key"].iter().any(|n| key.eq_ignore_ascii_case(n)) {
+                if ["name", "key"].iter().any(|n| key.eq_ignore_ascii_case(n)) {
                     let mark = text.and_then(|name| mark_if_secret(&name));
                     mark_of_value = mark.or(mark_of_value);
                     if let (Some(mark), Some(value)) = (&mark_of_value, shown_value.take()) {
-                        self.shown.replace_range(value, &format!("\"{mark}\""));
+                        self.hide_shown(value, mark);
                     }
                 }
             }
@@ -342,10 +426,37 @@ impl JsonCopy<'_> {
     }
 }
 
+struct AnyString(String);
+
+impl<'de> Deserialize<'de> for AnyString {
+    fn deserialize<D: Deserializer<'de>>(json: D) -> std::result::Result<Self, D::Error> {
+        struct Bytes;
+
+        impl Visitor<'_> for Bytes {
+            type Value = AnyString;
+
+            fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+                to.write_str("a string")
+            }
+
+            fn visit_bytes<E>(self, bytes: &[u8]) -> std::result::Result<AnyString, E> {
+                Ok(AnyString(String::from_utf8_lossy(bytes).into_owned()))
+            }
+        }
+
+        json.deserialize_bytes(Bytes)
+    }
+}
+
+fn string_in(json: &str) -> Option<String> {
+    let AnyString(text) = serde_json::from_str(json).ok()?;
+    Some(text)
+}
+
 fn beginning_of_string(cut: &str) -> Option<String> {
     (0..=LONGEST_ESCAPE).find_map(|left_out| {
         let kept = cut.get(..cut.len().checked_sub(left_out)?)?;
-        serde_json::from_str(&format!("{kept}\"")).ok()
+        string_in(&format!("{kept}\""))
     })
 }
 
@@ -462,13 +573,23 @@ impl Source {
     }
 }
 
+fn before_abbreviation(value: &str) -> Option<&str> {
+    let units = |text: &str| text.encode_utf16().count();
+    let (start, _) = value.split_once(CUT)?;
+    (units(start) == V8_UNITS_BEFORE_ELLIPSIS && units(value) == V8_ABBREVIATED_UNITS)
+        .then_some(start)
+}
+
 fn shown_property(property: &Value) -> String {
     if let Some(mark) = mark_if_secret(text_of(property, "name")) {
         return mark;
     }
     let value = text_of(property, "value");
     match text_of(property, "type") {
-        "string" => format!("{:?}", without_secrets(value, false)),
+        "string" => match before_abbreviation(value) {
+            Some(start) => format!("{:?}", format!("{}{CUT}", without_secrets(start, true))),
+            None => format!("{:?}", without_secrets(value, false)),
+        },
         "function" => "ƒ".to_owned(),
         _ => value.to_owned(),
     }
@@ -1340,7 +1461,11 @@ mod tests {
             "[".repeat(2 * MAX_JSON_DEPTH),
             "]".repeat(2 * MAX_JSON_DEPTH)
         );
-        assert_eq!(shown_text(&deep_secret), r#"["cookie",[非表示]"#);
+        assert_eq!(shown_text(&deep_secret), r#"["cookie",[非表示]]"#);
+        assert_eq!(
+            shown_text(r#"body "{\"m\":\"[\",\"name\":\"cookie\",\"value\":\"dummy\"}" sent"#),
+            r#"body "{\"m\":\"[\",\"name\":\"cookie\",\"value\":\"[非表示]\"}" sent"#
+        );
         let nested = |depth: usize| {
             let (open, close) = ("[".repeat(depth), "]".repeat(depth));
             format!(r#"{open}["cookie","dummy"]{close}"#)
@@ -1378,6 +1503,99 @@ mod tests {
         ] {
             assert_eq!(shown_text(raw), shown);
         }
+    }
+
+    #[test]
+    fn an_object_that_is_not_read_to_its_end_does_not_show_its_value() {
+        let long = "a".repeat(READ_AHEAD * MAX_TEXT_CHARS);
+        let shown = shown_text(&format!(
+            r#"{{"headers":[{{"name":"Accept","value":"*/*"}},{{"value":"dummy","meta":"{long}","name":"Cookie"}}]}}"#
+        ));
+        let start =
+            r#"{"headers":[{"name":"Accept","value":"*/*"},{"value":"[非表示]","meta":"aaa"#;
+        assert!(shown.starts_with(start), "{shown}");
+        for value in [
+            format!("\"dummy{long}\""),
+            format!("[\"dummy\",\"{long}\"]"),
+        ] {
+            let shown = shown_text(&format!(r#"{{"n":1,"value":{value},"name":"Cookie"}}"#));
+            assert!(shown.starts_with(r#"{"n":1,"value":"#), "{shown}");
+            assert!(!shown.contains("dummy"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn no_text_cut_at_any_place_shows_what_the_whole_text_hides() {
+        let texts = [
+            r#"{"headers":[{"value":"ЖЖ","meta":[1,{"a":"b"}],"name":"Cookie"},{"key":"n","value":["ЖЖ"],"name":"X-Token'Id"}],"token":{"a":"ЖЖ"}}"#,
+            r#"[["cookie","ЖЖ"],["n",{"value":{"value":"ЖЖ","name":"cookie"},"key":"n"}]]"#,
+            r#"sent "{\"value\":\"ЖЖ\",\"n\":1,\"name\":\"Cookie\"}" to https://o'neil:ЖЖ@h.test/?token=ЖЖ'ЖЖ"#,
+            "X-Token`Id: ЖЖ\n\tЖЖ\nHost: h",
+        ];
+        for text in texts {
+            for (cut, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                let shown = without_secrets(&text[..cut], cut < text.len());
+                assert!(!shown.contains('Ж'), "{} became {shown}", &text[..cut]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_stands_between_a_name_and_its_value_does_not_part_them() {
+        let deep = format!(
+            "{}1{}",
+            "[".repeat(2 * MAX_JSON_DEPTH),
+            "]".repeat(2 * MAX_JSON_DEPTH)
+        );
+        for between in [deep.as_str(), r#""\ud83d""#, "1e999", r#""5\" {\"""#] {
+            for (first, last) in [
+                (r#""name":"Cookie""#, r#""value":"dummy""#),
+                (r#""value":"dummy""#, r#""name":"Cookie""#),
+            ] {
+                let shown = shown_text(&format!(
+                    r#"{{"m":{between},{first},"n":{between},{last}}} ok"#
+                ));
+                assert!(!shown.contains("dummy"), "{shown}");
+                assert!(shown.ends_with("} ok"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quotation_mark_before_json_does_not_hide_it_from_its_reader() {
+        let deep = format!("5\" [{}", "[".repeat(MAX_JSON_DEPTH));
+        let deep = format!("{deep}{}, ", "]".repeat(MAX_JSON_DEPTH));
+        for before in ["5\" ", "say \"hi ", "[\"a ", "{\"a\": \"b ", &deep] {
+            for json in [
+                r#"{"Cookie":"dummy","n":1}"#,
+                r#"{"value":"dummy","name":"Cookie"}"#,
+                r#"[["cookie","dummy"]]"#,
+            ] {
+                let shown = shown_text(&format!("{before}{json}"));
+                assert!(!shown.contains("dummy"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_property_shows_nothing_after_the_part_the_browser_left_out() {
+        let mut recorder = Recorder::new();
+        let head = r#"{"user":"u","address":"a street of 50 characters"#;
+        let head = format!("{head:x<50}");
+        let tail = format!("{:x<49}", r#"word":"dummy","n":1}"#);
+        let mut shown = |value: String| {
+            let property = json!({"name": "body", "type": "string", "value": value});
+            let preview = json!({"description": "Object", "properties": [property]});
+            let object = json!({"type": "object", "description": "Object", "preview": preview});
+            log(&mut recorder, "log", json!([object])).text
+        };
+        let long = shown(format!("{head}…{tail}"));
+        assert!(!long.contains("dummy"), "{long}");
+        assert!(
+            long.contains("a street of 50") && long.ends_with("…\"}"),
+            "{long}"
+        );
+        assert_eq!(shown("wait… done".into()), r#"{body: "wait… done"}"#);
     }
 
     #[test]

@@ -3410,6 +3410,20 @@ mod tests {
     }
 
     #[test]
+    fn an_open_replaced_after_its_answer_does_not_wipe_a_later_failure() {
+        let mut bench = Bench::new();
+        let older = bench.open(FIRST);
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        assert!(older.try_recv().unwrap().is_ok());
+        drop(bench.open(SECOND));
+        bench.navigated(1, json!({"errorText": "net::ERR_ABORTED"}));
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+    }
+
+    #[test]
     fn a_page_that_is_followed_after_a_failed_open_is_shown_at_once() {
         for is_first_answered_late in [true, false] {
             let mut bench = Bench::new();

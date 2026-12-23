@@ -29,7 +29,7 @@ const RELOAD: &str = "再読み込み";
 const STOP: &str = "中止";
 const FROZEN: &str = "ページは注釈のために止まっています。注釈を終えてから操作してください";
 
-pub(super) fn is_live(state: &UiState) -> bool {
+fn is_live(state: &UiState) -> bool {
     state.mode == Mode::Browse
         && state.lost.is_none()
         && state

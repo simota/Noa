@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -9,8 +9,8 @@ use noa_ipc::{Attr, Client, ClientError, Panel, Row, Scope, ScopeSet, SendTextOp
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::{HandshakeError, Message, WebSocket};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::paths::identity_of;
@@ -630,20 +630,33 @@ struct Grid {
 }
 
 struct GridReader {
-    socket: WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    socket: WebSocket<TcpStream>,
     instance: String,
     last_id: u64,
 }
 
 impl GridReader {
     fn connect(url: &str, token: &str) -> std::result::Result<Self, String> {
-        let (mut socket, _) = tungstenite::connect(url).map_err(|error| error.to_string())?;
-        if let MaybeTlsStream::Plain(stream) = socket.get_mut() {
-            stream
-                .set_read_timeout(Some(READ_TIMEOUT))
-                .and_then(|()| stream.set_write_timeout(Some(READ_TIMEOUT)))
-                .map_err(|error| error.to_string())?;
-        }
+        let request = url
+            .into_client_request()
+            .map_err(|error| error.to_string())?;
+        let address: SocketAddr = request
+            .uri()
+            .authority()
+            .and_then(|authority| authority.as_str().parse().ok())
+            .ok_or_else(|| format!("Noa のアドレスを読めません: {url}"))?;
+        let stream = TcpStream::connect_timeout(&address, READ_TIMEOUT)
+            .and_then(|stream| {
+                stream.set_nodelay(true)?;
+                stream.set_read_timeout(Some(READ_TIMEOUT))?;
+                stream.set_write_timeout(Some(READ_TIMEOUT))?;
+                Ok(stream)
+            })
+            .map_err(|error| error.to_string())?;
+        let (socket, _) = tungstenite::client(request, stream).map_err(|error| match error {
+            HandshakeError::Interrupted(_) => "Noa が応答しません".to_owned(),
+            HandshakeError::Failure(error) => error.to_string(),
+        })?;
         let mut reader = Self {
             socket,
             instance: String::new(),
@@ -714,6 +727,7 @@ impl GridReader {
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::net::TcpListener;
     use std::rc::Rc;
     use std::sync::Mutex;
     use std::time::Instant;
@@ -1773,6 +1787,50 @@ mod tests {
         let error = deliver(&mut noa, &pane, PROMPT).unwrap_err();
         assert!(error.message.contains("下書きがあります"));
         assert!(backend.written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_screen_connection_without_an_answer_sends_nothing_and_frees_the_courier() {
+        let (backend, server, noa) = serve(boxed(plain(&["❯ "])));
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unanswered = control_url("127.0.0.1", silent.local_addr().unwrap().port());
+        let pane = AgentPane {
+            instance: noa.instance().to_owned(),
+            ..chosen()
+        };
+        let control = control_url("127.0.0.1", server.port());
+        let screens = Mutex::new(vec![control.clone(), unanswered]);
+        let token = noa.token.clone();
+        let courier = Courier::over(
+            move || {
+                let scopes = ScopeSet::from_strings(SCOPES);
+                Ok(RunningNoa {
+                    client: Client::connect(&control, &token, scopes).unwrap(),
+                    url: screens.lock().unwrap().pop().unwrap(),
+                    token: token.clone(),
+                })
+            },
+            Arc::new(|| {}),
+        );
+
+        courier.send(&pane, PROMPT.into());
+        let CourierEvent::Sent {
+            result: Err(error), ..
+        } = wait_for_event(&courier)
+        else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.message.contains("応答しません"), "{}", error.message);
+        assert!(backend.written.lock().unwrap().is_empty());
+
+        courier.send(&pane, PROMPT.into());
+        let sent = CourierEvent::Sent {
+            pane: PANE,
+            result: Ok(()),
+        };
+        assert_eq!(wait_for_event(&courier), sent);
+        assert_eq!(backend.written.lock().unwrap().len(), 2);
     }
 
     #[test]

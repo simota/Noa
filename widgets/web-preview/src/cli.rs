@@ -592,10 +592,18 @@ fn no_session() -> Error {
     )
 }
 
+fn time_left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 fn ask(identity: &Path, request: &Request) -> Result<Reply> {
-    Client::connect(identity)?
+    ask_before(identity, request, Instant::now() + REQUEST_LIMIT)
+}
+
+fn ask_before(identity: &Path, request: &Request, deadline: Instant) -> Result<Reply> {
+    Client::connect_before(identity, deadline)?
         .ok_or_else(no_session)?
-        .request(request, REQUEST_LIMIT)
+        .request(request, time_left(deadline))
         .map(|answer| answer.reply)
 }
 
@@ -606,8 +614,8 @@ fn act(identity: &Path, request: &Request) -> Result<Output> {
     }
 }
 
-fn session(identity: &Path) -> Result<SessionView> {
-    match ask(identity, &Request::Status)? {
+fn session_before(identity: &Path, deadline: Instant) -> Result<SessionView> {
+    match ask_before(identity, &Request::Status, deadline)? {
         Reply::Session(view) => Ok(*view),
         _ => Err(unexpected()),
     }
@@ -651,34 +659,29 @@ fn open(
     limit: Duration,
 ) -> Result<Output> {
     let deadline = Instant::now() + limit;
-    let still_loading = || {
-        Error::new(
-            ErrorCode::Timeout,
-            format!(
-                "{} 秒以内に読み込みが終わりませんでした。読み込みは続いています",
-                limit.as_secs()
-            ),
-        )
-    };
-    let mut client = Client::connect_or_start(identity)?;
-    let left = deadline.saturating_duration_since(Instant::now());
-    match client.request(&Request::Open { url, viewport }, left) {
-        Err(error) if error.code == ErrorCode::OutcomeUnknown => {
-            return Err(match session(identity) {
-                Ok(view) if outcome_of_the_load(&view).is_none() => still_loading(),
-                _ => error,
-            });
+    let in_time = |what: &str| {
+        if Instant::now() < deadline {
+            return Ok(());
         }
-        answered => answered?,
+        let seconds = limit.as_secs();
+        Err(Error::new(
+            ErrorCode::Timeout,
+            format!("{seconds} 秒以内に{what}"),
+        ))
     };
+    let loaded_in_time = || in_time("読み込みが終わりませんでした。status で状態を確認できます");
+    let connected = Client::connect_or_start_before(identity, deadline);
+    in_time("プレビューのサービスに接続できませんでした。ページは開いていません")?;
+    let answered = connected?.request(&Request::Open { url, viewport }, time_left(deadline));
+    loaded_in_time()?;
+    answered?;
     loop {
-        if let Some(outcome) = outcome_of_the_load(&session(identity)?) {
+        let view = session_before(identity, deadline);
+        loaded_in_time()?;
+        if let Some(outcome) = outcome_of_the_load(&view?) {
             return outcome;
         }
-        if Instant::now() >= deadline {
-            return Err(still_loading());
-        }
-        thread::sleep(LOAD_POLL);
+        thread::sleep(LOAD_POLL.min(time_left(deadline)));
     }
 }
 

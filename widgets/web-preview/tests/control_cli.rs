@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -410,16 +411,50 @@ fn open_waits_for_the_load_and_prints_the_session() {
 #[test]
 fn a_load_that_does_not_end_in_time_is_a_timeout() {
     let asked = Instant::now();
-    for answers_open in [true, false] {
-        let preview = Place::new().preview(move |request| match request {
-            Request::Status => Some(Ok(Reply::Session(Box::new(view(Load::Loading))))),
-            _ => answers_open.then_some(Ok(Reply::Done)),
-        });
-        let line = ["open", "http://h/", "--timeout-secs=1"].as_slice();
-        let error = failed(line, preview.place.run(line), 1);
-        assert_eq!(error["code"], "timeout", "{answers_open}");
-    }
+    let line = ["open", "http://h/", "--timeout-secs=1"].as_slice();
+    let preview = Place::new().preview(|request| {
+        Some(Ok(match request {
+            Request::Status => Reply::Session(Box::new(view(Load::Loading))),
+            _ => Reply::Done,
+        }))
+    });
+    assert_eq!(failed(line, preview.place.run(line), 1)["code"], "timeout");
     assert!(asked.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn a_page_that_is_loaded_after_the_time_limit_is_a_timeout() {
+    let line = ["open", "http://h/", "--timeout-secs=1"].as_slice();
+    for is_late in [
+        (|request| *request == Request::Status) as fn(&Request) -> bool,
+        |request| *request != Request::Status,
+    ] {
+        let preview = Place::new().preview(move |request| {
+            if is_late(request) {
+                thread::sleep(Duration::from_secs(4));
+            }
+            Some(Ok(match request {
+                Request::Status => Reply::Session(Box::new(view(Load::Loaded))),
+                _ => Reply::Done,
+            }))
+        });
+        let asked = Instant::now();
+        let output = preview.place.run(line);
+        let took = asked.elapsed();
+        assert_eq!(failed(line, output, 1)["code"], "timeout");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+}
+
+#[test]
+fn an_address_whose_answer_is_lost_may_not_have_been_opened() {
+    let preview = Place::new().preview(|request| match request {
+        Request::Status => Some(Ok(Reply::Session(Box::new(view(Load::Loaded))))),
+        _ => None,
+    });
+    let line = ["open", "http://h/"].as_slice();
+    let error = failed(line, preview.place.run(line), 3);
+    assert_eq!(error["code"], "outcome_unknown");
 }
 
 #[test]

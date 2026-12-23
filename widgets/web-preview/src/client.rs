@@ -64,11 +64,16 @@ pub struct Client {
 
 impl Client {
     pub fn connect(identity: &Path) -> Result<Option<Client>> {
-        Self::connect_at(&paths::socket_path(identity)?)
+        Self::connect_before(identity, Instant::now() + CONNECT_LIMIT)
     }
 
-    fn connect_at(socket: &Path) -> Result<Option<Client>> {
-        let stream = match service::connect_before(socket, Instant::now() + CONNECT_LIMIT) {
+    pub(crate) fn connect_before(identity: &Path, deadline: Instant) -> Result<Option<Client>> {
+        Self::connect_at(&paths::socket_path(identity)?, deadline)
+    }
+
+    fn connect_at(socket: &Path, deadline: Instant) -> Result<Option<Client>> {
+        let deadline = deadline.min(Instant::now() + CONNECT_LIMIT);
+        let stream = match service::connect_before(socket, deadline) {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
@@ -93,36 +98,39 @@ impl Client {
     }
 
     pub fn connect_or_start(identity: &Path) -> Result<Client> {
+        Self::connect_or_start_before(identity, Instant::now() + START_LIMIT)
+    }
+
+    pub(crate) fn connect_or_start_before(identity: &Path, deadline: Instant) -> Result<Client> {
         let socket = paths::socket_path(identity)?;
         let program = std::env::current_exe()
             .and_then(|program| program.canonicalize())
             .map_err(|error| unavailable(format!("実行ファイルの場所が分かりません: {error}")))?
             .with_file_name(HOST_PROGRAM);
-        Self::connect_or_start_at(&socket, identity, &program, START_LIMIT)
+        let deadline = deadline.min(Instant::now() + START_LIMIT);
+        Self::connect_or_start_at(&socket, identity, &program, deadline)
     }
 
     fn connect_or_start_at(
         socket: &Path,
         identity: &Path,
         program: &Path,
-        limit: Duration,
+        deadline: Instant,
     ) -> Result<Client> {
-        if let Some(client) = Self::connect_at(socket)? {
+        if let Some(client) = Self::connect_at(socket, deadline)? {
             return Ok(client);
         }
-        let deadline = Instant::now() + limit;
         let mut host = start_host(program, identity)?;
         loop {
-            if let Some(client) = Self::connect_at(socket)? {
-                reap(host);
-                return Ok(client);
-            }
             if Instant::now() >= deadline {
                 reap(host);
-                return Err(unavailable(format!(
-                    "プレビューのサービスが {} 秒以内に始まりませんでした",
-                    limit.as_secs()
-                )));
+                return Err(unavailable(
+                    "プレビューのサービスが時間内に始まりませんでした",
+                ));
+            }
+            if let Some(client) = Self::connect_at(socket, deadline)? {
+                reap(host);
+                return Ok(client);
             }
             thread::sleep(START_POLL);
             match host.try_wait() {
@@ -139,11 +147,12 @@ impl Client {
     }
 
     pub fn request(&mut self, request: &Request, timeout: Duration) -> Result<Answer> {
+        let deadline = Instant::now() + timeout;
         self.last_id += 1;
         let id = self.last_id;
         send(&self.stream, &request_message(id, request))?;
         let may_have_changed = may_change_the_session(request);
-        match self.read_until(Instant::now() + timeout, |message, blob| match message {
+        match self.read_until(deadline, |message, blob| match message {
             ServerMessage::Reply {
                 id: answered,
                 result,
@@ -491,14 +500,19 @@ mod tests {
             Server::start(Arc::new(session.clone()), &self.socket).unwrap()
         }
 
+        fn look(&self) -> Result<Option<Client>> {
+            Client::connect_at(&self.socket, Instant::now() + LONG)
+        }
+
         fn client(&self) -> Client {
-            Client::connect_at(&self.socket).unwrap().unwrap()
+            self.look().unwrap().unwrap()
         }
 
         fn connect(&self) -> Connect {
             let socket = self.socket.clone();
             Box::new(move || {
-                Client::connect_at(&socket)?.ok_or_else(|| unavailable("no host is running"))
+                Client::connect_at(&socket, Instant::now() + LONG)?
+                    .ok_or_else(|| unavailable("no host is running"))
             })
         }
 
@@ -520,7 +534,8 @@ mod tests {
 
         fn start(&self, script: &str, limit: Duration) -> Result<Client> {
             let program = self.program(script);
-            Client::connect_or_start_at(&self.socket, Path::new("/a repo"), &program, limit)
+            let deadline = Instant::now() + limit;
+            Client::connect_or_start_at(&self.socket, Path::new("/a repo"), &program, deadline)
         }
     }
 
@@ -547,9 +562,10 @@ mod tests {
     #[test]
     fn without_a_live_host_there_is_no_client() {
         let place = Place::new();
-        assert!(Client::connect_at(&place.socket).unwrap().is_none());
+        assert!(place.look().unwrap().is_none());
         drop(UnixListener::bind(&place.socket).unwrap());
-        assert!(Client::connect_at(&place.socket).unwrap().is_none());
+        eventually(|| place.look().unwrap().is_none());
+        assert!(place.socket.exists());
     }
 
     #[test]
@@ -638,7 +654,8 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert!(error.message.contains('9'), "{error}");
         let absent = place.directory.path().join("absent");
-        let missing = Client::connect_or_start_at(&place.socket, Path::new("/"), &absent, LONG);
+        let deadline = asked + LONG;
+        let missing = Client::connect_or_start_at(&place.socket, Path::new("/"), &absent, deadline);
         assert_eq!(missing.err().unwrap().code, ErrorCode::Unavailable);
         assert!(asked.elapsed() < LONG);
         let never = place.start("sleep 1", SOON).err().unwrap();

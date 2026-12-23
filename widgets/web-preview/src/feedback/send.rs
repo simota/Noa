@@ -304,6 +304,8 @@ enum InputLine {
 }
 
 const SHORTEST_EDGE: usize = 20;
+const EMPTY_CELL: char = ' ';
+const SEPARATORS: [char; 2] = [EMPTY_CELL, '\u{a0}'];
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
 
 type EmptyScreen = &'static [Part];
@@ -448,7 +450,7 @@ impl Line {
 
     fn text(&self) -> String {
         let text: String = self.0.iter().map(|(character, _)| character).collect();
-        text.trim_end().to_owned()
+        text.trim_end_matches(EMPTY_CELL).to_owned()
     }
 
     fn is_blank(&self) -> bool {
@@ -476,7 +478,11 @@ impl Line {
     }
 
     fn after_sign(&self, sign: char) -> Option<Line> {
-        let ((first, _), input) = self.0.split_first()?;
+        let ((first, _), rest) = self.0.split_first()?;
+        let input = match rest.split_first() {
+            Some(((separator, _), input)) if SEPARATORS.contains(separator) => input,
+            _ => rest,
+        };
         (*first == sign).then(|| Line(input.to_vec()))
     }
 
@@ -486,7 +492,7 @@ impl Line {
 
     fn is_untyped(&self) -> bool {
         let text = self.text();
-        let typed = |(character, faint): &(char, bool)| !faint && !character.is_whitespace();
+        let typed = |(character, faint): &(char, bool)| !faint && *character != EMPTY_CELL;
         !self.0.iter().any(typed) && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
     }
 }
@@ -1083,6 +1089,41 @@ mod tests {
         ] {
             let screen = boxed(input);
             sends_nothing(FakeNoa::ready().showing(screen), "確かめられません");
+        }
+    }
+
+    #[test]
+    fn a_typed_space_that_no_empty_cell_holds_is_a_draft() {
+        for input in [
+            "❯ \u{3000}",
+            "❯\u{a0}\u{3000}",
+            "❯ \u{a0}",
+            "❯\u{a0}\u{a0}",
+            "❯\u{3000}",
+            "❯ \u{2003}",
+        ] {
+            let screen = boxed(plain(&[input]));
+            sends_nothing(FakeNoa::ready().showing(screen), "下書きがあります");
+        }
+    }
+
+    #[test]
+    fn a_wide_space_on_any_row_of_a_known_empty_screen_leaves_it_unsure() {
+        for (agent, top, empty) in known_empty_screens() {
+            for at in top..empty.len() {
+                let mut rows = empty.clone();
+                rows[at].spans.extend(row(&[("\u{3000}", false)]).spans);
+                let read = input_line(&rows, agent);
+                assert_ne!(read, InputLine::Empty, "{agent}: row {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_screen_of_claude_needs_its_placeholder() {
+        for bare in ["❯", "❯ ", "❯\u{a0}"] {
+            let read = input_line(&plain(&["", RULE, bare]), "claude");
+            assert_eq!(read, InputLine::Unseen, "{bare:?}");
         }
     }
 

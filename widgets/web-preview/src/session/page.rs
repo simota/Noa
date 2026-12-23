@@ -7,14 +7,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::Answer;
-use super::devtools::{shown_exception, shown_url, text_of};
+use super::devtools::{shown_exception, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{self, Look, keeping_cause};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
-use crate::limits::{
-    MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE, MAX_TEXT_CHARS,
-};
+use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
 use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Target, Viewport};
 use crate::wire::{Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot};
 use crate::{policy, redact};
@@ -1159,7 +1157,7 @@ impl Page {
             state.can_go_forward = after.iter().any(open);
             let current = history["entries"].get(before.len());
             if let Some(current) = current.filter(|entry| open(entry)) {
-                state.title = super::devtools::short(text_of(current, "title"), MAX_TEXT_CHARS);
+                state.title = shown_title(text_of(current, "title"));
             }
         }
         if std::mem::take(&mut self.history.stale) {
@@ -3227,5 +3225,38 @@ mod tests {
         assert_eq!(code(stage.ask(insert())), ErrorCode::Unavailable);
         stage.browser.cdp.release("Input.insertText");
         assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
+    }
+    #[test]
+    fn no_secret_of_an_address_is_shown_in_a_title_or_after_a_long_user_info() {
+        let stage = Stage::opened();
+        for (url, title, shown_url, shown_title) in [
+            (
+                "http://localhost:3000/?token=dummy".to_owned(),
+                "localhost:3000/?token=dummy",
+                "http://localhost:3000/?token=[非表示]",
+                "localhost:3000/?token=[非表示]",
+            ),
+            (
+                format!("https://dummy:{}@h.test/a", "x".repeat(5 * 2_048)),
+                "Sign in: HTTPS://dummy:dummy@h.test/a now",
+                "https://h.test/a",
+                "Sign in: HTTPS://h.test/a now",
+            ),
+        ] {
+            stage.browser.cdp.answer(
+                "Page.getNavigationHistory",
+                Ok(json!({"currentIndex": 0, "entries": [{"id": 1, "url": url, "title": title}]})),
+            );
+            stage.commit(&url);
+            stage.emit(PAGE, "Page.loadEventFired", json!({}));
+            let view = stage.until(|view| view.load == Load::Loaded && view.url == shown_url);
+            assert_eq!(view.title, shown_title);
+            let frozen = stage.freeze();
+            assert_eq!(
+                (frozen.url.as_str(), frozen.title.as_str()),
+                (shown_url, shown_title)
+            );
+            stage.ask(Request::Unfreeze).unwrap();
+        }
     }
 }

@@ -40,17 +40,37 @@ pub(super) fn short(text: &str, most: usize) -> String {
     }
 }
 
+fn authority(address: &str) -> Range<usize> {
+    let head = &address[..address.find(['?', '#']).unwrap_or(address.len())];
+    let after_scheme = head.find(':').map_or(0, |colon| colon + 1);
+    let start = head.len() - head[after_scheme..].trim_start_matches(['/', '\\']).len();
+    let end = head[start..]
+        .find(['/', '\\'])
+        .map_or(head.len(), |length| start + length);
+    start..end
+}
+
 pub(super) fn shown_url(raw: &str) -> String {
-    let (raw, _) = redact::clip(raw, READ_AHEAD * MAX_URL_CHARS);
-    short(&redact::url(&raw), MAX_URL_CHARS)
+    let (head, rest) = raw.split_at(authority(raw).end);
+    let (rest, _) = redact::clip(rest, READ_AHEAD * MAX_URL_CHARS);
+    let without_user_info = redact::url(head);
+    short(
+        &redact::url(&format!("{without_user_info}{rest}")),
+        MAX_URL_CHARS,
+    )
 }
 
 pub(super) fn shown_text(raw: &str) -> String {
-    let (raw, _) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
+    let (raw, is_cut) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
     short(
-        &with_shown_urls(&without_named_secrets(&raw)),
+        &with_shown_urls(&without_named_secrets(&raw), is_cut),
         MAX_TEXT_CHARS,
     )
+}
+
+pub(super) fn shown_title(raw: &str) -> String {
+    let (raw, is_cut) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
+    short(&with_shown_urls(&raw, is_cut), MAX_TEXT_CHARS)
 }
 
 fn mark_if_secret(name: &str) -> Option<String> {
@@ -61,44 +81,117 @@ fn mark_if_secret(name: &str) -> Option<String> {
 fn without_named_secrets(text: &str) -> String {
     let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
     let mut shown = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(colon) = rest.find(':') {
-        let (before, after) = rest.split_at(colon + 1);
-        shown.push_str(before);
-        rest = after;
-        let quoted = before[..colon].trim_end();
+    let mut at = 0;
+    let mut open_braces = 0_usize;
+    while let Some(length) = text[at..].find(':') {
+        let start = at;
+        let before = &text[start..start + length];
+        at += length + 1;
+        shown.push_str(&text[start..at]);
+        for character in before.chars() {
+            match character {
+                '{' => open_braces += 1,
+                '}' => open_braces = open_braces.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let quoted = before.trim_end();
         let named = quoted.trim_end_matches(['"', '\'', '`', '\\']);
-        let name = &named[named.trim_end_matches(in_name).len()..];
-        let in_a_path = named[..named.len() - name.len()].ends_with('/');
-        let Some(mark) = mark_if_secret(name).filter(|_| !in_a_path) else {
+        let ahead = named.trim_end_matches(in_name);
+        let Some(mark) = mark_if_secret(&named[ahead.len()..]).filter(|_| !ahead.ends_with('/'))
+        else {
             continue;
         };
-        let value = after.trim_start_matches([' ', '\t']);
-        let secret = secret_in(value, &quoted[named.len()..]);
+        let value = text[at..].trim_start();
+        let quote_of_name = &quoted[named.len()..];
+        let is_key = !quote_of_name.is_empty() || ahead.trim_end().ends_with(['{', ',']);
+        let secret = if is_key && open_braces > 0 {
+            secret_member(
+                value,
+                quote_of_name.contains('\\'),
+                indent_at(text, start + ahead.len()),
+            )
+        } else {
+            0..end_of_lines(value, 0, indent_at(text, start + ahead.len()))
+        };
         if secret.is_empty() || value.starts_with(&mark) {
             continue;
         }
-        shown.push_str(&after[..after.len() - value.len()]);
-        shown.push_str(&value[..secret.start]);
+        let value_start = text.len() - value.len();
+        shown.push_str(&text[at..value_start + secret.start]);
         shown.push_str(&mark);
-        rest = &value[secret.end..];
+        at = value_start + secret.end;
     }
-    shown.push_str(rest);
+    shown.push_str(&text[at..]);
     shown
 }
 
-fn secret_in(value: &str, quote_of_name: &str) -> Range<usize> {
-    let up_to = |ends: &[char]| 0..value.find(ends).unwrap_or(value.len());
+fn secret_member(value: &str, is_escaped: bool, indent: usize) -> Range<usize> {
     let slashes = value.len() - value.trim_start_matches('\\').len();
-    match value[slashes..].chars().next() {
+    let (secret, after) = match value[slashes..].chars().next() {
         Some(quote @ ('"' | '\'' | '`')) => {
             let start = slashes + 1;
-            start..closing_quote(value, start, quote, slashes)
+            let end = closing_quote(value, start, quote, slashes);
+            (start..end, value.len().min(end + slashes + 1))
         }
-        Some('[' | '{') if quote_of_name.contains('\\') => 0..value.len(),
-        Some('[' | '{') => 0..end_of_group(value),
-        _ if quote_of_name.is_empty() => up_to(&['\n', '\r']),
-        _ => up_to(&[',', '}', ']', '\n', '\r']),
+        Some('[' | '{') if is_escaped => (0..value.len(), value.len()),
+        Some('[' | '{') => {
+            let end = end_of_group(value);
+            (0..end, end)
+        }
+        _ => {
+            let end = value
+                .find([',', '}', ']', '\n', '\r'])
+                .unwrap_or(value.len());
+            if !is_scalar(value[..end].trim_end()) {
+                return 0..end_of_lines(value, 0, indent);
+            }
+            (0..end, end)
+        }
+    };
+    if ends_a_member(&value[after..]) {
+        secret
+    } else {
+        secret.start..end_of_lines(value, after, indent)
+    }
+}
+
+fn is_scalar(value: &str) -> bool {
+    matches!(value, "true" | "false" | "null" | "undefined") || value.parse::<f64>().is_ok()
+}
+
+fn ends_a_member(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t']);
+    rest.is_empty() || rest.starts_with([',', '}', ']', ')', '\n', '\r']) || rest.starts_with("\\n")
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+fn indent_at(text: &str, at: usize) -> usize {
+    let line = text[..at].rfind(['\n', '\r']).map_or(0, |end| end + 1);
+    indent_of(&text[line..])
+}
+
+fn end_of_lines(text: &str, from: usize, indent: usize) -> usize {
+    let line_end = |start: usize| {
+        text[start..]
+            .find(['\n', '\r'])
+            .map_or(text.len(), |length| start + length)
+    };
+    let mut end = line_end(from);
+    loop {
+        let rest = &text[end..];
+        let line = rest.strip_prefix('\r').unwrap_or(rest);
+        let line = line.strip_prefix('\n').unwrap_or(line);
+        let depth = indent_of(line);
+        let content = &line[depth..];
+        let is_stack_frame = content.starts_with("at ");
+        if depth <= indent || content.is_empty() || is_stack_frame {
+            return end;
+        }
+        end = line_end(text.len() - content.len());
     }
 }
 
@@ -138,22 +231,35 @@ fn end_of_group(value: &str) -> usize {
     value.len()
 }
 
-fn with_shown_urls(text: &str) -> String {
+fn scheme_start(word: &str) -> Option<usize> {
+    let in_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    word.match_indices(':').find_map(|(colon, _)| {
+        let (before, after) = (&word[..colon], &word[colon + 1..]);
+        let slashes = after.len() - after.trim_start_matches(['/', '\\']).len();
+        let run = &before[before.trim_end_matches(in_scheme).len()..];
+        let scheme = run.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+        (slashes >= 2 && !scheme.is_empty()).then_some(colon - scheme.len())
+    })
+}
+
+fn with_shown_urls(text: &str, is_cut: bool) -> String {
     let ends_an_address = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
     let mut shown = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = ["http://", "https://", "ws://", "wss://"]
-        .iter()
-        .filter_map(|scheme| rest.find(scheme))
-        .min()
-    {
-        let (before, address) = rest.split_at(start);
-        let end = address.find(ends_an_address).unwrap_or(address.len());
+    for word in text.split_inclusive(ends_an_address) {
+        let (word, after) = word.split_at(word.find(ends_an_address).unwrap_or(word.len()));
+        let start = scheme_start(word)
+            .or_else(|| word.contains(['?', '#']).then_some(0))
+            .unwrap_or(word.len());
+        let (before, address) = word.split_at(start);
         shown.push_str(before);
-        shown.push_str(&redact::url(&address[..end]));
-        rest = &address[end..];
+        let authority = authority(address);
+        if is_cut && after.is_empty() && authority.end == address.len() {
+            shown.push_str(&address[..authority.start]);
+        } else {
+            shown.push_str(&redact::url(address));
+        }
+        shown.push_str(after);
     }
-    shown.push_str(rest);
     shown
 }
 
@@ -915,6 +1021,86 @@ mod tests {
         let parts = json!([{"type": "string", "value": "Authorization:"}, {"type": "string", "value": "Bearer dummy"}]);
         let entry = log(&mut recorder, "log", parts);
         assert_eq!(entry.text, "Authorization: [非表示]");
+    }
+
+    #[test]
+    fn a_secret_is_hidden_as_far_as_its_value_reaches() {
+        for (raw, shown) in [
+            (
+                "{\"Authorization\":\n  \"Bearer dummy\", \"Accept\":\r\n\t\"*/*\"}",
+                "{\"Authorization\":\n  \"[非表示]\", \"Accept\":\r\n\t\"*/*\"}",
+            ),
+            (
+                "{\n  authorization:\n    'Bearer dummy' +\n    'dummy',\n  accept: '*/*'\n}",
+                "{\n  authorization:\n    '[非表示]\n  accept: '*/*'\n}",
+            ),
+            (
+                "Cookie: 'one'; id=dummy\nHost: h",
+                "Cookie: [非表示]\nHost: h",
+            ),
+            (
+                "Cookie: \"one\", id=dummy\nHost: h",
+                "Cookie: [非表示]\nHost: h",
+            ),
+            (
+                "GET {id}\nCookie: [a] id=dummy\r\n\tid2=dummy\r\nHost: h",
+                "GET {id}\nCookie: [非表示]\r\nHost: h",
+            ),
+            (r#"{"Cookie": "one"; id=dummy}"#, r#"{"Cookie": "[非表示]"#),
+            (r#"{"cookie": a=1, id=dummy}"#, r#"{"cookie": [非表示]"#),
+            (
+                r#"body: "{\"token\":\n \"a, dummy\"}""#,
+                r#"body: "{\"token\":[非表示]"#,
+            ),
+            ("{token: null, page: 2}", "{token: [非表示], page: 2}"),
+            (
+                "Error: bad token: dummy\n    at load (http://h/a.js:1:2)",
+                "Error: bad token: [非表示]\n    at load (http://h/a.js:1:2)",
+            ),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+        }
+    }
+
+    #[test]
+    fn an_address_in_a_text_loses_its_secrets_in_every_spelling() {
+        for (raw, shown) in [
+            (
+                "to HTTPS://u:dummy@h.test/?token=dummy now",
+                "to HTTPS://h.test/?token=[非表示] now",
+            ),
+            ("(Wss://h/s?api_key=dummy)", "(Wss://h/s?api_key=[非表示]"),
+            (
+                r#"{"next":"https:\/\/u:dummy@h\/?token=dummy","n":1}"#,
+                r#"{"next":"https:\/\/h\/?token=[非表示]","n":1}"#,
+            ),
+            (
+                "GET /api?access_token=dummy&page=2 500",
+                "GET /api?access_token=[非表示]&page=2 500",
+            ),
+            (
+                "what? a#b 1:2 C:\\\\dir\\\\x",
+                "what? a#b 1:2 C:\\\\dir\\\\x",
+            ),
+        ] {
+            assert_eq!(shown_text(raw), shown);
+        }
+    }
+
+    #[test]
+    fn a_user_info_longer_than_what_is_read_is_not_shown() {
+        let long = "x".repeat(READ_AHEAD * MAX_TEXT_CHARS);
+        assert_eq!(
+            shown_text(&format!("at https://dummy:{long}@h.test/")),
+            "at https://"
+        );
+        assert_eq!(
+            shown_url(&format!("https://dummy:{long}@h.test/a?token=dummy")),
+            "https://h.test/a?token=[非表示]"
+        );
+        let shown = shown_url(&format!("https://h.test/{long}"));
+        assert_eq!(shown.chars().count(), MAX_URL_CHARS);
+        assert!(shown.starts_with("https://h.test/x") && shown.ends_with(CUT));
     }
 
     #[test]

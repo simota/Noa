@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use noa_gpui_core::style::{AlignItems, FlexDirection, FlexWrap, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, NumberInput, SegmentMode, SegmentedControl,
@@ -17,6 +19,7 @@ use crate::chrome::text::Text;
 const ADDRESS_MIN_WIDTH: f32 = 180.0;
 const FIELD_MAX_WIDTH: f32 = 4_000.0;
 const SIDE_FIELD_WIDTH: f32 = 84.0;
+const SHORTEST_SIDE: f64 = 200.0;
 const GAP: f32 = 8.0;
 const PRESETS: [(&str, Viewport); 3] = [
     ("モバイル", Viewport::MOBILE),
@@ -73,9 +76,38 @@ fn preset_of(viewport: Viewport) -> Option<usize> {
     PRESETS.iter().position(|(_, preset)| *preset == viewport)
 }
 
-struct CustomSize {
-    replaces: Viewport,
-    asked: Viewport,
+struct Side {
+    field: WidgetId,
+    of: fn(Viewport) -> u32,
+    settled: f64,
+    is_behind: bool,
+}
+
+impl Side {
+    fn can_follow(&self, tree: &UiTree) -> bool {
+        self.is_behind
+            && tree
+                .get::<NumberInput>(self.field)
+                .is_some_and(|input| !input.is_editing() && input.value() == self.settled)
+    }
+
+    fn follow(&mut self, tree: &mut UiTree, viewport: Viewport) {
+        self.is_behind = false;
+        tree.update::<NumberInput, _>(self.field, |input, cx| {
+            input.set_value(cx, (self.of)(viewport).into());
+            self.settled = input.value();
+        });
+    }
+
+    fn wanted(&self, tree: &UiTree, viewport: Viewport) -> Option<u32> {
+        let value = tree.get::<NumberInput>(self.field)?.value();
+        let is_unchanged = value == self.settled;
+        Some(if self.is_behind && is_unchanged {
+            (self.of)(viewport)
+        } else {
+            value as u32
+        })
+    }
 }
 
 pub(crate) struct Toolbar {
@@ -86,21 +118,28 @@ pub(crate) struct Toolbar {
     annotate: WidgetId,
     viewports: WidgetId,
     sides: WidgetId,
-    width: WidgetId,
-    height: WidgetId,
+    width: Side,
+    height: Side,
     shown_url: String,
     edited: bool,
     shown_viewport: Option<Viewport>,
-    custom: Option<CustomSize>,
+    is_custom: bool,
+    asked: Vec<Viewport>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Toolbar {
-    fn is_custom(&self, viewport: Viewport) -> bool {
-        preset_of(viewport).is_none()
-            || self
-                .custom
-                .as_ref()
-                .is_some_and(|size| viewport == size.asked || viewport == size.replaces)
+    fn leave_custom(&mut self) {
+        self.is_custom = false;
+        self.asked.clear();
+    }
+
+    fn is_an_answer(&mut self, viewport: Viewport) -> bool {
+        let answered = self.asked.iter().rposition(|asked| *asked == viewport);
+        if let Some(last) = answered {
+            self.asked.drain(..=last);
+        }
+        answered.is_some()
     }
 
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
@@ -116,12 +155,15 @@ impl Toolbar {
     }
 
     fn follow_viewport(&mut self, tree: &mut UiTree, viewport: Viewport) {
-        match &mut self.custom {
-            Some(size) if size.asked == viewport => size.replaces = viewport,
-            Some(size) if size.replaces != viewport => self.custom = None,
-            _ => {}
+        if self.shown_viewport != Some(viewport) {
+            self.shown_viewport = Some(viewport);
+            if !self.is_an_answer(viewport) {
+                self.leave_custom();
+                self.width.is_behind = true;
+                self.height.is_behind = true;
+            }
         }
-        let custom = self.is_custom(viewport);
+        let custom = self.is_custom || preset_of(viewport).is_none();
         let segment = match preset_of(viewport) {
             Some(preset) if !custom => preset,
             _ => CUSTOM_SEGMENT,
@@ -130,33 +172,39 @@ impl Toolbar {
             choice.set_selected(cx, &[segment]);
         });
         tree.set_hidden(self.sides, !custom);
-        if self.shown_viewport != Some(viewport) {
-            self.shown_viewport = Some(viewport);
-            for (field, side) in [(self.width, viewport.width), (self.height, viewport.height)] {
-                tree.update::<NumberInput, _>(field, |input, cx| {
-                    if !input.is_editing() {
-                        input.set_value(cx, side.into());
-                    }
-                });
+    }
+
+    fn wanted_size(&self, tree: &UiTree, state: &UiState) -> Option<(u32, u32)> {
+        let viewport = state.view.as_ref()?.viewport;
+        let side = |side: &Side| side.wanted(tree, viewport);
+        Some((side(&self.width)?, side(&self.height)?))
+    }
+
+    fn side_in(&mut self, field: WidgetId) -> Option<&mut Side> {
+        [&mut self.width, &mut self.height]
+            .into_iter()
+            .find(|side| side.field == field)
+    }
+
+    fn follow_sides(&mut self, tree: &mut UiTree) {
+        let Some(viewport) = self.shown_viewport else {
+            return;
+        };
+        for side in [&mut self.width, &mut self.height] {
+            if side.can_follow(tree) {
+                side.follow(tree, viewport);
             }
         }
     }
 
-    fn typed_size(&self, tree: &UiTree) -> Option<(u32, u32)> {
-        let side = |field| tree.get::<NumberInput>(field).map(|i| i.value() as u32);
-        Some((side(self.width)?, side(self.height)?))
-    }
-
     fn ask_custom(&mut self, tree: &UiTree, state: &UiState) -> Vec<Action> {
-        let (Some(view), Some((width, height))) = (&state.view, self.typed_size(tree)) else {
+        let Some((width, height)) = self.wanted_size(tree, state) else {
             return Vec::new();
         };
         match Viewport::custom(width, height) {
             Ok(asked) => {
-                self.custom = Some(CustomSize {
-                    replaces: view.viewport,
-                    asked,
-                });
+                self.is_custom = true;
+                self.asked.push(asked);
                 vec![Action::Request(Request::SetViewport { viewport: asked })]
             }
             Err(error) => vec![Action::Notice(error.message)],
@@ -166,7 +214,7 @@ impl Toolbar {
     fn choose_viewport(&mut self, segment: usize, tree: &UiTree, state: &UiState) -> Vec<Action> {
         match PRESETS.get(segment) {
             Some(&(_, viewport)) => {
-                self.custom = None;
+                self.leave_custom();
                 vec![Action::Request(Request::SetViewport { viewport })]
             }
             None => self.ask_custom(tree, state),
@@ -247,7 +295,7 @@ pub(super) fn full_width_field(
 }
 
 impl Panel for Toolbar {
-    fn build(tree: &mut UiTree, parent: WidgetId, _state: &UiState) -> Self {
+    fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
         let bar = tree.insert(
             Some(parent),
             Container::new(Style {
@@ -303,19 +351,24 @@ impl Panel for Toolbar {
         );
         tree.set_accessible_label(viewports, "画面サイズ");
         let sides = tree.insert(Some(sizes), group());
-        let side = |tree: &mut UiTree, longest: f64, label: &str| {
+        let side = |tree: &mut UiTree, longest: f64, label: &str, of| {
             let field = tree.insert(
                 Some(sides),
-                NumberInput::new(200.0, longest, 200.0)
+                NumberInput::new(SHORTEST_SIDE, longest, SHORTEST_SIDE)
                     .width(SIDE_FIELD_WIDTH)
                     .scrubbable(false),
             );
             tree.set_accessible_label(field, label);
-            field
+            Side {
+                field,
+                of,
+                settled: SHORTEST_SIDE,
+                is_behind: false,
+            }
         };
-        let width = side(tree, 3840.0, "幅");
+        let width = side(tree, 3840.0, "幅", |viewport| viewport.width);
         tree.insert(Some(sides), Text::Note.label("×"));
-        let height = side(tree, 2160.0, "高さ");
+        let height = side(tree, 2160.0, "高さ", |viewport| viewport.height);
         tree.set_hidden(sides, true);
 
         tree.add_shortcut(Shortcut::command('l'), address);
@@ -335,7 +388,9 @@ impl Panel for Toolbar {
             shown_url: String::new(),
             edited: false,
             shown_viewport: None,
-            custom: None,
+            is_custom: false,
+            asked: Vec::new(),
+            wake: state.wake.clone(),
         }
     }
 
@@ -361,6 +416,7 @@ impl Panel for Toolbar {
             self.follow_url(tree, &view.url);
             self.follow_viewport(tree, view.viewport);
         }
+        self.follow_sides(tree);
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -379,9 +435,11 @@ impl Panel for Toolbar {
         {
             return self.choose_viewport(*segment, tree, state);
         }
-        if message.downcast_ref::<ValueChanged>().is_some()
-            && [self.width, self.height].contains(&source)
+        if let Some(ValueChanged(value)) = message.downcast_ref()
+            && let Some(side) = self.side_in(source)
         {
+            side.settled = *value;
+            side.is_behind = false;
             return self.ask_custom(tree, state);
         }
         if message.downcast_ref::<ShortcutPressed>().is_some() {
@@ -401,11 +459,18 @@ impl Panel for Toolbar {
         }
         Vec::new()
     }
+
+    fn placed(&mut self, tree: &UiTree) {
+        if self.width.can_follow(tree) || self.height.can_follow(tree) {
+            (self.wake)();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use noa_gpui_core::widgets::Container;
     use noa_gpui_core::{Event, Key, Modifiers, PointerButton};
@@ -421,12 +486,15 @@ mod tests {
         text: TextStore,
         toolbar: Toolbar,
         state: UiState,
+        woken: Arc<AtomicBool>,
     }
 
     impl Bench {
         fn new() -> Self {
             let mut tree = UiTree::new();
             let root = tree.insert(None, Container::column());
+            let woken = Arc::new(AtomicBool::new(false));
+            let wake = woken.clone();
             let state = UiState {
                 view: Some(view()),
                 lost: None,
@@ -438,7 +506,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
-                wake: Arc::new(|| {}),
+                wake: Arc::new(move || wake.store(true, Ordering::Relaxed)),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);
             let mut bench = Self {
@@ -446,15 +514,33 @@ mod tests {
                 text: TextStore::new(Default::default()),
                 toolbar,
                 state,
+                woken,
             };
+            bench.sync();
             bench.settle();
             bench
         }
 
-        fn settle(&mut self) {
+        fn custom(width: u32, height: u32) -> Self {
+            let mut bench = Self::new();
+            bench.change(|view| view.viewport = size(width, height));
+            bench
+        }
+
+        fn sync(&mut self) {
             self.toolbar
                 .sync(&mut self.tree, &mut self.text, &self.state);
+        }
+
+        fn settle(&mut self) {
             self.tree.prepare(WINDOW, &mut self.text);
+            self.toolbar.placed(&self.tree);
+            if self.woken.swap(false, Ordering::Relaxed) {
+                self.sync();
+                self.tree.prepare(WINDOW, &mut self.text);
+                self.toolbar.placed(&self.tree);
+                assert!(!self.woken.load(Ordering::Relaxed));
+            }
         }
 
         fn view(&mut self) -> &mut SessionView {
@@ -463,6 +549,7 @@ mod tests {
 
         fn change(&mut self, change: impl FnOnce(&mut SessionView)) {
             change(self.view());
+            self.sync();
             self.settle();
         }
 
@@ -471,6 +558,7 @@ mod tests {
             let mut actions = Vec::new();
             for message in self.tree.take_messages() {
                 actions.extend(self.toolbar.handle(&message, &mut self.tree, &self.state));
+                self.sync();
             }
             self.settle();
             actions
@@ -489,6 +577,33 @@ mod tests {
             let mut actions = self.send(Event::PointerDown { pos, button });
             actions.extend(self.send(Event::PointerUp { pos, button }));
             actions
+        }
+
+        fn step_up(&mut self, side: WidgetId) -> Vec<Action> {
+            let rect = self.tree.window_rect(side).unwrap();
+            self.click_at(Point::new(rect.right() - 10.0, rect.y + rect.height / 4.0))
+        }
+
+        fn write(&mut self, side: WidgetId, text: &str) {
+            self.click(side);
+            self.send(Event::KeyDown {
+                key: Key::Char('a'),
+                modifiers: Modifiers {
+                    meta: true,
+                    command: true,
+                    ..Modifiers::on_apple()
+                },
+            });
+            assert_eq!(self.send(Event::Text(text.into())), []);
+        }
+
+        fn sides(&self) -> [WidgetId; 2] {
+            [self.toolbar.width.field, self.toolbar.height.field]
+        }
+
+        fn shown_size(&self) -> [&str; 2] {
+            self.sides()
+                .map(|side| self.tree.get::<NumberInput>(side).unwrap().text())
         }
 
         fn choose(&mut self, segment: usize) -> Vec<Action> {
@@ -576,6 +691,14 @@ mod tests {
             url: url.into(),
             viewport: None,
         })]
+    }
+
+    fn size(width: u32, height: u32) -> Viewport {
+        Viewport::custom(width, height).unwrap()
+    }
+
+    fn digits(viewport: Viewport) -> [String; 2] {
+        [viewport.width, viewport.height].map(|side| side.to_string())
     }
 
     fn resize(viewport: Viewport) -> Vec<Action> {
@@ -682,31 +805,104 @@ mod tests {
     #[test]
     fn a_custom_size_is_typed_into_two_fields() {
         let mut bench = Bench::new();
-        let size = |width, height| Viewport::custom(width, height).unwrap();
         assert_eq!(bench.choose(CUSTOM_SEGMENT), resize(size(1280, 800)));
         assert_eq!(bench.segment(), CUSTOM_SEGMENT);
         assert!(!bench.tree.is_hidden(bench.toolbar.sides));
 
-        let width = bench.toolbar.width;
-        bench.tree.set_focus(Some(width));
-        bench.settle();
-        bench.send(Event::KeyDown {
-            key: Key::Char('a'),
-            modifiers: Modifiers {
-                meta: true,
-                command: true,
-                ..Modifiers::on_apple()
-            },
-        });
-        bench.send(Event::Text("600".into()));
+        let [width, _] = bench.sides();
+        bench.write(width, "600");
         assert_eq!(bench.press(Key::Enter), resize(size(600, 800)));
         bench.change(|view| view.viewport = size(600, 800));
         assert_eq!(bench.segment(), CUSTOM_SEGMENT);
-        assert_eq!(bench.toolbar.typed_size(&bench.tree), Some((600, 800)));
+        assert_eq!(bench.shown_size(), ["600", "800"]);
 
         bench.change(|view| view.viewport = Viewport::TABLET);
         assert_eq!(bench.segment(), 1);
         assert!(bench.tree.is_hidden(bench.toolbar.sides));
+    }
+
+    #[test]
+    fn a_side_that_was_not_changed_follows_another_window_once_it_is_left() {
+        let ways_to_leave: [fn(&mut Bench, WidgetId) -> Vec<Action>; 3] = [
+            |bench, other| bench.click(other),
+            |bench, _| bench.press(Key::Tab),
+            |bench, _| bench.click(bench.toolbar.address),
+        ];
+        for (left, elsewhere, asked) in [
+            (0, size(900, 800), size(900, 801)),
+            (1, size(600, 900), size(601, 900)),
+        ] {
+            for leave in ways_to_leave {
+                let mut bench = Bench::custom(600, 800);
+                let (side, other) = (bench.sides()[left], bench.sides()[1 - left]);
+                bench.click(side);
+                bench.change(|view| view.viewport = elsewhere);
+                assert_eq!(bench.shown_size(), ["600", "800"]);
+                assert_eq!(leave(&mut bench, other), []);
+                assert_eq!(bench.shown_size(), digits(elsewhere));
+                bench.click(other);
+                assert_eq!(bench.press(Key::ArrowUp), resize(asked));
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_of_one_side_keeps_the_other_as_another_window_set_it() {
+        for (left, elsewhere, asked) in [
+            (0, size(900, 800), size(900, 801)),
+            (1, size(600, 900), size(601, 900)),
+        ] {
+            let mut bench = Bench::custom(600, 800);
+            let (side, other) = (bench.sides()[left], bench.sides()[1 - left]);
+            bench.click(side);
+            bench.change(|view| view.viewport = elsewhere);
+            assert_eq!(bench.step_up(other), resize(asked));
+            assert_eq!(bench.shown_size(), digits(asked));
+        }
+    }
+
+    #[test]
+    fn a_side_that_was_typed_is_sent_although_another_window_set_it() {
+        for leave_by_a_step in [false, true] {
+            let mut bench = Bench::custom(600, 800);
+            let [width, height] = bench.sides();
+            bench.write(width, "700");
+            bench.change(|view| view.viewport = size(900, 800));
+            let (actions, asked) = if leave_by_a_step {
+                (bench.step_up(height), size(700, 801))
+            } else {
+                (bench.click(height), size(700, 800))
+            };
+            assert_eq!(actions.last(), resize(asked).last());
+            assert_eq!(bench.shown_size()[0], "700");
+            bench.change(|view| view.viewport = asked);
+            assert_eq!(
+                bench.press(Key::ArrowUp),
+                resize(size(700, asked.height + 1))
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_to_an_earlier_step_does_not_undo_the_later_ones() {
+        let mut bench = Bench::custom(600, 800);
+        let [width, height] = bench.sides();
+        bench.click(width);
+        for stepped in 601..=603 {
+            assert_eq!(bench.press(Key::ArrowUp), resize(size(stepped, 800)));
+        }
+        bench.change(|view| view.viewport = size(601, 800));
+        assert_eq!(bench.step_up(height), resize(size(603, 801)));
+        bench.change(|view| view.viewport = size(602, 800));
+        assert_eq!(bench.shown_size(), ["603", "801"]);
+        assert_eq!(bench.press(Key::ArrowUp), resize(size(603, 802)));
+        for answered in [size(603, 800), size(603, 801), size(603, 802)] {
+            bench.change(|view| view.viewport = answered);
+            assert_eq!(bench.shown_size(), ["603", "802"]);
+        }
+        bench.change(|view| view.viewport = size(900, 700));
+        bench.click(width);
+        assert_eq!(bench.shown_size(), ["900", "700"]);
     }
 
     #[test]
@@ -755,7 +951,7 @@ mod tests {
             toolbar.address,
             toolbar.annotate,
             toolbar.viewports,
-            toolbar.height,
+            bench.sides()[1],
         ] {
             let rect = bench.tree.window_rect(id).unwrap();
             assert!(rect.x >= 0.0 && rect.right() <= narrow.width, "{rect:?}");

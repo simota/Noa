@@ -889,12 +889,19 @@ impl Marks {
         let mut image = image.clone();
         let css = (meta.css_width, meta.css_height);
         let outlines = Outlines::on_a_picture(css, (image.width, image.height));
-        let overlay = Overlay {
+        let listed = Overlay {
             annotations: &self.annotations,
+            hover: None,
+            drag: None,
+        };
+        let in_front = Overlay {
+            annotations: &[],
             hover: self.hover.map(|rect| outlines.with_a_line_in_sight(rect)),
             drag: self.drag,
         };
-        draw(&mut image, meta.css_width, &overlay);
+        for overlay in [listed, in_front] {
+            draw(&mut image, meta.css_width, &overlay);
+        }
         Some(image)
     }
 }
@@ -2522,6 +2529,25 @@ mod tests {
         fn has_a_line_on_white(&self) -> bool {
             let shown = self.preview.picture().unwrap();
             shown != white(shown.width, shown.height)
+        }
+
+        fn has_its_outline_in_front(&self) -> bool {
+            let picture = self.preview.display.picture.as_ref().unwrap();
+            let bare = picture.image.as_ref().unwrap();
+            let outline = Marks {
+                annotations: Vec::new(),
+                ..self.preview.marks.clone()
+            };
+            let Some(alone) = outline.drawn_on(bare, &picture.meta) else {
+                return false;
+            };
+            let shown = self.preview.picture().unwrap();
+            let pixels = |image: &Rgba| image.pixels.as_chunks::<4>().0.to_vec();
+            let (bare, alone, shown) = (pixels(bare), pixels(&alone), pixels(&shown));
+            let of_the_line = |at: &usize| alone[*at] != bare[*at];
+            (0..bare.len())
+                .filter(of_the_line)
+                .all(|at| shown[at] == alone[at])
         }
 
         fn take_actions(&mut self) -> Vec<Action> {
@@ -5244,6 +5270,47 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_being_written_is_outlined_in_front_of_the_number_of_another() {
+        for left in [102.0, 122.0] {
+            let mut bench = Bench::annotating(1);
+            bench.show_white(2.0);
+            bench.list(1, 1, Mark::Region(BOX), "余白");
+            let (from, to) = (bench.at(left, 30.0), bench.at(left + 10.0, 42.0));
+            bench.press(from);
+            bench.move_to(to);
+            bench.wait(0.02);
+            assert!(bench.has_its_outline_in_front(), "{left}");
+            bench.release(to);
+            bench.write("間隔");
+            assert!(bench.has_its_outline_in_front(), "{left}");
+            let drawn = bench.preview.marks.drag.unwrap();
+            let sent = adds(bench.return_key());
+            assert_eq!(sent, [(1, MarkRequest::Region(drawn), "間隔".into())]);
+        }
+    }
+
+    #[test]
+    fn a_hovered_or_picked_element_is_outlined_in_front_of_the_number_of_another() {
+        let behind_the_number = CssRect {
+            x: 102.0,
+            y: 30.0,
+            width: 10.0,
+            height: 12.0,
+        };
+        let mut bench = Bench::annotating(1);
+        bench.show_white(2.0);
+        bench.list(1, 1, Mark::Region(BOX), "余白");
+        let pointer = bench.at(107.0, 36.0);
+        bench.rest(pointer);
+        bench.answer(behind_the_number);
+        assert_eq!(bench.preview.marks.hover, Some(behind_the_number));
+        assert!(bench.has_its_outline_in_front());
+        bench.click(pointer);
+        assert_eq!(bench.preview.marks.hover, Some(behind_the_number));
+        assert!(bench.has_its_outline_in_front());
+    }
+
+    #[test]
     fn a_page_placed_anew_leaves_the_mark_being_written_outlined_and_asks_nothing() {
         let mut bench = Bench::annotating(1);
         bench.click(bench.at(150.0, 60.0));
@@ -7124,6 +7191,9 @@ mod tests {
                 };
                 assert_eq!(rounded(marks.hover), rounded(expected.0), "{story}");
                 assert_eq!(rounded(marks.drag), rounded(expected.1), "{story}");
+                if !marks.annotations.is_empty() && expected != (None, None) {
+                    assert!(self.bench.has_its_outline_in_front(), "{story}");
+                }
             }
 
             fn check_what_was_added(&self, actions: Vec<Action>, before: &Marks, story: &Story) {

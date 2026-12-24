@@ -1839,6 +1839,7 @@ mod tests {
     use web_preview::frame::encode_png;
     use web_preview::model::{ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, Viewport};
 
+    use super::super::panel::Asked;
     use super::*;
 
     const WINDOW: Size = Size::new(900.0, 700.0);
@@ -2021,6 +2022,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
+                resized: Asked::Never,
                 wake,
             };
             let preview = Preview::build(&mut tree, root, &state);

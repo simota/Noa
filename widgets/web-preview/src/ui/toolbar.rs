@@ -488,6 +488,7 @@ mod tests {
     use noa_gpui_scene::{Point, Size};
     use web_preview::model::{Feedback, FrozenFrame};
 
+    use super::super::panel::Asked;
     use super::*;
 
     const WINDOW: Size = Size::new(900.0, 200.0);
@@ -517,6 +518,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
+                resized: Asked::Never,
                 wake: Arc::new(move || wake.store(true, Ordering::Relaxed)),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);

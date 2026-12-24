@@ -9613,6 +9613,12 @@ mod tests {
                 }
             }
 
+            fn place_in_the_text(window: &Window) -> (std::ops::Range<usize>, Option<String>) {
+                let context = window.screen.tree.ime_context(&window.text).unwrap();
+                let composed = context.composition.map(|range| context.text[range].into());
+                (context.selection, composed)
+            }
+
             #[test]
             fn the_place_in_a_side_stays_when_its_step_is_refused() {
                 let cases: [(&str, Act, Act, &str, Option<u32>); 12] = [
@@ -9734,8 +9740,10 @@ mod tests {
                         let mut window = stepped_up_from(text, label, 609);
                         let sent = window.sent_while(|window| {
                             before(window);
+                            let place = place_in_the_text(window);
                             window.receive(vec![is_refused(1)]);
                             assert_eq!(shown_in(window, label), kept, "{name}");
+                            assert_eq!(place_in_the_text(window), place, "{name}");
                             after(window);
                             leave_without_a_frame(window);
                             window.wait(1.0);

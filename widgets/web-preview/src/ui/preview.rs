@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use noa_gpui_core::style::{
@@ -52,30 +54,11 @@ struct WheelTurn {
     mods: Mods,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum PageInput {
-    Pressed {
-        pos: Point,
-        button: MouseButton,
-        count: u32,
-        mods: Mods,
-    },
-    Released {
-        pos: Point,
-        button: MouseButton,
-        mods: Mods,
-    },
-    Moved {
-        pos: Point,
-        mods: Mods,
-    },
-    Wheeled(Vec<WheelTurn>),
-    Typed(InputEvent),
-    Composed(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AreaNews {
+    Told,
     Rested,
-    Left,
-    CaptureLost,
-    FocusMoved,
+    HintChanged,
     FocusLeaves,
 }
 
@@ -245,81 +228,393 @@ fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Option<InputEvent> 
     })
 }
 
-#[derive(Default)]
-struct Begun {
-    moved: Option<(Point, Mods)>,
-    wheeled: Vec<WheelTurn>,
-    hover_is_due: bool,
-    pressed_at: Point,
-    pressed: Vec<PointerButton>,
-    pressed_earlier: Vec<PointerButton>,
-    outlasts_a_release: bool,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Period {
+    Input,
+    Marks(u64),
+    #[default]
+    Nothing,
 }
 
-impl Begun {
-    fn let_go(&mut self) {
-        let mut pressed_earlier = std::mem::take(&mut self.pressed_earlier);
-        pressed_earlier.append(&mut self.pressed);
+#[derive(Clone, Debug, PartialEq)]
+struct Marking {
+    frame: u64,
+    from: Point,
+    from_css: (f64, f64),
+    to_css: (f64, f64),
+    is_region: bool,
+}
+
+impl Marking {
+    fn follow(&mut self, pos: Point, map: PageMap) {
+        let moved = (pos.x - self.from.x).hypot(pos.y - self.from.y);
+        self.is_region |= moved > DRAG_THRESHOLD;
+        self.to_css = map.to_css_clamped(pos);
+    }
+}
+
+enum Right {
+    Page { count: u32 },
+    Mark(Marking),
+    Nothing,
+}
+
+struct Down {
+    button: MouseButton,
+    right: Right,
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    at: Point,
+    now: f64,
+    multi_click: (f64, f32),
+    counted: u32,
+    mods: Mods,
+}
+
+struct PagePress {
+    button: MouseButton,
+    seen: Seen,
+    count: u32,
+}
+
+impl PagePress {
+    fn is_continued_by(&self, button: MouseButton, seen: &Seen) -> bool {
+        let (longest_pause, distance) = seen.multi_click;
+        self.button == button
+            && self.seen.counted + 1 == seen.counted
+            && seen.now - self.seen.now <= longest_pause
+            && (seen.at.x - self.seen.at.x).abs() <= distance
+            && (seen.at.y - self.seen.at.y).abs() <= distance
+    }
+}
+
+struct PressUnderWay {
+    button: MouseButton,
+    seen: Seen,
+    before: Option<PagePress>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Page(InputEvent),
+    Dragged,
+    Picked(Marking),
+    Over(Option<(f64, f64)>),
+}
+
+#[derive(Default)]
+struct Pointer {
+    period: Period,
+    has_begun: bool,
+    map: Option<PageMap>,
+    goes_out_of_sight: bool,
+    down: Vec<Down>,
+    has_just_released: bool,
+    under_way: Option<PressUnderWay>,
+    last_press: Option<PagePress>,
+    last_css: (f64, f64),
+    caret: Point,
+    moved: Option<(Point, Mods)>,
+    wheeled: Vec<WheelTurn>,
+    over: Option<(f64, f64)>,
+    asked: Option<(f64, f64)>,
+    hover_is_due: bool,
+    composition: String,
+    told: Vec<Told>,
+}
+
+impl Pointer {
+    fn begin(&mut self, period: Period) {
+        let mut down = std::mem::take(&mut self.down);
+        for held in &mut down {
+            held.right = Right::Nothing;
+        }
         *self = Self {
-            pressed_earlier,
+            period,
+            has_begun: true,
+            map: self.map,
+            goes_out_of_sight: self.goes_out_of_sight,
+            down,
             ..Self::default()
         };
     }
 
-    fn release(&mut self, button: PointerButton) {
-        for pressed in [&mut self.pressed, &mut self.pressed_earlier] {
-            pressed.retain(|pressed| *pressed != button);
+    fn place(&mut self, map: Option<PageMap>) {
+        self.map = map;
+        self.goes_out_of_sight = false;
+        if map.is_none() {
+            self.moved = None;
+            self.wheeled.clear();
+            self.over = None;
         }
     }
 
-    fn has_a_button_down(&self) -> bool {
-        !(self.pressed.is_empty() && self.pressed_earlier.is_empty())
+    fn pressed(&mut self, button: MouseButton, seen: Seen) -> Vec<Told> {
+        let mut told = self.flush();
+        if let Some(Right::Page { count }) = self.let_go_of(button) {
+            told.push(self.release(button, count, seen.mods));
+        }
+        self.down.push(Down {
+            button,
+            right: Right::Nothing,
+        });
+        self.has_just_released = false;
+        self.under_way = Some(PressUnderWay {
+            button,
+            seen,
+            before: self.last_press.take(),
+        });
+        told
+    }
+
+    fn given(&mut self) -> Vec<Told> {
+        let Some(PressUnderWay {
+            button,
+            seen,
+            before,
+        }) = self.under_way.take()
+        else {
+            return Vec::new();
+        };
+        let Some(css) = self.map.and_then(|map| map.to_css(seen.at)) else {
+            return Vec::new();
+        };
+        let (right, told) = match self.period {
+            Period::Input => {
+                let count = before
+                    .filter(|before| before.is_continued_by(button, &seen))
+                    .map_or(1, |before| before.count + 1);
+                self.last_press = Some(PagePress {
+                    button,
+                    seen,
+                    count,
+                });
+                self.last_css = css;
+                let press = InputEvent::Press {
+                    x: css.0,
+                    y: css.1,
+                    button,
+                    count,
+                    mods: seen.mods,
+                };
+                (Right::Page { count }, Told::Page(press))
+            }
+            Period::Marks(frame) if button == MouseButton::Left => {
+                self.over = None;
+                let marking = Marking {
+                    frame,
+                    from: seen.at,
+                    from_css: css,
+                    to_css: css,
+                    is_region: false,
+                };
+                (Right::Mark(marking), Told::Dragged)
+            }
+            Period::Marks(_) | Period::Nothing => return Vec::new(),
+        };
+        if let Some(down) = self.down.last_mut() {
+            down.right = right;
+        }
+        vec![told]
+    }
+
+    fn released(&mut self, button: MouseButton, seen: Seen) -> Vec<Told> {
+        let mut told = self.flush();
+        self.has_just_released = true;
+        match self.let_go_of(button) {
+            Some(Right::Page { count }) => {
+                if let Some(map) = self.map {
+                    self.last_css = map.to_css_clamped(seen.at);
+                }
+                told.push(self.release(button, count, seen.mods));
+            }
+            Some(Right::Mark(mut marking)) => {
+                if let Some(map) = self.map {
+                    marking.follow(seen.at, map);
+                }
+                told.push(Told::Picked(marking));
+            }
+            Some(Right::Nothing) | None => {}
+        }
+        told
+    }
+
+    fn move_to(&mut self, at: Point, mods: Mods) -> bool {
+        let waits = self.period != Period::Nothing;
+        if waits {
+            self.moved = Some((at, mods));
+        }
+        waits
+    }
+
+    fn capture_lost(&mut self) -> (Vec<Told>, bool) {
+        if std::mem::take(&mut self.has_just_released) {
+            return (Vec::new(), !self.down.is_empty());
+        }
+        let goes_out_of_sight = std::mem::take(&mut self.goes_out_of_sight);
+        let mut told = self.flush();
+        let mut still_down = Vec::new();
+        for down in std::mem::take(&mut self.down) {
+            match down.right {
+                Right::Page { count } => {
+                    told.push(self.release(down.button, count, Mods::default()));
+                }
+                Right::Mark(_) => told.push(Told::Dragged),
+                Right::Nothing if goes_out_of_sight => still_down.push(down),
+                Right::Nothing => {}
+            }
+        }
+        self.down = still_down;
+        (told, !self.down.is_empty())
+    }
+
+    fn wheel(&mut self, turn: WheelTurn) -> bool {
+        let waits = self.period == Period::Input;
+        if waits {
+            self.wheeled.push(turn);
+        }
+        waits
+    }
+
+    fn flush(&mut self) -> Vec<Told> {
+        let moved = self.moved.take().and_then(|(at, mods)| self.go(at, mods));
+        let wheeled = std::mem::take(&mut self.wheeled);
+        let turned = self
+            .map
+            .and_then(|map| wheel_over_the_page(map, &wheeled))
+            .map(Told::Page);
+        moved.into_iter().chain(turned).collect()
+    }
+
+    fn left(&mut self) -> Vec<Told> {
+        let mut told = self.flush();
+        if self.over.take().is_some() {
+            told.push(Told::Over(None));
+        }
+        told
+    }
+
+    fn typed(&mut self, event: InputEvent) -> Vec<Told> {
+        let mut told = self.flush();
+        if self.period == Period::Input {
+            told.push(Told::Page(event));
+        }
+        told
+    }
+
+    fn compose(&mut self, text: &str) {
+        if self.period == Period::Input {
+            text.clone_into(&mut self.composition);
+        }
+    }
+
+    fn starts_to_hover(&mut self) -> bool {
+        matches!(self.period, Period::Marks(_)) && !std::mem::replace(&mut self.hover_is_due, true)
+    }
+
+    fn unasked_point(&self) -> Option<(f64, f64)> {
+        self.over.filter(|point| self.asked != Some(*point))
+    }
+
+    fn marking(&self) -> Option<&Marking> {
+        self.down.iter().find_map(|down| match &down.right {
+            Right::Mark(marking) => Some(marking),
+            Right::Page { .. } | Right::Nothing => None,
+        })
+    }
+
+    fn held(&self) -> Option<MouseButton> {
+        let is_of_the_page = |down: &&Down| matches!(down.right, Right::Page { .. });
+        self.down.iter().rfind(is_of_the_page).map(|d| d.button)
+    }
+
+    fn go(&mut self, at: Point, mods: Mods) -> Option<Told> {
+        let map = self.map?;
+        let hovered = map.to_css(at).filter(|_| self.down.is_empty());
+        match self.period {
+            Period::Input => {
+                let held = self.held();
+                let (x, y) = held.map(|_| map.to_css_clamped(at)).or(hovered)?;
+                self.last_css = (x, y);
+                Some(Told::Page(InputEvent::Move { x, y, held, mods }))
+            }
+            Period::Marks(_) => {
+                let was_over = std::mem::replace(&mut self.over, hovered).is_some();
+                let marking = self.down.iter_mut().find_map(|down| match &mut down.right {
+                    Right::Mark(marking) => Some(marking),
+                    Right::Page { .. } | Right::Nothing => None,
+                });
+                if let Some(marking) = marking {
+                    marking.follow(at, map);
+                    return Some(Told::Dragged);
+                }
+                (was_over || hovered.is_some()).then_some(Told::Over(hovered))
+            }
+            Period::Nothing => None,
+        }
+    }
+
+    fn let_go_of(&mut self, button: MouseButton) -> Option<Right> {
+        let at = self.down.iter().position(|down| down.button == button)?;
+        Some(self.down.remove(at).right)
+    }
+
+    fn release(&self, button: MouseButton, count: u32, mods: Mods) -> Told {
+        let (x, y) = self.last_css;
+        Told::Page(InputEvent::Release {
+            x,
+            y,
+            button,
+            count,
+            mods,
+        })
     }
 }
 
 #[derive(Default)]
 struct PageArea {
     annotating: bool,
-    takes: Takes,
-    turn: u64,
+    multi_click: (f64, f32),
     uploaded: Option<(ImageId, Rect)>,
-    begun: Begun,
+    pointer: Rc<RefCell<Pointer>>,
+}
+
+fn tell(cx: &mut EventCx, pointer: &mut Pointer, told: Vec<Told>) {
+    if !told.is_empty() {
+        pointer.told.extend(told);
+        cx.emit(AreaNews::Told);
+    }
 }
 
 impl PageArea {
-    fn serve(&mut self, display: &Display) -> bool {
-        self.annotating = display.annotating;
-        self.takes = display.takes;
-        let has_ended = self.turn != display.turn;
-        if has_ended {
-            self.turn = display.turn;
-            self.begun.let_go();
-        }
-        has_ended
-    }
-
-    fn flush(&mut self, cx: &mut EventCx) {
-        if let Some((pos, mods)) = self.begun.moved.take() {
-            cx.emit(PageInput::Moved { pos, mods });
-        }
-        if !self.begun.wheeled.is_empty() {
-            let turns = std::mem::take(&mut self.begun.wheeled);
-            cx.emit(PageInput::Wheeled(turns));
+    fn seen(&self, cx: &EventCx, at: Point) -> Seen {
+        Seen {
+            at,
+            now: cx.now(),
+            multi_click: self.multi_click,
+            counted: cx.click_count().into(),
+            mods: mods(cx.modifiers()),
         }
     }
 
-    fn key(&mut self, cx: &mut EventCx, key: Key, held: Modifiers) {
-        let input = match key_use(key, held) {
+    fn key(&self, cx: &mut EventCx, key: Key, held: Modifiers) {
+        let mut pointer = self.pointer.borrow_mut();
+        match key_use(key, held) {
             KeyUse::Window => return,
-            KeyUse::TextFollows => None,
-            KeyUse::LeavesPage => Some(PageInput::FocusLeaves),
-            KeyUse::Page(event) => Some(PageInput::Typed(event)),
-        };
-        cx.set_handled();
-        if let Some(input) = input {
-            self.flush(cx);
-            cx.emit(input);
+            KeyUse::TextFollows => {}
+            KeyUse::LeavesPage => {
+                let told = pointer.flush();
+                tell(cx, &mut pointer, told);
+                cx.emit(AreaNews::FocusLeaves);
+            }
+            KeyUse::Page(event) => {
+                let told = pointer.typed(event);
+                tell(cx, &mut pointer, told);
+            }
         }
+        cx.set_handled();
     }
 }
 
@@ -358,93 +653,91 @@ impl Widget for PageArea {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) {
         match event {
-            Event::PointerMove { .. }
-                if self.takes == Takes::Nothing || !self.begun.pressed_earlier.is_empty() =>
-            {
-                cx.set_handled();
-            }
             Event::PointerMove { pos } => {
-                self.begun.moved = Some((*pos, mods(cx.modifiers())));
-                cx.request_animation_frame();
-                if self.takes == Takes::Marks && !self.begun.hover_is_due {
-                    self.begun.hover_is_due = true;
-                    cx.request_timer(HOVER_INTERVAL);
+                let mut pointer = self.pointer.borrow_mut();
+                if pointer.move_to(*pos, mods(cx.modifiers())) {
+                    cx.request_animation_frame();
+                    if pointer.starts_to_hover() {
+                        cx.request_timer(HOVER_INTERVAL);
+                    }
                 }
                 cx.set_handled();
             }
             Event::PointerDown { pos, button } => {
-                self.flush(cx);
-                self.begun.release(*button);
-                self.begun.pressed.push(*button);
-                self.begun.pressed_at = cx.local(*pos);
+                let seen = self.seen(cx, *pos);
+                let mut pointer = self.pointer.borrow_mut();
+                let mut told = pointer.pressed(mouse_button(*button), seen);
+                let given = pointer.given();
+                if matches!(given[..], [Told::Page(_)]) {
+                    pointer.caret = cx.local(*pos);
+                }
+                told.extend(given);
+                tell(cx, &mut pointer, told);
                 cx.capture_pointer();
-                cx.emit(PageInput::Pressed {
-                    pos: *pos,
-                    button: mouse_button(*button),
-                    count: cx.click_count().into(),
-                    mods: mods(cx.modifiers()),
-                });
                 cx.set_handled();
             }
             Event::PointerUp { pos, button } => {
-                self.flush(cx);
-                self.begun.release(*button);
-                self.begun.outlasts_a_release = self.begun.has_a_button_down();
-                cx.emit(PageInput::Released {
-                    pos: *pos,
-                    button: mouse_button(*button),
-                    mods: mods(cx.modifiers()),
-                });
+                let seen = self.seen(cx, *pos);
+                let mut pointer = self.pointer.borrow_mut();
+                let told = pointer.released(mouse_button(*button), seen);
+                tell(cx, &mut pointer, told);
                 cx.set_handled();
             }
             Event::CaptureLost => {
-                if std::mem::take(&mut self.begun.outlasts_a_release) {
-                    cx.capture_pointer();
-                    return;
-                }
-                self.flush(cx);
-                self.begun.pressed.clear();
-                if !self.begun.pressed_earlier.is_empty() {
+                let mut pointer = self.pointer.borrow_mut();
+                let (told, captures_again) = pointer.capture_lost();
+                tell(cx, &mut pointer, told);
+                if captures_again {
                     cx.capture_pointer();
                 }
-                cx.emit(PageInput::CaptureLost);
             }
             Event::HoverChanged(false) => {
-                self.flush(cx);
-                cx.emit(PageInput::Left);
+                let mut pointer = self.pointer.borrow_mut();
+                let told = pointer.left();
+                tell(cx, &mut pointer, told);
             }
-            Event::Wheel { .. } if self.takes != Takes::Input => cx.set_handled(),
             Event::Wheel { pos, delta } => {
-                self.begun.wheeled.push(WheelTurn {
+                let turn = WheelTurn {
                     pos: *pos,
                     delta: *delta,
                     mods: mods(cx.modifiers()),
-                });
-                cx.request_animation_frame();
+                };
+                if self.pointer.borrow_mut().wheel(turn) {
+                    cx.request_animation_frame();
+                }
                 cx.set_handled();
             }
-            Event::AnimationFrame { .. } => self.flush(cx),
+            Event::AnimationFrame { .. } => {
+                let mut pointer = self.pointer.borrow_mut();
+                let told = pointer.flush();
+                tell(cx, &mut pointer, told);
+            }
             Event::Timer { .. } => {
-                self.begun.hover_is_due = false;
-                self.flush(cx);
-                cx.emit(PageInput::Rested);
+                let mut pointer = self.pointer.borrow_mut();
+                pointer.hover_is_due = false;
+                let told = pointer.flush();
+                tell(cx, &mut pointer, told);
+                cx.emit(AreaNews::Rested);
             }
             Event::KeyDown { key, modifiers } if !self.annotating => self.key(cx, *key, *modifiers),
             Event::Text(text) if !self.annotating => {
-                self.flush(cx);
-                cx.emit(PageInput::Composed(String::new()));
-                cx.emit(PageInput::Typed(typed(text, cx.modifiers())));
+                let mut pointer = self.pointer.borrow_mut();
+                pointer.compose("");
+                let told = pointer.typed(typed(text, cx.modifiers()));
+                tell(cx, &mut pointer, told);
+                cx.emit(AreaNews::HintChanged);
                 cx.set_handled();
             }
             Event::Composition { text, .. } if !self.annotating => {
-                cx.emit(PageInput::Composed(text.clone()));
+                self.pointer.borrow_mut().compose(text);
+                cx.emit(AreaNews::HintChanged);
                 cx.set_handled();
             }
             Event::FocusChanged(focused) => {
                 if !focused {
-                    cx.emit(PageInput::Composed(String::new()));
+                    self.pointer.borrow_mut().compose("");
                 }
-                cx.emit(PageInput::FocusMoved);
+                cx.emit(AreaNews::HintChanged);
             }
             _ => {}
         }
@@ -459,21 +752,14 @@ impl Widget for PageArea {
     }
 
     fn text_input_area(&self) -> Option<Rect> {
-        let Point { x, y } = self.begun.pressed_at;
-        (self.takes == Takes::Input).then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
+        let pointer = self.pointer.borrow();
+        let Point { x, y } = pointer.caret;
+        (pointer.period == Period::Input).then(|| Rect::new(x, y, 1.0, CARET_HEIGHT))
     }
 
     fn accessibility_role(&self) -> Option<accesskit::Role> {
         Some(accesskit::Role::WebView)
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Takes {
-    Input,
-    Marks,
-    #[default]
-    Nothing,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -563,36 +849,10 @@ impl Marks {
     }
 }
 
-struct Marking {
-    frame: u64,
-    from: Point,
-    from_css: (f64, f64),
-    to_css: (f64, f64),
-    is_region: bool,
-}
-
 struct Draft {
     frame: u64,
     mark: MarkRequest,
     outline: Option<CssRect>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Click {
-    at: f64,
-    counted: u32,
-    sent: u32,
-}
-
-#[derive(Default)]
-struct Touch {
-    composition: String,
-    last_click: Option<Click>,
-    held: Vec<(MouseButton, u32)>,
-    last_css: (f64, f64),
-    pointer: Option<(f64, f64)>,
-    asked: Option<(f64, f64)>,
-    marking: Option<Marking>,
 }
 
 #[derive(Default)]
@@ -601,27 +861,31 @@ struct Display {
     annotating: bool,
     undecoded: Option<Undecoded>,
     picture: Option<Picture>,
-    takes: Takes,
-    turn: u64,
-    touch: Touch,
+    pointer: Rc<RefCell<Pointer>>,
     draft: Option<Draft>,
-    map: Option<PageMap>,
 }
 
 impl Display {
     fn look(&mut self, state: &UiState) {
         self.page = Page::of(state);
-        self.annotating = state.mode == Mode::Annotate;
-        match self.page {
-            Page::Live => {}
+        let annotating = state.mode == Mode::Annotate;
+        let has_switched = std::mem::replace(&mut self.annotating, annotating) != annotating;
+        let has_ended = match self.page {
+            Page::Live => false,
             Page::Frozen => self.end_live(),
-            Page::Gone => {
-                self.end_live();
-                self.picture = None;
-                self.leave();
-            }
+            Page::Gone => self.drop_the_picture(),
+        };
+        self.decide(has_switched || has_ended);
+    }
+
+    fn drop_the_picture(&mut self) -> bool {
+        self.end_live();
+        let had_a_picture = self.picture.take().is_some();
+        if had_a_picture {
+            self.leave();
+            self.pointer.borrow_mut().goes_out_of_sight = true;
         }
-        self.decide();
+        had_a_picture
     }
 
     fn next_frame_is_of_a_new_connection(&self) -> bool {
@@ -629,14 +893,13 @@ impl Display {
     }
 
     fn arrive(&mut self, meta: &FrameMeta) {
-        if meta.frozen.is_some() || self.next_frame_is_of_a_new_connection() {
-            self.end_live();
-        }
+        let ends_live = meta.frozen.is_some() || self.next_frame_is_of_a_new_connection();
+        let has_ended = ends_live && self.end_live();
         self.undecoded = Some(Undecoded {
             seq: meta.seq,
             shows: Shows::of(meta),
         });
-        self.decide();
+        self.decide(has_ended);
     }
 
     fn adopt(&mut self, meta: FrameMeta, image: Rgba) {
@@ -653,61 +916,52 @@ impl Display {
             image: Some(image),
             shown: None,
         };
-        match &self.picture {
-            Some(last) if last.shows == shows => {
-                if !last.has_the_scale_of(&next) {
-                    self.let_go();
-                    self.map = None;
-                }
-            }
-            _ => self.leave(),
+        let last = self.picture.as_ref().filter(|last| last.shows == shows);
+        let is_another_scale = last.is_some_and(|last| !last.has_the_scale_of(&next));
+        let is_another_picture = last.is_none();
+        if is_another_picture {
+            self.leave();
+        }
+        if is_another_scale {
+            self.pointer.borrow_mut().map = None;
         }
         self.picture = Some(next);
-        self.decide();
+        self.decide(is_another_picture || is_another_scale);
     }
 
-    fn end_live(&mut self) {
+    fn end_live(&mut self) -> bool {
         if let Some(frame) = &mut self.undecoded {
             frame.shows = frame.shows.once_ended();
         }
-        if let Some(picture) = &mut self.picture
-            && picture.shows == Shows::Live
-        {
-            picture.shows = Shows::PastLive;
-            self.leave();
-        }
-    }
-
-    fn decide(&mut self) {
-        let shows = self.picture.as_ref().map(|picture| picture.shows);
-        let takes = match (shows, self.page) {
-            (Some(Shows::Live), Page::Live) if !self.annotating => Takes::Input,
-            (Some(Shows::Frozen(_)), Page::Frozen) if self.annotating => Takes::Marks,
-            _ => Takes::Nothing,
+        let live = self.picture.as_mut().filter(|p| p.shows == Shows::Live);
+        let Some(picture) = live else {
+            return false;
         };
-        if self.takes != takes {
-            self.takes = takes;
-            self.let_go();
+        picture.shows = Shows::PastLive;
+        self.leave();
+        true
+    }
+
+    fn decide(&mut self, has_ended: bool) {
+        let shows = self.picture.as_ref().map(|picture| picture.shows);
+        let period = match (shows, self.page) {
+            (Some(Shows::Live), Page::Live) if !self.annotating => Period::Input,
+            (Some(Shows::Frozen(id)), Page::Frozen) if self.annotating => Period::Marks(id),
+            _ => Period::Nothing,
+        };
+        let mut pointer = self.pointer.borrow_mut();
+        if has_ended || pointer.period != period {
+            pointer.begin(period);
         }
-    }
-
-    fn let_go(&mut self) {
-        self.touch = Touch::default();
-        self.turn += 1;
-    }
-
-    fn count_click(&mut self, at: f64, counted: u32, longest_pause: f64) -> u32 {
-        let goes_on = |last: &Click| last.counted + 1 == counted && at - last.at <= longest_pause;
-        let last = self.touch.last_click.filter(goes_on);
-        let sent = last.map_or(1, |last| last.sent + 1);
-        self.touch.last_click = Some(Click { at, counted, sent });
-        sent
     }
 
     fn leave(&mut self) {
-        self.let_go();
         self.draft = None;
-        self.map = None;
+        self.pointer.borrow_mut().map = None;
+    }
+
+    fn period(&self) -> Period {
+        self.pointer.borrow().period
     }
 
     fn frozen_frame(&self) -> Option<u64> {
@@ -929,7 +1183,8 @@ impl Preview {
     }
 
     pub fn show_uploaded(&mut self, tree: &mut UiTree, picture: ImageId) {
-        let (Some(map), Some(origin)) = (self.display.map, tree.window_origin(self.area)) else {
+        let map = self.display.pointer.borrow().map;
+        let (Some(map), Some(origin)) = (map, tree.window_origin(self.area)) else {
             return;
         };
         let page = map.rect().translate(-origin.x, -origin.y);
@@ -983,7 +1238,7 @@ impl Preview {
     }
 
     fn element_under(&self, state: &UiState, point: (f64, f64)) -> Option<CssRect> {
-        self.display.touch.asked?;
+        self.display.pointer.borrow().asked?;
         if self.outdated_element.is_some() || !self.page_is_the_picture(state) {
             return None;
         }
@@ -999,29 +1254,26 @@ impl Preview {
             self.marks = Marks::default();
             return;
         };
+        let pointer = self.display.pointer.borrow();
+        let (over, asked) = (pointer.over, pointer.asked);
+        let marking = pointer.marking().cloned();
+        drop(pointer);
         let picked = match &self.display.draft {
             Some(Draft {
                 mark: MarkRequest::Element(Target::Point { x, y }),
                 ..
-            }) if self.display.touch.asked == Some((*x, *y)) => self.element_under(state, (*x, *y)),
+            }) if asked == Some((*x, *y)) => self.element_under(state, (*x, *y)),
             _ => None,
         };
         if let (Some(draft), Some(rect)) = (&mut self.display.draft, picked) {
             draft.outline = Some(rect);
         }
         let annotating = state.mode == Mode::Annotate;
-        let hovered = self
-            .display
-            .touch
-            .pointer
-            .filter(|_| annotating && self.display.touch.marking.is_none())
+        let hovered = over
+            .filter(|_| annotating)
             .and_then(|point| self.element_under(state, point));
         let draft = self.display.draft.as_ref().filter(|_| annotating);
-        let dragged = self
-            .display
-            .touch
-            .marking
-            .as_ref()
+        let dragged = marking
             .filter(|marking| annotating && marking.is_region)
             .map(|marking| between(marking.from_css, marking.to_css));
         self.marks = Marks {
@@ -1087,182 +1339,35 @@ impl Preview {
         )
     }
 
-    fn page_input(
-        &mut self,
-        page_input: &PageInput,
-        tree: &mut UiTree,
-        state: &UiState,
-    ) -> Vec<Action> {
-        match page_input {
-            PageInput::FocusMoved => Vec::new(),
-            PageInput::FocusLeaves => {
+    fn follow(&mut self, told: Told, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        match told {
+            Told::Page(event) => vec![input(event)],
+            Told::Picked(marking) => self.pick(&marking, tree, state),
+            Told::Dragged | Told::Over(_) => Vec::new(),
+        }
+    }
+
+    fn hear(&mut self, news: AreaNews, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        match news {
+            AreaNews::Told => {
+                let told = std::mem::take(&mut self.display.pointer.borrow_mut().told);
+                let follow = |told| self.follow(told, tree, state);
+                told.into_iter().flat_map(follow).collect()
+            }
+            AreaNews::Rested => self.ask_about_the_hovered_point(state),
+            AreaNews::HintChanged => Vec::new(),
+            AreaNews::FocusLeaves => {
                 tree.focus_next(false);
                 Vec::new()
             }
-            _ => match self.display.takes {
-                Takes::Input => self.forward(page_input, tree),
-                Takes::Marks => self.mark(page_input, tree, state),
-                Takes::Nothing => Vec::new(),
-            },
         }
     }
 
-    fn forward(&mut self, page_input: &PageInput, tree: &UiTree) -> Vec<Action> {
-        let map = self.display.map;
-        match page_input {
-            PageInput::Pressed {
-                pos,
-                button,
-                count,
-                mods,
-            } => {
-                let Some((x, y)) = map.and_then(|map| map.to_css(*pos)) else {
-                    return Vec::new();
-                };
-                let (longest_pause, _) = tree.multi_click();
-                let count = self.display.count_click(tree.now(), *count, longest_pause);
-                self.display.touch.last_css = (x, y);
-                self.display.touch.held.push((*button, count));
-                vec![input(InputEvent::Press {
-                    x,
-                    y,
-                    button: *button,
-                    count,
-                    mods: *mods,
-                })]
-            }
-            PageInput::Moved { pos, mods } => {
-                let held = self.display.touch.held.last().map(|(button, _)| *button);
-                let at = map.and_then(|map| match held {
-                    Some(_) => Some(map.to_css_clamped(*pos)),
-                    None => map.to_css(*pos),
-                });
-                let Some((x, y)) = at else {
-                    return Vec::new();
-                };
-                self.display.touch.last_css = (x, y);
-                vec![input(InputEvent::Move {
-                    x,
-                    y,
-                    held,
-                    mods: *mods,
-                })]
-            }
-            PageInput::Released { pos, button, mods } => {
-                let Some(at) = self
-                    .display
-                    .touch
-                    .held
-                    .iter()
-                    .position(|(held, _)| held == button)
-                else {
-                    self.display.touch.last_click = None;
-                    return Vec::new();
-                };
-                if let Some(map) = map {
-                    self.display.touch.last_css = map.to_css_clamped(*pos);
-                }
-                let (button, count) = self.display.touch.held.remove(at);
-                vec![self.release(button, count, *mods)]
-            }
-            PageInput::CaptureLost => self.release_all(Mods::default()),
-            PageInput::Wheeled(turns) => map
-                .and_then(|map| wheel_over_the_page(map, turns))
-                .map(input)
-                .into_iter()
-                .collect(),
-            PageInput::Typed(event) => vec![input(event.clone())],
-            PageInput::Composed(text) => {
-                self.display.touch.composition.clone_from(text);
-                Vec::new()
-            }
-            PageInput::Rested
-            | PageInput::Left
-            | PageInput::FocusMoved
-            | PageInput::FocusLeaves => Vec::new(),
-        }
-    }
-
-    fn release(&self, button: MouseButton, count: u32, mods: Mods) -> Action {
-        let (x, y) = self.display.touch.last_css;
-        input(InputEvent::Release {
-            x,
-            y,
-            button,
-            count,
-            mods,
-        })
-    }
-
-    fn release_all(&mut self, mods: Mods) -> Vec<Action> {
-        std::mem::take(&mut self.display.touch.held)
-            .into_iter()
-            .map(|(button, count)| self.release(button, count, mods))
-            .collect()
-    }
-
-    fn mark(&mut self, page_input: &PageInput, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
-        let (Some(map), Some(frame)) = (self.display.map, self.display.frozen_frame()) else {
-            return Vec::new();
-        };
-        match page_input {
-            PageInput::Pressed {
-                pos,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.display.touch.marking = map.to_css(*pos).map(|css| Marking {
-                    frame,
-                    from: *pos,
-                    from_css: css,
-                    to_css: css,
-                    is_region: false,
-                });
-                Vec::new()
-            }
-            PageInput::Moved { pos, .. } => {
-                self.display.touch.pointer = map.to_css(*pos);
-                self.drag_to(*pos, map);
-                Vec::new()
-            }
-            PageInput::Released {
-                pos,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.drag_to(*pos, map);
-                match self.display.touch.marking.take() {
-                    Some(marking) => self.pick(marking, tree, state),
-                    None => Vec::new(),
-                }
-            }
-            PageInput::Rested => match self.display.touch.pointer {
-                Some(point)
-                    if self.display.touch.marking.is_none()
-                        && self.display.touch.asked != Some(point)
-                        && !self.awaits_an_add() =>
-                {
-                    self.inspect(point, state)
-                }
-                _ => Vec::new(),
-            },
-            PageInput::Left => {
-                self.display.touch.pointer = None;
-                Vec::new()
-            }
-            PageInput::CaptureLost => {
-                self.display.touch.marking = None;
-                Vec::new()
-            }
+    fn ask_about_the_hovered_point(&mut self, state: &UiState) -> Vec<Action> {
+        let unasked = self.display.pointer.borrow().unasked_point();
+        match unasked {
+            Some(point) if !self.awaits_an_add() => self.inspect(point, state),
             _ => Vec::new(),
-        }
-    }
-
-    fn drag_to(&mut self, pos: Point, map: PageMap) {
-        if let Some(marking) = &mut self.display.touch.marking {
-            let moved = (pos.x - marking.from.x).hypot(pos.y - marking.from.y);
-            marking.is_region |= moved > DRAG_THRESHOLD;
-            marking.to_css = map.to_css_clamped(pos);
         }
     }
 
@@ -1270,23 +1375,25 @@ impl Preview {
         if state.demo || !self.page_is_the_picture(state) {
             return Vec::new();
         }
-        if self.display.touch.asked.is_none() {
+        let mut pointer = self.display.pointer.borrow_mut();
+        if pointer.asked.is_none() {
             self.outdated_element.clone_from(&state.element);
         }
-        self.display.touch.asked = Some((x, y));
+        pointer.asked = Some((x, y));
         vec![Action::Request(Request::Inspect {
             target: Target::Point { x, y },
         })]
     }
 
-    fn pick(&mut self, marking: Marking, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+    fn pick(&mut self, marking: &Marking, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let (x, y) = marking.from_css;
         let mark = if marking.is_region {
             MarkRequest::Region(between(marking.from_css, marking.to_css))
         } else {
             MarkRequest::Element(Target::Point { x, y })
         };
-        let looks_up = !marking.is_region && self.display.touch.asked != Some((x, y));
+        let asked = self.display.pointer.borrow().asked;
+        let looks_up = !marking.is_region && asked != Some((x, y));
         self.display.draft = Some(Draft {
             frame: marking.frame,
             mark,
@@ -1445,7 +1552,7 @@ impl Preview {
     }
 
     fn hint(&self, tree: &UiTree, state: &UiState) -> String {
-        let composition = &self.display.touch.composition;
+        let composition = &self.display.pointer.borrow().composition;
         if !composition.is_empty() {
             return format!("変換中: {composition}");
         }
@@ -1459,7 +1566,7 @@ impl Preview {
             let frozen = state.view.as_ref().is_some_and(|v| v.frozen.is_some());
             return if frozen {
                 "ページは注釈のために止まっています"
-            } else if self.display.takes != Takes::Input {
+            } else if self.display.period() != Period::Input {
                 "再開したページの表示を待っています"
             } else if tree.focused() == Some(self.area) {
                 "入力はページに届きます。⇧Esc で終えます"
@@ -1468,7 +1575,7 @@ impl Preview {
             }
             .into();
         }
-        if self.display.takes != Takes::Marks {
+        if !matches!(self.display.period(), Period::Marks(_)) {
             return "ページの停止を待っています".into();
         }
         let written = self.comment(tree).chars().count();
@@ -1487,9 +1594,14 @@ impl Preview {
         "コメントを書いて Return で追加します".into()
     }
 
-    fn serve_area(&self, tree: &mut UiTree) {
-        let has_ended = tree.update::<PageArea, _>(self.area, |area, _| area.serve(&self.display));
-        if has_ended == Some(true) && tree.focused() == Some(self.area) {
+    fn sync_area(&self, tree: &mut UiTree) {
+        let multi_click = tree.multi_click();
+        tree.update::<PageArea, _>(self.area, |area, _| {
+            area.annotating = self.display.annotating;
+            area.multi_click = multi_click;
+        });
+        let has_begun = std::mem::take(&mut self.display.pointer.borrow_mut().has_begun);
+        if has_begun && tree.focused() == Some(self.area) {
             tree.set_focus(None);
         }
     }
@@ -1685,7 +1797,12 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
 impl Panel for Preview {
     fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
         let stage = tree.insert(Some(parent), filling_column());
-        let area = tree.insert(Some(stage), PageArea::default());
+        let display = Display::default();
+        let area = PageArea {
+            pointer: display.pointer.clone(),
+            ..PageArea::default()
+        };
+        let area = tree.insert(Some(stage), area);
         tree.set_accessible_label(area, "ページ");
         let hint_slot = tree.insert(
             Some(stage),
@@ -1724,7 +1841,7 @@ impl Panel for Preview {
             wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
             trouble: None,
-            display: Display::default(),
+            display,
             marks: Marks::default(),
             outdated_element: None,
             submitted: None,
@@ -1735,7 +1852,7 @@ impl Panel for Preview {
 
     fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
         self.display.look(state);
-        self.serve_area(tree);
+        self.sync_area(tree);
         if let Some(picture) = &mut self.display.picture {
             picture.natural = Self::natural_size(picture, state);
         }
@@ -1749,8 +1866,8 @@ impl Panel for Preview {
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let source = message.source;
-        if let Some(page_input) = message.downcast_ref::<PageInput>() {
-            return self.page_input(page_input, tree, state);
+        if let Some(news) = message.downcast_ref::<AreaNews>() {
+            return self.hear(*news, tree, state);
         }
         let editor = &self.editor;
         let widgets = &self.card_widgets;
@@ -1819,14 +1936,38 @@ impl Panel for Preview {
     }
 
     fn placed(&mut self, tree: &UiTree) {
-        self.display.map = self.page_map(tree);
-        let page = self.display.map.map(|map| map.rect()).filter(|page| {
+        let map = self.page_map(tree);
+        self.display.pointer.borrow_mut().place(map);
+        let page = map.map(|map| map.rect()).filter(|page| {
             !tree
                 .overlays()
                 .filter_map(|overlay| tree.window_rect(overlay))
                 .any(|overlay| overlay.intersects(page))
         });
         self.surface.place(page);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod dice {
+    pub(in crate::ui) struct Dice(u64);
+
+    impl Dice {
+        pub fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        pub fn below(&mut self, sides: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ (mixed >> 31)) % sides as u64) as usize
+        }
+
+        pub fn one_of<T: Copy>(&mut self, choices: &[T]) -> T {
+            choices[self.below(choices.len())]
+        }
     }
 }
 
@@ -1840,6 +1981,7 @@ mod tests {
     use web_preview::model::{ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, Viewport};
 
     use super::super::panel::Asked;
+    use super::dice::Dice;
     use super::*;
 
     const WINDOW: Size = Size::new(900.0, 700.0);
@@ -1925,6 +2067,13 @@ mod tests {
         Step::Decoded,
     ];
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Takes {
+        Input,
+        Marks,
+        Nothing,
+    }
+
     impl Step {
         fn is_an_arrival(self) -> bool {
             matches!(
@@ -1985,8 +2134,27 @@ mod tests {
         Crash,
         Loss,
         Scale,
+        Annotation,
+        BlankPage,
+        Start,
+        MissingBrowser,
+        End,
+        NewConnection,
     }
 
+    const EVERY_END: [InputEnd; 11] = [
+        InputEnd::Freeze,
+        InputEnd::FailedLoad,
+        InputEnd::Crash,
+        InputEnd::Loss,
+        InputEnd::Scale,
+        InputEnd::Annotation,
+        InputEnd::BlankPage,
+        InputEnd::Start,
+        InputEnd::MissingBrowser,
+        InputEnd::End,
+        InputEnd::NewConnection,
+    ];
     const INPUT_ENDS: [InputEnd; 5] = [
         InputEnd::Freeze,
         InputEnd::FailedLoad,
@@ -1999,6 +2167,10 @@ mod tests {
 
     impl Bench {
         fn new(demo: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+            Self::with(TextStore::new(Default::default()), demo, wake)
+        }
+
+        fn with(text: TextStore, demo: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
             let mut tree = UiTree::new();
             let root = tree.insert(
                 None,
@@ -2028,7 +2200,7 @@ mod tests {
             let preview = Preview::build(&mut tree, root, &state);
             let mut bench = Self {
                 tree,
-                text: TextStore::new(Default::default()),
+                text,
                 preview,
                 state,
                 now: 0.0,
@@ -2073,7 +2245,12 @@ mod tests {
         }
 
         fn start_over(&mut self) {
-            self.preview.display = Display::default();
+            let pointer = self.preview.display.pointer.clone();
+            *pointer.borrow_mut() = Pointer::default();
+            self.preview.display = Display {
+                pointer,
+                ..Display::default()
+            };
             (self.state.view, self.state.lost) = (Some(view()), None);
             self.state.mode = Mode::Browse;
             self.arrived = None;
@@ -2193,7 +2370,15 @@ mod tests {
         }
 
         fn page(&self) -> Rect {
-            self.preview.display.map.unwrap().rect()
+            self.preview.display.pointer.borrow().map.unwrap().rect()
+        }
+
+        fn takes(&self) -> Takes {
+            match self.preview.display.period() {
+                Period::Input => Takes::Input,
+                Period::Marks(_) => Takes::Marks,
+                Period::Nothing => Takes::Nothing,
+            }
         }
 
         fn at(&self, css_x: f32, css_y: f32) -> Point {
@@ -2299,6 +2484,23 @@ mod tests {
                     let frozen = self.preview.display.frozen_frame();
                     self.preview.receive(Ok((wide(2, frozen), picture())));
                 }
+                InputEnd::Annotation => self.state.mode = Mode::Annotate,
+                InputEnd::BlankPage => self.view().load = Load::Blank,
+                InputEnd::Start => self.view().phase = Phase::Starting,
+                InputEnd::MissingBrowser => {
+                    self.view().phase = Phase::NoBrowser {
+                        searched: Vec::new(),
+                    };
+                }
+                InputEnd::End => {
+                    self.view().phase = Phase::Closed {
+                        reason: "終了しました".into(),
+                    };
+                }
+                InputEnd::NewConnection => {
+                    self.preview.display.arrive(&meta(2, None));
+                    self.preview.display.arrive(&meta(1, None));
+                }
             }
             self.settle();
         }
@@ -2306,10 +2508,11 @@ mod tests {
         fn resume_input(&mut self, end: InputEnd) {
             if end != InputEnd::Scale {
                 (self.state.view, self.state.lost) = (Some(view()), None);
+                self.state.mode = Mode::Browse;
                 self.settle();
                 self.receive(None);
             }
-            assert_eq!(self.preview.display.takes, Takes::Input);
+            assert_eq!(self.takes(), Takes::Input);
         }
 
         fn comment(&self) -> &str {
@@ -2959,7 +3162,7 @@ mod tests {
                         break;
                     }
                     log.push(bench.take(step));
-                    let takes = bench.preview.display.takes;
+                    let takes = bench.takes();
                     assert_eq!(takes, what_the_log_allows(&log), "{log:?}");
                 }
             }
@@ -3497,7 +3700,7 @@ mod tests {
                     bench.name_picture(2);
                     bench.receive(Some(2));
                 }
-                assert_eq!(bench.preview.display.takes, Takes::Marks);
+                assert_eq!(bench.takes(), Takes::Marks);
                 assert_eq!(finish(&mut bench, pos), [], "{end:?} {name}");
                 assert_eq!(bench.preview.marks, Marks::default(), "{end:?} {name}");
                 assert!(bench.preview.display.draft.is_none(), "{end:?} {name}");
@@ -4321,5 +4524,1115 @@ mod tests {
             .uploaded
             .unwrap();
         assert_eq!(page.translate(area.x, area.y), bench.page());
+    }
+    #[test]
+    fn a_new_drag_goes_on_while_an_old_button_is_still_down() {
+        for end in EVERY_END {
+            for the_old_one_goes_first in [true, false] {
+                let mut bench = Bench::browsing();
+                let pos = bench.at(150.0, 60.0);
+                bench.hold(SECONDARY, pos);
+                bench.end_input(end);
+                bench.resume_input(end);
+                assert_eq!(inputs(&bench.press(pos)).len(), 1, "{end:?}");
+                let left = Some(MouseButton::Left);
+                for further in [10.0, 20.0, 30.0] {
+                    let pos = Point::new(pos.x + further, pos.y);
+                    assert_eq!(bench.held_in_a_move(pos), left, "{end:?}");
+                }
+                if the_old_one_goes_first {
+                    assert_eq!(bench.let_go(SECONDARY, pos), [], "{end:?}");
+                    assert_eq!(bench.held_in_a_move(pos), left, "{end:?}");
+                }
+                let released = inputs(&bench.release(pos));
+                assert!(
+                    matches!(
+                        released[..],
+                        [InputEvent::Release {
+                            button: MouseButton::Left,
+                            count: 1,
+                            ..
+                        }]
+                    ),
+                    "{end:?} {released:?}"
+                );
+                if !the_old_one_goes_first {
+                    bench.move_to(pos);
+                    assert_eq!(bench.wait(0.1), [], "{end:?}");
+                    assert_eq!(bench.let_go(SECONDARY, pos), [], "{end:?}");
+                }
+                assert_eq!(bench.held_in_a_move(pos), None, "{end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_that_never_came_holds_back_only_the_hover_after_a_freeze() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.hold(SECONDARY, pos);
+        bench.end_input(InputEnd::Freeze);
+        bench.resume_input(InputEnd::Freeze);
+        bench.move_to(pos);
+        assert_eq!(bench.wait(0.1), []);
+        assert_eq!(bench.click_counts(pos), [1, 1]);
+        bench.move_to(pos);
+        bench.wheel(pos);
+        let turned = inputs(&bench.wait(0.1));
+        assert!(matches!(turned[..], [InputEvent::Wheel { .. }]));
+
+        let pressed = inputs(&bench.hold(SECONDARY, pos));
+        assert!(
+            matches!(
+                pressed[..],
+                [InputEvent::Press {
+                    button: MouseButton::Right,
+                    count: 1,
+                    ..
+                }]
+            ),
+            "{pressed:?}"
+        );
+        assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1);
+        assert_eq!(bench.held_in_a_move(pos), None);
+    }
+
+    #[test]
+    fn a_release_seen_while_the_page_was_frozen_lets_the_pointer_hover_after_it() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.hold(SECONDARY, pos);
+        bench.end_input(InputEnd::Freeze);
+        assert_eq!(bench.let_go(SECONDARY, pos), []);
+        bench.resume_input(InputEnd::Freeze);
+        assert_eq!(bench.held_in_a_move(pos), None);
+    }
+
+    #[test]
+    fn the_next_press_of_a_button_first_sends_the_release_that_never_came() {
+        let mut bench = Bench::browsing();
+        let (first, last) = (bench.at(150.0, 60.0), bench.at(300.0, 100.0));
+        bench.hold(SECONDARY, first);
+        assert_eq!(bench.held_in_a_move(last), Some(MouseButton::Right));
+        let events = inputs(&bench.hold(SECONDARY, first));
+        let [
+            InputEvent::Release {
+                x: released_x,
+                y: released_y,
+                button: MouseButton::Right,
+                count: 1,
+                ..
+            },
+            InputEvent::Press {
+                x,
+                y,
+                button: MouseButton::Right,
+                ..
+            },
+        ] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        near((released_x, released_y), (300.0, 100.0));
+        near((x, y), (150.0, 60.0));
+        assert_eq!(inputs(&bench.let_go(SECONDARY, first)).len(), 1);
+        assert_eq!(bench.held_in_a_move(first), None);
+    }
+
+    #[test]
+    fn a_press_beside_the_page_holds_back_the_hover_until_it_is_released() {
+        for annotates in [false, true] {
+            let mut bench = if annotates {
+                Bench::annotating(1)
+            } else {
+                Bench::browsing()
+            };
+            let page = bench.page();
+            let beside = Point::new(page.x - 20.0, page.y + 10.0);
+            let pos = bench.at(150.0, 60.0);
+            assert_eq!(bench.press(beside), []);
+            bench.move_to(pos);
+            assert_eq!(bench.wait(0.1), []);
+            assert_eq!(bench.release(pos), []);
+            bench.move_to(pos);
+            let sent = bench.wait(0.1);
+            if annotates {
+                assert_eq!(inspections(&sent), 1);
+            } else {
+                let events = inputs(&sent);
+                assert!(matches!(events[..], [InputEvent::Move { held: None, .. }]));
+            }
+        }
+    }
+
+    #[test]
+    fn what_waits_when_the_page_is_frozen_is_not_sent_after_it() {
+        for this_window_asks in [false, true] {
+            for a_frame_is_drawn_meanwhile in [false, true] {
+                let mut bench = Bench::browsing();
+                let pos = bench.at(150.0, 60.0);
+                bench.move_to(pos);
+                bench.wheel(pos);
+                if this_window_asks {
+                    bench.state.mode = Mode::Annotate;
+                    bench.settle();
+                }
+                if a_frame_is_drawn_meanwhile {
+                    if !this_window_asks {
+                        bench.name_picture(2);
+                    }
+                    assert_eq!(bench.wait(0.02), []);
+                }
+                bench.name_picture(2);
+                bench.receive(Some(2));
+                bench.state.mode = Mode::Browse;
+                bench.resume_input(InputEnd::Freeze);
+                assert_eq!(bench.wait(0.1), [], "{this_window_asks}");
+                assert_eq!(bench.held_in_a_move(pos), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_button_does_not_take_the_pointer_from_another_widget() {
+        let mut bench = Bench::browsing();
+        let elsewhere = bench.tree.insert(bench.tree.root(), Button::new("再開"));
+        bench.settle();
+        let pos = bench.at(150.0, 60.0);
+        bench.hold(SECONDARY, pos);
+        bench.end_input(InputEnd::Freeze);
+        let button = bench.tree.window_rect(elsewhere).unwrap();
+        let pos = Point::new(button.x + 5.0, button.y + 5.0);
+        for event in [
+            Event::PointerDown {
+                pos,
+                button: PRIMARY,
+            },
+            Event::PointerUp {
+                pos,
+                button: PRIMARY,
+            },
+        ] {
+            bench.tree.dispatch(event, &mut bench.text);
+        }
+        let messages = bench.tree.take_messages();
+        let is_a_click = |message: &Message| {
+            message.source == elsewhere && message.downcast_ref::<ButtonClicked>().is_some()
+        };
+        assert!(messages.iter().any(is_a_click));
+    }
+
+    mod sequences {
+        use super::*;
+
+        const SEEDS: u64 = 2_000;
+        const STEPS_OF_A_SEED: usize = 60;
+        const BUTTONS: [PointerButton; 3] = [PRIMARY, SECONDARY, MIDDLE];
+        const TURN: f32 = 10.0;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Spot {
+            Here,
+            CloseToHere,
+            Far,
+            Margin,
+            Outside,
+        }
+
+        const IN_THE_AREA: [Spot; 4] = [Spot::Here, Spot::CloseToHere, Spot::Far, Spot::Margin];
+        const ANYWHERE: [Spot; 5] = [
+            Spot::Here,
+            Spot::CloseToHere,
+            Spot::Far,
+            Spot::Margin,
+            Spot::Outside,
+        ];
+
+        impl Spot {
+            fn on(self, page: Rect) -> Point {
+                let (x, y) = match self {
+                    Spot::Here => (20.0, 12.0),
+                    Spot::CloseToHere => (23.0, 12.0),
+                    Spot::Far => (300.0, 15.0),
+                    Spot::Margin => (-20.0, 12.0),
+                    Spot::Outside => return Point::new(page.x + 20.0, WINDOW.height - 4.0),
+                };
+                Point::new(page.x + x, page.y + y)
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Gets {
+            Input,
+            Marks,
+            Nothing,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Scene {
+            Live,
+            AskingForAFreeze,
+            FrozenElsewhere,
+            Freezing,
+            Marking,
+            GoingOn,
+            Gone,
+            Reconnected,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Change {
+            Freeze,
+            Annotate,
+            Browse,
+            Rescale,
+            FailToLoad,
+            GoBlank,
+            Start,
+            FindNoBrowser,
+            Crash,
+            Close,
+            Disconnect,
+            GetAFrameOfANewConnection,
+            ShowTheFrozenPicture,
+            ShowALivePicture,
+        }
+
+        const ENDS_OF_THE_PAGE: [Change; 7] = [
+            Change::FailToLoad,
+            Change::GoBlank,
+            Change::Start,
+            Change::FindNoBrowser,
+            Change::Crash,
+            Change::Close,
+            Change::Disconnect,
+        ];
+
+        impl Scene {
+            fn gets(self) -> Gets {
+                match self {
+                    Scene::Live => Gets::Input,
+                    Scene::Marking => Gets::Marks,
+                    _ => Gets::Nothing,
+                }
+            }
+
+            fn ways_on(self) -> &'static [(Change, Scene)] {
+                match self {
+                    Scene::Live => &[
+                        (Change::Freeze, Scene::FrozenElsewhere),
+                        (Change::Annotate, Scene::AskingForAFreeze),
+                        (Change::Rescale, Scene::Live),
+                        (Change::GetAFrameOfANewConnection, Scene::Reconnected),
+                    ],
+                    Scene::AskingForAFreeze => &[
+                        (Change::Freeze, Scene::Freezing),
+                        (Change::Freeze, Scene::Freezing),
+                        (Change::Browse, Scene::Live),
+                    ],
+                    Scene::Freezing => &[
+                        (Change::ShowTheFrozenPicture, Scene::Marking),
+                        (Change::ShowTheFrozenPicture, Scene::Marking),
+                        (Change::Browse, Scene::GoingOn),
+                    ],
+                    Scene::Marking => &[
+                        (Change::ShowTheFrozenPicture, Scene::Marking),
+                        (Change::Rescale, Scene::Marking),
+                        (Change::Browse, Scene::GoingOn),
+                    ],
+                    Scene::FrozenElsewhere | Scene::GoingOn | Scene::Gone | Scene::Reconnected => {
+                        &[(Change::ShowALivePicture, Scene::Live)]
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Press(PointerButton, Spot),
+            Release(PointerButton, Spot),
+            Move(Spot),
+            Wheel(Spot),
+            Hide,
+            Show,
+            Wait(f64),
+            Change(Change, Scene),
+        }
+
+        impl Step {
+            fn thrown(dice: &mut Dice, scene: Scene, is_hidden: bool) -> Step {
+                let is_in_sight = !is_hidden && scene != Scene::Gone;
+                let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
+                match dice.below(if is_waiting_for_a_picture { 32 } else { 24 }) {
+                    0..6 if is_in_sight => {
+                        Step::Press(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
+                    }
+                    6..11 => Step::Release(dice.one_of(&BUTTONS), dice.one_of(&ANYWHERE)),
+                    0..6 | 11..16 => Step::Move(dice.one_of(&ANYWHERE)),
+                    16..18 => Step::Wheel(dice.one_of(&[Spot::Here, Spot::Far, Spot::Margin])),
+                    18 if is_hidden => Step::Show,
+                    18 => Step::Hide,
+                    19..21 => Step::Wait(dice.one_of(&[0.1, 0.1, 1.0])),
+                    21 if is_hidden => Step::Show,
+                    21 if scene != Scene::Gone => {
+                        Step::Change(dice.one_of(&ENDS_OF_THE_PAGE), Scene::Gone)
+                    }
+                    _ => {
+                        let (change, next) = dice.one_of(scene.ways_on());
+                        Step::Change(change, next)
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Place {
+            at: Point,
+            clamped: (f64, f64),
+            is_inside: bool,
+        }
+
+        #[derive(Clone, Debug)]
+        struct Picked {
+            frame: u64,
+            mark: MarkRequest,
+        }
+
+        #[derive(Clone, Debug)]
+        enum Heard {
+            Press(MouseButton, Place, f64),
+            Release(MouseButton),
+            Move(Place),
+            Wheel(Place),
+            Leave,
+            Frame,
+            Loss,
+            Beginning {
+                gets: Gets,
+                is_another_picture: bool,
+            },
+            HideOfTheArea,
+            Wait,
+            Sending(Request),
+            Pick(Picked),
+        }
+
+        impl Heard {
+            fn sends_what_waits(&self) -> bool {
+                matches!(
+                    self,
+                    Heard::Press(..)
+                        | Heard::Release(_)
+                        | Heard::Leave
+                        | Heard::Frame
+                        | Heard::Loss
+                )
+            }
+        }
+
+        struct Model {
+            log: Vec<Heard>,
+            page: Rect,
+            css: (f64, f64),
+            scene: Scene,
+            picture: u64,
+            is_hidden: bool,
+            is_hovered: bool,
+            not_yet_handled: Vec<Request>,
+        }
+
+        impl Model {
+            fn new(page: Rect) -> Self {
+                Self {
+                    log: vec![Heard::Beginning {
+                        gets: Gets::Input,
+                        is_another_picture: true,
+                    }],
+                    page,
+                    css: CSS,
+                    scene: Scene::Live,
+                    picture: 0,
+                    is_hidden: false,
+                    is_hovered: false,
+                    not_yet_handled: Vec::new(),
+                }
+            }
+
+            fn is_in_sight(&self) -> bool {
+                !self.is_hidden && self.scene != Scene::Gone
+            }
+
+            fn place(&self, at: Point) -> Place {
+                let (x, y) = (at.x - self.page.x, at.y - self.page.y);
+                let (width, height) = (self.page.width, self.page.height);
+                let share = |along: f32, length: f32| f64::from(along.clamp(0.0, length) / length);
+                Place {
+                    at,
+                    clamped: (share(x, width) * self.css.0, share(y, height) * self.css.1),
+                    is_inside: (0.0..=width).contains(&x) && (0.0..=height).contains(&y),
+                }
+            }
+
+            fn beginning(&self, until: usize) -> usize {
+                let begins = |heard: &Heard| matches!(heard, Heard::Beginning { .. });
+                self.log[..until].iter().rposition(begins).unwrap()
+            }
+
+            fn gets(&self, until: usize) -> Gets {
+                match self.log[self.beginning(until)] {
+                    Heard::Beginning { gets, .. } => gets,
+                    _ => unreachable!(),
+                }
+            }
+
+            fn counts(&self, press: usize, until: usize) -> bool {
+                let Heard::Press(button, place, _) = &self.log[press] else {
+                    return false;
+                };
+                let is_taken = match self.gets(press) {
+                    Gets::Input => true,
+                    Gets::Marks => *button == MouseButton::Left,
+                    Gets::Nothing => false,
+                };
+                is_taken && place.is_inside && self.beginning(until) < press
+            }
+
+            fn is_down(&self, press: usize, until: usize) -> bool {
+                let Heard::Press(button, ..) = self.log[press] else {
+                    return false;
+                };
+                !(press + 1..until).any(|later| match self.log[later] {
+                    Heard::Press(again, ..) => again == button,
+                    Heard::Release(released) => released == button,
+                    Heard::Loss => true,
+                    _ => false,
+                })
+            }
+
+            fn down(&self, until: usize) -> Vec<usize> {
+                (0..until)
+                    .filter(|press| self.is_down(*press, until))
+                    .collect()
+            }
+
+            fn counting(&self) -> Vec<(usize, MouseButton)> {
+                let now = self.log.len();
+                self.down(now)
+                    .into_iter()
+                    .filter(|press| self.counts(*press, now))
+                    .map(|press| match self.log[press] {
+                        Heard::Press(button, ..) => (press, button),
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            }
+
+            fn waiting(&self) -> &[Heard] {
+                let ends = |heard: &Heard| {
+                    heard.sends_what_waits()
+                        || matches!(heard, Heard::Beginning { .. } | Heard::HideOfTheArea)
+                };
+                let from = self.log.iter().rposition(ends).unwrap() + 1;
+                &self.log[from..]
+            }
+
+            fn what_waits(&self) -> Vec<Request> {
+                if self.gets(self.log.len()) != Gets::Input {
+                    return Vec::new();
+                }
+                let waiting = self.waiting();
+                let newest = waiting.iter().rev().find_map(|heard| match heard {
+                    Heard::Move(place) => Some(*place),
+                    _ => None,
+                });
+                let held = self.counting().last().map(|(_, button)| *button);
+                let is_up = self.down(self.log.len()).is_empty();
+                let moved = newest
+                    .filter(|place| held.is_some() || (is_up && place.is_inside))
+                    .map(|place| InputEvent::Move {
+                        x: place.clamped.0,
+                        y: place.clamped.1,
+                        held,
+                        mods: NO_MODS,
+                    });
+                let turns: Vec<Place> = waiting
+                    .iter()
+                    .filter_map(|heard| match heard {
+                        Heard::Wheel(place) if place.is_inside => Some(*place),
+                        _ => None,
+                    })
+                    .collect();
+                let per_point = self.css.0 / f64::from(self.page.width);
+                let turned = turns.last().map(|newest| InputEvent::Wheel {
+                    x: newest.clamped.0,
+                    y: newest.clamped.1,
+                    dx: 0.0,
+                    dy: -f64::from(TURN) * per_point * turns.len() as f64,
+                    mods: NO_MODS,
+                });
+                let events = moved.into_iter().chain(turned);
+                events.map(|event| Request::Input { event }).collect()
+            }
+
+            fn sent_since_it_began(&self) -> impl DoubleEndedIterator<Item = &Request> {
+                self.log[self.beginning(self.log.len())..]
+                    .iter()
+                    .filter_map(|heard| match heard {
+                        Heard::Sending(request) => Some(request),
+                        _ => None,
+                    })
+            }
+
+            fn last_point(&self) -> (f64, f64) {
+                self.sent_since_it_began()
+                    .rev()
+                    .find_map(|request| match request {
+                        Request::Input {
+                            event:
+                                InputEvent::Move { x, y, .. }
+                                | InputEvent::Press { x, y, .. }
+                                | InputEvent::Release { x, y, .. },
+                        } => Some((*x, *y)),
+                        _ => None,
+                    })
+                    .unwrap()
+            }
+
+            fn count_of(&self, press: usize) -> u32 {
+                let Heard::Press(button, place, time) = &self.log[press] else {
+                    unreachable!();
+                };
+                let earlier = (self.beginning(press)..press)
+                    .rev()
+                    .find(|earlier| matches!(self.log[*earlier], Heard::Press(..)));
+                let goes_on = |earlier: &usize| match &self.log[*earlier] {
+                    Heard::Press(other, before, then) => {
+                        other == button
+                            && before.is_inside
+                            && time - then <= 0.4
+                            && (place.at.x - before.at.x).abs() <= 4.0
+                            && (place.at.y - before.at.y).abs() <= 4.0
+                    }
+                    _ => false,
+                };
+                match earlier.filter(goes_on) {
+                    Some(earlier) => self.count_of(earlier) + 1,
+                    None => 1,
+                }
+            }
+
+            fn send(&mut self, requests: Vec<Request>) -> Vec<Request> {
+                self.log
+                    .extend(requests.iter().cloned().map(Heard::Sending));
+                requests
+            }
+
+            fn release(&self, press: usize, button: MouseButton, css: (f64, f64)) -> Request {
+                Request::Input {
+                    event: InputEvent::Release {
+                        x: css.0,
+                        y: css.1,
+                        button,
+                        count: self.count_of(press),
+                        mods: NO_MODS,
+                    },
+                }
+            }
+
+            fn press(&mut self, button: MouseButton, place: Place, time: f64) -> Vec<Request> {
+                let waited = self.what_waits();
+                let mut sent = self.send(waited);
+                let gets_input = self.gets(self.log.len()) == Gets::Input;
+                let unseen = self
+                    .counting()
+                    .into_iter()
+                    .find(|(_, held)| *held == button);
+                if let Some((press, _)) = unseen.filter(|_| gets_input) {
+                    let release = self.release(press, button, self.last_point());
+                    sent.extend(self.send(vec![release]));
+                }
+                self.log.push(Heard::Press(button, place, time));
+                if gets_input && place.is_inside {
+                    let event = InputEvent::Press {
+                        x: place.clamped.0,
+                        y: place.clamped.1,
+                        button,
+                        count: self.count_of(self.log.len() - 1),
+                        mods: NO_MODS,
+                    };
+                    sent.extend(self.send(vec![Request::Input { event }]));
+                }
+                sent
+            }
+
+            fn let_go(&mut self, button: MouseButton, place: Place) -> Vec<Request> {
+                let waited = self.what_waits();
+                let mut sent = self.send(waited);
+                let counting = self.counting();
+                let counted = counting.into_iter().find(|(_, held)| *held == button);
+                match (counted, self.gets(self.log.len())) {
+                    (Some((press, _)), Gets::Input) => {
+                        let release = self.release(press, button, place.clamped);
+                        sent.extend(self.send(vec![release]));
+                        self.log.push(Heard::Release(button));
+                    }
+                    (Some((press, _)), Gets::Marks) => {
+                        self.log.push(Heard::Frame);
+                        self.log.push(Heard::Move(place));
+                        self.log.push(Heard::Release(button));
+                        sent.extend(self.pick(press));
+                    }
+                    _ => self.log.push(Heard::Release(button)),
+                }
+                sent
+            }
+
+            fn dragged_to(&self, press: usize) -> Option<CssRect> {
+                let Heard::Press(_, from, _) = &self.log[press] else {
+                    unreachable!();
+                };
+                let mut newest = None;
+                let mut drawn = None;
+                let mut is_region = false;
+                for heard in &self.log[press + 1..] {
+                    if let Heard::Move(place) = heard {
+                        newest = Some(place);
+                    }
+                    if heard.sends_what_waits()
+                        && let Some(place) = newest.take()
+                    {
+                        let moved = (place.at.x - from.at.x).hypot(place.at.y - from.at.y);
+                        is_region |= moved > 4.0;
+                        drawn = Some(between(from.clamped, place.clamped));
+                    }
+                }
+                drawn.filter(|_| is_region)
+            }
+
+            fn pick(&mut self, press: usize) -> Vec<Request> {
+                let Heard::Press(_, from, _) = self.log[press] else {
+                    unreachable!();
+                };
+                let region = self.dragged_to(press);
+                let (x, y) = from.clamped;
+                let mark = match region {
+                    Some(rect) => MarkRequest::Region(rect),
+                    None => MarkRequest::Element(Target::Point { x, y }),
+                };
+                self.log.push(Heard::Pick(Picked {
+                    frame: self.picture,
+                    mark,
+                }));
+                if region.is_some() {
+                    return Vec::new();
+                }
+                self.ask_about((x, y))
+            }
+
+            fn ask_about(&mut self, (x, y): (f64, f64)) -> Vec<Request> {
+                let target = Target::Point { x, y };
+                let question = Request::Inspect { target };
+                let last = self
+                    .sent_since_it_began()
+                    .rfind(|request| matches!(request, Request::Inspect { .. }));
+                if last == Some(&question) {
+                    return Vec::new();
+                }
+                self.send(vec![question])
+            }
+
+            fn wait(&mut self) -> Vec<Request> {
+                let waited = |heard: &Heard| matches!(heard, Heard::Wait);
+                let since = self.log.iter().rposition(waited).map_or(0, |at| at + 1);
+                let waited = self.what_waits();
+                let mut sent = self.send(waited);
+                self.log.push(Heard::Frame);
+                let since = since.max(self.beginning(self.log.len()));
+                let hover = (since..self.log.len())
+                    .rev()
+                    .find_map(|at| match self.log[at] {
+                        Heard::Move(place) => Some(
+                            Some(place).filter(|_| place.is_inside && self.down(at).is_empty()),
+                        ),
+                        Heard::Press(..) if self.counts(at, at + 1) => Some(None),
+                        Heard::Leave | Heard::HideOfTheArea => Some(None),
+                        _ => None,
+                    });
+                if let Some(Some(place)) = hover
+                    && self.gets(self.log.len()) == Gets::Marks
+                {
+                    sent.extend(self.ask_about(place.clamped));
+                }
+                self.log.push(Heard::Wait);
+                sent
+            }
+
+            fn lose_the_capture(&mut self) -> Vec<Request> {
+                let waited = self.what_waits();
+                let mut sent = self.send(waited);
+                if self.gets(self.log.len()) == Gets::Input {
+                    for (press, button) in self.counting() {
+                        let release = self.release(press, button, self.last_point());
+                        sent.extend(self.send(vec![release]));
+                    }
+                }
+                self.log.push(Heard::Loss);
+                sent
+            }
+
+            fn is_captured(&self) -> bool {
+                !self.down(self.log.len()).is_empty()
+            }
+
+            fn take(&mut self, step: Step, time: f64) -> Vec<Request> {
+                let mut sent = match step {
+                    Step::Hide | Step::Show | Step::Change(..) => Vec::new(),
+                    _ => std::mem::take(&mut self.not_yet_handled),
+                };
+                let is_captured = self.is_captured();
+                let is_in_sight = self.is_in_sight();
+                let hits = |spot: Spot| is_in_sight && spot != Spot::Outside;
+                match step {
+                    Step::Press(button, spot) => {
+                        self.is_hovered = true;
+                        let place = self.place(spot.on(self.page));
+                        sent.extend(self.press(mouse_button(button), place, time));
+                    }
+                    Step::Release(button, spot) => {
+                        if is_captured || hits(spot) {
+                            let place = self.place(spot.on(self.page));
+                            sent.extend(self.let_go(mouse_button(button), place));
+                        }
+                    }
+                    Step::Move(spot) => {
+                        if std::mem::replace(&mut self.is_hovered, hits(spot)) && !hits(spot) {
+                            let waited = self.what_waits();
+                            sent.extend(self.send(waited));
+                            self.log.push(Heard::Leave);
+                        }
+                        if is_captured || hits(spot) {
+                            let place = self.place(spot.on(self.page));
+                            self.log.push(Heard::Move(place));
+                        }
+                    }
+                    Step::Wheel(spot) => {
+                        if hits(spot) {
+                            let place = self.place(spot.on(self.page));
+                            self.log.push(Heard::Wheel(place));
+                        }
+                    }
+                    Step::Wait(_) => sent.extend(self.wait()),
+                    Step::Hide => {
+                        if is_captured {
+                            self.not_yet_handled = self.lose_the_capture();
+                        }
+                        self.log.push(Heard::HideOfTheArea);
+                        self.is_hidden = true;
+                        self.is_hovered = false;
+                    }
+                    Step::Show => self.is_hidden = false,
+                    Step::Change(change, next) => {
+                        self.not_yet_handled.clear();
+                        self.is_hovered &= next != Scene::Gone;
+                        let is_another_picture =
+                            !matches!(change, Change::Browse | Change::Rescale);
+                        self.scene = next;
+                        match change {
+                            Change::Rescale if self.css == CSS => self.css = WIDE_CSS,
+                            Change::Rescale
+                            | Change::ShowALivePicture
+                            | Change::ShowTheFrozenPicture => self.css = CSS,
+                            _ => {}
+                        }
+                        self.log.push(Heard::Beginning {
+                            gets: next.gets(),
+                            is_another_picture,
+                        });
+                    }
+                }
+                sent
+            }
+
+            fn picked(&self) -> Option<&Picked> {
+                self.log.iter().rev().find_map(|heard| match heard {
+                    Heard::Pick(picked) => Some(Some(picked)),
+                    Heard::Beginning {
+                        is_another_picture: true,
+                        ..
+                    } => Some(None),
+                    _ => None,
+                })?
+            }
+
+            fn region_on_show(&self) -> Option<CssRect> {
+                if self.gets(self.log.len()) != Gets::Marks || self.is_hidden {
+                    return None;
+                }
+                let dragged = self
+                    .counting()
+                    .first()
+                    .and_then(|(press, _)| self.dragged_to(*press));
+                dragged.or_else(|| match self.picked()?.mark {
+                    MarkRequest::Region(rect) => Some(rect),
+                    MarkRequest::Element(_) => None,
+                })
+            }
+
+            fn has_the_focus(&self) -> bool {
+                let decides = |heard: &&Heard| {
+                    matches!(
+                        heard,
+                        Heard::Press(..)
+                            | Heard::HideOfTheArea
+                            | Heard::Beginning { .. }
+                            | Heard::Pick(_)
+                    )
+                };
+                let last = self.log.iter().rfind(decides);
+                matches!(last, Some(Heard::Press(..)))
+            }
+
+            fn input_method(&self, area: Point) -> Option<Point> {
+                if !self.has_the_focus() || self.gets(self.log.len()) != Gets::Input {
+                    return None;
+                }
+                let last = self.log[self.beginning(self.log.len())..]
+                    .iter()
+                    .rev()
+                    .find_map(|heard| match heard {
+                        Heard::Press(_, place, _) if place.is_inside => Some(place.at),
+                        _ => None,
+                    });
+                Some(last.unwrap_or(area))
+            }
+        }
+
+        fn change(bench: &mut Bench, change: Change) {
+            let ended = |phase: Phase| Some(SessionView { phase, ..view() });
+            let reason = || "終了しました".to_owned();
+            let state = &mut bench.state;
+            match change {
+                Change::Freeze => {
+                    bench.freezes += 1;
+                    let id = bench.freezes;
+                    return bench.name_picture(id);
+                }
+                Change::Annotate => state.mode = Mode::Annotate,
+                Change::Browse => state.mode = Mode::Browse,
+                Change::Rescale => {
+                    let shown = bench.preview.display.picture.as_ref().unwrap().meta.clone();
+                    let (css_width, css_height) = if shown.css_width == CSS.0 {
+                        WIDE_CSS
+                    } else {
+                        CSS
+                    };
+                    let next = FrameMeta {
+                        css_width,
+                        css_height,
+                        ..shown
+                    };
+                    bench.preview.receive(Ok((next, picture())));
+                }
+                Change::GetAFrameOfANewConnection => {
+                    bench.preview.display.arrive(&meta(2, None));
+                    bench.preview.display.arrive(&meta(1, None));
+                }
+                Change::ShowTheFrozenPicture => {
+                    let named = bench.view().frozen.as_ref().map(|frozen| frozen.id);
+                    if bench.preview.display.frozen_frame() == named {
+                        bench.freezes += 1;
+                        let id = bench.freezes;
+                        bench.name_picture(id);
+                    }
+                    let id = bench.freezes;
+                    return bench.receive(Some(id));
+                }
+                Change::ShowALivePicture => {
+                    (state.view, state.lost) = (Some(view()), None);
+                    state.mode = Mode::Browse;
+                    bench.settle();
+                    return bench.receive(None);
+                }
+                _ => {
+                    state.mode = Mode::Browse;
+                    state.view = match change {
+                        Change::FailToLoad => Some(SessionView {
+                            load: refused(),
+                            ..view()
+                        }),
+                        Change::GoBlank => Some(SessionView {
+                            load: Load::Blank,
+                            ..view()
+                        }),
+                        Change::Start => ended(Phase::Starting),
+                        Change::FindNoBrowser => ended(Phase::NoBrowser {
+                            searched: Vec::new(),
+                        }),
+                        Change::Crash => ended(Phase::Crashed { reason: reason() }),
+                        Change::Close => ended(Phase::Closed { reason: reason() }),
+                        _ => None,
+                    };
+                    state.lost = (change == Change::Disconnect).then(reason);
+                    bench.woken();
+                }
+            }
+            bench.settle();
+        }
+
+        fn take(bench: &mut Bench, step: Step, page: Rect) -> Vec<Action> {
+            match step {
+                Step::Press(button, spot) => bench.hold(button, spot.on(page)),
+                Step::Release(button, spot) => bench.let_go(button, spot.on(page)),
+                Step::Move(spot) => bench.move_to(spot.on(page)),
+                Step::Wheel(spot) => bench.send(Event::Wheel {
+                    pos: spot.on(page),
+                    delta: Point::new(0.0, TURN),
+                }),
+                Step::Wait(seconds) => bench.wait(seconds),
+                Step::Hide | Step::Show => {
+                    let area = bench.preview.area;
+                    bench.tree.set_hidden(area, matches!(step, Step::Hide));
+                    bench.settle();
+                    Vec::new()
+                }
+                Step::Change(how, _) => {
+                    change(bench, how);
+                    Vec::new()
+                }
+            }
+        }
+
+        fn rounded(value: f64) -> f64 {
+            (value * 100.0).round() / 100.0 + 0.0
+        }
+
+        fn in_words(request: &Request) -> String {
+            let at = |x: &f64, y: &f64| format!("at {}, {}", rounded(*x), rounded(*y));
+            match request {
+                Request::Input { event } => match event {
+                    InputEvent::Move { x, y, held, .. } => {
+                        format!("move {} with {held:?}", at(x, y))
+                    }
+                    InputEvent::Press {
+                        x,
+                        y,
+                        button,
+                        count,
+                        ..
+                    } => format!("press {button:?} {} for the {count}.", at(x, y)),
+                    InputEvent::Release {
+                        x,
+                        y,
+                        button,
+                        count,
+                        ..
+                    } => format!("release {button:?} {} for the {count}.", at(x, y)),
+                    InputEvent::Wheel { x, y, dx, dy, .. } => {
+                        format!("turn {} by {}, {}", at(x, y), rounded(*dx), rounded(*dy))
+                    }
+                    other => format!("{other:?}"),
+                },
+                Request::Inspect {
+                    target: Target::Point { x, y },
+                } => format!("ask {}", at(x, y)),
+                other => format!("{other:?}"),
+            }
+        }
+
+        fn area_in_words(rect: &CssRect) -> String {
+            let CssRect {
+                x,
+                y,
+                width,
+                height,
+            } = rect;
+            let sides = [x, y, width, height].map(|side| rounded(*side));
+            format!("region {sides:?}")
+        }
+
+        fn mark_in_words(frame: u64, mark: &MarkRequest) -> String {
+            let mark = match mark {
+                MarkRequest::Region(rect) => area_in_words(rect),
+                MarkRequest::Element(Target::Point { x, y }) => {
+                    format!("element at {}, {}", rounded(*x), rounded(*y))
+                }
+                other => format!("{other:?}"),
+            };
+            format!("{mark} of picture {frame}")
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            sent: Vec<String>,
+            region: Option<String>,
+            draft: Option<String>,
+            has_the_focus: bool,
+            input_method: Option<Point>,
+        }
+
+        fn outcome_of(bench: &Bench, actions: &[Action]) -> Outcome {
+            let area = bench.preview.area;
+            let has_the_focus = bench.tree.focused() == Some(area);
+            let input_method = bench.tree.text_input_area().filter(|_| has_the_focus);
+            let draft = bench.preview.display.draft.as_ref();
+            Outcome {
+                sent: actions
+                    .iter()
+                    .map(|action| match action {
+                        Action::Request(request) => in_words(request),
+                        other => format!("{other:?}"),
+                    })
+                    .collect(),
+                region: bench
+                    .preview
+                    .marks
+                    .drag
+                    .as_ref()
+                    .filter(|_| bench.tree.is_visible(area))
+                    .map(area_in_words),
+                draft: draft.map(|draft| mark_in_words(draft.frame, &draft.mark)),
+                has_the_focus,
+                input_method: input_method.map(|at| Point::new(at.x, at.y)),
+            }
+        }
+
+        fn outcome_expected(model: &Model, sent: &[Request], area: Point) -> Outcome {
+            Outcome {
+                sent: sent.iter().map(in_words).collect(),
+                region: model.region_on_show().as_ref().map(area_in_words),
+                draft: model.picked().map(|p| mark_in_words(p.frame, &p.mark)),
+                has_the_focus: model.has_the_focus(),
+                input_method: model.input_method(area),
+            }
+        }
+
+        #[test]
+        fn a_random_sequence_of_events_does_what_the_list_of_them_says() {
+            let mut text = TextStore::new(Default::default());
+            for seed in 0..SEEDS {
+                let mut dice = Dice::new(seed);
+                let mut bench = Bench::with(text, false, Arc::new(|| {}));
+                bench.receive(None);
+                let mut model = Model::new(bench.page());
+                let mut steps = Vec::new();
+                for _ in 0..STEPS_OF_A_SEED {
+                    let step = Step::thrown(&mut dice, model.scene, model.is_hidden);
+                    steps.push(step);
+                    let expected = model.take(step, bench.now);
+                    let actions = take(&mut bench, step, model.page);
+                    model.picture = bench.freezes;
+                    if model.is_in_sight() {
+                        model.page = bench.page();
+                    }
+                    let area = bench.tree.window_origin(bench.preview.area).unwrap();
+                    assert_eq!(
+                        outcome_of(&bench, &actions),
+                        outcome_expected(&model, &expected, area),
+                        "seed {seed} after {steps:#?}"
+                    );
+                }
+                text = bench.text;
+            }
+        }
     }
 }

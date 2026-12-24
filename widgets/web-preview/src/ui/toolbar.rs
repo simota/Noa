@@ -1083,8 +1083,8 @@ mod tests {
 
     #[derive(Clone, Copy, Debug)]
     enum Step {
-        StepUp(usize),
-        StepDown(usize),
+        Raise(usize),
+        Lower(usize),
         Type(usize, u32),
         Commit,
         Leave,
@@ -1096,8 +1096,8 @@ mod tests {
     impl Step {
         fn thrown(dice: &mut Dice) -> Step {
             match dice.below(16) {
-                0..3 => Step::StepUp(dice.below(2)),
-                3 => Step::StepDown(dice.below(2)),
+                0..3 => Step::Raise(dice.below(2)),
+                3 => Step::Lower(dice.below(2)),
                 4..6 => Step::Type(dice.below(2), 100 + dice.below(2_000) as u32),
                 6 => Step::Commit,
                 7 => Step::Leave,
@@ -1121,11 +1121,11 @@ mod tests {
             let mut next = written;
             let has_sides = !self.tree.is_hidden(self.toolbar.sides);
             match step {
-                Step::StepUp(side) if has_sides => {
+                Step::Raise(side) if has_sides => {
                     entered[side] = true;
                     next[side] += 1.0;
                 }
-                Step::StepDown(side) if has_sides => {
+                Step::Lower(side) if has_sides => {
                     entered[side] = true;
                     next[side] -= 1.0;
                 }
@@ -1149,8 +1149,8 @@ mod tests {
         fn take(&mut self, step: Step) -> Vec<Action> {
             let has_sides = !self.tree.is_hidden(self.toolbar.sides);
             match step {
-                Step::StepUp(side) if has_sides => self.step_up(self.sides()[side]),
-                Step::StepDown(side) if has_sides => {
+                Step::Raise(side) if has_sides => self.step_up(self.sides()[side]),
+                Step::Lower(side) if has_sides => {
                     let mut actions = self.click(self.sides()[side]);
                     actions.extend(self.press(Key::ArrowDown));
                     actions

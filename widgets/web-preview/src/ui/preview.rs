@@ -7161,6 +7161,155 @@ mod tests {
             assert_eq!(held, Some(MouseButton::Left));
         }
 
+        fn segment(window: &Window, label: &str) -> usize {
+            let control = window.find(|tree, id| tree.accessible_label(id) == Some(label));
+            let control = window.screen.tree.get::<SegmentedControl>(control).unwrap();
+            control
+                .selected()
+                .iter()
+                .position(|chosen| *chosen)
+                .unwrap()
+        }
+
+        #[test]
+        fn a_size_that_the_arrows_chose_is_taken_by_the_space_after_it() {
+            const DESKTOP_SEGMENT: usize = 2;
+            let nothing: fn(&mut Window) = nothing;
+            let a_turn: fn(&mut Window) = |window| window.turn_the_wheel(window.at(150.0, 60.0));
+            let a_view_of_the_same_size: fn(&mut Window) = |window| {
+                window.receive(vec![LinkEvent::Session(Box::new(SessionView {
+                    revision: 2,
+                    viewport: Viewport::DESKTOP,
+                    title: "別の題名".into(),
+                    ..view()
+                }))]);
+            };
+            let viewport = Viewport::TABLET;
+            for (arrow, expected) in [
+                (Key::ArrowLeft, Request::SetViewport { viewport }),
+                (
+                    Key::ArrowRight,
+                    Request::Resize {
+                        width: None,
+                        height: None,
+                    },
+                ),
+            ] {
+                for between in [nothing, a_turn, a_view_of_the_same_size] {
+                    let session = SessionView {
+                        viewport: Viewport::DESKTOP,
+                        ..view()
+                    };
+                    let mut window = Window::connected(ONE_PANE, session);
+                    window.show(None);
+                    window.focus("画面サイズ");
+                    window.wait(A_MOMENT);
+                    let mut sent = window.sent_while(|window| {
+                        window.press_key(arrow);
+                        between(window);
+                        window.press_key(Key::Space);
+                    });
+                    sent.retain(|request| turned(request).is_none());
+                    assert_eq!(sent, std::slice::from_ref(&expected), "{arrow:?}");
+                    assert_eq!(segment(&window, "画面サイズ"), DESKTOP_SEGMENT);
+                }
+            }
+        }
+
+        fn labels_of_the_widgets_that_a_sync_changes(window: &mut Window) -> Vec<String> {
+            let shift = Modifiers {
+                shift: true,
+                ..Modifiers::on_apple()
+            };
+            let selecting = |key| Event::KeyDown {
+                key,
+                modifiers: shift,
+            };
+            let events = [
+                key(Key::End),
+                key(Key::ArrowLeft),
+                key(Key::ArrowLeft),
+                selecting(Key::ArrowLeft),
+                key(Key::ArrowRight),
+                key(Key::ArrowDown),
+                key(Key::ArrowUp),
+                Event::Text("7".into()),
+                key(Key::Home),
+                selecting(Key::ArrowRight),
+                key(Key::ArrowRight),
+            ];
+            let (mut walked, mut labels) = (Vec::new(), Vec::new());
+            loop {
+                window.screen.tree.focus_next(false);
+                let focused = window.screen.tree.focused().unwrap();
+                if walked.contains(&focused) {
+                    return labels;
+                }
+                walked.push(focused);
+                for event in &events {
+                    window.screen.tree.set_focus(Some(focused));
+                    window.send(event.clone());
+                    window.draw();
+                    let drawn = window.screen.tree.display_list().commands().to_vec();
+                    window.settle();
+                    if window.screen.tree.display_list().commands() != drawn {
+                        let label = window.screen.tree.accessible_label(focused);
+                        labels.push(format!("{event:?} in {label:?} {focused:?}"));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_sync_without_news_leaves_every_widget_as_the_last_key_left_it() {
+            let with_a_custom_size = || SessionView {
+                viewport: Viewport {
+                    custom: true,
+                    ..viewport()
+                },
+                ..view()
+            };
+            let without_a_browser = || SessionView {
+                phase: Phase::NoBrowser {
+                    searched: Vec::new(),
+                },
+                ..view()
+            };
+            let with_a_comment = || {
+                let mut window = Window::marking(ONE_PANE);
+                window.click(window.at(100.0, 50.0));
+                window.send(Event::Text("余白".into()));
+                window
+            };
+            let beside_the_side_panel = |tab: usize| {
+                let mut window = Window::browsing(TWO_PANES);
+                window.fill_the_side_panel();
+                window.screen.show_tab(tab);
+                window.screen.state.selected = Some(1);
+                window.settle();
+                window
+            };
+            for (mut window, has) in [
+                (Window::browsing(ONE_PANE), "画面サイズ"),
+                (Window::connected(ONE_PANE, with_a_custom_size()), "幅"),
+                (
+                    Window::connected(ONE_PANE, without_a_browser()),
+                    "ブラウザの実行ファイル",
+                ),
+                (with_a_comment(), "注釈のコメント"),
+                (beside_the_side_panel(0), "コンソールの絞り込み"),
+                (
+                    beside_the_side_panel(FEEDBACK_TAB),
+                    "選択した注釈のコメント",
+                ),
+            ] {
+                let widget = window.find(|tree, id| tree.accessible_label(id) == Some(has));
+                assert!(window.screen.tree.is_visible(widget), "{has}");
+                let changed = labels_of_the_widgets_that_a_sync_changes(&mut window);
+                assert_eq!(changed, [""; 0], "beside {has}");
+            }
+        }
+
         const FIRST_TURN: [f64; 3] = [150.0, 60.0, -20.0];
         const NEXT_TURN: [f64; 3] = [170.0, 60.0, -20.0];
 

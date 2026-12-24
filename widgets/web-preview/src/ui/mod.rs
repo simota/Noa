@@ -337,6 +337,7 @@ pub(crate) struct WebPreview {
     layout: Option<Layout>,
     side_width: f32,
     synced: bool,
+    awaits_a_layout: bool,
 }
 
 impl WebPreview {
@@ -480,6 +481,7 @@ impl WebPreview {
             layout: None,
             side_width: SIDE_WIDTH,
             synced: false,
+            awaits_a_layout: true,
         }
     }
 
@@ -495,6 +497,7 @@ impl WebPreview {
         let presence = presence(&self.state);
         show_status(&mut self.tree, &self.status, Some(&presence), &notice);
         self.synced = true;
+        self.awaits_a_layout = true;
     }
 
     fn adapt_layout(&mut self, viewport: Size) {
@@ -876,6 +879,12 @@ impl Screen for WebPreview {
         self.sync(text);
     }
 
+    fn needs_update(&self, viewport: Size) -> bool {
+        self.awaits_a_layout
+            || self.tree.needs_update(viewport)
+            || self.tree.wants_animation_frame()
+    }
+
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         if !self.synced {
             self.sync(text);
@@ -891,6 +900,7 @@ impl Screen for WebPreview {
         for panel in self.panels.each() {
             panel.placed(&self.tree);
         }
+        self.awaits_a_layout = false;
         changed
     }
 }

@@ -149,8 +149,11 @@ impl Toolbar {
 
     fn follow_viewport(&mut self, tree: &mut UiTree, viewport: Viewport, state: &UiState) {
         let preset = preset_of(viewport);
+        let segment = preset.unwrap_or(CUSTOM_SEGMENT);
         tree.update::<SegmentedControl, _>(self.viewports, |choice, cx| {
-            choice.set_selected(cx, &[preset.unwrap_or(CUSTOM_SEGMENT)]);
+            if !choice.selected()[segment] {
+                choice.set_selected(cx, &[segment]);
+            }
         });
         tree.set_hidden(self.sides, preset.is_some());
 

@@ -39,6 +39,10 @@ const NAMES_THAT_HIDE_THE_NEXT: [&str; 4] = [
     "Set-Cookie",
 ];
 const WORDED_BY_THE_PROTOCOL: [&str; 4] = ["type", "subtype", "objectId", "overflow"];
+// https://www.unicode.org/reports/tr14/#Table1: the classes BK, CR, LF and NL always break a line.
+const LINE_BREAKS: [char; 7] = [
+    '\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}',
+];
 const WELL_KNOWN_PHRASES: [&str; 7] = [
     "Invalid or unexpected token",
     "Unexpected token",
@@ -117,7 +121,7 @@ fn name_of_a_secret(text: &str) -> Option<&'static str> {
 }
 
 fn is_structured(text: &str) -> bool {
-    text.contains([':', '=', '[', '{', '"', '\'', '\n', '\r'])
+    text.contains([':', '=', '[', '{', '"', '\'']) || text.contains(LINE_BREAKS)
 }
 
 fn name_held_by(text: &str) -> Option<&'static str> {
@@ -1495,6 +1499,47 @@ mod tests {
             assert_eq!(
                 shown_text(&format!("{name}: kept")),
                 format!("{name}: kept")
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_before_any_line_break_hides_what_is_logged_and_thrown() {
+        for line_break in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            for name in NAMES_OF_SECRETS {
+                let raw = format!("{name}{line_break}dummy");
+                let mut recorder = Recorder::new();
+                let arguments = json!([string("before"), string(&raw), string("after")]);
+                let logged = log(&mut recorder, "log", arguments).text;
+                assert_eq!(
+                    logged,
+                    format!("before {} after", hidden_as(name)),
+                    "{raw:?}"
+                );
+                for details in [
+                    json!({"text": "Uncaught", "exception": string(&raw)}),
+                    json!({"text": "Uncaught", "exception": {"type": "symbol", "description": raw}}),
+                    json!({"text": raw}),
+                ] {
+                    let thrown = json!({ "exceptionDetails": details });
+                    recorder.on_event(&event("Runtime.exceptionThrown", thrown));
+                }
+                let entry = json!({"entry": {"level": "error", "text": raw}});
+                recorder.on_event(&event("Log.entryAdded", entry));
+                let entries = recorder.console(&ConsoleFilter::default());
+                assert_eq!(entries.len(), 5);
+                for entry in entries {
+                    assert!(entry.text.contains(&hidden_as(name)), "{raw:?}: {entry:?}");
+                    assert!(!entry.text.contains("dummy"), "{raw:?}: {entry:?}");
+                }
+            }
+            let plain = format!("Accept{line_break}kept");
+            let mut recorder = Recorder::new();
+            assert_eq!(
+                log(&mut recorder, "log", json!([string(&plain)])).text,
+                plain
             );
         }
     }

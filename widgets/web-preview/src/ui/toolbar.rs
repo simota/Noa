@@ -171,11 +171,22 @@ impl Toolbar {
         }
     }
 
-    fn choose_viewport(segment: usize) -> Action {
+    fn choose_viewport(&mut self, segment: usize, tree: &mut UiTree) -> Action {
         match PRESETS.get(segment) {
-            Some(&(_, viewport)) => Action::Request(Request::SetViewport { viewport }),
+            Some(&(_, viewport)) => {
+                self.end_the_editing(tree);
+                Action::Request(Request::SetViewport { viewport })
+            }
             None => resize(None, None),
         }
+    }
+
+    fn end_the_editing(&mut self, tree: &mut UiTree) {
+        for side in [&mut self.width, &mut self.height] {
+            side.drop_what_is_typed(tree);
+        }
+        // noa-gpui-core 0.4.0 repeats the step of a held arrow until its field loses the pointer.
+        tree.set_enabled(self.sides, false);
     }
 
     fn open(&mut self, address: &str, state: &UiState) -> Vec<Action> {
@@ -216,7 +227,7 @@ impl Toolbar {
         if let Some(SelectionChanged(segment)) = message.downcast_ref()
             && source == self.viewports
         {
-            return vec![Self::choose_viewport(*segment)];
+            return vec![self.choose_viewport(*segment, tree)];
         }
         if let Some(ValueChanged(value)) = message.downcast_ref() {
             let changed = |side: &Side| (source == side.field).then_some(*value as u32);
@@ -441,7 +452,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use noa_gpui_core::widgets::Container;
-    use noa_gpui_core::{Event, Key, Modifiers, PointerButton};
+    use noa_gpui_core::{
+        Event, Key, Modifiers, PointerButton, access_id, access_item_id, accesskit,
+    };
     use noa_gpui_scene::{Point, Size};
     use web_preview::model::{Feedback, FrozenFrame};
 
@@ -626,6 +639,28 @@ mod tests {
                 rect.x + rect.width * share,
                 rect.y + rect.height / 2.0,
             ))
+        }
+
+        fn act_by_technology(
+            &mut self,
+            action: accesskit::Action,
+            target_node: accesskit::NodeId,
+        ) -> Vec<Action> {
+            let request = accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            };
+            self.tree.accessibility_action(&request, &mut self.text);
+            let mut actions = self.handle_messages();
+            actions.extend(self.lay_out());
+            actions
+        }
+
+        fn choose_by_technology(&mut self, segment: usize) -> Vec<Action> {
+            let target = access_item_id(self.toolbar.viewports, segment);
+            self.act_by_technology(accesskit::Action::Click, target)
         }
 
         fn chord(&mut self, key: char) -> Vec<Action> {
@@ -959,6 +994,23 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_that_assistive_technology_chooses_ends_the_editing_of_both_sides() {
+        for (segment, (_, viewport)) in PRESETS.into_iter().enumerate() {
+            for typed in [0, 1] {
+                let mut bench = Bench::custom(600, 800);
+                let side = bench.sides()[typed];
+                bench.write(side, "700");
+                assert_eq!(bench.choose_by_technology(segment), preset(viewport));
+                assert_eq!(bench.shown_size(), ["600", "800"]);
+                assert_eq!(bench.send(Event::PointerLeave), []);
+                bench.answer(viewport);
+                assert_eq!(bench.send(Event::PointerLeave), []);
+                assert_eq!(bench.segment(), segment);
+            }
+        }
+    }
+
+    #[test]
     fn a_side_that_is_typed_when_the_connection_is_lost_is_not_sent() {
         let mut bench = Bench::custom(600, 800);
         let [wide, _] = bench.sides();
@@ -1117,14 +1169,16 @@ mod tests {
         Commit,
         Leave,
         EditTheAddress,
+        EditTheAddressByAssistiveTechnology,
         Choose(usize),
+        ChooseByAssistiveTechnology(usize),
         Deliver { leaves_views_out: bool },
         AnswerOne,
     }
 
     impl Step {
         fn thrown(dice: &mut Dice) -> Step {
-            match dice.below(17) {
+            match dice.below(20) {
                 0..3 => Step::Raise(dice.below(2)),
                 3 => Step::Lower(dice.below(2)),
                 4..6 => Step::Type(dice.below(2), 100 + dice.below(2_000) as u32),
@@ -1136,6 +1190,8 @@ mod tests {
                     leaves_views_out: dice.below(2) == 0,
                 },
                 13 => Step::EditTheAddress,
+                14 => Step::EditTheAddressByAssistiveTechnology,
+                15..17 => Step::ChooseByAssistiveTechnology(dice.below(CUSTOM_SEGMENT + 1)),
                 _ => Step::AnswerOne,
             }
         }
@@ -1160,13 +1216,20 @@ mod tests {
                     next[side] -= 1.0;
                 }
                 Step::Type(side, _) if has_sides => entered[side] = false,
-                Step::Choose(segment) if segment < PRESETS.len() => {
+                Step::Choose(segment) | Step::ChooseByAssistiveTechnology(segment)
+                    if segment < PRESETS.len() =>
+                {
                     let chosen = PRESETS[segment].1;
                     if self.segment() != segment {
                         return [Some(chosen.width), Some(chosen.height)];
                     }
                 }
-                Step::Choose(_) | Step::Commit | Step::Leave | Step::EditTheAddress => {}
+                Step::Choose(_)
+                | Step::ChooseByAssistiveTechnology(_)
+                | Step::Commit
+                | Step::Leave
+                | Step::EditTheAddress
+                | Step::EditTheAddressByAssistiveTechnology => {}
                 _ => return [None, None],
             }
             let longest = [3840.0, 2160.0];
@@ -1201,7 +1264,14 @@ mod tests {
                     self.tree.set_focus(None);
                     actions
                 }
+                Step::EditTheAddressByAssistiveTechnology => {
+                    let address = access_id(self.toolbar.address);
+                    let actions = self.act_by_technology(accesskit::Action::Focus, address);
+                    self.tree.set_focus(None);
+                    actions
+                }
                 Step::Choose(segment) => self.choose(segment),
+                Step::ChooseByAssistiveTechnology(segment) => self.choose_by_technology(segment),
                 _ => Vec::new(),
             }
         }

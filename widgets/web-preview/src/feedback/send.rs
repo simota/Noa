@@ -187,6 +187,12 @@ fn deliver(noa: &mut impl Noa, pane: &AgentPane, text: &str) -> Result<()> {
                 "入力欄に下書きがあります。何も貼り付けていません",
             ));
         }
+        InputLine::TakesCommands => {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Claude Code の vim が INSERT モードではありません。何も貼り付けていません",
+            ));
+        }
         InputLine::Unseen => return Err(Error::new(ErrorCode::Conflict, UNSEEN_INPUT)),
     }
 
@@ -300,6 +306,7 @@ fn ready(panel: &Panel) -> Result<()> {
 enum InputLine {
     Empty,
     Draft,
+    TakesCommands,
     Unseen,
 }
 
@@ -307,6 +314,9 @@ const SHORTEST_EDGE: usize = 20;
 const EMPTY_CELL: char = ' ';
 const SEPARATORS: [char; 2] = [EMPTY_CELL, '\u{a0}'];
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
+const SHORTCUTS_HINT: &str = "? for shortcuts";
+const MODE_HINT: &str = "(shift+tab to cycle)";
+const VIM_INSERT: &str = "INSERT";
 
 type EmptyScreen = &'static [Part];
 
@@ -314,8 +324,16 @@ type EmptyScreen = &'static [Part];
 enum Part {
     Blank,
     Edge,
-    Input { sign: char, may_be_bare: bool },
-    Footer(&'static str),
+    Input {
+        sign: char,
+        may_be_bare: bool,
+    },
+    StatusLine,
+    ClaudeMode,
+    Footer {
+        text: &'static str,
+        more_after: Option<&'static str>,
+    },
 }
 
 const NAME: &str = "{name}";
@@ -330,7 +348,8 @@ const CLAUDE: &[EmptyScreen] = &[
             may_be_bare: true,
         },
         Part::Edge,
-        Part::Footer("  ? for shortcuts"),
+        Part::StatusLine,
+        Part::ClaudeMode,
     ],
     &[
         Part::Blank,
@@ -348,8 +367,14 @@ const CODEX: &[EmptyScreen] = &[&[
         may_be_bare: false,
     },
     Part::Blank,
-    Part::Footer("  {name} {name} · {name} · Context {percent} left"),
-    Part::Footer("  ← for agents · ? for shortcuts"),
+    Part::Footer {
+        text: "  {name} {name} · {name} · Context {percent} left",
+        more_after: Some(" · "),
+    },
+    Part::Footer {
+        text: "  ← for agents · ? for shortcuts",
+        more_after: Some("  "),
+    },
 ]];
 const AGY: &[EmptyScreen] = &[&[
     Part::Edge,
@@ -358,7 +383,10 @@ const AGY: &[EmptyScreen] = &[&[
         may_be_bare: false,
     },
     Part::Edge,
-    Part::Footer("♊ Idle {name}"),
+    Part::Footer {
+        text: "♊ Idle {name}",
+        more_after: None,
+    },
 ]];
 
 fn empty_screens(agent: &str) -> &'static [EmptyScreen] {
@@ -383,16 +411,32 @@ fn input_line(rows: &[Row], agent: &str) -> InputLine {
 }
 
 fn input_in(lines: &[Line], screen: EmptyScreen) -> Option<InputLine> {
-    let top = lines.len().checked_sub(screen.len())?;
-    let (above, tail) = lines.split_at(top);
-    let mut named = tail.iter().zip(screen);
-    if !named.all(|(line, part)| part.names(line)) || !holds_one_frame(above, tail) {
+    let mut above = lines;
+    let mut tail = Vec::new();
+    for part in screen.iter().rev() {
+        if let Part::StatusLine = part {
+            while let Some((line, rest)) = above.split_last()
+                && part.names(line)
+            {
+                above = rest;
+            }
+            continue;
+        }
+        let (line, rest) = above.split_last()?;
+        if !part.names(line) {
+            return None;
+        }
+        tail.push((part, line));
+        above = rest;
+    }
+    tail.reverse();
+    if !holds_one_frame(above, &tail) {
         return None;
     }
-    let input = tail
-        .iter()
-        .zip(screen)
-        .find_map(|(line, part)| part.input_of(line))?;
+    if tail.iter().any(|(part, line)| part.takes_commands(line)) {
+        return Some(InputLine::TakesCommands);
+    }
+    let input = tail.iter().find_map(|(part, line)| part.input_of(line))?;
     Some(if input.is_untyped() {
         InputLine::Empty
     } else {
@@ -400,16 +444,19 @@ fn input_in(lines: &[Line], screen: EmptyScreen) -> Option<InputLine> {
     })
 }
 
-fn holds_one_frame(above: &[Line], tail: &[Line]) -> bool {
+fn holds_one_frame(above: &[Line], tail: &[(&Part, &Line)]) -> bool {
     let edges: Vec<String> = tail
         .iter()
-        .filter(|line| line.is_edge())
-        .map(Line::text)
+        .filter(|(_, line)| line.is_edge())
+        .map(|(_, line)| line.text())
         .collect();
+    if edges.is_empty() {
+        return true;
+    }
     let another_starts_above = above
         .windows(2)
         .any(|pair| pair[0].is_edge() && pair[1].starts_with_a_sign())
-        || (above.last().is_some_and(Line::is_edge) && tail[0].is_edge());
+        || (above.last().is_some_and(Line::is_edge) && tail[0].1.is_edge());
     edges.windows(2).all(|pair| pair[0] == pair[1]) && !another_starts_above
 }
 
@@ -421,14 +468,25 @@ impl Part {
             Self::Input { sign, may_be_bare } => line
                 .after_sign(sign)
                 .is_some_and(|input| may_be_bare || !input.is_blank()),
-            Self::Footer(footer) => line.is_footer(footer),
+            Self::StatusLine => !line.is_edge(),
+            Self::ClaudeMode => line.is_claude_mode(),
+            Self::Footer { text, more_after } => line.is_footer(text, more_after),
         }
+    }
+
+    fn takes_commands(self, line: &Line) -> bool {
+        matches!(self, Self::ClaudeMode)
+            && vim_mode(&line.text()).is_some_and(|mode| mode != VIM_INSERT)
     }
 
     fn input_of(self, line: &Line) -> Option<Line> {
         match self {
             Self::Input { sign, .. } => line.after_sign(sign),
-            Self::Blank | Self::Edge | Self::Footer(_) => None,
+            Self::Blank
+            | Self::Edge
+            | Self::StatusLine
+            | Self::ClaudeMode
+            | Self::Footer { .. } => None,
         }
     }
 }
@@ -462,11 +520,16 @@ impl Line {
         text.chars().count() >= SHORTEST_EDGE && text.chars().all(|character| character == '─')
     }
 
-    fn is_footer(&self, footer: &str) -> bool {
+    fn is_footer(&self, footer: &str, more_after: Option<&str>) -> bool {
         let text = self.text();
-        let words: Vec<&str> = text.split(' ').collect();
         let expected: Vec<&str> = footer.split(' ').collect();
-        words.len() == expected.len()
+        let end = text
+            .match_indices(' ')
+            .nth(expected.len() - 1)
+            .map_or(text.len(), |(at, _)| at);
+        let (drawn, more) = text.split_at(end);
+        let words: Vec<&str> = drawn.split(' ').collect();
+        let is_drawn = words.len() == expected.len()
             && words
                 .iter()
                 .zip(expected)
@@ -474,7 +537,18 @@ impl Line {
                     NAME => is_name(word),
                     PERCENT => word.strip_suffix('%').is_some_and(is_number),
                     _ => *word == expected,
-                })
+                });
+        is_drawn && (more.is_empty() || more_after.is_some_and(|gap| more.starts_with(gap)))
+    }
+
+    fn is_claude_mode(&self) -> bool {
+        let text = self.text();
+        let Some(mode) = text.strip_prefix("  ") else {
+            return false;
+        };
+        let names_a_vim_mode = mode.starts_with("-- ") && vim_mode(mode).is_some();
+        let ends_in_the_hint = mode.ends_with(MODE_HINT) && !mode.starts_with(EMPTY_CELL);
+        names_a_vim_mode || mode == SHORTCUTS_HINT || ends_in_the_hint
     }
 
     fn after_sign(&self, sign: char) -> Option<Line> {
@@ -495,6 +569,11 @@ impl Line {
         let typed = |(character, faint): &(char, bool)| !faint && *character != EMPTY_CELL;
         !self.0.iter().any(typed) && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
     }
+}
+
+fn vim_mode(text: &str) -> Option<&str> {
+    let (_, named) = text.split_once("-- ")?;
+    named.split_once(" --").map(|(name, _)| name)
 }
 
 fn is_name(word: &str) -> bool {
@@ -745,6 +824,12 @@ mod tests {
     const CODEX_KEYS: &str = "  ← for agents · ? for shortcuts";
     const PROMPT: &str = "ここを直してください\n\n1. 余白";
     const PANE: u64 = 7;
+    const SAMPLES: &str = include_str!("../../tests/fixture/pane-samples.json");
+    const UNSURE: &str = "入力欄が空か確かめられません。何も貼り付けていません";
+    const DRAFT: &str = "入力欄に下書きがあります。何も貼り付けていません";
+    const VIM: &str = "Claude Code の vim が INSERT モードではありません。何も貼り付けていません";
+    const PASTED_TEXT: &str = "[Pasted text #1 +20 lines]";
+    const IMAGE: &str = "[Image #1]";
 
     fn row(spans: &[(&str, bool)]) -> Row {
         Row {
@@ -787,6 +872,84 @@ mod tests {
 
     fn placeholder(sign: &str, text: &str) -> Row {
         row(&[(sign, false), (text, true)])
+    }
+
+    #[derive(Deserialize)]
+    struct Sample {
+        agent: String,
+        rows: Vec<Row>,
+    }
+
+    fn sample(agent: &str) -> Vec<Row> {
+        let samples: Vec<Sample> = serde_json::from_str(SAMPLES).unwrap();
+        let mut drawn = samples.into_iter().filter(|sample| sample.agent == agent);
+        let sample = drawn.next().unwrap();
+        assert!(drawn.next().is_none());
+        sample.rows
+    }
+
+    struct ClaudeSample {
+        above: Vec<Row>,
+        edge: Row,
+        input: Row,
+        status: Vec<Row>,
+        mode: Row,
+    }
+
+    impl ClaudeSample {
+        fn new() -> Self {
+            let [blank, edge, input, lower_edge, first, second, mode] =
+                <[Row; 7]>::try_from(sample("claude")).unwrap();
+            assert_eq!(edge.spans, lower_edge.spans);
+            Self {
+                above: vec![blank],
+                edge,
+                input,
+                status: vec![first, second],
+                mode,
+            }
+        }
+
+        fn typed(text: &str, faint: bool) -> Self {
+            let mut claude = Self::new();
+            claude.input.spans[1] = row(&[(text, faint)]).spans.remove(0);
+            claude
+        }
+
+        fn status(mut self, rows: Vec<Row>) -> Self {
+            self.status = rows;
+            self
+        }
+
+        fn last(mut self, text: &str) -> Self {
+            self.mode = row(&[(text, false)]);
+            self
+        }
+
+        fn rows(self) -> Vec<Row> {
+            let input = vec![self.input.clone()];
+            self.rows_around(input)
+        }
+
+        fn rows_around(self, input: Vec<Row>) -> Vec<Row> {
+            let mut rows = self.above;
+            rows.push(self.edge.clone());
+            rows.extend(input);
+            rows.push(self.edge);
+            rows.extend(self.status);
+            rows.push(self.mode);
+            rows
+        }
+    }
+
+    const CODEX_INPUT: usize = 1;
+    const CODEX_MODEL_ROW: usize = 3;
+    const CODEX_KEYS_ROW: usize = 4;
+
+    fn codex_sample_typed(text: &str, faint: bool) -> Vec<Row> {
+        let mut rows = sample("codex");
+        rows[CODEX_INPUT].spans[2] = row(&[(text, faint)]).spans.remove(0);
+        rows
     }
 
     fn panel(state: Option<&str>) -> Panel {
@@ -982,6 +1145,50 @@ mod tests {
             error.message
         );
         assert_eq!(texts(&calls), [pasted()]);
+    }
+
+    fn deliver_to(kind: &str, screen: Vec<Row>) -> (Result<()>, Vec<Call>) {
+        let mut held = panel(Some("input"));
+        agent(&mut held).kind = Some(kind.into());
+        let mut noa = FakeNoa::ready().showing(screen);
+        noa.listings = [Ok(vec![held.clone()]), Ok(vec![held])].into();
+        let pane = AgentPane {
+            kind: kind.into(),
+            ..chosen()
+        };
+        let result = deliver(&mut noa, &pane, PROMPT);
+        let calls = noa.calls.borrow().clone();
+        (result, calls)
+    }
+
+    #[track_caller]
+    fn takes_the_prompt(kind: &str, screen: Vec<Row>) {
+        let shown = format!("{screen:#?}");
+        let (result, calls) = deliver_to(kind, screen);
+        assert_eq!(result, Ok(()), "{shown}");
+        assert_eq!(
+            calls,
+            [
+                Call::Panes,
+                Call::Screen(PANE),
+                pasted(),
+                Call::Pause(Duration::from_millis(150)),
+                Call::Panes,
+                entered(),
+            ]
+        );
+    }
+
+    #[track_caller]
+    fn refuses(kind: &str, screen: Vec<Row>, reason: &str) {
+        let shown = format!("{screen:#?}");
+        let (result, calls) = deliver_to(kind, screen);
+        assert_eq!(
+            result,
+            Err(Error::new(ErrorCode::Conflict, reason)),
+            "{shown}"
+        );
+        assert_eq!(calls, [Call::Panes, Call::Screen(PANE)]);
     }
 
     #[test]
@@ -1213,6 +1420,13 @@ mod tests {
     fn one_more_row_anywhere_in_a_known_empty_screen_leaves_it_unsure() {
         for (agent, top, empty) in known_empty_screens() {
             assert_eq!(input_line(&empty, agent), InputLine::Empty, "{agent}");
+            let lines: Vec<Line> = empty.iter().map(Line::of).collect();
+            let edges: Vec<usize> = (0..lines.len()).filter(|&at| lines[at].is_edge()).collect();
+            let last = lines.iter().rposition(|line| !line.is_blank()).unwrap();
+            let status_line = match (agent, edges.as_slice()) {
+                ("claude", [_, lower_edge]) => lower_edge + 1..last + 1,
+                _ => 0..0,
+            };
             for stray in [
                 "❯ 下書き",
                 "❯ ",
@@ -1224,7 +1438,7 @@ mod tests {
                 "[Pasted text #1 +20 lines]",
                 "  [Image #1]",
             ] {
-                for at in top + 1..=empty.len() {
+                for at in (top + 1..=empty.len()).filter(|at| !status_line.contains(at)) {
                     let mut rows = empty.clone();
                     rows.insert(at, plain(&[stray]).remove(0));
                     let read = input_line(&rows, agent);
@@ -1419,6 +1633,327 @@ mod tests {
             (plain(&["  › 引用", CODEX_MODEL]), InputLine::Unseen),
         ] {
             assert_eq!(input_line(&rows, "codex"), expected, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn the_sample_of_claude_takes_the_prompt() {
+        takes_the_prompt("claude", sample("claude"));
+        takes_the_prompt("claude", ClaudeSample::new().rows());
+    }
+
+    #[test]
+    fn claude_with_any_number_of_status_rows_takes_the_prompt() {
+        takes_the_prompt("claude", ClaudeSample::new().status(Vec::new()).rows());
+        let mut five = ClaudeSample::new().status;
+        five.extend(ClaudeSample::new().status);
+        five.extend(sample("claude").drain(..1));
+        assert_eq!(five.len(), 5);
+        takes_the_prompt("claude", ClaudeSample::new().status(five).rows());
+    }
+
+    #[test]
+    fn the_text_of_claudes_status_line_is_not_read() {
+        for text in [
+            "❯ ",
+            "下書き",
+            PASTED_TEXT,
+            "? for shortcuts",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+        ] {
+            for faint in [false, true] {
+                for at in 0..=2 {
+                    let mut status = ClaudeSample::new().status;
+                    status.insert(at, row(&[(text, faint)]));
+                    takes_the_prompt("claude", ClaudeSample::new().status(status).rows());
+                }
+                let alone = vec![row(&[(text, faint)])];
+                takes_the_prompt("claude", ClaudeSample::new().status(alone).rows());
+            }
+        }
+    }
+
+    #[test]
+    fn claude_with_its_shortcuts_hint_as_the_last_row_takes_the_prompt() {
+        takes_the_prompt(
+            "claude",
+            ClaudeSample::new().last("  ? for shortcuts").rows(),
+        );
+    }
+
+    #[test]
+    fn claude_without_a_vim_mode_in_its_mode_row_takes_the_prompt() {
+        let mut claude = ClaudeSample::new();
+        let vim_mode = claude.mode.spans.remove(1);
+        assert_eq!(vim_mode.text, "-- INSERT -- ");
+        takes_the_prompt("claude", claude.rows());
+    }
+
+    #[test]
+    fn any_text_that_ends_in_the_mode_hint_is_the_mode_row_of_claude() {
+        for text in [
+            "  ⏸ plan mode on (shift+tab to cycle)",
+            "  -- INSERT (shift+tab to cycle)",
+            "  ❯ 2. Yes (shift+tab to cycle)",
+        ] {
+            takes_the_prompt("claude", ClaudeSample::new().last(text).rows());
+        }
+    }
+
+    #[test]
+    fn claude_with_nothing_after_its_vim_mode_takes_the_prompt() {
+        let mut claude = ClaudeSample::new();
+        claude.mode.spans.truncate(2);
+        takes_the_prompt("claude", claude.rows());
+    }
+
+    #[test]
+    fn claude_with_a_plain_space_after_its_sign_takes_the_prompt() {
+        let mut claude = ClaudeSample::new();
+        claude.input.spans[0].text = "❯ ".into();
+        takes_the_prompt("claude", claude.rows());
+    }
+
+    #[test]
+    fn a_text_typed_into_the_sample_of_claude_is_a_draft() {
+        refuses(
+            "claude",
+            ClaudeSample::typed("途中の文", false).rows(),
+            DRAFT,
+        );
+    }
+
+    #[test]
+    fn a_pasted_text_in_the_sample_of_claude_is_a_draft() {
+        refuses(
+            "claude",
+            ClaudeSample::typed(PASTED_TEXT, false).rows(),
+            DRAFT,
+        );
+    }
+
+    #[test]
+    fn a_faint_pasted_text_in_the_sample_of_claude_is_a_draft() {
+        refuses(
+            "claude",
+            ClaudeSample::typed(PASTED_TEXT, true).rows(),
+            DRAFT,
+        );
+    }
+
+    #[test]
+    fn a_pasted_image_in_the_sample_of_claude_is_a_draft() {
+        refuses("claude", ClaudeSample::typed(IMAGE, false).rows(), DRAFT);
+    }
+
+    #[test]
+    fn a_faint_pasted_image_in_the_sample_of_claude_is_a_draft() {
+        refuses("claude", ClaudeSample::typed(IMAGE, true).rows(), DRAFT);
+    }
+
+    #[test]
+    fn a_no_break_space_typed_into_the_sample_of_claude_is_a_draft() {
+        refuses("claude", ClaudeSample::typed("\u{a0}", false).rows(), DRAFT);
+    }
+
+    #[test]
+    fn a_status_line_that_looks_like_an_empty_input_line_hides_no_draft() {
+        for text in ["❯ ", "", "  ? for shortcuts"] {
+            let claude = ClaudeSample::typed("途中の文", false);
+            refuses("claude", claude.status(plain(&[text])).rows(), DRAFT);
+        }
+    }
+
+    #[test]
+    fn a_text_on_two_rows_of_the_sample_of_claude_leaves_it_unsure() {
+        for faint in [false, true] {
+            let first = ClaudeSample::typed("途中の文", false).input;
+            let input = vec![first, row(&[("  二行目", faint)])];
+            refuses("claude", ClaudeSample::new().rows_around(input), UNSURE);
+        }
+    }
+
+    #[test]
+    fn a_permission_question_in_place_of_claudes_input_leaves_it_unsure() {
+        let question = plain(&[
+            " Bash command",
+            "   cargo test",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+        ]);
+        refuses(
+            "claude",
+            ClaudeSample::new().rows_around(question.clone()),
+            UNSURE,
+        );
+        let mut without_a_box = ClaudeSample::new().above;
+        without_a_box.push(ClaudeSample::new().edge);
+        without_a_box.extend(question);
+        without_a_box.extend(plain(&["", " Esc to cancel · Tab to amend"]));
+        refuses("claude", without_a_box, UNSURE);
+    }
+
+    #[test]
+    fn a_real_permission_question_under_a_dotted_rule_in_place_of_claudes_box_leaves_it_unsure() {
+        let mut screen = ClaudeSample::new().above;
+        screen.extend(plain(&[
+            &"╌".repeat(176),
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and don't ask again for NAME in PATH",
+            "   3. No",
+            " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+        ]));
+        refuses("claude", screen, UNSURE);
+    }
+
+    #[test]
+    fn a_menu_below_claudes_input_leaves_it_unsure() {
+        let menu = plain(&[
+            "  /help     Show help",
+            "❯ /model    Set the model",
+            "  /memory   Edit the memory",
+        ]);
+        let mut in_place_of_the_mode_row = ClaudeSample::new().rows();
+        in_place_of_the_mode_row.pop();
+        in_place_of_the_mode_row.extend(menu.clone());
+        refuses("claude", in_place_of_the_mode_row, UNSURE);
+        let mut below_the_mode_row = ClaudeSample::new().rows();
+        below_the_mode_row.extend(menu);
+        refuses("claude", below_the_mode_row, UNSURE);
+    }
+
+    #[test]
+    fn the_sample_of_claude_without_an_input_line_is_unsure() {
+        refuses(
+            "claude",
+            ClaudeSample::new().rows_around(Vec::new()),
+            UNSURE,
+        );
+        let mut without_the_box = ClaudeSample::new().rows();
+        without_the_box.drain(1..=3);
+        refuses("claude", without_the_box, UNSURE);
+    }
+
+    #[test]
+    fn an_edge_in_claudes_status_line_leaves_the_input_line_unsure() {
+        let edge = ClaudeSample::new().edge;
+        for own_edge in [edge, plain(&[RULE]).remove(0)] {
+            for at in 0..=2 {
+                let mut status = ClaudeSample::new().status;
+                status.insert(at, own_edge.clone());
+                refuses("claude", ClaudeSample::new().status(status).rows(), UNSURE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_row_of_claude_that_is_no_mode_row_leaves_the_input_line_unsure() {
+        for last in [
+            "  下書き",
+            "  INSERT",
+            "-- INSERT --",
+            "   -- INSERT --",
+            "  --INSERT--",
+            "  -- INSERT",
+            "? for shortcuts",
+            "  ? for shortcuts 続き",
+            "⏵⏵ auto mode on (shift+tab to cycle)",
+            "   ⏵⏵ auto mode on (shift+tab to cycle)",
+            "  ⏵⏵ auto mode on (shift+tab to cycle) 続き",
+            "  ⏵⏵ auto mode on",
+        ] {
+            refuses("claude", ClaudeSample::new().last(last).rows(), UNSURE);
+        }
+        let mut without_a_mode_row = ClaudeSample::new().rows();
+        without_a_mode_row.pop();
+        refuses("claude", without_a_mode_row, UNSURE);
+    }
+
+    #[track_caller]
+    fn refuses_the_vim_mode(name: &str) {
+        let mut claude = ClaudeSample::new();
+        claude.mode.spans[1].text = format!("-- {name} -- ");
+        refuses("claude", claude.rows(), VIM);
+        let alone = ClaudeSample::new().last(&format!("  -- {name} --"));
+        refuses("claude", alone.rows(), VIM);
+        let later = format!("  ⏵⏵ auto mode on -- {name} -- (shift+tab to cycle)");
+        refuses("claude", ClaudeSample::new().last(&later).rows(), VIM);
+    }
+
+    #[test]
+    fn the_normal_mode_of_vim_gets_nothing() {
+        refuses_the_vim_mode("NORMAL");
+    }
+
+    #[test]
+    fn the_visual_modes_of_vim_get_nothing() {
+        refuses_the_vim_mode("VISUAL");
+        refuses_the_vim_mode("VISUAL LINE");
+    }
+
+    #[test]
+    fn the_sample_of_codex_takes_the_prompt() {
+        takes_the_prompt("codex", sample("codex"));
+    }
+
+    #[test]
+    fn codex_without_a_thread_name_or_a_warning_takes_the_prompt() {
+        let mut unnamed = sample("codex");
+        unnamed[CODEX_MODEL_ROW].spans.truncate(6);
+        takes_the_prompt("codex", unnamed.clone());
+        unnamed[CODEX_KEYS_ROW].spans.truncate(5);
+        takes_the_prompt("codex", unnamed);
+    }
+
+    #[test]
+    fn the_output_above_the_sample_of_codex_is_not_read() {
+        for output in [
+            [RULE, "› 前の依頼", "", "• 直しました"].as_slice(),
+            &[RULE, "❯ 前の依頼", RULE],
+            &["", RULE, "  > 引用", "", RULE],
+        ] {
+            let below = |rows: Vec<Row>| [plain(output), rows].concat();
+            takes_the_prompt("codex", below(sample("codex")));
+            let draft = codex_sample_typed("途中の文", false);
+            refuses("codex", below(draft), DRAFT);
+        }
+    }
+
+    #[test]
+    fn a_text_typed_into_the_sample_of_codex_is_a_draft() {
+        refuses("codex", codex_sample_typed("途中の文", false), DRAFT);
+    }
+
+    #[test]
+    fn a_faint_pasted_text_in_the_sample_of_codex_is_a_draft() {
+        refuses("codex", codex_sample_typed(PASTED_TEXT, true), DRAFT);
+    }
+
+    #[test]
+    fn a_model_row_of_codex_that_goes_on_without_its_separator_is_unsure() {
+        for separator in ["", " ", "  ", "·", " ·", "· ", " - ", "\u{a0}·\u{a0}"] {
+            let mut rows = sample("codex");
+            let spans = &mut rows[CODEX_MODEL_ROW].spans;
+            assert_eq!(spans[6].text, " · ");
+            spans[6].text = separator.into();
+            refuses("codex", rows, UNSURE);
+        }
+        let mut nameless = sample("codex");
+        nameless[CODEX_MODEL_ROW].spans.remove(7);
+        refuses("codex", nameless, UNSURE);
+    }
+
+    #[test]
+    fn a_keys_row_of_codex_that_goes_on_without_its_separator_is_unsure() {
+        for separator in ["", " ", " · ", "\u{a0}\u{a0}"] {
+            let mut rows = sample("codex");
+            let spans = &mut rows[CODEX_KEYS_ROW].spans;
+            assert_eq!(spans[5].text.trim(), "");
+            spans[5].text = separator.into();
+            refuses("codex", rows, UNSURE);
         }
     }
 

@@ -304,6 +304,18 @@ enum Told {
     Over(Option<(f64, f64)>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Inspected {
+    at: (f64, f64),
+    rect: CssRect,
+}
+
+impl Inspected {
+    fn outline_at(&self, point: (f64, f64)) -> Option<CssRect> {
+        (self.at == point || covers(&self.rect, point)).then_some(self.rect)
+    }
+}
+
 #[derive(Default)]
 struct Pointer {
     period: Period,
@@ -320,6 +332,7 @@ struct Pointer {
     wheeled: Vec<WheelTurn>,
     over: Option<(f64, f64)>,
     asked: Option<(f64, f64)>,
+    inspected: Option<Inspected>,
     hover_is_due: bool,
     composition: String,
     told: Vec<Told>,
@@ -516,6 +529,16 @@ impl Pointer {
 
     fn unasked_point(&self) -> Option<(f64, f64)> {
         self.over.filter(|point| self.asked != Some(*point))
+    }
+
+    fn answered(&mut self, rect: CssRect) {
+        if let Some(at) = self.asked {
+            self.inspected = Some(Inspected { at, rect });
+        }
+    }
+
+    fn forget_what_is_not_at(&mut self, point: (f64, f64)) {
+        self.inspected = self.inspected.filter(|inspected| inspected.at == point);
     }
 
     fn marking(&self) -> Option<&Marking> {
@@ -856,11 +879,15 @@ struct Draft {
 }
 
 impl Draft {
-    fn point_to_outline(&self) -> Option<(f64, f64)> {
+    fn point(&self) -> Option<(f64, f64)> {
         match self.mark {
-            MarkRequest::Element(Target::Point { x, y }) if self.outline.is_none() => Some((x, y)),
+            MarkRequest::Element(Target::Point { x, y }) => Some((x, y)),
             _ => None,
         }
+    }
+
+    fn point_to_outline(&self) -> Option<(f64, f64)> {
+        self.point().filter(|_| self.outline.is_none())
     }
 }
 
@@ -1169,8 +1196,7 @@ pub(crate) struct Preview {
     trouble: Option<String>,
     display: Display,
     marks: Marks,
-    outdated_element: Option<ElementInfo>,
-    element_when_asked: Option<ElementInfo>,
+    element_seen: Option<usize>,
     submitted: Option<Submitted>,
     sent_earlier: Vec<SentMark>,
     newest_listed: u64,
@@ -1178,6 +1204,10 @@ pub(crate) struct Preview {
 
 fn input(event: InputEvent) -> Action {
     Action::Request(Request::Input { event })
+}
+
+fn allocation_of(element: &ElementInfo) -> usize {
+    element.selector.as_ptr().addr()
 }
 
 fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
@@ -1247,44 +1277,36 @@ impl Preview {
         frozen.map(|frozen| frozen.id) == self.display.frozen_frame()
     }
 
-    fn element_under(&self, state: &UiState, point: (f64, f64)) -> Option<CssRect> {
-        self.display.pointer.borrow().asked?;
-        if self.outdated_element.is_some() || !self.page_is_the_picture(state) {
-            return None;
+    fn see_the_answer(&mut self, state: &UiState) {
+        let element = state.element.as_ref();
+        let seen = element.map(allocation_of);
+        let is_new = std::mem::replace(&mut self.element_seen, seen) != seen;
+        if let Some(element) = element.filter(|_| is_new) {
+            self.display.pointer.borrow_mut().answered(element.rect);
         }
-        let rect = state.element.as_ref()?.rect;
-        covers(&rect, point).then_some(rect)
     }
 
     fn update_marks(&mut self, state: &UiState) {
-        if self.outdated_element != state.element {
-            self.outdated_element = None;
-        }
+        self.see_the_answer(state);
         let Some(frame) = self.display.frozen_frame() else {
             self.marks = Marks::default();
             return;
         };
+        let is_the_page = self.page_is_the_picture(state);
         let pointer = self.display.pointer.borrow();
-        let (over, asked) = (pointer.over, pointer.asked);
+        let over = pointer.over;
+        let inspected = pointer.inspected.filter(|_| is_the_page);
         let marking = pointer.marking().cloned();
         drop(pointer);
-        let picked = match &self.display.draft {
-            Some(Draft {
-                mark: MarkRequest::Element(Target::Point { x, y }),
-                ..
-            }) if asked == Some((*x, *y)) => self.element_under(state, (*x, *y)),
-            _ => None,
-        };
-        let is_answered = self.element_when_asked != state.element;
-        if let (Some(draft), Some(rect)) = (&mut self.display.draft, picked)
-            && (is_answered || draft.outline.is_some())
+        if let (Some(draft), Some(inspected)) = (&mut self.display.draft, inspected)
+            && draft.point() == Some(inspected.at)
         {
-            draft.outline = Some(rect);
+            draft.outline = Some(inspected.rect);
         }
         let annotating = state.mode == Mode::Annotate;
         let hovered = over
             .filter(|_| annotating)
-            .and_then(|point| self.element_under(state, point));
+            .and_then(|point| inspected?.outline_at(point));
         let draft = self.display.draft.as_ref().filter(|_| annotating);
         let dragged = marking
             .filter(|marking| annotating && marking.is_region)
@@ -1297,7 +1319,7 @@ impl Preview {
                 .filter(|annotation| annotation.frame == frame)
                 .cloned()
                 .collect(),
-            hover: hovered.or_else(|| draft?.outline.or(picked)),
+            hover: hovered.or_else(|| draft?.outline),
             drag: dragged.or_else(|| match draft?.mark {
                 MarkRequest::Region(rect) => Some(rect),
                 MarkRequest::Element(_) => None,
@@ -1402,12 +1424,7 @@ impl Preview {
         if state.demo || !self.page_is_the_picture(state) {
             return Vec::new();
         }
-        let mut pointer = self.display.pointer.borrow_mut();
-        if pointer.asked.is_none() {
-            self.outdated_element.clone_from(&state.element);
-        }
-        self.element_when_asked.clone_from(&state.element);
-        pointer.asked = Some((x, y));
+        self.display.pointer.borrow_mut().asked = Some((x, y));
         vec![Action::Request(Request::Inspect {
             target: Target::Point { x, y },
         })]
@@ -1418,6 +1435,8 @@ impl Preview {
         let mark = if marking.is_region {
             MarkRequest::Region(between(marking.from_css, marking.to_css))
         } else {
+            let mut pointer = self.display.pointer.borrow_mut();
+            pointer.forget_what_is_not_at((x, y));
             MarkRequest::Element(Target::Point { x, y })
         };
         self.display.draft = Some(Draft {
@@ -1431,6 +1450,10 @@ impl Preview {
         tree.set_hidden(self.editor.row, false);
         tree.set_focus(Some(self.editor.comment));
         self.ask_about_the_picked_point(state)
+    }
+
+    fn leave_the_next_answer_to_another_panel(&self) {
+        self.display.pointer.borrow_mut().asked = None;
     }
 
     fn awaits_an_add(&self) -> bool {
@@ -1865,8 +1888,7 @@ impl Panel for Preview {
             trouble: None,
             display,
             marks: Marks::default(),
-            outdated_element: None,
-            element_when_asked: None,
+            element_seen: None,
             submitted: None,
             sent_earlier: Vec::new(),
             newest_listed: 0,
@@ -1900,6 +1922,7 @@ impl Panel for Preview {
             } else if source == widgets.browser {
                 self.take_way(0, tree, state).into_iter().collect()
             } else {
+                self.leave_the_next_answer_to_another_panel();
                 Vec::new()
             };
         }
@@ -1927,7 +1950,10 @@ impl Panel for Preview {
         }
         match widgets.ways.iter().position(|way| *way == source) {
             Some(place) => self.take_way(place, tree, state).into_iter().collect(),
-            None => Vec::new(),
+            None => {
+                self.leave_the_next_answer_to_another_panel();
+                Vec::new()
+            }
         }
     }
 
@@ -2700,6 +2726,13 @@ mod tests {
         y: 0.0,
         width: CSS.0,
         height: CSS.1,
+    };
+
+    const DESKTOP_PAGE: CssRect = CssRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1280.0,
+        height: 800.0,
     };
 
     fn inputs(actions: &[Action]) -> Vec<InputEvent> {
@@ -4422,6 +4455,156 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_element_is_outlined_only_once_the_question_about_it_is_answered() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(280.0, 60.0));
+        bench.answer(BOX);
+        bench.write("余白");
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+
+        assert_eq!(questions(&bench.click(bench.at(150.0, 60.0))).len(), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.move_to(bench.at(152.0, 60.0));
+        bench.wait(0.02);
+        assert_eq!(bench.preview.marks.hover, None);
+        let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
+        let [(1, MarkRequest::Element(Target::Point { x, y }), _)] = added[..] else {
+            panic!("{added:?}");
+        };
+        near((x, y), (150.0, 60.0));
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+    }
+
+    #[test]
+    fn an_element_picked_at_another_of_its_points_is_outlined_again_once_that_is_answered() {
+        let mut bench = Bench::annotating(1);
+        bench.rest(bench.at(280.0, 60.0));
+        bench.answer(BOX);
+        assert_eq!(questions(&bench.click(bench.at(285.0, 60.0))).len(), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+    }
+
+    #[test]
+    fn an_element_is_outlined_on_every_side_where_the_host_rounds_the_point_onto_it() {
+        let found_at = |(x, y): (f64, f64)| {
+            let is_on_the_icon = covers(&ICON, (x.round(), y.round()));
+            if is_on_the_icon { ICON } else { DESKTOP_PAGE }
+        };
+        let mut bench = Bench::annotating(1);
+        let desktop = FrozenFrame {
+            viewport: Viewport::DESKTOP,
+            css_width: DESKTOP_PAGE.width,
+            css_height: DESKTOP_PAGE.height,
+            ..frozen(1)
+        };
+        bench.view().frozen = Some(desktop);
+        let meta = FrameMeta {
+            css_width: DESKTOP_PAGE.width,
+            css_height: DESKTOP_PAGE.height,
+            ..meta(1, Some(1))
+        };
+        bench.preview.receive(Ok((meta, picture())));
+        bench.settle();
+        bench.click(Point::new(bench.page().x + 1.0, bench.page().y + 1.0));
+        let page = bench.page();
+        let per_css = page.width / DESKTOP_PAGE.width as f32;
+        assert!(per_css < 1.0);
+
+        let mut rounded_onto = [0; 4];
+        for step in -8..=8 {
+            let along = step as f32 / 4.0;
+            let (across, down) = (ICON.x as f32 + 20.0, ICON.y as f32 + 20.0);
+            let sides = [
+                (ICON.x as f32 + along, down),
+                ((ICON.x + ICON.width) as f32 + along, down),
+                (across, ICON.y as f32 + along),
+                (across, (ICON.y + ICON.height) as f32 + along),
+            ];
+            for (side, (css_x, css_y)) in sides.into_iter().enumerate() {
+                let pos = Point::new(page.x + css_x * per_css, page.y + css_y * per_css);
+                for act in [Bench::rest as Act, Bench::click as Act] {
+                    let asked = questions(&act(&mut bench, pos));
+                    let point = asked.first().copied().unwrap_or_else(|| {
+                        let pointer = bench.preview.display.pointer.borrow();
+                        pointer.asked.unwrap()
+                    });
+                    let found = found_at(point);
+                    rounded_onto[side] += usize::from(found == ICON && !covers(&ICON, point));
+                    bench.answer(found);
+                    assert_eq!(bench.preview.marks.hover, Some(found), "{point:?}");
+                }
+            }
+        }
+        assert!(
+            rounded_onto.iter().all(|&count| count > 0),
+            "{rounded_onto:?}"
+        );
+    }
+
+    #[test]
+    fn an_element_whose_content_runs_out_of_its_box_is_outlined_where_it_was_pointed_at() {
+        for act in [Bench::rest as Act, Bench::click as Act] {
+            let mut bench = Bench::annotating(1);
+            let below = bench.at(150.0, 120.0);
+            assert_eq!(questions(&act(&mut bench, below)).len(), 1);
+            bench.answer(BOX);
+            assert_eq!(bench.preview.marks.hover, Some(BOX));
+        }
+    }
+
+    #[test]
+    fn an_element_looked_up_in_another_panel_is_not_outlined_as_the_picked_one() {
+        let by_button = |bench: &mut Bench| {
+            let look_up = bench.tree.insert(bench.tree.root(), Button::new("調べる"));
+            bench.settle();
+            bench.click_on(look_up);
+        };
+        let by_return = |bench: &mut Bench| {
+            let selector = TextField::new("CSS セレクター", 200.0);
+            let selector = bench.tree.insert(bench.tree.root(), selector);
+            bench.tree.set_focus(Some(selector));
+            bench.key(Key::Enter, Modifiers::on_apple());
+        };
+        for look_up in [by_button as fn(&mut Bench), by_return as fn(&mut Bench)] {
+            for is_answered_before in [false, true] {
+                let mut bench = Bench::annotating(1);
+                bench.click(bench.at(150.0, 60.0));
+                if is_answered_before {
+                    bench.answer(ICON);
+                }
+                let outline = bench.preview.marks.hover;
+                look_up(&mut bench);
+                bench.answer(BOX);
+                assert_eq!(bench.preview.marks.hover, outline);
+                bench.tree.set_focus(Some(bench.preview.editor.comment));
+                let asked = questions(&bench.write("余白"));
+                assert_eq!(asked.is_empty(), is_answered_before);
+                if !is_answered_before {
+                    bench.answer(ICON);
+                }
+                assert_eq!(bench.preview.marks.hover, Some(ICON));
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_element_is_outlined_again_on_the_next_picture_once_it_is_answered() {
+        let mut bench = Bench::annotating(1);
+        bench.rest(bench.at(150.0, 60.0));
+        bench.answer(BOX);
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        assert_eq!(inspections(&bench.rest(bench.at(150.0, 60.0))), 1);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+    }
+
+    #[test]
     fn the_outline_is_of_the_hovered_or_the_picked_element_in_every_order() {
         #[derive(Clone, Copy, Debug)]
         enum Look {
@@ -4456,6 +4639,7 @@ mod tests {
             let looks = (0..4).map(|place| LOOKS[order / LOOKS.len().pow(place) % LOOKS.len()]);
             let looks: Vec<Look> = looks.collect();
             let (mut hovered, mut picked, mut question) = (None, None, None);
+            let mut answered = Vec::new();
             let after = [Look::Answer, Look::Leave, Look::Answer];
             for (place, look) in looks.iter().copied().chain(after).enumerate() {
                 let actions = match look {
@@ -4465,6 +4649,7 @@ mod tests {
                     }
                     Look::Click(x) => {
                         (hovered, picked) = (None, Some(f64::from(x)));
+                        answered.retain(|at| Some(*at) == picked);
                         bench.click(bench.at(x, 60.0))
                     }
                     Look::Leave => {
@@ -4474,10 +4659,21 @@ mod tests {
                     Look::Answer => {
                         if let Some((x, _)) = question.take() {
                             bench.answer(element_at(x));
+                            answered.push(x.round());
+                            if hovered.or(picked) == Some(x.round()) {
+                                let expected = Some(element_at(x));
+                                assert_eq!(bench.preview.marks.hover, expected, "{looks:?}");
+                            }
                         }
                         Vec::new()
                     }
                 };
+                if let Some(shown) = bench.preview.marks.hover {
+                    let is_shown = |at: &f64| element_at(*at) == shown;
+                    assert!(answered.iter().any(is_shown), "{looks:?} at {place}");
+                    let is_of_the_pick = picked.as_ref().is_some_and(is_shown);
+                    assert!(hovered.is_some() || is_of_the_pick, "{looks:?} at {place}");
+                }
                 question = questions(&actions).last().copied().or(question);
                 if place >= looks.len() && question.is_none() {
                     let expected = hovered.or(picked).map(element_at);

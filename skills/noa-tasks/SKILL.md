@@ -138,7 +138,7 @@ does, and the widget shows the run as its own (実行中 → 確認待ち):
    shows its input box, and the script returns without waiting for the turn.
    `RunClosed` is logged only when no pane was made. Prints one JSON line: `run`,
    `workdir`, `branch`, `base`, `task_file`, `result`, `label`, `paneId`, `sent`
-   (and `screen` when nothing was typed: a trust or login prompt for the human,
+   (and `screen` when nothing was typed: a login prompt for the human,
    or an agent that did not get ready; once resolved, deliver `prompt` with
    `noa send PANE --new-run --enter`). A pane is always reported, never dropped.
 4. Follow it as any worker (noa-orchestration): `noa wait PANE --settle 10

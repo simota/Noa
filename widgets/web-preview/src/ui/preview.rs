@@ -19,15 +19,13 @@ use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
 use web_preview::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
-use web_preview::model::{
-    Annotation, CssRect, ElementInfo, FrameMeta, Load, Mark, Phase, SessionView, Target,
-};
+use web_preview::model::{Annotation, CssRect, FrameMeta, Load, Mark, Phase, SessionView, Target};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
 
 use super::geometry::PageMap;
-use super::panel::{Action, Mode, Panel, UiState};
+use super::panel::{Action, Asked, Mode, Panel, UiState};
 use super::surface::Surface;
 use super::toolbar::{full_width_field, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
@@ -303,16 +301,44 @@ enum Told {
     Over(Option<(f64, f64)>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Inspected {
-    at: (f64, f64),
-    rect: CssRect,
+#[derive(Clone, Copy)]
+struct Question {
+    about: (f64, f64),
+    newest_before: Option<u64>,
+    number: Option<u64>,
+    outline: Option<CssRect>,
 }
 
-impl Inspected {
-    fn outline_at(&self, point: (f64, f64)) -> Option<CssRect> {
-        (self.at == point || covers(&self.rect, point)).then_some(self.rect)
+impl Question {
+    fn follow(&mut self, state: &UiState, is_about_this_page: bool) {
+        let newest = state.inspected.number();
+        if newest != self.newest_before {
+            self.number = self.number.or(newest);
+        }
+        if let (Asked::Done(answered), Some(element)) = (state.inspected, &state.element)
+            && self.number == Some(answered)
+            && is_about_this_page
+        {
+            self.outline = Some(element.rect);
+        }
     }
+
+    fn stands(&self, inspected: Asked) -> bool {
+        let is_open = self
+            .number
+            .is_none_or(|number| inspected == Asked::Open(number));
+        is_open || self.outline.is_some()
+    }
+
+    fn gave_way_to_another(&self, inspected: Asked) -> bool {
+        !self.stands(inspected) && self.number != inspected.number()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hover {
+    at: Point,
+    css: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
@@ -329,9 +355,8 @@ struct Pointer {
     caret: Point,
     moved: Option<(Point, Mods)>,
     wheeled: Vec<WheelTurn>,
-    over: Option<(f64, f64)>,
-    asked: Option<(f64, f64)>,
-    inspected: Option<Inspected>,
+    over: Option<Hover>,
+    question: Option<Question>,
     hover_is_due: bool,
     composition: String,
     told: Vec<Told>,
@@ -445,6 +470,7 @@ impl Pointer {
                 if let Some(map) = self.map {
                     marking.follow(seen.at, map);
                 }
+                self.over = self.hover(seen.at);
                 told.push(Told::Picked(marking));
             }
             Some(Right::Nothing) | None => {}
@@ -525,18 +551,25 @@ impl Pointer {
         matches!(self.period, Period::Marks(_)) && !std::mem::replace(&mut self.hover_is_due, true)
     }
 
-    fn unasked_point(&self) -> Option<(f64, f64)> {
-        self.over.filter(|point| self.asked != Some(*point))
+    fn hover(&self, at: Point) -> Option<Hover> {
+        let css = self.map?.to_css(at).filter(|_| self.down.is_empty())?;
+        Some(Hover { at, css: Some(css) })
     }
 
-    fn answered(&mut self, rect: CssRect) {
-        if let Some(at) = self.asked {
-            self.inspected = Some(Inspected { at, rect });
-        }
+    fn rests(&mut self) -> Option<(f64, f64)> {
+        self.hover_is_due = false;
+        let at = self.over?.at;
+        let css = self.map?.to_css(at);
+        self.over = Some(Hover { at, css });
+        css
     }
 
-    fn forget_what_is_not_at(&mut self, point: (f64, f64)) {
-        self.inspected = self.inspected.filter(|inspected| inspected.at == point);
+    fn hovered(&self) -> Option<(f64, f64)> {
+        self.over?.css
+    }
+
+    fn question_about(&self, point: (f64, f64)) -> Option<Question> {
+        self.question.filter(|question| question.about == point)
     }
 
     fn marking(&self) -> Option<&Marking> {
@@ -553,7 +586,8 @@ impl Pointer {
 
     fn go(&mut self, at: Point, mods: Mods) -> Option<Told> {
         let map = self.map?;
-        let hovered = map.to_css(at).filter(|_| self.down.is_empty());
+        let over = self.hover(at);
+        let hovered = over.and_then(|hover| hover.css);
         match self.period {
             Period::Input => {
                 let held = self.held();
@@ -562,7 +596,7 @@ impl Pointer {
                 Some(Told::Page(InputEvent::Move { x, y, held, mods }))
             }
             Period::Marks(_) => {
-                let was_over = std::mem::replace(&mut self.over, hovered).is_some();
+                let was_over = std::mem::replace(&mut self.over, over).is_some();
                 let marking = self.down.iter_mut().find_map(|down| match &mut down.right {
                     Right::Mark(marking) => Some(marking),
                     Right::Page { .. } | Right::Nothing => None,
@@ -735,7 +769,6 @@ impl Widget for PageArea {
             }
             Event::Timer { .. } => {
                 let mut pointer = self.pointer.borrow_mut();
-                pointer.hover_is_due = false;
                 let told = pointer.flush();
                 tell(cx, &mut pointer, told);
                 cx.emit(AreaNews::Rested);
@@ -873,7 +906,6 @@ impl Marks {
 struct Draft {
     frame: u64,
     mark: MarkRequest,
-    outline: Option<CssRect>,
 }
 
 impl Draft {
@@ -884,9 +916,18 @@ impl Draft {
         }
     }
 
-    fn point_to_outline(&self) -> Option<(f64, f64)> {
-        self.point().filter(|_| self.outline.is_none())
+    fn region(&self) -> Option<CssRect> {
+        match self.mark {
+            MarkRequest::Region(rect) => Some(rect),
+            MarkRequest::Element(_) => None,
+        }
     }
+}
+
+#[derive(Default)]
+struct Outline {
+    element: Option<CssRect>,
+    region: Option<CssRect>,
 }
 
 #[derive(Default)]
@@ -996,6 +1037,36 @@ impl Display {
 
     fn period(&self) -> Period {
         self.pointer.borrow().period
+    }
+
+    fn region_under_way(&self) -> Option<CssRect> {
+        self.pointer.borrow().marking()?.region
+    }
+
+    fn draft_on_show(&self) -> Option<&Draft> {
+        let draft = self.draft.as_ref();
+        draft.filter(|_| self.region_under_way().is_none())
+    }
+
+    fn outline(&self) -> Outline {
+        if !self.annotating {
+            return Outline::default();
+        }
+        if let Some(region) = self.region_under_way() {
+            return Outline {
+                region: Some(region),
+                element: None,
+            };
+        }
+        let pointer = self.pointer.borrow();
+        let point = match &self.draft {
+            Some(draft) => draft.point(),
+            None => pointer.hovered(),
+        };
+        Outline {
+            element: point.and_then(|point| pointer.question_about(point)?.outline),
+            region: self.draft.as_ref().and_then(Draft::region),
+        }
     }
 
     fn frozen_frame(&self) -> Option<u64> {
@@ -1185,7 +1256,6 @@ pub(crate) struct Preview {
     trouble: Option<String>,
     display: Display,
     marks: Marks,
-    element_seen: Option<usize>,
     submitted: Option<Submitted>,
     sent_earlier: Vec<SentMark>,
     newest_listed: u64,
@@ -1193,10 +1263,6 @@ pub(crate) struct Preview {
 
 fn input(event: InputEvent) -> Action {
     Action::Request(Request::Input { event })
-}
-
-fn allocation_of(element: &ElementInfo) -> usize {
-    element.selector.as_ptr().addr()
 }
 
 fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
@@ -1261,45 +1327,25 @@ impl Preview {
         (viewport.width.into(), viewport.height.into())
     }
 
-    fn page_is_the_picture(&self, state: &UiState) -> bool {
+    fn marks_the_page_as_it_is_frozen(&self, state: &UiState) -> bool {
         let frozen = state.view.as_ref().and_then(|view| view.frozen.as_ref());
-        frozen.map(|frozen| frozen.id) == self.display.frozen_frame()
+        frozen.is_some_and(|frozen| self.display.period() == Period::Marks(frozen.id))
     }
 
-    fn see_the_answer(&mut self, state: &UiState) {
-        let element = state.element.as_ref();
-        let seen = element.map(allocation_of);
-        let is_new = std::mem::replace(&mut self.element_seen, seen) != seen;
-        if let Some(element) = element.filter(|_| is_new) {
-            self.display.pointer.borrow_mut().answered(element.rect);
+    fn follow_the_question(&self, state: &UiState) {
+        let is_about_this_page = self.marks_the_page_as_it_is_frozen(state);
+        if let Some(question) = &mut self.display.pointer.borrow_mut().question {
+            question.follow(state, is_about_this_page);
         }
     }
 
     fn update_marks(&mut self, state: &UiState) {
-        self.see_the_answer(state);
+        self.follow_the_question(state);
         let Some(frame) = self.display.frozen_frame() else {
             self.marks = Marks::default();
             return;
         };
-        let is_the_page = self.page_is_the_picture(state);
-        let pointer = self.display.pointer.borrow();
-        let over = pointer.over;
-        let inspected = pointer.inspected.filter(|_| is_the_page);
-        let marking = pointer.marking().cloned();
-        drop(pointer);
-        if let (Some(draft), Some(inspected)) = (&mut self.display.draft, inspected)
-            && draft.point() == Some(inspected.at)
-        {
-            draft.outline = Some(inspected.rect);
-        }
-        let annotating = state.mode == Mode::Annotate;
-        let hovered = over
-            .filter(|_| annotating)
-            .and_then(|point| inspected?.outline_at(point));
-        let draft = self.display.draft.as_ref().filter(|_| annotating);
-        let dragged = marking
-            .filter(|_| annotating)
-            .and_then(|marking| marking.region);
+        let Outline { element, region } = self.display.outline();
         self.marks = Marks {
             annotations: state
                 .feedback
@@ -1308,11 +1354,8 @@ impl Preview {
                 .filter(|annotation| annotation.frame == frame)
                 .cloned()
                 .collect(),
-            hover: hovered.or_else(|| draft?.outline),
-            drag: dragged.or_else(|| match draft?.mark {
-                MarkRequest::Region(rect) => Some(rect),
-                MarkRequest::Element(_) => None,
-            }),
+            hover: element,
+            drag: region,
         };
     }
 
@@ -1365,8 +1408,7 @@ impl Preview {
         match told {
             Told::Page(event) => vec![input(event)],
             Told::Picked(marking) => self.pick(&marking, tree, state),
-            Told::Over(None) => self.ask_about_the_picked_point(state),
-            Told::Dragged | Told::Over(Some(_)) => Vec::new(),
+            Told::Dragged | Told::Over(_) => Vec::new(),
         }
     }
 
@@ -1377,7 +1419,7 @@ impl Preview {
                 let follow = |told| self.follow(told, tree, state);
                 told.into_iter().flat_map(follow).collect()
             }
-            AreaNews::Rested => self.ask_about_the_hovered_point(state),
+            AreaNews::Rested => self.ask_where_the_pointer_rests(state),
             AreaNews::HintChanged => Vec::new(),
             AreaNews::FocusLeaves => {
                 tree.focus_next(false);
@@ -1386,62 +1428,66 @@ impl Preview {
         }
     }
 
-    fn ask_about_the_hovered_point(&mut self, state: &UiState) -> Vec<Action> {
-        let unasked = self.display.pointer.borrow().unasked_point();
-        match unasked {
-            Some(point) if !self.awaits_an_add() => self.inspect(point, state),
-            _ => Vec::new(),
-        }
-    }
-
-    fn ask_about_the_picked_point(&mut self, state: &UiState) -> Vec<Action> {
-        let pointer = self.display.pointer.borrow();
-        let (over, asked) = (pointer.over, pointer.asked);
-        drop(pointer);
-        let draft = self.display.draft.as_ref();
-        match draft.and_then(Draft::point_to_outline) {
-            Some(point) if over.is_none() && asked != Some(point) && !self.awaits_an_add() => {
-                self.inspect(point, state)
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn inspect(&mut self, (x, y): (f64, f64), state: &UiState) -> Vec<Action> {
-        if state.demo || !self.page_is_the_picture(state) {
+    fn ask_about(&self, point: (f64, f64), state: &UiState) -> Vec<Action> {
+        if state.demo || !self.marks_the_page_as_it_is_frozen(state) {
             return Vec::new();
         }
-        self.display.pointer.borrow_mut().asked = Some((x, y));
+        let mut pointer = self.display.pointer.borrow_mut();
+        let asked = pointer.question_about(point);
+        if asked.is_some_and(|question| question.stands(state.inspected)) {
+            return Vec::new();
+        }
+        pointer.question = Some(Question {
+            about: point,
+            newest_before: state.inspected.number(),
+            number: None,
+            outline: None,
+        });
+        let (x, y) = point;
         vec![Action::Request(Request::Inspect {
             target: Target::Point { x, y },
         })]
+    }
+
+    fn ask_where_the_pointer_rests(&self, state: &UiState) -> Vec<Action> {
+        let rests_at = self.display.pointer.borrow_mut().rests();
+        match rests_at {
+            Some(point) if self.display.draft.is_none() => self.ask_about(point, state),
+            _ => Vec::new(),
+        }
+    }
+
+    fn ask_again_about_the_pick(&self, state: &UiState) -> Vec<Action> {
+        let picked = self.display.draft.as_ref().and_then(Draft::point);
+        let Some(point) = picked.filter(|_| !matches!(state.inspected, Asked::Open(_))) else {
+            return Vec::new();
+        };
+        let asked = self.display.pointer.borrow().question_about(point);
+        if asked.is_none_or(|question| question.gave_way_to_another(state.inspected)) {
+            self.ask_about(point, state)
+        } else {
+            Vec::new()
+        }
     }
 
     fn pick(&mut self, marking: &Marking, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let (x, y) = marking.from_css;
         let mark = match marking.region {
             Some(region) => MarkRequest::Region(region),
-            None => {
-                let mut pointer = self.display.pointer.borrow_mut();
-                pointer.forget_what_is_not_at((x, y));
-                MarkRequest::Element(Target::Point { x, y })
-            }
+            None => MarkRequest::Element(Target::Point { x, y }),
         };
-        self.display.draft = Some(Draft {
+        let draft = Draft {
             frame: marking.frame,
             mark,
-            outline: None,
-        });
+        };
+        let point = draft.point();
+        self.display.draft = Some(draft);
         if let Some(submitted) = &mut self.submitted {
             submitted.replaced = true;
         }
         tree.set_hidden(self.editor.row, false);
         tree.set_focus(Some(self.editor.comment));
-        self.ask_about_the_picked_point(state)
-    }
-
-    fn leave_the_next_answer_to_another_panel(&self) {
-        self.display.pointer.borrow_mut().asked = None;
+        point.map_or_else(Vec::new, |point| self.ask_about(point, state))
     }
 
     fn awaits_an_add(&self) -> bool {
@@ -1457,7 +1503,7 @@ impl Preview {
 
     fn can_add(&self, tree: &UiTree) -> bool {
         let written = self.comment(tree).chars().count();
-        self.display.draft.is_some()
+        self.display.draft_on_show().is_some()
             && (1..=MAX_COMMENT_CHARS).contains(&written)
             && !self.awaits_an_add()
     }
@@ -1466,7 +1512,7 @@ impl Preview {
         if !self.can_add(tree) {
             return Vec::new();
         }
-        let Some(draft) = &self.display.draft else {
+        let Some(draft) = self.display.draft_on_show() else {
             return Vec::new();
         };
         let (frame, mark) = (draft.frame, draft.mark.clone());
@@ -1499,9 +1545,13 @@ impl Preview {
         tree.update::<TextField, _>(self.editor.comment, |field, cx| field.set_text(cx, ""));
     }
 
-    fn leave_comment(&self, tree: &mut UiTree) {
+    fn end_the_mark(&mut self, tree: &mut UiTree) {
+        self.display.draft = None;
         if tree.focused() == Some(self.editor.comment) {
             tree.set_focus(Some(self.area));
+        }
+        if self.display.pointer.borrow_mut().starts_to_hover() {
+            tree.update::<PageArea, _>(self.area, |_, cx| cx.request_timer(HOVER_INTERVAL));
         }
     }
 
@@ -1571,8 +1621,7 @@ impl Preview {
             self.clear_comment(tree);
         }
         if !submitted.replaced {
-            self.display.draft = None;
-            self.leave_comment(tree);
+            self.end_the_mark(tree);
         }
     }
 
@@ -1876,7 +1925,6 @@ impl Panel for Preview {
             trouble: None,
             display,
             marks: Marks::default(),
-            element_seen: None,
             submitted: None,
             sent_earlier: Vec::new(),
             newest_listed: 0,
@@ -1910,18 +1958,18 @@ impl Panel for Preview {
             } else if source == widgets.browser {
                 self.take_way(0, tree, state).into_iter().collect()
             } else {
-                self.leave_the_next_answer_to_another_panel();
                 Vec::new()
             };
         }
         if message.downcast_ref::<TextChanged>().is_some() {
-            if source == editor.comment
-                && let Some(submitted) = &mut self.submitted
-            {
+            if source != editor.comment {
+                return Vec::new();
+            }
+            if let Some(submitted) = &mut self.submitted {
                 submitted.replaced = true;
                 submitted.rewritten = true;
             }
-            return self.ask_about_the_picked_point(state);
+            return self.ask_again_about_the_pick(state);
         }
         if message.downcast_ref::<ButtonClicked>().is_none() {
             return Vec::new();
@@ -1930,19 +1978,14 @@ impl Panel for Preview {
             return self.add(tree, state);
         }
         if source == editor.cancel {
-            self.display.draft = None;
             self.let_go_of_the_sent_mark();
             self.clear_comment(tree);
-            self.leave_comment(tree);
+            self.end_the_mark(tree);
             return Vec::new();
         }
-        match widgets.ways.iter().position(|way| *way == source) {
-            Some(place) => self.take_way(place, tree, state).into_iter().collect(),
-            None => {
-                self.leave_the_next_answer_to_another_panel();
-                Vec::new()
-            }
-        }
+        let place = widgets.ways.iter().position(|way| *way == source);
+        let action = place.and_then(|place| self.take_way(place, tree, state));
+        action.into_iter().collect()
     }
 
     fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -1950,12 +1993,11 @@ impl Panel for Preview {
         if self.display.page == Page::Gone {
             return self.drop_undecoded(state).into_iter().collect();
         }
-        let Some(decoded) = self.decoder.as_ref().and_then(Decoder::take) else {
-            return Vec::new();
-        };
-        let taken = self.receive(decoded);
+        let decoded = self.decoder.as_ref().and_then(Decoder::take);
+        let taken = decoded.and_then(|decoded| self.receive(decoded));
         self.show(state);
-        taken.map(Action::FrameTaken).into_iter().collect()
+        let taken = taken.map(Action::FrameTaken).into_iter();
+        taken.chain(self.ask_again_about_the_pick(state)).collect()
     }
 
     fn frame(&mut self, meta: FrameMeta, bytes: Vec<u8>) {
@@ -2010,14 +2052,18 @@ pub(super) mod dice {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use noa_gpui_core::{OverlayOptions, Placement};
+    use noa_gpui_platform::Screen;
     use web_preview::frame::encode_png;
+    use web_preview::link::{HostLink, LinkEvent};
     use web_preview::model::{ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, Viewport};
+    use web_preview::wire::Reply;
 
-    use super::super::panel::Asked;
+    use super::super::WebPreview;
     use super::dice::Dice;
     use super::*;
 
@@ -2058,6 +2104,7 @@ mod tests {
         window: Size,
         freezes: u64,
         last_seq: u64,
+        last_question: u64,
         arrived: Option<FrameMeta>,
     }
 
@@ -2246,6 +2293,7 @@ mod tests {
                 window: WINDOW,
                 freezes: 0,
                 last_seq: 0,
+                last_question: 0,
                 arrived: None,
             };
             bench.settle();
@@ -2293,6 +2341,7 @@ mod tests {
             };
             (self.state.view, self.state.lost) = (Some(view()), None);
             self.state.mode = Mode::Browse;
+            self.state.inspected = Asked::Never;
             self.arrived = None;
         }
 
@@ -2379,7 +2428,33 @@ mod tests {
         }
 
         fn woken(&mut self) -> Vec<Action> {
-            self.preview.woken(&mut self.tree, &self.state)
+            let actions = self.preview.woken(&mut self.tree, &self.state);
+            self.perform(&actions);
+            actions
+        }
+
+        fn wake(&mut self) -> Vec<Action> {
+            let actions = self.woken();
+            self.settle();
+            actions
+        }
+
+        fn perform(&mut self, actions: &[Action]) {
+            for _ in 0..inspections(actions) {
+                self.ask();
+            }
+        }
+
+        fn ask(&mut self) -> u64 {
+            self.last_question += 1;
+            self.state.inspected = Asked::Open(self.last_question);
+            self.last_question
+        }
+
+        fn another_panel_asks(&mut self) -> u64 {
+            let number = self.ask();
+            self.settle();
+            number
         }
 
         fn settle(&mut self) {
@@ -2392,7 +2467,11 @@ mod tests {
         fn take_actions(&mut self) -> Vec<Action> {
             let mut actions = Vec::new();
             for message in self.tree.take_messages() {
-                actions.extend(self.preview.handle(&message, &mut self.tree, &self.state));
+                let next = self.preview.handle(&message, &mut self.tree, &self.state);
+                self.perform(&next);
+                self.preview
+                    .sync(&mut self.tree, &mut self.text, &self.state);
+                actions.extend(next);
             }
             self.settle();
             actions
@@ -2593,8 +2672,28 @@ mod tests {
         }
 
         fn answer(&mut self, rect: CssRect) {
+            if let Asked::Open(number) = self.state.inspected {
+                self.state.inspected = Asked::Done(number);
+            }
             self.state.element = Some(element(rect));
             self.settle();
+        }
+
+        fn refuse(&mut self) {
+            if let Asked::Open(number) = self.state.inspected {
+                self.state.inspected = Asked::Refused(number);
+            }
+            self.settle();
+        }
+
+        fn insert_button(&mut self, label: &str) -> WidgetId {
+            let button = self.tree.insert(self.tree.root(), Button::new(label));
+            self.settle();
+            button
+        }
+
+        fn return_key(&mut self) -> Vec<Action> {
+            self.key(Key::Enter, Modifiers::on_apple())
         }
 
         fn add_region(&mut self, comment: &str) {
@@ -4445,20 +4544,19 @@ mod tests {
         let mut bench = Bench::annotating(1);
         bench.rest(bench.at(10.0, 10.0));
         bench.answer(PAGE);
-        assert_eq!(questions(&bench.click(bench.at(150.0, 60.0))).len(), 1);
-        assert_eq!(questions(&bench.rest(bench.at(280.0, 60.0))).len(), 1);
-        bench.answer(BOX);
-        assert_eq!(bench.preview.marks.hover, Some(BOX));
-
-        let asked = questions(&bench.leave_the_page());
+        let asked = questions(&bench.click(bench.at(150.0, 60.0)));
         let [picked] = asked[..] else {
             panic!("{asked:?}");
         };
         near(picked, (150.0, 60.0));
+        assert_eq!(questions(&bench.rest(bench.at(280.0, 60.0))), []);
+        assert_eq!(bench.preview.marks.hover, None);
+
+        assert_eq!(questions(&bench.leave_the_page()), []);
         bench.answer(ICON);
         assert_eq!(bench.preview.marks.hover, Some(ICON));
-        bench.rest(bench.at(280.0, 60.0));
-        bench.answer(BOX);
+        assert_eq!(questions(&bench.rest(bench.at(280.0, 60.0))), []);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
         assert_eq!(questions(&bench.leave_the_page()), []);
         assert_eq!(bench.preview.marks.hover, Some(ICON));
     }
@@ -4467,10 +4565,12 @@ mod tests {
     fn a_picked_element_is_asked_about_again_once_its_comment_is_changed_after_a_refusal() {
         let mut bench = Bench::annotating(1);
         bench.click(bench.at(150.0, 60.0));
-        bench.rest(bench.at(280.0, 60.0));
+        assert_eq!(questions(&bench.rest(bench.at(280.0, 60.0))), []);
+        bench.another_panel_asks();
         assert_eq!(questions(&bench.write("余白")), []);
         bench.key(Key::Enter, Modifiers::on_apple());
         assert_eq!(questions(&bench.leave_the_page()), []);
+        bench.refuse();
         assert_eq!(questions(&bench.write("を詰める")).len(), 1);
         assert_eq!(questions(&bench.write("。")), []);
         bench.answer(ICON);
@@ -4517,55 +4617,55 @@ mod tests {
             let is_on_the_icon = covers(&ICON, (x.round(), y.round()));
             if is_on_the_icon { ICON } else { DESKTOP_PAGE }
         };
-        let mut bench = Bench::annotating(1);
-        let desktop = FrozenFrame {
-            viewport: Viewport::DESKTOP,
-            css_width: DESKTOP_PAGE.width,
-            css_height: DESKTOP_PAGE.height,
-            ..frozen(1)
-        };
-        bench.view().frozen = Some(desktop);
-        let meta = FrameMeta {
-            css_width: DESKTOP_PAGE.width,
-            css_height: DESKTOP_PAGE.height,
-            ..meta(1, Some(1))
-        };
-        bench.preview.receive(Ok((meta, picture())));
-        bench.settle();
-        bench.click(Point::new(bench.page().x + 1.0, bench.page().y + 1.0));
-        let page = bench.page();
-        let per_css = page.width / DESKTOP_PAGE.width as f32;
-        assert!(per_css < 1.0);
+        for act in [Bench::rest as Act, Bench::click as Act] {
+            let mut bench = Bench::annotating(1);
+            let desktop = FrozenFrame {
+                viewport: Viewport::DESKTOP,
+                css_width: DESKTOP_PAGE.width,
+                css_height: DESKTOP_PAGE.height,
+                ..frozen(1)
+            };
+            bench.view().frozen = Some(desktop);
+            let meta = FrameMeta {
+                css_width: DESKTOP_PAGE.width,
+                css_height: DESKTOP_PAGE.height,
+                ..meta(1, Some(1))
+            };
+            bench.preview.receive(Ok((meta, picture())));
+            bench.settle();
+            let corner = bench.page();
+            act(&mut bench, Point::new(corner.x + 1.0, corner.y + 1.0));
+            let page = bench.page();
+            let per_css = page.width / DESKTOP_PAGE.width as f32;
+            assert!(per_css < 1.0);
 
-        let mut rounded_onto = [0; 4];
-        for step in -8..=8 {
-            let along = step as f32 / 4.0;
-            let (across, down) = (ICON.x as f32 + 20.0, ICON.y as f32 + 20.0);
-            let sides = [
-                (ICON.x as f32 + along, down),
-                ((ICON.x + ICON.width) as f32 + along, down),
-                (across, ICON.y as f32 + along),
-                (across, (ICON.y + ICON.height) as f32 + along),
-            ];
-            for (side, (css_x, css_y)) in sides.into_iter().enumerate() {
-                let pos = Point::new(page.x + css_x * per_css, page.y + css_y * per_css);
-                for act in [Bench::rest as Act, Bench::click as Act] {
+            let mut rounded_onto = [0; 4];
+            for step in -8..=8 {
+                let along = step as f32 / 4.0;
+                let (across, down) = (ICON.x as f32 + 20.0, ICON.y as f32 + 20.0);
+                let sides = [
+                    (ICON.x as f32 + along, down),
+                    ((ICON.x + ICON.width) as f32 + along, down),
+                    (across, ICON.y as f32 + along),
+                    (across, (ICON.y + ICON.height) as f32 + along),
+                ];
+                for (side, (css_x, css_y)) in sides.into_iter().enumerate() {
+                    let pos = Point::new(page.x + css_x * per_css, page.y + css_y * per_css);
                     let asked = questions(&act(&mut bench, pos));
-                    let point = asked.first().copied().unwrap_or_else(|| {
-                        let pointer = bench.preview.display.pointer.borrow();
-                        pointer.asked.unwrap()
-                    });
+                    let [point] = asked[..] else {
+                        panic!("{asked:?}");
+                    };
                     let found = found_at(point);
                     rounded_onto[side] += usize::from(found == ICON && !covers(&ICON, point));
                     bench.answer(found);
                     assert_eq!(bench.preview.marks.hover, Some(found), "{point:?}");
                 }
             }
+            assert!(
+                rounded_onto.iter().all(|&count| count > 0),
+                "{rounded_onto:?}"
+            );
         }
-        assert!(
-            rounded_onto.iter().all(|&count| count > 0),
-            "{rounded_onto:?}"
-        );
     }
 
     #[test]
@@ -4601,6 +4701,7 @@ mod tests {
                 }
                 let outline = bench.preview.marks.hover;
                 look_up(&mut bench);
+                bench.another_panel_asks();
                 bench.answer(BOX);
                 assert_eq!(bench.preview.marks.hover, outline);
                 bench.tree.set_focus(Some(bench.preview.editor.comment));
@@ -4662,17 +4763,18 @@ mod tests {
             let looks = (0..4).map(|place| LOOKS[order / LOOKS.len().pow(place) % LOOKS.len()]);
             let looks: Vec<Look> = looks.collect();
             let (mut hovered, mut picked, mut question) = (None, None, None);
-            let mut answered = Vec::new();
+            let mut answered = None;
             let after = [Look::Answer, Look::Leave, Look::Answer];
             for (place, look) in looks.iter().copied().chain(after).enumerate() {
                 let actions = match look {
                     Look::Rest(x) => {
                         hovered = Some(f64::from(x));
-                        bench.rest(bench.at(x, 60.0))
+                        let actions = bench.rest(bench.at(x, 60.0));
+                        assert!(actions.is_empty() || picked.is_none(), "{looks:?}");
+                        actions
                     }
                     Look::Click(x) => {
                         (hovered, picked) = (None, Some(f64::from(x)));
-                        answered.retain(|at| Some(*at) == picked);
                         bench.click(bench.at(x, 60.0))
                     }
                     Look::Leave => {
@@ -4682,28 +4784,279 @@ mod tests {
                     Look::Answer => {
                         if let Some((x, _)) = question.take() {
                             bench.answer(element_at(x));
-                            answered.push(x.round());
-                            if hovered.or(picked) == Some(x.round()) {
-                                let expected = Some(element_at(x));
-                                assert_eq!(bench.preview.marks.hover, expected, "{looks:?}");
-                            }
+                            answered = Some(x.round());
                         }
                         Vec::new()
                     }
                 };
-                if let Some(shown) = bench.preview.marks.hover {
-                    let is_shown = |at: &f64| element_at(*at) == shown;
-                    assert!(answered.iter().any(is_shown), "{looks:?} at {place}");
-                    let is_of_the_pick = picked.as_ref().is_some_and(is_shown);
-                    assert!(hovered.is_some() || is_of_the_pick, "{looks:?} at {place}");
+                if let Some(asked) = questions(&actions).last() {
+                    (question, answered) = (Some(*asked), None);
                 }
-                question = questions(&actions).last().copied().or(question);
+                let pointed_at = picked.or(hovered);
+                let expected = pointed_at.filter(|_| answered == pointed_at);
+                let expected = expected.map(element_at);
+                assert_eq!(bench.preview.marks.hover, expected, "{looks:?} at {place}");
                 if place >= looks.len() && question.is_none() {
-                    let expected = hovered.or(picked).map(element_at);
-                    assert_eq!(bench.preview.marks.hover, expected, "{looks:?}");
+                    assert_eq!(expected, pointed_at.map(element_at), "{looks:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_pointer_leaves_the_outline_with_the_picked_element_wherever_it_goes() {
+        let mut bench = Bench::annotating(1);
+        let icon = bench.at(150.0, 60.0);
+        let picked = questions(&bench.click(icon));
+        bench.answer(ICON);
+        bench.write("余白");
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+
+        for (css_x, css_y) in [(280.0, 60.0), (150.0, 60.0), (10.0, 10.0), (150.0, 60.0)] {
+            let asked = questions(&bench.rest(bench.at(css_x, css_y)));
+            assert_eq!(asked, [], "{css_x}");
+            assert_eq!(bench.preview.marks.hover, Some(ICON), "{css_x}");
+        }
+        let added = adds(bench.return_key());
+        let [(1, MarkRequest::Element(Target::Point { x, y }), _)] = added[..] else {
+            panic!("{added:?}");
+        };
+        assert_eq!(picked, [(x, y)]);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+    }
+
+    #[test]
+    fn a_button_of_another_panel_that_asks_nothing_leaves_the_question_about_the_pick() {
+        let mut bench = Bench::annotating(1);
+        let choose_a_pane = bench.insert_button("ペインを選ぶ");
+        assert_eq!(questions(&bench.click(bench.at(150.0, 60.0))).len(), 1);
+        bench.click_on(choose_a_pane);
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        assert_eq!(questions(&bench.wait(1.0)), []);
+    }
+
+    #[test]
+    fn a_pick_is_asked_about_again_once_the_question_of_another_panel_is_settled() {
+        for is_refused in [false, true] {
+            for is_being_added in [false, true] {
+                let mut bench = Bench::annotating(1);
+                let picked = questions(&bench.click(bench.at(150.0, 60.0)));
+                if is_being_added {
+                    bench.write("余白");
+                    assert_eq!(adds(bench.return_key()).len(), 1);
+                }
+                bench.another_panel_asks();
+                assert_eq!(questions(&bench.wake()), []);
+                if is_refused {
+                    bench.refuse();
+                } else {
+                    bench.answer(BOX);
+                }
+                assert_eq!(bench.preview.marks.hover, None);
+                assert_eq!(questions(&bench.wake()), picked);
+                assert_eq!(questions(&bench.wake()), []);
+                bench.answer(ICON);
+                assert_eq!(bench.preview.marks.hover, Some(ICON));
+                bench.another_panel_asks();
+                bench.answer(BOX);
+                assert_eq!(questions(&bench.wake()), []);
+                assert_eq!(bench.preview.marks.hover, Some(ICON));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Peer {
+        requests: RefCell<Vec<Request>>,
+        events: RefCell<Vec<LinkEvent>>,
+    }
+
+    struct PeerLink(Rc<Peer>);
+
+    impl HostLink for PeerLink {
+        fn request(&self, request: Request) -> u64 {
+            let mut requests = self.0.requests.borrow_mut();
+            requests.push(request);
+            requests.len() as u64
+        }
+
+        fn frame_taken(&self, _seq: u64) {}
+
+        fn poll(&self) -> Vec<LinkEvent> {
+            self.0.events.take()
+        }
+
+        fn reconnect(&self) {}
+    }
+
+    #[test]
+    fn the_window_tells_the_answer_about_a_pick_from_that_of_another_panel() {
+        let peer = Rc::new(Peer::default());
+        let link = Box::new(PeerLink(peer.clone()));
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::live(Path::new("/repo"), link, Arc::new(|| {}));
+        let mut receive = |screen: &mut WebPreview, events: Vec<LinkEvent>| {
+            peer.events.borrow_mut().extend(events);
+            screen.woken(&mut text);
+            screen.prepare(Size::new(1280.0, 860.0), &mut text);
+        };
+        let session = SessionView {
+            frozen: Some(frozen(1)),
+            ..view()
+        };
+        let session = LinkEvent::Session(Box::new(session));
+        receive(&mut screen, vec![LinkEvent::Connected, session]);
+        screen.state.mode = Mode::Annotate;
+        let shown = Ok((meta(1, Some(1)), picture()));
+        screen.panels.preview.receive(shown);
+        receive(&mut screen, Vec::new());
+
+        let page = screen.panels.preview.display.pointer.borrow().map.unwrap();
+        let pos = Point::new(page.rect().x + 75.0, page.rect().y + 30.0);
+        let button = PRIMARY;
+        for event in [
+            Event::PointerDown { pos, button },
+            Event::PointerUp { pos, button },
+        ] {
+            screen
+                .tree
+                .dispatch(event, &mut TextStore::new(Default::default()));
+            for message in screen.tree.take_messages() {
+                screen.handle(message, &mut TextStore::new(Default::default()));
+            }
+        }
+        let asked = |peer: &Peer| -> Vec<Target> {
+            let requests = peer.requests.borrow();
+            let targets = requests.iter().filter_map(|request| match request {
+                Request::Inspect { target } => Some(target.clone()),
+                _ => None,
+            });
+            targets.collect()
+        };
+        let newest = |peer: &Peer| peer.requests.borrow().len() as u64;
+        let answer = |id: u64, rect: CssRect| {
+            let result = Ok(Reply::Element(Box::new(element(rect))));
+            vec![LinkEvent::Reply { id, result }]
+        };
+        let (x, y) = page.to_css(pos).unwrap();
+        let picked = Target::Point { x, y };
+        assert_eq!(asked(&peer), [picked.clone()]);
+        let own = newest(&peer);
+
+        let selector = Target::Selector("#buy".into());
+        let target = selector.clone();
+        screen.perform(Action::Request(Request::Inspect { target }));
+        let of_another_panel = newest(&peer);
+        receive(&mut screen, answer(own, ICON));
+        assert_eq!(screen.panels.preview.marks.hover, None);
+        receive(&mut screen, answer(of_another_panel, BOX));
+        assert_eq!(screen.panels.preview.marks.hover, None);
+        assert_eq!(asked(&peer), [picked.clone(), selector, picked]);
+        receive(&mut screen, answer(newest(&peer), ICON));
+        assert_eq!(screen.panels.preview.marks.hover, Some(ICON));
+        assert_eq!(asked(&peer).len(), 3);
+    }
+
+    #[test]
+    fn a_refused_question_about_a_pick_is_not_repeated_by_itself() {
+        let mut bench = Bench::annotating(1);
+        let picked = questions(&bench.click(bench.at(150.0, 60.0)));
+        bench.refuse();
+        assert_eq!(questions(&bench.wake()), []);
+        assert_eq!(questions(&bench.write("余白")), []);
+        assert_eq!(bench.preview.marks.hover, None);
+        assert_eq!(questions(&bench.click(bench.at(150.0, 60.0))), picked);
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+    }
+
+    #[test]
+    fn the_element_under_the_pointer_is_outlined_once_the_mark_is_given_up_or_added() {
+        let give_up = |bench: &mut Bench| {
+            bench.key(Key::Escape, Modifiers::on_apple());
+        };
+        let add = |bench: &mut Bench| {
+            bench.write("余白");
+            assert_eq!(adds(bench.return_key()).len(), 1);
+            let id = bench.state.feedback.annotations.len() as u64 + 1;
+            bench.state.selected = Some(id);
+            bench.list(id, 1, marked_element(ICON), "余白");
+        };
+        for end in [give_up as fn(&mut Bench), add as fn(&mut Bench)] {
+            let mut bench = Bench::annotating(1);
+            bench.click(bench.at(150.0, 60.0));
+            bench.answer(ICON);
+            end(&mut bench);
+            assert!(bench.preview.display.draft.is_none());
+            assert_eq!(bench.preview.marks.hover, Some(ICON));
+            assert_eq!(questions(&bench.wait(0.1)), []);
+
+            bench.click(bench.at(150.0, 60.0));
+            let rests_at = bench.at(280.0, 60.0);
+            assert_eq!(questions(&bench.rest(rests_at)), []);
+            end(&mut bench);
+            assert_eq!(bench.preview.marks.hover, None);
+            let asked = questions(&bench.wait(0.1));
+            let under_the_pointer = bench.preview.display.pointer.borrow().map.unwrap();
+            assert_eq!(asked, [under_the_pointer.to_css(rests_at).unwrap()]);
+            bench.answer(BOX);
+            assert_eq!(bench.preview.marks.hover, Some(BOX));
+            assert_eq!(questions(&bench.wait(0.1)), []);
+        }
+    }
+
+    #[test]
+    fn an_element_is_outlined_again_when_the_page_is_back_under_the_pointer() {
+        let mut bench = Bench::annotating(1);
+        let near_the_edge = bench.at(150.0, 390.0);
+        bench.move_to(near_the_edge);
+        assert_eq!(questions(&bench.click(near_the_edge)).len(), 1);
+        bench.answer(PAGE);
+        assert!(!bench.page().contains(near_the_edge));
+        assert_eq!(questions(&bench.wait(0.1)), []);
+        bench.key(Key::Escape, Modifiers::on_apple());
+        assert!(bench.page().contains(near_the_edge));
+        assert_eq!(questions(&bench.wait(0.1)), []);
+        assert_eq!(bench.preview.marks.hover, Some(PAGE));
+    }
+
+    #[test]
+    fn a_region_being_dragged_is_outlined_alone_and_return_adds_no_other_mark() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.answer(ICON);
+        bench.write("余白");
+        bench.press(bench.at(300.0, 200.0));
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        bench.move_to(bench.at(400.0, 300.0));
+        bench.wait(0.02);
+        assert_eq!(bench.preview.marks.hover, None);
+        let dragged = bench.preview.marks.drag;
+        assert!(dragged.is_some());
+        bench.tree.set_focus(Some(bench.preview.editor.comment));
+        assert_eq!(adds(bench.return_key()), []);
+        bench.release(bench.at(400.0, 300.0));
+        assert_eq!(bench.preview.marks.drag, dragged);
+        let added = adds(bench.return_key());
+        assert_eq!(added[0].1, MarkRequest::Region(dragged.unwrap()));
+    }
+
+    #[test]
+    fn a_pick_is_asked_about_again_in_the_next_period_on_its_picture() {
+        let mut bench = Bench::annotating(1);
+        let picked = questions(&bench.click(bench.at(150.0, 60.0)));
+        bench.answer(ICON);
+        for (mode, asked) in [(Mode::Browse, Vec::new()), (Mode::Annotate, picked)] {
+            bench.state.mode = mode;
+            bench.settle();
+            assert_eq!(bench.preview.marks.hover, None);
+            assert_eq!(questions(&bench.wake()), asked);
+        }
+        assert_eq!(bench.preview.marks.hover, None);
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
     }
 
     #[test]
@@ -4756,6 +5109,9 @@ mod tests {
         bench.move_to(bench.at(300.0, 200.0));
         assert_eq!(inspections(&bench.wait(0.1)), 0);
         bench.write("を詰める");
+        bench.move_to(bench.at(310.0, 200.0));
+        assert_eq!(inspections(&bench.wait(0.1)), 0);
+        bench.click_on(bench.preview.editor.cancel);
         bench.move_to(bench.at(310.0, 200.0));
         assert_eq!(inspections(&bench.wait(0.1)), 1);
     }
@@ -5529,39 +5885,10 @@ mod tests {
                 }
             }
 
-            fn is_hovering(&self) -> bool {
-                let now = self.log.len();
-                let sent = |heard: &Heard| heard.sends_what_waits();
-                let sent = self.log.iter().rposition(sent).unwrap_or(0);
-                let hovers = (self.beginning(now)..now)
-                    .rev()
-                    .find_map(|at| match self.log[at] {
-                        Heard::Move(place) if at < sent => {
-                            Some(place.is_inside && self.down(at).is_empty())
-                        }
-                        Heard::Press(..) if self.counts(at, at + 1) => Some(false),
-                        Heard::Leave | Heard::HideOfTheArea => Some(false),
-                        _ => None,
-                    });
-                hovers == Some(true) && self.gets(now) == Gets::Marks
-            }
-
-            fn log_what_can_end_the_hover(&mut self, heard: Heard) -> Vec<Request> {
-                let was_hovering = self.is_hovering();
-                self.log.push(heard);
-                if !was_hovering || self.is_hovering() {
-                    return Vec::new();
-                }
-                match self.picked().map(|picked| picked.mark.clone()) {
-                    Some(MarkRequest::Element(Target::Point { x, y })) => self.ask_about((x, y)),
-                    _ => Vec::new(),
-                }
-            }
-
             fn flush(&mut self) -> Vec<Request> {
                 let waited = self.what_waits();
-                let mut sent = self.send(waited);
-                sent.extend(self.log_what_can_end_the_hover(Heard::Frame));
+                let sent = self.send(waited);
+                self.log.push(Heard::Frame);
                 sent
             }
 
@@ -5712,6 +6039,7 @@ mod tests {
                     });
                 if let Some(Some(place)) = hover
                     && self.gets(self.log.len()) == Gets::Marks
+                    && self.picked().is_none()
                 {
                     sent.extend(self.ask_about(place.clamped));
                 }
@@ -5758,7 +6086,7 @@ mod tests {
                     Step::Move(spot) => {
                         if std::mem::replace(&mut self.is_hovered, hits(spot)) && !hits(spot) {
                             sent.extend(self.flush());
-                            sent.extend(self.log_what_can_end_the_hover(Heard::Leave));
+                            self.log.push(Heard::Leave);
                         }
                         if is_captured || hits(spot) {
                             let place = self.place(spot.on(self.page));
@@ -6087,6 +6415,697 @@ mod tests {
                 }
                 text = bench.text;
             }
+        }
+    }
+
+    mod outlines {
+        use super::*;
+
+        const SEEDS: u64 = 600;
+        const STEPS_OF_A_SEED: usize = 60;
+        const BEYOND: f32 = 12.0;
+        const COMMENT: &str = "余白";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Spot {
+            Child,
+            Parent,
+            EdgeOfTheChild,
+            EdgeOfTheParent,
+            Outside,
+        }
+
+        const SPOTS: [Spot; 5] = [
+            Spot::Child,
+            Spot::Parent,
+            Spot::EdgeOfTheChild,
+            Spot::EdgeOfTheParent,
+            Spot::Outside,
+        ];
+
+        impl Spot {
+            fn on(self, page: Rect) -> Point {
+                let (css_x, css_y) = match self {
+                    Spot::Child => (160.0, 70.0),
+                    Spot::Parent => (280.0, 60.0),
+                    Spot::EdgeOfTheChild => (140.0, 60.0),
+                    Spot::EdgeOfTheParent => (300.0, 80.0),
+                    Spot::Outside => (500.0, 300.0),
+                };
+                Point::new(page.x + css_x / 2.0, page.y + css_y / 2.0)
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Side {
+            Left,
+            Right,
+            Top,
+            Bottom,
+        }
+
+        const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+
+        impl Side {
+            fn beside(self, page: Rect, from: Point, beyond: f32) -> Point {
+                match self {
+                    Side::Left => Point::new(page.x - beyond, from.y),
+                    Side::Right => Point::new(page.right() + beyond, from.y),
+                    Side::Top => Point::new(from.x, page.y - beyond),
+                    Side::Bottom => Point::new(from.x, page.bottom() + beyond),
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Drag {
+            Between(Spot, Spot),
+            Over(Spot, Side),
+            Along(Spot, Side),
+        }
+
+        impl Drag {
+            fn on(self, page: Rect) -> (Point, Point) {
+                match self {
+                    Drag::Between(from, to) => (from.on(page), to.on(page)),
+                    Drag::Over(from, side) => {
+                        let from = from.on(page);
+                        (from, side.beside(page, from, BEYOND))
+                    }
+                    Drag::Along(from, side) => {
+                        let on_the_edge = side.beside(page, from.on(page), 0.0);
+                        let beyond = side.beside(page, from.on(page), BEYOND);
+                        let centre = Point::new(page.x + 200.0, page.y + 120.0);
+                        let end = match side {
+                            Side::Left | Side::Right => Point::new(beyond.x, centre.y),
+                            Side::Top | Side::Bottom => Point::new(centre.x, beyond.y),
+                        };
+                        (on_the_edge, end)
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum By {
+            Button,
+            Key,
+        }
+
+        const WAYS: [By; 2] = [By::Button, By::Key];
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Pick(Spot),
+            Rest(Spot),
+            Drag(Drag),
+            Type,
+            Add,
+            ListTheAdded,
+            GiveUp(By),
+            Settle { is_newest: bool, is_refused: bool },
+            LetAnotherPanelAsk(By),
+            PressAButtonThatAsksNothing,
+            FreezeAgain,
+            ShowThePictureOfTheFreeze,
+            LoseTheConnection,
+            Wait,
+        }
+
+        struct Story {
+            seed: u64,
+            steps: Vec<Step>,
+        }
+
+        impl std::fmt::Display for Story {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(out, "seed {} after {:#?}", self.seed, self.steps)
+            }
+        }
+
+        impl Step {
+            fn thrown(dice: &mut Dice) -> Step {
+                match dice.below(48) {
+                    0..7 => Step::Pick(dice.one_of(&SPOTS)),
+                    7..14 => Step::Rest(dice.one_of(&SPOTS)),
+                    14 => {
+                        let to = [Spot::Outside, Spot::Parent];
+                        Step::Drag(Drag::Between(Spot::Child, dice.one_of(&to)))
+                    }
+                    15 => Step::Drag(Drag::Over(dice.one_of(&SPOTS), dice.one_of(&SIDES))),
+                    16 => Step::Drag(Drag::Along(dice.one_of(&SPOTS), dice.one_of(&SIDES))),
+                    17..21 => Step::Type,
+                    21..25 => Step::Add,
+                    25..27 => Step::ListTheAdded,
+                    27..30 => Step::GiveUp(dice.one_of(&WAYS)),
+                    30..39 => Step::Settle {
+                        is_newest: dice.below(3) > 0,
+                        is_refused: dice.below(4) == 0,
+                    },
+                    39..42 => Step::LetAnotherPanelAsk(dice.one_of(&WAYS)),
+                    42..44 => Step::PressAButtonThatAsksNothing,
+                    44 => Step::FreezeAgain,
+                    45 => Step::ShowThePictureOfTheFreeze,
+                    46 if dice.below(3) == 0 => Step::LoseTheConnection,
+                    _ => Step::Wait,
+                }
+            }
+        }
+
+        fn element_under((x, y): (f64, f64)) -> CssRect {
+            let is_under = |rect: &CssRect| covers(rect, (x.round(), y.round()));
+            [ICON, BOX, PAGE].into_iter().find(is_under).unwrap()
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Asked {
+            number: u64,
+            of_the_preview: Option<(f64, f64)>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Heard {
+            APictureIsShown(u64),
+            AnotherIsFrozen,
+            Pointer(Option<(Point, Option<(f64, f64)>)>),
+            Pick((f64, f64)),
+            Region(CssRect),
+            EndOfTheMark,
+            Asked(Asked),
+            Settled(u64, Option<CssRect>),
+            Comment,
+            Adding,
+            Wait,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Mark {
+            Element((f64, f64)),
+            Region(CssRect),
+        }
+
+        struct Model {
+            log: Vec<Heard>,
+            last_number: u64,
+        }
+
+        impl Model {
+            fn new(picture: u64) -> Self {
+                Self {
+                    log: vec![Heard::APictureIsShown(picture)],
+                    last_number: 0,
+                }
+            }
+
+            fn beginning(&self) -> usize {
+                let begins = |heard: &Heard| matches!(heard, Heard::APictureIsShown(_));
+                self.log.iter().rposition(begins).unwrap()
+            }
+
+            fn picture(&self) -> u64 {
+                match self.log[self.beginning()] {
+                    Heard::APictureIsShown(picture) => picture,
+                    _ => unreachable!(),
+                }
+            }
+
+            fn latest<T>(&self, told: impl Fn(&Heard) -> Option<T>) -> Option<T> {
+                self.log[self.beginning()..].iter().rev().find_map(told)
+            }
+
+            fn is_the_newest_picture(&self) -> bool {
+                self.latest(|heard| matches!(heard, Heard::AnotherIsFrozen).then_some(()))
+                    .is_none()
+            }
+
+            fn mark(&self) -> Option<Mark> {
+                self.latest(|heard| match heard {
+                    Heard::Pick(point) => Some(Some(Mark::Element(*point))),
+                    Heard::Region(rect) => Some(Some(Mark::Region(*rect))),
+                    Heard::EndOfTheMark => Some(None),
+                    _ => None,
+                })?
+            }
+
+            fn pointer(&self) -> Option<(Point, Option<(f64, f64)>)> {
+                self.latest(|heard| match heard {
+                    Heard::Pointer(place) => Some(*place),
+                    _ => None,
+                })?
+            }
+
+            fn own_question(&self) -> Option<(u64, (f64, f64))> {
+                self.latest(|heard| match heard {
+                    Heard::Asked(asked) => Some((asked.number, asked.of_the_preview?)),
+                    _ => None,
+                })
+            }
+
+            fn newest_question(&self, until: usize) -> Option<Asked> {
+                self.log[..until]
+                    .iter()
+                    .rev()
+                    .find_map(|heard| match heard {
+                        Heard::Asked(asked) => Some(*asked),
+                        _ => None,
+                    })
+            }
+
+            fn is_open(&self, number: u64) -> bool {
+                let settles = |heard: &Heard| matches!(heard, Heard::Settled(n, _) if *n == number);
+                !self.log.iter().any(settles)
+            }
+
+            fn answer_about(&self, point: (f64, f64)) -> Option<CssRect> {
+                let (own, _) = self.own_question().filter(|(_, at)| *at == point)?;
+                let another = |heard: &Heard| matches!(heard, Heard::AnotherIsFrozen);
+                self.log.iter().enumerate().find_map(|(at, heard)| {
+                    let was_the_newest = self.newest_question(at)?.number == own;
+                    let in_time = !self.log[self.beginning().min(at)..at].iter().any(another);
+                    match heard {
+                        Heard::Settled(number, rect) if *number == own => {
+                            rect.filter(|_| was_the_newest && in_time)
+                        }
+                        _ => None,
+                    }
+                })
+            }
+
+            fn outline(&self) -> (Option<CssRect>, Option<CssRect>) {
+                match self.mark() {
+                    Some(Mark::Region(rect)) => (None, Some(rect)),
+                    Some(Mark::Element(point)) => (self.answer_about(point), None),
+                    None => {
+                        let under_the_pointer = self.pointer().and_then(|(_, css)| css);
+                        (under_the_pointer.and_then(|p| self.answer_about(p)), None)
+                    }
+                }
+            }
+
+            fn ask(&mut self, of_the_preview: Option<(f64, f64)>) {
+                self.last_number += 1;
+                self.log.push(Heard::Asked(Asked {
+                    number: self.last_number,
+                    of_the_preview,
+                }));
+            }
+
+            fn look_at(&mut self, point: (f64, f64)) -> Vec<(f64, f64)> {
+                let newest = self.newest_question(self.log.len());
+                let is_awaited = self.own_question().is_some_and(|(own, at)| {
+                    at == point && self.is_open(own) && newest.is_some_and(|n| n.number == own)
+                });
+                if is_awaited || self.answer_about(point).is_some() || !self.is_the_newest_picture()
+                {
+                    return Vec::new();
+                }
+                self.ask(Some(point));
+                vec![point]
+            }
+
+            fn look_again(&mut self) -> Vec<(f64, f64)> {
+                let Some(Mark::Element(point)) = self.mark() else {
+                    return Vec::new();
+                };
+                let own = self.own_question().map(|(own, _)| own);
+                let newest = self.newest_question(self.log.len()).map(|n| n.number);
+                let is_free = newest.is_none_or(|newest| !self.is_open(newest));
+                if is_free && (own.is_none() || own != newest) {
+                    self.look_at(point)
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn rest(&mut self) -> Vec<(f64, f64)> {
+                match (self.mark(), self.pointer()) {
+                    (None, Some((_, Some(css)))) => self.look_at(css),
+                    _ => Vec::new(),
+                }
+            }
+
+            fn a_mark_has_ended_since_the_last_wait(&self) -> bool {
+                let latest = self.log.iter().rev().find_map(|heard| match heard {
+                    Heard::EndOfTheMark => Some(true),
+                    Heard::Wait => Some(false),
+                    _ => None,
+                });
+                latest == Some(true)
+            }
+
+            fn can_add(&self, has_a_comment: bool) -> bool {
+                let is_adding = self.log.iter().rev().find_map(|heard| match heard {
+                    Heard::Adding => Some(true),
+                    Heard::Comment | Heard::Pick(_) | Heard::Region(_) | Heard::EndOfTheMark => {
+                        Some(false)
+                    }
+                    _ => None,
+                });
+                has_a_comment && self.mark().is_some() && is_adding != Some(true)
+            }
+
+            fn is_adding(&self) -> bool {
+                self.latest(|heard| match heard {
+                    Heard::Adding => Some(true),
+                    Heard::Comment | Heard::Pick(_) | Heard::Region(_) | Heard::EndOfTheMark => {
+                        Some(false)
+                    }
+                    _ => None,
+                }) == Some(true)
+            }
+
+            fn open_questions(&self, of_this_connection: usize) -> Vec<Asked> {
+                self.log[of_this_connection..]
+                    .iter()
+                    .filter_map(|heard| match heard {
+                        Heard::Asked(asked) if self.is_open(asked.number) => Some(*asked),
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
+
+        fn css_on(page: Rect, at: Point) -> Option<(f64, f64)> {
+            let (x, y) = (at.x - page.x, at.y - page.y);
+            let is_inside = (0.0..=page.width).contains(&x) && (0.0..=page.height).contains(&y);
+            is_inside.then(|| clamped_on(page, at))
+        }
+
+        fn clamped_on(page: Rect, at: Point) -> (f64, f64) {
+            let share =
+                |along: f32, length: f32| (f64::from(along) / f64::from(length)).clamp(0.0, 1.0);
+            (
+                share(at.x - page.x, page.width) * CSS.0,
+                share(at.y - page.y, page.height) * CSS.1,
+            )
+        }
+
+        fn region_on(page: Rect, from: Point, to: Point) -> CssRect {
+            let (a, b) = (clamped_on(page, from), clamped_on(page, to));
+            let pixel = CSS.0 / f64::from(picture().width);
+            let width = (a.0 - b.0).abs().max(pixel);
+            let height = (a.1 - b.1).abs().max(pixel);
+            CssRect {
+                x: a.0.min(b.0).min(CSS.0 - width),
+                y: a.1.min(b.1).min(CSS.1 - height),
+                width,
+                height,
+            }
+        }
+
+        struct Stage {
+            bench: Bench,
+            model: Model,
+            asks: WidgetId,
+            asks_nothing: WidgetId,
+            selector: WidgetId,
+            connected_since: usize,
+            added: usize,
+        }
+
+        impl Stage {
+            fn new(text: TextStore) -> Self {
+                let mut bench = Bench::with(text, false, Arc::new(|| {}));
+                let selector = TextField::new("CSS セレクター", 200.0);
+                let selector = bench.tree.insert(bench.tree.root(), selector);
+                let asks = bench.insert_button("調べる");
+                let asks_nothing = bench.insert_button("ペインを選ぶ");
+                bench.state.mode = Mode::Annotate;
+                bench.name_picture(1);
+                bench.receive(Some(1));
+                bench.freezes = 1;
+                Self {
+                    bench,
+                    model: Model::new(1),
+                    asks,
+                    asks_nothing,
+                    selector,
+                    connected_since: 0,
+                    added: 0,
+                }
+            }
+
+            fn point_to(&mut self, at: Point) {
+                let css = css_on(self.bench.page(), at);
+                self.model.log.push(Heard::Pointer(Some((at, css))));
+            }
+
+            fn check(&self, dragged: Option<CssRect>, story: &Story) {
+                let marks = &self.bench.preview.marks;
+                let expected = match dragged {
+                    Some(rect) => (None, Some(rect)),
+                    None => self.model.outline(),
+                };
+                assert_eq!(rounded(marks.hover), rounded(expected.0), "{story}");
+                assert_eq!(rounded(marks.drag), rounded(expected.1), "{story}");
+            }
+
+            fn check_what_was_added(&self, actions: Vec<Action>, before: &Marks, story: &Story) {
+                for (frame, mark, _) in adds(actions) {
+                    let shown = (before.hover, before.drag);
+                    let is_outlined = match (&mark, shown) {
+                        (MarkRequest::Region(sent), (None, Some(drawn))) => *sent == drawn,
+                        (MarkRequest::Element(Target::Point { x, y }), (Some(drawn), None)) => {
+                            element_under((*x, *y)) == drawn
+                        }
+                        (MarkRequest::Element(Target::Point { x, y }), (None, None)) => {
+                            self.model.answer_about((*x, *y)).is_none()
+                        }
+                        _ => false,
+                    };
+                    assert!(is_outlined, "{mark:?} {shown:?} {story}");
+                    let expected = match self.model.mark().unwrap() {
+                        Mark::Element((x, y)) => MarkRequest::Element(Target::Point { x, y }),
+                        Mark::Region(_) => MarkRequest::Region(before.drag.unwrap()),
+                    };
+                    assert_eq!((frame, mark), (self.model.picture(), expected), "{story}");
+                }
+            }
+
+            fn freeze_again(&mut self) -> Vec<Action> {
+                self.bench.freezes += 1;
+                let id = self.bench.freezes;
+                self.bench.view().frozen = Some(frozen(id));
+                self.model.log.push(Heard::AnotherIsFrozen);
+                self.bench.wake()
+            }
+
+            fn show_the_picture(&mut self) -> Vec<Action> {
+                let id = self.bench.freezes;
+                self.bench.receive(Some(id));
+                self.model.log.push(Heard::APictureIsShown(id));
+                self.bench.wake()
+            }
+
+            fn settle(&mut self, asked: Asked, is_refused: bool) -> Vec<Action> {
+                let rect = asked.of_the_preview.map_or(BOX, element_under);
+                let rect = Some(rect).filter(|_| !is_refused);
+                self.model.log.push(Heard::Settled(asked.number, rect));
+                let state = &mut self.bench.state;
+                if state.inspected == super::Asked::Open(asked.number) {
+                    state.inspected = match rect {
+                        Some(_) => super::Asked::Done(asked.number),
+                        None => super::Asked::Refused(asked.number),
+                    };
+                    state.element = rect.map(element).or(state.element.take());
+                }
+                self.bench.wake()
+            }
+
+            fn lose_the_connection(&mut self, story: &Story) -> Vec<Action> {
+                let state = &mut self.bench.state;
+                (state.view, state.lost) = (None, Some("切れました".into()));
+                state.mode = Mode::Browse;
+                state.inspected = super::Asked::Never;
+                assert_eq!(self.bench.wake(), [], "{story}");
+                assert_eq!(self.bench.preview.marks, Marks::default(), "{story}");
+                let state = &mut self.bench.state;
+                (state.view, state.lost) = (Some(view()), None);
+                (state.element, state.selected) = (None, None);
+                state.feedback = Feedback::default();
+                assert_eq!(self.bench.wake(), [], "{story}");
+                self.bench.state.mode = Mode::Annotate;
+                self.connected_since = self.model.log.len();
+                let mut actions = self.freeze_again();
+                actions.extend(self.show_the_picture());
+                actions
+            }
+
+            fn drag(&mut self, drag: Drag, story: &Story) -> Vec<Action> {
+                let page = self.bench.page();
+                let (from, to) = drag.on(page);
+                let mut actions = self.bench.press(from);
+                self.model.log.push(Heard::Pointer(None));
+                actions.extend(self.bench.move_to(to));
+                actions.extend(self.bench.wait(0.02));
+                let region = region_on(page, from, to);
+                self.check(Some(region), story);
+                self.bench
+                    .tree
+                    .set_focus(Some(self.bench.preview.editor.comment));
+                let added = adds(self.bench.return_key());
+                assert_eq!(added, [], "{story}");
+                actions.extend(self.bench.release(to));
+                self.model.log.push(Heard::Region(region));
+                if css_on(page, to).is_some() {
+                    self.point_to(to);
+                }
+                self.model.log.push(Heard::Wait);
+                actions.extend(self.bench.wait(0.1));
+                actions
+            }
+
+            fn take(&mut self, step: Step, story: &Story) {
+                let before = self.bench.preview.marks.clone();
+                let comment = self.bench.preview.editor.comment;
+                let is_writing = !self.bench.tree.is_hidden(self.bench.preview.editor.row);
+                let mut expected = Vec::new();
+                let actions = match step {
+                    Step::Pick(spot) => {
+                        let at = spot.on(self.bench.page());
+                        let css = css_on(self.bench.page(), at).unwrap();
+                        self.model.log.push(Heard::Pick(css));
+                        self.point_to(at);
+                        expected = self.model.look_at(css);
+                        self.bench.click(at)
+                    }
+                    Step::Rest(spot) => {
+                        let at = spot.on(self.bench.page());
+                        self.point_to(at);
+                        expected = self.model.rest();
+                        self.model.log.push(Heard::Wait);
+                        self.bench.rest(at)
+                    }
+                    Step::Drag(drag) => self.drag(drag, story),
+                    Step::Type if is_writing => {
+                        self.bench.tree.set_focus(Some(comment));
+                        self.model.log.push(Heard::Comment);
+                        expected = self.model.look_again();
+                        self.bench.write(COMMENT)
+                    }
+                    Step::Add if is_writing => {
+                        let can_add = self.model.can_add(!self.bench.comment().is_empty());
+                        self.bench.tree.set_focus(Some(comment));
+                        let actions = self.bench.return_key();
+                        let added = adds(actions.clone()).len();
+                        assert_eq!(added, usize::from(can_add), "{story}");
+                        self.added += added;
+                        self.check_what_was_added(actions, &before, story);
+                        if can_add {
+                            self.model.log.push(Heard::Adding);
+                        }
+                        Vec::new()
+                    }
+                    Step::ListTheAdded if self.model.is_adding() => {
+                        let id = self.model.log.len() as u64;
+                        let mark = match self.model.mark().unwrap() {
+                            Mark::Element(point) => marked_element(element_under(point)),
+                            Mark::Region(_) => super::Mark::Region(before.drag.unwrap()),
+                        };
+                        let comment = self.bench.comment().to_owned();
+                        self.bench.state.selected = Some(id);
+                        self.bench.list(id, self.model.picture(), mark, &comment);
+                        self.model.log.push(Heard::EndOfTheMark);
+                        self.bench.wake()
+                    }
+                    Step::GiveUp(way) if is_writing => {
+                        self.model.log.push(Heard::EndOfTheMark);
+                        if way == By::Button {
+                            self.model.log.push(Heard::Pointer(None));
+                            self.bench.click_on(self.bench.preview.editor.cancel)
+                        } else {
+                            self.bench.key(Key::Escape, Modifiers::on_apple())
+                        }
+                    }
+                    Step::Settle {
+                        is_newest,
+                        is_refused,
+                    } => {
+                        let open = self.model.open_questions(self.connected_since);
+                        let asked = if is_newest { open.last() } else { open.first() };
+                        match asked.copied() {
+                            Some(asked) => {
+                                let actions = self.settle(asked, is_refused);
+                                expected = self.model.look_again();
+                                actions
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    Step::LetAnotherPanelAsk(way) => {
+                        let mut actions = if way == By::Button {
+                            self.model.log.push(Heard::Pointer(None));
+                            self.bench.click_on(self.asks)
+                        } else {
+                            self.bench.tree.set_focus(Some(self.selector));
+                            let mut actions = self.bench.write("#buy");
+                            actions.extend(self.bench.return_key());
+                            actions
+                        };
+                        self.bench.another_panel_asks();
+                        self.model.ask(None);
+                        actions.extend(self.bench.wake());
+                        actions
+                    }
+                    Step::PressAButtonThatAsksNothing => {
+                        self.model.log.push(Heard::Pointer(None));
+                        self.bench.click_on(self.asks_nothing)
+                    }
+                    Step::FreezeAgain => self.freeze_again(),
+                    Step::ShowThePictureOfTheFreeze => {
+                        let mut actions = Vec::new();
+                        if self.model.is_the_newest_picture() {
+                            actions = self.freeze_again();
+                        }
+                        actions.extend(self.show_the_picture());
+                        actions
+                    }
+                    Step::LoseTheConnection => self.lose_the_connection(story),
+                    Step::Wait => {
+                        if self.model.a_mark_has_ended_since_the_last_wait()
+                            && let Some((at, _)) = self.model.pointer()
+                        {
+                            self.point_to(at);
+                            expected = self.model.rest();
+                        }
+                        self.model.log.push(Heard::Wait);
+                        self.bench.wait(0.1)
+                    }
+                    Step::Type | Step::Add | Step::ListTheAdded | Step::GiveUp(_) => Vec::new(),
+                };
+                assert_eq!(questions(&actions), expected, "{story}");
+                assert_eq!(self.bench.last_question, self.model.last_number, "{story}");
+                self.check(None, story);
+            }
+        }
+
+        fn rounded(rect: Option<CssRect>) -> Option<[f64; 4]> {
+            rect.map(|rect| {
+                [rect.x, rect.y, rect.width, rect.height]
+                    .map(|side| (side * 100.0).round() / 100.0 + 0.0)
+            })
+        }
+
+        #[test]
+        fn one_element_or_region_is_outlined_after_any_random_sequence_and_added_as_it_is() {
+            let mut text = TextStore::new(Default::default());
+            let mut added = 0;
+            for seed in 0..SEEDS {
+                let mut dice = Dice::new(seed);
+                let mut stage = Stage::new(text);
+                let mut story = Story {
+                    seed,
+                    steps: Vec::new(),
+                };
+                for _ in 0..STEPS_OF_A_SEED {
+                    let step = Step::thrown(&mut dice);
+                    story.steps.push(step);
+                    stage.take(step, &story);
+                }
+                added += stage.added;
+                text = stage.bench.text;
+            }
+            assert!(added > SEEDS as usize, "{added}");
         }
     }
 }

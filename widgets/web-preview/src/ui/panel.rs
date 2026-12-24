@@ -39,6 +39,15 @@ pub(crate) enum Asked {
     Refused(u64),
 }
 
+impl Asked {
+    pub fn number(self) -> Option<u64> {
+        match self {
+            Asked::Never => None,
+            Asked::Open(number) | Asked::Done(number) | Asked::Refused(number) => Some(number),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Request(Request),

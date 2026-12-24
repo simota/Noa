@@ -796,14 +796,28 @@ impl WebPreview {
         }
     }
 
-    fn carry_out(&mut self, actions: Vec<Action>, text: &mut TextStore) {
+    fn carry_out(&mut self, actions: Vec<Action>) {
         if !actions.is_empty() {
             self.notice.clear();
         }
         for action in actions {
             self.perform(action);
         }
-        self.sync(text);
+    }
+
+    fn act_on(&mut self, message: &Message) {
+        if message.source == self.pane_switch
+            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
+            && let Some(&pane) = Pane::ALL.get(*chosen)
+        {
+            self.pane = pane;
+            return;
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.handle(message, &mut self.tree, &self.state));
+        }
+        self.carry_out(actions);
     }
 
     fn handle_messages(&mut self, text: &mut TextStore) -> bool {
@@ -813,6 +827,26 @@ impl WebPreview {
             self.handle(message, text);
         }
         has_any
+    }
+
+    fn messages_held_back(&mut self, text: &mut TextStore) -> Vec<Message> {
+        // noa-gpui-core 0.4.0 tells a widget that it lost the focus or the pointer only at the
+        // next event, frame or layout. No widget gets this event itself.
+        self.tree.dispatch(Event::HoverChanged(false), text);
+        self.tree.take_messages()
+    }
+
+    fn catch_up(&mut self, text: &mut TextStore) {
+        loop {
+            let held_back = self.messages_held_back(text);
+            if held_back.is_empty() {
+                return;
+            }
+            for message in held_back {
+                self.act_on(&message);
+            }
+            self.sync(text);
+        }
     }
 
     fn lay_out(&mut self, viewport: Size, text: &mut TextStore) -> bool {
@@ -863,31 +897,32 @@ impl Screen for WebPreview {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        if message.source == self.pane_switch
-            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
-            && let Some(&pane) = Pane::ALL.get(*chosen)
-        {
-            self.pane = pane;
-            return;
+        for earlier in self.messages_held_back(text) {
+            self.act_on(&earlier);
         }
-        let mut actions = Vec::new();
-        for panel in self.panels.each() {
-            actions.extend(panel.handle(&message, &mut self.tree, &self.state));
-        }
-        self.carry_out(actions, text);
+        self.act_on(&message);
+        self.sync(text);
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        self.catch_up(text);
         if reaches_the_panels_first(&event) {
             let mut actions = Vec::new();
             for panel in self.panels.each() {
                 actions.extend(panel.before_input(&event, &mut self.tree, &self.state));
             }
-            self.carry_out(actions, text);
+            self.carry_out(actions);
+            self.sync(text);
         }
         self.tree.dispatch(event, text);
         self.handle_messages(text);
         self.after_input();
+    }
+
+    fn animate(&mut self, now: f64, text: &mut TextStore) {
+        self.catch_up(text);
+        self.tree.animate(now, text);
+        self.handle_messages(text);
     }
 
     fn woken(&mut self, text: &mut TextStore) {

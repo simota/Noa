@@ -94,10 +94,17 @@ impl Side {
     }
 
     fn shows(&self, tree: &UiTree, viewport: Viewport) -> bool {
-        let side = (self.of)(viewport);
-        tree.get::<NumberInput>(self.field).is_some_and(|input| {
-            input.value() == f64::from(side) && input.text() == side.to_string()
-        })
+        let written = tree.get::<NumberInput>(self.field).map(NumberInput::text);
+        self.has_the_value_of(tree, viewport) && written == Some(&(self.of)(viewport).to_string())
+    }
+
+    fn has_the_value_of(&self, tree: &UiTree, viewport: Viewport) -> bool {
+        tree.get::<NumberInput>(self.field)
+            .is_some_and(|input| input.value() == f64::from((self.of)(viewport)))
+    }
+
+    fn is_left(&self, tree: &UiTree) -> bool {
+        self.is_edited(tree) && tree.focused() != Some(self.field)
     }
 
     fn follow(&self, tree: &mut UiTree, viewport: Viewport) {
@@ -130,6 +137,7 @@ pub(crate) struct Toolbar {
     height: Side,
     shown_url: String,
     edited: bool,
+    last_seen: Option<Viewport>,
     resized: Asked,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -161,7 +169,12 @@ impl Toolbar {
         let is_refused = answered && matches!(state.resized, Asked::Refused(_));
         let at_once = is_refused || preset.is_some() || !is_live(state);
         let is_open = matches!(state.resized, Asked::Open(_));
+        let last_seen = self.last_seen.replace(viewport).unwrap_or(viewport);
         for side in [&mut self.width, &mut self.height] {
+            let has_changed = (side.of)(last_seen) != (side.of)(viewport);
+            let is_what_was_asked_for = answered && side.has_the_value_of(tree, viewport);
+            let is_overtaken = has_changed && !is_open && !is_what_was_asked_for;
+            let at_once = at_once || (is_overtaken && side.is_left(tree));
             let differs = !side.shows(tree, viewport);
             let is_edited = side.is_edited(tree);
             if differs && (at_once || !(is_open || is_edited)) {
@@ -395,6 +408,7 @@ impl Panel for Toolbar {
             height,
             shown_url: String::new(),
             edited: false,
+            last_seen: None,
             resized: Asked::Never,
             wake: state.wake.clone(),
         }

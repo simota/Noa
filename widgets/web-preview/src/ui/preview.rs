@@ -2238,7 +2238,7 @@ mod tests {
     use noa_gpui_core::widgets::{
         NumberInput, PopUpButton, SegmentMode, SegmentedControl, SelectionChanged,
     };
-    use noa_gpui_core::{OverlayOptions, Placement, access_id};
+    use noa_gpui_core::{OverlayOptions, Placement, access_id, access_item_id};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
     use web_preview::frame::encode_png;
@@ -6247,11 +6247,15 @@ mod tests {
             }
 
             fn marking(size: Size) -> Self {
+                Self::marking_with(TextStore::new(Default::default()), size)
+            }
+
+            fn marking_with(text: TextStore, size: Size) -> Self {
                 let session = SessionView {
                     frozen: Some(frozen(1)),
                     ..view()
                 };
-                let mut window = Self::connected(size, session);
+                let mut window = Self::connected_with(text, size, session);
                 window.screen.state.mode = Mode::Annotate;
                 window.show_picture(1);
                 window
@@ -6433,14 +6437,15 @@ mod tests {
                 self.wait(A_MOMENT);
             }
 
-            fn press_by_assistive_technology(&mut self, label: &str) {
-                let has_the_label = |button: &Button| button.label() == label;
-                let button =
-                    self.find(|tree, id| tree.get::<Button>(id).is_some_and(has_the_label));
+            fn act_by_assistive_technology(
+                &mut self,
+                action: accesskit::Action,
+                target_node: accesskit::NodeId,
+            ) {
                 let request = accesskit::ActionRequest {
-                    action: accesskit::Action::Click,
+                    action,
                     target_tree: accesskit::TreeId::ROOT,
-                    target_node: access_id(button),
+                    target_node,
                     data: None,
                 };
                 let tree = &mut self.screen.tree;
@@ -6448,13 +6453,26 @@ mod tests {
                 for message in tree.take_messages() {
                     self.screen.handle(message, &mut self.text);
                 }
+            }
+
+            pub(super) fn click_by_assistive_technology(&mut self, target: accesskit::NodeId) {
+                self.act_by_assistive_technology(accesskit::Action::Click, target);
                 self.draw();
             }
 
-            fn focus_the_button(&mut self, label: &str) {
+            pub(super) fn button(&self, label: &str) -> WidgetId {
                 let has_the_label = |button: &Button| button.label() == label;
-                let button =
-                    self.find(|tree, id| tree.get::<Button>(id).is_some_and(has_the_label));
+                self.find(|tree, id| {
+                    !tree.is_hidden(id) && tree.get::<Button>(id).is_some_and(has_the_label)
+                })
+            }
+
+            fn press_by_assistive_technology(&mut self, label: &str) {
+                self.click_by_assistive_technology(access_id(self.button(label)));
+            }
+
+            fn focus_the_button(&mut self, label: &str) {
+                let button = self.button(label);
                 self.screen.tree.set_focus(Some(button));
             }
 
@@ -8244,6 +8262,1278 @@ mod tests {
             assert_eq!(hint(&window), "変換中: にほ");
             window.press_command('l');
             assert!(!hint(&window).contains("にほ"));
+        }
+        mod order {
+            use super::*;
+
+            type Act = fn(&mut Window);
+
+            const WIDTH: (&str, &str) = ("幅", "700");
+            const HEIGHT: (&str, &str) = ("高さ", "900");
+            const SIZES: &str = "画面サイズ";
+            const CUSTOM_SEGMENT: usize = 3;
+            const PRESETS: [Viewport; CUSTOM_SEGMENT] =
+                [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP];
+
+            fn named(window: &Window, label: &str) -> WidgetId {
+                window.find(|tree, id| tree.accessible_label(id) == Some(label))
+            }
+
+            fn write_over(window: &mut Window, (label, text): (&str, &str)) {
+                window.focus(label);
+                window.draw();
+                window.press_command('a');
+                window.send(Event::Text(text.into()));
+            }
+
+            fn leave_without_a_frame(window: &mut Window) {
+                window.take_without_a_frame(&chord('l'));
+            }
+
+            fn press_without_a_frame(window: &mut Window, pos: Point) {
+                let button = PRIMARY;
+                window.take_without_a_frame(&Event::PointerDown { pos, button });
+                window.take_without_a_frame(&Event::PointerUp { pos, button });
+            }
+
+            fn centre(window: &Window, widget: WidgetId) -> Point {
+                let rect = window.screen.tree.window_rect(widget).unwrap();
+                Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+            }
+
+            fn upper_arrow(window: &Window, label: &str) -> Point {
+                let rect = window.screen.tree.window_rect(named(window, label));
+                let rect = rect.unwrap();
+                Point::new(rect.right() - 10.0, rect.y + rect.height / 4.0)
+            }
+
+            fn click_by_technology(window: &mut Window, target: accesskit::NodeId) {
+                window.act_by_assistive_technology(accesskit::Action::Click, target);
+            }
+
+            fn choose_by_technology(window: &mut Window, segment: usize) {
+                let sizes = named(window, SIZES);
+                click_by_technology(window, access_item_id(sizes, segment));
+            }
+
+            fn choose_by_keys(window: &mut Window, segment: usize) {
+                let sizes = named(window, SIZES);
+                let modifiers = Modifiers {
+                    shift: true,
+                    ..Modifiers::on_apple()
+                };
+                while window.screen.tree.focused() != Some(sizes) {
+                    let key = Key::Tab;
+                    window.take_without_a_frame(&Event::KeyDown { key, modifiers });
+                }
+                let segments = CUSTOM_SEGMENT + 1;
+                for _ in 0..(super::segment(window, SIZES) + segments - segment) % segments {
+                    window.take_without_a_frame(&key(Key::ArrowLeft));
+                }
+                window.take_without_a_frame(&key(Key::Space));
+            }
+
+            fn choose_by_a_press(window: &mut Window, segment: usize) {
+                let rect = window.screen.tree.window_rect(named(window, SIZES));
+                let rect = rect.unwrap();
+                let share = (segment as f32 + 0.5) / (CUSTOM_SEGMENT + 1) as f32;
+                let pos = Point::new(rect.x + rect.width * share, rect.y + rect.height / 2.0);
+                press_without_a_frame(window, pos);
+            }
+
+            fn news(window: &Window, change: impl FnOnce(&mut SessionView)) -> LinkEvent {
+                let mut session = window.screen.state.view.clone().unwrap();
+                session.revision += 1;
+                change(&mut session);
+                LinkEvent::Session(Box::new(session))
+            }
+
+            fn hear(window: &mut Window, change: fn(&mut SessionView)) {
+                let news = news(window, change);
+                window.receive(vec![news]);
+            }
+
+            fn number_of_the_newest_request(window: &Window) -> u64 {
+                window.requests().len() as u64
+            }
+
+            fn is_done(id: u64) -> LinkEvent {
+                let result = Ok(Reply::Done);
+                LinkEvent::Reply { id, result }
+            }
+
+            fn is_refused(id: u64) -> LinkEvent {
+                let result = Err(Error::new(ErrorCode::Conflict, "変更できません"));
+                LinkEvent::Reply { id, result }
+            }
+
+            fn side(label: &str, side: u32) -> Request {
+                let of = |wanted: &str| (label == wanted).then_some(side);
+                Request::Resize {
+                    width: of(WIDTH.0),
+                    height: of(HEIGHT.0),
+                }
+            }
+
+            fn in_a_word(request: &Request) -> String {
+                match request {
+                    Request::Input { event } => match event {
+                        InputEvent::Move { .. } => "move".into(),
+                        InputEvent::Wheel { .. } => "turn".into(),
+                        InputEvent::Press { .. } => "press".into(),
+                        InputEvent::Release { .. } => "release".into(),
+                        InputEvent::Key { key, .. } => key.clone(),
+                        InputEvent::Insert { text } => text.clone(),
+                    },
+                    Request::Resize { width, height } => match (width, height) {
+                        (Some(width), None) => format!("w{width}"),
+                        (None, Some(height)) => format!("h{height}"),
+                        both => format!("{both:?}"),
+                    },
+                    Request::SetViewport { .. } => "preset".into(),
+                    Request::Open { .. } => "open".into(),
+                    Request::History { step } => format!("{step:?}").to_lowercase(),
+                    Request::Inspect { .. } => "ask".into(),
+                    Request::FeedbackAdd { .. } => "add".into(),
+                    other => format!("{other:?}").to_lowercase(),
+                }
+            }
+
+            fn in_words(sent: &[Request]) -> String {
+                let words: Vec<String> = sent.iter().map(in_a_word).collect();
+                words.join(" ")
+            }
+
+            struct Held {
+                name: &'static str,
+                begin: Act,
+                go_on: Act,
+            }
+
+            struct Later {
+                name: &'static str,
+                happens: Act,
+            }
+
+            fn held(name: &'static str, begin: Act, go_on: Act) -> Held {
+                Held { name, begin, go_on }
+            }
+
+            fn later(name: &'static str, happens: Act) -> Later {
+                Later { name, happens }
+            }
+
+            fn read(table: &str) -> Vec<Vec<String>> {
+                let cells = |line: &str| line.split('|').map(|cell| cell.trim().into()).collect();
+                table.trim().lines().map(cells).collect()
+            }
+
+            fn in_columns(rows: &[Vec<String>]) -> String {
+                let width = |cell: &String| cell.chars().count();
+                let widest = |at: usize| rows.iter().map(|row| width(&row[at])).max().unwrap();
+                let fill = |(at, cell): (usize, &String)| {
+                    format!("{cell}{}", " ".repeat(widest(at) - width(cell)))
+                };
+                let line = |row: &Vec<String>| {
+                    let cells: Vec<String> = row.iter().enumerate().map(fill).collect();
+                    cells.join(" | ").trim_end().to_owned()
+                };
+                rows.iter().map(line).collect::<Vec<String>>().join("\n")
+            }
+
+            fn what_is_sent(held: &Held, happens: Act, window: &mut Window) -> String {
+                (held.begin)(window);
+                let sent = window.sent_while(|window| {
+                    happens(window);
+                    window.draw();
+                    window.wait(A_MOMENT);
+                });
+                let once_gone_on = window.sent_while(|window| {
+                    (held.go_on)(window);
+                    window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                    window.wait(A_MOMENT);
+                });
+                match (in_words(&sent), in_words(&once_gone_on)) {
+                    (sent, last) if last.is_empty() => sent,
+                    (sent, last) => format!("{sent} ; {last}").trim_start().to_owned(),
+                }
+            }
+
+            type Start = fn(TextStore, Size) -> Window;
+
+            fn check(table: &str, start: Start, held: &[Held], later: &[Later]) {
+                let mut text = TextStore::new(Default::default());
+                let names = held.iter().map(|held| held.name.to_owned());
+                let mut found = vec![std::iter::once(String::new()).chain(names).collect()];
+                for Later { name, happens } in later {
+                    let mut row = vec![(*name).to_owned()];
+                    for held in held {
+                        let mut window = start(text, ONE_PANE);
+                        row.push(what_is_sent(held, *happens, &mut window));
+                        text = window.text;
+                    }
+                    found.push(row);
+                }
+                assert_eq!(found, read(table), "{}", in_columns(&found));
+            }
+
+            const FAR_FROM_THE_PAGE: Point = Point::new(400.0, 4.0);
+
+            fn go_back_by_technology(window: &mut Window) {
+                let back = access_id(window.button("戻る"));
+                click_by_technology(window, back);
+            }
+
+            fn annotate_by_technology(window: &mut Window) {
+                let annotate = access_id(window.button("注釈"));
+                click_by_technology(window, annotate);
+            }
+
+            fn choose_the_side_panel_by_technology(window: &mut Window) {
+                let panel = access_item_id(window.screen.pane_switch, 1);
+                click_by_technology(window, panel);
+            }
+
+            fn go_to_the_address_by_technology(window: &mut Window) {
+                let address = access_id(named(window, "アドレス"));
+                window.act_by_assistive_technology(accesskit::Action::Focus, address);
+            }
+
+            fn lose_the_connection(window: &mut Window) {
+                let reason = "切れました".into();
+                window.receive(vec![LinkEvent::Lost { reason }]);
+            }
+
+            fn lose_the_connection_and_get_the_next(window: &mut Window) {
+                window.receive(lost_and_back(1));
+            }
+
+            const WHILE_BROWSING: &str = "
+                                         | a move             | a turn             | a button              | a width left       | a height left      | a width                  | a height                 | an arrow      | an address           | a composition
+                ⌘R                       | move reload        | turn reload        | reload ; release      | w700 reload        | h900 reload        | reload ; w700            | reload ; h900            | reload ; w392 | reload ; open        | reload
+                Return                   | move               | turn               | Enter ; release       | w700 open          | h900 open          | w700                     | h900                     | ; w392        | open ; open          | Enter
+                a text                   | move               | turn               | x ; release           | w700               | h900               |                          |                          | ; w392        | ; open               | x
+                a press on 戻る            | move back          | turn back          | release back          | w700 back          | h900 back          | w700 back                | h900 back                | back          | back ; open          | back
+                a press on the page      | move press release | turn press release | release press release | w700 press release | h900 press release | press w700 release ; Tab | press h900 release ; Tab | press release | press release ; open | press release
+                AT: 戻る                   | move back          | turn back          | back ; release        | w700 back          | h900 back          | w700 back                | h900 back                | back ; w392   | back ; open          | back
+                AT: モバイル                 | move preset        | turn preset        | preset ; release      | w700 preset        | h900 preset        | w700 preset              | h900 preset              | preset        | preset ; open        | preset
+                AT: a step of 高さ         | move h201          | turn h201          | h201 ; release        | w700 h201          | h901               | h201 ; w700              | h901                     | h201 ; w392   | h201 ; open          | h201
+                AT: 注釈                   | freeze             | freeze             | freeze                | w700 freeze        | h900 freeze        | w700 freeze              | h900 freeze              | freeze        | freeze               | freeze
+                AT: パネル                  |                    |                    | release               | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
+                AT: focus                | move               | turn               | ; release             | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
+                AT: focus, 戻る            | move back          | turn back          | back ; release        | w700 back          | h900 back          | w700 back                | h900 back                | back ; w392   | back ; open          | back
+                a layout                 | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a frame                  | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a view                   | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a view: 500 × 901        | move               | turn               | ; release             |                    |                    | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a view: a preset         | move               | turn               | ; release             |                    |                    |                          |                          |               | ; open               |
+                a view: a freeze         |                    |                    |                       |                    |                    |                          |                          |               |                      |
+                a frame at another scale |                    |                    |                       | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a loss                   |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
+                the next connection      |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
+            ";
+
+            #[test]
+            fn what_is_held_back_while_browsing_goes_before_what_comes_later_or_not_at_all() {
+                fn point(window: &Window) -> Point {
+                    window.at(150.0, 60.0)
+                }
+                let held = [
+                    held(
+                        "a move",
+                        |window| {
+                            let pos = point(window);
+                            window.take_without_a_frame(&Event::PointerMove { pos });
+                        },
+                        nothing,
+                    ),
+                    held(
+                        "a turn",
+                        |window| {
+                            let (pos, delta) = (point(window), Point::new(0.0, 10.0));
+                            window.take_without_a_frame(&Event::Wheel { pos, delta });
+                        },
+                        nothing,
+                    ),
+                    held(
+                        "a button",
+                        |window| window.hold(PRIMARY, point(window)),
+                        |window| window.let_go(PRIMARY, FAR_FROM_THE_PAGE),
+                    ),
+                    held(
+                        "a width left",
+                        |window| {
+                            write_over(window, WIDTH);
+                            leave_without_a_frame(window);
+                        },
+                        nothing,
+                    ),
+                    held(
+                        "a height left",
+                        |window| {
+                            write_over(window, HEIGHT);
+                            leave_without_a_frame(window);
+                        },
+                        nothing,
+                    ),
+                    held(
+                        "a width",
+                        |window| write_over(window, WIDTH),
+                        |window| window.press_key(Key::Tab),
+                    ),
+                    held(
+                        "a height",
+                        |window| write_over(window, HEIGHT),
+                        |window| window.press_key(Key::Tab),
+                    ),
+                    held(
+                        "an arrow",
+                        |window| window.hold(PRIMARY, upper_arrow(window, WIDTH.0)),
+                        |window| {
+                            window.wait(1.0);
+                            window.let_go(PRIMARY, FAR_FROM_THE_PAGE);
+                        },
+                    ),
+                    held(
+                        "an address",
+                        |window| write_over(window, ("アドレス", "http://localhost:4000/")),
+                        |window| {
+                            window.focus("アドレス");
+                            window.press_key(Key::Enter);
+                        },
+                    ),
+                    held(
+                        "a composition",
+                        |window| {
+                            on_the_page(window);
+                            window.send(Event::Composition {
+                                text: "にほ".into(),
+                                cursor: None,
+                            });
+                        },
+                        nothing,
+                    ),
+                ];
+                let later = [
+                    later("⌘R", |window| window.take_without_a_frame(&chord('r'))),
+                    later("Return", |window| {
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                    later("a text", |window| {
+                        window.take_without_a_frame(&Event::Text("x".into()));
+                    }),
+                    later("a press on 戻る", |window| {
+                        let back = centre(window, window.button("戻る"));
+                        press_without_a_frame(window, back);
+                    }),
+                    later("a press on the page", |window| {
+                        let pos = window.at(170.0, 60.0);
+                        press_without_a_frame(window, pos);
+                    }),
+                    later("AT: 戻る", go_back_by_technology),
+                    later("AT: モバイル", |window| choose_by_technology(window, 0)),
+                    later("AT: a step of 高さ", |window| {
+                        let height = access_id(named(window, HEIGHT.0));
+                        window.act_by_assistive_technology(accesskit::Action::Increment, height);
+                    }),
+                    later("AT: 注釈", annotate_by_technology),
+                    later("AT: パネル", choose_the_side_panel_by_technology),
+                    later("AT: focus", go_to_the_address_by_technology),
+                    later("AT: focus, 戻る", |window| {
+                        go_to_the_address_by_technology(window);
+                        go_back_by_technology(window);
+                    }),
+                    later("a layout", Window::draw),
+                    later("a frame", |window| window.wait(0.01)),
+                    later("a view", |window| {
+                        hear(window, |session| session.title = "題".into());
+                    }),
+                    later("a view: 500 × 901", |window| {
+                        hear(window, |session| {
+                            session.viewport = Viewport::custom(500, 901).unwrap();
+                        });
+                    }),
+                    later("a view: a preset", |window| {
+                        hear(window, |session| session.viewport = Viewport::DESKTOP);
+                    }),
+                    later("a view: a freeze", |window| {
+                        hear(window, |session| session.frozen = Some(frozen(1)));
+                    }),
+                    later("a frame at another scale", |window| {
+                        window.show_at_the_scale_of(&wide(2, None));
+                    }),
+                    later("a loss", lose_the_connection),
+                    later("the next connection", lose_the_connection_and_get_the_next),
+                ];
+                check(WHILE_BROWSING, Window::browsing_with, &held, &later);
+            }
+
+            const WHILE_ANNOTATING: &str = "
+                                    | a drag   | a question | a comment | a composition
+                F5                  | ; add    | ask        | ; add     |
+                Return              | ; add    | ask        | add       |
+                a text              | ; add    | ask        | ; add     | ; add
+                a press on 注釈       | unfreeze | unfreeze   | unfreeze  | unfreeze
+                AT: 追加              | ; add    | ask        | add       |
+                AT: 取消              | ; add    | ask        |           |
+                AT: 注釈              | unfreeze | unfreeze   | unfreeze  | unfreeze
+                AT: パネル             |          |            |           |
+                AT: focus           | ; add    | ask        | ; add     |
+                a layout            | ; add    | ask        | ; add     |
+                a frame             | ; add    | ask        | ; add     |
+                a view              | ; add    | ask        | ; add     |
+                a view: no freeze   |          |            |           |
+                the next picture    |          |            |           |
+                a loss              |          |            |           |
+                the next connection |          |            |           |
+            ";
+
+            #[test]
+            fn what_is_held_back_while_annotating_goes_before_what_comes_later_or_not_at_all() {
+                const FROM: Point = Point::new(100.0, 50.0);
+                const TO: Point = Point::new(300.0, 90.0);
+                let write_a_comment: Act = |window| {
+                    window.click(window.at(FROM.x, FROM.y));
+                    window.send(Event::Text("余白".into()));
+                };
+                let held = [
+                    held(
+                        "a drag",
+                        |window| {
+                            let [from, pos] = [FROM, TO].map(|at| window.at(at.x, at.y));
+                            window.hold(PRIMARY, from);
+                            window.take_without_a_frame(&Event::PointerMove { pos });
+                        },
+                        |window| {
+                            window.let_go(PRIMARY, FAR_FROM_THE_PAGE);
+                            window.send(Event::Text("余白".into()));
+                            window.press_key(Key::Enter);
+                        },
+                    ),
+                    held(
+                        "a question",
+                        |window| {
+                            let pos = window.at(FROM.x, FROM.y);
+                            window.take_without_a_frame(&Event::PointerMove { pos });
+                        },
+                        nothing,
+                    ),
+                    held("a comment", write_a_comment, |window| {
+                        let comment = window.screen.panels.preview.editor.comment;
+                        window.screen.tree.set_focus(Some(comment));
+                        window.press_key(Key::Enter);
+                    }),
+                    held(
+                        "a composition",
+                        |window| {
+                            window.click(window.at(FROM.x, FROM.y));
+                            window.send(Event::Composition {
+                                text: "にほ".into(),
+                                cursor: None,
+                            });
+                        },
+                        |window| window.press_key(Key::Enter),
+                    ),
+                ];
+                let later = [
+                    later("F5", |window| window.take_without_a_frame(&key(Key::F5))),
+                    later("Return", |window| {
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                    later("a text", |window| {
+                        window.take_without_a_frame(&Event::Text("x".into()));
+                    }),
+                    later("a press on 注釈", |window| {
+                        let annotate = centre(window, window.button("注釈"));
+                        press_without_a_frame(window, annotate);
+                    }),
+                    later("AT: 追加", |window| {
+                        let add = access_id(window.screen.panels.preview.editor.add);
+                        click_by_technology(window, add);
+                    }),
+                    later("AT: 取消", |window| {
+                        let cancel = access_id(window.screen.panels.preview.editor.cancel);
+                        click_by_technology(window, cancel);
+                    }),
+                    later("AT: 注釈", annotate_by_technology),
+                    later("AT: パネル", choose_the_side_panel_by_technology),
+                    later("AT: focus", go_to_the_address_by_technology),
+                    later("a layout", Window::draw),
+                    later("a frame", |window| window.wait(0.01)),
+                    later("a view", |window| {
+                        hear(window, |session| session.title = "題".into());
+                    }),
+                    later("a view: no freeze", |window| {
+                        hear(window, |session| session.frozen = None);
+                    }),
+                    later("the next picture", |window| {
+                        hear(window, |session| session.frozen = Some(frozen(2)));
+                        window.show_picture(2);
+                    }),
+                    later("a loss", lose_the_connection),
+                    later("the next connection", lose_the_connection_and_get_the_next),
+                ];
+                check(WHILE_ANNOTATING, Window::marking_with, &held, &later);
+            }
+
+            #[test]
+            fn what_is_written_in_the_side_panel_is_sent_by_its_own_button_alone() {
+                fn in_the_feedback(window: &mut Window) {
+                    window.screen.show_tab(FEEDBACK_TAB);
+                    window.screen.state.selected = Some(1);
+                    window.settle();
+                }
+                fn click_on(window: &mut Window, label: &str) {
+                    window.press_by_assistive_technology(label);
+                }
+                let written: [(Act, Act, Request); 3] = [
+                    (
+                        |window| {
+                            let views = access_item_id(named(window, "デバッグの表示"), 2);
+                            window.click_by_assistive_technology(views);
+                            write_over(window, ("調べる要素の CSS セレクター", "#a"));
+                        },
+                        |window| click_on(window, "調べる"),
+                        Request::Inspect {
+                            target: Target::Selector("#a".into()),
+                        },
+                    ),
+                    (
+                        |window| {
+                            in_the_feedback(window);
+                            write_over(window, ("選択した注釈のコメント", "広く"));
+                        },
+                        |window| click_on(window, "コメントを保存"),
+                        Request::FeedbackEdit {
+                            id: 1,
+                            comment: "広く".into(),
+                        },
+                    ),
+                    (
+                        |window| {
+                            in_the_feedback(window);
+                            click_on(window, "注釈を削除");
+                        },
+                        |window| click_on(window, "もう一度押すと削除"),
+                        Request::FeedbackDelete { id: 1 },
+                    ),
+                ];
+                let later: [(Act, &str); 9] = [
+                    (|window| window.press_key(Key::F5), ""),
+                    (|window| window.press_command('r'), "reload"),
+                    (
+                        |window| window.click(centre(window, window.button("戻る"))),
+                        "back",
+                    ),
+                    (go_back_by_technology, "back"),
+                    (go_to_the_address_by_technology, ""),
+                    (Window::draw, ""),
+                    (|window| window.wait(A_MOMENT), ""),
+                    (
+                        |window| hear(window, |session| session.title = "題".into()),
+                        "",
+                    ),
+                    (|window| window.show_at_the_scale_of(&wide(2, None)), ""),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (write, send, expected) in written {
+                    for (at, (happens, own)) in later.iter().enumerate() {
+                        let mut window = Window::browsing_with(text, TWO_PANES);
+                        window.fill_the_side_panel();
+                        write(&mut window);
+                        let sent = window.sent_while(|window| {
+                            happens(window);
+                            window.draw();
+                        });
+                        assert_eq!(in_words(&sent), *own, "{expected:?} and {at}");
+                        let sent = window.sent_while(send);
+                        assert_eq!(sent, std::slice::from_ref(&expected), "after {at}");
+                        text = window.text;
+                    }
+                }
+            }
+
+            #[test]
+            fn a_preset_is_the_last_request_whichever_side_was_edited_and_however_it_is_chosen() {
+                let ways: [(&str, fn(&mut Window, usize)); 3] = [
+                    ("assistive technology", choose_by_technology),
+                    ("keys", choose_by_keys),
+                    ("a press", choose_by_a_press),
+                ];
+                let what_follows: [(&str, Act); 3] = [
+                    ("an input", |window| {
+                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                        window.press_key(Key::F5);
+                    }),
+                    ("a layout", |window| {
+                        window.resize_to(TWO_PANES);
+                        window.resize_to(ONE_PANE);
+                    }),
+                    ("frames", |window| {
+                        window.wait(1.0);
+                        window.wait(1.0);
+                    }),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (edited, value) in [(WIDTH, 700), (HEIGHT, 900)] {
+                    for (segment, viewport) in PRESETS.into_iter().enumerate() {
+                        for (way, choose) in ways {
+                            for is_taken in [true, false] {
+                                let case = format!("{edited:?}, {segment} by {way}, {is_taken}");
+                                let session = of_a_custom_size();
+                                let mut window = Window::connected_with(text, ONE_PANE, session);
+                                write_over(&mut window, edited);
+                                let sent = window.sent_while(|window| {
+                                    choose(window, segment);
+                                    window.draw();
+                                });
+                                let preset = Request::SetViewport { viewport };
+                                assert_eq!(sent, [side(edited.0, value), preset], "{case}");
+
+                                let newest = number_of_the_newest_request(&window);
+                                let merged = Viewport::custom(
+                                    if edited == WIDTH { value } else { 600 },
+                                    if edited == HEIGHT { value } else { 800 },
+                                );
+                                let answers = if is_taken {
+                                    let first =
+                                        news(&window, |session| session.viewport = merged.unwrap());
+                                    let second = news(&window, |session| {
+                                        session.revision += 1;
+                                        session.viewport = viewport;
+                                    });
+                                    vec![first, is_done(newest - 1), second, is_done(newest)]
+                                } else {
+                                    vec![is_refused(newest - 1), is_refused(newest)]
+                                };
+                                for answer in std::iter::once(Vec::new())
+                                    .chain(answers.into_iter().map(|answer| vec![answer]))
+                                {
+                                    let sent = window.sent_while(|window| {
+                                        window.receive(answer);
+                                        for (_, follows) in what_follows {
+                                            follows(window);
+                                        }
+                                    });
+                                    assert_eq!(sent, [], "{case}");
+                                }
+                                let shown = if is_taken { segment } else { CUSTOM_SEGMENT };
+                                assert_eq!(super::segment(&window, SIZES), shown, "{case}");
+                                if !is_taken {
+                                    assert_eq!(shown_width(&window), "600", "{case}");
+                                }
+                                text = window.text;
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn an_arrow_that_is_still_held_steps_no_more_once_a_preset_is_chosen() {
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for choose in [choose_by_technology, choose_by_keys] {
+                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                        let arrow = upper_arrow(&window, label);
+                        window.hold(PRIMARY, arrow);
+                        let sent = window.sent_while(|window| window.wait(1.0));
+                        let stepped = if label == WIDTH.0 { 602 } else { 802 };
+                        assert_eq!(sent, [side(label, stepped)]);
+                        let sent = window.sent_while(|window| {
+                            choose(window, 0);
+                            window.draw();
+                            window.wait(1.0);
+                            window.wait(1.0);
+                            window.let_go(PRIMARY, arrow);
+                            window.wait(1.0);
+                        });
+                        let viewport = Viewport::MOBILE;
+                        assert_eq!(sent, [Request::SetViewport { viewport }], "{label}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_side_left_before_a_frame_goes_before_the_step_that_the_frame_makes() {
+                let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                window.hold(PRIMARY, upper_arrow(&window, HEIGHT.0));
+                write_over(&mut window, WIDTH);
+                let sent = window.sent_while(|window| {
+                    leave_without_a_frame(window);
+                    window.wait(1.0);
+                });
+                assert_eq!(sent, [side(WIDTH.0, 700), side(HEIGHT.0, 802)]);
+            }
+
+            #[test]
+            fn a_side_left_before_a_frame_gives_way_only_to_another_window_that_set_it() {
+                fn resized(window: &Window, width: u32, height: u32) -> LinkEvent {
+                    news(window, |session| {
+                        session.viewport = Viewport::custom(width, height).unwrap();
+                    })
+                }
+                fn renamed(window: &Window) -> LinkEvent {
+                    news(window, |session| session.title = "題".into())
+                }
+                type Arrives = fn(&Window, u64) -> Vec<LinkEvent>;
+                const STEPPED: bool = true;
+                const UNTOUCHED: bool = false;
+                const SENT: &str = "w700";
+                const GIVEN_UP: &str = "";
+                let cases: [(&str, bool, Arrives, &str, &str); 9] = [
+                    (
+                        "a title",
+                        UNTOUCHED,
+                        |window, _| vec![renamed(window)],
+                        SENT,
+                        "700",
+                    ),
+                    (
+                        "height",
+                        UNTOUCHED,
+                        |window, _| vec![resized(window, 600, 500)],
+                        SENT,
+                        "700",
+                    ),
+                    (
+                        "width",
+                        UNTOUCHED,
+                        |window, _| vec![resized(window, 500, 800)],
+                        GIVEN_UP,
+                        "500",
+                    ),
+                    (
+                        "both",
+                        UNTOUCHED,
+                        |window, _| vec![resized(window, 500, 500)],
+                        GIVEN_UP,
+                        "500",
+                    ),
+                    (
+                        "the step",
+                        STEPPED,
+                        |window, _| vec![resized(window, 601, 800)],
+                        SENT,
+                        "700",
+                    ),
+                    (
+                        "its answer",
+                        STEPPED,
+                        |window, id| vec![resized(window, 601, 800), is_done(id)],
+                        SENT,
+                        "700",
+                    ),
+                    (
+                        "height after it",
+                        STEPPED,
+                        |window, id| vec![is_done(id), resized(window, 601, 500)],
+                        SENT,
+                        "700",
+                    ),
+                    (
+                        "width after it",
+                        STEPPED,
+                        |window, id| vec![is_done(id), resized(window, 500, 800)],
+                        GIVEN_UP,
+                        "500",
+                    ),
+                    (
+                        "its refusal",
+                        STEPPED,
+                        |_, id| vec![is_refused(id)],
+                        GIVEN_UP,
+                        "600",
+                    ),
+                ];
+                for (case, has_stepped, arrives, expected, shown) in cases {
+                    let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                    window.focus(WIDTH.0);
+                    window.draw();
+                    if has_stepped {
+                        window.press_key(Key::ArrowUp);
+                    }
+                    let own = number_of_the_newest_request(&window);
+                    write_over(&mut window, WIDTH);
+                    let sent = window.sent_while(|window| {
+                        leave_without_a_frame(window);
+                        let events = arrives(window, own);
+                        window.receive(events);
+                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                        window.wait(1.0);
+                    });
+                    assert_eq!(in_words(&sent), expected, "{case}");
+                    assert_eq!(shown_width(&window), shown, "{case}");
+                }
+            }
+
+            #[test]
+            fn a_side_typed_after_another_window_set_it_is_sent_when_it_is_left() {
+                let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                window.focus(WIDTH.0);
+                window.draw();
+                hear(&mut window, |session| {
+                    session.viewport = Viewport::custom(900, 800).unwrap();
+                });
+                write_over(&mut window, WIDTH);
+                let sent = window.sent_while(|window| {
+                    leave_without_a_frame(window);
+                    hear(window, |session| session.title = "題".into());
+                });
+                assert_eq!(sent, [side(WIDTH.0, 700)]);
+            }
+
+            #[test]
+            fn a_notice_of_what_assistive_technology_did_stays_although_a_side_was_left() {
+                let mut window = Window::browsing(TWO_PANES);
+                window.fill_the_side_panel();
+                window.screen.show_tab(FEEDBACK_TAB);
+                window.draw();
+                write_over(&mut window, WIDTH);
+                let sent = window.sent_while(|window| {
+                    window.press_by_assistive_technology("コピー");
+                    window.wait(A_MOMENT);
+                });
+                assert_eq!(sent, [side(WIDTH.0, 700)]);
+                assert_eq!(window.screen.notice, "コピーしました");
+            }
+
+            #[test]
+            fn a_row_that_assistive_technology_selects_stays_selected_wherever_the_focus_was() {
+                let on_the_width: Act = |window| write_over(window, WIDTH);
+                for focus in [on_the_page, in_the_address, on_the_width, nowhere] {
+                    let mut window = Window::browsing(TWO_PANES);
+                    window.fill_the_side_panel();
+                    window.screen.show_tab(FEEDBACK_TAB);
+                    window.draw();
+                    focus(&mut window);
+                    let row = access_item_id(named(&window, "注釈の一覧"), 0);
+                    window.click_by_assistive_technology(row);
+                    assert_eq!(window.screen.state.selected, Some(1));
+                }
+            }
+
+            mod in_any_order {
+                use std::collections::VecDeque;
+
+                use super::*;
+
+                const SEEDS: u64 = 600;
+                const STEPS_OF_A_SEED: usize = 60;
+                const LABELS: [&str; 2] = [WIDTH.0, HEIGHT.0];
+                const LONGEST: [u32; 2] = [3840, 2160];
+                const BOTH: [usize; 2] = [0, 1];
+
+                #[derive(Clone, Copy, Debug)]
+                enum By {
+                    APress,
+                    Keys,
+                    Technology,
+                }
+
+                const WAYS: [By; 3] = [By::APress, By::Keys, By::Technology];
+
+                #[derive(Clone, Copy, Debug)]
+                enum Step {
+                    GoInto(usize),
+                    Type(u32),
+                    Return,
+                    PressTheArrow(usize),
+                    StepByTechnology(usize),
+                    LeaveByKeys { is_drawn: bool },
+                    LeaveByTechnology { is_drawn: bool },
+                    Choose(usize, By),
+                    Reload,
+                    GoBackByTechnology,
+                    Frame,
+                    AnotherWindowSets(Option<u32>, Option<u32>),
+                    AnotherWindowChooses(usize),
+                    GetAnotherTitle,
+                    AnswerOne,
+                    RefuseOne,
+                    LoseTheConnection,
+                }
+
+                impl Step {
+                    fn thrown(dice: &mut Dice) -> Vec<Step> {
+                        let side = dice.below(2);
+                        let length = 100 + dice.below(2_200) as u32;
+                        let is_drawn = dice.below(3) == 0;
+                        let leave = [
+                            Step::LeaveByKeys { is_drawn },
+                            Step::LeaveByTechnology { is_drawn },
+                        ];
+                        let one = match dice.below(28) {
+                            0..9 => {
+                                let write = vec![Step::GoInto(side), Step::Type(length)];
+                                let leave = dice.one_of(&leave);
+                                return write.into_iter().chain([leave]).collect();
+                            }
+                            9 => return vec![Step::GoInto(side), Step::Type(length)],
+                            10 => Step::Return,
+                            11 => Step::PressTheArrow(side),
+                            12 => Step::StepByTechnology(side),
+                            13 => dice.one_of(&leave),
+                            14..17 => Step::Choose(dice.below(PRESETS.len()), dice.one_of(&WAYS)),
+                            17..19 => Step::Choose(CUSTOM_SEGMENT, dice.one_of(&WAYS)),
+                            19 => Step::Reload,
+                            20 => Step::GoBackByTechnology,
+                            21 => Step::Frame,
+                            22 if side == 0 => Step::AnotherWindowSets(Some(length.max(200)), None),
+                            22 => Step::AnotherWindowSets(None, Some(length.clamp(200, 2_160))),
+                            23 => Step::AnotherWindowChooses(dice.below(PRESETS.len())),
+                            24 => Step::GetAnotherTitle,
+                            25 if side == 0 => Step::RefuseOne,
+                            26 if dice.below(4) == 0 => Step::LoseTheConnection,
+                            _ => Step::AnswerOne,
+                        };
+                        vec![one]
+                    }
+                }
+
+                fn of_both(viewport: Viewport) -> [u32; 2] {
+                    [viewport.width, viewport.height]
+                }
+
+                fn one_side(at: usize, length: u32) -> Request {
+                    side(LABELS[at], length)
+                }
+
+                struct Host {
+                    asked: Viewport,
+                    viewport: Viewport,
+                    unanswered: VecDeque<(Option<u64>, Viewport)>,
+                }
+
+                impl Host {
+                    fn take(&mut self, id: Option<u64>, request: &Request) {
+                        self.asked = match *request {
+                            Request::SetViewport { viewport } => viewport,
+                            Request::Resize { width, height } => Viewport::custom(
+                                width.unwrap_or(self.asked.width),
+                                height.unwrap_or(self.asked.height),
+                            )
+                            .unwrap(),
+                            _ => return,
+                        };
+                        self.unanswered.push_back((id, self.asked));
+                    }
+
+                    fn has_one_of_the_window_behind_the_first(&self) -> bool {
+                        let mut behind = self.unanswered.iter().skip(1);
+                        behind.any(|(id, _)| id.is_some())
+                    }
+                }
+
+                struct Story {
+                    window: Window,
+                    host: Host,
+                }
+
+                impl Story {
+                    fn new(text: TextStore) -> Self {
+                        let session = of_a_custom_size();
+                        let viewport = session.viewport;
+                        Self {
+                            window: Window::connected_with(text, ONE_PANE, session),
+                            host: Host {
+                                asked: viewport,
+                                viewport,
+                                unanswered: VecDeque::new(),
+                            },
+                        }
+                    }
+
+                    fn session(&self) -> Viewport {
+                        self.window.screen.state.view.as_ref().unwrap().viewport
+                    }
+
+                    fn field(&self, at: usize) -> &NumberInput {
+                        let field = named(&self.window, LABELS[at]);
+                        self.window.screen.tree.get::<NumberInput>(field).unwrap()
+                    }
+
+                    fn has_the_focus(&self, at: usize) -> bool {
+                        let field = named(&self.window, LABELS[at]);
+                        self.window.screen.tree.focused() == Some(field)
+                    }
+
+                    fn has_sides(&self) -> bool {
+                        let field = named(&self.window, LABELS[0]);
+                        !self.window.screen.tree.is_hidden(field)
+                    }
+
+                    fn written_and(&self, at: usize, steps: u32) -> u32 {
+                        let written: u32 = self.field(at).text().parse().unwrap();
+                        (written + steps).clamp(200, LONGEST[at])
+                    }
+
+                    fn written(&self, at: usize) -> u32 {
+                        self.written_and(at, 0)
+                    }
+
+                    fn typed(&self, at: usize) -> Option<Request> {
+                        let is_new = f64::from(self.written(at)) != self.field(at).value();
+                        (self.field(at).is_editing() && is_new)
+                            .then(|| one_side(at, self.written(at)))
+                    }
+
+                    fn left_before(&self) -> Vec<Request> {
+                        let left = BOTH.into_iter().filter(|at| !self.has_the_focus(*at));
+                        left.filter_map(|at| self.typed(at)).collect()
+                    }
+
+                    fn left_now(&self) -> Vec<Request> {
+                        BOTH.into_iter().filter_map(|at| self.typed(at)).collect()
+                    }
+
+                    fn stepped(&self, at: usize) -> Option<Request> {
+                        let next = self.written_and(at, 1);
+                        let is_new = f64::from(next) != self.field(at).value();
+                        is_new.then(|| one_side(at, next))
+                    }
+
+                    fn stepped_after_what_was_left(&self, at: usize) -> Vec<Request> {
+                        let left = self.left_before();
+                        let is_left = !self.has_the_focus(at) && self.typed(at).is_some();
+                        let next = (self.written(at) + 1).min(LONGEST[at]);
+                        let step = if is_left {
+                            (next != self.written(at)).then(|| one_side(at, next))
+                        } else {
+                            self.stepped(at)
+                        };
+                        left.into_iter().chain(step).collect()
+                    }
+
+                    fn chosen(&self, segment: usize) -> Option<Request> {
+                        if super::super::segment(&self.window, SIZES) == segment {
+                            return None;
+                        }
+                        Some(match PRESETS.get(segment) {
+                            Some(&viewport) => Request::SetViewport { viewport },
+                            None => Request::Resize {
+                                width: None,
+                                height: None,
+                            },
+                        })
+                    }
+
+                    fn sent_once_this_is_heard(&self, now: Viewport, own: bool) -> Vec<Request> {
+                        let (before, now_of) = (of_both(self.session()), of_both(now));
+                        let is_open = self.host.has_one_of_the_window_behind_the_first();
+                        let is_kept = |at: &usize| {
+                            let is_changed = before[*at] != now_of[*at];
+                            let is_wanted = self.field(*at).value() == f64::from(now_of[*at]);
+                            is_open || !is_changed || (own && is_wanted)
+                        };
+                        if !now.custom {
+                            return Vec::new();
+                        }
+                        let left = BOTH.into_iter().filter(|at| !self.has_the_focus(*at));
+                        left.filter(is_kept)
+                            .filter_map(|at| self.typed(at))
+                            .collect()
+                    }
+
+                    fn expected(&self, step: Step) -> Vec<Request> {
+                        let back = Request::History {
+                            step: HistoryStep::Back,
+                        };
+                        let reload = Request::History {
+                            step: HistoryStep::Reload,
+                        };
+                        let and = |sent: Vec<Request>, last: Option<Request>| {
+                            sent.into_iter().chain(last).collect()
+                        };
+                        match step {
+                            Step::GoInto(at) if self.has_sides() => {
+                                let mut sent = self.left_now();
+                                if self.has_the_focus(at) {
+                                    sent.clear();
+                                }
+                                sent
+                            }
+                            Step::Return if BOTH.iter().any(|at| self.has_the_focus(*at)) => {
+                                self.left_now()
+                            }
+                            Step::PressTheArrow(at) if self.has_sides() => {
+                                let other = 1 - at;
+                                let mut sent = self.stepped_after_what_was_left(at);
+                                if self.has_the_focus(other) {
+                                    sent.extend(self.typed(other));
+                                }
+                                sent
+                            }
+                            Step::StepByTechnology(at) if self.has_sides() => {
+                                let mut sent = self.left_before();
+                                sent.retain(|left| Some(left) != self.typed(at).as_ref());
+                                and(sent, self.stepped(at))
+                            }
+                            Step::LeaveByKeys { is_drawn: true }
+                            | Step::LeaveByTechnology { is_drawn: true } => self.left_now(),
+                            Step::LeaveByKeys { is_drawn: false }
+                            | Step::Frame
+                            | Step::AnotherWindowSets(..)
+                            | Step::AnotherWindowChooses(_)
+                            | Step::GetAnotherTitle => self.left_before(),
+                            Step::Choose(segment, _) => and(self.left_now(), self.chosen(segment)),
+                            Step::Reload => and(self.left_before(), Some(reload)),
+                            Step::GoBackByTechnology => and(self.left_now(), Some(back)),
+                            Step::AnswerOne => match self.host.unanswered.front() {
+                                Some(&(id, viewport)) => {
+                                    self.sent_once_this_is_heard(viewport, id.is_some())
+                                }
+                                None => self.left_before(),
+                            },
+                            Step::RefuseOne => {
+                                if self.can_refuse() {
+                                    Vec::new()
+                                } else {
+                                    self.left_before()
+                                }
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+
+                    fn can_refuse(&self) -> bool {
+                        self.host.unanswered.len() == 1 && self.host.unanswered[0].0.is_some()
+                    }
+
+                    fn take(&mut self, step: Step) {
+                        let has_sides = self.has_sides();
+                        let is_in_a_side = BOTH.iter().any(|at| self.has_the_focus(*at));
+                        let window = &mut self.window;
+                        match step {
+                            Step::GoInto(at) if has_sides => {
+                                window.click(centre(window, named(window, LABELS[at])));
+                            }
+                            Step::Type(length) if is_in_a_side => {
+                                window.press_command('a');
+                                window.send(Event::Text(length.to_string()));
+                            }
+                            Step::Return if is_in_a_side => window.press_key(Key::Enter),
+                            Step::PressTheArrow(at) if has_sides => {
+                                window.click(upper_arrow(window, LABELS[at]));
+                            }
+                            Step::StepByTechnology(at) if has_sides => {
+                                let field = access_id(named(window, LABELS[at]));
+                                let step = accesskit::Action::Increment;
+                                window.act_by_assistive_technology(step, field);
+                                window.draw();
+                            }
+                            Step::LeaveByKeys { is_drawn } => {
+                                leave_without_a_frame(window);
+                                if is_drawn {
+                                    window.draw();
+                                }
+                            }
+                            Step::LeaveByTechnology { is_drawn } => {
+                                go_to_the_address_by_technology(window);
+                                if is_drawn {
+                                    window.draw();
+                                }
+                            }
+                            Step::Choose(segment, by) => {
+                                match by {
+                                    By::APress => choose_by_a_press(window, segment),
+                                    By::Keys => choose_by_keys(window, segment),
+                                    By::Technology => choose_by_technology(window, segment),
+                                }
+                                window.draw();
+                            }
+                            Step::Reload => window.press_command('r'),
+                            Step::GoBackByTechnology => {
+                                go_back_by_technology(window);
+                                window.draw();
+                            }
+                            Step::Frame => window.wait(0.02),
+                            Step::AnotherWindowSets(width, height) => {
+                                self.host.take(None, &Request::Resize { width, height });
+                                window.draw();
+                            }
+                            Step::AnotherWindowChooses(segment) => {
+                                let viewport = PRESETS[segment];
+                                self.host.take(None, &Request::SetViewport { viewport });
+                                window.draw();
+                            }
+                            Step::GetAnotherTitle => {
+                                hear(window, |session| session.title.push('題'));
+                            }
+                            Step::AnswerOne => self.answer_one(),
+                            Step::RefuseOne if self.can_refuse() => {
+                                let (id, _) = self.host.unanswered.pop_front().unwrap();
+                                self.host.asked = self.host.viewport;
+                                self.window.receive(vec![is_refused(id.unwrap())]);
+                            }
+                            Step::RefuseOne => self.window.draw(),
+                            Step::LoseTheConnection => {
+                                let mut events = lost_and_back(1);
+                                events.pop();
+                                self.host.unanswered.clear();
+                                self.host.asked = self.host.viewport;
+                                events.push(LinkEvent::Session(Box::new(SessionView {
+                                    viewport: self.host.viewport,
+                                    ..view()
+                                })));
+                                self.window.receive(events);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    fn answer_one(&mut self) {
+                        let Some((id, viewport)) = self.host.unanswered.pop_front() else {
+                            return self.window.draw();
+                        };
+                        self.host.viewport = viewport;
+                        let session = news(&self.window, |session| session.viewport = viewport);
+                        let events = std::iter::once(session).chain(id.map(is_done));
+                        self.window.receive(events.collect());
+                    }
+
+                    fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
+                        let earlier = self.window.requests().len();
+                        act(self);
+                        let sent = self.window.requests()[earlier..].to_vec();
+                        for (id, request) in (earlier as u64 + 1..).zip(&sent) {
+                            self.host.take(Some(id), request);
+                        }
+                        sent
+                    }
+                }
+
+                #[test]
+                fn every_side_goes_before_what_the_person_did_later_or_not_at_all() {
+                    let mut text = TextStore::new(Default::default());
+                    for seed in 0..SEEDS {
+                        let mut dice = Dice::new(seed);
+                        let mut story = Story::new(text);
+                        let mut steps = Vec::new();
+                        while steps.len() < STEPS_OF_A_SEED {
+                            for step in Step::thrown(&mut dice) {
+                                steps.push(step);
+                                let expected = story.expected(step);
+                                let sent = story.sent_while(|story| story.take(step));
+                                assert_eq!(sent, expected, "seed {seed} after {steps:?}");
+                            }
+                        }
+                        let leave = Step::LeaveByKeys { is_drawn: true };
+                        story.sent_while(|story| story.take(leave));
+                        while !story.host.unanswered.is_empty() {
+                            let sent = story.sent_while(Story::answer_one);
+                            assert_eq!(sent, [], "seed {seed} after {steps:?}");
+                        }
+                        let viewport = story.host.viewport;
+                        let is_the_session = |preset: &Viewport| *preset == viewport;
+                        let segment = PRESETS.iter().position(is_the_session);
+                        let shown = super::super::segment(&story.window, SIZES);
+                        assert_eq!(shown, segment.unwrap_or(CUSTOM_SEGMENT), "seed {seed}");
+                        let sides = BOTH.map(|at| story.written(at));
+                        assert_eq!(sides, of_both(viewport), "seed {seed} after {steps:?}");
+                        text = story.window.text;
+                    }
+                }
+            }
         }
     }
 

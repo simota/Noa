@@ -6183,21 +6183,25 @@ mod tests {
     mod still_pointer {
         use super::*;
 
-        const ONE_PANE: Size = Size::new(800.0, 860.0);
+        pub(super) const ONE_PANE: Size = Size::new(800.0, 860.0);
         const TWO_PANES: Size = Size::new(1000.0, 860.0);
         const A_MOMENT: f64 = 0.1;
 
-        struct Window {
-            screen: WebPreview,
+        pub(super) struct Window {
+            pub(super) screen: WebPreview,
             peer: Rc<Peer>,
-            text: TextStore,
+            pub(super) text: TextStore,
             is_called: Arc<AtomicBool>,
             size: Size,
-            now: f64,
+            pub(super) now: f64,
         }
 
         impl Window {
             fn connected(size: Size, session: SessionView) -> Self {
+                Self::connected_with(TextStore::new(Default::default()), size, session)
+            }
+
+            fn connected_with(text: TextStore, size: Size, session: SessionView) -> Self {
                 let peer = Rc::new(Peer::default());
                 let link = Box::new(PeerLink(peer.clone()));
                 let is_called = Arc::new(AtomicBool::new(false));
@@ -6206,7 +6210,7 @@ mod tests {
                 let mut window = Self {
                     screen: WebPreview::live(Path::new("/repo"), link, wake),
                     peer,
-                    text: TextStore::new(Default::default()),
+                    text,
                     is_called,
                     size,
                     now: 0.0,
@@ -6228,11 +6232,15 @@ mod tests {
             }
 
             fn browsing(size: Size) -> Self {
+                Self::browsing_with(TextStore::new(Default::default()), size)
+            }
+
+            pub(super) fn browsing_with(text: TextStore, size: Size) -> Self {
                 let session = SessionView {
                     can_go_forward: true,
                     ..view()
                 };
-                let mut window = Self::connected(size, session);
+                let mut window = Self::connected_with(text, size, session);
                 window.show(None);
                 window
             }
@@ -6251,24 +6259,24 @@ mod tests {
                 self.show(Some(id));
             }
 
-            fn show(&mut self, frozen: Option<u64>) {
+            pub(super) fn show(&mut self, frozen: Option<u64>) {
                 let shown = Ok((meta(1, frozen), picture()));
                 self.screen.panels.preview.receive(shown);
                 self.receive(Vec::new());
             }
 
-            fn receive(&mut self, events: Vec<LinkEvent>) {
+            pub(super) fn receive(&mut self, events: Vec<LinkEvent>) {
                 self.peer.events.borrow_mut().extend(events);
                 self.screen.woken(&mut self.text);
                 self.draw();
             }
 
-            fn settle(&mut self) {
+            pub(super) fn settle(&mut self) {
                 self.screen.sync(&mut self.text);
                 self.draw();
             }
 
-            fn draw(&mut self) {
+            pub(super) fn draw(&mut self) {
                 self.screen.prepare(self.size, &mut self.text);
                 while self.is_called.swap(false, Ordering::Relaxed) {
                     self.screen.woken(&mut self.text);
@@ -6276,14 +6284,14 @@ mod tests {
                 }
             }
 
-            fn send(&mut self, event: Event) {
+            pub(super) fn send(&mut self, event: Event) {
                 self.screen.dispatch(event, &mut self.text);
                 if self.screen.needs_update(self.size) {
                     self.draw();
                 }
             }
 
-            fn wait(&mut self, seconds: f64) {
+            pub(super) fn wait(&mut self, seconds: f64) {
                 self.now += seconds;
                 self.screen.animate(self.now, &mut self.text);
                 self.draw();
@@ -6300,15 +6308,15 @@ mod tests {
                 self.send(Event::PointerUp { pos, button });
             }
 
-            fn hold(&mut self, button: PointerButton, pos: Point) {
+            pub(super) fn hold(&mut self, button: PointerButton, pos: Point) {
                 self.send(Event::PointerDown { pos, button });
             }
 
-            fn let_go(&mut self, button: PointerButton, pos: Point) {
+            pub(super) fn let_go(&mut self, button: PointerButton, pos: Point) {
                 self.send(Event::PointerUp { pos, button });
             }
 
-            fn press_key(&mut self, key: Key) {
+            pub(super) fn press_key(&mut self, key: Key) {
                 let modifiers = Modifiers::on_apple();
                 self.send(Event::KeyDown { key, modifiers });
             }
@@ -6323,7 +6331,7 @@ mod tests {
                 self.send(Event::KeyDown { key, modifiers });
             }
 
-            fn find(&self, is_it: impl Fn(&UiTree, WidgetId) -> bool) -> WidgetId {
+            pub(super) fn find(&self, is_it: impl Fn(&UiTree, WidgetId) -> bool) -> WidgetId {
                 let tree = &self.screen.tree;
                 let mut left: Vec<WidgetId> = tree.root().into_iter().collect();
                 while let Some(id) = left.pop() {
@@ -6422,6 +6430,10 @@ mod tests {
                 self.screen.tree.set_focus(Some(button));
             }
 
+            pub(super) fn requests(&self) -> std::cell::Ref<'_, Vec<Request>> {
+                self.peer.requests.borrow()
+            }
+
             fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
                 let earlier = self.peer.requests.borrow().len();
                 act(self);
@@ -6444,7 +6456,7 @@ mod tests {
                 assert!(self.map().is_none());
             }
 
-            fn cover(&mut self, corner: Point, options: OverlayOptions) -> WidgetId {
+            pub(super) fn cover(&mut self, corner: Point, options: OverlayOptions) -> WidgetId {
                 let cover = Container::column().width(60.0).height(60.0);
                 let tree = &mut self.screen.tree;
                 let cover = tree.open_overlay(cover, Placement::At(corner), options);
@@ -6452,7 +6464,7 @@ mod tests {
                 cover
             }
 
-            fn uncover(&mut self, cover: WidgetId) {
+            pub(super) fn uncover(&mut self, cover: WidgetId) {
                 self.screen.tree.close_overlay(cover, &mut self.text);
                 self.draw();
             }
@@ -6516,7 +6528,7 @@ mod tests {
                 )
             }
 
-            fn map(&self) -> Option<PageMap> {
+            pub(super) fn map(&self) -> Option<PageMap> {
                 self.screen.panels.preview.display.pointer.borrow().map
             }
 
@@ -7216,8 +7228,8 @@ mod tests {
                 }
             }
 
-            fn window(&self) -> Window {
-                let mut window = Window::browsing(self.size);
+            fn window(&self, text: TextStore) -> Window {
+                let mut window = Window::browsing_with(text, self.size);
                 window.fill_the_side_panel();
                 (self.focus)(&mut window);
                 window.send(Event::ModifiersChanged(Modifiers::on_apple()));
@@ -7225,15 +7237,15 @@ mod tests {
                 window
             }
 
-            fn emits_a_message(&self, event: &Event) -> bool {
-                let mut window = self.window();
+            fn emits_a_message(&self, event: &Event, text: TextStore) -> (bool, TextStore) {
+                let mut window = self.window(text);
                 (self.open_after_the_turn)(&mut window);
                 let tree = &mut window.screen.tree;
                 let nothing_new = Event::ModifiersChanged(Modifiers::on_apple());
                 tree.dispatch(nothing_new, &mut window.text);
                 tree.take_messages();
                 tree.dispatch(event.clone(), &mut window.text);
-                !tree.take_messages().is_empty()
+                (!tree.take_messages().is_empty(), window.text)
             }
         }
 
@@ -7350,9 +7362,9 @@ mod tests {
             ]
         }
 
-        fn the_key_parts_two_turns(place: &Place, key: &Event) {
+        fn the_key_parts_two_turns(place: &Place, key: &Event, text: TextStore) -> TextStore {
             let story = format!("{key:?} in {}", place.name);
-            let mut window = place.window();
+            let mut window = place.window(text);
             let pointer = window.at(150.0, 60.0);
             window.turn_the_wheel(pointer);
             (place.open_after_the_turn)(&mut window);
@@ -7374,28 +7386,31 @@ mod tests {
             };
             near((x, y), (170.0, 60.0));
             assert_eq!(turned(&sent[1]), Some(NEXT_TURN), "{story}");
+            window.text
         }
 
         #[test]
         fn the_left_arrow_in_the_address_and_tab_nowhere_part_two_turns() {
             let places = every_place_beside_the_comment();
+            let mut text = TextStore::new(Default::default());
             for (name, pressed) in [("the address", Key::ArrowLeft), ("nowhere", Key::Tab)] {
                 let place = places.iter().find(|place| place.name == name).unwrap();
-                the_key_parts_two_turns(place, &key(pressed));
+                text = the_key_parts_two_turns(place, &key(pressed), text);
             }
         }
 
         #[test]
         fn a_turn_before_a_key_arrives_at_once_and_the_next_one_alone_wherever_the_focus_is() {
+            let mut text = TextStore::new(Default::default());
             for place in every_place_beside_the_comment() {
                 for (key, emits_a_message) in [
                     (&place.key_used_in_silence, false),
                     (&place.key_used_with_a_message, true),
                     (&place.key_not_used, false),
                 ] {
-                    let emitted = place.emits_a_message(key);
+                    let (emitted, reused) = place.emits_a_message(key, text);
                     assert_eq!(emitted, emits_a_message, "{key:?} in {}", place.name);
-                    the_key_parts_two_turns(&place, key);
+                    text = the_key_parts_two_turns(&place, key, reused);
                 }
             }
         }
@@ -7726,6 +7741,7 @@ mod tests {
     }
 
     mod sequences {
+        use super::still_pointer::{ONE_PANE, Window};
         use super::*;
 
         const SEEDS: u64 = 2_000;
@@ -7758,7 +7774,7 @@ mod tests {
                     Spot::CloseToHere => (23.0, 12.0),
                     Spot::Far => (300.0, 15.0),
                     Spot::Margin => (-20.0, 12.0),
-                    Spot::Outside => return Point::new(page.x + 20.0, WINDOW.height - 4.0),
+                    Spot::Outside => return Point::new(page.x + 20.0, ONE_PANE.height - 4.0),
                 };
                 Point::new(page.x + x, page.y + y)
             }
@@ -7850,12 +7866,40 @@ mod tests {
             }
         }
 
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Focus {
+            OnThePage,
+            InTheAddress,
+            Nowhere,
+        }
+
+        impl Focus {
+            fn thrown(dice: &mut Dice, model: &Model) -> Self {
+                let elsewhere = [Focus::InTheAddress, Focus::Nowhere];
+                match dice.below(3) {
+                    0 if model.is_in_sight() => Focus::OnThePage,
+                    _ => dice.one_of(&elsewhere),
+                }
+            }
+
+            fn key_without_a_message(self) -> Event {
+                let key = match self {
+                    Focus::OnThePage => Key::Char('a'),
+                    Focus::InTheAddress => Key::ArrowLeft,
+                    Focus::Nowhere => Key::Tab,
+                };
+                let modifiers = Modifiers::on_apple();
+                Event::KeyDown { key, modifiers }
+            }
+        }
+
         #[derive(Clone, Copy, Debug)]
         enum Step {
             Press(PointerButton, Spot),
             Release(PointerButton, Spot),
             Move(Spot),
             Wheel(Spot),
+            KeyWithoutAMessage(Focus),
             HoldCommand,
             LetGoOfCommand,
             Hide,
@@ -7872,6 +7916,17 @@ mod tests {
             fn next(dice: &mut Dice, model: &Model) -> Vec<Step> {
                 if model.pane == Pane::Side && dice.below(3) == 0 {
                     return vec![Step::SwitchBack, Step::Wait(0.1)];
+                }
+                if model.is_in_sight() && dice.below(16) == 0 {
+                    let (first, next) = (dice.one_of(&IN_THE_AREA), dice.one_of(&IN_THE_AREA));
+                    return vec![
+                        Step::Move(first),
+                        Step::Wheel(first),
+                        Step::KeyWithoutAMessage(Focus::thrown(dice, model)),
+                        Step::Move(next),
+                        Step::Wheel(next),
+                        Step::Wait(0.1),
+                    ];
                 }
                 if model.gets_nothing_done_by_the_pointer() || dice.below(2) == 0 {
                     return vec![Step::thrown(dice, model)];
@@ -7918,7 +7973,7 @@ mod tests {
                 let (scene, is_hidden) = (model.scene, model.is_hidden);
                 let is_in_sight = model.is_in_sight();
                 let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
-                match dice.below(if is_waiting_for_a_picture { 39 } else { 31 }) {
+                match dice.below(if is_waiting_for_a_picture { 43 } else { 35 }) {
                     0..6 if is_in_sight => {
                         Step::Press(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
                     }
@@ -7938,6 +7993,7 @@ mod tests {
                     25..27 => Step::CoverAPart,
                     27..29 if model.mods.meta => Step::LetGoOfCommand,
                     27..29 => Step::HoldCommand,
+                    29..33 => Step::KeyWithoutAMessage(Focus::thrown(dice, model)),
                     _ => {
                         let (change, next) = dice.one_of(scene.ways_on());
                         Step::Change(change, next)
@@ -7967,6 +8023,7 @@ mod tests {
             Move(Place),
             Wheel(Place),
             Leave,
+            Key(Option<Focus>),
             PointerElsewhere(Place),
             Frame,
             Loss,
@@ -7987,6 +8044,7 @@ mod tests {
                     Heard::Press(..)
                         | Heard::Release(..)
                         | Heard::Leave
+                        | Heard::Key(_)
                         | Heard::Frame
                         | Heard::Loss
                 )
@@ -8249,6 +8307,13 @@ mod tests {
                 sent
             }
 
+            fn key(&mut self, focus: Option<Focus>) -> Vec<Request> {
+                let sent = self.flush();
+                self.log.push(Heard::Key(focus));
+                self.mods = NO_MODS;
+                sent
+            }
+
             fn send(&mut self, requests: Vec<Request>) -> Vec<Request> {
                 self.log
                     .extend(requests.iter().cloned().map(Heard::Sending));
@@ -8445,12 +8510,13 @@ mod tests {
                             self.log.push(Heard::Wheel(place));
                         }
                     }
+                    Step::KeyWithoutAMessage(focus) => sent.extend(self.key(Some(focus))),
                     Step::HoldCommand => self.mods.meta = true,
                     Step::LetGoOfCommand => self.mods = NO_MODS,
                     Step::Wait(_) => sent.extend(self.wait()),
                     Step::Hide | Step::SwitchToTheOtherPane => {
                         if matches!(step, Step::SwitchToTheOtherPane) {
-                            sent.extend(self.flush());
+                            sent.extend(self.key(None));
                         }
                         if is_captured {
                             sent.extend(self.lose_the_capture());
@@ -8461,16 +8527,14 @@ mod tests {
                             self.is_hidden = true;
                         } else {
                             self.pane = Pane::Side;
-                            self.mods = NO_MODS;
                         }
                     }
                     Step::Show => self.is_hidden = false,
                     Step::CoverAPart => self.is_covered = true,
                     Step::Uncover => self.is_covered = false,
                     Step::SwitchBack => {
-                        sent.extend(self.flush());
+                        sent.extend(self.key(None));
                         self.pane = Pane::Page;
-                        self.mods = NO_MODS;
                     }
                     Step::Change(change, next) => {
                         self.is_hovered &= next != Scene::Gone;
@@ -8523,13 +8587,17 @@ mod tests {
                     matches!(
                         heard,
                         Heard::Press(..)
+                            | Heard::Key(_)
                             | Heard::HideOfTheArea
                             | Heard::Beginning { .. }
                             | Heard::Pick(_)
                     )
                 };
                 let last = self.log.iter().rfind(decides);
-                matches!(last, Some(Heard::Press(..)))
+                matches!(
+                    last,
+                    Some(Heard::Press(..) | Heard::Key(Some(Focus::OnThePage)))
+                )
             }
 
             fn input_method(&self, area: Point) -> Option<Point> {
@@ -8547,109 +8615,187 @@ mod tests {
             }
         }
 
-        fn change(bench: &mut Bench, change: Change) {
-            let ended = |phase: Phase| Some(SessionView { phase, ..view() });
-            let reason = || "終了しました".to_owned();
-            let state = &mut bench.state;
-            match change {
-                Change::Freeze => {
-                    bench.freezes += 1;
-                    let id = bench.freezes;
-                    return bench.name_picture(id);
-                }
-                Change::Annotate => state.mode = Mode::Annotate,
-                Change::Browse => state.mode = Mode::Browse,
-                Change::Rescale => {
-                    let shown = bench.preview.display.picture.as_ref().unwrap().meta.clone();
-                    let (css_width, css_height) = if shown.css_width == CSS.0 {
-                        WIDE_CSS
-                    } else {
-                        CSS
-                    };
-                    let next = FrameMeta {
-                        css_width,
-                        css_height,
-                        ..shown
-                    };
-                    bench.preview.receive(Ok((next, picture())));
-                }
-                Change::GetAFrameOfANewConnection => {
-                    bench.preview.display.arrive(&meta(2, None));
-                    bench.preview.display.arrive(&meta(1, None));
-                }
-                Change::ShowTheFrozenPicture => {
-                    let named = bench.view().frozen.as_ref().map(|frozen| frozen.id);
-                    if bench.preview.display.frozen_frame() == named {
-                        bench.freezes += 1;
-                        let id = bench.freezes;
-                        bench.name_picture(id);
-                    }
-                    let id = bench.freezes;
-                    return bench.receive(Some(id));
-                }
-                Change::ShowALivePicture => {
-                    (state.view, state.lost) = (Some(view()), None);
-                    state.mode = Mode::Browse;
-                    bench.settle();
-                    return bench.receive(None);
-                }
-                _ => {
-                    state.mode = Mode::Browse;
-                    state.view = match change {
-                        Change::FailToLoad => Some(SessionView {
-                            load: refused(),
-                            ..view()
-                        }),
-                        Change::GoBlank => Some(SessionView {
-                            load: Load::Blank,
-                            ..view()
-                        }),
-                        Change::Start => ended(Phase::Starting),
-                        Change::FindNoBrowser => ended(Phase::NoBrowser {
-                            searched: Vec::new(),
-                        }),
-                        Change::Crash => ended(Phase::Crashed { reason: reason() }),
-                        Change::Close => ended(Phase::Closed { reason: reason() }),
-                        _ => None,
-                    };
-                    state.lost = (change == Change::Disconnect).then(reason);
-                    bench.woken();
-                }
-            }
-            bench.settle();
+        struct Host {
+            window: Window,
+            freezes: u64,
+            cover: Option<WidgetId>,
         }
 
-        fn take(bench: &mut Bench, step: Step, page: Rect) -> Vec<Action> {
-            match step {
-                Step::Press(button, spot) => bench.hold(button, spot.on(page)),
-                Step::Release(button, spot) => bench.let_go(button, spot.on(page)),
-                Step::Move(spot) => bench.move_to(spot.on(page)),
-                Step::Wheel(spot) => bench.send(Event::Wheel {
-                    pos: spot.on(page),
-                    delta: Point::new(0.0, TURN),
-                }),
-                Step::HoldCommand => bench.send(Event::ModifiersChanged(COMMAND)),
-                Step::LetGoOfCommand => bench.send(Event::ModifiersChanged(Modifiers::on_apple())),
-                Step::Wait(seconds) => bench.wait(seconds),
-                Step::SwitchToTheOtherPane => bench.switch_by_keys(Pane::Side),
-                Step::SwitchBack => bench.switch_by_keys(Pane::Page),
-                Step::Hide | Step::Show => {
-                    let area = bench.preview.area;
-                    bench.tree.set_hidden(area, matches!(step, Step::Hide));
-                    bench.settled()
+        impl Host {
+            fn new(text: TextStore) -> Self {
+                Self {
+                    window: Window::browsing_with(text, ONE_PANE),
+                    freezes: 0,
+                    cover: None,
                 }
-                Step::CoverAPart => {
-                    bench.uncover();
-                    bench.cover_a_part_of(page);
-                    Vec::new()
+            }
+
+            fn state(&mut self) -> &mut UiState {
+                &mut self.window.screen.state
+            }
+
+            fn preview(&mut self) -> &mut Preview {
+                &mut self.window.screen.panels.preview
+            }
+
+            fn tree(&mut self) -> &mut UiTree {
+                &mut self.window.screen.tree
+            }
+
+            fn name_the_next_picture(&mut self) {
+                self.freezes += 1;
+                let named = Some(frozen(self.freezes));
+                self.state().view.as_mut().unwrap().frozen = named;
+                self.window.settle();
+            }
+
+            fn change(&mut self, change: Change) {
+                let ended = |phase: Phase| Some(SessionView { phase, ..view() });
+                let reason = || "終了しました".to_owned();
+                match change {
+                    Change::Freeze => return self.name_the_next_picture(),
+                    Change::Annotate => self.state().mode = Mode::Annotate,
+                    Change::Browse => self.state().mode = Mode::Browse,
+                    Change::Rescale => {
+                        let shown = self
+                            .preview()
+                            .display
+                            .picture
+                            .as_ref()
+                            .unwrap()
+                            .meta
+                            .clone();
+                        let (css_width, css_height) = if shown.css_width == CSS.0 {
+                            WIDE_CSS
+                        } else {
+                            CSS
+                        };
+                        let next = FrameMeta {
+                            css_width,
+                            css_height,
+                            ..shown
+                        };
+                        self.preview().receive(Ok((next, picture())));
+                    }
+                    Change::GetAFrameOfANewConnection => {
+                        self.preview().display.arrive(&meta(2, None));
+                        self.preview().display.arrive(&meta(1, None));
+                    }
+                    Change::ShowTheFrozenPicture => {
+                        let view = self.state().view.as_ref().unwrap();
+                        let named = view.frozen.as_ref().map(|frozen| frozen.id);
+                        if self.preview().display.frozen_frame() == named {
+                            self.name_the_next_picture();
+                        }
+                        return self.window.show(Some(self.freezes));
+                    }
+                    Change::ShowALivePicture => {
+                        let state = self.state();
+                        (state.view, state.lost) = (Some(view()), None);
+                        state.mode = Mode::Browse;
+                        self.window.settle();
+                        return self.window.show(None);
+                    }
+                    _ => {
+                        let state = self.state();
+                        state.mode = Mode::Browse;
+                        state.view = match change {
+                            Change::FailToLoad => Some(SessionView {
+                                load: refused(),
+                                ..view()
+                            }),
+                            Change::GoBlank => Some(SessionView {
+                                load: Load::Blank,
+                                ..view()
+                            }),
+                            Change::Start => ended(Phase::Starting),
+                            Change::FindNoBrowser => ended(Phase::NoBrowser {
+                                searched: Vec::new(),
+                            }),
+                            Change::Crash => ended(Phase::Crashed { reason: reason() }),
+                            Change::Close => ended(Phase::Closed { reason: reason() }),
+                            _ => None,
+                        };
+                        state.lost = (change == Change::Disconnect).then(reason);
+                        return self.window.receive(Vec::new());
+                    }
                 }
-                Step::Uncover => {
-                    bench.uncover();
-                    Vec::new()
+                self.window.settle();
+            }
+
+            fn uncover(&mut self) {
+                if let Some(cover) = self.cover.take() {
+                    let focused = self.tree().focused();
+                    self.window.uncover(cover);
+                    self.tree().set_focus(focused);
                 }
-                Step::Change(how, _) => {
-                    change(bench, how);
-                    Vec::new()
+            }
+
+            fn switch_by_keys(&mut self, pane: Pane) {
+                let switch = self.window.screen.pane_switch;
+                self.tree().set_focus(Some(switch));
+                self.window.press_key(match pane {
+                    Pane::Page => Key::ArrowLeft,
+                    Pane::Side => Key::ArrowRight,
+                });
+                self.window.press_key(Key::Space);
+                assert_eq!(self.window.screen.pane, pane);
+            }
+
+            fn focus(&mut self, focus: Focus) {
+                let panels = &self.window.screen.panels;
+                let target = match focus {
+                    Focus::OnThePage => Some(panels.preview.area),
+                    Focus::InTheAddress => Some(
+                        self.window
+                            .find(|tree, id| tree.accessible_label(id) == Some("アドレス")),
+                    ),
+                    Focus::Nowhere => None,
+                };
+                self.tree().set_focus(target);
+                assert_eq!(self.tree().focused(), target);
+            }
+
+            fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
+                let earlier = self.window.requests().len();
+                act(self);
+                self.window.requests()[earlier..].to_vec()
+            }
+
+            fn take(&mut self, step: Step, page: Rect) {
+                let window = &mut self.window;
+                match step {
+                    Step::Press(button, spot) => window.hold(button, spot.on(page)),
+                    Step::Release(button, spot) => window.let_go(button, spot.on(page)),
+                    Step::Move(spot) => window.send(Event::PointerMove { pos: spot.on(page) }),
+                    Step::Wheel(spot) => window.send(Event::Wheel {
+                        pos: spot.on(page),
+                        delta: Point::new(0.0, TURN),
+                    }),
+                    Step::KeyWithoutAMessage(focus) => {
+                        self.focus(focus);
+                        self.window.send(focus.key_without_a_message());
+                    }
+                    Step::HoldCommand => window.send(Event::ModifiersChanged(COMMAND)),
+                    Step::LetGoOfCommand => {
+                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                    }
+                    Step::Wait(seconds) => window.wait(seconds),
+                    Step::SwitchToTheOtherPane => self.switch_by_keys(Pane::Side),
+                    Step::SwitchBack => self.switch_by_keys(Pane::Page),
+                    Step::Hide | Step::Show => {
+                        let area = window.screen.panels.preview.area;
+                        self.tree().set_hidden(area, matches!(step, Step::Hide));
+                        self.window.settle();
+                    }
+                    Step::CoverAPart => {
+                        self.uncover();
+                        let corner =
+                            Point::new(page.x + page.width * 0.5, page.y + page.height * 0.5);
+                        self.cover = Some(self.window.cover(corner, OverlayOptions::TOOLTIP));
+                    }
+                    Step::Uncover => self.uncover(),
+                    Step::Change(change, _) => self.change(change),
                 }
             }
         }
@@ -8734,26 +8880,16 @@ mod tests {
             input_method: Option<Point>,
         }
 
-        fn outcome_of(bench: &Bench, actions: &[Action]) -> Outcome {
-            let area = bench.preview.area;
-            let has_the_focus = bench.tree.focused() == Some(area);
-            let input_method = bench.tree.text_input_area().filter(|_| has_the_focus);
-            let draft = bench.preview.display.draft.as_ref();
+        fn outcome_of(window: &Window, sent: &[Request]) -> Outcome {
+            let (tree, preview) = (&window.screen.tree, &window.screen.panels.preview);
+            let area = preview.area;
+            let has_the_focus = tree.focused() == Some(area);
+            let input_method = tree.text_input_area().filter(|_| has_the_focus);
+            let draft = preview.display.draft.as_ref();
+            let region = preview.marks.drag.as_ref();
             Outcome {
-                sent: actions
-                    .iter()
-                    .map(|action| match action {
-                        Action::Request(request) => in_words(request),
-                        other => format!("{other:?}"),
-                    })
-                    .collect(),
-                region: bench
-                    .preview
-                    .marks
-                    .drag
-                    .as_ref()
-                    .filter(|_| bench.tree.is_visible(area))
-                    .map(area_in_words),
+                sent: sent.iter().map(in_words).collect(),
+                region: region.filter(|_| tree.is_visible(area)).map(area_in_words),
                 draft: draft.map(|draft| mark_in_words(draft.frame, &draft.mark)),
                 has_the_focus,
                 input_method: input_method.map(|at| Point::new(at.x, at.y)),
@@ -8775,10 +8911,8 @@ mod tests {
             let mut text = TextStore::new(Default::default());
             for seed in 0..SEEDS {
                 let mut dice = Dice::new(seed);
-                let mut bench = Bench::live_with(text);
-                bench.insert_the_other_pane();
-                bench.receive(None);
-                let mut model = Model::new(bench.page());
+                let mut host = Host::new(text);
+                let mut model = Model::new(host.window.map().unwrap().rect());
                 let mut steps = Vec::new();
                 let mut next = Vec::new().into_iter();
                 for _ in 0..STEPS_OF_A_SEED {
@@ -8787,21 +8921,22 @@ mod tests {
                         next.next().unwrap()
                     });
                     steps.push(step);
-                    let expected = model.take(step, bench.now);
-                    let actions = take(&mut bench, step, model.page);
-                    model.picture = bench.freezes;
-                    model.is_hovered = bench.tree.hovered() == Some(bench.preview.area);
+                    let expected = model.take(step, host.window.now);
+                    let sent = host.sent_while(|host| host.take(step, model.page));
+                    let window = &host.window;
+                    let (tree, area) = (&window.screen.tree, window.screen.panels.preview.area);
+                    model.picture = host.freezes;
+                    model.is_hovered = tree.hovered() == Some(area);
                     if model.is_in_sight() {
-                        model.page = bench.page();
+                        model.page = window.map().unwrap().rect();
                     }
-                    let area = bench.tree.window_origin(bench.preview.area).unwrap();
                     assert_eq!(
-                        outcome_of(&bench, &actions),
-                        outcome_expected(&model, &expected, area),
+                        outcome_of(window, &sent),
+                        outcome_expected(&model, &expected, tree.window_origin(area).unwrap()),
                         "seed {seed} after {steps:#?}"
                     );
                 }
-                text = bench.text;
+                text = host.window.text;
             }
         }
     }

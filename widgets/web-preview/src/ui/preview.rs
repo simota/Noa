@@ -4695,31 +4695,28 @@ mod tests {
 
     #[test]
     fn an_old_button_does_not_take_the_pointer_from_another_widget() {
-        let mut bench = Bench::browsing();
-        let elsewhere = bench.tree.insert(bench.tree.root(), Button::new("再開"));
-        bench.settle();
-        let pos = bench.at(150.0, 60.0);
-        bench.hold(SECONDARY, pos);
-        bench.end_input(InputEnd::Freeze);
-        let button = bench.tree.window_rect(elsewhere).unwrap();
-        let pos = Point::new(button.x + 5.0, button.y + 5.0);
-        for event in [
-            Event::PointerDown {
-                pos,
-                button: PRIMARY,
-            },
-            Event::PointerUp {
-                pos,
-                button: PRIMARY,
-            },
-        ] {
-            bench.tree.dispatch(event, &mut bench.text);
+        for end in EVERY_END {
+            let mut bench = Bench::browsing();
+            let elsewhere = bench.tree.insert(bench.tree.root(), Button::new("再開"));
+            bench.settle();
+            let pos = bench.at(150.0, 60.0);
+            bench.hold(SECONDARY, pos);
+            bench.end_input(end);
+            let rect = bench.tree.window_rect(elsewhere).unwrap();
+            let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+            let button = PRIMARY;
+            for event in [
+                Event::PointerDown { pos, button },
+                Event::PointerUp { pos, button },
+            ] {
+                bench.tree.dispatch(event, &mut bench.text);
+            }
+            let messages = bench.tree.take_messages();
+            let is_a_click = |message: &Message| {
+                message.source == elsewhere && message.downcast_ref::<ButtonClicked>().is_some()
+            };
+            assert!(messages.iter().any(is_a_click), "{end:?}");
         }
-        let messages = bench.tree.take_messages();
-        let is_a_click = |message: &Message| {
-            message.source == elsewhere && message.downcast_ref::<ButtonClicked>().is_some()
-        };
-        assert!(messages.iter().any(is_a_click));
     }
 
     mod sequences {

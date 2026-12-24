@@ -8746,6 +8746,7 @@ mod tests {
                 a frame             | ; add    | ask        | ; add     |
                 a view              | ; add    | ask        | ; add     |
                 a view: no freeze   |          |            |           |
+                an end and a freeze |          |            |           |
                 the next picture    |          |            |           |
                 a loss              |          |            |           |
                 the next connection |          |            |           |
@@ -8828,6 +8829,14 @@ mod tests {
                     }),
                     later("a view: no freeze", |window| {
                         hear(window, |session| session.frozen = None);
+                    }),
+                    later("an end and a freeze", |window| {
+                        let ended = news(window, |session| session.frozen = None);
+                        let begun = news(window, |session| {
+                            session.revision += 1;
+                            session.frozen = Some(frozen(2));
+                        });
+                        window.receive(vec![ended, begun]);
                     }),
                     later("the next picture", |window| {
                         hear(window, |session| session.frozen = Some(frozen(2)));

@@ -1,15 +1,87 @@
 use noa_gpui_scene::{Point, Rect};
 use web_preview::model::CssRect;
 
-const LEAST_REGION_SIDE: f64 = 1.0;
+const LEAST_SIDE: f64 = 1.0;
 const A_PIXEL_DESPITE_ROUNDING: f64 = 1.0 + 1e-9;
+const LINE_CSS: f64 = 2.0;
+const LINE_PIXELS: (f64, f64) = (2.0, 8.0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Extent {
+    page: f64,
+    shown: f64,
+    line: f64,
+    least: f64,
+}
+
+impl Extent {
+    fn with_its_line_inside(&self, from: f64, to: f64) -> (f64, f64) {
+        let last_start = (self.shown - self.line - self.least).max(0.0);
+        let first_end = (self.line + self.least).min(self.shown);
+        let start = from.min(last_start);
+        let end = to.max((start + self.least).min(self.shown)).max(first_end);
+        (start, end - start)
+    }
+
+    fn meets(&self, start: f64, length: f64) -> bool {
+        length > 0.0 && start < self.page && start + length > 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Outlines {
+    across: Extent,
+    down: Extent,
+}
+
+impl Outlines {
+    pub fn on_a_picture(css: (f64, f64), pixels: (u32, u32)) -> Outlines {
+        let pixels_per_css = f64::from(pixels.0) / css.0;
+        let (thinnest, thickest) = LINE_PIXELS;
+        let line = (LINE_CSS * pixels_per_css).round();
+        let extent = |page: f64, pixels: u32| Extent {
+            page,
+            shown: page.min(f64::from(pixels) / pixels_per_css),
+            line: line.clamp(thinnest, thickest) / pixels_per_css,
+            least: (A_PIXEL_DESPITE_ROUNDING / pixels_per_css).max(LEAST_SIDE),
+        };
+        Outlines {
+            across: extent(css.0, pixels.0),
+            down: extent(css.1, pixels.1),
+        }
+    }
+
+    pub fn with_a_line_in_sight(&self, rect: CssRect) -> CssRect {
+        let is_on_the_picture =
+            self.across.meets(rect.x, rect.width) && self.down.meets(rect.y, rect.height);
+        if is_on_the_picture {
+            self.between(
+                (rect.x, rect.y),
+                (rect.x + rect.width, rect.y + rect.height),
+            )
+        } else {
+            rect
+        }
+    }
+
+    fn between(&self, from: (f64, f64), to: (f64, f64)) -> CssRect {
+        let (x, width) = self.across.with_its_line_inside(from.0, to.0);
+        let (y, height) = self.down.with_its_line_inside(from.1, to.1);
+        CssRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PageMap {
     page: Rect,
     css_width: f64,
     css_height: f64,
-    least_side: f64,
+    outlines: Outlines,
 }
 
 impl PageMap {
@@ -28,18 +100,18 @@ impl PageMap {
             width,
             height,
         );
+        let a_pixel_for_each_css_px = (css_width.ceil() as u32, css_height.ceil() as u32);
         (!page.is_empty()).then_some(PageMap {
             page,
             css_width,
             css_height,
-            least_side: LEAST_REGION_SIDE,
+            outlines: Outlines::on_a_picture((css_width, css_height), a_pixel_for_each_css_px),
         })
     }
 
-    pub fn drawn_with(self, pixels_across: u32) -> PageMap {
-        let css_per_pixel = self.css_width / f64::from(pixels_across);
+    pub fn drawn_with(self, pixels: (u32, u32)) -> PageMap {
         PageMap {
-            least_side: (css_per_pixel * A_PIXEL_DESPITE_ROUNDING).max(LEAST_REGION_SIDE),
+            outlines: Outlines::on_a_picture((self.css_width, self.css_height), pixels),
             ..self
         }
     }
@@ -65,18 +137,10 @@ impl PageMap {
     }
 
     pub fn region(&self, from: (f64, f64), to: (f64, f64)) -> CssRect {
-        let side = |from: f64, to: f64, page: f64| {
-            let length = (from - to).abs().max(self.least_side).min(page);
-            (from.min(to).min(page - length), length)
-        };
-        let (x, width) = side(from.0, to.0, self.css_width);
-        let (y, height) = side(from.1, to.1, self.css_height);
-        CssRect {
-            x,
-            y,
-            width,
-            height,
-        }
+        self.outlines.between(
+            (from.0.min(to.0), from.1.min(to.1)),
+            (from.0.max(to.0), from.1.max(to.1)),
+        )
     }
 
     pub fn css_per_point(&self) -> f64 {
@@ -90,6 +154,9 @@ fn centring_offset(available: f32, used: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use web_preview::feedback::annotate::{Overlay, draw};
+    use web_preview::frame::Rgba;
+
     use super::*;
 
     const DEVICES: [(f64, f64); 3] = [(390.0, 844.0), (820.0, 1180.0), (1280.0, 800.0)];
@@ -223,8 +290,9 @@ mod tests {
         for (css_width, css_height) in pages() {
             for pixels_across in [390, 780, 1200, 2560] {
                 let map = PageMap::fit(NARROWER, css_width, css_height).unwrap();
-                let map = map.drawn_with(pixels_across);
                 let pixels_per_css = f64::from(pixels_across) / css_width;
+                let pixels_down = (css_height * pixels_per_css) as u32;
+                let map = map.drawn_with((pixels_across, pixels_down));
                 let pixel = |css: f64| (css * pixels_per_css).round();
                 for step in 0..=400 {
                     let from = (
@@ -253,13 +321,14 @@ mod tests {
     fn a_region_reaches_from_one_end_of_the_drag_to_the_other_with_a_least_side() {
         let area = Rect::new(0.0, 0.0, 390.0, 200.0);
         let map = PageMap::fit(area, 780.0, 400.0).unwrap();
+        let map = map.drawn_with((1560, 800));
         for (from, to, [x, y, width, height]) in [
             ((60.0, 40.0), (200.0, 90.0), [60.0, 40.0, 140.0, 50.0]),
             ((200.0, 90.0), (60.0, 40.0), [60.0, 40.0, 140.0, 50.0]),
             ((60.0, 40.0), (200.0, 40.0), [60.0, 40.0, 140.0, 1.0]),
-            ((780.0, 60.0), (780.0, 200.0), [779.0, 60.0, 1.0, 140.0]),
-            ((60.0, 400.0), (200.0, 400.0), [60.0, 399.0, 140.0, 1.0]),
-            ((0.0, 0.0), (0.0, 0.0), [0.0, 0.0, 1.0, 1.0]),
+            ((780.0, 60.0), (780.0, 200.0), [777.0, 60.0, 3.0, 140.0]),
+            ((60.0, 400.0), (200.0, 400.0), [60.0, 397.0, 140.0, 3.0]),
+            ((0.0, 0.0), (0.0, 0.0), [0.0, 0.0, 3.0, 3.0]),
         ] {
             let expected = CssRect {
                 x,
@@ -269,9 +338,81 @@ mod tests {
             };
             assert_eq!(map.region(from, to), expected);
         }
-        let coarse = map.drawn_with(390).region((780.0, 400.0), (780.0, 400.0));
-        close((coarse.x, coarse.width), (778.0, 2.0));
-        close((coarse.y, coarse.height), (398.0, 2.0));
+        let coarse = map.drawn_with((390, 200));
+        let coarse = coarse.region((780.0, 400.0), (780.0, 400.0));
+        close((coarse.x, coarse.width), (774.0, 6.0));
+        close((coarse.y, coarse.height), (394.0, 6.0));
+    }
+
+    fn is_seen_on_white(rect: CssRect, css_width: f64, (width, height): (u32, u32)) -> bool {
+        let white = Rgba {
+            width,
+            height,
+            pixels: vec![u8::MAX; (width * height * 4) as usize],
+        };
+        let mut picture = white.clone();
+        let overlay = Overlay {
+            annotations: &[],
+            hover: Some(rect),
+            drag: None,
+        };
+        draw(&mut picture, css_width, &overlay);
+        picture != white
+    }
+
+    #[test]
+    fn whatever_is_outlined_shows_its_line_on_a_white_picture_wherever_it_lies() {
+        const PAGE: (f64, f64) = (39.0, 20.2);
+        let ends = |length: f64| {
+            let near = [0.0, 0.4, 1.0, 1.5, 2.0, 3.0, 4.5];
+            near.into_iter().chain(near.map(|from| length - from))
+        };
+        let map = PageMap::fit(LARGER, PAGE.0, PAGE.1).unwrap();
+        for pixels in [(20, 10), (39, 20), (50, 25), (78, 40), (195, 101)] {
+            let map = map.drawn_with(pixels);
+            let outlines = Outlines::on_a_picture(PAGE, pixels);
+            for (x, y) in ends(PAGE.0).flat_map(|x| ends(PAGE.1).map(move |y| (x, y))) {
+                for (width, height) in [(0.0, 0.0), (0.3, 9.0), (9.0, 0.3), (2.0, 2.0)] {
+                    let (right, bottom) = ((x + width).min(PAGE.0), (y + height).min(PAGE.1));
+                    let region = map.region((right, bottom), (x, y));
+                    let place = format!("{x}, {y}, {width}, {height} on {pixels:?}");
+                    assert!(is_seen_on_white(region, PAGE.0, pixels), "{place}");
+                    assert_eq!(outlines.with_a_line_in_sight(region), region, "{place}");
+                    let element = CssRect {
+                        x,
+                        y,
+                        width: right - x,
+                        height: bottom - y,
+                    };
+                    let outlined = outlines.with_a_line_in_sight(element);
+                    let has_an_area = element.width > 0.0 && element.height > 0.0;
+                    let is_seen = is_seen_on_white(outlined, PAGE.0, pixels);
+                    assert_eq!(is_seen, has_an_area, "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_beside_the_picture_or_well_inside_it_is_outlined_as_it_is() {
+        let outlines = Outlines::on_a_picture((780.0, 400.0), (1560, 800));
+        for [x, y, width, height] in [
+            [140.0, 50.0, 40.0, 40.0],
+            [0.0, 0.0, 780.0, 400.0],
+            [-30.0, 60.0, 900.0, 40.0],
+            [-50.0, 60.0, 50.0, 40.0],
+            [780.0, 60.0, 50.0, 40.0],
+            [60.0, 400.0, 50.0, 40.0],
+            [60.0, 60.0, 50.0, 0.0],
+        ] {
+            let rect = CssRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            assert_eq!(outlines.with_a_line_in_sight(rect), rect);
+        }
     }
 
     #[test]

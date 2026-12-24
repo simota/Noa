@@ -24,7 +24,7 @@ use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
 
-use super::geometry::PageMap;
+use super::geometry::{Outlines, PageMap};
 use super::panel::{Action, Asked, Mode, Panel, UiState};
 use super::surface::Surface;
 use super::toolbar::{full_width_field, reopen};
@@ -888,17 +888,19 @@ struct Marks {
 }
 
 impl Marks {
-    fn drawn_on(&self, image: &Rgba, css_width: f64) -> Option<Rgba> {
+    fn drawn_on(&self, image: &Rgba, meta: &FrameMeta) -> Option<Rgba> {
         if *self == Marks::default() {
             return None;
         }
         let mut image = image.clone();
+        let css = (meta.css_width, meta.css_height);
+        let outlines = Outlines::on_a_picture(css, (image.width, image.height));
         let overlay = Overlay {
             annotations: &self.annotations,
-            hover: self.hover,
+            hover: self.hover.map(|rect| outlines.with_a_line_in_sight(rect)),
             drag: self.drag,
         };
-        draw(&mut image, css_width, &overlay);
+        draw(&mut image, meta.css_width, &overlay);
         Some(image)
     }
 }
@@ -1273,7 +1275,7 @@ impl Preview {
     pub fn picture(&self) -> Option<Rgba> {
         let picture = self.display.picture.as_ref()?;
         let image = picture.image.as_ref()?;
-        let marked = self.marks.drawn_on(image, picture.meta.css_width);
+        let marked = self.marks.drawn_on(image, &picture.meta);
         Some(marked.unwrap_or_else(|| image.clone()))
     }
 
@@ -1370,7 +1372,7 @@ impl Preview {
         if picture.shown.as_ref() == Some(&self.marks) {
             return;
         }
-        let marked = self.marks.drawn_on(image, picture.meta.css_width);
+        let marked = self.marks.drawn_on(image, &picture.meta);
         match self.surface.show(marked.as_ref().unwrap_or(image)) {
             Ok(()) => {
                 picture.shown = Some(self.marks.clone());
@@ -1401,7 +1403,7 @@ impl Preview {
         let meta = &picture.meta;
         let page = centred(inner, picture.natural);
         let map = PageMap::fit(page, meta.css_width, meta.css_height)?;
-        Some(map.drawn_with(picture.size.0))
+        Some(map.drawn_with(picture.size))
     }
 
     fn follow(&mut self, told: Told, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -2464,6 +2466,18 @@ mod tests {
             self.preview.placed(&self.tree);
         }
 
+        fn show_white(&mut self, pixels_per_css: f64) {
+            let (width, height) = (CSS.0 * pixels_per_css, CSS.1 * pixels_per_css);
+            let white = white(width as u32, height as u32);
+            self.preview.receive(Ok((meta(2, Some(1)), white)));
+            self.settle();
+        }
+
+        fn has_a_line_on_white(&self) -> bool {
+            let shown = self.preview.picture().unwrap();
+            shown != white(shown.width, shown.height)
+        }
+
         fn take_actions(&mut self) -> Vec<Action> {
             let mut actions = Vec::new();
             for message in self.tree.take_messages() {
@@ -2791,6 +2805,14 @@ mod tests {
             width: 390,
             height: 200,
             pixels: vec![200; 390 * 200 * 4],
+        }
+    }
+
+    fn white(width: u32, height: u32) -> Rgba {
+        Rgba {
+            width,
+            height,
+            pixels: vec![u8::MAX; (width * height * 4) as usize],
         }
     }
 
@@ -4181,34 +4203,70 @@ mod tests {
     #[test]
     fn a_region_dragged_over_an_edge_lies_on_the_picture_as_it_is_drawn_and_sent() {
         const BEYOND: f32 = 12.0;
-        let unmarked = Bench::annotating(1).preview.picture().unwrap();
         for (from, to) in [
             ((390.0, 30.0), (390.0 + BEYOND, 100.0)),
             ((30.0, 200.0), (100.0, 200.0 + BEYOND)),
             ((0.0, 30.0), (-BEYOND, 100.0)),
             ((30.0, 0.0), (100.0, -BEYOND)),
+            ((388.5, 30.0), (390.0 + BEYOND, 100.0)),
             ((390.0, 200.0), (390.0 + BEYOND, 200.0 + BEYOND)),
             ((200.0, 100.0), (390.0 + BEYOND, 200.0 + BEYOND)),
         ] {
-            let mut bench = Bench::annotating(1);
-            let page = bench.page();
-            let on_the_page = |(x, y): (f32, f32)| Point::new(page.x + x, page.y + y);
-            bench.press(on_the_page(from));
-            bench.move_to(on_the_page(to));
-            bench.wait(0.02);
-            let dragged = bench.preview.marks.drag;
-            bench.release(on_the_page(to));
-            assert_eq!(bench.preview.marks.drag, dragged, "{from:?}");
-            let is_drawn = bench.preview.picture().unwrap() != unmarked;
-            assert!(is_drawn, "{from:?}");
-            bench.write("余白");
-            let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
-            let [(1, MarkRequest::Region(sent), _)] = &added[..] else {
-                panic!("{added:?}");
-            };
-            assert_eq!(Some(*sent), dragged, "{from:?}");
-            assert!(sent.x >= 0.0 && sent.x + sent.width <= CSS.0, "{sent:?}");
-            assert!(sent.y >= 0.0 && sent.y + sent.height <= CSS.1, "{sent:?}");
+            for pixels_per_css in [0.5, 1.0, 2.0] {
+                let mut bench = Bench::annotating(1);
+                bench.show_white(pixels_per_css);
+                assert!(!bench.has_a_line_on_white());
+                let page = bench.page();
+                let on_the_page = |(x, y): (f32, f32)| Point::new(page.x + x, page.y + y);
+                bench.press(on_the_page(from));
+                bench.move_to(on_the_page(to));
+                bench.wait(0.02);
+                assert!(bench.has_a_line_on_white(), "{from:?} {pixels_per_css}");
+                let dragged = bench.preview.marks.drag;
+                bench.release(on_the_page(to));
+                assert_eq!(bench.preview.marks.drag, dragged, "{from:?}");
+                assert!(bench.has_a_line_on_white(), "{from:?} {pixels_per_css}");
+                bench.write("余白");
+                let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
+                let [(1, MarkRequest::Region(sent), _)] = &added[..] else {
+                    panic!("{added:?}");
+                };
+                assert_eq!(Some(*sent), dragged, "{from:?}");
+                assert!(sent.x >= 0.0 && sent.x + sent.width <= CSS.0, "{sent:?}");
+                assert!(sent.y >= 0.0 && sent.y + sent.height <= CSS.1, "{sent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_thin_element_along_an_edge_is_outlined_on_a_white_picture() {
+        let along_the_left = CssRect { width: 2.0, ..PAGE };
+        let along_the_top = CssRect {
+            height: 2.0,
+            ..PAGE
+        };
+        for thin in [
+            along_the_left,
+            CssRect {
+                x: CSS.0 - 2.0,
+                ..along_the_left
+            },
+            along_the_top,
+            CssRect {
+                y: CSS.1 - 2.0,
+                ..along_the_top
+            },
+        ] {
+            for pixels_per_css in [0.5, 1.0, 2.0] {
+                let mut bench = Bench::annotating(1);
+                bench.show_white(pixels_per_css);
+                let (x, y) = (thin.x + thin.width / 2.0, thin.y + thin.height / 2.0);
+                bench.click(bench.at(x as f32, y as f32));
+                assert!(!bench.has_a_line_on_white());
+                bench.answer(thin);
+                assert_eq!(bench.preview.marks.hover, Some(thin));
+                assert!(bench.has_a_line_on_white(), "{thin:?} {pixels_per_css}");
+            }
         }
     }
 
@@ -5473,6 +5531,24 @@ mod tests {
         }
     }
 
+    fn region_with_a_line_on_the_picture(css: (f64, f64), a: (f64, f64), b: (f64, f64)) -> CssRect {
+        const PIXELS_OF_THE_LINE: f64 = 2.0;
+        let pixel = css.0 / f64::from(picture().width);
+        let line = PIXELS_OF_THE_LINE * pixel;
+        let ends = |a: f64, b: f64, length: f64| {
+            let start = a.min(b).min(length - line - pixel);
+            (start, a.max(b).max(start + pixel).max(line + pixel))
+        };
+        let (left, right) = ends(a.0, b.0, css.0);
+        let (top, bottom) = ends(a.1, b.1, css.1);
+        CssRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    }
+
     mod sequences {
         use super::*;
 
@@ -5979,15 +6055,7 @@ mod tests {
             }
 
             fn region_between(&self, a: (f64, f64), b: (f64, f64)) -> CssRect {
-                let pixel = self.css.0 / f64::from(picture().width);
-                let (width, height) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
-                let (width, height) = (width.max(pixel), height.max(pixel));
-                CssRect {
-                    x: a.0.min(b.0).min(self.css.0 - width),
-                    y: a.1.min(b.1).min(self.css.1 - height),
-                    width,
-                    height,
-                }
+                region_with_a_line_on_the_picture(self.css, a, b)
             }
 
             fn pick(&mut self, press: usize) -> Vec<Request> {
@@ -6801,16 +6869,7 @@ mod tests {
         }
 
         fn region_on(page: Rect, from: Point, to: Point) -> CssRect {
-            let (a, b) = (clamped_on(page, from), clamped_on(page, to));
-            let pixel = CSS.0 / f64::from(picture().width);
-            let width = (a.0 - b.0).abs().max(pixel);
-            let height = (a.1 - b.1).abs().max(pixel);
-            CssRect {
-                x: a.0.min(b.0).min(CSS.0 - width),
-                y: a.1.min(b.1).min(CSS.1 - height),
-                width,
-                height,
-            }
+            region_with_a_line_on_the_picture(CSS, clamped_on(page, from), clamped_on(page, to))
         }
 
         struct Stage {

@@ -94,6 +94,10 @@ pub enum Request {
     SetViewport {
         viewport: Viewport,
     },
+    Resize {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     Restart {
         browser: Option<PathBuf>,
     },
@@ -441,6 +445,21 @@ mod tests {
             serde_json::to_value(&message).unwrap()["request"]["protocol_version"],
             1
         );
+    }
+
+    #[test]
+    fn a_resize_carries_only_the_side_that_was_changed() {
+        for (sent, width, height) in [
+            (serde_json::json!({"width": 500}), Some(500), None),
+            (serde_json::json!({"height": 600}), None, Some(600)),
+            (serde_json::json!({}), None, None),
+        ] {
+            let resize = Request::Resize { width, height };
+            let read: Request =
+                serde_json::from_value(serde_json::json!({ "resize": sent })).unwrap();
+            assert_eq!(read, resize);
+            assert_eq!(round_trip(&resize, b"").0, resize);
+        }
     }
 
     #[test]

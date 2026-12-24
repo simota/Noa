@@ -25,7 +25,17 @@ pub(crate) struct UiState {
     pub feedback: Feedback,
     pub prompt: Option<Result<PromptDraft>>,
     pub selected: Option<u64>,
+    pub resized: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Asked {
+    #[default]
+    Never,
+    Open(u64),
+    Done(u64),
+    Refused(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]

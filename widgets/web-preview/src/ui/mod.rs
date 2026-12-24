@@ -36,7 +36,7 @@ mod toolbar;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
-use panel::{Action, Mode, Panel, UiState};
+use panel::{Action, Asked, Mode, Panel, UiState};
 use preview::Preview;
 use toolbar::Toolbar;
 
@@ -137,6 +137,7 @@ enum Waiting {
         editing: Option<u64>,
         select: bool,
     },
+    Resize,
     Other,
 }
 
@@ -355,6 +356,7 @@ impl WebPreview {
             feedback: Feedback::default(),
             prompt: None,
             selected: None,
+            resized: Asked::Never,
             wake,
         };
         Self::build(identity, state, Some(link))
@@ -561,6 +563,9 @@ impl WebPreview {
         };
         let id = link.request(request);
         self.pending.replies.insert(id, waiting);
+        if waiting == Waiting::Resize {
+            self.state.resized = Asked::Open(id);
+        }
         true
     }
 
@@ -626,6 +631,7 @@ impl WebPreview {
         self.counters = Counters::default();
         self.state.view = None;
         self.state.mode = Mode::Browse;
+        self.state.resized = Asked::Never;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -646,6 +652,12 @@ impl WebPreview {
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
+            Waiting::Resize if self.state.resized == Asked::Open(id) => {
+                self.state.resized = match result {
+                    Ok(_) => Asked::Done(id),
+                    Err(_) => Asked::Refused(id),
+                };
+            }
             Waiting::Feedback
             | Waiting::FeedbackBeforeAdd
             | Waiting::Prompt
@@ -654,6 +666,7 @@ impl WebPreview {
             | Waiting::FreezeStatus
             | Waiting::Element
             | Waiting::Annotation { .. }
+            | Waiting::Resize
             | Waiting::Other => {}
         }
         match (waiting, result) {
@@ -733,6 +746,7 @@ impl WebPreview {
                     Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt,
                     Request::Inspect { .. } => Waiting::Element,
+                    Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: self.pending.feedback_revision(&self.state),
                         editing: None,
@@ -951,7 +965,7 @@ mod canned {
     };
 
     use super::Demo;
-    use super::panel::{Mode, UiState};
+    use super::panel::{Asked, Mode, UiState};
 
     pub(super) const IDENTITY: &str = "/Users/demo/src/shop";
     const URL: &str = "http://localhost:3000/items";
@@ -996,6 +1010,7 @@ mod canned {
             },
             prompt: annotates.then(|| Ok(prompt())),
             selected: annotates.then_some(1),
+            resized: Asked::Never,
             wake: Arc::new(|| {}),
         }
     }
@@ -1465,6 +1480,78 @@ mod tests {
         assert_eq!(seqs, [1, 2, 3]);
         window.receive([view(3, |v| v.console_seq = 3)]);
         assert_eq!(window.requests().len(), 2);
+    }
+
+    fn change_width(window: &mut Window, width: u32) -> u64 {
+        window.screen.perform(Action::Request(Request::Resize {
+            width: Some(width),
+            height: None,
+        }));
+        window.last_id()
+    }
+
+    fn session_with(revision: u64, viewport: Viewport) -> Result<Reply> {
+        match view(revision, |v| v.viewport = viewport) {
+            LinkEvent::Session(session) => Ok(Reply::Session(session)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_change_of_size_is_open_until_its_own_answer() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        assert_eq!(window.state().resized, Asked::Never);
+        let first = change_width(&mut window, 500);
+        assert_eq!(window.state().resized, Asked::Open(first));
+        let viewport = Viewport::MOBILE;
+        let preset = Request::SetViewport { viewport };
+        window.screen.perform(Action::Request(preset));
+        let second = window.last_id();
+        assert_eq!(window.state().resized, Asked::Open(second));
+
+        window.receive([view(2, |v| v.viewport = viewport)]);
+        assert_eq!(window.state().resized, Asked::Open(second));
+        let custom = Viewport::custom(500, 800).unwrap();
+        window.reply(first, session_with(3, custom));
+        assert_eq!(window.state().resized, Asked::Open(second));
+        window.reply(second, session_with(4, viewport));
+        assert_eq!(window.state().resized, Asked::Done(second));
+        assert_eq!(window.state().view.as_ref().unwrap().viewport, viewport);
+    }
+
+    #[test]
+    fn a_refused_change_of_size_is_told_apart_from_an_older_refusal() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        let older = change_width(&mut window, 1);
+        let latest = change_width(&mut window, 600);
+        window.reply(older, Err(refusal(ErrorCode::InvalidRequest)));
+        assert_eq!(window.state().resized, Asked::Open(latest));
+        assert_eq!(window.screen.notice, "理由");
+        window.reply(latest, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().resized, Asked::Refused(latest));
+
+        window.screen.perform(Action::Request(Request::Status));
+        let other = window.last_id();
+        window.reply(other, session_with(2, Viewport::DESKTOP));
+        assert_eq!(window.state().resized, Asked::Refused(latest));
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_no_change_of_size() {
+        for is_answered in [false, true] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            let asked = change_width(&mut window, 500);
+            if is_answered {
+                window.reply(asked, session_with(2, Viewport::DESKTOP));
+            }
+            assert_ne!(window.state().resized, Asked::Never);
+            let reason = "切れました".into();
+            window.receive([LinkEvent::Lost { reason }]);
+            assert_eq!(window.state().resized, Asked::Never);
+        }
     }
 
     #[test]

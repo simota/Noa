@@ -1,9 +1,6498 @@
-use crate::error::{Error, ErrorCode};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-pub(super) struct Page;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+
+use super::Answer;
+use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
+use super::host::State;
+use super::inspect::{
+    self, Command, Held, Inquiry, Scrolled, SessionsOfFrames, Taken, Turn, keeping_cause,
+};
+use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
+use crate::error::{Error, ErrorCode, Result};
+use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
+use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
+use crate::wire::{Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot};
+use crate::{policy, redact};
+
+pub(super) type Answers = mpsc::Sender<Result<Answer>>;
+
+const TIME_TO_PREPARE: Duration = Duration::from_secs(10);
+const PAGE_LOOK_INTERVAL: Duration = Duration::from_millis(50);
+const JPEG_QUALITY: u32 = 80;
+const MAX_CLICKS: u32 = 3;
+const MAX_JOBS: usize = 256;
+const MAX_LOADERS: usize = 4096;
+const OVERTAKEN: &str =
+    "先に開いた別のページに置き換わったため、このアドレスを表示できませんでした";
+const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
+const BLANK: &str = "about:blank";
+const ABORTED: &str = "net::ERR_ABORTED";
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub answer: Duration,
+    pub freeze: Duration,
+    pub frame: Duration,
+    pub commit: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            answer: Duration::from_secs(10),
+            freeze: Duration::from_secs(10),
+            frame: Duration::from_secs(2),
+            commit: Duration::from_secs(5),
+        }
+    }
+}
+
+pub(super) fn reply(answer: Answers, result: Result<Answer>) {
+    let _ = answer.send(result);
+}
+
+fn refuse(state: &mut State, answer: Option<Answers>, error: Error) {
+    match answer {
+        Some(answer) => reply(answer, Err(error)),
+        None => state.recorder.note(Level::Error, &error.message),
+    }
+}
+
+pub(super) fn plain(reply: Reply) -> Answer {
+    Answer {
+        reply,
+        blob: Vec::new(),
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::Unavailable, message)
+}
+
+pub(super) fn held_for_annotating() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "注釈のためにページを固定しています。注釈モードを終えてからもう一度実行してください",
+    )
+}
+
+pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
+    match request {
+        Request::Attach
+        | Request::Status
+        | Request::Restart { .. }
+        | Request::Close
+        | Request::Console { .. }
+        | Request::Network { .. }
+        | Request::Inspect { .. }
+        | Request::Screenshot { full_page: false }
+        | Request::Unfreeze
+        | Request::FeedbackList
+        | Request::FeedbackAdd { .. }
+        | Request::FeedbackEdit { .. }
+        | Request::FeedbackDelete { .. }
+        | Request::FeedbackClear
+        | Request::FeedbackPrompt => true,
+        Request::Open { .. }
+        | Request::History { .. }
+        | Request::SetViewport { .. }
+        | Request::Resize { .. }
+        | Request::Input { .. }
+        | Request::Click { .. }
+        | Request::Type { .. }
+        | Request::Evaluate { .. }
+        | Request::Screenshot { full_page: true }
+        | Request::Freeze => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhenLate {
+    NotStarted,
+    Unknown,
+    Timeout,
+    ShowSession,
+}
+
+struct Place;
+
+struct Job {
+    answer: Option<Answers>,
+    outcome: Reply,
+    changes_page: bool,
+    may_move_focus: bool,
+    unanswered: usize,
+    until: Instant,
+    when_late: WhenLate,
+}
+
+enum Then {
+    Nothing,
+    Guarded(String),
+    Released {
+        parent: Option<String>,
+        session: String,
+    },
+    ShowHistory(Option<u64>),
+    Navigated(u64),
+    Walk(HistoryStep),
+    Evaluated,
+    Click {
+        node: i64,
+        button: Button,
+        count: u32,
+    },
+    Insert {
+        text: String,
+        submit: bool,
+    },
+    Submit,
+    CaptureAll,
+    Captured,
+    Stopped {
+        begun: u64,
+        child: Option<String>,
+    },
+    Hold(u64),
+    LetGo,
+    Look,
+    Resized(Viewport),
+}
+
+struct Step {
+    job: Option<u64>,
+    then: Then,
+}
+
+struct Freezing {
+    answer: Answers,
+    until: Instant,
+    job: u64,
+    has_begun: bool,
+    is_taking: bool,
+}
+
+pub(super) enum Purpose {
+    Description,
+    Annotation { frame: u64, comment: String },
+}
+
+struct Look {
+    job: u64,
+    target: Target,
+    purpose: Purpose,
+}
+
+struct Looking {
+    job: u64,
+    inquiry: Inquiry<ElementInfo>,
+    purpose: Purpose,
+}
+
+struct Hold {
+    begun: u64,
+    number: u64,
+    children: Vec<String>,
+    not_stopped: HashSet<String>,
+    held: Held,
+    course: Inquiry<Taken>,
+    awaited_child: Option<(String, Instant)>,
+}
+
+struct InPicture {
+    scrolled: Scrolled,
+    sessions: SessionsOfFrames,
+}
+
+struct Child {
+    parent: Option<String>,
+    target: String,
+    progress: Progress,
+}
+
+#[derive(PartialEq, Eq)]
+enum Progress {
+    Guarding { unconfirmed: usize, until: Instant },
+    Guarded,
+    Running,
+}
+
+struct Withheld {
+    session: Option<String>,
+    request: Value,
+}
+
+struct Arriving {
+    session: Option<String>,
+    loader: Option<String>,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct HistoryView {
+    asked: bool,
+    stale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Shown,
+    Failed,
+}
+
+#[derive(Default)]
+struct Awaited {
+    loader: Option<String>,
+    ending: Option<Ending>,
+    committed: VecDeque<String>,
+    newest: Option<Value>,
+}
+
+enum Arrival {
+    Page(Value),
+    Overtaken,
+}
+
+struct Navigation {
+    request: u64,
+    unanswered: usize,
+    replaced: HashSet<String>,
+    given_up: VecDeque<String>,
+    awaited: Option<Awaited>,
+    loading: u64,
+    is_loaded: bool,
+    has_document_loaded: bool,
+}
+
+fn loader_in(commit: &Value) -> &str {
+    text_of(&commit["frame"], "loaderId")
+}
+
+fn keep_newest(loaders: &mut VecDeque<String>, loader: &str) {
+    if loaders.len() == MAX_LOADERS {
+        loaders.pop_front();
+    }
+    loaders.push_back(loader.to_owned());
+}
+
+fn is_restored(commit: &Value) -> bool {
+    commit["type"] == "BackForwardCacheRestore"
+}
+
+impl Navigation {
+    fn of_a_loaded_page() -> Self {
+        Self {
+            request: 0,
+            unanswered: 0,
+            replaced: HashSet::new(),
+            given_up: VecDeque::new(),
+            awaited: None,
+            loading: 0,
+            is_loaded: true,
+            has_document_loaded: true,
+        }
+    }
+
+    fn can_tell_one_more_apart(&self) -> bool {
+        self.replaced.len() + self.unanswered < MAX_LOADERS
+    }
+
+    fn ask(&mut self) -> u64 {
+        self.request += 1;
+        self.unanswered += 1;
+        let mut before = self.awaited.take().unwrap_or_default();
+        self.replaced.extend(before.loader.take());
+        self.awaited = Some(Awaited {
+            ending: None,
+            ..before
+        });
+        self.request
+    }
+
+    fn is_unanswered(&self) -> bool {
+        self.awaited
+            .as_ref()
+            .is_some_and(|awaited| awaited.loader.is_none() && awaited.ending.is_none())
+    }
+
+    fn is_shown(&self) -> bool {
+        self.awaited.is_none()
+    }
+
+    fn has_failed(&self) -> bool {
+        self.awaited
+            .as_ref()
+            .is_some_and(|awaited| awaited.ending == Some(Ending::Failed))
+    }
+
+    fn on_start(&mut self) {
+        self.loading += 1;
+        self.is_loaded = false;
+    }
+
+    fn on_commit(&mut self, commit: Value, is_refused: bool) -> Option<Arrival> {
+        self.on_start();
+        self.is_loaded = is_restored(&commit);
+        self.has_document_loaded = self.is_loaded;
+        let awaited = self.awaited.get_or_insert_with(|| Awaited {
+            ending: Some(Ending::Shown),
+            ..Default::default()
+        });
+        keep_newest(&mut awaited.committed, loader_in(&commit));
+        if is_refused {
+            awaited.newest = None;
+            return Some(Arrival::Page(commit));
+        }
+        awaited.newest = Some(commit);
+        self.arrived()
+    }
+
+    fn on_answer(
+        &mut self,
+        request: u64,
+        loader: Option<&str>,
+        is_given_up: bool,
+    ) -> Option<Arrival> {
+        self.unanswered -= 1;
+        match (loader, &mut self.awaited) {
+            (Some(loader), _) if is_given_up => keep_newest(&mut self.given_up, loader),
+            (Some(loader), _) if request != self.request => {
+                self.replaced.insert(loader.to_owned());
+            }
+            (Some(loader), Some(awaited)) => awaited.loader = Some(loader.to_owned()),
+            _ => {}
+        }
+        self.arrived()
+    }
+
+    fn arrived(&mut self) -> Option<Arrival> {
+        let is_older = |loader: &str| {
+            self.replaced.contains(loader) || self.given_up.iter().any(|known| known == loader)
+        };
+        let awaited = self.awaited.as_mut()?;
+        let commit = awaited.newest.as_ref()?;
+        let newest = loader_in(commit);
+        let own = awaited.loader.as_ref();
+        if awaited.ending.is_none() && !own.is_some_and(|own| awaited.committed.contains(own)) {
+            return None;
+        }
+        let has_failed = awaited.ending == Some(Ending::Failed);
+        let is_own = own.is_some_and(|own| own == newest);
+        if !is_own && !is_restored(commit) && is_older(newest) {
+            if has_failed {
+                return None;
+            }
+            awaited.ending = Some(Ending::Failed);
+            awaited.newest = None;
+            return Some(Arrival::Overtaken);
+        }
+        let is_of_the_page = is_restored(commit) || self.unanswered == 0;
+        let is_ignored = has_failed && is_blank(&committed_url(commit));
+        if !is_own && (is_ignored || !is_of_the_page) {
+            return None;
+        }
+        self.stop_waiting().map(Arrival::Page)
+    }
+
+    fn stop_waiting(&mut self) -> Option<Value> {
+        self.awaited.take()?.newest
+    }
+
+    fn on_failure(&mut self) {
+        if let Some(awaited) = &mut self.awaited {
+            awaited.ending = Some(Ending::Failed);
+            awaited.newest = None;
+        }
+    }
+
+    fn on_address(&mut self, url: &str) -> bool {
+        let has_failed = self.has_failed();
+        let Some(awaited) = &mut self.awaited else {
+            return true;
+        };
+        if has_failed && self.unanswered == 0 && self.has_document_loaded {
+            self.awaited = None;
+            return true;
+        }
+        if let Some(commit) = &mut awaited.newest {
+            commit["frame"]["url"] = json!(url);
+            commit["frame"]["urlFragment"] = Value::Null;
+        }
+        false
+    }
+
+    fn on_load(&mut self) {
+        self.is_loaded = true;
+        self.has_document_loaded = true;
+    }
+
+    fn loaded(&self) -> Option<u64> {
+        (self.is_loaded && self.is_shown()).then_some(self.loading)
+    }
+}
+
+pub(super) struct Page {
+    cdp: Box<dyn Cdp>,
+    limits: Limits,
+    session: String,
+    target: String,
+    main_frame: String,
+    children: HashMap<String, Child>,
+    steps: HashMap<CallId, Step>,
+    unsent: Vec<(Step, Error)>,
+    jobs: HashMap<u64, Job>,
+    waiting: VecDeque<(u64, Request)>,
+    typing: Option<u64>,
+    last_number: u64,
+    looks: VecDeque<Look>,
+    looking: Option<Looking>,
+    in_picture: Option<InPicture>,
+    navigation: Navigation,
+    left_for_blank: bool,
+    refused_page: Option<String>,
+    main_request: Option<String>,
+    refusal: Option<String>,
+    failure: Option<String>,
+    popup_url: Option<String>,
+    title_seen: String,
+    history: HistoryView,
+    freezing: Option<Freezing>,
+    hold: Option<Hold>,
+    withheld: Vec<Withheld>,
+    arriving: HashMap<String, Arriving>,
+    casting: bool,
+    unanswered_resizes: BTreeMap<u64, Viewport>,
+    newest_taken_resize: (u64, Viewport),
+}
+
+fn guards() -> [(&'static str, Value); 2] {
+    [
+        (
+            "Fetch.enable",
+            json!({"patterns": [
+                {"urlPattern": "file://*"},
+                {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"},
+            ]}),
+        ),
+        ("Target.setAutoAttach", auto_attach()),
+    ]
+}
+
+fn auto_attach() -> Value {
+    json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
+}
+
+fn events() -> [(&'static str, Value); 7] {
+    [
+        ("Page.enable", json!({})),
+        ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
+        ("Runtime.enable", json!({})),
+        ("Network.enable", json!({})),
+        ("DOM.enable", json!({})),
+        ("CSS.enable", json!({})),
+        ("Log.enable", json!({})),
+    ]
+}
+
+fn metrics_of(viewport: Viewport) -> Value {
+    json!({
+        "width": viewport.width,
+        "height": viewport.height,
+        "deviceScaleFactor": Viewport::SCALE,
+        "mobile": viewport.mobile,
+    })
+}
+
+pub(super) struct Unprepared {
+    pub cdp: Box<dyn Cdp>,
+    pub error: Error,
+}
+
+struct Prepared {
+    session: String,
+    target: String,
+}
+
+fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
+    let until = Instant::now() + TIME_TO_PREPARE;
+    let mut call = |session: Option<&str>, method: &str, params: Value| {
+        let left = until.saturating_duration_since(Instant::now());
+        cdp.call(session, method, params, left)
+    };
+    let target = loop {
+        let targets = call(None, "Target.getTargets", json!({}))?;
+        let page = targets["targetInfos"]
+            .as_array()
+            .and_then(|all| all.iter().find(|target| target["type"] == "page"))
+            .map(|page| text_of(page, "targetId").to_owned());
+        match page {
+            Some(target) => break target,
+            None if Instant::now() < until => std::thread::sleep(PAGE_LOOK_INTERVAL),
+            None => {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    "ブラウザがページを開きませんでした",
+                ));
+            }
+        }
+    };
+    let attached = call(
+        None,
+        "Target.attachToTarget",
+        json!({"targetId": target, "flatten": true}),
+    )?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or_else(|| unavailable("ブラウザのページに接続できません"))?
+        .to_owned();
+    call(
+        None,
+        "Browser.setDownloadBehavior",
+        json!({"behavior": "deny"}),
+    )?;
+    for (method, params) in events().into_iter().chain(guards()) {
+        call(Some(&session), method, params)?;
+    }
+    call(None, "Target.setAutoAttach", auto_attach())?;
+    call(None, "Target.setDiscoverTargets", json!({"discover": true}))?;
+    call(
+        Some(&session),
+        "Emulation.setDeviceMetricsOverride",
+        metrics_of(viewport),
+    )?;
+    Ok(Prepared { session, target })
+}
 
 impl Page {
-    pub(super) fn unavailable(&self) -> Error {
-        Error::new(ErrorCode::Unavailable, "ページの操作は利用できません")
+    pub(super) fn attach(
+        mut cdp: Box<dyn Cdp>,
+        viewport: Viewport,
+        limits: Limits,
+    ) -> std::result::Result<Page, Unprepared> {
+        match prepare(cdp.as_mut(), viewport) {
+            Ok(Prepared { session, target }) => Ok(Page {
+                cdp,
+                limits,
+                session,
+                main_frame: target.clone(),
+                target,
+                children: HashMap::new(),
+                steps: HashMap::new(),
+                unsent: Vec::new(),
+                jobs: HashMap::new(),
+                waiting: VecDeque::new(),
+                typing: None,
+                last_number: 0,
+                looks: VecDeque::new(),
+                looking: None,
+                in_picture: None,
+                navigation: Navigation::of_a_loaded_page(),
+                left_for_blank: false,
+                refused_page: None,
+                main_request: None,
+                refusal: None,
+                failure: None,
+                popup_url: None,
+                title_seen: String::new(),
+                history: HistoryView::default(),
+                freezing: None,
+                hold: None,
+                withheld: Vec::new(),
+                arriving: HashMap::new(),
+                casting: false,
+                unanswered_resizes: BTreeMap::new(),
+                newest_taken_resize: (0, viewport),
+            }),
+            Err(error) => Err(Unprepared { cdp, error }),
+        }
+    }
+
+    pub(super) fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+        self.cdp.next(wait)
+    }
+
+    pub(super) fn is_held(&self, state: &State) -> bool {
+        state.frozen.is_some() || self.freezing.is_some()
+    }
+
+    pub(super) fn abandon(mut self, state: &mut State, error: &Error) -> Box<dyn Cdp> {
+        for (_, job) in self.jobs.drain() {
+            if let Some(answer) = job.answer {
+                reply(answer, Err(error.clone()));
+            }
+        }
+        if let Some(freezing) = self.freezing.take() {
+            reply(freezing.answer, Err(error.clone()));
+        }
+        state.forget_page(&error.message);
+        self.cdp
+    }
+
+    fn number(&mut self) -> u64 {
+        self.last_number += 1;
+        self.last_number
+    }
+
+    fn send_to(&mut self, session: Option<&str>, method: &str, params: Value, step: Step) {
+        if let Some(job) = step.job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.unanswered += 1;
+        }
+        match self.cdp.send(session, method, params) {
+            Ok(id) => {
+                self.steps.insert(id, step);
+            }
+            Err(error) => {
+                if let Some(job) = step.job {
+                    self.finish(job, Err(error.clone()));
+                }
+                self.unsent.push((step, error));
+            }
+        }
+    }
+
+    fn send(&mut self, method: &str, params: Value, job: Option<u64>, then: Then) {
+        let session = self.session.clone();
+        self.send_to(Some(&session), method, params, Step { job, then });
+    }
+
+    fn tell(&mut self, session: Option<&str>, method: &str, params: Value) {
+        let step = Step {
+            job: None,
+            then: Then::Nothing,
+        };
+        self.send_to(session, method, params, step);
+    }
+
+    fn reserve<const JOBS: usize>(&self) -> Result<[Place; JOBS]> {
+        if self.jobs.len() + JOBS > MAX_JOBS {
+            return Err(unavailable("ページが前の操作にまだ応答していません"));
+        }
+        Ok([const { Place }; JOBS])
+    }
+
+    fn begin(
+        &mut self,
+        _place: Place,
+        answer: Option<Answers>,
+        changes_page: bool,
+        when_late: WhenLate,
+    ) -> u64 {
+        let job = self.number();
+        let wait = match when_late {
+            WhenLate::ShowSession => self.limits.commit,
+            WhenLate::NotStarted | WhenLate::Unknown | WhenLate::Timeout => self.limits.answer,
+        };
+        self.jobs.insert(
+            job,
+            Job {
+                answer,
+                outcome: Reply::Done,
+                changes_page,
+                may_move_focus: false,
+                unanswered: 0,
+                until: Instant::now() + wait,
+                when_late,
+            },
+        );
+        job
+    }
+
+    fn finish(&mut self, job: u64, result: Result<Answer>) {
+        if let Some(answer) = self.jobs.get_mut(&job).and_then(|job| job.answer.take()) {
+            reply(answer, result);
+        }
+    }
+
+    fn is_wanted(&self, job: u64) -> bool {
+        self.jobs.get(&job).is_some_and(|job| job.answer.is_some())
+    }
+
+    fn settle(&mut self, job: u64) {
+        if self.jobs.get(&job).is_some_and(|job| job.unanswered == 0)
+            && let Some(done) = self.jobs.remove(&job)
+            && let Some(answer) = done.answer
+        {
+            reply(answer, Ok(plain(done.outcome)));
+        }
+    }
+
+    pub(super) fn request(&mut self, state: &mut State, request: Request, answer: Answers) {
+        match request {
+            Request::Unfreeze => {
+                self.release(state, "注釈モードを終了しました");
+                return reply(answer, Ok(plain(Reply::Done)));
+            }
+            Request::History {
+                step: HistoryStep::Reload,
+            } if self.left_for_blank => {
+                let last_address = state.url.clone();
+                return self.open(state, last_address, None, Some(answer));
+            }
+            Request::Inspect { target } => {
+                return self.look(state, target, Purpose::Description, answer);
+            }
+            _ => {}
+        }
+        if matches!(request, Request::Screenshot { full_page: false })
+            && let Some(png) = state.frozen_picture()
+        {
+            let shot = measured(png.to_vec()).and_then(|picture| shot_of(state, picture));
+            return reply(answer, shot);
+        }
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = match request {
+            Request::Input { .. }
+            | Request::Click { .. }
+            | Request::Type { .. }
+            | Request::Evaluate { .. } => {
+                let job = self.begin(place, Some(answer), true, WhenLate::NotStarted);
+                self.waiting.push_back((job, request));
+                return self.start_waiting();
+            }
+            Request::History { step } => self.walk(place, step, answer),
+            Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
+            Request::Freeze => return self.freeze(place, state, answer),
+            other => {
+                return reply(
+                    answer,
+                    Err(Error::new(
+                        ErrorCode::InvalidRequest,
+                        format!("ページでは扱えない要求です: {other:?}"),
+                    )),
+                );
+            }
+        };
+        self.settle(job);
+    }
+
+    fn must_wait(&self, request: &Request) -> bool {
+        let is_typing = self.typing.is_some_and(|job| self.jobs.contains_key(&job));
+        let may_lose_focus = || {
+            self.jobs
+                .values()
+                .any(|job| job.may_move_focus && job.answer.is_some())
+        };
+        let looks_up_an_element = matches!(
+            request,
+            Request::Click {
+                target: Target::Selector(_),
+                ..
+            } | Request::Type {
+                target: Some(_),
+                ..
+            }
+        );
+        is_typing
+            || matches!(request, Request::Type { .. }) && may_lose_focus()
+            || looks_up_an_element && self.is_using_nodes()
+    }
+
+    fn is_using_nodes(&self) -> bool {
+        let is_clicking = |step: &Step| {
+            matches!(step.then, Then::Click { .. }) && step.job.is_some_and(|j| self.is_wanted(j))
+        };
+        let is_holding = self.freezing.as_ref().is_some_and(|f| f.is_taking);
+        self.looking.is_some() || is_holding || self.steps.values().any(is_clicking)
+    }
+
+    fn start_waiting(&mut self) {
+        let started = Instant::now();
+        while started.elapsed() < STARTS_TAKE_AT_MOST
+            && let Some((job, request)) = self.waiting.pop_front()
+        {
+            if !self.is_wanted(job) {
+                self.settle(job);
+                continue;
+            }
+            if self.must_wait(&request) {
+                self.waiting.push_front((job, request));
+                return;
+            }
+            if let Some(job) = self.jobs.get_mut(&job) {
+                job.may_move_focus = true;
+                job.until = Instant::now() + self.limits.answer;
+                job.when_late = WhenLate::Unknown;
+            }
+            self.start(job, request);
+            self.settle(job);
+        }
+    }
+
+    fn start(&mut self, job: u64, request: Request) {
+        match request {
+            Request::Input { event } => {
+                for (method, params) in input_calls(&event) {
+                    self.send(method, params, Some(job), Then::Nothing);
+                }
+            }
+            Request::Click {
+                target,
+                button,
+                count,
+            } => self.click(job, target, button, count),
+            Request::Type {
+                text,
+                target,
+                submit,
+            } => {
+                self.typing = Some(job);
+                self.type_text(job, text, target, submit);
+            }
+            Request::Evaluate { expression } => self.evaluate(job, &expression),
+            _ => {}
+        }
+    }
+
+    fn stop_acting(&mut self) {
+        for (job, _) in std::mem::take(&mut self.waiting) {
+            let error = Error::new(
+                ErrorCode::Conflict,
+                "ページが別のアドレスへ移動するため、この操作は実行しませんでした",
+            );
+            self.finish(job, Err(error));
+            self.settle(job);
+        }
+        let Some(typing) = self.typing else {
+            return;
+        };
+        let next = self.steps.values().find_map(|step| match step.then {
+            _ if step.job != Some(typing) => None,
+            Then::Insert { .. } => Some(Error::new(
+                ErrorCode::Conflict,
+                "ページが別のアドレスへ移動するため、入力を中止しました",
+            )),
+            Then::Submit => Some(Error::new(
+                ErrorCode::OutcomeUnknown,
+                "ページが別のアドレスへ移動するため、入力を中止しました。文字は入力された可能性がありますが、Enter は送っていません",
+            )),
+            _ => None,
+        });
+        if let Some(error) = next {
+            self.finish(typing, Err(error));
+        }
+    }
+
+    pub(super) fn look(
+        &mut self,
+        state: &mut State,
+        target: Target,
+        purpose: Purpose,
+        answer: Answers,
+    ) {
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = self.begin(place, Some(answer), false, WhenLate::NotStarted);
+        self.looks.push_back(Look {
+            job,
+            target,
+            purpose,
+        });
+        self.start_looking(state);
+    }
+
+    fn start_looking(&mut self, state: &mut State) {
+        while !self.is_using_nodes()
+            && let Some(look) = self.looks.pop_front()
+        {
+            let Look {
+                job,
+                target,
+                purpose,
+            } = look;
+            if self.is_wanted(job)
+                && let Some(started) = self.jobs.get_mut(&job)
+            {
+                started.until = Instant::now() + self.limits.answer;
+                started.when_late = WhenLate::Timeout;
+                let (scrolled, sessions) = match &self.in_picture {
+                    Some(shown) => (Some(shown.scrolled), shown.sessions.clone()),
+                    None => (None, self.running_frames()),
+                };
+                let inquiry = inspect::inquire(target, scrolled, sessions);
+                self.go_on_looking(
+                    state,
+                    Looking {
+                        job,
+                        inquiry,
+                        purpose,
+                    },
+                    None,
+                );
+            }
+            self.settle(job);
+        }
+    }
+
+    fn go_on_looking(
+        &mut self,
+        state: &mut State,
+        mut looking: Looking,
+        answer: Option<Result<Value>>,
+    ) {
+        let job = looking.job;
+        let element = match looking.inquiry.go_on(answer) {
+            Turn::Asks(Command {
+                session,
+                method,
+                params,
+            }) => {
+                self.looking = Some(looking);
+                let session = session.unwrap_or_else(|| self.session.clone());
+                let step = Step {
+                    job: Some(job),
+                    then: Then::Look,
+                };
+                return self.send_to(Some(&session), method, params, step);
+            }
+            Turn::Ends(element) => element,
+        };
+        let done = element
+            .map(Box::new)
+            .and_then(|element| match looking.purpose {
+                Purpose::Description => Ok(Reply::Element(element)),
+                Purpose::Annotation { frame, comment } => {
+                    state.annotate(frame, Mark::Element(element), comment)
+                }
+            });
+        self.finish(job, done.map(plain));
+    }
+
+    fn on_look(&mut self, state: &mut State, job: u64, answer: Result<Value>) {
+        if let Some(looking) = self.looking.take_if(|looking| looking.job == job)
+            && self.is_wanted(job)
+        {
+            self.go_on_looking(state, looking, Some(answer));
+        }
+    }
+
+    fn drop_late_look(&mut self) {
+        let is_wanted = |job| self.is_wanted(job);
+        if self.looking.as_ref().is_some_and(|l| !is_wanted(l.job)) {
+            self.looking = None;
+        }
+    }
+
+    fn stop_looking(&mut self, message: &str) {
+        let begun = self.looking.take().map(|looking| looking.job);
+        let waiting = std::mem::take(&mut self.looks);
+        for job in begun.into_iter().chain(waiting.iter().map(|look| look.job)) {
+            self.finish(job, Err(Error::new(ErrorCode::Conflict, message)));
+            self.settle(job);
+        }
+    }
+
+    pub(super) fn open(
+        &mut self,
+        state: &mut State,
+        url: String,
+        viewport: Option<Viewport>,
+        answer: Option<Answers>,
+    ) {
+        if !self.navigation.can_tell_one_more_apart() {
+            let full = "前に開いたページの読み込みがたまっているため、開けません。ブラウザを再起動してください";
+            return refuse(state, answer, unavailable(full));
+        }
+        let place = match viewport.filter(|&wanted| !self.surely_has(wanted)) {
+            Some(viewport) => self.reserve().map(|[for_size, for_page]| {
+                self.resize(state, for_size, viewport, None);
+                for_page
+            }),
+            None => self.reserve().map(|[for_page]| for_page),
+        };
+        let place = match place {
+            Ok(place) => place,
+            Err(error) => return refuse(state, answer, error),
+        };
+        self.stop_acting();
+        self.left_for_blank = false;
+        state.load = Load::Loading;
+        state.url.clone_from(&url);
+        let job = self.begin(place, answer, true, WhenLate::ShowSession);
+        self.navigate(state, &url, Some(job));
+        self.settle(job);
+    }
+
+    fn navigate(&mut self, state: &State, url: &str, job: Option<u64>) {
+        self.answer_replaced_opens(state, job);
+        self.main_request = None;
+        self.refusal = None;
+        self.failure = None;
+        let request = self.navigation.ask();
+        self.send(
+            "Page.navigate",
+            json!({"url": url}),
+            job,
+            Then::Navigated(request),
+        );
+    }
+
+    fn answer_replaced_opens(&mut self, state: &State, newest: Option<u64>) {
+        let error = match &state.load {
+            Load::Failed { reason } => Error::new(ErrorCode::LoadFailed, reason),
+            _ => Error::new(
+                ErrorCode::Conflict,
+                "別のアドレスが開かれたため、この読み込みは中止されました",
+            ),
+        };
+        for (&number, job) in &mut self.jobs {
+            if job.when_late == WhenLate::ShowSession
+                && Some(number) != newest
+                && let Some(answer) = job.answer.take()
+            {
+                reply(answer, Err(error.clone()));
+            }
+        }
+    }
+
+    pub(super) fn asked_viewport(&self) -> Viewport {
+        let newest_unanswered = self.unanswered_resizes.last_key_value();
+        let newest_unanswered = newest_unanswered.map(|(&job, &viewport)| (job, viewport));
+        let (_, viewport) = newest_unanswered
+            .filter(|&(job, _)| job > self.newest_taken_resize.0)
+            .unwrap_or(self.newest_taken_resize);
+        viewport
+    }
+
+    fn surely_has(&self, viewport: Viewport) -> bool {
+        self.unanswered_resizes.is_empty() && self.newest_taken_resize.1 == viewport
+    }
+
+    pub(super) fn set_viewport(
+        &mut self,
+        state: &mut State,
+        viewport: Viewport,
+        answer: Option<Answers>,
+    ) {
+        if answer.is_none() && self.surely_has(viewport) {
+            return;
+        }
+        match self.reserve() {
+            Ok([place]) => self.resize(state, place, viewport, answer),
+            Err(error) => refuse(state, answer, error),
+        }
+    }
+
+    fn resize(&mut self, state: &State, place: Place, viewport: Viewport, answer: Option<Answers>) {
+        let job = self.begin(place, answer, true, WhenLate::Unknown);
+        self.unanswered_resizes.insert(job, viewport);
+        self.follow_watchers(state);
+        self.send(
+            "Emulation.setDeviceMetricsOverride",
+            metrics_of(viewport),
+            Some(job),
+            Then::Resized(viewport),
+        );
+        self.settle(job);
+    }
+
+    pub(super) fn keep_viewport(&mut self, state: &mut State) {
+        let wanted = std::mem::replace(&mut state.viewport, self.asked_viewport());
+        self.set_viewport(state, wanted, None);
+    }
+
+    fn on_resized(
+        &mut self,
+        state: &mut State,
+        job: u64,
+        viewport: Viewport,
+        answer: Result<Value>,
+    ) {
+        self.unanswered_resizes.remove(&job);
+        if answer.is_ok() && job > self.newest_taken_resize.0 {
+            self.newest_taken_resize = (job, viewport);
+            state.viewport = viewport;
+        }
+        self.follow_watchers(state);
+        let Err(error) = answer else {
+            let view = Box::new(state.view());
+            return self.finish(job, Ok(plain(Reply::Session(view))));
+        };
+        let error = keeping_cause(
+            error,
+            ErrorCode::Unavailable,
+            "表示サイズを変更できませんでした",
+        );
+        if self.is_wanted(job) {
+            self.finish(job, Err(error));
+        } else {
+            state.recorder.note(Level::Error, &error.message);
+        }
+    }
+
+    fn walk(&mut self, place: Place, step: HistoryStep, answer: Answers) -> u64 {
+        if step != HistoryStep::Stop {
+            self.stop_acting();
+        }
+        let job = self.begin(place, Some(answer), true, WhenLate::Unknown);
+        match step {
+            HistoryStep::Back | HistoryStep::Forward => self.send(
+                "Page.getNavigationHistory",
+                json!({}),
+                Some(job),
+                Then::Walk(step),
+            ),
+            HistoryStep::Reload => self.send("Page.reload", json!({}), Some(job), Then::Nothing),
+            HistoryStep::Stop => {
+                self.send("Page.stopLoading", json!({}), Some(job), Then::Nothing);
+            }
+        }
+        job
+    }
+
+    fn click(&mut self, job: u64, target: Target, button: Button, count: u32) {
+        if !(1..=MAX_CLICKS).contains(&count) {
+            return self.finish(
+                job,
+                Err(Error::new(
+                    ErrorCode::InvalidRequest,
+                    format!("クリック回数は 1〜{MAX_CLICKS} で指定してください"),
+                )),
+            );
+        }
+        match target {
+            Target::Point { x, y } => self.click_at(job, (x, y), button, count),
+            Target::Selector(_) => {
+                match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
+                    Ok(node) => self.send(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({"nodeId": node}),
+                        Some(job),
+                        Then::Click {
+                            node,
+                            button,
+                            count,
+                        },
+                    ),
+                    Err(error) => self.finish(job, Err(error)),
+                }
+            }
+        }
+    }
+
+    fn click_at(&mut self, job: u64, (x, y): (f64, f64), button: Button, count: u32) {
+        let mods = Mods::default();
+        let mut events = vec![InputEvent::Move {
+            x,
+            y,
+            held: None,
+            mods,
+        }];
+        for count in 1..=count {
+            events.push(InputEvent::Press {
+                x,
+                y,
+                button,
+                count,
+                mods,
+            });
+            events.push(InputEvent::Release {
+                x,
+                y,
+                button,
+                count,
+                mods,
+            });
+        }
+        for (method, params) in events.iter().flat_map(input_calls) {
+            self.send(method, params, Some(job), Then::Nothing);
+        }
+    }
+
+    fn type_text(&mut self, job: u64, text: String, target: Option<Target>, submit: bool) {
+        let Some(target) = target else {
+            return self.insert(job, text, submit);
+        };
+        match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
+            Ok(node) => self.send(
+                "DOM.focus",
+                json!({"nodeId": node}),
+                Some(job),
+                Then::Insert { text, submit },
+            ),
+            Err(error) => self.finish(job, Err(error)),
+        }
+    }
+
+    fn insert(&mut self, job: u64, text: String, submit: bool) {
+        if text.is_empty() {
+            if submit {
+                self.press_enter(job);
+            }
+            return;
+        }
+        for (method, params) in input_calls(&InputEvent::Insert { text }) {
+            let then = if submit { Then::Submit } else { Then::Nothing };
+            self.send(method, params, Some(job), then);
+        }
+    }
+
+    fn press_enter(&mut self, job: u64) {
+        let enter = InputEvent::Key {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            key_code: 13,
+            text: None,
+            command: None,
+            mods: Mods::default(),
+        };
+        for (method, params) in input_calls(&enter) {
+            self.send(method, params, Some(job), Then::Nothing);
+        }
+    }
+
+    fn evaluate(&mut self, job: u64, expression: &str) {
+        self.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+                "userGesture": true,
+            }),
+            Some(job),
+            Then::Evaluated,
+        );
+    }
+
+    fn screenshot(&mut self, place: Place, full_page: bool, answer: Answers) -> u64 {
+        let job = self.begin(place, Some(answer), full_page, WhenLate::Timeout);
+        if full_page {
+            self.send(
+                "Page.getLayoutMetrics",
+                json!({}),
+                Some(job),
+                Then::CaptureAll,
+            );
+        } else {
+            self.capture(json!({"format": "png"}), Some(job), Then::Captured);
+        }
+        job
+    }
+
+    fn capture(&mut self, params: Value, job: Option<u64>, then: Then) {
+        self.send("Page.captureScreenshot", params, job, then);
+    }
+
+    fn freeze(&mut self, place: Place, state: &mut State, answer: Answers) {
+        self.freezing = Some(Freezing {
+            answer,
+            until: Instant::now() + self.limits.freeze,
+            job: self.begin(place, None, false, WhenLate::Timeout),
+            has_begun: false,
+            is_taking: false,
+        });
+        self.advance_freeze(state);
+    }
+
+    fn advance_freeze(&mut self, state: &mut State) {
+        let is_changing = self.navigation.is_unanswered()
+            || self.awaits_a_document()
+            || self.is_using_nodes()
+            || self.jobs.values().any(|job| job.changes_page);
+        let Some(freezing) = self
+            .freezing
+            .as_mut()
+            .filter(|freezing| !freezing.is_taking && !is_changing)
+        else {
+            return;
+        };
+        if !freezing.has_begun {
+            freezing.until = Instant::now() + self.limits.answer;
+        }
+        freezing.has_begun = true;
+        freezing.is_taking = true;
+        self.follow_watchers(state);
+        self.hold_still(state);
+    }
+
+    fn running_frames(&self) -> SessionsOfFrames {
+        self.children
+            .iter()
+            .filter(|(_, child)| child.progress == Progress::Running)
+            .map(|(session, child)| (child.target.clone(), session.clone()))
+            .collect()
+    }
+
+    fn is_still(&self, state: &State) -> bool {
+        state.frozen.is_some() || self.freezing.as_ref().is_some_and(|f| f.is_taking)
+    }
+
+    fn hold_still(&mut self, state: &mut State) {
+        let mut shown = self.running_frames();
+        shown.retain(|frame, _| !self.arriving.contains_key(frame));
+        let children: Vec<String> = shown.into_values().collect();
+        let number = self.number();
+        for child in std::iter::once(None).chain(children.iter().cloned().map(Some)) {
+            let session = child.clone().unwrap_or_else(|| self.session.clone());
+            let step = Step {
+                job: None,
+                then: Then::Stopped {
+                    begun: number,
+                    child,
+                },
+            };
+            self.send_to(Some(&session), "Page.waitForDebugger", json!({}), step);
+        }
+        let held = Held::default();
+        self.hold = Some(Hold {
+            begun: number,
+            number,
+            course: inspect::hold_and_take_a_picture(held.clone(), children.clone()),
+            children,
+            not_stopped: HashSet::new(),
+            held,
+            awaited_child: None,
+        });
+        self.go_on_holding(state, number, None);
+    }
+
+    fn on_not_stopped(
+        &mut self,
+        state: &mut State,
+        begun: u64,
+        child: Option<String>,
+        error: Error,
+    ) {
+        let Some(hold) = self.hold.as_mut().filter(|hold| hold.begun == begun) else {
+            return;
+        };
+        if let Some(child) = child {
+            if let Some(shown) = &mut self.in_picture {
+                shown.sessions.retain(|_, session| *session != child);
+            }
+            hold.not_stopped.insert(child);
+            return;
+        }
+        let error = not_held(error);
+        if self.freezing.is_some() {
+            self.fail_freeze(state, error);
+        } else {
+            self.lift(state, &error.message);
+        }
+    }
+
+    fn go_on_holding(&mut self, state: &mut State, number: u64, answer: Option<Result<Value>>) {
+        let Some(hold) = self.hold.as_mut().filter(|hold| hold.number == number) else {
+            return;
+        };
+        let awaited = hold.awaited_child.take();
+        match hold.course.go_on(answer) {
+            Turn::Asks(Command {
+                session,
+                method,
+                params,
+            }) => {
+                hold.awaited_child = session.clone().map(|child| match awaited {
+                    Some((before, until)) if before == child => (child, until),
+                    _ => (child, Instant::now() + self.limits.frame),
+                });
+                let session = session.unwrap_or_else(|| self.session.clone());
+                let step = Step {
+                    job: self.freezing.as_ref().map(|freezing| freezing.job),
+                    then: Then::Hold(number),
+                };
+                self.send_to(Some(&session), method, params, step);
+            }
+            Turn::Ends(Ok(taken)) => self.show_picture(state, &taken),
+            Turn::Ends(Err(error)) => {
+                self.fail_freeze(state, not_held(error));
+            }
+        }
+    }
+
+    fn stop_waiting_for_a_frame(&mut self, state: &mut State, now: Instant) {
+        let number = self.number();
+        let is_late = |hold: &&mut Hold| {
+            let awaited = hold.awaited_child.as_ref();
+            awaited.is_some_and(|&(_, until)| now >= until)
+        };
+        if let Some(hold) = self.hold.as_mut().filter(is_late) {
+            hold.number = number;
+            self.go_on_holding(state, number, Some(Err(inspect::too_slow())));
+        }
+    }
+
+    fn start_what_was_held(&mut self) {
+        let Some(Hold { held, children, .. }) = self.hold.take() else {
+            return;
+        };
+        for child in std::iter::once(None).chain(children.into_iter().map(Some)) {
+            let commands = held.let_go(child.as_deref());
+            let then = match child {
+                Some(_) => Then::Nothing,
+                None => Then::LetGo,
+            };
+            let session = child.unwrap_or_else(|| self.session.clone());
+            for Command { method, params, .. } in commands {
+                self.tell(Some(&session), method, params);
+            }
+            let goes_on = "Runtime.runIfWaitingForDebugger";
+            let step = Step { job: None, then };
+            self.send_to(Some(&session), goes_on, json!({}), step);
+        }
+    }
+
+    fn let_go(&mut self, state: &State) {
+        for Withheld { session, request } in std::mem::take(&mut self.withheld) {
+            let params = json!({"requestId": request});
+            self.tell(session.as_deref(), "Fetch.continueRequest", params);
+        }
+        self.start_what_was_held();
+        self.start_guarded_children();
+        self.follow_watchers(state);
+    }
+
+    fn start_guarded_children(&mut self) {
+        let mut ready = Vec::new();
+        for (session, child) in &mut self.children {
+            if child.progress == Progress::Guarded {
+                child.progress = Progress::Running;
+                ready.push(session.clone());
+            }
+        }
+        for session in ready {
+            self.tell(Some(&session), "Runtime.runIfWaitingForDebugger", json!({}));
+        }
+    }
+
+    fn on_frame_change(&mut self, state: &mut State) {
+        if state.frozen.is_some() {
+            let reason = "フレームの中のページが変わったため、ページの固定を解除しました。もう一度固定してください";
+            self.lift(state, reason);
+        } else {
+            self.start_over();
+        }
+    }
+
+    fn start_over(&mut self) {
+        if let Some(freezing) = self.freezing.as_mut().filter(|f| f.is_taking) {
+            freezing.is_taking = false;
+            self.start_what_was_held();
+            self.start_guarded_children();
+        }
+    }
+
+    fn lift(&mut self, state: &mut State, reason: &str) {
+        self.release(state, reason);
+        state.recorder.note(Level::Warning, reason);
+    }
+
+    fn expect_arrival(&mut self, frame: &str, session: Option<&str>, loader: Option<&str>) {
+        let arriving = Arriving {
+            session: session.map(str::to_owned),
+            loader: loader.map(str::to_owned),
+            until: Instant::now() + self.limits.frame,
+        };
+        self.arriving.insert(frame.to_owned(), arriving);
+    }
+
+    fn awaits_a_document(&self) -> bool {
+        let now = Instant::now();
+        let is_awaited = |(frame, arriving): (&String, &Arriving)| {
+            *frame == self.main_frame || now < arriving.until
+        };
+        self.arriving.iter().any(is_awaited)
+    }
+
+    fn on_arrival(&mut self, frame: &str, session: Option<&str>) {
+        let is_here = |arriving: &Arriving| arriving.session.as_deref() == session;
+        if self.arriving.get(frame).is_some_and(is_here) {
+            self.arriving.remove(frame);
+        }
+    }
+
+    fn on_lifecycle(&mut self, session: Option<&str>, params: &Value) {
+        let frame = text_of(params, "frameId");
+        let is_its_own = |arriving: &Arriving| {
+            let loader = arriving.loader.as_deref();
+            loader.is_none_or(|loader| params["loaderId"] == loader)
+        };
+        let is_shown = matches!(text_of(params, "name"), "firstPaint" | "load");
+        if is_shown && self.arriving.get(frame).is_some_and(is_its_own) {
+            self.on_arrival(frame, session);
+        }
+    }
+
+    fn show_picture(&mut self, state: &mut State, taken: &Taken) {
+        let css_scale = f64::from(Viewport::SCALE) * page_scale_in(&taken.metrics);
+        let stored =
+            picture_in(&taken.picture).and_then(|picture| store_frozen(state, picture, css_scale));
+        if let Err(error) = stored {
+            return self.fail_freeze(state, error);
+        }
+        let mut sessions = self.running_frames();
+        sessions.retain(|_, session| {
+            let runs_on = |hold: &Hold| hold.not_stopped.contains(session);
+            taken.held_sessions.contains(session) && !self.hold.as_ref().is_some_and(runs_on)
+        });
+        self.in_picture = Some(InPicture {
+            scrolled: Scrolled::in_metrics(&taken.metrics),
+            sessions,
+        });
+        if let Some(freezing) = self.freezing.take() {
+            reply(freezing.answer, Ok(plain(Reply::Done)));
+        }
+    }
+
+    fn fail_freeze(&mut self, state: &State, error: Error) {
+        let Some(freezing) = self.freezing.take() else {
+            return;
+        };
+        self.let_go(state);
+        self.settle(freezing.job);
+        reply(freezing.answer, Err(error));
+    }
+
+    pub(super) fn release(&mut self, state: &mut State, reason: &str) {
+        self.fail_freeze(state, Error::new(ErrorCode::Conflict, reason));
+        if state.thaw() {
+            self.in_picture = None;
+            self.stop_looking("画面が変わりました。今の画面でもう一度選んでください");
+            self.let_go(state);
+        }
+    }
+
+    pub(super) fn follow_watchers(&mut self, state: &State) {
+        let is_wanted = !self.is_still(state) && !state.watchers.is_empty();
+        self.cast(
+            is_wanted && self.unanswered_resizes.is_empty(),
+            state.viewport,
+        );
+    }
+
+    fn cast(&mut self, wanted: bool, viewport: Viewport) {
+        if wanted == self.casting {
+            return;
+        }
+        self.casting = wanted;
+        let session = self.session.clone();
+        if wanted {
+            let params = json!({
+                "format": "jpeg",
+                "quality": JPEG_QUALITY,
+                "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
+                "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
+            });
+            self.tell(Some(&session), "Page.startScreencast", params);
+        } else {
+            self.tell(Some(&session), "Page.stopScreencast", json!({}));
+        }
+    }
+
+    pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
+        for (step, error) in std::mem::take(&mut self.unsent) {
+            self.on_step(state, step, Err(error));
+        }
+        let is_late = |child: &Child| matches!(child.progress, Progress::Guarding { until, .. } if now >= until);
+        if self.children.values().any(is_late) {
+            self.leave_unguarded(state);
+        }
+        let late: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.answer.is_some() && now >= job.until)
+            .map(|(&number, _)| number)
+            .collect();
+        for number in late {
+            let result = match self.jobs[&number].when_late {
+                WhenLate::NotStarted => Err(Error::new(
+                    ErrorCode::Conflict,
+                    "前の操作が終わらないため、この操作は実行しませんでした",
+                )),
+                WhenLate::ShowSession => Ok(plain(Reply::Session(Box::new(state.view())))),
+                WhenLate::Timeout => Err(Error::new(
+                    ErrorCode::Timeout,
+                    "ページが時間内に応答しませんでした",
+                )),
+                WhenLate::Unknown => Err(Error::new(
+                    ErrorCode::OutcomeUnknown,
+                    "ページが時間内に応答しませんでした。操作は実行された可能性があります",
+                )),
+            };
+            self.finish(number, result);
+        }
+        if let Some(freezing) = self.freezing.as_ref().filter(|f| now >= f.until) {
+            let error = if self.awaits_a_document() {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "ページの読み込みが続いているため、固定できませんでした。読み込みが終わってからもう一度固定してください",
+                )
+            } else if freezing.has_begun {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "ページの画像を時間内に取得できませんでした",
+                )
+            } else {
+                Error::new(
+                    ErrorCode::Conflict,
+                    "前の操作が終わらないため、ページを固定できませんでした",
+                )
+            };
+            self.fail_freeze(state, error);
+        }
+        self.stop_waiting_for_a_frame(state, now);
+        self.start_waiting();
+        self.drop_late_look();
+        self.start_looking(state);
+        self.advance_freeze(state);
+    }
+
+    pub(super) fn on_answer(&mut self, state: &mut State, id: CallId, answer: Result<Value>) {
+        if let Some(step) = self.steps.remove(&id) {
+            self.on_step(state, step, answer);
+        }
+    }
+
+    fn on_step(&mut self, state: &mut State, Step { job, then }: Step, answer: Result<Value>) {
+        if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.unanswered -= 1;
+        }
+        match (then, job) {
+            (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
+            (Then::Released { parent, session }, _) => {
+                let params = json!({"sessionId": session});
+                self.tell(parent.as_deref(), "Target.detachFromTarget", params);
+            }
+            (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
+            (Then::Stopped { begun, child }, _) => {
+                if let Err(error) = answer {
+                    self.on_not_stopped(state, begun, child, error);
+                }
+            }
+            (Then::Hold(number), _) => self.go_on_holding(state, number, Some(answer)),
+            (Then::LetGo, _) => {
+                if let Err(error) = answer {
+                    let failed = "ページの固定を解除できませんでした。ブラウザを再起動してください";
+                    let error = keeping_cause(error, ErrorCode::Unavailable, failed);
+                    state.recorder.note(Level::Error, &error.message);
+                }
+            }
+            (Then::Look, Some(job)) => self.on_look(state, job, answer),
+            (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
+            (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
+            (then, Some(job)) => match answer {
+                Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
+                Ok(_) => {}
+                Err(error) => {
+                    let error = refusal(&then, error);
+                    self.finish(job, Err(error));
+                }
+            },
+            (_, None) => {}
+        }
+        if let Some(job) = job {
+            self.settle(job);
+        }
+        self.start_looking(state);
+        self.advance_freeze(state);
+    }
+
+    fn go_on(&mut self, state: &mut State, job: u64, then: Then, answer: &Value) {
+        match then {
+            Then::Evaluated => self.finish(job, evaluated(answer)),
+            Then::Walk(step) => self.walk_to(state, job, step, answer),
+            Then::Click {
+                node,
+                button,
+                count,
+            } => match inspect::rect_of(self.cdp.as_mut(), &self.session, node) {
+                Ok(Some(rect)) => {
+                    let centre = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+                    self.click_at(job, centre, button, count);
+                }
+                Ok(None) => self.finish(job, Err(not_shown())),
+                Err(error) => self.finish(job, Err(error)),
+            },
+            Then::Insert { text, submit } => self.insert(job, text, submit),
+            Then::Submit => self.press_enter(job),
+            Then::CaptureAll => {
+                let size = &answer["cssContentSize"];
+                let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
+                let height = positive(&size["height"]).unwrap_or(state.viewport.height.into());
+                let pixels = width.max(height) * f64::from(Viewport::SCALE);
+                let params = json!({
+                    "format": "png",
+                    "captureBeyondViewport": true,
+                    "clip": {
+                        "x": 0,
+                        "y": 0,
+                        "width": width,
+                        "height": height,
+                        "scale": (f64::from(MAX_IMAGE_SIDE) / pixels).min(1.0),
+                    },
+                });
+                self.capture(params, Some(job), Then::Captured);
+            }
+            Then::Captured => {
+                let shot = picture_in(answer).and_then(|picture| shot_of(state, picture));
+                self.finish(job, shot);
+            }
+            Then::Nothing
+            | Then::Guarded(_)
+            | Then::Released { .. }
+            | Then::ShowHistory(_)
+            | Then::Navigated(_)
+            | Then::Stopped { .. }
+            | Then::Hold(_)
+            | Then::LetGo
+            | Then::Look
+            | Then::Resized(_) => {}
+        }
+    }
+
+    fn walk_to(&mut self, state: &State, job: u64, step: HistoryStep, history: &Value) {
+        let open = |entry: &Value| {
+            policy::check(text_of(entry, "url"), state.file_root.as_deref()).is_ok()
+        };
+        let (before, after) = around_current(history);
+        let entry = match step {
+            HistoryStep::Back => before.iter().rev().find(|entry| open(entry)),
+            _ => after.iter().find(|entry| open(entry)),
+        };
+        match entry {
+            Some(entry) => {
+                self.left_for_blank = false;
+                self.send(
+                    "Page.navigateToHistoryEntry",
+                    json!({"entryId": entry["id"]}),
+                    Some(job),
+                    Then::Nothing,
+                );
+            }
+            None => self.finish(
+                job,
+                Err(Error::new(
+                    ErrorCode::NotFound,
+                    if step == HistoryStep::Back {
+                        "戻れるページがありません"
+                    } else {
+                        "進めるページがありません"
+                    },
+                )),
+            ),
+        }
+    }
+
+    fn on_navigated(
+        &mut self,
+        state: &mut State,
+        job: Option<u64>,
+        request: u64,
+        answer: Result<Value>,
+    ) {
+        let (loader, is_given_up) = match &answer {
+            Ok(answer) => (answer["loaderId"].as_str(), answer["errorText"] == ABORTED),
+            Err(_) => (None, false),
+        };
+        let arrival = self.navigation.on_answer(request, loader, is_given_up);
+        self.show_arrival(state, arrival);
+        if request != self.navigation.request {
+            return;
+        }
+        let answered = |page: &mut Self, result| {
+            if let Some(job) = job {
+                page.finish(job, result);
+            }
+        };
+        let failed = match answer {
+            Ok(answer) => match text_of(&answer, "errorText") {
+                "" => self.navigation.has_failed().then(|| OVERTAKEN.to_owned()),
+                _ if answer["isDownload"] == true => {
+                    Some("ダウンロードは許可していないため、開けませんでした".to_owned())
+                }
+                text => Some(explained(text)),
+            },
+            Err(error) => Some(error.message),
+        };
+        let Some(failed) = failed else {
+            if self.navigation.is_unanswered() {
+                self.stay_in_document(state);
+            }
+            let view = plain(Reply::Session(Box::new(state.view())));
+            return answered(self, Ok(view));
+        };
+        let reason = match (&self.refusal, &state.load) {
+            (Some(refusal), _) => refusal.clone(),
+            (None, Load::Failed { reason }) => reason.clone(),
+            (None, _) => failed,
+        };
+        state.load = Load::Failed {
+            reason: reason.clone(),
+        };
+        answered(self, Err(Error::new(ErrorCode::LoadFailed, reason)));
+        self.navigation.on_failure();
+        if let Some(reason) = self.refused_page.clone().filter(|_| !self.left_for_blank) {
+            state.load = Load::Failed { reason };
+            self.go_to_blank(state);
+        }
+    }
+
+    fn stay_in_document(&mut self, state: &mut State) {
+        let url = state.url.clone();
+        if let Some(commit) = self.navigation.stop_waiting() {
+            self.show_commit(state, &commit);
+            state.url = url;
+        }
+        self.show_history();
+    }
+
+    fn show_history(&mut self) {
+        if self.history.asked {
+            self.history.stale = true;
+            return;
+        }
+        self.history.asked = true;
+        self.send(
+            "Page.getNavigationHistory",
+            json!({}),
+            None,
+            Then::ShowHistory(self.navigation.loaded()),
+        );
+    }
+
+    fn on_history(&mut self, state: &mut State, loaded: Option<u64>, answer: Result<Value>) {
+        self.history.asked = false;
+        if let Ok(history) = answer {
+            let open = |entry: &Value| {
+                policy::check(text_of(entry, "url"), state.file_root.as_deref()).is_ok()
+            };
+            let (before, after) = around_current(&history);
+            state.can_go_back = before.iter().any(open);
+            state.can_go_forward = after.iter().any(open);
+            let current = history["entries"].get(before.len());
+            if self.navigation.is_shown()
+                && let Some(current) = current.filter(|entry| open(entry))
+            {
+                state.title = shown_title(text_of(current, "title"));
+            }
+        }
+        let is_loaded = loaded.is_some() && loaded == self.navigation.loaded();
+        if is_loaded && state.load == Load::Loading {
+            state.load = Load::Loaded;
+        }
+        if std::mem::take(&mut self.history.stale) {
+            self.show_history();
+        }
+    }
+
+    pub(super) fn on_event(&mut self, state: &mut State, event: &CdpEvent) -> Option<String> {
+        let params = &event.params;
+        let from = event.session.as_deref();
+        let from_page = from == Some(self.session.as_str());
+        match event.method.as_str() {
+            "Page.screencastFrame" => {
+                self.tell(
+                    from,
+                    "Page.screencastFrameAck",
+                    json!({"sessionId": params["sessionId"]}),
+                );
+                if from_page && self.casting {
+                    show_frame(state, params);
+                }
+                return None;
+            }
+            "Fetch.requestPaused" => self.on_paused(state, from, params),
+            "Target.attachedToTarget" => self.on_attached(state, from, params),
+            "Target.detachedFromTarget" => {
+                let gone = text_of(params, "sessionId");
+                if gone == self.session {
+                    return Some("ページが閉じられました".into());
+                }
+                let is_held = |hold: &Hold| hold.children.iter().any(|child| child == gone);
+                let was_held = self.hold.as_ref().is_some_and(is_held);
+                self.forget_child(gone);
+                if was_held {
+                    self.on_frame_change(state);
+                }
+            }
+            "Page.frameNavigated" if !from_page || !params["frame"]["parentId"].is_null() => {
+                let frame = &params["frame"];
+                self.expect_arrival(text_of(frame, "id"), from, frame["loaderId"].as_str());
+                self.on_frame_change(state);
+            }
+            "Page.lifecycleEvent" => self.on_lifecycle(from, params),
+            "Page.frameStoppedLoading" | "Page.frameDetached" => {
+                self.on_arrival(text_of(params, "frameId"), from);
+                if from_page {
+                    self.on_page_event(state, &event.method, params);
+                }
+            }
+            "Target.targetCrashed" if text_of(params, "targetId") == self.target => {
+                return Some("ページがクラッシュしました".into());
+            }
+            "Inspector.targetCrashed" if from_page => {
+                return Some("ページがクラッシュしました".into());
+            }
+            "Target.targetInfoChanged" => {
+                let info = &params["targetInfo"];
+                let title = text_of(info, "title");
+                if text_of(info, "targetId") == self.target && title != self.title_seen {
+                    self.title_seen = title.to_owned();
+                    self.show_history();
+                }
+            }
+            "Page.javascriptDialogOpening" => {
+                let kind = text_of(params, "type");
+                self.tell(
+                    from,
+                    "Page.handleJavaScriptDialog",
+                    json!({"accept": kind == "beforeunload"}),
+                );
+                state.recorder.note(
+                    Level::Warning,
+                    &format!(
+                        "ダイアログを閉じました（{kind}）: {}",
+                        shown_text(text_of(params, "message"))
+                    ),
+                );
+            }
+            "Page.windowOpen" => self.popup_url = Some(text_of(params, "url").to_owned()),
+            method if from_page => self.on_page_event(state, method, params),
+            _ => {}
+        }
+        state.recorder.on_event(event);
+        None
+    }
+
+    fn on_page_event(&mut self, state: &mut State, method: &str, params: &Value) {
+        let of_main_frame = params["frameId"] == self.main_frame.as_str();
+        match method {
+            "Page.frameNavigated" => self.on_commit(state, params),
+            "Page.navigatedWithinDocument" if of_main_frame => {
+                let url = text_of(params, "url");
+                let has_failed = self.navigation.has_failed() && !self.left_for_blank;
+                if policy::check(url, state.file_root.as_deref()).is_ok()
+                    && self.navigation.on_address(url)
+                {
+                    state.url = url.to_owned();
+                    if has_failed {
+                        state.load = Load::Loading;
+                    }
+                }
+                self.show_history();
+            }
+            "Page.frameStartedLoading" if of_main_frame && !self.left_for_blank => {
+                self.navigation.on_start();
+                if self.navigation.is_shown() {
+                    state.load = Load::Loading;
+                }
+            }
+            "Page.loadEventFired" => self.on_loaded(state),
+            "Page.frameStoppedLoading" if of_main_frame => self.on_loaded(state),
+            "Network.requestWillBeSent" if of_main_frame && params["type"] == "Document" => {
+                self.main_request = params["requestId"].as_str().map(str::to_owned);
+                self.failure = None;
+            }
+            "Network.loadingFailed"
+                if self.main_request.is_some()
+                    && params["requestId"].as_str() == self.main_request.as_deref() =>
+            {
+                self.main_request = None;
+                self.failure = Some(explained(text_of(params, "errorText")));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_loaded(&mut self, state: &mut State) {
+        self.arriving.remove(&self.main_frame);
+        self.navigation.on_load();
+        if state.load == Load::Loading && self.navigation.loaded().is_some() {
+            self.show_history();
+        }
+    }
+
+    fn on_commit(&mut self, state: &mut State, params: &Value) {
+        self.stop_acting();
+        self.typing = None;
+        text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
+        self.release(state, "ページが別のアドレスへ移動しました");
+        self.stop_looking("ページが別のアドレスへ移動したため、要素を調べられませんでした");
+        self.arriving.clear();
+        if !is_restored(params) {
+            let frame = self.main_frame.clone();
+            let session = self.session.clone();
+            self.expect_arrival(&frame, Some(&session), Some(loader_in(params)));
+        }
+        self.refused_page = None;
+        let is_refused = is_refused(state, params);
+        let arrival = self.navigation.on_commit(params.clone(), is_refused);
+        if arrival.is_some() {
+            return self.show_arrival(state, arrival);
+        }
+        if self.navigation.has_failed() {
+            self.show_history();
+        } else if state.load == Load::Loaded {
+            state.load = Load::Loading;
+        }
+    }
+
+    fn show_arrival(&mut self, state: &mut State, arrival: Option<Arrival>) {
+        match arrival {
+            Some(Arrival::Page(commit)) => self.show_commit(state, &commit),
+            Some(Arrival::Overtaken) => {
+                if !matches!(state.load, Load::Failed { .. }) {
+                    state.load = Load::Failed {
+                        reason: OVERTAKEN.to_owned(),
+                    };
+                }
+                self.show_history();
+            }
+            None => {}
+        }
+    }
+
+    fn show_commit(&mut self, state: &mut State, params: &Value) {
+        let frame = &params["frame"];
+        let url = committed_url(params);
+        let unreachable = text_of(frame, "unreachableUrl");
+        let failure = self.refusal.take().or(self.failure.take());
+        if !unreachable.is_empty() {
+            self.left_for_blank = false;
+            if policy::check(unreachable, state.file_root.as_deref()).is_ok() {
+                state.url = unreachable.to_owned();
+            }
+            match failure {
+                Some(reason) => state.load = Load::Failed { reason },
+                None if matches!(state.load, Load::Failed { .. }) => {}
+                None => {
+                    state.load = Load::Failed {
+                        reason: explained(""),
+                    };
+                }
+            }
+        } else if is_blank(&url) {
+            if state.load == Load::Loading {
+                state.load = Load::Blank;
+            }
+        } else {
+            match policy::check(&url, state.file_root.as_deref()) {
+                Ok(()) => {
+                    self.left_for_blank = false;
+                    state.url = url;
+                    state.title.clear();
+                    state.load = Load::Loading;
+                }
+                Err(refusal) => {
+                    let scheme = url.split(':').next().unwrap_or_default();
+                    let reason = if scheme == "file" {
+                        refusal.message
+                    } else {
+                        format!(
+                            "ページが表示できない種類のアドレスへ移動しました（{}:）",
+                            super::devtools::short(scheme, 32)
+                        )
+                    };
+                    self.leave(state, &reason);
+                    self.refused_page = Some(reason);
+                }
+            }
+        }
+        self.show_history();
+    }
+
+    fn leave(&mut self, state: &mut State, reason: &str) {
+        self.release(state, reason);
+        state.load = Load::Failed {
+            reason: reason.to_owned(),
+        };
+        state.recorder.note(Level::Error, reason);
+        if !self.left_for_blank || !self.navigation.is_unanswered() {
+            self.go_to_blank(state);
+        }
+    }
+
+    fn go_to_blank(&mut self, state: &State) {
+        self.left_for_blank = true;
+        self.navigate(state, BLANK, None);
+    }
+
+    fn has_session(&self, params: &Value) -> bool {
+        let frame = text_of(params, "frameId");
+        frame == self.main_frame || self.children.values().any(|child| child.target == frame)
+    }
+
+    fn on_paused(&mut self, state: &mut State, from: Option<&str>, params: &Value) {
+        let url = text_of(&params["request"], "url");
+        let id = &params["requestId"];
+        let Err(refusal) = policy::check(url, state.file_root.as_deref()) else {
+            let is_answered = ["responseStatusCode", "responseErrorReason"]
+                .iter()
+                .any(|answer| !params[answer].is_null());
+            let holds_back_commands = state.frozen.is_none() && self.has_session(params);
+            if is_answered && self.is_still(state) && !holds_back_commands {
+                return self.withheld.push(Withheld {
+                    session: from.map(str::to_owned),
+                    request: id.clone(),
+                });
+            }
+            return self.tell(from, "Fetch.continueRequest", json!({"requestId": id}));
+        };
+        self.tell(
+            from,
+            "Fetch.failRequest",
+            json!({"requestId": id, "errorReason": "AccessDenied"}),
+        );
+        let is_page = from == Some(self.session.as_str())
+            && params["resourceType"] == "Document"
+            && params["frameId"] == self.main_frame.as_str();
+        if is_page {
+            self.refusal = Some(refusal.message.clone());
+        }
+        state.recorder.note(
+            Level::Error,
+            &format!(
+                "ファイルの読み込みを止めました: {}（{}）",
+                shown_url(url),
+                refusal.message
+            ),
+        );
+    }
+
+    fn on_guarded(&mut self, state: &mut State, session: &str, answer: &Result<Value>) {
+        let Some(child) = self.children.get_mut(session) else {
+            return;
+        };
+        let Progress::Guarding { unconfirmed, .. } = &mut child.progress else {
+            return;
+        };
+        if answer.is_err() {
+            return self.leave_unguarded(state);
+        }
+        *unconfirmed -= 1;
+        if *unconfirmed == 0 {
+            child.progress = Progress::Guarded;
+            if !self.is_still(state) {
+                self.start_guarded_children();
+            }
+        }
+    }
+
+    fn leave_unguarded(&mut self, state: &mut State) {
+        self.children
+            .retain(|_, child| !matches!(child.progress, Progress::Guarding { .. }));
+        self.leave(
+            state,
+            "フレームのファイルアクセスを制限できないため、ページを閉じました",
+        );
+    }
+
+    fn forget_child(&mut self, session: &str) {
+        self.children.remove(session);
+        self.withheld
+            .retain(|withheld| withheld.session.as_deref() != Some(session));
+        self.arriving
+            .retain(|_, arriving| arriving.session.as_deref() != Some(session));
+        if let Some(hold) = &mut self.hold {
+            hold.children.retain(|child| child != session);
+        }
+        let inside: Vec<String> = self
+            .children
+            .iter()
+            .filter(|(_, child)| child.parent.as_deref() == Some(session))
+            .map(|(inner, _)| inner.clone())
+            .collect();
+        for inner in inside {
+            self.forget_child(&inner);
+        }
+    }
+
+    fn on_attached(&mut self, state: &mut State, from: Option<&str>, params: &Value) {
+        let info = &params["targetInfo"];
+        let (session, target) = (text_of(params, "sessionId"), text_of(info, "targetId"));
+        if session == self.session {
+            return;
+        }
+        let detach = json!({"sessionId": session});
+        if target == self.target || self.children.values().any(|known| known.target == target) {
+            return self.tell(from, "Target.detachFromTarget", detach);
+        }
+        match text_of(info, "type") {
+            "iframe" => {
+                let guards = guards();
+                let progress = Progress::Guarding {
+                    unconfirmed: guards.len(),
+                    until: Instant::now() + self.limits.answer,
+                };
+                let child = Child {
+                    parent: from.map(str::to_owned),
+                    target: target.to_owned(),
+                    progress,
+                };
+                self.children.insert(session.to_owned(), child);
+                self.expect_arrival(target, Some(session), None);
+                if state.frozen.is_none() {
+                    self.start_over();
+                }
+                for (method, params) in guards {
+                    let step = Step {
+                        job: None,
+                        then: Then::Guarded(session.to_owned()),
+                    };
+                    self.send_to(Some(session), method, params, step);
+                }
+                for (method, params) in events() {
+                    self.tell(Some(session), method, params);
+                }
+            }
+            "page" => {
+                self.tell(None, "Target.closeTarget", json!({"targetId": target}));
+                let opened = self.popup_url.take();
+                if info["subtype"].is_null() {
+                    let url = match text_of(info, "url") {
+                        "" | BLANK => opened.unwrap_or_else(|| BLANK.to_owned()),
+                        url => url.to_owned(),
+                    };
+                    state.recorder.note(
+                        Level::Warning,
+                        &format!("ポップアップを閉じました: {}", shown_url(&url)),
+                    );
+                }
+            }
+            _ => {
+                let step = Step {
+                    job: None,
+                    then: Then::Released {
+                        parent: from.map(str::to_owned),
+                        session: session.to_owned(),
+                    },
+                };
+                let goes_on = "Runtime.runIfWaitingForDebugger";
+                self.send_to(Some(session), goes_on, json!({}), step);
+            }
+        }
+    }
+}
+
+fn is_blank(url: &str) -> bool {
+    url.strip_prefix(BLANK)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
+}
+
+fn is_refused(state: &State, commit: &Value) -> bool {
+    let (frame, url) = (&commit["frame"], committed_url(commit));
+    text_of(frame, "unreachableUrl").is_empty()
+        && !is_blank(&url)
+        && policy::check(&url, state.file_root.as_deref()).is_err()
+}
+
+fn committed_url(commit: &Value) -> String {
+    let frame = &commit["frame"];
+    format!("{}{}", text_of(frame, "url"), text_of(frame, "urlFragment"))
+}
+
+fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
+    let id = state.shots.next_id();
+    let path = state.store_shot(id, "page", &picture.png)?;
+    Ok(Answer {
+        reply: Reply::Shot(Shot {
+            path,
+            width: picture.width,
+            height: picture.height,
+        }),
+        blob: picture.png,
+    })
+}
+
+fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
+    let id = state.shots.next_id();
+    let path = state.store_shot(id, "frozen", &picture.png)?;
+    let frame = FrozenFrame {
+        id,
+        url: shown_url(&state.url),
+        title: state.title.clone(),
+        viewport: state.viewport,
+        css_width: f64::from(picture.width) / css_scale,
+        css_height: f64::from(picture.height) / css_scale,
+        path,
+    };
+    state.freeze(frame, Arc::new(picture.png));
+    Ok(())
+}
+
+fn page_scale_in(metrics: &Value) -> f64 {
+    positive(&metrics["cssVisualViewport"]["scale"]).unwrap_or(1.0)
+}
+
+fn positive(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|&number| number > 0.0)
+}
+
+fn around_current(history: &Value) -> (&[Value], &[Value]) {
+    let entries = history["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    let current = history["currentIndex"].as_u64().unwrap_or_default() as usize;
+    let current = current.min(entries.len());
+    let after = entries.get(current + 1..).unwrap_or_default();
+    (&entries[..current], after)
+}
+
+fn show_frame(state: &mut State, params: &Value) {
+    let metadata = &params["metadata"];
+    let scale = positive(&metadata["pageScaleFactor"]).unwrap_or(1.0);
+    let sides = (
+        positive(&metadata["deviceWidth"]),
+        positive(&metadata["deviceHeight"]),
+    );
+    if let (Some(width), Some(height)) = sides
+        && let Ok(bytes) = STANDARD.decode(text_of(params, "data"))
+        && bytes.len() <= MAX_BLOB
+    {
+        state.show_frame(
+            ImageFormat::Jpeg,
+            width / scale,
+            height / scale,
+            Arc::new(bytes),
+        );
+    }
+}
+
+fn evaluated(answer: &Value) -> Result<Answer> {
+    if answer["exceptionDetails"].is_object() {
+        return Err(Error::new(
+            ErrorCode::EvaluationFailed,
+            shown_exception(&answer["exceptionDetails"]),
+        ));
+    }
+    let result = &answer["result"];
+    let value = match (result.get("value"), result["unserializableValue"].as_str()) {
+        (Some(value), _) => value.clone(),
+        (None, Some(text)) => json!(text),
+        (None, None) => Value::Null,
+    };
+    let bytes = value.to_string().len();
+    if bytes > MAX_EVALUATION_BYTES {
+        return Err(Error::new(
+            ErrorCode::TooLarge,
+            format!(
+                "評価は終わりましたが、結果が大きすぎます（{bytes} バイト、上限 {MAX_EVALUATION_BYTES} バイト）"
+            ),
+        ));
+    }
+    Ok(plain(Reply::Value(value)))
+}
+
+fn not_held(error: Error) -> Error {
+    let failed = "ページを固定できませんでした";
+    keeping_cause(error, ErrorCode::Unavailable, failed)
+}
+
+fn not_shown() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "要素が表示されていないため、操作できません",
+    )
+}
+
+fn refusal(then: &Then, error: Error) -> Error {
+    let (code, message) = match then {
+        Then::Evaluated => (ErrorCode::EvaluationFailed, "式を評価できませんでした"),
+        Then::Click { .. } => (
+            ErrorCode::NotFound,
+            "要素が表示されていないため、操作できません",
+        ),
+        Then::Insert { .. } => (ErrorCode::NotFound, "要素にフォーカスできません"),
+        Then::Submit => (
+            ErrorCode::Unavailable,
+            "文字を入力できませんでした。Enter は送っていません",
+        ),
+        Then::CaptureAll | Then::Captured => (ErrorCode::Unavailable, "画面を撮影できませんでした"),
+        _ => (
+            ErrorCode::Unavailable,
+            "ブラウザが操作を受け付けませんでした",
+        ),
+    };
+    keeping_cause(error, code, message)
+}
+
+#[derive(Debug)]
+struct Picture {
+    png: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+fn unreadable() -> Error {
+    unavailable("ブラウザから画像を受け取れませんでした")
+}
+
+fn picture_in(answer: &Value) -> Result<Picture> {
+    let png = STANDARD.decode(text_of(answer, "data"));
+    measured(png.map_err(|_| unreadable())?)
+}
+
+fn measured(png: Vec<u8>) -> Result<Picture> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() > MAX_BLOB {
+        return Err(Error::new(
+            ErrorCode::TooLarge,
+            format!(
+                "画像が大きすぎます（{} バイト、上限 {MAX_BLOB} バイト）",
+                png.len()
+            ),
+        ));
+    }
+    let side = |at: usize| {
+        png.get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes)
+            .filter(|&side| side > 0)
+    };
+    match (png.starts_with(SIGNATURE), side(16), side(20)) {
+        (true, Some(width), Some(height)) => Ok(Picture { png, width, height }),
+        _ => Err(unreadable()),
+    }
+}
+
+fn explained(error_text: &str) -> String {
+    let error_text = redact::clip(error_text, 128).0;
+    let meaning = match error_text.strip_prefix("net::ERR_").unwrap_or_default() {
+        "CONNECTION_REFUSED" => {
+            "サーバーに接続を拒否されました。サーバーが起動しているか確認してください"
+        }
+        "NAME_NOT_RESOLVED" => "ホスト名が見つかりません",
+        "CONNECTION_TIMED_OUT" | "TIMED_OUT" => "サーバーが時間内に応答しませんでした",
+        "INTERNET_DISCONNECTED" | "ADDRESS_UNREACHABLE" | "NETWORK_CHANGED" => {
+            "ネットワークに接続できません"
+        }
+        "CONNECTION_RESET" | "CONNECTION_CLOSED" | "EMPTY_RESPONSE" => {
+            "サーバーが応答の途中で接続を閉じました"
+        }
+        "HTTP_RESPONSE_CODE_FAILURE" => "サーバーがエラーを返しました",
+        "FILE_NOT_FOUND" => "ファイルが見つかりません",
+        "ACCESS_DENIED" => "アクセスが許可されていません",
+        "TOO_MANY_REDIRECTS" => "リダイレクトが多すぎます",
+        "UNSAFE_REDIRECT" => "許可されていないアドレスへのリダイレクトです",
+        "UNSAFE_PORT" => "ブラウザが接続を禁止しているポートです",
+        "ABORTED" => "読み込みが中止されました",
+        code if code.starts_with("CERT_") || code.starts_with("SSL_") => {
+            "安全な接続を確立できません"
+        }
+        _ => "ページを読み込めませんでした",
+    };
+    if error_text.is_empty() {
+        meaning.to_owned()
+    } else {
+        format!("{meaning}（{error_text}）")
+    }
+}
+
+fn button_name(button: Button) -> &'static str {
+    match button {
+        Button::Left => "left",
+        Button::Middle => "middle",
+        Button::Right => "right",
+    }
+}
+
+fn button_bit(button: Button) -> u32 {
+    match button {
+        Button::Left => 1,
+        Button::Right => 2,
+        Button::Middle => 4,
+    }
+}
+
+fn modifier_bits(mods: Mods) -> u32 {
+    u32::from(mods.alt)
+        | u32::from(mods.ctrl) << 1
+        | u32::from(mods.meta) << 2
+        | u32::from(mods.shift) << 3
+}
+
+fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
+    const MOUSE: &str = "Input.dispatchMouseEvent";
+    const KEY: &str = "Input.dispatchKeyEvent";
+    match event {
+        InputEvent::Move { x, y, held, mods } => vec![(
+            MOUSE,
+            json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": held.map_or("none", button_name),
+                "buttons": held.map_or(0, button_bit),
+                "modifiers": modifier_bits(*mods),
+            }),
+        )],
+        InputEvent::Press {
+            x,
+            y,
+            button,
+            count,
+            mods,
+        } => vec![(
+            MOUSE,
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": button_name(*button),
+                "buttons": button_bit(*button),
+                "clickCount": count,
+                "modifiers": modifier_bits(*mods),
+            }),
+        )],
+        InputEvent::Release {
+            x,
+            y,
+            button,
+            count,
+            mods,
+        } => vec![(
+            MOUSE,
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": button_name(*button),
+                "buttons": 0,
+                "clickCount": count,
+                "modifiers": modifier_bits(*mods),
+            }),
+        )],
+        InputEvent::Wheel { x, y, dx, dy, mods } => vec![(
+            MOUSE,
+            json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": dx,
+                "deltaY": dy,
+                "modifiers": modifier_bits(*mods),
+            }),
+        )],
+        InputEvent::Key {
+            key,
+            code,
+            key_code,
+            text,
+            command,
+            mods,
+        } => {
+            let up = json!({
+                "type": "keyUp",
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": key_code,
+                "modifiers": modifier_bits(*mods),
+            });
+            let mut down = up.clone();
+            let enters = key == "Enter" && !mods.ctrl && !mods.meta && !mods.alt;
+            match text.as_deref().or(enters.then_some("\r")) {
+                Some(text) => {
+                    down["type"] = json!("keyDown");
+                    down["text"] = json!(text);
+                }
+                None => down["type"] = json!("rawKeyDown"),
+            }
+            if let Some(command) = command {
+                down["commands"] = json!([command]);
+            }
+            vec![(KEY, down), (KEY, up)]
+        }
+        InputEvent::Insert { text } => vec![("Input.insertText", json!({"text": text}))],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::stage::*;
+    use super::super::inspect::tests::show_a_frame_of_another_process;
+    use super::*;
+    use crate::browser::{Launched, Launcher};
+    use crate::limits::MAX_ANNOTATIONS;
+    use crate::model::{CssRect, Phase, SessionView};
+    use crate::outbox::{Outbox, Outgoing};
+    use crate::session::{Origin, Session as _};
+    use crate::testkit::{Call, FakeBrowser, FakeCdp, scratch};
+    use crate::wire::MarkRequest;
+    use std::path::Path;
+
+    fn code(reply: Result<Reply>) -> ErrorCode {
+        reply.unwrap_err().code
+    }
+
+    fn open(url: &str) -> Request {
+        Request::Open {
+            url: url.into(),
+            viewport: None,
+        }
+    }
+
+    fn evaluate(expression: &str) -> Request {
+        Request::Evaluate {
+            expression: expression.into(),
+        }
+    }
+
+    fn selector(selector: &str) -> Target {
+        Target::Selector(selector.into())
+    }
+
+    fn click(target: Target, count: u32) -> Request {
+        Request::Click {
+            target,
+            button: Button::Left,
+            count,
+        }
+    }
+
+    fn frame(number: u64, scale: f64) -> Value {
+        json!({"data": STANDARD.encode([number as u8]), "sessionId": number,
+            "metadata": {"deviceWidth": 390.0, "deviceHeight": 844.0, "pageScaleFactor": scale}})
+    }
+
+    fn child(session: &str, target: &str) -> Value {
+        json!({"sessionId": session, "waitingForDebugger": true,
+            "targetInfo": {"targetId": target, "type": "iframe", "url": "http://127.0.0.1/"}})
+    }
+
+    fn with_a_file() -> (Stage, tempfile::TempDir, String) {
+        let root = scratch();
+        let path = root.path().canonicalize().unwrap();
+        std::fs::write(path.join("index.html"), "<p>page</p>").unwrap();
+        let url = format!("file://{}/index.html", path.display());
+        let stage = Stage::set(Setting {
+            file_root: Some(path),
+            ..Default::default()
+        });
+        (stage, root, url)
+    }
+
+    fn pause(stage: &Stage, session: &str, id: &str, kind: &str, url: &str) {
+        stage.emit(
+            Some(session),
+            "Fetch.requestPaused",
+            json!({"requestId": id, "resourceType": kind, "frameId": "main", "request": {"url": url}}),
+        );
+    }
+
+    fn on(session: &str, calls: &[Call]) -> Vec<String> {
+        calls
+            .iter()
+            .filter(|call| call.session.as_deref() == Some(session))
+            .map(|call| call.method.clone())
+            .collect()
+    }
+
+    #[test]
+    fn every_frame_is_acknowledged_once_and_at_once_also_without_a_widget() {
+        let stage = Stage::opened();
+        for number in 1..=3 {
+            stage.emit(PAGE, "Page.screencastFrame", frame(number, 1.0));
+        }
+        stage.wait_for_calls("Page.screencastFrameAck", 3);
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        for number in 4..=6 {
+            stage.emit(PAGE, "Page.screencastFrame", frame(number, 1.0));
+        }
+        stage.settle();
+        let acknowledged: Vec<u64> = stage
+            .browser
+            .cdp
+            .calls_of("Page.screencastFrameAck")
+            .iter()
+            .map(|call| call.params["sessionId"].as_u64().unwrap())
+            .collect();
+        assert_eq!(acknowledged, [1, 2, 3, 4, 5, 6]);
+        let frames: Vec<Vec<u8>> = std::iter::from_fn(|| outbox.next(Duration::ZERO))
+            .filter_map(|outgoing| match outgoing {
+                Outgoing::Frame(_, bytes) => Some(bytes.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 1, "one frame waits until it is taken");
+    }
+
+    #[test]
+    fn a_frame_measures_the_page_in_css_pixels() {
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        stage.emit(PAGE, "Page.screencastFrame", frame(1, 0.325));
+        let until = Instant::now() + SOON;
+        let meta = loop {
+            match outbox.next(SOON) {
+                Some(Outgoing::Frame(meta, _)) => break meta,
+                _ => assert!(Instant::now() < until),
+            }
+        };
+        assert!((meta.css_width - 1200.0).abs() < 1e-6, "{meta:?}");
+        assert!((meta.css_height - 844.0 / 0.325).abs() < 1e-6);
+        assert_eq!((meta.format, meta.frozen), (ImageFormat::Jpeg, None));
+    }
+
+    #[test]
+    fn the_screencast_runs_only_while_a_widget_watches() {
+        let stage = Stage::opened();
+        stage.ask_from_shell(Request::Status).unwrap();
+        assert!(
+            stage
+                .browser
+                .cdp
+                .calls_of("Page.startScreencast")
+                .is_empty()
+        );
+        let first = stage.host.attach(Outbox::new());
+        let second = stage.host.attach(Outbox::new());
+        let started = stage.wait_for_calls("Page.startScreencast", 1);
+        assert_eq!(started[0].params["maxWidth"], 1280);
+        assert_eq!(started[0].params["quality"], 80);
+        stage.host.detach(first);
+        stage.settle();
+        assert!(stage.browser.cdp.calls_of("Page.stopScreencast").is_empty());
+        stage.host.detach(second);
+        stage.wait_for_calls("Page.stopScreencast", 1);
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of("Page.startScreencast").len(), 1);
+    }
+
+    fn bounds(started: &Call) -> (u64, u64) {
+        let side = |name: &str| started.params[name].as_u64().unwrap();
+        (side("maxWidth"), side("maxHeight"))
+    }
+
+    const CAST_AND_SIZE: [&str; 3] = [
+        "Page.stopScreencast",
+        "Emulation.setDeviceMetricsOverride",
+        "Page.startScreencast",
+    ];
+
+    #[test]
+    fn a_cast_is_bounded_by_the_viewport_and_by_the_largest_frame() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        let started = stage.wait_for_calls("Page.startScreencast", 1);
+        assert_eq!(bounds(&started[0]), (1280, 800));
+        let largest = Viewport::custom(3840, 2160).unwrap();
+        for (viewport, bounded) in [(Viewport::MOBILE, (390, 844)), (largest, (2560, 2160))] {
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::SetViewport { viewport }).unwrap();
+            });
+            assert_eq!(methods(&calls), CAST_AND_SIZE);
+            assert_eq!(calls[1].params["width"], viewport.width);
+            assert_eq!(bounds(&calls[2]), bounded);
+        }
+    }
+
+    #[test]
+    fn no_cast_starts_before_the_browser_has_answered_every_resize() {
+        let stage = Stage::opened();
+        let first = stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let calls = stage.calls_during(|| {
+            for viewport in [Viewport::MOBILE, Viewport::TABLET] {
+                drop(stage.later(Request::SetViewport { viewport }));
+            }
+            stage.host.attach(Outbox::new());
+            stage.host.detach(first);
+        });
+        assert_eq!(methods(&calls), ["Page.stopScreencast", resizes, resizes]);
+        let calls = stage.calls_during(|| stage.browser.cdp.release(resizes));
+        assert_eq!(methods(&calls), ["Page.startScreencast"]);
+        assert_eq!(bounds(&calls[0]), (820, 1180));
+    }
+
+    #[test]
+    fn a_widget_that_attaches_during_a_resize_gets_a_cast_of_the_new_size() {
+        let stage = Stage::opened();
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let resized = stage.later(Request::SetViewport {
+            viewport: Viewport::MOBILE,
+        });
+        let calls = stage.calls_during(|| {
+            stage.host.attach(Outbox::new());
+        });
+        assert!(!methods(&calls).contains(&"Page.startScreencast"));
+        stage.browser.cdp.release(resizes);
+        wait_for(&resized).unwrap();
+        let started = stage.wait_for_calls("Page.startScreencast", 1);
+        assert_eq!(bounds(&started[0]), (390, 844));
+    }
+
+    #[test]
+    fn a_cast_goes_on_with_its_old_bounds_after_a_refused_resize() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        stage.browser.cdp.answer_once(
+            "Emulation.setDeviceMetricsOverride",
+            Err(unavailable("not supported")),
+        );
+        let calls = stage.calls_during(|| {
+            let refused = stage.ask(Request::SetViewport {
+                viewport: Viewport::MOBILE,
+            });
+            assert_eq!(code(refused), ErrorCode::Unavailable);
+        });
+        assert_eq!(methods(&calls), CAST_AND_SIZE);
+        assert_eq!(bounds(&calls[2]), (1280, 800));
+    }
+
+    #[test]
+    fn the_page_is_prepared_before_it_is_used() {
+        let stage = Stage::new();
+        let calls = stage.browser.cdp.calls();
+        let of_page = on("page", &calls);
+        for method in events()
+            .map(|(method, _)| method)
+            .into_iter()
+            .chain(["Fetch.enable", "Target.setAutoAttach"])
+        {
+            assert_eq!(
+                of_page.iter().filter(|m| *m == method).count(),
+                1,
+                "{method}"
+            );
+        }
+        let called = |method: &str| calls.iter().find(|call| call.method == method).unwrap();
+        assert_eq!(called("Target.attachToTarget").params["targetId"], "main");
+        assert_eq!(
+            called("Fetch.enable").params,
+            json!({"patterns": [
+                {"urlPattern": "file://*"},
+                {"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}
+            ]})
+        );
+        assert_eq!(
+            called("Browser.setDownloadBehavior").params["behavior"],
+            "deny"
+        );
+        let attaching: Vec<&Call> = calls
+            .iter()
+            .filter(|call| call.method == "Target.setAutoAttach")
+            .collect();
+        assert_eq!(attaching.len(), 2);
+        assert_eq!(attaching[1].session, None);
+        assert!(attaching.iter().all(|call| call.params == auto_attach()));
+        assert_eq!(stage.view().load, Load::Blank);
+    }
+
+    #[test]
+    fn without_a_file_root_no_file_is_opened_and_nothing_is_sent() {
+        let stage = Stage::new();
+        let calls = stage.calls_during(|| {
+            for url in ["file:///etc/hosts", "blob:http://h/1", "javascript:1"] {
+                assert_eq!(code(stage.ask(open(url))), ErrorCode::NavigationRefused);
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view().url, "");
+        for (id, kind) in [("document", "Document"), ("picture", "Image")] {
+            pause(&stage, "page", id, kind, "file:///etc/hosts");
+        }
+        let failed = stage.wait_for_calls("Fetch.failRequest", 2);
+        assert_eq!(failed[0].params["requestId"], "document");
+        assert_eq!(failed[1].params["requestId"], "picture");
+        assert!(
+            stage
+                .browser
+                .cdp
+                .calls_of("Fetch.continueRequest")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn with_a_file_root_a_file_inside_it_opens() {
+        let (stage, _root, url) = with_a_file();
+        assert!(matches!(stage.ask(open(&url)), Ok(Reply::Session(_))));
+        assert_eq!(
+            stage.browser.cdp.calls_of("Page.navigate")[0].params["url"],
+            url.as_str()
+        );
+        pause(&stage, "page", "1", "Document", &url);
+        let passed = stage.wait_for_calls("Fetch.continueRequest", 1);
+        assert_eq!(passed[0].params["requestId"], "1");
+        stage.commit(&url);
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of("Page.navigate").len(), 1);
+        assert_eq!(
+            code(stage.ask(open("file:///etc/hosts"))),
+            ErrorCode::NavigationRefused
+        );
+    }
+
+    #[test]
+    fn a_refused_file_request_is_failed_and_its_reason_is_shown() {
+        let (stage, _root, url) = with_a_file();
+        stage.open(&url);
+        pause(&stage, "page", "7", "Document", "file:///etc/hosts");
+        let failed = stage.wait_for_calls("Fetch.failRequest", 1);
+        assert_eq!(failed[0].session.as_deref(), PAGE);
+        assert_eq!(
+            failed[0].params,
+            json!({"requestId": "7", "errorReason": "AccessDenied"})
+        );
+        stage.emit(
+            PAGE,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "url": "chrome-error://chromewebdata/", "unreachableUrl": "file:///etc/hosts"}}),
+        );
+        let view = stage.until(|view| matches!(view.load, Load::Failed { .. }));
+        let outside = "Git ワークツリーの外のファイルは開けません";
+        assert!(matches!(&view.load, Load::Failed { reason } if reason.contains(outside)));
+        assert_eq!(view.url, url);
+        let notices = stage.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("file:///etc/hosts") && n.contains(outside))
+        );
+    }
+
+    #[test]
+    fn a_child_frame_at_any_depth_is_guarded_before_it_runs() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.emit(
+            Some("inner"),
+            "Target.attachedToTarget",
+            child("innermost", "frame-2"),
+        );
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 2);
+        let calls = stage.browser.cdp.calls();
+        for session in ["inner", "innermost"] {
+            let methods = on(session, &calls);
+            assert_eq!(methods.last().unwrap(), "Runtime.runIfWaitingForDebugger");
+            for method in events()
+                .map(|(method, _)| method)
+                .into_iter()
+                .chain(["Fetch.enable", "Target.setAutoAttach"])
+            {
+                assert!(methods.iter().any(|m| m == method), "{session} {method}");
+            }
+        }
+        pause(&stage, "innermost", "9", "Image", "file:///etc/hosts");
+        let failed = stage.wait_for_calls("Fetch.failRequest", 1);
+        assert_eq!(failed[0].session.as_deref(), Some("innermost"));
+        assert!(
+            stage
+                .browser
+                .cdp
+                .calls_of("Target.detachFromTarget")
+                .is_empty()
+        );
+    }
+
+    const GUARDS: [&str; 2] = ["Fetch.enable", "Target.setAutoAttach"];
+
+    fn resumed(stage: &Stage) -> Vec<String> {
+        stage
+            .browser
+            .cdp
+            .calls_of("Runtime.runIfWaitingForDebugger")
+            .into_iter()
+            .filter_map(|call| call.session)
+            .collect()
+    }
+
+    fn blanked(stage: &Stage) -> usize {
+        let navigations = stage.browser.cdp.calls_of("Page.navigate");
+        navigations
+            .iter()
+            .filter(|call| call.params["url"] == BLANK)
+            .count()
+    }
+
+    #[test]
+    fn a_child_frame_waits_until_both_its_guards_are_confirmed() {
+        for late in GUARDS {
+            let stage = Stage::opened();
+            stage.browser.cdp.hold(late);
+            stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+            stage.wait_for_calls("Log.enable", 2);
+            stage.settle();
+            assert_eq!(resumed(&stage), [""; 0], "{late}");
+            stage.browser.cdp.release(late);
+            stage.settle();
+            assert_eq!(resumed(&stage), ["inner"], "{late}");
+        }
+    }
+
+    #[test]
+    fn a_child_frame_that_cannot_be_guarded_ends_the_page_and_never_runs() {
+        for refused in GUARDS {
+            let stage = Stage::opened();
+            stage
+                .browser
+                .cdp
+                .answer(refused, Err(unavailable("not supported")));
+            stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+            stage.wait_for_calls("Page.navigate", 2);
+            stage.settle();
+            assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]), "{refused}");
+            assert!(matches!(stage.view().load, Load::Failed { .. }));
+        }
+    }
+
+    #[test]
+    fn a_child_frame_whose_guard_is_not_confirmed_in_time_never_runs() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.hold("Fetch.enable");
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.browser.cdp.release("Fetch.enable");
+        stage.settle();
+        assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]));
+        assert!(matches!(stage.view().load, Load::Failed { .. }));
+    }
+
+    #[test]
+    fn a_late_guard_of_a_frame_that_is_gone_resumes_no_other() {
+        let stage = Stage::opened();
+        let gone = |session: &str| {
+            let params = json!({"sessionId": session});
+            stage.emit(PAGE, "Target.detachedFromTarget", params);
+        };
+        stage.emit(PAGE, "Target.attachedToTarget", child("outer", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.browser.cdp.hold("Fetch.enable");
+        for (parent, session, target) in [("page", "a", "frame-2"), ("outer", "b", "frame-3")] {
+            stage.emit(
+                Some(parent),
+                "Target.attachedToTarget",
+                child(session, target),
+            );
+        }
+        stage.wait_for_calls("Fetch.enable", 4);
+        gone("a");
+        gone("outer");
+        stage.settle();
+        stage.browser.cdp.release("Fetch.enable");
+        stage.browser.cdp.hold("Fetch.enable");
+        for session in ["c", "d"] {
+            let target = format!("frame-{}", if session == "c" { 2 } else { 3 });
+            stage.emit(PAGE, "Target.attachedToTarget", child(session, &target));
+        }
+        stage.wait_for_calls("Fetch.enable", 6);
+        stage.settle();
+        assert_eq!(resumed(&stage), ["outer"]);
+        stage.browser.cdp.release("Fetch.enable");
+        stage.settle();
+        assert_eq!(resumed(&stage), ["outer", "c", "d"]);
+        assert_eq!(blanked(&stage), 0);
+    }
+
+    struct WithoutGuards(FakeCdp);
+
+    impl Cdp for WithoutGuards {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            if GUARDS.contains(&method) {
+                return Err(unavailable("not sent"));
+            }
+            self.0.send(session, method, params)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.0.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            self.0.next(wait)
+        }
+    }
+
+    struct LaunchedWithoutGuards(FakeBrowser);
+
+    impl Launcher for LaunchedWithoutGuards {
+        fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(WithoutGuards(self.0.cdp.clone())),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_child_frame_whose_guard_cannot_be_sent_never_runs() {
+        let browser = FakeBrowser::default();
+        show_a_page(&browser);
+        let launcher = LaunchedWithoutGuards(browser.clone());
+        let stage = Stage::raise_with(Box::new(launcher), browser, Setting::default());
+        stage.open(HOME);
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.settle();
+        assert_eq!((blanked(&stage), resumed(&stage)), (1, vec![]));
+    }
+
+    #[test]
+    fn the_page_reported_again_is_detached_and_not_closed() {
+        let stage = Stage::opened();
+        let again = |session: &str| {
+            json!({"sessionId": session, "waitingForDebugger": false,
+                "targetInfo": {"targetId": "main", "type": "page", "url": HOME}})
+        };
+        let calls = stage.calls_during(|| {
+            stage.emit(None, "Target.attachedToTarget", again("page"));
+            stage.emit(None, "Target.attachedToTarget", again("second"));
+            stage.settle();
+        });
+        assert_eq!(methods(&calls), ["Target.detachFromTarget"]);
+        assert_eq!(calls[0].params["sessionId"], "second");
+        stage.emit(
+            None,
+            "Target.detachedFromTarget",
+            json!({"sessionId": "second"}),
+        );
+        stage.settle();
+        assert_eq!(stage.view().phase, Phase::Ready);
+    }
+
+    #[test]
+    fn a_child_frame_that_comes_back_is_guarded_again() {
+        let stage = Stage::opened();
+        let attach = |session: &str| {
+            stage.calls_during(|| {
+                stage.emit(PAGE, "Target.attachedToTarget", child(session, "frame-1"));
+                stage.settle();
+            })
+        };
+        let first = on("a", &attach("a"));
+        stage.emit(PAGE, "Target.detachedFromTarget", json!({"sessionId": "a"}));
+        let second = on("b", &attach("b"));
+        assert_eq!(first, second);
+        assert_eq!(second.last().unwrap(), "Runtime.runIfWaitingForDebugger");
+    }
+
+    #[test]
+    fn a_popup_is_closed_and_listed_and_a_worker_is_released() {
+        let stage = Stage::opened();
+        let calls = stage.calls_during(|| {
+            stage.emit(
+                PAGE,
+                "Page.windowOpen",
+                json!({"url": "http://localhost:3000/help?token=s3cret"}),
+            );
+            stage.emit(
+                None,
+                "Target.attachedToTarget",
+                json!({"sessionId": "p", "waitingForDebugger": true,
+                    "targetInfo": {"targetId": "popup", "type": "page", "url": ""}}),
+            );
+            stage.emit(
+                None,
+                "Target.attachedToTarget",
+                json!({"sessionId": "w", "waitingForDebugger": true,
+                    "targetInfo": {"targetId": "worker", "type": "service_worker", "url": "x"}}),
+            );
+            stage.settle();
+        });
+        assert_eq!(
+            methods(&calls),
+            [
+                "Target.closeTarget",
+                "Runtime.runIfWaitingForDebugger",
+                "Target.detachFromTarget"
+            ]
+        );
+        assert_eq!(calls[0].params["targetId"], "popup");
+        let notices = stage.notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("http://localhost:3000/help"));
+        assert!(!notices[0].contains("s3cret"));
+    }
+
+    #[test]
+    fn a_worker_is_detached_only_once_it_has_been_resumed() {
+        for resumed in [Ok(json!({})), Err(unavailable("gone"))] {
+            let stage = Stage::opened();
+            let resuming = "Runtime.runIfWaitingForDebugger";
+            stage.browser.cdp.hold(resuming);
+            stage.browser.cdp.answer(resuming, resumed);
+            let worker = json!({"targetId": "worker", "type": "service_worker", "url": "x"});
+            for (parent, session) in [(PAGE, "of the page"), (None, "of the browser")] {
+                stage.emit(
+                    parent,
+                    "Target.attachedToTarget",
+                    json!({"sessionId": session, "waitingForDebugger": true, "targetInfo": worker}),
+                );
+            }
+            stage.wait_for_calls(resuming, 2);
+            stage.settle();
+            assert_eq!(stage.browser.cdp.calls_of("Target.detachFromTarget"), []);
+            stage.browser.cdp.release(resuming);
+            let detached = stage.wait_for_calls("Target.detachFromTarget", 2);
+            let detached: Vec<(Option<&str>, &str)> = detached
+                .iter()
+                .map(|call| {
+                    let session = text_of(&call.params, "sessionId");
+                    (call.session.as_deref(), session)
+                })
+                .collect();
+            assert_eq!(detached, [(PAGE, "of the page"), (None, "of the browser")]);
+        }
+    }
+
+    #[test]
+    fn a_page_that_moves_to_a_blob_is_returned_to_blank_once() {
+        let stage = Stage::opened();
+        stage.browser.cdp.answer(
+            "Page.getNavigationHistory",
+            Ok(json!({"currentIndex": 2, "entries": [
+                {"id": 1, "url": HOME, "title": "Home"},
+                {"id": 2, "url": "blob:http://localhost:3000/1", "title": ""},
+                {"id": 3, "url": BLANK, "title": ""}]})),
+        );
+        let calls = stage.calls_during(|| {
+            stage.commit("blob:http://localhost:3000/1");
+            for method in ["Page.frameStartedLoading", "Page.frameStoppedLoading"] {
+                stage.emit(PAGE, method, json!({"frameId": "main"}));
+            }
+            stage.commit(BLANK);
+            stage.emit(PAGE, "Page.loadEventFired", json!({}));
+            stage.settle();
+        });
+        let returned: Vec<&Call> = calls
+            .iter()
+            .filter(|c| c.method == "Page.navigate")
+            .collect();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].params["url"], BLANK);
+        let view = stage.view();
+        assert!(matches!(&view.load, Load::Failed { reason } if reason.contains("blob:")));
+        assert_eq!(view.url, HOME);
+        assert!(view.can_go_back);
+        assert!(
+            stage
+                .notices()
+                .iter()
+                .any(|notice| notice.contains("blob:"))
+        );
+
+        stage
+            .ask(Request::History {
+                step: HistoryStep::Back,
+            })
+            .unwrap();
+        let back = stage.browser.cdp.calls_of("Page.navigateToHistoryEntry");
+        assert_eq!(back[0].params["entryId"], 1);
+    }
+
+    #[test]
+    fn a_blank_page_and_a_failed_load_stay_where_they_are() {
+        let stage = Stage::opened();
+        let unreachable = "http://localhost:1/";
+        let calls = stage.calls_during(|| {
+            stage.commit(BLANK);
+            stage.emit(
+                PAGE,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "main", "url": "chrome-error://chromewebdata/", "unreachableUrl": unreachable}}),
+            );
+            stage.settle();
+        });
+        assert!(!methods(&calls).contains(&"Page.navigate"));
+        let view = stage.view();
+        assert_eq!(view.url, unreachable);
+        assert!(matches!(view.load, Load::Failed { .. }));
+    }
+
+    #[test]
+    fn what_a_child_frame_shows_causes_no_call() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        let before = stage.view();
+        let calls = stage.calls_during(|| {
+            for url in ["data:text/html,x", "blob:http://h/1", BLANK, "about:srcdoc"] {
+                for session in ["page", "inner"] {
+                    stage.emit(
+                        Some(session),
+                        "Page.frameNavigated",
+                        json!({"frame": {"id": "child", "parentId": "main", "url": url}}),
+                    );
+                }
+            }
+            stage.settle();
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view(), before);
+    }
+
+    #[test]
+    fn back_and_forward_skip_what_may_not_be_opened() {
+        let stage = Stage::opened();
+        let entry = |id: u64, url: &str| json!({"id": id, "url": url, "title": format!("T{id}")});
+        let entries = [
+            entry(1, HOME),
+            entry(2, "blob:http://localhost:3000/1"),
+            entry(3, HOME),
+            entry(4, "data:text/html,x"),
+        ];
+        stage.browser.cdp.answer(
+            "Page.getNavigationHistory",
+            Ok(json!({"currentIndex": 2, "entries": entries})),
+        );
+        stage.commit(HOME);
+        let view = stage.until(|view| view.title == "T3");
+        assert!(view.can_go_back && !view.can_go_forward);
+        let step = |step| stage.ask(Request::History { step });
+        assert_eq!(step(HistoryStep::Back), Ok(Reply::Done));
+        let went = stage.browser.cdp.calls_of("Page.navigateToHistoryEntry");
+        assert_eq!(went[0].params["entryId"], 1);
+        assert_eq!(code(step(HistoryStep::Forward)), ErrorCode::NotFound);
+        step(HistoryStep::Reload).unwrap();
+        step(HistoryStep::Stop).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of("Page.reload").len(), 1);
+        assert_eq!(stage.browser.cdp.calls_of("Page.stopLoading").len(), 1);
+    }
+
+    #[test]
+    fn reloading_a_page_that_was_left_opens_the_last_address() {
+        let stage = Stage::opened();
+        stage.commit("blob:http://localhost:3000/1");
+        stage.wait_for_calls("Page.navigate", 2);
+        let step = HistoryStep::Reload;
+        stage.ask(Request::History { step }).unwrap();
+        let navigations = stage.wait_for_calls("Page.navigate", 3);
+        assert_eq!(navigations[2].params["url"], HOME);
+        assert!(stage.browser.cdp.calls_of("Page.reload").is_empty());
+    }
+
+    #[test]
+    fn a_crashed_page_is_a_crash_with_its_reason() {
+        for (session, method, params) in [
+            (None, "Target.targetCrashed", json!({"targetId": "main"})),
+            (PAGE, "Inspector.targetCrashed", json!({})),
+        ] {
+            let stage = Stage::opened();
+            stage.emit(None, "Target.targetCrashed", json!({"targetId": "other"}));
+            stage.settle();
+            assert_eq!(stage.view().phase, Phase::Ready);
+            stage.emit(session, method, params);
+            let view = stage.until(|view| view.phase != Phase::Ready);
+            let reason = "ページがクラッシュしました".to_owned();
+            assert_eq!(view.phase, Phase::Crashed { reason });
+        }
+    }
+
+    #[test]
+    fn a_failed_load_gives_its_cause_and_keeps_the_address() {
+        let stage = Stage::new();
+        stage.browser.cdp.answer(
+            "Page.navigate",
+            Ok(json!({"frameId": "main", "loaderId": "l", "errorText": "net::ERR_CONNECTION_REFUSED"})),
+        );
+        let error = stage.ask(open("localhost:3000")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        assert!(error.message.contains("net::ERR_CONNECTION_REFUSED"));
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let view = stage.view();
+        assert_eq!(
+            view.load,
+            Load::Failed {
+                reason: error.message
+            }
+        );
+        assert_eq!(view.url, "http://localhost:3000");
+    }
+
+    #[test]
+    fn a_link_that_fails_shows_the_cause_the_network_gave() {
+        let stage = Stage::opened();
+        stage.emit(
+            PAGE,
+            "Network.requestWillBeSent",
+            json!({"requestId": "n", "frameId": "main", "type": "Document", "request": {"url": "http://localhost:1/"}}),
+        );
+        stage.emit(PAGE, "Page.frameStartedLoading", json!({"frameId": "main"}));
+        stage.emit(
+            PAGE,
+            "Network.loadingFailed",
+            json!({"requestId": "n", "errorText": "net::ERR_NAME_NOT_RESOLVED"}),
+        );
+        stage.emit(
+            PAGE,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "url": "chrome-error://chromewebdata/", "unreachableUrl": "http://localhost:1/"}}),
+        );
+        let view = stage.until(|view| matches!(view.load, Load::Failed { .. }));
+        assert!(
+            matches!(view.load, Load::Failed { reason } if reason.contains("NAME_NOT_RESOLVED"))
+        );
+    }
+
+    #[test]
+    fn a_load_ends_only_after_its_own_commit() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        let answered = stage.later(open("http://localhost:3000/slow"));
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        assert_eq!(stage.view().load, Load::Loading);
+        stage.browser.cdp.release("Page.navigate");
+        wait_for(&answered).unwrap();
+        stage.commit("http://localhost:3000/slow");
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.until(|view| view.load == Load::Loaded);
+
+        stage
+            .browser
+            .cdp
+            .answer("Page.navigate", Ok(json!({"frameId": "main"})));
+        stage.ask(open("http://localhost:3000/slow#part")).unwrap();
+        stage.until(|view| view.load == Load::Loaded);
+    }
+
+    #[test]
+    fn the_late_commit_of_a_replaced_address_does_not_touch_the_new_one() {
+        let stage = Stage::new();
+        stage.browser.cdp.answer_once(
+            "Page.navigate",
+            Ok(json!({"loaderId": "old", "errorText": "net::ERR_HTTP_RESPONSE_CODE_FAILURE"})),
+        );
+        stage.ask(open("http://localhost:3000/404")).unwrap_err();
+        stage.ask(open(HOME)).unwrap();
+        stage.emit(
+            PAGE,
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "loaderId": "old", "url": "chrome-error://chromewebdata/",
+                "unreachableUrl": "http://localhost:3000/404"}}),
+        );
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let view = stage.view();
+        assert_eq!((view.url.as_str(), &view.load), (HOME, &Load::Loading));
+        stage.commit(HOME);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.until(|view| view.load == Load::Loaded);
+    }
+
+    #[test]
+    fn an_older_page_that_loads_first_does_not_finish_a_newer_open() {
+        let (first, second) = (
+            "http://localhost:3000/first",
+            "http://localhost:3000/second",
+        );
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        let older = stage.later(open(first));
+        let newer = stage.later(open(second));
+        stage.wait_for_calls("Page.navigate", 3);
+        stage.commit(first);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let is_loading = |view: &SessionView| view.url == second && view.load == Load::Loading;
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.browser.cdp.release("Page.navigate");
+        assert_eq!(wait_for(&older).unwrap_err().code, ErrorCode::Conflict);
+        let Reply::Session(replied) = wait_for(&newer).unwrap().reply else {
+            panic!("no session")
+        };
+        assert!(is_loading(&replied), "{replied:?}");
+        stage.settle();
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.commit(second);
+        stage.settle();
+        assert!(is_loading(&stage.view()), "{:?}", stage.view());
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        assert_eq!(stage.until(|view| view.load == Load::Loaded).url, second);
+    }
+
+    struct Bench {
+        page: Page,
+        state: State,
+        cdp: FakeCdp,
+        histories_answered: usize,
+        shown: &'static str,
+    }
+
+    const FIRST: &str = "http://localhost:3000/first";
+    const SECOND: &str = "http://localhost:3000/second";
+    const THIRD: &str = "http://localhost:3000/third";
+    const BLOB: &str = "blob:http://localhost:3000/1";
+
+    impl Bench {
+        fn new() -> Self {
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            for method in ["Page.navigate", "Page.getNavigationHistory"] {
+                browser.cdp.hold(method);
+            }
+            let cdp = Box::new(browser.cdp.clone());
+            let Ok(page) = Page::attach(cdp, Viewport::DESKTOP, Limits::default()) else {
+                panic!("the page is not attached")
+            };
+            Self {
+                page,
+                state: state_of("/repo"),
+                cdp: browser.cdp,
+                histories_answered: 0,
+                shown: BLANK,
+            }
+        }
+
+        fn open(&mut self, url: &str) -> mpsc::Receiver<Result<Answer>> {
+            let (answer, answered) = mpsc::channel();
+            self.page
+                .open(&mut self.state, url.to_owned(), None, Some(answer));
+            answered
+        }
+
+        fn navigated(&mut self, number: usize, answer: Value) {
+            let call = &self.cdp.calls_of("Page.navigate")[number];
+            self.page.on_answer(&mut self.state, call.id, Ok(answer));
+        }
+
+        fn answered(&mut self, answer: Value) {
+            let newest = self.page.navigation.request;
+            let asked = |step: &Step| matches!(step.then, Then::Navigated(n) if n == newest);
+            let steps = &self.page.steps;
+            let (&id, _) = steps.iter().find(|(_, step)| asked(step)).unwrap();
+            self.page.on_answer(&mut self.state, id, Ok(answer));
+        }
+
+        fn emit(&mut self, method: &str, params: Value) {
+            let event = CdpEvent {
+                session: PAGE.map(str::to_owned),
+                method: method.to_owned(),
+                params,
+            };
+            assert_eq!(self.page.on_event(&mut self.state, &event), None);
+        }
+
+        fn commit(&mut self, url: &'static str) {
+            self.shown = url;
+            self.emit(
+                "Page.frameNavigated",
+                json!({"frame": {"id": "main", "loaderId": loader_of(url), "url": url}}),
+            );
+        }
+
+        fn load(&mut self) {
+            self.emit("Page.loadEventFired", json!({}));
+        }
+
+        fn begin_loading(&mut self) {
+            self.emit("Page.frameStartedLoading", json!({"frameId": "main"}));
+        }
+
+        fn stop_loading(&mut self) {
+            self.emit("Page.frameStoppedLoading", json!({"frameId": "main"}));
+        }
+
+        fn move_within(&mut self, url: &str) {
+            self.emit(
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "main", "url": url}),
+            );
+        }
+
+        fn answer_a_history(&mut self) -> bool {
+            let asked = self.cdp.calls_of("Page.getNavigationHistory");
+            let Some(call) = asked.get(self.histories_answered) else {
+                return false;
+            };
+            self.histories_answered += 1;
+            let entry = json!({"id": 1, "url": self.shown, "title": self.shown});
+            let history = json!({"currentIndex": 0, "entries": [entry]});
+            self.page.on_answer(&mut self.state, call.id, Ok(history));
+            true
+        }
+
+        fn settle(&mut self) {
+            while self.answer_a_history() {}
+        }
+
+        fn shows(&self) -> (&str, &Load) {
+            (&self.state.url, &self.state.load)
+        }
+
+        fn left_for_blank(&self) -> usize {
+            let mut calls = self.cdp.calls_of("Page.navigate");
+            calls.retain(|call| call.params["url"] == BLANK);
+            calls.len()
+        }
+    }
+
+    fn orders(left: &mut [usize], order: &mut Vec<usize>, look: &mut impl FnMut(&[usize])) {
+        if left.iter().all(|&count| count == 0) {
+            return look(order);
+        }
+        for track in 0..left.len() {
+            if left[track] > 0 {
+                left[track] -= 1;
+                order.push(track);
+                orders(left, order, look);
+                order.pop();
+                left[track] += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn in_every_order_only_its_own_page_finishes_an_open() {
+        let aborted = json!({"loaderId": loader_of(FIRST), "errorText": "net::ERR_ABORTED"});
+        let committed = json!({"loaderId": loader_of(FIRST)});
+        let mut tried = 0;
+        orders(&mut [1, 1, 4, 3], &mut Vec::new(), &mut |order| {
+            for first_answer in [&aborted, &committed] {
+                tried += 1;
+                let mut bench = Bench::new();
+                let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+                let mut happened = 0;
+                for &track in order {
+                    match (track, happened) {
+                        (0, _) => bench.navigated(0, first_answer.clone()),
+                        (1, _) => bench.navigated(1, json!({"loaderId": loader_of(SECOND)})),
+                        (2, 0) => bench.commit(FIRST),
+                        (2, 2) => bench.commit(SECOND),
+                        (2, _) => bench.load(),
+                        _ => {
+                            bench.answer_a_history();
+                        }
+                    }
+                    happened += usize::from(track == 2);
+                    let (url, load) = bench.shows();
+                    assert_eq!(url, SECOND, "{order:?}");
+                    assert!(happened == 4 || *load == Load::Loading, "{order:?}");
+                    if let Ok(replied) = newer.try_recv() {
+                        let Reply::Session(view) = replied.unwrap().reply else {
+                            panic!("no session")
+                        };
+                        assert_eq!(view.url, SECOND, "{order:?}");
+                        assert!(happened == 4 || view.load == Load::Loading, "{order:?}");
+                    }
+                }
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded), "{order:?}");
+                assert_eq!(bench.state.title, SECOND, "{order:?}");
+                let replied = older.try_recv().unwrap();
+                assert_eq!(replied.unwrap_err().code, ErrorCode::Conflict);
+            }
+        });
+        assert_eq!(tried, 2 * 2520);
+    }
+
+    #[test]
+    fn in_every_order_an_older_page_that_commits_last_is_never_the_page_opened() {
+        enum Event {
+            Commit(&'static str),
+            Load,
+        }
+        use Event::{Commit, Load as Loaded};
+        let mut tried = 0;
+        for events in [
+            vec![Commit(SECOND), Commit(FIRST), Loaded],
+            vec![Commit(SECOND), Loaded, Commit(FIRST), Loaded],
+            vec![Commit(FIRST), Commit(SECOND), Commit(FIRST), Loaded],
+        ] {
+            orders(
+                &mut [1, 1, events.len(), 3],
+                &mut Vec::new(),
+                &mut |order| {
+                    tried += 1;
+                    let mut bench = Bench::new();
+                    let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+                    let mut left = events.iter();
+                    let mut is_second_there = false;
+                    for &track in order {
+                        match track {
+                            0 | 1 => {
+                                let loader = loader_of([FIRST, SECOND][track]);
+                                bench.navigated(track, json!({"loaderId": loader}));
+                            }
+                            2 => match left.next() {
+                                Some(Commit(url)) => {
+                                    is_second_there = *url == SECOND;
+                                    bench.commit(url);
+                                }
+                                _ => bench.load(),
+                            },
+                            _ => {
+                                bench.answer_a_history();
+                            }
+                        }
+                        let (url, load) = bench.shows();
+                        assert_eq!(url, SECOND, "{order:?}");
+                        assert!(is_second_there || *load != Load::Loaded, "{order:?}");
+                        assert_ne!(bench.state.title, FIRST, "{order:?}");
+                        match newer.try_recv() {
+                            Ok(Ok(replied)) => {
+                                let Reply::Session(view) = replied.reply else {
+                                    panic!("no session")
+                                };
+                                assert_eq!(view.url, SECOND, "{order:?}");
+                                assert!(is_second_there || view.load == Load::Loading);
+                            }
+                            Ok(Err(error)) => assert_eq!(error.code, ErrorCode::LoadFailed),
+                            Err(_) => {}
+                        }
+                    }
+                    bench.settle();
+                    assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+                    let replied = older.try_recv().unwrap();
+                    assert_eq!(replied.unwrap_err().code, ErrorCode::Conflict);
+
+                    bench.commit(THIRD);
+                    bench.load();
+                    bench.settle();
+                    assert_eq!(bench.shows(), (THIRD, &Load::Loaded), "{order:?}");
+                },
+            );
+        }
+        assert_eq!(tried, 1_120 + 2_520 + 2_520);
+    }
+
+    #[test]
+    fn a_newer_open_answered_after_an_older_page_took_its_place_is_told_so() {
+        let mut bench = Bench::new();
+        let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+        assert!(older.try_recv().unwrap().is_err());
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(SECOND);
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.navigated(1, json!({"loaderId": loader_of(SECOND)}));
+        let error = newer.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        bench.settle();
+        let reason = error.message;
+        assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
+    }
+
+    #[test]
+    fn however_many_opens_were_replaced_no_older_page_is_ever_the_one_opened() {
+        for replaced in [1, 1_025, MAX_LOADERS - 1] {
+            for (late, is_page_shown_between) in [
+                (0, false),
+                (0, true),
+                (replaced / 2, true),
+                (replaced - 1, true),
+            ] {
+                let mut bench = Bench::new();
+                let old = "http://localhost:3000/old";
+                for number in 0..replaced {
+                    drop(bench.open(old));
+                    bench.answered(json!({"loaderId": format!("old {number}")}));
+                }
+                if is_page_shown_between {
+                    drop(bench.open(FIRST));
+                    bench.commit(FIRST);
+                    bench.load();
+                    bench.answered(json!({"loaderId": loader_of(FIRST)}));
+                    bench.settle();
+                    assert_eq!(bench.shows(), (FIRST, &Load::Loaded), "{replaced}");
+                }
+                let newest = bench.open(SECOND);
+                bench.commit(SECOND);
+                bench.load();
+                let frame = json!({"id": "main", "loaderId": format!("old {late}"), "url": old});
+                bench.emit("Page.frameNavigated", json!({"frame": frame}));
+                bench.load();
+                bench.answered(json!({"loaderId": loader_of(SECOND)}));
+                let error = newest.try_recv().unwrap().unwrap_err();
+                assert_eq!(error.code, ErrorCode::LoadFailed, "{replaced}");
+                bench.settle();
+                assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+
+                bench.commit(THIRD);
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (THIRD, &Load::Loaded), "{replaced}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_is_refused_before_a_page_that_may_still_arrive_is_forgotten() {
+        let mut bench = Bench::new();
+        for number in 0..=MAX_LOADERS {
+            drop(bench.open(FIRST));
+            bench.answered(json!({"loaderId": format!("old {number}")}));
+        }
+        let before = (bench.state.url.clone(), bench.state.load.clone());
+        let sent = bench.cdp.calls().len();
+        let refused = bench.open(SECOND).try_recv().unwrap().unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unavailable);
+        assert_eq!(bench.cdp.calls().len(), sent);
+        assert_eq!((bench.state.url.clone(), bench.state.load.clone()), before);
+
+        bench.commit(BLOB);
+        assert_eq!(
+            bench.left_for_blank(),
+            1,
+            "a refused page is left all the same"
+        );
+    }
+
+    #[test]
+    fn an_open_that_the_browser_has_given_up_leaves_nothing_to_remember() {
+        let mut bench = Bench::new();
+        for number in 0..=MAX_LOADERS {
+            drop(bench.open(FIRST));
+            let given_up = json!({"loaderId": format!("old {number}"), "errorText": ABORTED});
+            bench.answered(given_up);
+        }
+        let newest = bench.open(SECOND);
+        bench.answered(json!({"loaderId": loader_of(SECOND)}));
+        assert!(newest.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_page_that_moved_to_a_blob_is_left_while_an_older_open_is_unanswered() {
+        for moves_before_the_newer_answer in [false, true] {
+            for is_loaded_before in [false, true] {
+                let mut bench = Bench::new();
+                drop((bench.open(FIRST), bench.open(SECOND)));
+                let second = json!({"loaderId": loader_of(SECOND)});
+                if !moves_before_the_newer_answer {
+                    bench.navigated(1, second.clone());
+                }
+                bench.commit(SECOND);
+                if is_loaded_before {
+                    bench.load();
+                    bench.settle();
+                }
+                bench.commit(BLOB);
+                let is_left = |bench: &Bench| {
+                    let notices = bench.state.recorder.console(&Default::default());
+                    assert_eq!(notices.len(), 1);
+                    assert!(notices[0].text.contains("blob:"), "{}", notices[0].text);
+                    assert_eq!(bench.left_for_blank(), 1);
+                    let (url, load) = bench.shows();
+                    assert_eq!(url, SECOND);
+                    assert!(matches!(load, Load::Failed { reason } if reason.contains("blob:")));
+                };
+                is_left(&bench);
+                bench.load();
+                bench.settle();
+                if moves_before_the_newer_answer {
+                    bench.navigated(1, second);
+                }
+                is_left(&bench);
+                bench.navigated(2, json!({"loaderId": loader_of(BLANK)}));
+                bench.commit(BLANK);
+                bench.load();
+                bench.settle();
+                is_left(&bench);
+                bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+                bench.settle();
+                is_left(&bench);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_moves_to_a_blob_is_left_before_its_own_open_is_answered() {
+        for committed in [[FIRST, SECOND, BLOB].as_slice(), &[FIRST, BLOB], &[BLOB]] {
+            for is_answered_before_blank in [true, false] {
+                let mut bench = Bench::new();
+                let opened = bench.open(FIRST);
+                for url in committed {
+                    bench.commit(url);
+                    bench.load();
+                }
+                assert_eq!(bench.left_for_blank(), 1);
+                let error = opened.try_recv().unwrap().unwrap_err();
+                assert_eq!(error.code, ErrorCode::LoadFailed);
+                assert!(error.message.contains("blob:"), "{}", error.message);
+                let answer = json!({"loaderId": loader_of(FIRST)});
+                if is_answered_before_blank {
+                    bench.navigated(0, answer.clone());
+                }
+                bench.navigated(1, json!({"loaderId": loader_of(BLANK)}));
+                bench.commit(BLANK);
+                bench.load();
+                bench.settle();
+                if !is_answered_before_blank {
+                    bench.navigated(0, answer);
+                }
+                bench.settle();
+                assert_eq!(bench.left_for_blank(), 1);
+                let notices = bench.state.recorder.console(&Default::default());
+                assert_eq!(notices.len(), 1);
+                assert!(
+                    matches!(bench.shows(), (FIRST, Load::Failed { reason }) if reason.contains("blob:"))
+                );
+
+                drop(bench.open(SECOND));
+                bench.navigated(2, json!({"loaderId": loader_of(SECOND)}));
+                bench.commit(SECOND);
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+                drop(bench.open(THIRD));
+                bench.navigated(3, json!({"errorText": "net::ERR_ABORTED"}));
+                assert_eq!(bench.left_for_blank(), 1);
+                assert!(
+                    matches!(bench.shows(), (THIRD, Load::Failed { reason }) if reason.contains("ERR_ABORTED"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_page_with_a_refused_address_is_left_also_when_it_commits_last() {
+        let mut bench = Bench::new();
+        drop((bench.open(FIRST), bench.open(SECOND)));
+        for (number, url) in [FIRST, SECOND].into_iter().enumerate() {
+            bench.navigated(number, json!({"loaderId": loader_of(url)}));
+        }
+        bench.commit(SECOND);
+        assert_eq!(bench.left_for_blank(), 0);
+        bench.emit(
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "loaderId": loader_of(FIRST), "url": BLOB}}),
+        );
+        assert_eq!(bench.left_for_blank(), 1);
+        assert!(
+            matches!(bench.shows(), (SECOND, Load::Failed { reason }) if reason.contains("blob:"))
+        );
+    }
+
+    #[test]
+    fn a_page_that_moves_on_is_shown_once_every_older_open_is_answered() {
+        for is_loaded_before in [true, false] {
+            let mut bench = Bench::new();
+            drop((bench.open(FIRST), bench.open(SECOND)));
+            bench.navigated(1, json!({"loaderId": loader_of(SECOND)}));
+            bench.commit(SECOND);
+            if is_loaded_before {
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+            }
+            bench.commit(THIRD);
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+            bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+            bench.settle();
+            assert_eq!(bench.shows(), (THIRD, &Load::Loaded));
+            assert_eq!(bench.state.title, THIRD);
+        }
+    }
+
+    #[test]
+    fn only_a_history_asked_after_the_load_of_the_page_shown_ends_its_load() {
+        let loading_first = |bench: &Bench| bench.shows() == (FIRST, &Load::Loading);
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(FIRST);
+        bench.load();
+        assert!(bench.answer_a_history());
+        assert!(loading_first(&bench), "asked before the load");
+
+        bench.emit("Page.frameStartedLoading", json!({"frameId": "main"}));
+        assert!(bench.answer_a_history());
+        assert!(loading_first(&bench), "asked before the page began again");
+        bench.emit("Page.frameStoppedLoading", json!({"frameId": "main"}));
+        bench.commit(SECOND);
+        assert!(bench.answer_a_history());
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+    }
+
+    #[test]
+    fn a_page_that_moves_on_before_its_open_is_answered_is_shown() {
+        let mut bench = Bench::new();
+        let opened = bench.open(FIRST);
+        bench.commit(FIRST);
+        bench.load();
+        bench.commit(SECOND);
+        bench.settle();
+        assert_eq!(bench.shows(), (FIRST, &Load::Loading));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        assert!(opened.try_recv().unwrap().is_ok());
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loaded));
+    }
+
+    #[test]
+    fn an_open_within_the_page_ends_with_the_load_of_that_page() {
+        let part = "http://localhost:3000/first#part";
+        for is_loaded_before in [true, false] {
+            let mut bench = Bench::new();
+            drop(bench.open(FIRST));
+            bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+            bench.commit(FIRST);
+            if is_loaded_before {
+                bench.load();
+                bench.settle();
+            }
+            drop(bench.open(part));
+            bench.emit(
+                "Page.navigatedWithinDocument",
+                json!({"frameId": "main", "url": part}),
+            );
+            bench.navigated(1, json!({"frameId": "main"}));
+            bench.settle();
+            let expected = if is_loaded_before {
+                Load::Loaded
+            } else {
+                Load::Loading
+            };
+            assert_eq!(bench.shows(), (part, &expected));
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (part, &Load::Loaded));
+        }
+    }
+
+    #[test]
+    fn an_older_page_changes_nothing_when_a_newer_open_fails() {
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        let newer = bench.open(SECOND);
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        let aborted = json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_ABORTED"});
+        bench.navigated(1, aborted);
+        let error = newer.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        assert!(error.message.contains("ERR_ABORTED"), "{error}");
+        bench.settle();
+        assert_eq!(bench.left_for_blank(), 0);
+        let reason = error.message;
+        assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
+    }
+
+    #[test]
+    fn in_every_order_a_failed_open_keeps_its_address_and_its_reason() {
+        let aborted = json!({"loaderId": loader_of(FIRST), "errorText": "net::ERR_ABORTED"});
+        let committed = json!({"loaderId": loader_of(FIRST)});
+        let refused = json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_ABORTED"});
+        let mut tried = 0;
+        orders(&mut [1, 1, 5, 2], &mut Vec::new(), &mut |order| {
+            for first_answer in [&aborted, &committed] {
+                tried += 1;
+                let mut bench = Bench::new();
+                let (older, newer) = (bench.open(FIRST), bench.open(SECOND));
+                let (mut happened, mut has_failed) = (0, false);
+                for &track in order {
+                    match (track, happened) {
+                        (0, _) => bench.navigated(0, first_answer.clone()),
+                        (1, _) => bench.navigated(1, refused.clone()),
+                        (2, 0) => bench.begin_loading(),
+                        (2, 1) => bench.commit(FIRST),
+                        (2, 2) => bench.move_within("http://localhost:3000/first#start"),
+                        (2, 3) => bench.load(),
+                        (2, _) => bench.stop_loading(),
+                        _ => {
+                            bench.answer_a_history();
+                        }
+                    }
+                    happened += usize::from(track == 2);
+                    has_failed |= track == 1;
+                    let (url, load) = bench.shows();
+                    assert_eq!(url, SECOND, "{order:?}");
+                    match load {
+                        Load::Failed { reason } => assert!(reason.contains("ERR_ABORTED")),
+                        other => assert!(!has_failed && *other == Load::Loading, "{order:?}"),
+                    }
+                }
+                bench.settle();
+                assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+                assert_eq!(bench.left_for_blank(), 0);
+                for (opened, code) in [(older, ErrorCode::Conflict), (newer, ErrorCode::LoadFailed)]
+                {
+                    assert_eq!(opened.try_recv().unwrap().unwrap_err().code, code);
+                }
+
+                let part = "http://localhost:3000/first#part";
+                bench.begin_loading();
+                bench.move_within(part);
+                bench.stop_loading();
+                bench.shown = part;
+                bench.settle();
+                assert_eq!(bench.shows(), (part, &Load::Loaded), "{order:?}");
+                assert_eq!(bench.state.title, part);
+                bench.begin_loading();
+                assert_eq!(bench.shows(), (part, &Load::Loading));
+                bench.commit(THIRD);
+                bench.load();
+                bench.settle();
+                assert_eq!(bench.shows(), (THIRD, &Load::Loaded));
+            }
+        });
+        assert_eq!(tried, 2 * 1512);
+    }
+
+    #[test]
+    fn an_open_replaced_after_its_answer_does_not_wipe_a_later_failure() {
+        let mut bench = Bench::new();
+        let older = bench.open(FIRST);
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        assert!(older.try_recv().unwrap().is_ok());
+        drop(bench.open(SECOND));
+        bench.navigated(1, json!({"errorText": "net::ERR_ABORTED"}));
+        bench.commit(FIRST);
+        bench.load();
+        bench.settle();
+        assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+    }
+
+    #[test]
+    fn a_page_that_is_followed_after_a_failed_open_is_shown_at_once() {
+        for is_first_answered_late in [true, false] {
+            let mut bench = Bench::new();
+            drop((bench.open(FIRST), bench.open(SECOND)));
+            let first = json!({"loaderId": loader_of(FIRST)});
+            if !is_first_answered_late {
+                bench.navigated(0, first.clone());
+            }
+            bench.navigated(1, json!({"errorText": "net::ERR_ABORTED"}));
+            bench.commit(FIRST);
+            bench.load();
+            bench.commit(THIRD);
+            if is_first_answered_late {
+                bench.settle();
+                assert!(matches!(bench.shows(), (SECOND, Load::Failed { .. })));
+                bench.navigated(0, first);
+            }
+            assert_eq!(bench.shows(), (THIRD, &Load::Loading));
+            bench.load();
+            bench.settle();
+            assert_eq!(bench.shows(), (THIRD, &Load::Loaded));
+        }
+    }
+
+    #[test]
+    fn a_page_restored_after_a_failed_open_is_shown_although_its_open_was_replaced() {
+        let mut bench = Bench::new();
+        drop((bench.open(FIRST), bench.open(SECOND)));
+        for number in [0, 1] {
+            let answer = json!({"loaderId": loader_of([FIRST, SECOND][number]), "errorText": "net::ERR_ABORTED"});
+            bench.navigated(number, answer);
+        }
+        bench.shown = FIRST;
+        bench.emit(
+            "Page.frameNavigated",
+            json!({"type": "BackForwardCacheRestore",
+                "frame": {"id": "main", "loaderId": loader_of(FIRST), "url": FIRST}}),
+        );
+        bench.settle();
+        assert_eq!(bench.shows(), (FIRST, &Load::Loaded));
+    }
+
+    #[test]
+    fn a_blank_page_after_a_failed_open_leaves_its_reason() {
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        bench.navigated(0, json!({"errorText": "net::ERR_ABORTED"}));
+        let failed = bench.state.load.clone();
+        assert!(matches!(failed, Load::Failed { .. }));
+        bench.commit(BLANK);
+        bench.begin_loading();
+        bench.stop_loading();
+        bench.settle();
+        assert_eq!(bench.shows(), (FIRST, &failed));
+    }
+
+    #[test]
+    fn the_error_page_of_a_failed_open_is_shown_with_its_reason() {
+        let mut bench = Bench::new();
+        drop((bench.open(FIRST), bench.open(SECOND)));
+        let answer =
+            json!({"loaderId": loader_of(SECOND), "errorText": "net::ERR_CONNECTION_REFUSED"});
+        bench.navigated(1, answer);
+        let failed = bench.state.load.clone();
+        bench.emit(
+            "Page.frameNavigated",
+            json!({"frame": {"id": "main", "loaderId": loader_of(SECOND),
+                "url": "chrome-error://chromewebdata/", "unreachableUrl": SECOND}}),
+        );
+        bench.load();
+        bench.settle();
+        assert_eq!(bench.shows(), (SECOND, &failed));
+        bench.begin_loading();
+        assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+    }
+
+    #[test]
+    fn a_page_that_moved_to_a_blob_is_left_also_when_every_open_after_it_fails() {
+        let aborted = json!({"errorText": "net::ERR_ABORTED"});
+        for commits_before_the_newer_open in [true, false] {
+            let mut bench = Bench::new();
+            drop(bench.open(FIRST));
+            if commits_before_the_newer_open {
+                bench.commit(BLOB);
+                assert_eq!(bench.left_for_blank(), 1);
+                drop(bench.open(SECOND));
+                bench.navigated(2, aborted.clone());
+                assert_eq!(bench.left_for_blank(), 2);
+                bench.navigated(3, aborted.clone());
+                assert_eq!(bench.left_for_blank(), 2);
+            } else {
+                drop(bench.open(SECOND));
+                bench.navigated(1, aborted.clone());
+                bench.commit(BLOB);
+                assert_eq!(bench.left_for_blank(), 1);
+            }
+            let (url, load) = bench.shows();
+            assert_eq!(url, SECOND);
+            assert!(matches!(load, Load::Failed { reason } if reason.contains("blob:")));
+            let notices = bench.state.recorder.console(&Default::default());
+            assert_eq!(notices.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_replaced_open_is_told_so_at_once_and_only_a_late_one_gets_its_own_loading_page() {
+        let commit = Duration::from_millis(300);
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                commit,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.browser.cdp.hold("Page.navigate");
+        let started = Instant::now();
+        let older = stage.later(open(FIRST));
+        let newer = stage.later(open(SECOND));
+        assert_eq!(wait_for(&older).unwrap_err().code, ErrorCode::Conflict);
+        assert!(started.elapsed() < commit);
+        let Reply::Session(view) = wait_for(&newer).unwrap().reply else {
+            panic!("no session")
+        };
+        assert!(started.elapsed() >= commit);
+        assert_eq!((view.url.as_str(), view.load), (SECOND, Load::Loading));
+    }
+
+    #[test]
+    fn the_reason_for_leaving_a_page_outlasts_what_that_page_still_reports() {
+        let mut bench = Bench::new();
+        let opened = bench.open(FIRST);
+        bench.emit("Target.attachedToTarget", child("inner", "frame-1"));
+        let guard = bench.cdp.calls_of("Fetch.enable").pop().unwrap();
+        let refused = Err(unavailable("not supported"));
+        bench.page.on_answer(&mut bench.state, guard.id, refused);
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        let error = opened.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::LoadFailed);
+        bench.commit(FIRST);
+        bench.load();
+        bench.navigated(1, json!({"loaderId": loader_of(BLANK)}));
+        bench.commit(BLANK);
+        bench.load();
+        bench.settle();
+        let reason = error.message;
+        assert_eq!(bench.shows(), (FIRST, &Load::Failed { reason }));
+        assert_eq!(bench.left_for_blank(), 1);
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_left_keeps_the_reason_while_it_moves_within_itself() {
+        let mut bench = Bench::new();
+        drop(bench.open(FIRST));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(FIRST);
+        bench.load();
+        bench.emit("Target.attachedToTarget", child("inner", "frame-1"));
+        let guard = bench.cdp.calls_of("Fetch.enable").pop().unwrap();
+        let refused = Err(unavailable("not supported"));
+        bench.page.on_answer(&mut bench.state, guard.id, refused);
+        let reason = bench.state.load.clone();
+        assert!(matches!(reason, Load::Failed { .. }));
+        bench.navigated(1, json!({"errorText": "net::ERR_ABORTED"}));
+        bench.move_within("http://localhost:3000/first#part");
+        bench.begin_loading();
+        bench.stop_loading();
+        bench.settle();
+        assert_eq!(bench.state.load, reason);
+    }
+
+    #[test]
+    fn a_freeze_waits_until_the_page_that_is_left_is_gone() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        stage.commit(BLOB);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.wait_for_calls("Page.navigate", 2);
+        let freeze = stage.later(Request::Freeze);
+        stage.settle();
+        assert_eq!(holds(&stage), [""; 0]);
+        assert!(freeze.try_recv().is_err());
+        stage.browser.cdp.release("Page.navigate");
+        wait_for(&freeze).unwrap();
+        assert_eq!(holds(&stage), ["held"]);
+    }
+
+    #[test]
+    fn an_address_opened_while_the_page_returns_to_blank_keeps_loading() {
+        let stage = Stage::opened();
+        stage.commit("blob:http://localhost:3000/1");
+        stage.wait_for_calls("Page.navigate", 2);
+        let next = "http://localhost:3000/next";
+        stage.ask(open(next)).unwrap();
+        stage.commit(BLANK);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let view = stage.view();
+        assert_eq!((view.url.as_str(), view.load), (next, Load::Loading));
+    }
+
+    #[test]
+    fn a_page_is_loaded_together_with_its_title() {
+        let stage = Stage::opened();
+        stage.browser.cdp.answer(
+            "Page.getNavigationHistory",
+            Ok(json!({"currentIndex": 0, "entries": [{"id": 1, "url": HOME, "title": "新しい題名"}]})),
+        );
+        stage.browser.cdp.hold("Page.getNavigationHistory");
+        stage.commit("http://localhost:3000/next");
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        let view = stage.view();
+        assert_eq!((view.title.as_str(), view.load), ("", Load::Loading));
+        stage.browser.cdp.release("Page.getNavigationHistory");
+        stage.browser.cdp.release("Page.getNavigationHistory");
+        let view = stage.until(|view| view.load == Load::Loaded);
+        assert_eq!(view.title, "新しい題名");
+    }
+
+    #[test]
+    fn a_slow_address_is_answered_while_it_loads_and_a_newer_one_replaces_it() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                commit: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.browser.cdp.hold("Page.navigate");
+        let Ok(Reply::Session(view)) = stage.ask(open("http://localhost:3000/slow")) else {
+            panic!("no session")
+        };
+        assert_eq!(view.load, Load::Loading);
+
+        let stage = Stage::new();
+        stage.browser.cdp.hold("Page.navigate");
+        let first = stage.later(open("http://localhost:3000/1"));
+        let second = stage.later(open("http://localhost:3000/2"));
+        stage.wait_for_calls("Page.navigate", 2);
+        stage.browser.cdp.release("Page.navigate");
+        assert_eq!(wait_for(&first).unwrap_err().code, ErrorCode::Conflict);
+        assert!(wait_for(&second).is_ok());
+        assert_eq!(stage.view().url, "http://localhost:3000/2");
+    }
+
+    #[test]
+    fn a_dialog_is_dismissed_and_listed() {
+        let stage = Stage::opened();
+        for (kind, accepted) in [("confirm", false), ("beforeunload", true)] {
+            stage.emit(
+                PAGE,
+                "Page.javascriptDialogOpening",
+                json!({"type": kind, "message": "本当に？"}),
+            );
+            let count = 1 + usize::from(accepted);
+            let calls = stage.wait_for_calls("Page.handleJavaScriptDialog", count);
+            assert_eq!(calls[count - 1].params["accept"], accepted);
+        }
+        assert!(stage.notices()[0].contains("本当に？"));
+    }
+
+    #[test]
+    fn a_click_scrolls_to_the_element_and_hits_its_centre() {
+        let stage = Stage::opened();
+        let calls = stage.calls_during(|| {
+            assert_eq!(stage.ask(click(selector("#save"), 2)), Ok(Reply::Done));
+        });
+        let mouse: Vec<(&str, u64)> = calls
+            .iter()
+            .filter(|call| call.method == "Input.dispatchMouseEvent")
+            .map(|call| {
+                assert_eq!(
+                    (&call.params["x"], &call.params["y"]),
+                    (&json!(60.0), &json!(40.0))
+                );
+                (
+                    call.params["type"].as_str().unwrap(),
+                    call.params["clickCount"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            mouse,
+            [
+                ("mouseMoved", 0),
+                ("mousePressed", 1),
+                ("mouseReleased", 1),
+                ("mousePressed", 2),
+                ("mouseReleased", 2)
+            ]
+        );
+        let scrolled = methods(&calls)
+            .iter()
+            .position(|m| *m == "DOM.scrollIntoViewIfNeeded");
+        assert!(scrolled < methods(&calls).iter().position(|m| m.starts_with("Input.")));
+
+        stage.browser.cdp.answer(
+            "DOM.scrollIntoViewIfNeeded",
+            Err(unavailable("Node does not have a layout object")),
+        );
+        let calls = stage.calls_during(|| {
+            assert_eq!(
+                code(stage.ask(click(selector("#save"), 1))),
+                ErrorCode::NotFound
+            );
+            let at = Target::Point { x: 1.0, y: 1.0 };
+            assert_eq!(code(stage.ask(click(at, 9))), ErrorCode::InvalidRequest);
+        });
+        assert!(methods(&calls).iter().all(|m| !m.starts_with("Input.")));
+    }
+
+    #[test]
+    fn typing_focuses_inserts_and_submits_in_this_order() {
+        let stage = Stage::opened();
+        let type_into = |target| Request::Type {
+            text: "日本語".into(),
+            target,
+            submit: true,
+        };
+        let calls = stage.calls_during(|| {
+            stage.ask(type_into(Some(selector("input")))).unwrap();
+        });
+        let sent = methods(&calls);
+        assert_eq!(
+            sent[sent.len() - 4..],
+            [
+                "DOM.focus",
+                "Input.insertText",
+                "Input.dispatchKeyEvent",
+                "Input.dispatchKeyEvent"
+            ]
+        );
+        assert_eq!(calls[sent.len() - 2].params["text"], "\r");
+
+        stage
+            .browser
+            .cdp
+            .answer("DOM.focus", Err(unavailable("Element is not focusable")));
+        let calls = stage.calls_during(|| {
+            assert_eq!(
+                code(stage.ask(type_into(Some(selector("div"))))),
+                ErrorCode::NotFound
+            );
+        });
+        assert_eq!(methods(&calls).last(), Some(&"DOM.focus"));
+    }
+
+    #[test]
+    fn input_becomes_the_events_of_the_browser() {
+        let mods = Mods {
+            shift: true,
+            ctrl: false,
+            alt: true,
+            meta: true,
+        };
+        let [(method, wheel)] = &input_calls(&InputEvent::Wheel {
+            x: 1.0,
+            y: 2.0,
+            dx: 3.0,
+            dy: -4.0,
+            mods,
+        })[..] else {
+            panic!("one call")
+        };
+        assert_eq!(*method, "Input.dispatchMouseEvent");
+        assert_eq!(
+            *wheel,
+            json!({"type": "mouseWheel", "x": 1.0, "y": 2.0, "deltaX": 3.0, "deltaY": -4.0, "modifiers": 13})
+        );
+        let drag = input_calls(&InputEvent::Move {
+            x: 1.0,
+            y: 2.0,
+            held: Some(Button::Middle),
+            mods: Mods::default(),
+        });
+        assert_eq!(
+            (&drag[0].1["button"], &drag[0].1["buttons"]),
+            (&json!("middle"), &json!(4))
+        );
+        let key = |text: Option<&str>, command: Option<&str>| {
+            input_calls(&InputEvent::Key {
+                key: "a".into(),
+                code: "KeyA".into(),
+                key_code: 65,
+                text: text.map(Into::into),
+                command: command.map(Into::into),
+                mods: Mods::default(),
+            })
+        };
+        let typed = key(Some("a"), None);
+        assert_eq!(
+            (&typed[0].1["type"], &typed[0].1["text"]),
+            (&json!("keyDown"), &json!("a"))
+        );
+        assert_eq!(typed[1].1["type"], "keyUp");
+        assert!(typed[1].1["text"].is_null());
+        let copied = key(None, Some("copy"));
+        assert_eq!(copied[0].1["type"], "rawKeyDown");
+        assert_eq!(copied[0].1["commands"], json!(["copy"]));
+    }
+
+    #[test]
+    fn an_evaluation_gives_its_value_or_what_was_thrown() {
+        let stage = Stage::opened();
+        let answer = |result: Value| stage.browser.cdp.answer("Runtime.evaluate", Ok(result));
+        answer(json!({"result": {"type": "object", "value": {"a": [1]}}}));
+        assert_eq!(
+            stage.ask(evaluate("x")),
+            Ok(Reply::Value(json!({"a": [1]})))
+        );
+        answer(json!({"result": {"type": "undefined"}}));
+        assert_eq!(stage.ask(evaluate("x")), Ok(Reply::Value(Value::Null)));
+        answer(json!({"result": {"type": "number", "unserializableValue": "NaN"}}));
+        assert_eq!(stage.ask(evaluate("x")), Ok(Reply::Value(json!("NaN"))));
+        answer(
+            json!({"result": {}, "exceptionDetails": {"text": "Uncaught",
+            "exception": {"description": "ReferenceError: x is not defined"}}}),
+        );
+        let error = stage.ask(evaluate("x")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::EvaluationFailed);
+        assert_eq!(error.message, "ReferenceError: x is not defined");
+        answer(json!({"result": {"value": "x".repeat(MAX_EVALUATION_BYTES)}}));
+        assert_eq!(code(stage.ask(evaluate("x"))), ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn a_late_answer_is_unknown_for_a_change_and_a_timeout_for_a_picture() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.browser.cdp.hold("Runtime.evaluate");
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        assert_eq!(code(stage.ask(evaluate("x"))), ErrorCode::OutcomeUnknown);
+        let shot = Request::Screenshot { full_page: false };
+        assert_eq!(code(stage.ask(shot)), ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn frames_go_on_while_a_request_waits() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.browser.cdp.hold("Runtime.evaluate");
+        let waiting = stage.later(evaluate("x"));
+        stage.wait_for_calls("Runtime.evaluate", 1);
+        stage.emit(PAGE, "Page.screencastFrame", frame(1, 1.0));
+        stage.wait_for_calls("Page.screencastFrameAck", 1);
+        assert!(waiting.try_recv().is_err());
+        stage.browser.cdp.release("Runtime.evaluate");
+        wait_for(&waiting).unwrap();
+    }
+
+    #[test]
+    fn a_picture_is_stored_privately_and_sent_with_its_size() {
+        let stage = Stage::opened();
+        let answer = wait_for(&stage.later(Request::Screenshot { full_page: false })).unwrap();
+        let Reply::Shot(shot) = answer.reply else {
+            panic!("no picture")
+        };
+        assert_eq!((shot.width, shot.height), (2560, 1600));
+        assert_eq!(std::fs::read(&shot.path).unwrap(), answer.blob);
+        assert!(shot.path.starts_with(stage.files.path().join("shots")));
+        let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+        assert_eq!(taken[0].params, json!({"format": "png"}));
+
+        stage.browser.cdp.answer(
+            "Page.captureScreenshot",
+            Ok(json!({"data": "bm90IGEgcG5n"})),
+        );
+        let shot = Request::Screenshot { full_page: false };
+        assert_eq!(code(stage.ask(shot)), ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn a_full_page_is_scaled_down_to_the_largest_side_of_a_picture() {
+        let stage = Stage::opened();
+        for (height, scale) in [(1000.0, 1.0), (16384.0, 0.25)] {
+            stage.browser.cdp.answer(
+                "Page.getLayoutMetrics",
+                Ok(json!({"cssContentSize": {"width": 1280.0, "height": height}})),
+            );
+            stage.ask(Request::Screenshot { full_page: true }).unwrap();
+            let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+            let params = &taken.last().unwrap().params;
+            assert_eq!(params["captureBeyondViewport"], true);
+            assert_eq!(params["clip"]["height"], height);
+            assert_eq!(params["clip"]["scale"], scale);
+        }
+    }
+
+    #[test]
+    fn a_full_page_is_measured_in_css_pixels_whatever_the_scale_of_the_page() {
+        let stage = Stage::opened();
+        stage.browser.cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(
+                json!({"cssContentSize": {"width": 1200.0, "height": 10000.0},
+                "cssVisualViewport": {"scale": 0.325}}),
+            ),
+        );
+        stage.ask(Request::Screenshot { full_page: true }).unwrap();
+        let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+        assert_eq!(
+            taken[0].params["clip"],
+            json!({"x": 0, "y": 0, "width": 1200.0, "height": 10000.0, "scale": 0.4096})
+        );
+    }
+
+    #[test]
+    fn every_size_is_asked_for_with_the_scale_the_browser_was_started_with() {
+        let stage = Stage::opened();
+        let custom = Viewport::custom(600, 700).unwrap();
+        for viewport in [Viewport::MOBILE, Viewport::TABLET, custom] {
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+        }
+        let asked = stage
+            .browser
+            .cdp
+            .calls_of("Emulation.setDeviceMetricsOverride");
+        assert_eq!(asked.len(), 4);
+        for call in asked {
+            assert_eq!(call.params["deviceScaleFactor"], Viewport::SCALE);
+        }
+    }
+
+    #[test]
+    fn a_freeze_stops_the_page_and_shows_its_picture_to_every_widget() {
+        let stage = Stage::opened();
+        let (first, second) = (Outbox::new(), Outbox::new());
+        stage.host.attach(first.clone());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        stage
+            .ask(Request::SetViewport {
+                viewport: Viewport::MOBILE,
+            })
+            .unwrap();
+        stage.browser.cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(json!({"cssVisualViewport": {"scale": 0.325}})),
+        );
+        stage.browser.cdp.answer(
+            "Page.captureScreenshot",
+            Ok(json!({"data": STANDARD.encode(png(780, 1688))})),
+        );
+        let mut frozen = None;
+        let calls = stage.calls_during(|| frozen = Some(stage.freeze()));
+        assert_eq!(
+            methods(&calls),
+            [
+                "Page.stopScreencast",
+                "Page.waitForDebugger",
+                "Page.getFrameTree",
+                "Page.createIsolatedWorld",
+                "Runtime.callFunctionOn",
+                "DOM.getFlattenedDocument",
+                "DOM.getDocument",
+                "Runtime.releaseObjectGroup",
+                "Runtime.callFunctionOn",
+                "Runtime.callFunctionOn",
+                "Page.getLayoutMetrics",
+                "Page.captureScreenshot",
+                "Runtime.callFunctionOn"
+            ]
+        );
+        let frozen = frozen.unwrap();
+        assert!((frozen.css_width - 1200.0).abs() < 1e-6, "{frozen:?}");
+        assert_eq!(std::fs::read(&frozen.path).unwrap(), png(780, 1688));
+        stage.host.attach(second.clone());
+        for outbox in [first, second] {
+            let mut shown = std::iter::from_fn(|| outbox.next(SOON));
+            let meta = shown.find_map(|outgoing| match outgoing {
+                Outgoing::Frame(meta, _) => Some(meta),
+                _ => None,
+            });
+            let meta = meta.unwrap();
+            assert_eq!(
+                (meta.format, meta.frozen),
+                (ImageFormat::Png, Some(frozen.id))
+            );
+        }
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        assert_eq!(
+            methods(&calls),
+            [
+                "Runtime.callFunctionOn",
+                "Runtime.runIfWaitingForDebugger",
+                "Page.startScreencast"
+            ]
+        );
+        assert_eq!(stage.view().frozen, None);
+    }
+
+    #[test]
+    fn a_picture_is_taken_only_once_the_page_is_held_and_measured() {
+        const STEPS: [&str; 6] = [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "DOM.getFlattenedDocument",
+            "DOM.getDocument",
+            "Page.getLayoutMetrics",
+            "Page.captureScreenshot",
+        ];
+        let stage = Stage::opened();
+        for method in STEPS {
+            stage.browser.cdp.hold(method);
+        }
+        let before = stage.browser.cdp.calls().len();
+        let freeze = stage.later(Request::Freeze);
+        for (at, method) in STEPS.into_iter().enumerate() {
+            stage.settle();
+            let calls = stage.browser.cdp.calls().split_off(before);
+            let mut steps = methods(&calls);
+            assert_eq!(steps[0], "Page.waitForDebugger");
+            steps.retain(|method| STEPS.contains(method));
+            assert_eq!(steps, STEPS[..=at]);
+            assert!(freeze.try_recv().is_err());
+            assert_eq!(stage.view().frozen, None);
+            stage.browser.cdp.release(method);
+        }
+        wait_for(&freeze).unwrap();
+        assert!(stage.view().frozen.is_some());
+    }
+
+    #[test]
+    fn a_page_that_is_not_held_or_measured_shows_no_picture_and_stays_live() {
+        for refused in [
+            "Page.getFrameTree",
+            "Page.createIsolatedWorld",
+            "Runtime.callFunctionOn",
+            "Page.getLayoutMetrics",
+        ] {
+            let stage = Stage::opened();
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+            stage.browser.cdp.hold(refused);
+            stage
+                .browser
+                .cdp
+                .answer_once(refused, Err(unavailable("not supported")));
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls(refused, 1);
+            stage.settle();
+            assert!(freeze.try_recv().is_err(), "{refused}");
+            stage.browser.cdp.release(refused);
+            let error = wait_for(&freeze).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{refused}");
+            stage.wait_for_calls("Page.startScreencast", 2);
+            stage.settle();
+            assert_eq!(stage.view().frozen, None);
+            let calls = stage.browser.cdp.calls();
+            assert!(!methods(&calls).contains(&"Page.captureScreenshot"));
+            assert_eq!(holds(&stage), ["held", "let go"], "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_frozen_page_is_changed_by_no_client_and_shows_the_element_picked() {
+        let stage = Stage::opened();
+        let frozen = stage.freeze();
+        let refused = || {
+            vec![
+                evaluate("document.body.remove()"),
+                click(Target::Point { x: 1.0, y: 1.0 }, 1),
+                Request::Type {
+                    text: "x".into(),
+                    target: None,
+                    submit: false,
+                },
+                Request::Input {
+                    event: InputEvent::Insert { text: "x".into() },
+                },
+                open(HOME),
+                Request::History {
+                    step: HistoryStep::Reload,
+                },
+                Request::SetViewport {
+                    viewport: Viewport::MOBILE,
+                },
+                Request::Resize {
+                    width: Some(500),
+                    height: None,
+                },
+                Request::Screenshot { full_page: true },
+                Request::Freeze,
+            ]
+        };
+        let calls = stage.calls_during(|| {
+            for request in refused() {
+                assert_eq!(
+                    code(stage.ask(request.clone())),
+                    ErrorCode::Conflict,
+                    "{request:?}"
+                );
+                assert_eq!(code(stage.ask_from_shell(request)), ErrorCode::Conflict);
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view().frozen, Some(frozen.clone()));
+        let picked = stage.ask(Request::FeedbackAdd {
+            frame: frozen.id,
+            mark: MarkRequest::Element(Target::Point { x: 20.0, y: 30.0 }),
+            comment: String::new(),
+        });
+        let Ok(Reply::Annotation(picked)) = picked else {
+            panic!("{picked:?}")
+        };
+        let rect = CssRect {
+            x: 10.0,
+            y: 20.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        assert_eq!((picked.frame, picked.mark.rect()), (frozen.id, rect));
+        let inspected = Request::Inspect {
+            target: selector("#save"),
+        };
+        assert!(matches!(stage.ask(inspected), Ok(Reply::Element(_))));
+    }
+
+    #[test]
+    fn a_picture_of_the_viewport_is_the_frozen_one_until_the_page_goes_on() {
+        let stage = Stage::opened();
+        let picture = |stage: &Stage| {
+            let answer = wait_for(&stage.later(Request::Screenshot { full_page: false })).unwrap();
+            let Reply::Shot(shot) = answer.reply else {
+                panic!("no picture")
+            };
+            assert_eq!(std::fs::read(&shot.path).unwrap(), answer.blob);
+            (shot, answer.blob)
+        };
+        let answer_with = |png: Vec<u8>| {
+            let data = STANDARD.encode(png);
+            let taken = Ok(json!({ "data": data }));
+            stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        };
+        answer_with(png(780, 1688));
+        let frozen = stage.freeze();
+        answer_with(png(20, 10));
+        let calls = stage.calls_during(|| {
+            for _ in 0..2 {
+                let (shot, blob) = picture(&stage);
+                assert_eq!((shot.width, shot.height), (780, 1688));
+                assert_eq!(blob, std::fs::read(&frozen.path).unwrap());
+                assert_ne!(shot.path, frozen.path);
+            }
+        });
+        assert_eq!(calls, []);
+        stage.ask(Request::Unfreeze).unwrap();
+        assert_eq!(picture(&stage).1, png(20, 10));
+    }
+
+    #[test]
+    fn a_freeze_waits_for_an_earlier_evaluation_and_refuses_a_later_one() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(500),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.browser.cdp.hold("Runtime.evaluate");
+        assert_eq!(
+            code(stage.ask(evaluate("slow()"))),
+            ErrorCode::OutcomeUnknown
+        );
+        let freeze = stage.later(Request::Freeze);
+        assert_eq!(code(stage.ask(evaluate("late()"))), ErrorCode::Conflict);
+        stage.settle();
+        assert!(freeze.try_recv().is_err());
+        assert!(
+            stage
+                .browser
+                .cdp
+                .calls_of("Page.captureScreenshot")
+                .is_empty()
+        );
+        assert_eq!(stage.view().frozen, None);
+        stage.browser.cdp.release("Runtime.evaluate");
+        wait_for(&freeze).unwrap();
+        assert!(stage.view().frozen.is_some());
+        assert_eq!(stage.browser.cdp.calls_of("Runtime.evaluate").len(), 1);
+    }
+
+    #[test]
+    fn a_freeze_fails_when_an_earlier_evaluation_does_not_end() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                freeze: Duration::from_millis(80),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.host.attach(Outbox::new());
+        stage.browser.cdp.hold("Runtime.evaluate");
+        let evaluation = stage.later(evaluate("forever()"));
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Conflict);
+        assert_eq!(stage.view().frozen, None);
+        assert_eq!(holds(&stage), [""; 0]);
+        assert!(stage.browser.cdp.calls_of("Page.stopScreencast").is_empty());
+        stage.browser.cdp.release("Runtime.evaluate");
+        wait_for(&evaluation).unwrap();
+        assert_eq!(
+            stage.ask(evaluate("again()")),
+            Ok(Reply::Value(Value::Null))
+        );
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_taken_leaves_the_page_live() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        stage
+            .browser
+            .cdp
+            .answer_once("Page.captureScreenshot", Err(unavailable("no surface")));
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
+        assert_eq!(stage.view().frozen, None);
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        stage.wait_for_calls("Page.startScreencast", 2);
+
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let cancelled = stage.later(Request::Freeze);
+        stage.wait_for_calls("Page.captureScreenshot", 2);
+        stage.ask(Request::Unfreeze).unwrap();
+        assert_eq!(wait_for(&cancelled).unwrap_err().code, ErrorCode::Conflict);
+        stage.browser.cdp.release("Page.captureScreenshot");
+        stage.settle();
+        assert_eq!(stage.view().frozen, None);
+    }
+
+    #[test]
+    fn a_navigation_that_commits_under_a_frozen_picture_ends_the_freeze() {
+        let stage = Stage::opened();
+        let frozen = stage.freeze();
+        stage.commit("http://localhost:3000/late");
+        stage.until(|view| view.frozen.is_none());
+        let late = Request::FeedbackAdd {
+            frame: frozen.id,
+            mark: MarkRequest::Element(Target::Point { x: 1.0, y: 1.0 }),
+            comment: String::new(),
+        };
+        assert_eq!(code(stage.ask(late)), ErrorCode::Conflict);
+    }
+
+    fn holds(stage: &Stage) -> Vec<&'static str> {
+        let what = |call: &Call| match call.method.as_str() {
+            "Page.waitForDebugger" => Some("held"),
+            "Runtime.runIfWaitingForDebugger" => Some("let go"),
+            _ => None,
+        };
+        let mut calls = stage.browser.cdp.calls();
+        calls.retain(|call| call.session.as_deref() == PAGE);
+        calls.iter().filter_map(what).collect()
+    }
+
+    fn functions(calls: &[Call]) -> Vec<(&'static str, Value)> {
+        let what = |call: &Call| {
+            let function = call.params["functionDeclaration"].as_str()?;
+            let name = match function {
+                _ if function.contains("held.push") => "hold",
+                _ if function.contains("delete globalThis") => "let go",
+                _ if function.contains("scrollLeft") => "scrolled",
+                _ if function.contains("animations.length") => "shown",
+                _ => return None,
+            };
+            Some((name, call.params["executionContextId"].clone()))
+        };
+        calls.iter().filter_map(what).collect()
+    }
+
+    #[test]
+    fn a_page_that_moves_while_it_is_frozen_is_let_go_at_once() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.freeze();
+        stage.commit("http://localhost:3000/late");
+        stage.wait_for_calls("Page.startScreencast", 2);
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        assert_eq!(stage.notices(), [""; 0]);
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.settle();
+        assert_eq!(holds(&stage), ["held", "let go"]);
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_let_go_is_reported() {
+        let stage = Stage::opened();
+        stage.freeze();
+        stage.browser.cdp.answer_once(
+            "Runtime.runIfWaitingForDebugger",
+            Err(unavailable("not supported")),
+        );
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.until(|view| view.console_seq > 0);
+        let notices = stage.notices();
+        assert!(notices[0].contains("not supported"), "{notices:?}");
+        assert!(notices[0].contains("再起動"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_frame_that_goes_with_a_page_that_moves_is_not_reported() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("other", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        has_loaded(&stage, "other", "frame-1");
+        stage.freeze();
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.runIfWaitingForDebugger", |call| {
+                match call.session.as_deref() {
+                    PAGE => Ok(json!({})),
+                    _ => Err(unavailable("Session with given id not found.")),
+                }
+            });
+        stage.commit("http://localhost:3000/late");
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 3);
+        stage.settle();
+        assert_eq!(stage.notices(), [""; 0]);
+    }
+
+    #[test]
+    fn a_page_can_be_frozen_again_and_each_hold_is_let_go() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        for round in 1..=3 {
+            stage.freeze();
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::Unfreeze).unwrap();
+            });
+            assert_eq!(functions(&calls), [("let go", json!(3))]);
+            assert_eq!(holds(&stage).len(), 2 * round);
+            stage.wait_for_calls("Page.startScreencast", round + 1);
+        }
+        assert_eq!(holds(&stage)[..4], ["held", "let go", "held", "let go"]);
+    }
+
+    #[test]
+    fn a_page_let_go_while_it_is_being_held_keeps_nothing_held() {
+        let stage = Stage::opened();
+        for held_back in ["Page.createIsolatedWorld", "Runtime.callFunctionOn"] {
+            stage.browser.cdp.hold(held_back);
+            let before = stage.browser.cdp.calls_of(held_back).len();
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls(held_back, before + 1);
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::Unfreeze).unwrap();
+                assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
+                stage.browser.cdp.release(held_back);
+            });
+            let expected = if held_back == "Runtime.callFunctionOn" {
+                vec![("let go", json!(3))]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(functions(&calls), expected, "{held_back}");
+            let last = calls.last().unwrap();
+            assert_eq!(last.method, "Runtime.runIfWaitingForDebugger");
+        }
+        stage.freeze();
+    }
+
+    #[test]
+    fn a_picture_is_taken_again_until_nothing_scrolls_any_more() {
+        let stage = Stage::opened();
+        let mut places = ["0,517", "0,685", "0,900", "0,900"].into_iter();
+        let mut pictures = 0;
+        stage
+            .browser
+            .cdp
+            .answer_with("Page.getLayoutMetrics", move |_| {
+                pictures += 1;
+                Ok(json!({"cssVisualViewport": {"pageY": 100 * pictures}}))
+            });
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |call| {
+                let function = call.params["functionDeclaration"].as_str().unwrap();
+                let is_place = function.contains("scrollLeft");
+                let value = is_place.then(|| places.next().unwrap());
+                Ok(json!({"result": {"value": value}}))
+            });
+        stage.freeze();
+        let taken = stage.browser.cdp.calls_of("Page.captureScreenshot");
+        assert_eq!(taken.len(), 3);
+        show_a_page(&stage.browser);
+        let target = Target::Point { x: 1.0, y: 1.0 };
+        stage.ask(Request::Inspect { target }).unwrap();
+        let looked = stage.browser.cdp.calls_of("DOM.getNodeForLocation");
+        assert_eq!(looked[0].params["y"], 301);
+    }
+
+    #[test]
+    fn a_held_animation_is_shown_where_it_stands_before_the_picture_is_taken() {
+        for (is_any_held, expected, taken) in [
+            (
+                true,
+                ["hold", "shown", "shown", "scrolled", "scrolled"].as_slice(),
+                2,
+            ),
+            (false, &["hold", "shown", "scrolled", "scrolled"], 1),
+        ] {
+            let stage = Stage::opened();
+            stage
+                .browser
+                .cdp
+                .answer_with("Runtime.callFunctionOn", move |call| {
+                    let function = call.params["functionDeclaration"].as_str().unwrap();
+                    let value = function
+                        .contains("animations.length")
+                        .then_some(is_any_held);
+                    Ok(json!({"result": {"value": value}}))
+                });
+            let mut pictures = [png(100, 50), png(200, 50)].into_iter();
+            let mut last = Value::Null;
+            stage
+                .browser
+                .cdp
+                .answer_with("Page.captureScreenshot", move |_| {
+                    if let Some(picture) = pictures.next() {
+                        last = json!({"data": STANDARD.encode(picture)});
+                    }
+                    Ok(last.clone())
+                });
+            let mut frozen = None;
+            let calls = stage.calls_during(|| frozen = Some(stage.freeze()));
+            let done: Vec<&str> = functions(&calls).iter().map(|(what, _)| *what).collect();
+            assert_eq!(done, expected);
+            let shown = std::fs::read(frozen.unwrap().path).unwrap();
+            assert_eq!(shown, png(100 * taken, 50));
+        }
+    }
+
+    #[test]
+    fn a_page_that_never_stops_scrolling_is_let_go_after_a_bounded_time() {
+        let stage = Stage::set(Setting {
+            limits: at_once(),
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let mut place = 0;
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |_| {
+                place += 1;
+                Ok(json!({"result": {"value": place}}))
+            });
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Timeout);
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        assert_eq!(stage.view().frozen, None);
+    }
+
+    #[test]
+    fn frames_of_another_process_are_held_and_let_go_with_the_page() {
+        let stage = waiting_shortly_for_frames();
+        stage.emit(PAGE, "Target.attachedToTarget", child("other", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        has_loaded(&stage, "other", "frame-1");
+        stage.browser.cdp.hold("Fetch.enable");
+        stage.emit(PAGE, "Target.attachedToTarget", child("new", "frame-2"));
+        stage.wait_for_calls("Fetch.enable", 3);
+        stage
+            .browser
+            .cdp
+            .answer_with("Page.createIsolatedWorld", |call| {
+                let is_page = call.session.as_deref() == PAGE;
+                Ok(json!({"executionContextId": if is_page { 3 } else { 8 }}))
+            });
+        let in_order = |calls: &[Call], wanted: &[&str]| -> Vec<(String, String)> {
+            let calls = calls.iter().filter(|c| wanted.contains(&c.method.as_str()));
+            calls
+                .map(|c| (c.session.clone().unwrap(), c.method.clone()))
+                .collect()
+        };
+        let pair = |session: &str, method: &str| (session.to_owned(), method.to_owned());
+        let calls = stage.calls_during(|| {
+            stage.freeze();
+        });
+        assert_eq!(
+            in_order(&calls, &["Page.waitForDebugger"]),
+            [
+                pair("page", "Page.waitForDebugger"),
+                pair("other", "Page.waitForDebugger")
+            ]
+        );
+        let mut held = functions(&calls);
+        held.retain(|(what, _)| *what == "hold");
+        assert_eq!(held.len(), 2);
+        assert!(held.contains(&("hold", json!(8))));
+        let taken = in_order(&calls, &["Page.captureScreenshot"]);
+        assert_eq!(taken, [pair("page", "Page.captureScreenshot")]);
+
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        let ends = ["Runtime.callFunctionOn", "Runtime.runIfWaitingForDebugger"];
+        assert_eq!(
+            in_order(&calls, &ends),
+            [
+                pair("page", ends[0]),
+                pair("page", ends[1]),
+                pair("other", ends[0]),
+                pair("other", ends[1])
+            ]
+        );
+    }
+
+    type Happening = (&'static str, &'static str, fn(&Stage));
+
+    fn waiting_shortly_for_frames() -> Stage {
+        let frame = Duration::from_millis(60);
+        let limits = Limits {
+            frame,
+            ..Default::default()
+        };
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage
+    }
+
+    fn attach_a_frame(stage: &Stage) {
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        has_loaded(stage, "inner", "frame-1");
+    }
+
+    fn shows_another_document(stage: &Stage, session: &str, frame: &str) {
+        let frame = json!({"id": frame, "parentId": "main", "loaderId": "new", "url": HOME});
+        let params = json!({"frame": frame});
+        stage.emit(Some(session), "Page.frameNavigated", params);
+    }
+
+    fn has_reached(stage: &Stage, session: &str, frame: &str, loader: &str, name: &str) {
+        let params = json!({"frameId": frame, "loaderId": loader, "name": name});
+        stage.emit(Some(session), "Page.lifecycleEvent", params);
+    }
+
+    fn is_painted(stage: &Stage, session: &str, frame: &str, loader: &str) {
+        has_reached(stage, session, frame, loader, "firstPaint");
+    }
+
+    fn has_loaded(stage: &Stage, session: &str, frame: &str) {
+        let params = json!({"frameId": frame});
+        stage.emit(Some(session), "Page.frameStoppedLoading", params);
+    }
+
+    fn picked(stage: &Stage) -> Result<String> {
+        let target = Target::Point { x: 50.0, y: 45.0 };
+        let mark = MarkRequest::Element(target);
+        let frame = stage.view().frozen.map_or(0, |frozen| frozen.id);
+        let comment = String::new();
+        let added = stage.ask(Request::FeedbackAdd {
+            frame,
+            mark,
+            comment,
+        })?;
+        let Reply::Annotation(annotation) = added else {
+            panic!("{added:?}")
+        };
+        match annotation.mark {
+            Mark::Element(element) => Ok(element.selector),
+            Mark::Region(region) => panic!("{region:?}"),
+        }
+    }
+
+    #[test]
+    fn a_frame_of_another_process_that_cannot_be_held_is_only_picked_as_a_whole() {
+        for (is_held, expected) in [(true, "#f >>> #save"), (false, "#f")] {
+            let stage = Stage::opened();
+            show_a_frame_of_another_process(&stage.browser.cdp);
+            attach_a_frame(&stage);
+            stage
+                .browser
+                .cdp
+                .answer_with("Page.getFrameTree", move |call| {
+                    match call.session.as_deref() {
+                        PAGE => Ok(json!({"frameTree": {"frame": {"id": "main"}}})),
+                        _ if is_held => Ok(json!({"frameTree": {"frame": {"id": "frame-1"}}})),
+                        _ => Err(unavailable("not supported")),
+                    }
+                });
+            stage.freeze();
+            assert_eq!(picked(&stage).unwrap(), expected);
+            stage.ask(Request::Unfreeze).unwrap();
+            stage.settle();
+            assert_eq!(resumed(&stage), ["inner", "page", "inner"]);
+            let target = Target::Point { x: 50.0, y: 45.0 };
+            let Ok(Reply::Element(live)) = stage.ask(Request::Inspect { target }) else {
+                panic!("nothing is there")
+            };
+            assert_eq!(live.selector, "#f >>> #save");
+        }
+    }
+
+    #[test]
+    fn a_picture_waits_until_the_frames_of_other_processes_are_held_and_do_not_scroll() {
+        let stage = Stage::opened();
+        attach_a_frame(&stage);
+        let mut places = ["0,500", "0,900", "0,900"].into_iter();
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |call| {
+                let function = call.params["functionDeclaration"].as_str().unwrap();
+                let is_place =
+                    function.contains("scrollLeft") && call.session.as_deref() == Some("inner");
+                let value = is_place.then(|| places.next().unwrap());
+                Ok(json!({"result": {"value": value}}))
+            });
+        let calls = stage.calls_during(|| {
+            stage.freeze();
+        });
+        let place = |wanted: &dyn Fn(&Call) -> bool| calls.iter().position(wanted).unwrap();
+        let first_picture = place(&|call| call.method == "Page.captureScreenshot");
+        let is_hold = |call: &Call| functions(std::slice::from_ref(call)) == [("hold", json!(3))];
+        let of_inner = |call: &Call| call.session.as_deref() == Some("inner");
+        assert!(place(&|call| of_inner(call) && is_hold(call)) < first_picture);
+        let pictures = methods(&calls);
+        let pictures = pictures.iter().filter(|m| **m == "Page.captureScreenshot");
+        assert_eq!(pictures.count(), 2);
+    }
+
+    #[test]
+    fn a_frame_whose_guards_are_confirmed_during_a_freeze_starts_only_after_it() {
+        for is_attached_before in [true, false] {
+            let stage = waiting_shortly_for_frames();
+            let attach = || stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+            show_a_frame_of_another_process(&stage.browser.cdp);
+            stage.browser.cdp.hold("Fetch.enable");
+            if is_attached_before {
+                attach();
+                stage.wait_for_calls("Fetch.enable", 2);
+            }
+            stage.freeze();
+            if !is_attached_before {
+                attach();
+                stage.wait_for_calls("Fetch.enable", 2);
+            }
+            stage.browser.cdp.release("Fetch.enable");
+            stage.settle();
+            assert_eq!(resumed(&stage), [""; 0], "{is_attached_before}");
+            assert_eq!(picked(&stage).unwrap(), "#f");
+            stage.ask(Request::Unfreeze).unwrap();
+            stage.settle();
+            assert_eq!(resumed(&stage), ["page", "inner"]);
+        }
+    }
+
+    #[test]
+    fn a_frame_of_another_process_that_does_not_answer_is_waited_for_only_so_long() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                frame: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        attach_a_frame(&stage);
+        stage.browser.cdp.hold("Page.createIsolatedWorld");
+        let freeze = stage.later(Request::Freeze);
+        stage.wait_for_calls("Page.createIsolatedWorld", 1);
+        stage.browser.cdp.release("Page.createIsolatedWorld");
+        stage.browser.cdp.hold("Page.createIsolatedWorld");
+        stage.wait_for_calls("Page.createIsolatedWorld", 2);
+        wait_for(&freeze).unwrap();
+        let before = stage.browser.cdp.calls().len();
+        stage.browser.cdp.release("Page.createIsolatedWorld");
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls().len(), before);
+        assert_eq!(picked(&stage).unwrap(), "#f");
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.settle();
+        assert_eq!(resumed(&stage), ["inner", "page", "inner"]);
+    }
+
+    #[test]
+    fn a_page_with_a_frame_of_another_process_stays_frozen_longer_than_that() {
+        let frame = Duration::from_millis(50);
+        let limits = Limits {
+            frame,
+            ..Default::default()
+        };
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        attach_a_frame(&stage);
+        let frozen = stage.freeze();
+        std::thread::sleep(2 * frame);
+        assert_eq!(picked(&stage).unwrap(), "#f >>> #save");
+        assert_eq!(stage.view().frozen, Some(frozen));
+    }
+
+    fn answered(stage: &Stage, session: &str, frame: &str, id: &str) {
+        let answer = json!({"requestId": id, "resourceType": "Document", "frameId": frame,
+            "responseStatusCode": 200, "request": {"url": "http://localhost:3000/next"}});
+        stage.emit(Some(session), "Fetch.requestPaused", answer);
+    }
+
+    fn continued(stage: &Stage) -> Vec<(String, Value)> {
+        stage.settle();
+        let calls = stage.browser.cdp.calls_of("Fetch.continueRequest");
+        let calls = calls.into_iter();
+        calls
+            .map(|call| (call.session.unwrap(), call.params["requestId"].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_document_that_arrives_during_a_freeze_waits_for_its_end() {
+        let stage = Stage::opened();
+        attach_a_frame(&stage);
+        stage.emit(PAGE, "Target.attachedToTarget", child("gone", "frame-2"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 2);
+        has_loaded(&stage, "gone", "frame-2");
+        let of = |session: &str, id: &str| (session.to_owned(), json!(id));
+        let mut expected = vec![of("page", "live")];
+        answered(&stage, "page", "within", "live");
+        assert_eq!(continued(&stage), expected);
+
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let freeze = stage.later(Request::Freeze);
+        stage.wait_for_calls("Page.captureScreenshot", 1);
+        answered(&stage, "page", "within", "early");
+        assert_eq!(continued(&stage), expected);
+        for (session, frame) in [("page", "main"), ("inner", "frame-1")] {
+            answered(&stage, session, frame, "holds back commands");
+            expected.push(of(session, "holds back commands"));
+        }
+        assert_eq!(continued(&stage), expected);
+        stage.browser.cdp.release("Page.captureScreenshot");
+        wait_for(&freeze).unwrap();
+
+        answered(&stage, "inner", "frame-1", "late");
+        pause(&stage, "page", "sent", "Image", "http://localhost:3000/a");
+        expected.push(of("page", "sent"));
+        assert_eq!(continued(&stage), expected);
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Unfreeze).unwrap();
+        });
+        expected.extend([of("page", "early"), of("inner", "late")]);
+        assert_eq!(continued(&stage), expected);
+        let first: Vec<&str> = methods(&calls)[..2].to_vec();
+        assert_eq!(first, ["Fetch.continueRequest"; 2], "while the page waits");
+
+        stage.freeze();
+        answered(&stage, "gone", "within", "of nobody");
+        stage.settle();
+        let detached = json!({"sessionId": "gone"});
+        stage.emit(PAGE, "Target.detachedFromTarget", detached);
+        stage.until(|view| view.frozen.is_none());
+        assert_eq!(continued(&stage), expected);
+    }
+
+    #[test]
+    fn a_frame_that_shows_another_document_all_the_same_ends_the_freeze_with_a_notice() {
+        let navigated = |session: &str| {
+            let frame = json!({"id": "frame-1", "parentId": "main", "url": "data:text/html,new"});
+            (
+                session.to_owned(),
+                "Page.frameNavigated",
+                json!({"frame": frame}),
+            )
+        };
+        let detached = json!({"sessionId": "inner"});
+        for (session, method, params) in [
+            navigated("page"),
+            navigated("inner"),
+            ("page".to_owned(), "Target.detachedFromTarget", detached),
+        ] {
+            let stage = Stage::opened();
+            attach_a_frame(&stage);
+            stage.emit(Some(&session), method, params.clone());
+            stage.settle();
+            assert_eq!(stage.notices(), [""; 0]);
+            if method == "Target.detachedFromTarget" {
+                attach_a_frame(&stage);
+                stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 2);
+            }
+            stage.freeze();
+            stage.emit(Some(&session), method, params);
+            stage.until(|view| view.frozen.is_none());
+            assert_eq!(holds(&stage), ["held", "let go"]);
+            let notices = stage.notices();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains("フレーム"), "{notices:?}");
+            assert_eq!(picked(&stage).unwrap_err().code, ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn a_document_that_arrives_while_the_picture_is_taken_is_shown_first_and_then_held() {
+        let ends: [Happening; 7] = [
+            ("inner", "frame-1", |stage| {
+                has_loaded(stage, "inner", "frame-1")
+            }),
+            ("inner", "frame-1", |stage| {
+                is_painted(stage, "inner", "frame-1", "new")
+            }),
+            ("page", "frame-3", |stage| {
+                has_loaded(stage, "page", "frame-3")
+            }),
+            ("page", "frame-3", |stage| {
+                is_painted(stage, "page", "frame-3", "new")
+            }),
+            ("page", "frame-3", |stage| {
+                stage.emit(PAGE, "Page.frameDetached", json!({"frameId": "frame-3"}));
+            }),
+            ("inner", "frame-3", |stage| {
+                stage.emit(
+                    PAGE,
+                    "Target.detachedFromTarget",
+                    json!({"sessionId": "inner"}),
+                );
+            }),
+            ("page", "main", |stage| {
+                stage.emit(PAGE, "Page.loadEventFired", json!({}))
+            }),
+        ];
+        for (number, (session, frame, ends)) in ends.into_iter().enumerate() {
+            let stage = Stage::set(Setting {
+                limits: Limits {
+                    frame: 2 * SOON,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            stage.open(HOME);
+            attach_a_frame(&stage);
+            stage.browser.cdp.hold("Page.captureScreenshot");
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls("Page.captureScreenshot", 1);
+            shows_another_document(&stage, session, frame);
+            has_loaded(&stage, "another", frame);
+            is_painted(&stage, session, frame, "old");
+            has_reached(&stage, session, frame, "new", "init");
+            stage.settle();
+            assert_eq!(resumed(&stage), ["inner", "page", "inner"], "{number}");
+            assert_eq!(holds(&stage), ["held", "let go"], "{number}");
+
+            ends(&stage);
+            stage.wait_for_calls("Page.captureScreenshot", 2);
+            assert!(freeze.try_recv().is_err());
+            stage.browser.cdp.release("Page.captureScreenshot");
+            wait_for(&freeze).unwrap();
+            assert!(stage.view().frozen.is_some());
+            assert_eq!(stage.notices(), [""; 0]);
+            assert_eq!(holds(&stage), ["held", "let go", "held"], "{number}");
+        }
+    }
+
+    #[test]
+    fn a_freeze_waits_until_a_document_that_has_just_arrived_is_shown() {
+        let arrivals: [Happening; 3] = [
+            ("page", "main", |stage| {
+                stage.commit("http://localhost:3000/next")
+            }),
+            ("page", "frame-3", |stage| {
+                shows_another_document(stage, "page", "frame-3")
+            }),
+            ("new", "frame-2", |stage| {
+                stage.emit(PAGE, "Target.attachedToTarget", child("new", "frame-2"));
+            }),
+        ];
+        for (session, frame, arrives) in arrivals {
+            let stage = Stage::opened();
+            arrives(&stage);
+            let freeze = stage.later(Request::Freeze);
+            stage.settle();
+            assert_eq!(holds(&stage), [""; 0], "{frame}");
+            assert!(freeze.try_recv().is_err(), "{frame}");
+            has_loaded(&stage, session, frame);
+            wait_for(&freeze).unwrap();
+            assert_eq!(holds(&stage), ["held"], "{frame}");
+        }
+        let stage = Stage::opened();
+        let frame = json!({"id": "main", "loaderId": "back", "url": HOME});
+        let restored = json!({"type": "BackForwardCacheRestore", "frame": frame});
+        stage.emit(PAGE, "Page.frameNavigated", restored);
+        let begun = Instant::now();
+        stage.freeze();
+        assert!(begun.elapsed() < Limits::default().frame);
+    }
+
+    #[test]
+    fn a_document_that_is_not_shown_is_waited_for_only_so_long() {
+        let stage = waiting_shortly_for_frames();
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        shows_another_document(&stage, "page", "frame-3");
+        let freeze = stage.later(Request::Freeze);
+        stage.wait_for_calls("Page.captureScreenshot", 1);
+        shows_another_document(&stage, "page", "frame-3");
+        stage.wait_for_calls("Page.captureScreenshot", 2);
+        stage.browser.cdp.release("Page.captureScreenshot");
+        wait_for(&freeze).unwrap();
+        assert_eq!(holds(&stage), ["held", "let go", "held"]);
+    }
+
+    #[test]
+    fn a_page_that_shows_nothing_yet_is_not_frozen_while_its_style_sheets_would_wait() {
+        let limits = Limits {
+            frame: Duration::from_millis(20),
+            freeze: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.commit("http://localhost:3000/next");
+        let error = stage.ask(Request::Freeze).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("読み込み"), "{}", error.message);
+        assert_eq!(holds(&stage), [""; 0]);
+        let loader = loader_of("http://localhost:3000/next");
+        is_painted(&stage, "page", "main", &loader);
+        stage.freeze();
+    }
+
+    #[test]
+    fn a_frame_of_another_process_that_shows_nothing_yet_is_picked_as_a_whole() {
+        let stage = waiting_shortly_for_frames();
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        attach_a_frame(&stage);
+        shows_another_document(&stage, "inner", "frame-1");
+        let calls = stage.calls_during(|| {
+            stage.freeze();
+            assert_eq!(picked(&stage).unwrap(), "#f");
+        });
+        assert_eq!(on("inner", &calls), [""; 0]);
+        stage.ask(Request::Unfreeze).unwrap();
+
+        has_reached(&stage, "inner", "frame-1", "new", "load");
+        stage.freeze();
+        assert_eq!(picked(&stage).unwrap(), "#f >>> #save");
+    }
+
+    #[test]
+    fn a_frame_that_never_stops_changing_ends_the_freeze_after_a_bounded_time() {
+        let answer = Duration::from_millis(400);
+        let limits = Limits {
+            answer,
+            ..Default::default()
+        };
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        let freeze = stage.later(Request::Freeze);
+        let begun = Instant::now();
+        let error = loop {
+            shows_another_document(&stage, "page", "frame-3");
+            stage.settle();
+            has_loaded(&stage, "page", "frame-3");
+            stage.settle();
+            if let Ok(answered) = freeze.try_recv() {
+                break answered.unwrap_err();
+            }
+            assert!(begun.elapsed() < SOON);
+        };
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(begun.elapsed() >= answer);
+        stage.wait_for_calls("Page.startScreencast", 2);
+        assert_eq!(holds(&stage).last(), Some(&"let go"));
+        assert_eq!(stage.view().frozen, None);
+    }
+
+    #[test]
+    fn a_frame_that_attaches_while_the_picture_is_taken_starts_and_is_in_the_picture() {
+        let stage = Stage::opened();
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let freeze = stage.later(Request::Freeze);
+        stage.wait_for_calls("Page.captureScreenshot", 1);
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 2);
+        stage.settle();
+        assert_eq!(resumed(&stage), ["page", "inner"]);
+        has_loaded(&stage, "inner", "frame-1");
+        stage.browser.cdp.release("Page.captureScreenshot");
+        wait_for(&freeze).unwrap();
+        assert_eq!(picked(&stage).unwrap(), "#f >>> #save");
+        let stopped = stage.browser.cdp.calls_of("Page.waitForDebugger");
+        let stopped: Vec<_> = stopped.iter().map(|call| call.session.as_deref()).collect();
+        assert_eq!(stopped, [PAGE, PAGE, Some("inner")]);
+    }
+
+    #[test]
+    fn a_page_whose_scripts_cannot_be_stopped_is_not_frozen() {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        let refusal = || Err(unavailable("not supported"));
+        stage
+            .browser
+            .cdp
+            .answer_once("Page.waitForDebugger", refusal());
+        let error = stage.ask(Request::Freeze).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.message.contains("not supported"), "{}", error.message);
+        stage.settle();
+        assert_eq!(stage.view().frozen, None);
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        stage.wait_for_calls("Page.startScreencast", 2);
+
+        stage
+            .browser
+            .cdp
+            .answer_once("Page.waitForDebugger", refusal());
+        stage.browser.cdp.hold("Page.waitForDebugger");
+        stage.freeze();
+        stage.browser.cdp.release("Page.waitForDebugger");
+        stage.until(|view| view.frozen.is_none());
+        let notices = stage.notices();
+        assert!(
+            matches!(&notices[..], [one] if one.contains("固定できません")),
+            "{notices:?}"
+        );
+        stage.freeze();
+        assert_eq!(picked(&stage).unwrap(), "#save");
+    }
+
+    #[test]
+    fn a_frame_of_another_process_whose_scripts_cannot_be_stopped_is_picked_as_a_whole() {
+        for is_late in [false, true] {
+            let stage = Stage::opened();
+            show_a_frame_of_another_process(&stage.browser.cdp);
+            attach_a_frame(&stage);
+            stage
+                .browser
+                .cdp
+                .answer_with("Page.waitForDebugger", |call| {
+                    match call.session.as_deref() {
+                        PAGE => Ok(json!({})),
+                        _ => Err(unavailable("not supported")),
+                    }
+                });
+            if is_late {
+                stage.browser.cdp.hold("Page.waitForDebugger");
+            }
+            stage.freeze();
+            stage.browser.cdp.release("Page.waitForDebugger");
+            stage.settle();
+            assert_eq!(picked(&stage).unwrap(), "#f", "{is_late}");
+            assert_eq!(stage.notices(), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_look_waits_until_the_picture_is_taken_and_a_freeze_until_the_look_has_ended() {
+        let stage = Stage::opened();
+        let inspect = || Request::Inspect {
+            target: selector("#save"),
+        };
+        stage.browser.cdp.hold("DOM.getOuterHTML");
+        let looked = stage.later(inspect());
+        stage.wait_for_calls("DOM.getOuterHTML", 1);
+        let freeze = stage.later(Request::Freeze);
+        stage.settle();
+        assert_eq!(holds(&stage), [""; 0]);
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        stage.browser.cdp.release("DOM.getOuterHTML");
+        wait_for(&looked).unwrap();
+        stage.wait_for_calls("Page.captureScreenshot", 1);
+
+        let looked = stage.later(inspect());
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of("DOM.querySelector").len(), 1);
+        stage.browser.cdp.release("Page.captureScreenshot");
+        wait_for(&freeze).unwrap();
+        wait_for(&looked).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of("DOM.querySelector").len(), 2);
+    }
+
+    #[test]
+    fn the_last_widget_detaching_ends_a_freeze() {
+        let stage = Stage::opened();
+        stage.ask_from_shell(Request::Status).unwrap();
+        let first = stage.host.attach(Outbox::new());
+        let second = stage.host.attach(Outbox::new());
+        stage.freeze();
+        stage.host.detach(first);
+        stage.settle();
+        assert!(stage.view().frozen.is_some());
+        stage.host.detach(second);
+        stage.until(|view| view.frozen.is_none());
+        assert_eq!(holds(&stage), ["held", "let go"]);
+        assert!(stage.browser.cdp.calls_of("Page.startScreencast").len() == 1);
+    }
+
+    #[test]
+    fn a_page_that_answers_nothing_takes_a_bounded_number_of_requests() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        let insert = || Request::Input {
+            event: InputEvent::Insert { text: "x".into() },
+        };
+        let waiting: Vec<_> = (0..MAX_JOBS).map(|_| stage.later(insert())).collect();
+        assert_eq!(code(stage.ask(insert())), ErrorCode::Unavailable);
+        stage.browser.cdp.release("Input.insertText");
+        assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
+    }
+
+    fn resize(viewport: Viewport) -> Request {
+        Request::SetViewport { viewport }
+    }
+
+    #[test]
+    fn every_path_that_waits_for_the_page_shares_one_limit() {
+        let stage = Stage::opened();
+        let resizes = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(resizes);
+        let before = stage.browser.cdp.calls_of(resizes).len();
+        let waiting: Vec<_> = (0..MAX_JOBS + 44)
+            .map(|_| stage.later(resize(Viewport::MOBILE)))
+            .collect();
+        stage.settle();
+        let sent = stage.browser.cdp.calls_of(resizes).len() - before;
+        assert_eq!(sent, MAX_JOBS);
+        let refused = &waiting[MAX_JOBS..];
+        assert!(
+            refused
+                .iter()
+                .all(|answered| wait_for(answered).unwrap_err().code == ErrorCode::Unavailable)
+        );
+        let view = stage.view();
+        let calls = stage.calls_during(|| {
+            for request in [
+                open(HOME),
+                Request::History {
+                    step: HistoryStep::Back,
+                },
+                resize(Viewport::TABLET),
+                Request::Resize {
+                    width: None,
+                    height: Some(600),
+                },
+                evaluate("x"),
+                click(selector("#a"), 1),
+                typed("A", "#a", true),
+                Request::Input {
+                    event: InputEvent::Insert { text: "x".into() },
+                },
+                Request::Inspect {
+                    target: selector("#a"),
+                },
+                Request::Screenshot { full_page: false },
+                Request::Screenshot { full_page: true },
+                Request::Freeze,
+            ] {
+                let reply = stage.ask(request.clone());
+                assert_eq!(code(reply), ErrorCode::Unavailable, "{request:?}");
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view(), view);
+        stage.browser.cdp.release(resizes);
+        assert!(
+            waiting[..MAX_JOBS]
+                .iter()
+                .all(|answered| wait_for(answered).is_ok())
+        );
+        stage.ask(evaluate("x")).unwrap();
+    }
+
+    #[test]
+    fn an_open_that_is_refused_sends_nothing_not_even_its_size() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        let insert = || Request::Input {
+            event: InputEvent::Insert { text: "x".into() },
+        };
+        let waiting: Vec<_> = (1..MAX_JOBS).map(|_| stage.later(insert())).collect();
+        stage.wait_for_calls("Input.insertText", waiting.len());
+        let before = stage.view();
+        let url = "http://localhost:3000/next";
+        let calls = stage.calls_during(|| {
+            let open = Request::Open {
+                url: url.into(),
+                viewport: Some(Viewport::TABLET),
+            };
+            assert_eq!(code(stage.ask(open)), ErrorCode::Unavailable);
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view(), before);
+        let calls = stage.calls_during(|| {
+            stage.ask(open(url)).unwrap();
+        });
+        assert_eq!(methods(&calls), ["Page.navigate"]);
+        stage.browser.cdp.release("Input.insertText");
+        assert!(waiting.iter().all(|answered| wait_for(answered).is_ok()));
+    }
+
+    #[test]
+    fn freezing_again_and_again_a_page_that_does_not_answer_ends_at_the_limit() {
+        let stage = Stage::opened();
+        let holding = "Page.getFrameTree";
+        stage.browser.cdp.hold(holding);
+        for _ in 0..MAX_JOBS {
+            let freeze = stage.later(Request::Freeze);
+            stage.ask(Request::Unfreeze).unwrap();
+            assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
+        }
+        assert_eq!(holds(&stage).last(), Some(&"let go"));
+        let calls = stage.calls_during(|| {
+            assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Unavailable);
+        });
+        assert_eq!(calls, []);
+        stage.browser.cdp.release(holding);
+        let logged = stage.view().console_seq;
+        stage.emit(
+            PAGE,
+            "Runtime.consoleAPICalled",
+            json!({"type": "log", "args": []}),
+        );
+        stage.until(|view| view.console_seq > logged);
+        stage.freeze();
+    }
+
+    #[test]
+    fn a_page_that_answers_nothing_is_still_left_when_it_moves_to_a_blob() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        let insert = || Request::Input {
+            event: InputEvent::Insert { text: "x".into() },
+        };
+        let _waiting: Vec<_> = (0..MAX_JOBS).map(|_| stage.later(insert())).collect();
+        stage.wait_for_calls("Input.insertText", MAX_JOBS);
+        stage.commit(BLOB);
+        let navigations = stage.wait_for_calls("Page.navigate", 2);
+        assert_eq!(navigations[1].params["url"], BLANK);
+    }
+
+    fn mark_at(frame: u64, x: f64, y: f64) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: MarkRequest::Element(Target::Point { x, y }),
+            comment: "広げる".into(),
+        }
+    }
+
+    fn scrolled_by(stage: &Stage, y: f64) {
+        stage.browser.cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(json!({"cssVisualViewport": {"scale": 1.0, "pageX": 5.0, "pageY": y}})),
+        );
+    }
+
+    #[test]
+    fn a_mark_uses_what_was_measured_at_the_freeze_and_measures_nothing_again() {
+        let stage = Stage::opened();
+        for y in [1200.25, 40.0] {
+            scrolled_by(&stage, y);
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold("Page.getLayoutMetrics");
+            let calls = stage.calls_during(|| {
+                for _ in 0..3 {
+                    stage.ask(mark_at(frame, 10.4, 20.5)).unwrap();
+                }
+                let target = Target::Point { x: 10.4, y: 20.5 };
+                stage.ask(Request::Inspect { target }).unwrap();
+            });
+            assert!(!methods(&calls).contains(&"Page.getLayoutMetrics"));
+            let mut places = calls;
+            places.retain(|call| call.method == "DOM.getNodeForLocation");
+            assert_eq!(places.len(), 4);
+            let y = (20.5_f64 + y).round() as i64;
+            assert!(places.iter().all(|c| c.params == json!({"x": 15, "y": y})));
+            stage.browser.cdp.release("Page.getLayoutMetrics");
+            stage.ask(Request::Unfreeze).unwrap();
+        }
+        assert_eq!(stage.feedback().annotations.len(), 6);
+        let target = Target::Point { x: 1.0, y: 1.0 };
+        let calls = stage.calls_during(|| {
+            stage.ask(Request::Inspect { target }).unwrap();
+        });
+        assert!(methods(&calls).contains(&"Page.getLayoutMetrics"));
+    }
+
+    #[test]
+    fn a_slow_look_at_a_frozen_page_holds_up_no_one_and_still_gives_its_mark() {
+        for slow in [
+            "DOM.getNodeForLocation",
+            "Runtime.callFunctionOn",
+            "DOM.getOuterHTML",
+        ] {
+            let stage = Stage::opened();
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold(slow);
+            let marked = stage.later(mark_at(frame, 20.0, 30.0));
+            stage.wait_for_calls(slow, 1);
+            stage.emit(PAGE, "Page.screencastFrame", self::frame(1, 1.0));
+            stage.wait_for_calls("Page.screencastFrameAck", 1);
+            stage.settle();
+            assert!(marked.try_recv().is_err(), "{slow}");
+            assert_eq!(stage.feedback().annotations, []);
+            stage.browser.cdp.release(slow);
+            let marked = wait_for(&marked).unwrap().reply;
+            assert!(matches!(marked, Reply::Annotation(_)), "{slow}");
+            assert_eq!(stage.feedback().annotations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_look_that_is_not_answered_in_time_marks_nothing_and_the_next_one_does() {
+        let stage = Stage::set(Setting {
+            limits: at_once(),
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let frame = stage.freeze().id;
+        stage.browser.cdp.hold("DOM.getNodeForLocation");
+        let first = stage.later(mark_at(frame, 1.0, 1.0));
+        assert_eq!(wait_for(&first).unwrap_err().code, ErrorCode::Timeout);
+        assert_eq!(stage.feedback().annotations, []);
+        stage.browser.cdp.release("DOM.getNodeForLocation");
+        stage.ask(mark_at(frame, 2.0, 2.0)).unwrap();
+        assert_eq!(stage.feedback().annotations.len(), 1);
+    }
+
+    #[test]
+    fn a_look_that_outlives_its_picture_marks_nothing() {
+        let ends: [fn(&Stage); 3] = [
+            |stage| drop(stage.ask(Request::Unfreeze)),
+            |stage| stage.commit("http://localhost:3000/late"),
+            |stage| {
+                stage.ask(Request::Unfreeze).unwrap();
+                stage.freeze();
+            },
+        ];
+        for ends in ends {
+            let stage = Stage::opened();
+            let frame = stage.freeze().id;
+            stage.browser.cdp.hold("DOM.getNodeForLocation");
+            let begun = stage.later(mark_at(frame, 1.0, 1.0));
+            let waiting = stage.later(mark_at(frame, 2.0, 2.0));
+            stage.wait_for_calls("DOM.getNodeForLocation", 1);
+            ends(&stage);
+            for refused in [begun, waiting] {
+                assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Conflict);
+            }
+            stage.browser.cdp.release("DOM.getNodeForLocation");
+            stage.settle();
+            assert_eq!(stage.feedback().annotations, []);
+            assert!(stage.browser.cdp.calls_of("DOM.describeNode").is_empty());
+        }
+    }
+
+    #[test]
+    fn looks_and_clicks_use_the_nodes_of_the_page_one_after_the_other() {
+        let stage = Stage::opened();
+        let target = || selector("#save");
+        let inspect = || Request::Inspect { target: target() };
+        let steps = |calls: &[Call]| -> Vec<String> {
+            let known = ["DOM.getDocument", "DOM.getOuterHTML", "DOM.getBoxModel"];
+            let mut names = methods(calls);
+            names.retain(|name| known.contains(name));
+            names.into_iter().map(str::to_owned).collect()
+        };
+        let look = ["DOM.getDocument", "DOM.getBoxModel", "DOM.getOuterHTML"];
+        let clicked = ["DOM.getDocument", "DOM.getBoxModel"];
+
+        stage.browser.cdp.hold("DOM.getOuterHTML");
+        let calls = stage.calls_during(|| {
+            let answers = [inspect(), inspect(), click(target(), 1)].map(|r| stage.later(r));
+            stage.wait_for_calls("DOM.getOuterHTML", 1);
+            stage.settle();
+            assert_eq!(stage.browser.cdp.calls_of("DOM.getDocument").len(), 1);
+            stage.browser.cdp.release("DOM.getOuterHTML");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        let mut order = steps(&calls);
+        assert_eq!(order.drain(..3).as_slice(), look);
+        assert!(
+            order == [&look[..], &clicked[..]].concat()
+                || order == [&clicked[..], &look[..]].concat(),
+            "{order:?}"
+        );
+
+        stage.browser.cdp.hold("DOM.scrollIntoViewIfNeeded");
+        let calls = stage.calls_during(|| {
+            let answers = [click(target(), 1), inspect()].map(|r| stage.later(r));
+            stage.wait_for_calls("DOM.scrollIntoViewIfNeeded", 2);
+            stage.settle();
+            stage.browser.cdp.release("DOM.scrollIntoViewIfNeeded");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        assert_eq!(steps(&calls), [&clicked[..], &look[..]].concat());
+    }
+
+    #[test]
+    fn marks_that_are_looked_up_together_stay_within_the_limit_of_annotations() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        stage.browser.cdp.hold("DOM.getNodeForLocation");
+        let marked: Vec<_> = (0..MAX_ANNOTATIONS + 2)
+            .map(|_| stage.later(mark_at(frame, 1.0, 1.0)))
+            .collect();
+        stage.wait_for_calls("DOM.getNodeForLocation", 1);
+        stage.settle();
+        stage.browser.cdp.release("DOM.getNodeForLocation");
+        let mut codes: Vec<_> = marked
+            .iter()
+            .map(|answered| wait_for(answered).err().map(|error| error.code))
+            .collect();
+        assert_eq!(
+            codes.split_off(MAX_ANNOTATIONS),
+            [Some(ErrorCode::TooLarge), Some(ErrorCode::TooLarge)]
+        );
+        assert!(codes.iter().all(Option::is_none));
+        assert_eq!(stage.feedback().annotations.len(), MAX_ANNOTATIONS);
+    }
+
+    fn typed(text: &str, field: &str, submit: bool) -> Request {
+        Request::Type {
+            text: text.into(),
+            target: Some(selector(field)),
+            submit,
+        }
+    }
+
+    fn with_two_fields(limits: Limits) -> Stage {
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.answer_with("DOM.querySelector", |call| {
+            Ok(json!({"nodeId": if call.params["selector"] == "#a" { 11 } else { 22 }}))
+        });
+        stage
+    }
+
+    fn acts(calls: &[Call]) -> Vec<String> {
+        calls
+            .iter()
+            .filter_map(|call| match call.method.as_str() {
+                "DOM.focus" => Some(format!("focus {}", call.params["nodeId"])),
+                "Input.insertText" => Some(format!("insert {}", call.params["text"])),
+                "Input.dispatchKeyEvent" => Some(format!("key {}", call.params["key"])),
+                "Input.dispatchMouseEvent" => Some(format!("mouse {}", call.params["type"])),
+                "Runtime.evaluate" => Some("evaluate".to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at_once() -> Limits {
+        Limits {
+            answer: Duration::from_millis(100),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_clients_that_type_at_once_each_reach_their_own_field() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.focus");
+        let calls = stage.calls_during(|| {
+            let first = stage.later(typed("A", "#a", true));
+            stage.wait_for_calls("DOM.focus", 1);
+            let second = stage.host.submit(typed("B", "#b", false), Origin::Cli);
+            stage.settle();
+            stage.browser.cdp.release("DOM.focus");
+            wait_for(&first).unwrap();
+            wait_for(&second).unwrap();
+        });
+        assert_eq!(
+            acts(&calls),
+            [
+                "focus 11",
+                "insert \"A\"",
+                "key \"Enter\"",
+                "key \"Enter\"",
+                "focus 22",
+                "insert \"B\""
+            ]
+        );
+    }
+
+    #[test]
+    fn what_may_move_the_focus_waits_in_order_until_the_typing_has_ended() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("Input.insertText");
+        let press = InputEvent::Press {
+            x: 1.0,
+            y: 1.0,
+            button: Button::Left,
+            count: 1,
+            mods: Mods::default(),
+        };
+        let calls = stage.calls_during(|| {
+            let mut answers = vec![stage.later(typed("A", "#a", true))];
+            stage.wait_for_calls("Input.insertText", 1);
+            answers.push(stage.later(Request::Input { event: press }));
+            answers.push(stage.later(evaluate("other.focus()")));
+            answers.push(stage.later(click(Target::Point { x: 1.0, y: 1.0 }, 1)));
+            stage.settle();
+            assert_eq!(
+                acts(&stage.browser.cdp.calls()),
+                ["focus 11", "insert \"A\""]
+            );
+            stage.browser.cdp.release("Input.insertText");
+            for answer in answers {
+                wait_for(&answer).unwrap();
+            }
+        });
+        assert_eq!(
+            acts(&calls)[2..],
+            [
+                "key \"Enter\"",
+                "key \"Enter\"",
+                "mouse \"mousePressed\"",
+                "evaluate",
+                "mouse \"mouseMoved\"",
+                "mouse \"mousePressed\"",
+                "mouse \"mouseReleased\""
+            ]
+        );
+    }
+
+    #[test]
+    fn typing_waits_for_an_earlier_click() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.scrollIntoViewIfNeeded");
+        let calls = stage.calls_during(|| {
+            let clicked = stage.later(click(selector("#b"), 1));
+            stage.wait_for_calls("DOM.scrollIntoViewIfNeeded", 1);
+            let typed = stage.later(typed("A", "#a", false));
+            stage.settle();
+            stage.browser.cdp.release("DOM.scrollIntoViewIfNeeded");
+            wait_for(&clicked).unwrap();
+            wait_for(&typed).unwrap();
+        });
+        assert_eq!(
+            acts(&calls),
+            [
+                "mouse \"mouseMoved\"",
+                "mouse \"mousePressed\"",
+                "mouse \"mouseReleased\"",
+                "focus 11",
+                "insert \"A\""
+            ]
+        );
+    }
+
+    #[test]
+    fn what_waits_too_long_for_a_typing_is_refused_and_never_sent() {
+        let stage = with_two_fields(at_once());
+        stage.browser.cdp.hold("DOM.focus");
+        let calls = stage.calls_during(|| {
+            let typing = stage.later(typed("A", "#a", true));
+            assert_eq!(code(stage.ask(evaluate("x"))), ErrorCode::Conflict);
+            assert_eq!(
+                wait_for(&typing).unwrap_err().code,
+                ErrorCode::OutcomeUnknown
+            );
+            stage.browser.cdp.release("DOM.focus");
+        });
+        assert_eq!(acts(&calls), ["focus 11"]);
+        stage.ask(typed("B", "#b", false)).unwrap();
+        stage.ask(evaluate("x")).unwrap();
+    }
+
+    #[test]
+    fn typing_goes_on_once_an_earlier_evaluation_has_run_out_of_time() {
+        let stage = with_two_fields(at_once());
+        stage.browser.cdp.hold("Runtime.evaluate");
+        let evaluation = stage.later(evaluate("new Promise(() => {})"));
+        stage.wait_for_calls("Runtime.evaluate", 1);
+        assert_eq!(
+            wait_for(&evaluation).unwrap_err().code,
+            ErrorCode::OutcomeUnknown
+        );
+        assert_eq!(stage.ask(typed("A", "#a", false)), Ok(Reply::Done));
+    }
+
+    #[test]
+    fn a_text_that_is_not_inserted_is_not_submitted() {
+        let stage = with_two_fields(at_once());
+        stage
+            .browser
+            .cdp
+            .answer_once("Input.insertText", Err(unavailable("no focused frame")));
+        let calls = stage.calls_during(|| {
+            let refused = stage.ask(typed("A", "#a", true)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Unavailable);
+            assert!(refused.message.contains("Enter は送っていません"));
+            stage.browser.cdp.hold("Input.insertText");
+            assert_eq!(
+                code(stage.ask(typed("B", "#b", true))),
+                ErrorCode::OutcomeUnknown
+            );
+            stage.browser.cdp.release("Input.insertText");
+        });
+        assert_eq!(
+            acts(&calls),
+            ["focus 11", "insert \"A\"", "focus 22", "insert \"B\""]
+        );
+    }
+
+    #[test]
+    fn a_page_that_moves_gets_nothing_meant_for_the_one_before() {
+        let moves: [fn(&Stage); 3] = [
+            |stage| stage.commit("http://localhost:3000/next"),
+            |stage| drop(stage.later(open("http://localhost:3000/next"))),
+            |stage| {
+                let step = HistoryStep::Reload;
+                drop(stage.later(Request::History { step }));
+            },
+        ];
+        for moves in moves {
+            for (held, expected, sent) in [
+                ("DOM.focus", ErrorCode::Conflict, &["focus 11"][..]),
+                (
+                    "Input.insertText",
+                    ErrorCode::OutcomeUnknown,
+                    &["focus 11", "insert \"A\""][..],
+                ),
+            ] {
+                let stage = with_two_fields(Limits::default());
+                stage.browser.cdp.hold(held);
+                let calls = stage.calls_during(|| {
+                    let typing = stage.later(typed("A", "#a", true));
+                    stage.wait_for_calls(held, 1);
+                    let waiting = stage.later(evaluate("x"));
+                    stage.settle();
+                    moves(&stage);
+                    assert_eq!(wait_for(&typing).unwrap_err().code, expected);
+                    assert_eq!(wait_for(&waiting).unwrap_err().code, ErrorCode::Conflict);
+                    stage.browser.cdp.release(held);
+                });
+                assert_eq!(acts(&calls), sent);
+                stage.ask(evaluate("x")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_that_moves_the_page_has_succeeded() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("Input.dispatchKeyEvent");
+        let typing = stage.later(typed("A", "#a", true));
+        stage.wait_for_calls("Input.dispatchKeyEvent", 2);
+        stage.commit("http://localhost:3000/next");
+        stage.settle();
+        assert_eq!(stage.ask(evaluate("x")), Ok(Reply::Value(Value::Null)));
+        stage.browser.cdp.release("Input.dispatchKeyEvent");
+        assert_eq!(wait_for(&typing).unwrap().reply, Reply::Done);
+    }
+
+    #[test]
+    fn a_freeze_comes_after_what_still_waits_for_a_typing() {
+        let stage = with_two_fields(Limits::default());
+        stage.browser.cdp.hold("DOM.focus");
+        let typing = stage.later(typed("A", "#a", false));
+        stage.wait_for_calls("DOM.focus", 1);
+        let evaluation = stage.later(evaluate("x"));
+        let freeze = stage.later(Request::Freeze);
+        stage.settle();
+        assert_eq!(holds(&stage), [""; 0]);
+        stage.browser.cdp.release("DOM.focus");
+        for answer in [typing, evaluation, freeze] {
+            wait_for(&answer).unwrap();
+        }
+        let calls = stage.browser.cdp.calls();
+        let at = |method: &str| calls.iter().position(|call| call.method == method);
+        assert!(at("Input.insertText") < at("Runtime.evaluate"));
+        assert!(at("Runtime.evaluate") < at("Page.waitForDebugger"));
+    }
+
+    #[test]
+    fn no_secret_of_an_address_is_shown_in_a_title_or_after_a_long_user_info() {
+        let stage = Stage::opened();
+        for (url, title, shown_url, shown_title) in [
+            (
+                "http://localhost:3000/?token=dummy".to_owned(),
+                "localhost:3000/?token=dummy",
+                "http://localhost:3000/?token=[非表示]",
+                "localhost:3000/?token=[非表示]",
+            ),
+            (
+                format!("https://dummy:{}@h.test/a", "x".repeat(5 * 2_048)),
+                "Sign in: HTTPS://dummy:dummy@h.test/a now",
+                "https://h.test/a",
+                "Sign in: HTTPS://h.test/a now",
+            ),
+        ] {
+            stage.browser.cdp.answer(
+                "Page.getNavigationHistory",
+                Ok(json!({"currentIndex": 0, "entries": [{"id": 1, "url": url, "title": title}]})),
+            );
+            stage.commit(&url);
+            stage.emit(PAGE, "Page.loadEventFired", json!({}));
+            let view = stage.until(|view| view.load == Load::Loaded && view.url == shown_url);
+            assert_eq!(view.title, shown_title);
+            let frozen = stage.freeze();
+            assert_eq!(
+                (frozen.url.as_str(), frozen.title.as_str()),
+                (shown_url, shown_title)
+            );
+            stage.ask(Request::Unfreeze).unwrap();
+        }
     }
 }

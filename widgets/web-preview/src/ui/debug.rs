@@ -631,7 +631,7 @@ mod tests {
     use noa_gpui_scene::Size;
     use web_preview::model::{CssRect, Feedback};
 
-    use super::super::panel::Mode;
+    use super::super::panel::{Asked, Mode};
     use super::*;
 
     struct Bench {
@@ -668,6 +668,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
+                resized: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let panel = DebugPanel::build(&mut tree, window, &state);

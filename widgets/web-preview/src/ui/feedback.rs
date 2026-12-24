@@ -852,6 +852,7 @@ mod tests {
     use web_preview::wire::Reply;
 
     use super::*;
+    use crate::ui::panel::Asked;
     use crate::ui::{FEEDBACK_TAB, WebPreview};
 
     #[derive(Default)]
@@ -1001,6 +1002,7 @@ mod tests {
                 feedback: feedback(),
                 prompt: draft("本文"),
                 selected: None,
+                resized: Asked::Never,
                 wake: Arc::new(move || *wakes.lock().unwrap() += 1),
             };
             let letters = Rc::new(RefCell::new(Letters::default()));

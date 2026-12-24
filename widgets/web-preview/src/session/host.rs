@@ -1,34 +1,2531 @@
-use std::sync::{Arc, mpsc};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use super::page::Page;
+use super::devtools::{Recorder, now_ms, shown_text, shown_url};
+use super::page::{
+    Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
+    plain, reply,
+};
 use super::{Answer, Config, Origin, Session};
-use crate::browser::Launcher;
-use crate::error::Result;
+use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
+use crate::error::{Error, ErrorCode, Result};
+use crate::feedback::annotate::{self, Overlay};
+use crate::feedback::prompt;
+use crate::frame::Rgba;
+use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_SHOTS, STOP_GRACE};
+use crate::model::{
+    Annotation, CssRect, Feedback, FrameMeta, FrozenFrame, ImageFormat, Level, Load, Mark, Phase,
+    PromptDraft, SessionView, Viewport,
+};
 use crate::outbox::Outbox;
-use crate::wire::Request;
+use crate::wire::{MarkRequest, Reply, Request};
+use crate::{frame, paths, policy};
 
-pub struct Host;
+const QUEUE: usize = 64;
+const SIGNALS_AT_ONCE: usize = 64;
+const MESSAGES_TAKE_AT_MOST: Duration = Duration::from_millis(100);
+const WAIT_IN_USE: Duration = Duration::from_millis(4);
+const WAIT_AT_REST: Duration = Duration::from_millis(30);
+const IN_USE_AFTER_A_MESSAGE: Duration = Duration::from_secs(2);
+const TIME_FOR_AN_EXIT_REPORT: Duration = Duration::from_millis(500);
+const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
+const PNG: &str = "png";
+
+enum Message {
+    Request {
+        request: Request,
+        origin: Origin,
+        answer: Answers,
+    },
+    Attach {
+        watcher: u64,
+        outbox: Arc<Outbox>,
+    },
+    Detach {
+        watcher: u64,
+    },
+    Launched(Result<Box<Live>>),
+    Retired(Result<()>),
+    Dropped,
+}
+
+struct Live {
+    page: Page,
+    process: Box<dyn BrowserProcess>,
+    product: String,
+}
+
+enum Errand {
+    Launch {
+        browser: Option<PathBuf>,
+        viewport: Viewport,
+    },
+    Retire {
+        cdp: Box<dyn Cdp>,
+        process: Box<dyn BrowserProcess>,
+    },
+}
+
+struct Keeper {
+    launcher: Box<dyn Launcher>,
+    limits: Limits,
+    host: SyncSender<Message>,
+}
+
+impl Keeper {
+    fn run(mut self, errands: Receiver<Errand>) {
+        for errand in errands {
+            let message = match errand {
+                Errand::Launch { browser, viewport } => {
+                    Message::Launched(self.launch(browser, viewport))
+                }
+                Errand::Retire { cdp, process } => Message::Retired(retire(cdp, process)),
+            };
+            if self.host.send(message).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn launch(&mut self, browser: Option<PathBuf>, viewport: Viewport) -> Result<Box<Live>> {
+        let Launched {
+            cdp,
+            process,
+            product,
+        } = self.launcher.launch(browser.as_deref())?;
+        match Page::attach(cdp, viewport, self.limits) {
+            Ok(page) => Ok(Box::new(Live {
+                page,
+                process,
+                product,
+            })),
+            Err(Unprepared { cdp, error }) => {
+                let stopped = retire(cdp, process);
+                Err(match stopped {
+                    Ok(()) => error,
+                    Err(left) => Error::new(
+                        error.code,
+                        format!("{error}（ブラウザを停止できませんでした: {left}）"),
+                    ),
+                })
+            }
+        }
+    }
+}
+
+fn retire(mut cdp: Box<dyn Cdp>, mut process: Box<dyn BrowserProcess>) -> Result<()> {
+    if cdp
+        .send(None, "Browser.close", serde_json::json!({}))
+        .is_ok()
+    {
+        let until = Instant::now() + STOP_GRACE;
+        while process.exited().is_none() && Instant::now() < until {
+            thread::sleep(EXIT_LOOK_INTERVAL);
+        }
+    }
+    drop(cdp);
+    process.stop()
+}
+
+struct PromptOrder {
+    feedback: Feedback,
+    shots: Vec<(FrozenFrame, PathBuf)>,
+    answer: Answers,
+}
+
+fn write_prompts(orders: Receiver<PromptOrder>) {
+    for PromptOrder {
+        feedback,
+        shots,
+        answer,
+    } in orders
+    {
+        let draft = write_prompt(&feedback, &shots, prompt::compose, annotated);
+        reply(answer, draft.map(|draft| plain(Reply::Prompt(draft))));
+    }
+}
+
+fn write_prompt(
+    feedback: &Feedback,
+    shots: &[(FrozenFrame, PathBuf)],
+    compose: impl FnOnce(&Feedback, &[(u64, PathBuf)]) -> Result<PromptDraft>,
+    annotated: impl Fn(&FrozenFrame, &[Annotation]) -> Result<Vec<u8>>,
+) -> Result<PromptDraft> {
+    let named: Vec<(u64, PathBuf)> = shots
+        .iter()
+        .map(|(frame, path)| (frame.id, path.clone()))
+        .collect();
+    let draft = compose(feedback, &named)?;
+    for (frame, path) in shots {
+        let marks: Vec<Annotation> = feedback
+            .annotations
+            .iter()
+            .filter(|annotation| annotation.frame == frame.id)
+            .cloned()
+            .collect();
+        paths::write_private(path, &annotated(frame, &marks)?)?;
+    }
+    Ok(draft)
+}
+
+fn annotated(shown: &FrozenFrame, annotations: &[Annotation]) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(&shown.path).map_err(|error| {
+        Error::new(
+            ErrorCode::Storage,
+            format!("画像を読めません: {}: {error}", shown.path.display()),
+        )
+    })?;
+    let mut image = frame::decode(ImageFormat::Png, &bytes)?;
+    draw_marks(&mut image, shown, annotations);
+    frame::encode_png(&image)
+}
+
+fn draw_marks(image: &mut Rgba, shown: &FrozenFrame, annotations: &[Annotation]) {
+    let overlay = Overlay {
+        annotations,
+        hover: None,
+        drag: None,
+    };
+    annotate::draw(image, shown.css_width, &overlay);
+}
+
+pub(super) struct Shots {
+    directory: PathBuf,
+    last_id: u64,
+}
+
+impl Shots {
+    pub(super) fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    fn path(&self, id: u64, kind: &str) -> PathBuf {
+        self.directory.join(format!("{id:020}-{kind}.{PNG}"))
+    }
+
+    fn keep_newest(&self, needed: &[&PathBuf]) -> Result<()> {
+        let failed = |error: std::io::Error| {
+            Error::new(
+                ErrorCode::Storage,
+                format!(
+                    "古い画像を整理できません: {}: {error}",
+                    self.directory.display()
+                ),
+            )
+        };
+        let mut pictures = Vec::new();
+        for entry in std::fs::read_dir(&self.directory).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            if path.extension().is_some_and(|extension| extension == PNG) {
+                pictures.push(path);
+            }
+        }
+        pictures.sort_unstable();
+        let surplus = pictures.len().saturating_sub(MAX_SHOTS);
+        for path in &pictures[..surplus] {
+            if !needed.contains(&path) {
+                std::fs::remove_file(path).map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct State {
+    identity: PathBuf,
+    pub(super) file_root: Option<PathBuf>,
+    phase: Phase,
+    browser: Option<String>,
+    pub(super) url: String,
+    pub(super) title: String,
+    pub(super) load: Load,
+    pub(super) can_go_back: bool,
+    pub(super) can_go_forward: bool,
+    pub(super) viewport: Viewport,
+    pub(super) frozen: Option<FrozenFrame>,
+    feedback: Feedback,
+    pub(super) recorder: Recorder,
+    pub(super) shots: Shots,
+    pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
+    picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
+    last_frame: u64,
+    published: Option<SessionView>,
+}
+
+impl State {
+    fn new(config: &Config, shots: PathBuf) -> Self {
+        Self {
+            identity: config.identity.clone(),
+            file_root: config.file_root.clone(),
+            phase: Phase::Starting,
+            browser: None,
+            url: String::new(),
+            title: String::new(),
+            load: Load::Blank,
+            can_go_back: false,
+            can_go_forward: false,
+            viewport: Viewport::DESKTOP,
+            frozen: None,
+            feedback: Feedback::default(),
+            recorder: Recorder::new(),
+            shots: Shots {
+                directory: shots,
+                last_id: now_ms(),
+            },
+            watchers: Vec::new(),
+            picture: None,
+            last_frame: 0,
+            published: None,
+        }
+    }
+
+    pub(super) fn view(&mut self) -> SessionView {
+        let (console_seq, network_seq) = self.recorder.seqs();
+        let revision = self.published.as_ref().map_or(1, |view| view.revision);
+        let mut view = SessionView {
+            revision,
+            identity: self.identity.clone(),
+            phase: self.phase.clone(),
+            browser: self.browser.clone(),
+            url: shown_url(&self.url),
+            title: self.title.clone(),
+            load: self.load.clone(),
+            can_go_back: self.can_go_back,
+            can_go_forward: self.can_go_forward,
+            viewport: self.viewport,
+            frozen: self.frozen.clone(),
+            console_seq,
+            network_seq,
+            feedback_revision: self.feedback.revision,
+        };
+        if self.published.as_ref() != Some(&view) {
+            if self.published.is_some() {
+                view.revision += 1;
+            }
+            for (_, outbox) in &self.watchers {
+                outbox.put_session(view.clone());
+            }
+            self.published = Some(view.clone());
+        }
+        view
+    }
+
+    fn publish(&mut self) {
+        self.view();
+    }
+
+    pub(super) fn show_frame(
+        &mut self,
+        format: ImageFormat,
+        css_width: f64,
+        css_height: f64,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        self.last_frame += 1;
+        let meta = FrameMeta {
+            seq: self.last_frame,
+            format,
+            css_width,
+            css_height,
+            frozen: self.frozen.as_ref().map(|frame| frame.id),
+        };
+        for (_, outbox) in &self.watchers {
+            outbox.put_frame(meta.clone(), bytes.clone());
+        }
+        self.picture = Some((meta, bytes));
+    }
+
+    pub(super) fn freeze(&mut self, frame: FrozenFrame, png: Arc<Vec<u8>>) {
+        let (css_width, css_height) = (frame.css_width, frame.css_height);
+        self.frozen = Some(frame);
+        self.show_frame(ImageFormat::Png, css_width, css_height, png);
+        self.publish();
+    }
+
+    pub(super) fn frozen_picture(&self) -> Option<Arc<Vec<u8>>> {
+        let (_, png) = self.picture.as_ref().filter(|_| self.frozen.is_some())?;
+        Some(png.clone())
+    }
+
+    pub(super) fn thaw(&mut self) -> bool {
+        let was_frozen = self.frozen.take().is_some();
+        if was_frozen {
+            self.picture = None;
+            self.publish();
+        }
+        was_frozen
+    }
+
+    pub(super) fn forget_page(&mut self, reason: &str) {
+        self.thaw();
+        self.picture = None;
+        self.can_go_back = false;
+        self.can_go_forward = false;
+        if self.load == Load::Loading {
+            self.load = Load::Failed {
+                reason: reason.to_owned(),
+            };
+        }
+        self.recorder.abandon_requests(reason);
+    }
+
+    pub(super) fn store_shot(&mut self, id: u64, kind: &str, png: &[u8]) -> Result<PathBuf> {
+        let path = self.shots.path(id, kind);
+        paths::write_private(&path, png)?;
+        self.tidy_shots()?;
+        Ok(path)
+    }
+
+    fn tidy_shots(&self) -> Result<()> {
+        let needed: Vec<&PathBuf> = self
+            .feedback
+            .frames
+            .iter()
+            .chain(&self.frozen)
+            .map(|frame| &frame.path)
+            .collect();
+        self.shots.keep_newest(&needed)
+    }
+
+    fn picture_to_mark(&self, frame: u64) -> Result<FrozenFrame> {
+        let shown = self.frozen.as_ref().filter(|shown| shown.id == frame);
+        let shown = shown.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Conflict,
+                "画面が変わりました。今の画面でもう一度選んでください",
+            )
+        })?;
+        if self.feedback.annotations.len() >= MAX_ANNOTATIONS {
+            return Err(Error::new(
+                ErrorCode::TooLarge,
+                format!("注釈は {MAX_ANNOTATIONS} 件までです。不要な注釈を削除してください"),
+            ));
+        }
+        Ok(shown.clone())
+    }
+
+    pub(super) fn annotate(&mut self, frame: u64, mark: Mark, comment: String) -> Result<Reply> {
+        let shown = self.picture_to_mark(frame)?;
+        let annotation = Annotation {
+            id: self.shots.next_id(),
+            frame,
+            mark,
+            comment,
+        };
+        let added = annotation.clone();
+        self.change_feedback(move |feedback| {
+            if feedback.frames.iter().all(|known| known.id != shown.id) {
+                feedback.frames.push(shown);
+            }
+            feedback.annotations.push(added);
+        });
+        Ok(Reply::Annotation(Box::new(annotation)))
+    }
+
+    fn change_feedback(&mut self, change: impl FnOnce(&mut Feedback)) {
+        change(&mut self.feedback);
+        self.feedback.revision += 1;
+        let Feedback {
+            frames,
+            annotations,
+            ..
+        } = &mut self.feedback;
+        frames.retain(|frame| annotations.iter().any(|a| a.frame == frame.id));
+    }
+}
+
+#[derive(Default)]
+struct Launching {
+    restart: Option<Answers>,
+    open: Option<Answers>,
+}
+
+impl Launching {
+    fn answer(self, result: impl Fn() -> Result<Answer>) {
+        for answer in self.restart.into_iter().chain(self.open) {
+            reply(answer, result());
+        }
+    }
+}
+
+struct Ending {
+    reason: String,
+    answers: Vec<Answers>,
+    failure: Option<Error>,
+}
+
+struct Lost {
+    reason: String,
+    since: Instant,
+}
+
+struct Worker {
+    state: State,
+    live: Option<Box<Live>>,
+    lost: Option<Lost>,
+    launching: Option<Launching>,
+    retiring: usize,
+    ending: Option<Ending>,
+    override_browser: Option<PathBuf>,
+    keeper: Sender<Errand>,
+    prompts: Sender<PromptOrder>,
+    lease: Duration,
+    started: Instant,
+    last_cli: Option<Instant>,
+    last_message: Instant,
+    ended: Arc<Mutex<Option<String>>>,
+}
+
+fn not_ready(phase: &Phase) -> Error {
+    match phase {
+        Phase::Starting => Error::new(
+            ErrorCode::Unavailable,
+            "ブラウザを起動しています。少し待ってからもう一度実行してください",
+        ),
+        Phase::NoBrowser { searched } => Error::new(
+            ErrorCode::NoBrowser,
+            format!("ブラウザが見つかりません: {}", searched.join("、")),
+        ),
+        Phase::Crashed { reason } => Error::new(ErrorCode::BrowserCrashed, reason.clone()),
+        Phase::Closed { reason } => ended_error(reason),
+        Phase::Ready => Error::new(ErrorCode::Unavailable, "ブラウザが応答していません"),
+    }
+}
+
+fn ended_error(reason: &str) -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        format!("プレビューは終了しました: {reason}"),
+    )
+}
+
+fn checked_viewport(viewport: Viewport) -> Result<Viewport> {
+    let presets = [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP];
+    if presets.contains(&viewport) || Viewport::custom(viewport.width, viewport.height)? == viewport
+    {
+        Ok(viewport)
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "画面サイズは mobile、tablet、desktop または独自の幅と高さで指定してください",
+        ))
+    }
+}
+
+fn checked_comment(comment: String) -> Result<String> {
+    let length = comment.chars().count();
+    if length > MAX_COMMENT_CHARS {
+        return Err(Error::new(
+            ErrorCode::TooLarge,
+            format!("コメントが長すぎます（{length} 文字、上限 {MAX_COMMENT_CHARS} 文字）"),
+        ));
+    }
+    Ok(comment)
+}
+
+fn within(region: CssRect, frame: &FrozenFrame) -> Result<CssRect> {
+    let left = region.x.clamp(0.0, frame.css_width);
+    let top = region.y.clamp(0.0, frame.css_height);
+    let right = (region.x + region.width).clamp(0.0, frame.css_width);
+    let bottom = (region.y + region.height).clamp(0.0, frame.css_height);
+    if right > left && bottom > top {
+        Ok(CssRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "範囲がページの画像の外にあります",
+        ))
+    }
+}
+
+fn no_annotation(id: u64) -> Error {
+    Error::new(ErrorCode::NotFound, format!("注釈 {id} はありません"))
+}
+
+impl Worker {
+    fn run(mut self, queue: Receiver<Message>) {
+        loop {
+            self.hear_the_browser(&queue);
+            let started = Instant::now();
+            while started.elapsed() < MESSAGES_TAKE_AT_MOST
+                && let Ok(message) = queue.try_recv()
+            {
+                self.on_message(message);
+            }
+            self.tick(Instant::now());
+            self.state.publish();
+            if self.has_ended() {
+                break;
+            }
+        }
+        self.say_goodbye(&queue);
+    }
+
+    fn hear_the_browser(&mut self, queue: &Receiver<Message>) {
+        let mut wait = self.wait();
+        for _ in 0..SIGNALS_AT_ONCE {
+            let Some(live) = self.live.as_mut().filter(|_| self.lost.is_none()) else {
+                if !wait.is_zero()
+                    && let Ok(message) = queue.recv_timeout(WAIT_AT_REST)
+                {
+                    self.on_message(message);
+                }
+                return;
+            };
+            let Some(signal) = live.page.next(wait) else {
+                return;
+            };
+            wait = Duration::ZERO;
+            self.on_signal(signal);
+        }
+    }
+
+    fn wait(&self) -> Duration {
+        if self.state.watchers.is_empty() && self.last_message.elapsed() > IN_USE_AFTER_A_MESSAGE {
+            WAIT_AT_REST
+        } else {
+            WAIT_IN_USE
+        }
+    }
+
+    fn on_signal(&mut self, signal: CdpSignal) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        match signal {
+            CdpSignal::Event(event) => {
+                if let Some(reason) = live.page.on_event(&mut self.state, &event) {
+                    self.crash(&reason);
+                }
+            }
+            CdpSignal::Answer { id, result } => {
+                live.page.on_answer(&mut self.state, id, result);
+            }
+            CdpSignal::Closed { reason } => {
+                self.lost = Some(Lost {
+                    reason,
+                    since: Instant::now(),
+                });
+            }
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if let Some(live) = &mut self.live {
+            live.page.tick(&mut self.state, now);
+            if let Some(reason) = live.process.exited() {
+                self.crash(&reason);
+            } else if let Some(lost) = &self.lost
+                && now.duration_since(lost.since) >= TIME_FOR_AN_EXIT_REPORT
+            {
+                let reason = lost.reason.clone();
+                self.crash(&reason);
+            }
+        }
+        let used = self.last_cli.unwrap_or(self.started);
+        if self.state.watchers.is_empty() && now.duration_since(used) >= self.lease {
+            self.end("使われていないため終了しました", None);
+        }
+    }
+
+    fn retire_page(&mut self, error: &Error) {
+        self.lost = None;
+        if let Some(live) = self.live.take() {
+            let Live { page, process, .. } = *live;
+            let cdp = page.abandon(&mut self.state, error);
+            self.send_errand(Errand::Retire { cdp, process });
+            self.retiring += 1;
+        }
+    }
+
+    fn send_errand(&self, errand: Errand) {
+        self.keeper
+            .send(errand)
+            .expect("the keeper runs as long as the worker holds its queue");
+    }
+
+    fn crash(&mut self, reason: &str) {
+        let reason = shown_text(reason);
+        self.retire_page(&Error::new(ErrorCode::BrowserCrashed, reason.clone()));
+        self.state.recorder.note(Level::Error, &reason);
+        self.state.phase = Phase::Crashed { reason };
+    }
+
+    fn launch(&mut self, launching: Launching) {
+        self.retire_page(&Error::new(
+            ErrorCode::Unavailable,
+            "ブラウザを再起動したため、操作を中止しました",
+        ));
+        self.state.phase = Phase::Starting;
+        self.launching = Some(launching);
+        self.send_errand(Errand::Launch {
+            browser: self.override_browser.clone(),
+            viewport: self.state.viewport,
+        });
+    }
+
+    fn on_launched(&mut self, launched: Result<Box<Live>>) {
+        let launching = self.launching.take().unwrap_or_default();
+        match launched {
+            Ok(live) => {
+                self.live = Some(live);
+                if let Some(ending) = &self.ending {
+                    let error = ended_error(&ending.reason);
+                    launching.answer(|| Err(error.clone()));
+                    return self.retire_page(&error);
+                }
+                self.on_ready(launching);
+            }
+            Err(error) => {
+                if self.ending.is_none() {
+                    self.state.forget_page(&error.message);
+                    self.state.phase = if error.code == ErrorCode::NoBrowser {
+                        let searched = error.message.lines().map(str::trim);
+                        Phase::NoBrowser {
+                            searched: searched
+                                .filter(|line| !line.is_empty())
+                                .map(str::to_owned)
+                                .collect(),
+                        }
+                    } else {
+                        Phase::Crashed {
+                            reason: shown_text(&error.message),
+                        }
+                    };
+                }
+                launching.answer(|| Err(error.clone()));
+            }
+        }
+    }
+
+    fn on_ready(&mut self, launching: Launching) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        self.state.phase = Phase::Ready;
+        self.state.browser = Some(live.product.clone());
+        live.page.keep_viewport(&mut self.state);
+        live.page.follow_watchers(&self.state);
+        let last_address = self.state.url.clone();
+        if !last_address.is_empty() {
+            live.page
+                .open(&mut self.state, last_address, None, launching.open);
+        }
+        if let Some(answer) = launching.restart {
+            let view = Box::new(self.state.view());
+            reply(answer, Ok(plain(Reply::Session(view))));
+        }
+    }
+
+    fn on_message(&mut self, message: Message) {
+        match message {
+            Message::Request {
+                request,
+                origin,
+                answer,
+            } => {
+                self.last_message = Instant::now();
+                if origin == Origin::Cli {
+                    self.last_cli = Some(self.last_message);
+                }
+                self.on_request(request, answer);
+            }
+            Message::Attach { watcher, outbox } => self.on_attach(watcher, outbox),
+            Message::Detach { watcher } => self.on_detach(watcher),
+            Message::Launched(launched) => self.on_launched(launched),
+            Message::Retired(result) => {
+                self.retiring -= 1;
+                if let (Err(error), Some(ending)) = (result, &mut self.ending) {
+                    ending.failure.get_or_insert(error);
+                }
+            }
+            Message::Dropped => self.end("サービスが終了しました", None),
+        }
+    }
+
+    fn on_attach(&mut self, watcher: u64, outbox: Arc<Outbox>) {
+        outbox.put_session(self.state.view());
+        if let Some((meta, bytes)) = &self.state.picture {
+            outbox.put_frame(meta.clone(), bytes.clone());
+        }
+        self.state.watchers.push((watcher, outbox));
+        if let Some(live) = &mut self.live {
+            live.page.follow_watchers(&self.state);
+        }
+    }
+
+    fn on_detach(&mut self, watcher: u64) {
+        let before = self.state.watchers.len();
+        self.state.watchers.retain(|(id, _)| *id != watcher);
+        if self.state.watchers.len() == before || !self.state.watchers.is_empty() {
+            return;
+        }
+        if let Some(live) = &mut self.live {
+            live.page
+                .release(&mut self.state, "ウィジェットが閉じられました");
+            live.page.follow_watchers(&self.state);
+        }
+        self.state.picture = None;
+        if self
+            .last_cli
+            .is_none_or(|used| used.elapsed() >= self.lease)
+        {
+            self.end("ウィジェットが閉じられました", None);
+        }
+    }
+
+    fn end(&mut self, reason: &str, answer: Option<Answers>) {
+        if let Some(ending) = &mut self.ending {
+            ending.answers.extend(answer);
+            return;
+        }
+        self.retire_page(&ended_error(reason));
+        self.state.phase = Phase::Closed {
+            reason: reason.to_owned(),
+        };
+        self.ending = Some(Ending {
+            reason: reason.to_owned(),
+            answers: answer.into_iter().collect(),
+            failure: None,
+        });
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ending.is_some()
+            && self.live.is_none()
+            && self.launching.is_none()
+            && self.retiring == 0
+    }
+
+    fn say_goodbye(self, queue: &Receiver<Message>) {
+        let Some(ending) = self.ending else {
+            return;
+        };
+        for answer in ending.answers {
+            let result = match &ending.failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(plain(Reply::Done)),
+            };
+            reply(answer, result);
+        }
+        *lock(&self.ended) = Some(ending.reason.clone());
+        for (_, outbox) in &self.state.watchers {
+            outbox.end(&ending.reason);
+        }
+        for message in queue.try_iter() {
+            match message {
+                Message::Request { answer, .. } => {
+                    reply(answer, Err(ended_error(&ending.reason)));
+                }
+                Message::Attach { outbox, .. } => outbox.end(&ending.reason),
+                Message::Detach { .. }
+                | Message::Launched(_)
+                | Message::Retired(_)
+                | Message::Dropped => {}
+            }
+        }
+    }
+
+    fn on_request(&mut self, request: Request, answer: Answers) {
+        let is_held = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.page.is_held(&self.state));
+        if is_held && !is_answered_while_frozen(&request) {
+            return reply(answer, Err(held_for_annotating()));
+        }
+        let result = match request {
+            Request::Attach | Request::Status => Ok(Reply::Session(Box::new(self.state.view()))),
+            Request::Console { filter } => Ok(Reply::Console(self.state.recorder.console(&filter))),
+            Request::Network { filter } => Ok(Reply::Network(self.state.recorder.network(&filter))),
+            Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
+            Request::FeedbackList => Ok(Reply::Feedback(self.state.feedback.clone())),
+            _ if self.ending.is_some() => Err(not_ready(&self.state.phase)),
+            Request::FeedbackAdd {
+                frame,
+                mark,
+                comment,
+            } => return self.add_annotation(frame, mark, comment, answer),
+            Request::FeedbackEdit { id, comment } => self.edit_annotation(id, comment),
+            Request::FeedbackDelete { id } => self.delete_annotation(id),
+            Request::FeedbackClear => {
+                if !self.state.feedback.annotations.is_empty() {
+                    self.state
+                        .change_feedback(|feedback| feedback.annotations.clear());
+                }
+                Ok(Reply::Done)
+            }
+            Request::FeedbackPrompt => return self.order_prompt(answer),
+            Request::Restart { browser } => return self.restart(browser, answer),
+            Request::Open { url, viewport } => return self.open(&url, viewport, answer),
+            Request::SetViewport { viewport } => {
+                return self.resize(checked_viewport(viewport), answer);
+            }
+            Request::Resize { width, height } => {
+                let last = match &self.live {
+                    Some(live) => live.page.asked_viewport(),
+                    None => self.state.viewport,
+                };
+                let (width, height) = (width.unwrap_or(last.width), height.unwrap_or(last.height));
+                return self.resize(Viewport::custom(width, height), answer);
+            }
+            Request::Unfreeze if self.live.is_none() => Ok(Reply::Done),
+            request => match &mut self.live {
+                Some(live) => return live.page.request(&mut self.state, request, answer),
+                None => Err(not_ready(&self.state.phase)),
+            },
+        };
+        reply(answer, result.map(plain));
+    }
+
+    fn resize(&mut self, viewport: Result<Viewport>, answer: Answers) {
+        let viewport = match viewport {
+            Ok(viewport) => viewport,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        if let Some(live) = &mut self.live {
+            let state = &mut self.state;
+            return live.page.set_viewport(state, viewport, Some(answer));
+        }
+        self.state.viewport = viewport;
+        let view = Box::new(self.state.view());
+        reply(answer, Ok(plain(Reply::Session(view))));
+    }
+
+    fn restart(&mut self, browser: Option<PathBuf>, answer: Answers) {
+        if self.launching.is_some() {
+            return reply(answer, Err(not_ready(&Phase::Starting)));
+        }
+        if browser.is_some() {
+            self.override_browser = browser;
+        }
+        self.launch(Launching {
+            restart: Some(answer),
+            open: None,
+        });
+    }
+
+    fn open(&mut self, entered: &str, viewport: Option<Viewport>, answer: Answers) {
+        let file_root = self.state.file_root.as_deref();
+        let last_address = &self.state.url;
+        let is_last_address = !last_address.is_empty() && entered == shown_url(last_address);
+        let url = if is_last_address {
+            policy::check(last_address, file_root).map(|()| last_address.clone())
+        } else {
+            policy::normalize(entered, file_root)
+        };
+        let checked = url.and_then(|url| Ok((url, viewport.map(checked_viewport).transpose()?)));
+        let (url, viewport) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        if matches!(self.state.phase, Phase::NoBrowser { .. }) {
+            return reply(answer, Err(not_ready(&self.state.phase)));
+        }
+        if let Some(live) = &mut self.live {
+            let state = &mut self.state;
+            return live.page.open(state, url, viewport, Some(answer));
+        }
+        if let Some(viewport) = viewport {
+            self.state.viewport = viewport;
+        }
+        self.state.url = url;
+        self.state.load = Load::Loading;
+        match &mut self.launching {
+            Some(launching) => {
+                if let Some(earlier) = launching.open.replace(answer) {
+                    reply(
+                        earlier,
+                        Err(Error::new(
+                            ErrorCode::Conflict,
+                            "別のアドレスが開かれたため、この読み込みは中止されました",
+                        )),
+                    );
+                }
+            }
+            None => self.launch(Launching {
+                restart: None,
+                open: Some(answer),
+            }),
+        }
+    }
+
+    fn add_annotation(&mut self, frame: u64, mark: MarkRequest, comment: String, answer: Answers) {
+        let shown = self.state.picture_to_mark(frame);
+        let checked = shown.and_then(|shown| Ok((shown, checked_comment(comment)?)));
+        let (shown, comment) = match checked {
+            Ok(checked) => checked,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let added = match (mark, &mut self.live) {
+            (MarkRequest::Region(region), _) => within(region, &shown)
+                .and_then(|region| self.state.annotate(frame, Mark::Region(region), comment)),
+            (MarkRequest::Element(target), Some(live)) => {
+                let purpose = Purpose::Annotation { frame, comment };
+                return live.page.look(&mut self.state, target, purpose, answer);
+            }
+            (MarkRequest::Element(_), None) => Err(not_ready(&self.state.phase)),
+        };
+        reply(answer, added.map(plain));
+    }
+
+    fn edit_annotation(&mut self, id: u64, comment: String) -> Result<Reply> {
+        let comment = checked_comment(comment)?;
+        let annotations = &self.state.feedback.annotations;
+        let at = annotations
+            .iter()
+            .position(|annotation| annotation.id == id)
+            .ok_or_else(|| no_annotation(id))?;
+        self.state
+            .change_feedback(|feedback| feedback.annotations[at].comment = comment);
+        let edited = self.state.feedback.annotations[at].clone();
+        Ok(Reply::Annotation(Box::new(edited)))
+    }
+
+    fn delete_annotation(&mut self, id: u64) -> Result<Reply> {
+        let annotations = &self.state.feedback.annotations;
+        if annotations.iter().all(|annotation| annotation.id != id) {
+            return Err(no_annotation(id));
+        }
+        self.state
+            .change_feedback(|feedback| feedback.annotations.retain(|a| a.id != id));
+        Ok(Reply::Done)
+    }
+
+    fn order_prompt(&mut self, answer: Answers) {
+        if self.state.feedback.annotations.is_empty() {
+            let error = Error::new(ErrorCode::NotFound, "注釈がありません");
+            return reply(answer, Err(error));
+        }
+        if let Err(error) = self.state.tidy_shots() {
+            return reply(answer, Err(error));
+        }
+        let feedback = self.state.feedback.clone();
+        let shots = feedback
+            .frames
+            .iter()
+            .map(|frame| {
+                let id = self.state.shots.next_id();
+                (frame.clone(), self.state.shots.path(id, "annotated"))
+            })
+            .collect();
+        self.prompts
+            .send(PromptOrder {
+                feedback,
+                shots,
+                answer,
+            })
+            .expect("the prompt writer runs as long as the worker holds its queue");
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct Host {
+    queue: SyncSender<Message>,
+    ended: Arc<Mutex<Option<String>>>,
+    last_watcher: AtomicU64,
+}
+
+fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(body)
+        .map(drop)
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("プレビューを開始できません: {error}"),
+            )
+        })
+}
 
 impl Host {
-    pub fn start(_config: Config, _launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
-        Err(Page.unavailable())
+    pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
+        Self::start_within(config, launcher, Limits::default())
+    }
+
+    fn start_within(
+        config: Config,
+        launcher: Box<dyn Launcher>,
+        limits: Limits,
+    ) -> Result<Arc<Host>> {
+        let shots = config.state.join("shots");
+        paths::private_dir(&shots)?;
+        let (queue, messages) = mpsc::sync_channel(QUEUE);
+        let (keeper, errands) = mpsc::channel();
+        let (prompts, orders) = mpsc::channel();
+        let ended = Arc::new(Mutex::new(None));
+        let state = State::new(&config, shots);
+        let host = queue.clone();
+        spawn("web-preview-browser", move || {
+            Keeper {
+                launcher,
+                limits,
+                host,
+            }
+            .run(errands);
+        })?;
+        spawn("web-preview-prompts", move || write_prompts(orders))?;
+        let now = Instant::now();
+        let mut worker = Worker {
+            state,
+            live: None,
+            lost: None,
+            launching: None,
+            retiring: 0,
+            ending: None,
+            override_browser: config.browser,
+            keeper,
+            prompts,
+            lease: config.lease,
+            started: now,
+            last_cli: None,
+            last_message: now,
+            ended: ended.clone(),
+        };
+        spawn("web-preview-session", move || {
+            worker.launch(Launching::default());
+            worker.run(messages);
+        })?;
+        Ok(Arc::new(Host {
+            queue,
+            ended,
+            last_watcher: AtomicU64::new(0),
+        }))
+    }
+
+    fn end_error(&self) -> Error {
+        ended_error(&self.ended().unwrap_or_default())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.queue.send(Message::Dropped);
     }
 }
 
 impl Session for Host {
-    fn submit(&self, _request: Request, _origin: Origin) -> mpsc::Receiver<Result<Answer>> {
-        let (answer, answered) = mpsc::sync_channel(1);
-        let _ = answer.send(Err(Page.unavailable()));
+    fn submit(&self, request: Request, origin: Origin) -> Receiver<Result<Answer>> {
+        let (answer, answered) = mpsc::channel();
+        let message = Message::Request {
+            request,
+            origin,
+            answer: answer.clone(),
+        };
+        if self.ended().is_some() || self.queue.send(message).is_err() {
+            reply(answer, Err(self.end_error()));
+        }
         answered
     }
 
-    fn attach(&self, _outbox: Arc<Outbox>) -> u64 {
-        0
+    fn attach(&self, outbox: Arc<Outbox>) -> u64 {
+        let watcher = self.last_watcher.fetch_add(1, Ordering::Relaxed) + 1;
+        let message = Message::Attach {
+            watcher,
+            outbox: outbox.clone(),
+        };
+        if self.queue.send(message).is_err() {
+            outbox.end(&self.ended().unwrap_or_default());
+        }
+        watcher
     }
 
-    fn detach(&self, _watcher: u64) {}
+    fn detach(&self, watcher: u64) {
+        let _ = self.queue.send(Message::Detach { watcher });
+    }
 
     fn ended(&self) -> Option<String> {
-        None
+        lock(&self.ended).clone()
+    }
+}
+
+#[cfg(test)]
+pub(super) mod stage {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::super::inspect::tests::show_a_button;
+    use super::*;
+    use crate::testkit::{Call, FakeBrowser, FakeLauncher, scratch};
+
+    pub const SOON: Duration = Duration::from_secs(20);
+    pub const PAGE: Option<&str> = Some("page");
+    pub const HOME: &str = "http://localhost:3000/";
+
+    pub struct Setting {
+        pub file_root: Option<PathBuf>,
+        pub lease: Duration,
+        pub limits: Limits,
+    }
+
+    impl Default for Setting {
+        fn default() -> Self {
+            Self {
+                file_root: None,
+                lease: SOON,
+                limits: Limits::default(),
+            }
+        }
+    }
+
+    pub fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes
+    }
+
+    pub fn state_of(identity: &str) -> State {
+        let config = Config {
+            identity: identity.into(),
+            file_root: None,
+            state: identity.into(),
+            browser: None,
+            lease: SOON,
+        };
+        State::new(&config, identity.into())
+    }
+
+    pub fn loader_of(url: &str) -> String {
+        format!("loader of {url}")
+    }
+
+    pub fn show_a_page(browser: &FakeBrowser) {
+        let cdp = &browser.cdp;
+        cdp.answer(
+            "Target.getTargets",
+            Ok(json!({"targetInfos": [{"type": "service_worker", "targetId": "w"}, {"type": "page", "targetId": "main"}]})),
+        );
+        cdp.answer("Target.attachToTarget", Ok(json!({"sessionId": "page"})));
+        cdp.answer_with("Page.navigate", |call| {
+            let loader = loader_of(call.params["url"].as_str().unwrap());
+            Ok(json!({"frameId": "main", "loaderId": loader}))
+        });
+        show_a_button(cdp);
+        cdp.answer(
+            "Page.captureScreenshot",
+            Ok(json!({"data": STANDARD.encode(png(2560, 1600))})),
+        );
+        let process = browser.process.clone();
+        cdp.answer_with("Browser.close", move |_| {
+            process.exit("closed");
+            Ok(json!({}))
+        });
+    }
+
+    pub struct Stage {
+        pub host: Arc<Host>,
+        pub launcher: FakeLauncher,
+        pub browser: FakeBrowser,
+        pub files: TempDir,
+    }
+
+    impl Stage {
+        pub fn new() -> Self {
+            Self::set(Setting::default())
+        }
+
+        pub fn set(setting: Setting) -> Self {
+            let launcher = FakeLauncher::new();
+            let browser = launcher.add();
+            show_a_page(&browser);
+            let stage = Self::raise(launcher, browser, setting);
+            stage.until(|view| view.phase == Phase::Ready);
+            stage
+        }
+
+        pub fn raise(launcher: FakeLauncher, browser: FakeBrowser, setting: Setting) -> Self {
+            let handed = Box::new(launcher.clone());
+            Self {
+                launcher,
+                ..Self::raise_with(handed, browser, setting)
+            }
+        }
+
+        pub fn raise_with(
+            launcher: Box<dyn Launcher>,
+            browser: FakeBrowser,
+            setting: Setting,
+        ) -> Self {
+            let files = scratch();
+            let config = Config {
+                identity: "/repo".into(),
+                file_root: setting.file_root,
+                state: files.path().to_owned(),
+                browser: None,
+                lease: setting.lease,
+            };
+            let host = Host::start_within(config, launcher, setting.limits).unwrap();
+            Self {
+                host,
+                launcher: FakeLauncher::new(),
+                browser,
+                files,
+            }
+        }
+
+        pub fn opened() -> Self {
+            let stage = Self::new();
+            stage.open(HOME);
+            stage
+        }
+
+        pub fn open(&self, url: &str) {
+            self.ask(Request::Open {
+                url: url.into(),
+                viewport: None,
+            })
+            .unwrap();
+            self.commit(url);
+            self.emit(PAGE, "Page.loadEventFired", json!({}));
+            self.until(|view| view.load == Load::Loaded && view.url == url);
+            self.settle();
+        }
+
+        pub fn commit(&self, url: &str) {
+            self.emit(
+                PAGE,
+                "Page.frameNavigated",
+                json!({"frame": {"id": "main", "loaderId": loader_of(url), "url": url}}),
+            );
+        }
+
+        pub fn emit(&self, session: Option<&str>, method: &str, params: Value) {
+            self.browser.cdp.emit(session, method, params);
+        }
+
+        pub fn later(&self, request: Request) -> Receiver<Result<Answer>> {
+            self.host.submit(request, Origin::Widget)
+        }
+
+        pub fn ask(&self, request: Request) -> Result<Reply> {
+            wait_for(&self.later(request)).map(|answer| answer.reply)
+        }
+
+        pub fn ask_from_shell(&self, request: Request) -> Result<Reply> {
+            wait_for(&self.host.submit(request, Origin::Cli)).map(|answer| answer.reply)
+        }
+
+        pub fn view(&self) -> SessionView {
+            match self.ask(Request::Status) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        pub fn until(&self, holds: impl Fn(&SessionView) -> bool) -> SessionView {
+            let until = Instant::now() + SOON;
+            loop {
+                let view = self.view();
+                if holds(&view) {
+                    return view;
+                }
+                assert!(Instant::now() < until, "{view:?}");
+            }
+        }
+
+        pub fn settle(&self) {
+            for _ in 0..8 {
+                self.view();
+            }
+        }
+
+        pub fn notices(&self) -> Vec<String> {
+            let filter = Default::default();
+            match self.ask(Request::Console { filter }) {
+                Ok(Reply::Console(entries)) => entries.into_iter().map(|e| e.text).collect(),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        pub fn feedback(&self) -> Feedback {
+            match self.ask(Request::FeedbackList) {
+                Ok(Reply::Feedback(feedback)) => feedback,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        pub fn freeze(&self) -> FrozenFrame {
+            assert_eq!(self.ask(Request::Freeze), Ok(Reply::Done));
+            self.view().frozen.unwrap()
+        }
+
+        pub fn calls_during(&self, act: impl FnOnce()) -> Vec<Call> {
+            self.settle();
+            let before = self.browser.cdp.calls().len();
+            act();
+            self.settle();
+            self.browser.cdp.calls().split_off(before)
+        }
+
+        pub fn wait_for_calls(&self, method: &str, count: usize) -> Vec<Call> {
+            self.browser.cdp.wait_for_calls(method, count, SOON)
+        }
+
+        pub fn wait_for_end(&self) -> String {
+            let until = Instant::now() + SOON;
+            loop {
+                if let Some(reason) = self.host.ended() {
+                    return reason;
+                }
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    pub fn wait_for(answered: &Receiver<Result<Answer>>) -> Result<Answer> {
+        answered.recv_timeout(SOON).expect("an answer")
+    }
+
+    pub fn methods(calls: &[Call]) -> Vec<&str> {
+        calls.iter().map(|call| call.method.as_str()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::{Value, json};
+
+    use super::stage::*;
+    use super::*;
+    use crate::browser::CallId;
+    use crate::model::Target;
+    use crate::outbox::Outgoing;
+    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch};
+
+    fn region(x: f64, y: f64, width: f64, height: f64) -> MarkRequest {
+        MarkRequest::Region(CssRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn add(frame: u64, mark: MarkRequest) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark,
+            comment: "余白を広げる".into(),
+        }
+    }
+
+    fn annotation(reply: Result<Reply>) -> Annotation {
+        match reply {
+            Ok(Reply::Annotation(annotation)) => *annotation,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn code(reply: Result<Reply>) -> ErrorCode {
+        reply.unwrap_err().code
+    }
+
+    #[test]
+    fn a_browser_exit_gives_its_reason_and_restart_returns_to_the_last_url() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        stage.browser.process.exit("exit status 5: no memory");
+        stage.browser.cdp.close("the pipe was closed");
+        let view = stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        assert_eq!(
+            view.phase,
+            Phase::Crashed {
+                reason: "exit status 5: no memory".into()
+            }
+        );
+        assert_eq!(view.url, HOME);
+
+        let second = stage.launcher.add();
+        show_a_page(&second);
+        let restart = Request::Restart { browser: None };
+        assert!(matches!(stage.ask(restart), Ok(Reply::Session(_))));
+        let navigations = second.cdp.wait_for_calls("Page.navigate", 1, SOON);
+        assert_eq!(navigations[0].params["url"], HOME);
+        let metrics = second.cdp.calls_of("Emulation.setDeviceMetricsOverride");
+        assert_eq!(metrics[0].params["width"], viewport.width);
+        assert_eq!(stage.view().phase, Phase::Ready);
+        assert_eq!(stage.browser.process.stops(), 1);
+    }
+
+    #[test]
+    fn a_closed_pipe_without_an_exit_report_is_a_crash_too() {
+        let stage = Stage::opened();
+        stage.browser.cdp.close("the pipe was closed");
+        let view = stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        assert_eq!(
+            view.phase,
+            Phase::Crashed {
+                reason: "the pipe was closed".into()
+            }
+        );
+    }
+
+    #[test]
+    fn opening_an_address_after_a_crash_starts_the_browser_again() {
+        let stage = Stage::opened();
+        stage.browser.process.exit("signal 9");
+        stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        let evaluate = Request::Evaluate {
+            expression: "1".into(),
+        };
+        assert_eq!(code(stage.ask(evaluate)), ErrorCode::BrowserCrashed);
+        let second = stage.launcher.add();
+        show_a_page(&second);
+        let url = "http://localhost:3000/next";
+        let open = Request::Open {
+            url: url.into(),
+            viewport: None,
+        };
+        assert!(matches!(stage.ask(open), Ok(Reply::Session(view)) if view.url == url));
+        assert_eq!(second.cdp.calls_of("Page.navigate")[0].params["url"], url);
+    }
+
+    #[test]
+    fn a_crash_answers_every_waiting_request() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Runtime.evaluate");
+        let evaluation = stage.later(Request::Evaluate {
+            expression: "1".into(),
+        });
+        let freeze = stage.later(Request::Freeze);
+        stage.wait_for_calls("Runtime.evaluate", 1);
+        stage.settle();
+        stage.browser.process.exit("signal 9");
+        for waiting in [evaluation, freeze] {
+            assert_eq!(
+                wait_for(&waiting).unwrap_err().code,
+                ErrorCode::BrowserCrashed
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_browser_names_the_places_searched_and_takes_a_path() {
+        let launcher = FakeLauncher::new();
+        launcher.add_failure(Error::new(
+            ErrorCode::NoBrowser,
+            "/Applications\n~/Applications\n",
+        ));
+        let stage = Stage::raise(launcher, Default::default(), Setting::default());
+        let view = stage.until(|view| view.phase != Phase::Starting);
+        assert_eq!(
+            view.phase,
+            Phase::NoBrowser {
+                searched: vec!["/Applications".into(), "~/Applications".into()]
+            }
+        );
+        let open = Request::Open {
+            url: HOME.into(),
+            viewport: None,
+        };
+        assert_eq!(code(stage.ask(open)), ErrorCode::NoBrowser);
+
+        show_a_page(&stage.launcher.add());
+        let browser = Some(PathBuf::from("/opt/chrome"));
+        let restart = Request::Restart {
+            browser: browser.clone(),
+        };
+        stage.ask(restart).unwrap();
+        assert_eq!(stage.view().phase, Phase::Ready);
+        assert_eq!(stage.launcher.asked(), [None, browser]);
+    }
+
+    #[test]
+    fn a_browser_whose_page_cannot_be_prepared_is_stopped() {
+        let launcher = FakeLauncher::new();
+        let browser = launcher.add();
+        show_a_page(&browser);
+        browser.cdp.answer(
+            "Fetch.enable",
+            Err(Error::new(ErrorCode::Unavailable, "not supported")),
+        );
+        let stage = Stage::raise(launcher, browser, Setting::default());
+        let view = stage.until(|view| view.phase != Phase::Starting);
+        assert_eq!(
+            view.phase,
+            Phase::Crashed {
+                reason: "not supported".into()
+            }
+        );
+        assert_eq!(stage.browser.process.stops(), 1);
+        assert!(stage.browser.cdp.calls_of("Page.navigate").is_empty());
+    }
+
+    #[test]
+    fn close_answers_once_the_browser_is_gone_and_refuses_what_follows() {
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        assert_eq!(stage.ask(Request::Close), Ok(Reply::Done));
+        assert_eq!(stage.browser.process.stops(), 1);
+        assert_eq!(stage.browser.cdp.calls_of("Browser.close").len(), 1);
+        let reason = stage.wait_for_end();
+        assert_eq!(code(stage.ask(Request::Status)), ErrorCode::Unavailable);
+        let last = std::iter::from_fn(|| outbox.next(Duration::from_secs(1))).last();
+        assert_eq!(last, Some(Outgoing::Ended { reason }));
+    }
+
+    #[test]
+    fn the_last_widget_detaching_ends_a_session_no_shell_has_used() {
+        let stage = Stage::opened();
+        let (first, second) = (
+            stage.host.attach(Outbox::new()),
+            stage.host.attach(Outbox::new()),
+        );
+        stage.host.detach(first);
+        stage.settle();
+        assert_eq!(stage.host.ended(), None);
+        stage.host.detach(second);
+        assert_eq!(stage.wait_for_end(), "ウィジェットが閉じられました");
+        assert_eq!(stage.browser.process.stops(), 1);
+    }
+
+    #[test]
+    fn a_session_the_shell_has_used_lasts_until_the_end_of_its_lease() {
+        let lease = Duration::from_millis(1_500);
+        let stage = Stage::set(Setting {
+            lease,
+            ..Default::default()
+        });
+        let widget = stage.host.attach(Outbox::new());
+        thread::sleep(lease);
+        assert_eq!(stage.host.ended(), None);
+        let used = Instant::now();
+        stage.ask_from_shell(Request::Status).unwrap();
+        stage.host.detach(widget);
+        stage.settle();
+        assert_eq!(stage.host.ended(), None);
+        assert_eq!(stage.wait_for_end(), "使われていないため終了しました");
+        assert!(used.elapsed() >= lease);
+    }
+
+    #[test]
+    fn a_dropped_host_stops_its_browser() {
+        let Stage { host, browser, .. } = Stage::opened();
+        drop(host);
+        let until = Instant::now() + SOON;
+        while browser.process.stops() == 0 {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_change_raises_the_revision_and_reaches_every_widget() {
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        let before = stage.view();
+        assert_eq!(stage.view().revision, before.revision);
+        stage.emit(
+            PAGE,
+            "Runtime.consoleAPICalled",
+            json!({"type": "log", "args": [{"type": "string", "value": "hi"}]}),
+        );
+        let after = stage.until(|view| view.console_seq > before.console_seq);
+        assert!(after.revision > before.revision);
+        let Some(Outgoing::Session(sent)) = outbox.next(SOON) else {
+            panic!("no session")
+        };
+        assert_eq!(*sent, after);
+    }
+
+    #[test]
+    fn a_mark_is_kept_with_its_picture_and_goes_with_its_last_annotation() {
+        let stage = Stage::opened();
+        let frozen = stage.freeze();
+        let target = Target::Point { x: 20.0, y: 30.0 };
+        let element = annotation(stage.ask(add(frozen.id, MarkRequest::Element(target))));
+        assert_eq!(element.frame, frozen.id);
+        assert!(matches!(&element.mark, Mark::Element(info) if info.selector == "#save"));
+        let clipped = annotation(stage.ask(add(frozen.id, region(1200.0, -10.0, 500.0, 50.0))));
+        assert_eq!(
+            clipped.mark.rect(),
+            CssRect {
+                x: 1200.0,
+                y: 0.0,
+                width: 80.0,
+                height: 40.0
+            }
+        );
+        assert!(clipped.id > element.id && element.id > frozen.id);
+
+        let listed = stage.feedback();
+        assert_eq!(listed.frames, [frozen]);
+        assert_eq!(listed.annotations.len(), 2);
+        assert_eq!(stage.view().feedback_revision, listed.revision);
+
+        stage.ask(Request::Unfreeze).unwrap();
+        let edit = Request::FeedbackEdit {
+            id: clipped.id,
+            comment: "短く".into(),
+        };
+        assert_eq!(annotation(stage.ask(edit)).comment, "短く");
+        let delete = |id| Request::FeedbackDelete { id };
+        stage.ask(delete(element.id)).unwrap();
+        assert_eq!(stage.feedback().frames.len(), 1);
+        stage.ask(delete(clipped.id)).unwrap();
+        let empty = stage.feedback();
+        assert!(empty.frames.is_empty() && empty.annotations.is_empty());
+        assert!(empty.revision > listed.revision);
+        assert_eq!(code(stage.ask(delete(clipped.id))), ErrorCode::NotFound);
+        assert_eq!(
+            code(stage.ask(Request::FeedbackPrompt)),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn a_mark_outside_the_picture_or_over_a_limit_is_refused() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        assert_eq!(
+            code(stage.ask(add(frame, region(2000.0, 10.0, 5.0, 5.0)))),
+            ErrorCode::InvalidRequest
+        );
+        let long = Request::FeedbackAdd {
+            frame,
+            mark: region(1.0, 1.0, 5.0, 5.0),
+            comment: "あ".repeat(MAX_COMMENT_CHARS + 1),
+        };
+        assert_eq!(code(stage.ask(long)), ErrorCode::TooLarge);
+        for _ in 0..MAX_ANNOTATIONS {
+            stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0))).unwrap();
+        }
+        assert_eq!(
+            code(stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0)))),
+            ErrorCode::TooLarge
+        );
+        assert_eq!(stage.feedback().annotations.len(), MAX_ANNOTATIONS);
+        stage.ask(Request::FeedbackClear).unwrap();
+        assert!(stage.feedback().annotations.is_empty());
+    }
+
+    #[test]
+    fn a_late_mark_never_lands_on_a_picture_another_widget_froze() {
+        let stage = Stage::opened();
+        let first = stage.freeze();
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.open("http://localhost:3000/other");
+        let second = stage.freeze();
+        assert!(second.id > first.id);
+        assert_eq!(second.url, "http://localhost:3000/other");
+        let marks = || {
+            [
+                MarkRequest::Element(Target::Point { x: 1.0, y: 1.0 }),
+                region(1.0, 1.0, 5.0, 5.0),
+            ]
+        };
+        let refuse_all = |frame| {
+            let calls = stage.calls_during(|| {
+                for mark in marks() {
+                    assert_eq!(code(stage.ask(add(frame, mark))), ErrorCode::Conflict);
+                }
+            });
+            assert_eq!(calls, []);
+            assert_eq!(stage.feedback(), Feedback::default());
+        };
+        refuse_all(first.id);
+        stage.ask(Request::Unfreeze).unwrap();
+        refuse_all(second.id);
+    }
+
+    #[test]
+    fn annotations_outlive_a_restart() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0))).unwrap();
+        show_a_page(&stage.launcher.add());
+        stage.ask(Request::Restart { browser: None }).unwrap();
+        assert_eq!(stage.view().frozen, None);
+        assert_eq!(stage.feedback().annotations.len(), 1);
+    }
+
+    #[test]
+    fn a_prompt_gets_one_annotated_picture_per_frozen_frame() {
+        let directory = scratch();
+        let stage = Stage::opened();
+        for url in [HOME, "http://localhost:3000/other"] {
+            stage.open(url);
+            let frame = stage.freeze().id;
+            stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0))).unwrap();
+            stage.ask(Request::Unfreeze).unwrap();
+        }
+        let feedback = stage.feedback();
+        let shots: Vec<(FrozenFrame, PathBuf)> = feedback
+            .frames
+            .iter()
+            .map(|frame| (frame.clone(), directory.path().join(frame.id.to_string())))
+            .collect();
+        let draft = PromptDraft {
+            text: "prompt".into(),
+            screenshots: Vec::new(),
+            shortened: false,
+        };
+        let written = write_prompt(
+            &feedback,
+            &shots,
+            |given, named| {
+                assert_eq!(given, &feedback);
+                assert_eq!(named.len(), 2);
+                assert_eq!(named[1], (feedback.frames[1].id, shots[1].1.clone()));
+                Ok(draft.clone())
+            },
+            |frame, marks| {
+                assert!(marks.iter().all(|mark| mark.frame == frame.id));
+                Ok(format!("{} with {}", frame.id, marks.len()).into_bytes())
+            },
+        );
+        assert_eq!(written, Ok(draft));
+        for (frame, path) in &shots {
+            let picture = std::fs::read_to_string(path).unwrap();
+            assert_eq!(picture, format!("{} with 1", frame.id));
+        }
+        let refused = write_prompt(
+            &feedback,
+            &shots,
+            |_, _| Err(Error::new(ErrorCode::TooLarge, "3")),
+            |_, _| panic!("no picture is drawn for a prompt that does not exist"),
+        );
+        assert_eq!(refused.unwrap_err().code, ErrorCode::TooLarge);
+    }
+
+    fn white(width: u32, height: u32) -> Rgba {
+        Rgba {
+            width,
+            height,
+            pixels: vec![255; 4 * width as usize * height as usize],
+        }
+    }
+
+    fn written_as_png(image: &Rgba) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, image.width, image.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&image.pixels).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    fn read_from_png(path: &std::path::Path) -> Rgba {
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        Rgba {
+            width: info.width,
+            height: info.height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn a_prompt_tells_of_each_mark_and_its_picture_shows_them_where_they_were_made() {
+        let directory = scratch();
+        let stage = Stage::opened();
+        let data = STANDARD.encode(written_as_png(&white(800, 600)));
+        let taken = Ok(json!({ "data": data }));
+        stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        let frozen = stage.freeze();
+        assert_eq!((frozen.css_width, frozen.css_height), (400.0, 300.0));
+        let button = MarkRequest::Element(Target::Selector("#save".into()));
+        let element = annotation(stage.ask(add(frozen.id, button)));
+        let region = annotation(stage.ask(add(frozen.id, region(200.0, 150.0, 50.0, 40.0))));
+        stage.ask(Request::Unfreeze).unwrap();
+
+        let annotated = directory.path().join("annotated.png");
+        let shots = [(frozen.clone(), annotated.clone())];
+        let draft = write_prompt(
+            &stage.feedback(),
+            &shots,
+            prompt::compose,
+            |frame, marks| {
+                let mut image = read_from_png(&frame.path);
+                draw_marks(&mut image, frame, marks);
+                Ok(written_as_png(&image))
+            },
+        )
+        .unwrap();
+        assert_eq!(draft.screenshots, std::slice::from_ref(&annotated));
+        assert!(!draft.shortened);
+        for told in [
+            HOME,
+            "#save",
+            "<button id=\"save\">保存</button>",
+            "display: block",
+            annotated.to_str().unwrap(),
+        ] {
+            assert!(draft.text.contains(told), "{told} in {}", draft.text);
+        }
+        assert_eq!(draft.text.matches("余白を広げる").count(), 2);
+
+        let image = read_from_png(&annotated);
+        assert_eq!((image.width, image.height), (800, 600));
+        let is_white = |x: f64, y: f64| {
+            let (x, y) = ((2.0 * x) as usize, (2.0 * y) as usize);
+            let at = 4 * (y * image.width as usize + x);
+            image.pixels[at..at + 4] == [255; 4]
+        };
+        for mark in [&element, &region] {
+            let CssRect {
+                x,
+                y,
+                width,
+                height,
+            } = mark.mark.rect();
+            let (middle, centre) = (x + width / 2.0, y + height / 2.0);
+            for (x, y) in [
+                (middle, y),
+                (middle, y + height),
+                (x, centre),
+                (x + width, centre),
+            ] {
+                let near = (-4..=4).map(|by| f64::from(by) / 2.0);
+                let mut around = near.flat_map(|by| [(x + by, y), (x, y + by)]);
+                assert!(around.any(|(x, y)| !is_white(x, y)), "no edge at {x}, {y}");
+            }
+            assert!(is_white(middle, centre));
+        }
+        assert!(is_white(350.0, 250.0));
+        assert_eq!(read_from_png(&frozen.path), white(800, 600));
+    }
+
+    #[test]
+    fn a_prompt_that_is_too_long_is_refused_until_comments_are_deleted() {
+        let stage = Stage::opened();
+        let frame = stage.freeze().id;
+        let marks: Vec<u64> = (0..MAX_ANNOTATIONS)
+            .map(|_| {
+                let long = Request::FeedbackAdd {
+                    frame,
+                    mark: region(1.0, 1.0, 5.0, 5.0),
+                    comment: "𠮷".repeat(MAX_COMMENT_CHARS),
+                };
+                annotation(stage.ask(long)).id
+            })
+            .collect();
+        assert_eq!(
+            code(stage.ask(Request::FeedbackPrompt)),
+            ErrorCode::TooLarge
+        );
+        for &id in &marks[2..] {
+            stage.ask(Request::FeedbackDelete { id }).unwrap();
+        }
+        let reply = stage.ask(Request::FeedbackPrompt);
+        assert_ne!(reply.map_err(|error| error.code), Err(ErrorCode::TooLarge));
+    }
+
+    #[test]
+    fn only_the_newest_pictures_and_those_in_use_are_kept() {
+        let stage = Stage::opened();
+        let frozen = stage.freeze();
+        stage
+            .ask(add(frozen.id, region(1.0, 1.0, 5.0, 5.0)))
+            .unwrap();
+        stage.ask(Request::Unfreeze).unwrap();
+        for _ in 0..MAX_SHOTS + 5 {
+            stage.ask(Request::Screenshot { full_page: false }).unwrap();
+        }
+        let shots = stage.files.path().join("shots");
+        assert_eq!(std::fs::read_dir(shots).unwrap().count(), MAX_SHOTS + 1);
+        assert!(frozen.path.exists());
+    }
+
+    #[test]
+    fn a_viewport_outside_its_limits_is_refused_and_changes_nothing() {
+        let stage = Stage::opened();
+        let calls = stage.calls_during(|| {
+            for viewport in [
+                Viewport {
+                    width: 100_000,
+                    ..Viewport::DESKTOP
+                },
+                Viewport {
+                    mobile: true,
+                    ..Viewport::DESKTOP
+                },
+            ] {
+                let request = Request::SetViewport { viewport };
+                assert_eq!(code(stage.ask(request)), ErrorCode::InvalidRequest);
+            }
+            for (width, height) in [(Some(199), None), (None, Some(2161))] {
+                let request = Request::Resize { width, height };
+                assert_eq!(code(stage.ask(request)), ErrorCode::InvalidRequest);
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+    }
+
+    const RESIZES: &str = "Emulation.setDeviceMetricsOverride";
+
+    fn width(width: u32) -> Request {
+        Request::Resize {
+            width: Some(width),
+            height: None,
+        }
+    }
+
+    fn height(height: u32) -> Request {
+        Request::Resize {
+            width: None,
+            height: Some(height),
+        }
+    }
+
+    fn shown_size(reply: Result<Reply>) -> Viewport {
+        let Ok(Reply::Session(view)) = reply else {
+            panic!("{reply:?}")
+        };
+        view.viewport
+    }
+
+    fn sizes_asked(stage: &Stage) -> Vec<(u64, u64)> {
+        let asked = stage.browser.cdp.calls_of(RESIZES);
+        let side = |params: &serde_json::Value, name: &str| params[name].as_u64().unwrap();
+        asked
+            .iter()
+            .map(|call| (side(&call.params, "width"), side(&call.params, "height")))
+            .collect()
+    }
+
+    #[test]
+    fn a_change_of_size_is_answered_with_the_session_that_has_it() {
+        let stage = Stage::opened();
+        let before = stage.view().revision;
+        let reply = stage.ask(Request::SetViewport {
+            viewport: Viewport::MOBILE,
+        });
+        assert_eq!(shown_size(reply), Viewport::MOBILE);
+        let Ok(Reply::Session(view)) = stage.ask(width(500)) else {
+            panic!("no session")
+        };
+        assert_eq!(view.viewport, Viewport::custom(500, 844).unwrap());
+        assert!(view.revision > before);
+    }
+
+    #[test]
+    fn a_width_and_a_height_changed_before_any_answer_both_count() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold(RESIZES);
+        let changes = [stage.later(width(500)), stage.later(height(600))];
+        stage.settle();
+        assert_eq!(sizes_asked(&stage)[1..], [(500, 800), (500, 600)]);
+        stage.browser.cdp.release(RESIZES);
+        let [_, last] = changes.map(|change| wait_for(&change).map(|answer| answer.reply));
+        let size = Viewport::custom(500, 600).unwrap();
+        assert_eq!(shown_size(last), size);
+        assert_eq!(stage.view().viewport, size);
+    }
+
+    #[test]
+    fn a_side_that_a_window_did_not_touch_stays_as_another_window_set_it() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold(RESIZES);
+        let changes = [width(500), width(520), width(700), height(600)];
+        let changes = changes.map(|change| stage.later(change));
+        stage.settle();
+        assert_eq!(sizes_asked(&stage).last(), Some(&(700, 600)));
+        stage.browser.cdp.release(RESIZES);
+        for change in changes {
+            wait_for(&change).unwrap();
+        }
+        assert_eq!(stage.view().viewport, Viewport::custom(700, 600).unwrap());
+    }
+
+    #[test]
+    fn a_resize_without_a_side_makes_the_present_size_a_custom_one() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        let reply = stage.ask(Request::Resize {
+            width: None,
+            height: None,
+        });
+        let shown = shown_size(reply);
+        assert_eq!((shown.width, shown.height), (390, 844));
+        assert!(shown.custom && !shown.mobile);
+        let asked = stage.browser.cdp.calls_of(RESIZES);
+        assert_eq!(asked.last().unwrap().params["mobile"], false);
+    }
+
+    #[test]
+    fn a_resize_after_a_refusal_goes_on_from_the_size_the_browser_has() {
+        let stage = Stage::opened();
+        refuse_the_next_viewport(&stage.browser);
+        assert_eq!(code(stage.ask(width(500))), ErrorCode::Unavailable);
+        assert_eq!(
+            shown_size(stage.ask(height(600))),
+            Viewport::custom(1280, 600).unwrap()
+        );
+
+        stage.browser.cdp.hold(RESIZES);
+        refuse_the_next_viewport(&stage.browser);
+        let refused = stage.later(width(700));
+        let taken = stage.later(width(700));
+        stage.settle();
+        stage.browser.cdp.release(RESIZES);
+        assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Unavailable);
+        wait_for(&taken).unwrap();
+        assert_eq!(
+            shown_size(stage.ask(height(500))),
+            Viewport::custom(700, 500).unwrap()
+        );
+    }
+
+    struct NewestSizeAnsweredFirst {
+        cdp: FakeCdp,
+        sizes: Vec<CallId>,
+        ready: Vec<CdpSignal>,
+    }
+
+    impl NewestSizeAnsweredFirst {
+        fn holds_a_size(&self) -> bool {
+            matches!(self.ready.last(), Some(CdpSignal::Answer { id, .. }) if self.sizes.contains(id))
+        }
+    }
+
+    impl Cdp for NewestSizeAnsweredFirst {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            let id = self.cdp.send(session, method, params)?;
+            if method == RESIZES {
+                self.sizes.push(id);
+            }
+            Ok(id)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.cdp.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            if self.ready.is_empty() {
+                self.ready.extend(self.cdp.next(wait));
+                while self.holds_a_size()
+                    && let Some(signal) = self.cdp.next(Duration::ZERO)
+                {
+                    self.ready.push(signal);
+                }
+            }
+            self.ready.pop()
+        }
+    }
+
+    struct LaunchesNewestSizeFirst(FakeBrowser);
+
+    impl Launcher for LaunchesNewestSizeFirst {
+        fn launch(&mut self, _browser: Option<&std::path::Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(NewestSizeAnsweredFirst {
+                    cdp: self.0.cdp.clone(),
+                    sizes: Vec::new(),
+                    ready: Vec::new(),
+                }),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_late_answer_to_an_earlier_resize_does_not_undo_a_later_one() {
+        let desktop = || Request::SetViewport {
+            viewport: Viewport::DESKTOP,
+        };
+        let neither_side = || Request::Resize {
+            width: None,
+            height: None,
+        };
+        let same_size = Viewport::custom(1280, 800).unwrap();
+        let wide = |height| Viewport::custom(700, height).unwrap();
+        let refused = || Err(Error::new(ErrorCode::Unavailable, "not supported"));
+        for (earlier, later, answers, ends_at) in [
+            (
+                desktop(),
+                neither_side(),
+                [Ok(json!({})), Ok(json!({}))],
+                same_size,
+            ),
+            (
+                width(500),
+                width(700),
+                [Ok(json!({})), Ok(json!({}))],
+                wide(844),
+            ),
+            (
+                desktop(),
+                width(700),
+                [Ok(json!({})), refused()],
+                Viewport::DESKTOP,
+            ),
+            (desktop(), width(700), [refused(), Ok(json!({}))], wide(800)),
+        ] {
+            let case = format!("{earlier:?}, {later:?}, {answers:?}");
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let launcher = Box::new(LaunchesNewestSizeFirst(browser.clone()));
+            let stage = Stage::raise_with(launcher, browser, Setting::default());
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.open(HOME);
+            let viewport = Viewport::MOBILE;
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+
+            stage.browser.cdp.hold(RESIZES);
+            let are_taken = answers.each_ref().map(|answer| answer.is_ok());
+            for answer in answers {
+                stage.browser.cdp.answer_once(RESIZES, answer);
+            }
+            let asked = [stage.later(earlier), stage.later(later)];
+            stage.settle();
+            let calls = stage.calls_during(|| stage.browser.cdp.release(RESIZES));
+            for (asked, is_taken) in asked.iter().zip(are_taken) {
+                let answered = wait_for(asked).map(|answer| answer.reply);
+                assert_eq!(answered.is_ok(), is_taken, "{case}");
+                if is_taken {
+                    assert_eq!(shown_size(answered), ends_at, "{case}");
+                }
+            }
+            assert_eq!(stage.view().viewport, ends_at, "{case}");
+            assert_eq!(methods(&calls), ["Page.startScreencast"], "{case}");
+            assert_eq!(calls[0].params["maxWidth"], ends_at.width, "{case}");
+            let next = shown_size(stage.ask(height(600)));
+            assert_eq!(
+                next,
+                Viewport::custom(ends_at.width, 600).unwrap(),
+                "{case}"
+            );
+        }
+    }
+
+    struct FirstSizeUnanswered {
+        cdp: FakeCdp,
+        is_kept_back: Arc<AtomicBool>,
+        first: Option<CallId>,
+        answer: Option<CdpSignal>,
+    }
+
+    impl Cdp for FirstSizeUnanswered {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            let id = self.cdp.send(session, method, params)?;
+            if method == RESIZES && self.is_kept_back.load(Ordering::Relaxed) {
+                self.first.get_or_insert(id);
+            }
+            Ok(id)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.cdp.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            if !self.is_kept_back.load(Ordering::Relaxed) && self.answer.is_some() {
+                return self.answer.take();
+            }
+            let signal = self.cdp.next(wait)?;
+            if matches!(&signal, CdpSignal::Answer { id, .. } if Some(*id) == self.first) {
+                self.answer = Some(signal);
+                return None;
+            }
+            Some(signal)
+        }
+    }
+
+    struct LaunchesFirstSizeUnanswered(FakeBrowser, Arc<AtomicBool>);
+
+    impl Launcher for LaunchesFirstSizeUnanswered {
+        fn launch(&mut self, _browser: Option<&std::path::Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(FirstSizeUnanswered {
+                    cdp: self.0.cdp.clone(),
+                    is_kept_back: self.1.clone(),
+                    first: None,
+                    answer: None,
+                }),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    fn open_at(viewport: Viewport) -> Request {
+        Request::Open {
+            url: HOME.into(),
+            viewport: Some(viewport),
+        }
+    }
+
+    #[test]
+    fn a_refused_size_counts_for_nothing_while_an_earlier_one_is_unanswered() {
+        let (earlier, refused) = (Viewport::MOBILE, Viewport::TABLET);
+        let resize = |viewport| Request::SetViewport { viewport };
+        for (next, sent, ends_at) in [
+            (
+                open_at(refused),
+                &[RESIZES, "Page.navigate"] as &[_],
+                refused,
+            ),
+            (
+                open_at(earlier),
+                &[RESIZES, "Page.navigate"] as &[_],
+                earlier,
+            ),
+            (resize(refused), &[RESIZES] as &[_], refused),
+            (
+                height(600),
+                &[RESIZES] as &[_],
+                Viewport::custom(390, 600).unwrap(),
+            ),
+            (
+                width(500),
+                &[RESIZES] as &[_],
+                Viewport::custom(500, 844).unwrap(),
+            ),
+        ] {
+            let case = format!("{next:?}");
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let is_kept_back = Arc::new(AtomicBool::new(false));
+            let launcher = LaunchesFirstSizeUnanswered(browser.clone(), is_kept_back.clone());
+            let stage = Stage::raise_with(Box::new(launcher), browser, Setting::default());
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.open(HOME);
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+
+            is_kept_back.store(true, Ordering::Relaxed);
+            let unanswered = stage.later(resize(earlier));
+            stage.settle();
+            refuse_the_next_viewport(&stage.browser);
+            let reply = stage.ask(resize(refused));
+            assert_eq!(code(reply), ErrorCode::Unavailable, "{case}");
+            assert_eq!(stage.view().viewport, Viewport::DESKTOP, "{case}");
+
+            let calls = stage.calls_during(|| {
+                stage.ask(next).unwrap();
+            });
+            assert_eq!(methods(&calls), sent, "{case}");
+            assert_eq!(calls[0].params["width"], ends_at.width, "{case}");
+            assert_eq!(calls[0].params["height"], ends_at.height, "{case}");
+
+            let calls = stage.calls_during(|| {
+                is_kept_back.store(false, Ordering::Relaxed);
+                wait_for(&unanswered).unwrap();
+            });
+            assert_eq!(stage.view().viewport, ends_at, "{case}");
+            assert_eq!(methods(&calls), ["Page.startScreencast"], "{case}");
+            assert_eq!(calls[0].params["maxWidth"], ends_at.width, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_open_does_not_rely_on_a_size_the_browser_may_still_refuse() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        stage.browser.cdp.hold(RESIZES);
+        refuse_the_next_viewport(&stage.browser);
+        let refused = stage.later(Request::SetViewport { viewport });
+        let opened = stage.later(open_at(viewport));
+        stage.settle();
+        stage.browser.cdp.release(RESIZES);
+        assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Unavailable);
+        wait_for(&opened).unwrap();
+        stage.settle();
+        assert_eq!(stage.view().viewport, viewport);
+        assert_eq!(metrics(&stage.browser), [1280, 390, 390]);
+    }
+
+    #[test]
+    fn a_size_changed_without_a_running_page_is_kept_for_the_next_start() {
+        let stage = Stage::opened();
+        stage.browser.process.exit("killed");
+        stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        assert_eq!(
+            shown_size(stage.ask(width(500))),
+            Viewport::custom(500, 800).unwrap()
+        );
+        let size = Viewport::custom(500, 600).unwrap();
+        assert_eq!(shown_size(stage.ask(height(600))), size);
+        let next = stage.launcher.add();
+        show_a_page(&next);
+        stage.ask(Request::Restart { browser: None }).unwrap();
+        assert_eq!(metrics(&next), [500]);
+        assert_eq!(next.cdp.calls_of(RESIZES)[0].params["height"], 600);
+        assert_eq!(stage.view().viewport, size);
+    }
+
+    fn metrics(browser: &FakeBrowser) -> Vec<u64> {
+        browser
+            .cdp
+            .calls_of("Emulation.setDeviceMetricsOverride")
+            .iter()
+            .map(|call| call.params["width"].as_u64().unwrap())
+            .collect()
+    }
+
+    fn refuse_the_next_viewport(browser: &FakeBrowser) {
+        browser.cdp.answer_once(
+            "Emulation.setDeviceMetricsOverride",
+            Err(Error::new(ErrorCode::Unavailable, "not supported")),
+        );
+    }
+
+    #[test]
+    fn a_viewport_the_browser_refuses_is_not_shown_and_is_asked_for_again() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        let open = |viewport| {
+            stage.ask(Request::Open {
+                url: HOME.into(),
+                viewport,
+            })
+        };
+        refuse_the_next_viewport(&stage.browser);
+        assert_eq!(
+            code(stage.ask(Request::SetViewport { viewport })),
+            ErrorCode::Unavailable
+        );
+        assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+
+        refuse_the_next_viewport(&stage.browser);
+        let Ok(Reply::Session(view)) = open(Some(viewport)) else {
+            panic!("no session")
+        };
+        assert_eq!(view.viewport, Viewport::DESKTOP);
+        assert!(stage.notices().iter().any(|n| n.contains("not supported")));
+
+        open(Some(viewport)).unwrap();
+        assert_eq!(stage.view().viewport, viewport);
+        open(Some(viewport)).unwrap();
+        open(None).unwrap();
+        assert_eq!(metrics(&stage.browser), [1280, 390, 390, 390]);
+    }
+
+    #[test]
+    fn a_viewport_is_shown_once_the_browser_has_taken_it() {
+        let stage = Stage::opened();
+        let method = "Emulation.setDeviceMetricsOverride";
+        stage.browser.cdp.hold(method);
+        let viewport = Viewport::MOBILE;
+        let resized = stage.later(Request::SetViewport { viewport });
+        stage.wait_for_calls(method, 2);
+        stage.settle();
+        assert_eq!(stage.view().viewport, Viewport::DESKTOP);
+        assert!(resized.try_recv().is_err());
+        stage.browser.cdp.release(method);
+        wait_for(&resized).unwrap();
+        assert_eq!(stage.view().viewport, viewport);
+    }
+
+    #[test]
+    fn a_viewport_chosen_while_the_browser_starts_is_shown_only_if_it_is_taken() {
+        for (is_taken, shown) in [(true, Viewport::TABLET), (false, Viewport::DESKTOP)] {
+            let launcher = FakeLauncher::new();
+            let browser = launcher.add();
+            show_a_page(&browser);
+            browser.cdp.hold("Target.getTargets");
+            let stage = Stage::raise(launcher, browser, Setting::default());
+            stage.wait_for_calls("Target.getTargets", 1);
+            let viewport = Viewport::TABLET;
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+            let answered = AtomicBool::new(false);
+            stage
+                .browser
+                .cdp
+                .answer_with("Emulation.setDeviceMetricsOverride", move |_| {
+                    if answered.swap(true, Ordering::Relaxed) && !is_taken {
+                        Err(Error::new(ErrorCode::Unavailable, "not supported"))
+                    } else {
+                        Ok(json!({}))
+                    }
+                });
+            stage.browser.cdp.release("Target.getTargets");
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.settle();
+            assert_eq!(stage.view().viewport, shown);
+            assert_eq!(metrics(&stage.browser), [1280, 820]);
+        }
+    }
+
+    #[test]
+    fn the_address_shown_has_no_secret_and_stands_for_the_real_one() {
+        let real = "http://me:pw-dummy@localhost:3000/?token=tok-dummy&page=2";
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        let open = |url: &str| {
+            let url = url.to_owned();
+            match stage.ask(Request::Open {
+                url,
+                viewport: None,
+            }) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        };
+        let replied = open(real);
+        stage.commit(real);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        let shown = stage.until(|view| view.load == Load::Loaded);
+        let sent = std::iter::from_fn(|| outbox.next(Duration::ZERO));
+        let mut views = vec![replied, shown.clone()];
+        views.extend(sent.filter_map(|outgoing| match outgoing {
+            Outgoing::Session(view) => Some(*view),
+            _ => None,
+        }));
+        assert!(views.len() > 2);
+        for view in &views {
+            let json = serde_json::to_string(view).unwrap();
+            assert!(!json.contains("dummy"), "{json}");
+        }
+        assert!(shown.url.contains("page=2"), "{}", shown.url);
+
+        open(&shown.url);
+        let navigations = stage.browser.cdp.calls_of("Page.navigate");
+        assert_eq!(navigations.last().unwrap().params["url"], real);
+
+        let second = stage.launcher.add();
+        show_a_page(&second);
+        stage.ask(Request::Restart { browser: None }).unwrap();
+        let navigations = second.cdp.wait_for_calls("Page.navigate", 1, SOON);
+        assert_eq!(navigations[0].params["url"], real);
     }
 }

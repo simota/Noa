@@ -6315,9 +6315,13 @@ mod tests {
             }
 
             pub(super) fn receive(&mut self, events: Vec<LinkEvent>) {
+                self.receive_without_a_frame(events);
+                self.draw();
+            }
+
+            fn receive_without_a_frame(&mut self, events: Vec<LinkEvent>) {
                 self.peer.events.borrow_mut().extend(events);
                 self.screen.woken(&mut self.text);
-                self.draw();
             }
 
             pub(super) fn settle(&mut self) {
@@ -8377,6 +8381,16 @@ mod tests {
                 window.receive(vec![news]);
             }
 
+            fn hear_of_it_and_of_its_end(window: &mut Window, change: fn(&mut SessionView)) {
+                let before = window.screen.state.view.clone().unwrap();
+                let begun = news(window, change);
+                let ended = news(window, |session| {
+                    *session = before;
+                    session.revision += 2;
+                });
+                window.receive(vec![begun, ended]);
+            }
+
             fn number_of_the_newest_request(window: &Window) -> u64 {
                 window.requests().len() as u64
             }
@@ -8552,6 +8566,10 @@ mod tests {
                 a view: 500 × 901        | move               | turn               | ; release             |                    |                    | ; w700                   | ; h900                   | ; w392        | ; open               |
                 a view: a preset         | move               | turn               | ; release             |                    |                    |                          |                          |               | ; open               |
                 a view: a freeze         |                    |                    |                       |                    |                    |                          |                          |               |                      |
+                another size and back    | move               | turn               | ; release             |                    |                    | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a preset and back        | move               | turn               | ; release             |                    |                    |                          |                          |               | ; open               |
+                a freeze and its end     |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
+                a crash and its end      |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
                 a frame at another scale |                    |                    |                       | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
                 a loss                   |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
                 the next connection      |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
@@ -8682,6 +8700,27 @@ mod tests {
                     }),
                     later("a view: a freeze", |window| {
                         hear(window, |session| session.frozen = Some(frozen(1)));
+                    }),
+                    later("another size and back", |window| {
+                        hear_of_it_and_of_its_end(window, |session| {
+                            session.viewport = Viewport::custom(500, 901).unwrap();
+                        });
+                    }),
+                    later("a preset and back", |window| {
+                        hear_of_it_and_of_its_end(window, |session| {
+                            session.viewport = Viewport::DESKTOP;
+                        });
+                    }),
+                    later("a freeze and its end", |window| {
+                        hear_of_it_and_of_its_end(window, |session| {
+                            session.frozen = Some(frozen(1));
+                        });
+                    }),
+                    later("a crash and its end", |window| {
+                        hear_of_it_and_of_its_end(window, |session| {
+                            let reason = "落ちました".into();
+                            session.phase = Phase::Crashed { reason };
+                        });
                     }),
                     later("a frame at another scale", |window| {
                         window.show_at_the_scale_of(&wide(2, None));
@@ -8999,6 +9038,24 @@ mod tests {
                 fn renamed(window: &Window) -> LinkEvent {
                     news(window, |session| session.title = "題".into())
                 }
+                fn answered_and_resized(
+                    window: &Window,
+                    id: u64,
+                    width: u32,
+                    height: u32,
+                ) -> Vec<LinkEvent> {
+                    let mut session = window.screen.state.view.clone().unwrap();
+                    let mut next = |width, height| {
+                        session.revision += 1;
+                        session.viewport = Viewport::custom(width, height).unwrap();
+                        Box::new(session.clone())
+                    };
+                    let result = Ok(Reply::Session(next(601, 800)));
+                    vec![
+                        LinkEvent::Reply { id, result },
+                        LinkEvent::Session(next(width, height)),
+                    ]
+                }
                 type Arrives = fn(&Window, u64) -> Vec<LinkEvent>;
                 const STEPPED: bool = true;
                 const UNTOUCHED: bool = false;
@@ -9050,14 +9107,14 @@ mod tests {
                     (
                         "height after it",
                         STEPPED,
-                        |window, id| vec![is_done(id), resized(window, 601, 500)],
+                        |window, id| answered_and_resized(window, id, 601, 500),
                         SENT,
                         "700",
                     ),
                     (
                         "width after it",
                         STEPPED,
-                        |window, id| vec![is_done(id), resized(window, 500, 800)],
+                        |window, id| answered_and_resized(window, id, 500, 800),
                         GIVEN_UP,
                         "500",
                     ),
@@ -9104,6 +9161,164 @@ mod tests {
                     hear(window, |session| session.title = "題".into());
                 });
                 assert_eq!(sent, [side(WIDTH.0, 700)]);
+            }
+
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Heard {
+                Size(u32, u32),
+                Preset,
+                Freeze,
+                Title,
+                Answer(u64, u32, u32),
+            }
+
+            fn sized(label: &str, (typed_side, other_side): (u32, u32)) -> Viewport {
+                let (width, height) = if label == WIDTH.0 {
+                    (typed_side, other_side)
+                } else {
+                    (other_side, typed_side)
+                };
+                Viewport::custom(600 + width, 800 + height).unwrap()
+            }
+
+            fn sides_shown(window: &Window) -> [u32; 2] {
+                [WIDTH.0, HEIGHT.0].map(|label| {
+                    let field = window.screen.tree.get::<NumberInput>(named(window, label));
+                    field.unwrap().text().parse().unwrap()
+                })
+            }
+
+            fn events_of(window: &Window, label: &str, heard: &[Heard]) -> Vec<LinkEvent> {
+                let mut session = window.screen.state.view.clone().unwrap();
+                let mut event = |heard: &Heard| {
+                    session.revision += 1;
+                    session.frozen = None;
+                    match *heard {
+                        Heard::Size(typed_side, other_side)
+                        | Heard::Answer(_, typed_side, other_side) => {
+                            session.viewport = sized(label, (typed_side, other_side));
+                        }
+                        Heard::Preset => session.viewport = Viewport::DESKTOP,
+                        Heard::Freeze => session.frozen = Some(frozen(1)),
+                        Heard::Title => session.title.push('題'),
+                    }
+                    let session = Box::new(session.clone());
+                    match *heard {
+                        Heard::Answer(id, ..) => LinkEvent::Reply {
+                            id,
+                            result: Ok(Reply::Session(session)),
+                        },
+                        _ => LinkEvent::Session(session),
+                    }
+                };
+                heard.iter().map(&mut event).collect()
+            }
+
+            #[test]
+            fn a_side_left_before_a_frame_gives_way_to_another_window_whatever_is_heard_after_it() {
+                use Heard::{Answer, Freeze, Preset, Size, Title};
+
+                struct Case {
+                    steps_of_the_typed_side: u32,
+                    while_typed: &'static [Heard],
+                    steps_the_other_side: bool,
+                    once_left: &'static [Heard],
+                    shown_once_given_up: Option<(u32, u32)>,
+                }
+                let case = |steps_of_the_typed_side, steps_the_other_side, once_left, shown| Case {
+                    steps_of_the_typed_side,
+                    while_typed: &[],
+                    steps_the_other_side,
+                    once_left,
+                    shown_once_given_up: shown,
+                };
+                let cases = [
+                    case(0, false, &[Size(1, 0), Size(0, 0)], Some((0, 0))),
+                    case(0, false, &[Size(1, 0), Size(2, 0)], Some((2, 0))),
+                    case(0, false, &[Size(1, 0), Size(0, 0), Title], Some((0, 0))),
+                    case(0, false, &[Size(0, 1), Size(0, 0)], None),
+                    case(0, false, &[Preset, Size(0, 0)], Some((0, 0))),
+                    case(0, false, &[Freeze, Size(0, 0)], Some((0, 0))),
+                    case(0, true, &[Size(5, 0)], Some((5, 1))),
+                    case(0, true, &[Answer(1, 0, 1)], None),
+                    case(0, true, &[Answer(1, 5, 1)], Some((5, 1))),
+                    case(0, true, &[Answer(1, 0, 1), Size(5, 1)], Some((5, 1))),
+                    case(0, true, &[Answer(1, 0, 1), Size(0, 9)], None),
+                    Case {
+                        while_typed: &[Size(300, 0)],
+                        ..case(0, true, &[Answer(1, 300, 1), Size(0, 1)], Some((0, 1)))
+                    },
+                    Case {
+                        while_typed: &[Size(300, 0)],
+                        ..case(0, true, &[Answer(1, 0, 1)], Some((0, 1)))
+                    },
+                    case(1, false, &[Answer(1, 1, 0)], None),
+                    case(1, false, &[Answer(1, 0, 0)], Some((0, 0))),
+                    case(1, false, &[Answer(1, 1, 0), Size(0, 0)], Some((0, 0))),
+                    case(1, false, &[Size(5, 0), Answer(1, 1, 0)], None),
+                    case(1, false, &[Size(5, 0), Answer(1, 5, 0)], Some((5, 0))),
+                    case(1, false, &[Size(5, 0)], None),
+                    case(2, false, &[Answer(1, 1, 0), Answer(2, 2, 0)], None),
+                    case(2, false, &[Answer(1, 1, 0), Answer(2, 1, 0)], Some((1, 0))),
+                    case(1, true, &[Answer(1, 1, 0), Answer(2, 1, 1)], None),
+                    case(1, true, &[Answer(1, 1, 0), Size(5, 0)], Some((5, 1))),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (label, typed) in [WIDTH, HEIGHT] {
+                    for (at, case) in cases.iter().enumerate() {
+                        for in_one_poll in [true, false] {
+                            let name = format!("{label}, {at}, {:?}", case.once_left);
+                            let session = of_a_custom_size();
+                            let mut window = Window::connected_with(text, ONE_PANE, session);
+                            window.focus(label);
+                            window.draw();
+                            for _ in 0..case.steps_of_the_typed_side {
+                                window.press_key(Key::ArrowUp);
+                            }
+                            write_over(&mut window, (label, typed));
+                            let heard = events_of(&window, label, case.while_typed);
+                            window.receive(heard);
+                            if case.steps_the_other_side {
+                                let other = if label == WIDTH.0 { HEIGHT.0 } else { WIDTH.0 };
+                                let other = access_id(named(&window, other));
+                                window.act_by_assistive_technology(
+                                    accesskit::Action::Increment,
+                                    other,
+                                );
+                            }
+                            let sent = window.sent_while(|window| {
+                                leave_without_a_frame(window);
+                                let heard = events_of(window, label, case.once_left);
+                                if in_one_poll {
+                                    window.receive(heard);
+                                } else {
+                                    for event in heard {
+                                        window.receive_without_a_frame(vec![event]);
+                                    }
+                                    window.draw();
+                                }
+                                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                                window.press_key(Key::F5);
+                                window.resize_to(TWO_PANES);
+                                window.wait(1.0);
+                            });
+                            let written: u32 = typed.parse().unwrap();
+                            match case.shown_once_given_up {
+                                Some(shown) => {
+                                    let shown = sized(label, shown);
+                                    assert_eq!(sent, [], "{name}");
+                                    let sides = [shown.width, shown.height];
+                                    assert_eq!(sides_shown(&window), sides, "{name}");
+                                }
+                                None => {
+                                    assert_eq!(sent, [side(label, written)], "{name}");
+                                    assert!(sides_shown(&window).contains(&written), "{name}");
+                                }
+                            }
+                            text = window.text;
+                        }
+                    }
+                }
             }
 
             #[test]
@@ -9170,9 +9385,10 @@ mod tests {
                     GoBackByTechnology,
                     Frame,
                     AnotherWindowSets(Option<u32>, Option<u32>),
+                    AnotherWindowGoesThereAndBack(usize),
                     AnotherWindowChooses(usize),
                     GetAnotherTitle,
-                    AnswerOne,
+                    AnswerInOnePoll(usize),
                     RefuseOne,
                     LoseTheConnection,
                 }
@@ -9204,11 +9420,12 @@ mod tests {
                             21 => Step::Frame,
                             22 if side == 0 => Step::AnotherWindowSets(Some(length.max(200)), None),
                             22 => Step::AnotherWindowSets(None, Some(length.clamp(200, 2_160))),
+                            23 if side == 0 => Step::AnotherWindowGoesThereAndBack(dice.below(2)),
                             23 => Step::AnotherWindowChooses(dice.below(PRESETS.len())),
                             24 => Step::GetAnotherTitle,
                             25 if side == 0 => Step::RefuseOne,
                             26 if dice.below(4) == 0 => Step::LoseTheConnection,
-                            _ => Step::AnswerOne,
+                            _ => Step::AnswerInOnePoll(1 + dice.below(4)),
                         };
                         vec![one]
                     }
@@ -9222,29 +9439,58 @@ mod tests {
                     side(LABELS[at], length)
                 }
 
+                struct Unanswered {
+                    id: Option<u64>,
+                    names: [bool; 2],
+                    viewport: Viewport,
+                }
+
+                impl Unanswered {
+                    fn is_of_the_window_and_names(&self, at: usize) -> bool {
+                        self.id.is_some() && self.names[at]
+                    }
+                }
+
                 struct Host {
                     asked: Viewport,
                     viewport: Viewport,
-                    unanswered: VecDeque<(Option<u64>, Viewport)>,
+                    unanswered: VecDeque<Unanswered>,
                 }
 
                 impl Host {
                     fn take(&mut self, id: Option<u64>, request: &Request) {
-                        self.asked = match *request {
-                            Request::SetViewport { viewport } => viewport,
-                            Request::Resize { width, height } => Viewport::custom(
-                                width.unwrap_or(self.asked.width),
-                                height.unwrap_or(self.asked.height),
-                            )
-                            .unwrap(),
+                        let (viewport, names) = match *request {
+                            Request::SetViewport { viewport } => (viewport, [false; 2]),
+                            Request::Resize { width, height } => {
+                                let merged = Viewport::custom(
+                                    width.unwrap_or(self.asked.width),
+                                    height.unwrap_or(self.asked.height),
+                                );
+                                (merged.unwrap(), [width.is_some(), height.is_some()])
+                            }
                             _ => return,
                         };
-                        self.unanswered.push_back((id, self.asked));
+                        self.asked = viewport;
+                        self.unanswered.push_back(Unanswered {
+                            id,
+                            names,
+                            viewport,
+                        });
                     }
 
-                    fn has_one_of_the_window_behind_the_first(&self) -> bool {
-                        let mut behind = self.unanswered.iter().skip(1);
-                        behind.any(|(id, _)| id.is_some())
+                    fn sets_the_side_for_another_window(
+                        &self,
+                        at: usize,
+                        shown: Viewport,
+                        answers: usize,
+                    ) -> bool {
+                        let mut shown = of_both(shown)[at];
+                        (0..answers).any(|answer| {
+                            let now = of_both(self.unanswered[answer].viewport)[at];
+                            let is_new = std::mem::replace(&mut shown, now) != now;
+                            let mut unheard = self.unanswered.iter().skip(answer);
+                            is_new && !unheard.any(|asked| asked.is_of_the_window_and_names(at))
+                        })
                     }
                 }
 
@@ -9341,19 +9587,19 @@ mod tests {
                         })
                     }
 
-                    fn sent_once_this_is_heard(&self, now: Viewport, own: bool) -> Vec<Request> {
-                        let (before, now_of) = (of_both(self.session()), of_both(now));
-                        let is_open = self.host.has_one_of_the_window_behind_the_first();
-                        let is_kept = |at: &usize| {
-                            let is_changed = before[*at] != now_of[*at];
-                            let is_wanted = self.field(*at).value() == f64::from(now_of[*at]);
-                            is_open || !is_changed || (own && is_wanted)
-                        };
-                        if !now.custom {
+                    fn sent_once_these_are_heard(&self, answers: usize) -> Vec<Request> {
+                        let answers = answers.min(self.host.unanswered.len());
+                        let mut heard = self.host.unanswered.iter().take(answers);
+                        if heard.any(|answer| !answer.viewport.custom) {
                             return Vec::new();
                         }
+                        let session = self.session();
+                        let is_set = |at: &usize| {
+                            let host = &self.host;
+                            host.sets_the_side_for_another_window(*at, session, answers)
+                        };
                         let left = BOTH.into_iter().filter(|at| !self.has_the_focus(*at));
-                        left.filter(is_kept)
+                        left.filter(|at| !is_set(at))
                             .filter_map(|at| self.typed(at))
                             .collect()
                     }
@@ -9397,17 +9643,15 @@ mod tests {
                             Step::LeaveByKeys { is_drawn: false }
                             | Step::Frame
                             | Step::AnotherWindowSets(..)
+                            | Step::AnotherWindowGoesThereAndBack(_)
                             | Step::AnotherWindowChooses(_)
                             | Step::GetAnotherTitle => self.left_before(),
                             Step::Choose(segment, _) => and(self.left_now(), self.chosen(segment)),
                             Step::Reload => and(self.left_before(), Some(reload)),
                             Step::GoBackByTechnology => and(self.left_now(), Some(back)),
-                            Step::AnswerOne => match self.host.unanswered.front() {
-                                Some(&(id, viewport)) => {
-                                    self.sent_once_this_is_heard(viewport, id.is_some())
-                                }
-                                None => self.left_before(),
-                            },
+                            Step::AnswerInOnePoll(answers) => {
+                                self.sent_once_these_are_heard(answers)
+                            }
                             Step::RefuseOne => {
                                 if self.can_refuse() {
                                     Vec::new()
@@ -9420,7 +9664,7 @@ mod tests {
                     }
 
                     fn can_refuse(&self) -> bool {
-                        self.host.unanswered.len() == 1 && self.host.unanswered[0].0.is_some()
+                        self.host.unanswered.len() == 1 && self.host.unanswered[0].id.is_some()
                     }
 
                     fn take(&mut self, step: Step) {
@@ -9475,6 +9719,14 @@ mod tests {
                                 self.host.take(None, &Request::Resize { width, height });
                                 window.draw();
                             }
+                            Step::AnotherWindowGoesThereAndBack(at) => {
+                                let there = of_both(self.host.asked).map(|side| side + 1);
+                                let back = of_both(self.host.asked);
+                                for length in [there[at].min(LONGEST[at]), back[at]] {
+                                    self.host.take(None, &one_side(at, length));
+                                }
+                                window.draw();
+                            }
                             Step::AnotherWindowChooses(segment) => {
                                 let viewport = PRESETS[segment];
                                 self.host.take(None, &Request::SetViewport { viewport });
@@ -9483,11 +9735,11 @@ mod tests {
                             Step::GetAnotherTitle => {
                                 hear(window, |session| session.title.push('題'));
                             }
-                            Step::AnswerOne => self.answer_one(),
+                            Step::AnswerInOnePoll(answers) => self.answer_in_one_poll(answers),
                             Step::RefuseOne if self.can_refuse() => {
-                                let (id, _) = self.host.unanswered.pop_front().unwrap();
+                                let refused = self.host.unanswered.pop_front().unwrap();
                                 self.host.asked = self.host.viewport;
-                                self.window.receive(vec![is_refused(id.unwrap())]);
+                                self.window.receive(vec![is_refused(refused.id.unwrap())]);
                             }
                             Step::RefuseOne => self.window.draw(),
                             Step::LoseTheConnection => {
@@ -9505,14 +9757,18 @@ mod tests {
                         }
                     }
 
-                    fn answer_one(&mut self) {
-                        let Some((id, viewport)) = self.host.unanswered.pop_front() else {
-                            return self.window.draw();
-                        };
-                        self.host.viewport = viewport;
-                        let session = news(&self.window, |session| session.viewport = viewport);
-                        let events = std::iter::once(session).chain(id.map(is_done));
-                        self.window.receive(events.collect());
+                    fn answer_in_one_poll(&mut self, answers: usize) {
+                        let mut session = self.window.screen.state.view.clone().unwrap();
+                        let answers = answers.min(self.host.unanswered.len());
+                        let mut events = Vec::new();
+                        for answer in self.host.unanswered.drain(..answers) {
+                            self.host.viewport = answer.viewport;
+                            session.revision += 1;
+                            session.viewport = answer.viewport;
+                            events.push(LinkEvent::Session(Box::new(session.clone())));
+                            events.extend(answer.id.map(is_done));
+                        }
+                        self.window.receive(events);
                     }
 
                     fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
@@ -9544,7 +9800,7 @@ mod tests {
                         let leave = Step::LeaveByKeys { is_drawn: true };
                         story.sent_while(|story| story.take(leave));
                         while !story.host.unanswered.is_empty() {
-                            let sent = story.sent_while(Story::answer_one);
+                            let sent = story.sent_while(|story| story.answer_in_one_poll(1));
                             assert_eq!(sent, [], "seed {seed} after {steps:?}");
                         }
                         let viewport = story.host.viewport;

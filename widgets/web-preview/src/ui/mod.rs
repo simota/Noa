@@ -565,7 +565,12 @@ impl WebPreview {
         let Some(link) = &self.link else {
             return false;
         };
+        let lengths = match request {
+            Request::Resize { width, height } => [width, height],
+            _ => [None, None],
+        };
         let id = link.request(request);
+        self.panels.toolbar.requested(id, lengths);
         self.pending.replies.insert(id, waiting);
         if waiting == Waiting::Resize {
             self.state.resized = Asked::Open(id);
@@ -657,6 +662,7 @@ impl WebPreview {
         let Some(waiting) = self.pending.replies.remove(&id) else {
             return;
         };
+        self.panels.toolbar.answered(id);
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
@@ -928,11 +934,8 @@ impl Screen for WebPreview {
     fn woken(&mut self, text: &mut TextStore) {
         let events = self.link.as_ref().map(|link| link.poll());
         for event in events.into_iter().flatten() {
-            let is_a_loss = matches!(event, LinkEvent::Lost { .. });
             self.on_link(event);
-            if is_a_loss {
-                self.wake_the_panels(text);
-            }
+            self.wake_the_panels(text);
         }
         self.wake_the_panels(text);
     }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use noa_gpui_core::{Message, UiTree, WidgetId};
+use noa_gpui_core::{Event, Message, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
@@ -59,11 +59,26 @@ pub(crate) enum Action {
     Reconnect,
 }
 
+pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::KeyDown { .. } | Event::Text(_) | Event::Composition { .. }
+    )
+}
+
 pub(crate) trait Panel {
     fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self
     where
         Self: Sized;
     fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState);
+    fn before_input(
+        &mut self,
+        _event: &Event,
+        _tree: &mut UiTree,
+        _state: &UiState,
+    ) -> Vec<Action> {
+        Vec::new()
+    }
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action>;
     fn woken(&mut self, _tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
         Vec::new()

@@ -588,12 +588,12 @@ impl Pointer {
         told
     }
 
-    fn typed(&mut self, event: InputEvent) -> Vec<Told> {
-        let mut told = self.flush();
+    fn typed(&self, event: InputEvent) -> Vec<Told> {
         if self.period == Period::Input {
-            told.push(Told::Page(event));
+            vec![Told::Page(event)]
+        } else {
+            Vec::new()
         }
-        told
     }
 
     fn compose(&mut self, text: &str) {
@@ -714,16 +714,9 @@ impl PageArea {
     fn key(&self, cx: &mut EventCx, key: Key, held: Modifiers) {
         let mut pointer = self.pointer.borrow_mut();
         match key_use(key, held) {
-            KeyUse::Window => {
-                let told = pointer.flush();
-                return tell(cx, &mut pointer, told);
-            }
+            KeyUse::Window => return,
             KeyUse::TextFollows => {}
-            KeyUse::LeavesPage => {
-                let told = pointer.flush();
-                tell(cx, &mut pointer, told);
-                cx.emit(AreaNews::FocusLeaves);
-            }
+            KeyUse::LeavesPage => cx.emit(AreaNews::FocusLeaves),
             KeyUse::Page(event) => {
                 let told = pointer.typed(event);
                 tell(cx, &mut pointer, told);
@@ -2091,6 +2084,15 @@ impl Panel for Preview {
         say(tree, self.hint, &hint);
     }
 
+    fn before_input(&mut self, _event: &Event, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        {
+            let mut pointer = self.display.pointer.borrow_mut();
+            let waited = pointer.flush();
+            pointer.told.extend(waited);
+        }
+        self.hear(AreaNews::Told, tree, state)
+    }
+
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let source = message.source;
         if let Some(news) = message.downcast_ref::<AreaNews>() {
@@ -2217,15 +2219,19 @@ mod tests {
     use std::time::Duration;
 
     use noa_gpui_core::widgets::{PopUpButton, SegmentMode, SegmentedControl, SelectionChanged};
-    use noa_gpui_core::{OverlayOptions, Placement};
+    use noa_gpui_core::{OverlayOptions, Placement, access_id};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
     use web_preview::frame::encode_png;
     use web_preview::link::{HostLink, LinkEvent};
-    use web_preview::model::{ElementInfo, Feedback, FrozenFrame, ImageFormat, Mark, Viewport};
+    use web_preview::model::{
+        ConsoleEntry, ConsoleSource, ElementInfo, Feedback, FrozenFrame, ImageFormat, Level, Mark,
+        PromptDraft, Viewport,
+    };
     use web_preview::wire::Reply;
 
-    use super::super::{Pane, WebPreview};
+    use super::super::panel::reaches_the_panels_first;
+    use super::super::{FEEDBACK_TAB, Pane, WebPreview};
     use super::dice::Dice;
     use super::*;
 
@@ -2738,8 +2744,18 @@ mod tests {
         }
 
         fn send(&mut self, event: Event) -> Vec<Action> {
+            let mut actions = Vec::new();
+            if reaches_the_panels_first(&event) {
+                actions = self
+                    .preview
+                    .before_input(&event, &mut self.tree, &self.state);
+                self.perform(&actions);
+                self.preview
+                    .sync(&mut self.tree, &mut self.text, &self.state);
+            }
             self.tree.dispatch(event, &mut self.text);
-            self.take_actions()
+            actions.extend(self.take_actions());
+            actions
         }
 
         fn wait(&mut self, seconds: f64) -> Vec<Action> {
@@ -6247,6 +6263,11 @@ mod tests {
                 self.draw();
             }
 
+            fn settle(&mut self) {
+                self.screen.sync(&mut self.text);
+                self.draw();
+            }
+
             fn draw(&mut self) {
                 self.screen.prepare(self.size, &mut self.text);
                 while self.is_called.swap(false, Ordering::Relaxed) {
@@ -6312,6 +6333,86 @@ mod tests {
                     left.extend(tree.children(id));
                 }
                 panic!("no such widget");
+            }
+
+            fn focus(&mut self, label: &str) {
+                let widget = self.find(|tree, id| tree.accessible_label(id) == Some(label));
+                self.screen.tree.set_focus(Some(widget));
+                assert_eq!(self.screen.tree.focused(), Some(widget), "{label}");
+            }
+
+            fn fill_the_side_panel(&mut self) {
+                let entry = |seq: u64| ConsoleEntry {
+                    seq,
+                    level: Level::Info,
+                    source: ConsoleSource::Console,
+                    text: format!("行 {seq}"),
+                    url: None,
+                    line: None,
+                    column: None,
+                    at_ms: 0,
+                };
+                let state = &mut self.screen.state;
+                state.console = (1..=3).map(entry).collect();
+                state.feedback.annotations.push(Annotation {
+                    id: 1,
+                    frame: 1,
+                    mark: Mark::Region(BOX),
+                    comment: "余白".into(),
+                });
+                state.prompt = Some(Ok(PromptDraft {
+                    text: "本文".into(),
+                    screenshots: Vec::new(),
+                    shortened: false,
+                }));
+                self.settle();
+            }
+
+            fn open_a_sheet_with_a_field(&mut self) {
+                let tree = &mut self.screen.tree;
+                let sheet = Container::column().width(200.0).height(60.0);
+                let corner = Placement::At(Point::new(700.0, 200.0));
+                let sheet = tree.open_overlay(sheet, corner, OverlayOptions::MODAL);
+                let field = tree.insert(Some(sheet), TextField::new("", 120.0));
+                tree.set_focus(Some(field));
+                tree.update::<TextField, _>(field, |field, cx| {
+                    field.set_text(cx, "本文");
+                    field.select(cx, 2 * "本".len()..2 * "本".len());
+                });
+            }
+
+            fn close_the_sheet(&mut self) {
+                let sheet = self.screen.tree.overlays().last().unwrap();
+                self.uncover(sheet);
+            }
+
+            fn take_without_a_frame(&mut self, event: &Event) {
+                self.screen.dispatch(event.clone(), &mut self.text);
+            }
+
+            fn turn_at_the_next_place(&mut self) {
+                let pos = self.at(170.0, 60.0);
+                self.send(Event::PointerMove { pos });
+                self.turn_the_wheel(pos);
+                self.wait(A_MOMENT);
+            }
+
+            fn press_by_assistive_technology(&mut self, label: &str) {
+                let has_the_label = |button: &Button| button.label() == label;
+                let button =
+                    self.find(|tree, id| tree.get::<Button>(id).is_some_and(has_the_label));
+                let request = accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: access_id(button),
+                    data: None,
+                };
+                let tree = &mut self.screen.tree;
+                tree.accessibility_action(&request, &mut self.text);
+                for message in tree.take_messages() {
+                    self.screen.handle(message, &mut self.text);
+                }
+                self.draw();
             }
 
             fn focus_the_button(&mut self, label: &str) {
@@ -6975,7 +7076,7 @@ mod tests {
         }
 
         #[test]
-        fn what_waits_is_dropped_when_the_page_is_frozen_by_a_key() {
+        fn what_waits_is_sent_before_the_page_is_frozen_by_a_key() {
             let mut window = Window::browsing(ONE_PANE);
             let pointer = window.at(150.0, 60.0);
             window.focus_the_button("注釈");
@@ -6984,7 +7085,28 @@ mod tests {
                 window.press_key(Key::Space);
                 window.wait(A_MOMENT);
             });
-            assert_eq!(sent, [Request::Freeze]);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(turned(&sent[0]), Some(FIRST_TURN));
+            assert_eq!(sent[1], Request::Freeze);
+        }
+
+        #[test]
+        fn assistive_technology_sends_what_waits_before_a_request_and_drops_it_with_the_period() {
+            for (label, goes_first) in [("戻る", true), ("注釈", false)] {
+                let mut window = Window::browsing(ONE_PANE);
+                let pointer = window.at(150.0, 60.0);
+                let sent = window.sent_while(|window| {
+                    window.turn_the_wheel(pointer);
+                    window.press_by_assistive_technology(label);
+                    window.wait(A_MOMENT);
+                });
+                let turns: Vec<_> = sent.iter().map(turned).collect();
+                if goes_first {
+                    assert_eq!(turns, [Some(FIRST_TURN), None], "{sent:?}");
+                } else {
+                    assert_eq!(sent, [Request::Freeze]);
+                }
+            }
         }
 
         #[test]
@@ -7028,6 +7150,7 @@ mod tests {
         }
 
         const FIRST_TURN: [f64; 3] = [150.0, 60.0, -20.0];
+        const NEXT_TURN: [f64; 3] = [170.0, 60.0, -20.0];
 
         fn turned(request: &Request) -> Option<[f64; 3]> {
             match request {
@@ -7035,6 +7158,340 @@ mod tests {
                     event: InputEvent::Wheel { x, y, dy, .. },
                 } => Some([x.round(), y.round(), dy.round()]),
                 _ => None,
+            }
+        }
+
+        fn key(key: Key) -> Event {
+            let modifiers = Modifiers::on_apple();
+            Event::KeyDown { key, modifiers }
+        }
+
+        fn chord(key: char) -> Event {
+            let (key, modifiers) = (Key::Char(key), COMMAND);
+            Event::KeyDown { key, modifiers }
+        }
+
+        fn nothing(_: &mut Window) {}
+
+        fn on_the_page(window: &mut Window) {
+            window.click(window.at(150.0, 60.0));
+        }
+
+        fn in_the_address(window: &mut Window) {
+            window.press_command('l');
+        }
+
+        fn nowhere(window: &mut Window) {
+            window.screen.tree.set_focus(None);
+        }
+
+        struct Place {
+            name: &'static str,
+            size: Size,
+            focus: fn(&mut Window),
+            open_after_the_turn: fn(&mut Window),
+            key_used_in_silence: Event,
+            key_used_with_a_message: Event,
+            key_not_used: Event,
+            leave: fn(&mut Window),
+        }
+
+        impl Place {
+            fn new(
+                name: &'static str,
+                size: Size,
+                focus: fn(&mut Window),
+                keys: [Event; 3],
+            ) -> Self {
+                let [key_used_in_silence, key_used_with_a_message, key_not_used] = keys;
+                Self {
+                    name,
+                    size,
+                    focus,
+                    open_after_the_turn: nothing,
+                    key_used_in_silence,
+                    key_used_with_a_message,
+                    key_not_used,
+                    leave: nothing,
+                }
+            }
+
+            fn window(&self) -> Window {
+                let mut window = Window::browsing(self.size);
+                window.fill_the_side_panel();
+                (self.focus)(&mut window);
+                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                window.wait(A_MOMENT);
+                window
+            }
+
+            fn emits_a_message(&self, event: &Event) -> bool {
+                let mut window = self.window();
+                (self.open_after_the_turn)(&mut window);
+                let tree = &mut window.screen.tree;
+                let nothing_new = Event::ModifiersChanged(Modifiers::on_apple());
+                tree.dispatch(nothing_new, &mut window.text);
+                tree.take_messages();
+                tree.dispatch(event.clone(), &mut window.text);
+                !tree.take_messages().is_empty()
+            }
+        }
+
+        fn every_place_beside_the_comment() -> Vec<Place> {
+            let on_the_width: fn(&mut Window) = |window| window.focus("幅");
+            let on_a_button: fn(&mut Window) = |window| window.focus_the_button("戻る");
+            let on_the_switch_of_the_panes: fn(&mut Window) = |window| {
+                window.focus("表示するペイン");
+                window.press_key(Key::ArrowRight);
+            };
+            let on_the_list: fn(&mut Window) = |window| {
+                window.focus("コンソール");
+                window.press_key(Key::ArrowDown);
+                window.press_key(Key::ArrowUp);
+            };
+            let in_a_menu: fn(&mut Window) = |window| {
+                window.focus("表示するレベル");
+                for key in [Key::Space, Key::ArrowDown, Key::ArrowDown] {
+                    window.press_key(key);
+                }
+                assert_eq!(window.screen.tree.overlays().count(), 1);
+            };
+            let in_the_prompt: fn(&mut Window) = |window| {
+                window.screen.show_tab(FEEDBACK_TAB);
+                window.draw();
+                window.focus("送信するプロンプト");
+            };
+            let in_the_filter: fn(&mut Window) = |window| {
+                window.focus("コンソールの絞り込み");
+                window.send(Event::Text("行".into()));
+            };
+            let unused = || key(Key::F5);
+            vec![
+                Place::new(
+                    "the page",
+                    ONE_PANE,
+                    on_the_page,
+                    [key(Key::Char('a')), key(Key::ArrowDown), chord('k')],
+                ),
+                Place::new(
+                    "the address",
+                    ONE_PANE,
+                    in_the_address,
+                    [key(Key::ArrowLeft), key(Key::Backspace), unused()],
+                ),
+                Place::new(
+                    "a number field",
+                    ONE_PANE,
+                    on_the_width,
+                    [key(Key::ArrowLeft), key(Key::ArrowUp), unused()],
+                ),
+                Place::new(
+                    "a button",
+                    ONE_PANE,
+                    on_a_button,
+                    [key(Key::Tab), key(Key::Space), unused()],
+                ),
+                Place {
+                    leave: |window| {
+                        if window.map().is_none() {
+                            window.switch_by_keys(Pane::Page);
+                        }
+                    },
+                    ..Place::new(
+                        "the switch of the panes",
+                        ONE_PANE,
+                        on_the_switch_of_the_panes,
+                        [key(Key::ArrowRight), key(Key::Space), unused()],
+                    )
+                },
+                Place::new(
+                    "a list",
+                    TWO_PANES,
+                    on_the_list,
+                    [key(Key::ArrowUp), key(Key::ArrowDown), unused()],
+                ),
+                Place {
+                    leave: |window| window.press_key(Key::Escape),
+                    ..Place::new(
+                        "an open menu",
+                        TWO_PANES,
+                        in_a_menu,
+                        [key(Key::ArrowDown), key(Key::Enter), unused()],
+                    )
+                },
+                Place {
+                    open_after_the_turn: Window::open_a_sheet_with_a_field,
+                    leave: Window::close_the_sheet,
+                    ..Place::new(
+                        "an open sheet",
+                        TWO_PANES,
+                        nowhere,
+                        [key(Key::ArrowLeft), key(Key::Backspace), unused()],
+                    )
+                },
+                Place::new(
+                    "the text of the prompt",
+                    TWO_PANES,
+                    in_the_prompt,
+                    [key(Key::ArrowRight), key(Key::Delete), unused()],
+                ),
+                Place::new(
+                    "a field of the debug panel",
+                    TWO_PANES,
+                    in_the_filter,
+                    [key(Key::ArrowLeft), key(Key::Backspace), unused()],
+                ),
+                Place::new(
+                    "nowhere",
+                    ONE_PANE,
+                    nowhere,
+                    [key(Key::Tab), chord('l'), unused()],
+                ),
+            ]
+        }
+
+        fn the_key_parts_two_turns(place: &Place, key: &Event) {
+            let story = format!("{key:?} in {}", place.name);
+            let mut window = place.window();
+            let pointer = window.at(150.0, 60.0);
+            window.turn_the_wheel(pointer);
+            (place.open_after_the_turn)(&mut window);
+            let sent = window.sent_while(|window| window.take_without_a_frame(key));
+            let turns: Vec<_> = sent.iter().map(turned).collect();
+            assert_eq!(turns.first(), Some(&Some(FIRST_TURN)), "{story}: {sent:?}");
+            assert_eq!(turns.iter().flatten().count(), 1, "{story}: {sent:?}");
+
+            window.draw();
+            (place.leave)(&mut window);
+            window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+            let sent = window.sent_while(Window::turn_at_the_next_place);
+            assert_eq!(sent.len(), 2, "{story}: {sent:?}");
+            let Request::Input {
+                event: InputEvent::Move { x, y, .. },
+            } = sent[0]
+            else {
+                panic!("{story}: {sent:?}");
+            };
+            near((x, y), (170.0, 60.0));
+            assert_eq!(turned(&sent[1]), Some(NEXT_TURN), "{story}");
+        }
+
+        #[test]
+        fn the_left_arrow_in_the_address_and_tab_nowhere_part_two_turns() {
+            let places = every_place_beside_the_comment();
+            for (name, pressed) in [("the address", Key::ArrowLeft), ("nowhere", Key::Tab)] {
+                let place = places.iter().find(|place| place.name == name).unwrap();
+                the_key_parts_two_turns(place, &key(pressed));
+            }
+        }
+
+        #[test]
+        fn a_turn_before_a_key_arrives_at_once_and_the_next_one_alone_wherever_the_focus_is() {
+            for place in every_place_beside_the_comment() {
+                for (key, emits_a_message) in [
+                    (&place.key_used_in_silence, false),
+                    (&place.key_used_with_a_message, true),
+                    (&place.key_not_used, false),
+                ] {
+                    let emitted = place.emits_a_message(key);
+                    assert_eq!(emitted, emits_a_message, "{key:?} in {}", place.name);
+                    the_key_parts_two_turns(&place, key);
+                }
+            }
+        }
+
+        #[test]
+        fn a_drag_before_a_key_in_the_comment_is_followed_at_once() {
+            for (key, emits_a_message) in [
+                (key(Key::ArrowLeft), false),
+                (key(Key::Backspace), true),
+                (key(Key::F5), false),
+            ] {
+                let mut window = Window::marking(ONE_PANE);
+                window.click(window.at(100.0, 50.0));
+                window.send(Event::Text("余白".into()));
+                let [from, first, next] =
+                    [(100.0, 50.0), (300.0, 90.0), (400.0, 130.0)].map(|(x, y)| window.at(x, y));
+                window.hold(PRIMARY, from);
+                window.focus("注釈のコメント");
+                window.wait(A_MOMENT);
+                let rounded = |rect: CssRect| {
+                    [rect.x, rect.y, rect.width, rect.height].map(|side| side.round())
+                };
+                let region = |window: &Window| window.screen.panels.preview.marks.drag.map(rounded);
+                assert_eq!(region(&window), None);
+                let to = |x: f64, y: f64| Some([100.0, 50.0, x - 100.0, y - 50.0]);
+                window.send(Event::PointerMove { pos: first });
+                window.take_without_a_frame(&key);
+                assert_eq!(region(&window), to(300.0, 90.0), "{key:?}");
+                let comment = window.screen.panels.preview.comment(&window.screen.tree);
+                assert_eq!(comment != "余白", emits_a_message, "{key:?}");
+                window.send(Event::PointerMove { pos: next });
+                assert_eq!(region(&window), to(300.0, 90.0), "{key:?}");
+                window.wait(A_MOMENT);
+                assert_eq!(region(&window), to(400.0, 130.0), "{key:?}");
+            }
+        }
+
+        fn text_and_a_composition() -> [Event; 2] {
+            let text = "にほ".to_owned();
+            let cursor = None;
+            [
+                Event::Text(text.clone()),
+                Event::Composition { text, cursor },
+            ]
+        }
+
+        #[test]
+        fn a_turn_before_a_text_or_a_composition_arrives_at_once() {
+            for focus in [on_the_page, in_the_address, nowhere] {
+                for event in text_and_a_composition() {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let pointer = window.at(150.0, 60.0);
+                    focus(&mut window);
+                    window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                    window.wait(A_MOMENT);
+                    window.turn_the_wheel(pointer);
+                    let sent = window.sent_while(|window| window.take_without_a_frame(&event));
+                    let turns: Vec<_> = sent.iter().map(turned).collect();
+                    assert_eq!(
+                        turns.first(),
+                        Some(&Some(FIRST_TURN)),
+                        "{event:?}: {sent:?}"
+                    );
+                    assert_eq!(turns.iter().flatten().count(), 1, "{event:?}: {sent:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_turn_before_a_key_is_not_lost_when_another_window_stops_the_page() {
+            let [_, composition] = text_and_a_composition();
+            for (focus, event) in [
+                (in_the_address as fn(&mut Window), key(Key::ArrowLeft)),
+                (in_the_address, composition),
+                (nowhere, key(Key::Tab)),
+                (nowhere, key(Key::F5)),
+            ] {
+                let mut window = Window::browsing(ONE_PANE);
+                let pointer = window.at(150.0, 60.0);
+                focus(&mut window);
+                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                window.wait(A_MOMENT);
+                let stopped = SessionView {
+                    revision: 2,
+                    frozen: Some(frozen(1)),
+                    ..view()
+                };
+                let sent = window.sent_while(|window| {
+                    window.turn_the_wheel(pointer);
+                    window.take_without_a_frame(&event);
+                    window.turn_the_wheel(pointer);
+                    window.receive(vec![LinkEvent::Session(Box::new(stopped))]);
+                    window.wait(A_MOMENT);
+                });
+                let turns: Vec<_> = sent.iter().map(turned).collect();
+                assert_eq!(turns, [Some(FIRST_TURN)], "{event:?}: {sent:?}");
             }
         }
 
@@ -7992,6 +8449,9 @@ mod tests {
                     Step::LetGoOfCommand => self.mods = NO_MODS,
                     Step::Wait(_) => sent.extend(self.wait()),
                     Step::Hide | Step::SwitchToTheOtherPane => {
+                        if matches!(step, Step::SwitchToTheOtherPane) {
+                            sent.extend(self.flush());
+                        }
                         if is_captured {
                             sent.extend(self.lose_the_capture());
                         }
@@ -8008,6 +8468,7 @@ mod tests {
                     Step::CoverAPart => self.is_covered = true,
                     Step::Uncover => self.is_covered = false,
                     Step::SwitchBack => {
+                        sent.extend(self.flush());
                         self.pane = Pane::Page;
                         self.mods = NO_MODS;
                     }

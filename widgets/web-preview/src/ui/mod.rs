@@ -8,7 +8,7 @@ use noa_gpui_core::widgets::{
     TabView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::{ImageId, Size};
@@ -36,7 +36,7 @@ mod toolbar;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
-use panel::{Action, Asked, Mode, Panel, UiState};
+use panel::{Action, Asked, Mode, Panel, UiState, reaches_the_panels_first};
 use preview::Preview;
 use toolbar::Toolbar;
 
@@ -793,6 +793,16 @@ impl WebPreview {
         }
     }
 
+    fn carry_out(&mut self, actions: Vec<Action>, text: &mut TextStore) {
+        if !actions.is_empty() {
+            self.notice.clear();
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         self.state.mode = mode;
         match mode {
@@ -833,13 +843,22 @@ impl Screen for WebPreview {
         for panel in self.panels.each() {
             actions.extend(panel.handle(&message, &mut self.tree, &self.state));
         }
-        if !actions.is_empty() {
-            self.notice.clear();
+        self.carry_out(actions, text);
+    }
+
+    fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if reaches_the_panels_first(&event) {
+            let mut actions = Vec::new();
+            for panel in self.panels.each() {
+                actions.extend(panel.before_input(&event, &mut self.tree, &self.state));
+            }
+            self.carry_out(actions, text);
         }
-        for action in actions {
-            self.perform(action);
+        self.tree.dispatch(event, text);
+        for message in self.tree.take_messages() {
+            self.handle(message, text);
         }
-        self.sync(text);
+        self.after_input();
     }
 
     fn woken(&mut self, text: &mut TextStore) {

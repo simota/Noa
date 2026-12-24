@@ -2245,6 +2245,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 resized: Asked::Never,
+                inspected: Asked::Never,
                 wake,
             };
             let preview = Preview::build(&mut tree, root, &state);

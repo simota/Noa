@@ -357,6 +357,7 @@ impl WebPreview {
             prompt: None,
             selected: None,
             resized: Asked::Never,
+            inspected: Asked::Never,
             wake,
         };
         Self::build(identity, state, Some(link))
@@ -566,6 +567,9 @@ impl WebPreview {
         if waiting == Waiting::Resize {
             self.state.resized = Asked::Open(id);
         }
+        if waiting == Waiting::Element {
+            self.state.inspected = Asked::Open(id);
+        }
         true
     }
 
@@ -632,6 +636,7 @@ impl WebPreview {
         self.state.view = None;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
+        self.state.inspected = Asked::Never;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -654,6 +659,12 @@ impl WebPreview {
             Waiting::Network { .. } => self.counters.network.asking = false,
             Waiting::Resize if self.state.resized == Asked::Open(id) => {
                 self.state.resized = match result {
+                    Ok(_) => Asked::Done(id),
+                    Err(_) => Asked::Refused(id),
+                };
+            }
+            Waiting::Element if self.state.inspected == Asked::Open(id) => {
+                self.state.inspected = match result {
                     Ok(_) => Asked::Done(id),
                     Err(_) => Asked::Refused(id),
                 };
@@ -1011,6 +1022,7 @@ mod canned {
             prompt: annotates.then(|| Ok(prompt())),
             selected: annotates.then_some(1),
             resized: Asked::Never,
+            inspected: Asked::Never,
             wake: Arc::new(|| {}),
         }
     }
@@ -2445,6 +2457,54 @@ mod tests {
         window.answer(&inspect("#b"), Err(refusal(ErrorCode::NotFound)));
         assert_eq!(window.state().element.as_ref().unwrap().selector, "#a");
         assert_eq!(window.screen.notice, "理由");
+    }
+
+    fn look_up(window: &mut Window, selector: &str) -> u64 {
+        window.screen.perform(Action::Request(inspect(selector)));
+        window.last_id()
+    }
+
+    #[test]
+    fn a_question_about_an_element_is_open_until_its_own_answer() {
+        for refused in [false, true] {
+            let mut window = Window::open();
+            assert_eq!(window.state().inspected, Asked::Never);
+            let first = look_up(&mut window, "#a");
+            assert_eq!(window.state().inspected, Asked::Open(first));
+            let second = look_up(&mut window, "#b");
+            assert_eq!(window.state().inspected, Asked::Open(second));
+
+            window.reply(first, element("#a"));
+            assert_eq!(window.state().inspected, Asked::Open(second));
+            change_width(&mut window, 500);
+            window.reply(window.last_id(), Ok(Reply::Done));
+            assert_eq!(window.state().inspected, Asked::Open(second));
+            let (answer, expected) = if refused {
+                let answer = Err(refusal(ErrorCode::NotFound));
+                (answer, Asked::Refused(second))
+            } else {
+                (element("#b"), Asked::Done(second))
+            };
+            window.reply(second, answer);
+            assert_eq!(window.state().inspected, expected);
+            window.reply(first, Err(refusal(ErrorCode::NotFound)));
+            assert_eq!(window.state().inspected, expected);
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_no_question_about_an_element() {
+        for is_answered in [false, true] {
+            let mut window = Window::open();
+            let asked = look_up(&mut window, "#a");
+            if is_answered {
+                window.reply(asked, element("#a"));
+            }
+            assert_ne!(window.state().inspected, Asked::Never);
+            let reason = "切れました".into();
+            window.receive([LinkEvent::Lost { reason }]);
+            assert_eq!(window.state().inspected, Asked::Never);
+        }
     }
 
     #[test]

@@ -466,6 +466,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 resized: Asked::Never,
+                inspected: Asked::Never,
                 wake: Arc::new(move || wake.store(true, Ordering::Relaxed)),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);

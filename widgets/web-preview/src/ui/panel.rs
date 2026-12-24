@@ -26,6 +26,7 @@ pub(crate) struct UiState {
     pub prompt: Option<Result<PromptDraft>>,
     pub selected: Option<u64>,
     pub resized: Asked,
+    pub inspected: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 

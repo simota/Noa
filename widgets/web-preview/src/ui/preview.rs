@@ -2218,7 +2218,9 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use noa_gpui_core::widgets::{PopUpButton, SegmentMode, SegmentedControl, SelectionChanged};
+    use noa_gpui_core::widgets::{
+        NumberInput, PopUpButton, SegmentMode, SegmentedControl, SelectionChanged,
+    };
     use noa_gpui_core::{OverlayOptions, Placement, access_id};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
@@ -7785,6 +7787,93 @@ mod tests {
             }
         }
 
+        pub(super) fn lost_and_back(revision: u64) -> Vec<LinkEvent> {
+            let again = SessionView { revision, ..view() };
+            vec![
+                LinkEvent::Lost {
+                    reason: "切れました".into(),
+                },
+                LinkEvent::Connected,
+                LinkEvent::Session(Box::new(again)),
+            ]
+        }
+
+        #[test]
+        fn nothing_begun_before_a_loss_reaches_the_connection_that_came_in_the_same_poll() {
+            for is_hidden in [false, true] {
+                for (comes_with_a_frame, comes_alone) in
+                    [(false, true), (true, true), (false, false), (true, false)]
+                {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let pointer = window.at(150.0, 60.0);
+                    window.hold(PRIMARY, pointer);
+                    window.turn_the_wheel(pointer);
+                    if is_hidden {
+                        window.hide_the_page_and_stay_asleep();
+                    }
+                    let sent = window.sent_while(|window| {
+                        let mut events = lost_and_back(1);
+                        if comes_with_a_frame {
+                            let picture = encode_png(&picture()).unwrap();
+                            events.push(LinkEvent::Frame(meta(2, None), picture));
+                        }
+                        let next = events.split_off(if comes_alone { 1 } else { events.len() });
+                        window.receive(events);
+                        window.receive(next);
+                        window.press_key(Key::ArrowDown);
+                        window.show(None);
+                        if is_hidden {
+                            window.switch_by_keys(Pane::Page);
+                        } else {
+                            window.send(Event::PointerMove { pos: pointer });
+                        }
+                        window.let_go(PRIMARY, pointer);
+                        window.wait(A_MOMENT);
+                    });
+                    assert_eq!(
+                        sent,
+                        [],
+                        "hidden: {is_hidden}, with a frame: {comes_with_a_frame}, alone: {comes_alone}"
+                    );
+                    let sent = window.sent_while(Window::turn_at_the_next_place);
+                    assert_eq!(turned(&sent[1]), Some(NEXT_TURN), "{sent:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_side_typed_before_a_loss_is_dropped_although_the_next_connection_came_in_the_same_poll()
+         {
+            let session = SessionView {
+                viewport: Viewport {
+                    width: 600,
+                    height: 800,
+                    mobile: false,
+                    custom: true,
+                },
+                ..view()
+            };
+            let mut window = Window::connected(ONE_PANE, session.clone());
+            window.focus("幅");
+            window.send(Event::Text("7".into()));
+            let width = window.find(|tree, id| tree.accessible_label(id) == Some("幅"));
+            let shown = |window: &Window| {
+                let field = window.screen.tree.get::<NumberInput>(width);
+                field.unwrap().text().to_owned()
+            };
+            assert_ne!(shown(&window), "600");
+            let mut events = lost_and_back(1);
+            events.pop();
+            events.push(LinkEvent::Session(Box::new(session)));
+            let sent = window.sent_while(|window| {
+                window.receive(events);
+                window.press_key(Key::Tab);
+                window.wait(A_MOMENT);
+            });
+            assert_eq!(shown(&window), "600");
+            assert_eq!(sent, []);
+        }
+
         fn turns(sent: &[Request]) -> Vec<(f64, bool)> {
             let turn = |request: &Request| match request {
                 Request::Input {
@@ -7890,7 +7979,7 @@ mod tests {
     }
 
     mod sequences {
-        use super::still_pointer::{ONE_PANE, Window};
+        use super::still_pointer::{ONE_PANE, Window, lost_and_back};
         use super::*;
 
         const SEEDS: u64 = 2_000;
@@ -7961,12 +8050,13 @@ mod tests {
             Crash,
             Close,
             Disconnect,
+            DisconnectAndConnectInOnePoll,
             GetAFrameOfANewConnection,
             ShowTheFrozenPicture,
             ShowALivePicture,
         }
 
-        const ENDS_OF_THE_PAGE: [Change; 7] = [
+        const ENDS_OF_THE_PAGE: [Change; 8] = [
             Change::FailToLoad,
             Change::GoBlank,
             Change::Start,
@@ -7974,6 +8064,7 @@ mod tests {
             Change::Crash,
             Change::Close,
             Change::Disconnect,
+            Change::DisconnectAndConnectInOnePoll,
         ];
 
         impl Scene {
@@ -8829,6 +8920,9 @@ mod tests {
                     Change::GetAFrameOfANewConnection => {
                         self.preview().display.arrive(&meta(2, None));
                         self.preview().display.arrive(&meta(1, None));
+                    }
+                    Change::DisconnectAndConnectInOnePoll => {
+                        return self.window.receive(lost_and_back(1));
                     }
                     Change::ShowTheFrozenPicture => {
                         let view = self.state().view.as_ref().unwrap();

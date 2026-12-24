@@ -806,6 +806,17 @@ impl WebPreview {
         self.sync(text);
     }
 
+    fn wake_the_panels(&mut self, text: &mut TextStore) {
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.woken(&mut self.tree, &self.state));
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         self.state.mode = mode;
         match mode {
@@ -867,16 +878,13 @@ impl Screen for WebPreview {
     fn woken(&mut self, text: &mut TextStore) {
         let events = self.link.as_ref().map(|link| link.poll());
         for event in events.into_iter().flatten() {
+            let is_a_loss = matches!(event, LinkEvent::Lost { .. });
             self.on_link(event);
+            if is_a_loss {
+                self.wake_the_panels(text);
+            }
         }
-        let mut actions = Vec::new();
-        for panel in self.panels.each() {
-            actions.extend(panel.woken(&mut self.tree, &self.state));
-        }
-        for action in actions {
-            self.perform(action);
-        }
-        self.sync(text);
+        self.wake_the_panels(text);
     }
 
     fn needs_update(&self, viewport: Size) -> bool {

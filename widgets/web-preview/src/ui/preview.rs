@@ -855,6 +855,15 @@ struct Draft {
     outline: Option<CssRect>,
 }
 
+impl Draft {
+    fn point_to_outline(&self) -> Option<(f64, f64)> {
+        match self.mark {
+            MarkRequest::Element(Target::Point { x, y }) if self.outline.is_none() => Some((x, y)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Display {
     page: Page,
@@ -1161,6 +1170,7 @@ pub(crate) struct Preview {
     display: Display,
     marks: Marks,
     outdated_element: Option<ElementInfo>,
+    element_when_asked: Option<ElementInfo>,
     submitted: Option<Submitted>,
     sent_earlier: Vec<SentMark>,
     newest_listed: u64,
@@ -1265,7 +1275,10 @@ impl Preview {
             }) if asked == Some((*x, *y)) => self.element_under(state, (*x, *y)),
             _ => None,
         };
-        if let (Some(draft), Some(rect)) = (&mut self.display.draft, picked) {
+        let is_answered = self.element_when_asked != state.element;
+        if let (Some(draft), Some(rect)) = (&mut self.display.draft, picked)
+            && (is_answered || draft.outline.is_some())
+        {
             draft.outline = Some(rect);
         }
         let annotating = state.mode == Mode::Annotate;
@@ -1284,7 +1297,7 @@ impl Preview {
                 .filter(|annotation| annotation.frame == frame)
                 .cloned()
                 .collect(),
-            hover: hovered.or_else(|| draft?.outline),
+            hover: hovered.or_else(|| draft?.outline.or(picked)),
             drag: dragged.or_else(|| match draft?.mark {
                 MarkRequest::Region(rect) => Some(rect),
                 MarkRequest::Element(_) => None,
@@ -1343,7 +1356,8 @@ impl Preview {
         match told {
             Told::Page(event) => vec![input(event)],
             Told::Picked(marking) => self.pick(&marking, tree, state),
-            Told::Dragged | Told::Over(_) => Vec::new(),
+            Told::Over(None) => self.ask_about_the_picked_point(state),
+            Told::Dragged | Told::Over(Some(_)) => Vec::new(),
         }
     }
 
@@ -1371,6 +1385,19 @@ impl Preview {
         }
     }
 
+    fn ask_about_the_picked_point(&mut self, state: &UiState) -> Vec<Action> {
+        let pointer = self.display.pointer.borrow();
+        let (over, asked) = (pointer.over, pointer.asked);
+        drop(pointer);
+        let draft = self.display.draft.as_ref();
+        match draft.and_then(Draft::point_to_outline) {
+            Some(point) if over.is_none() && asked != Some(point) && !self.awaits_an_add() => {
+                self.inspect(point, state)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn inspect(&mut self, (x, y): (f64, f64), state: &UiState) -> Vec<Action> {
         if state.demo || !self.page_is_the_picture(state) {
             return Vec::new();
@@ -1379,6 +1406,7 @@ impl Preview {
         if pointer.asked.is_none() {
             self.outdated_element.clone_from(&state.element);
         }
+        self.element_when_asked.clone_from(&state.element);
         pointer.asked = Some((x, y));
         vec![Action::Request(Request::Inspect {
             target: Target::Point { x, y },
@@ -1392,8 +1420,6 @@ impl Preview {
         } else {
             MarkRequest::Element(Target::Point { x, y })
         };
-        let asked = self.display.pointer.borrow().asked;
-        let looks_up = !marking.is_region && asked != Some((x, y));
         self.display.draft = Some(Draft {
             frame: marking.frame,
             mark,
@@ -1404,11 +1430,7 @@ impl Preview {
         }
         tree.set_hidden(self.editor.row, false);
         tree.set_focus(Some(self.editor.comment));
-        if looks_up {
-            self.inspect((x, y), state)
-        } else {
-            Vec::new()
-        }
+        self.ask_about_the_picked_point(state)
     }
 
     fn awaits_an_add(&self) -> bool {
@@ -1844,6 +1866,7 @@ impl Panel for Preview {
             display,
             marks: Marks::default(),
             outdated_element: None,
+            element_when_asked: None,
             submitted: None,
             sent_earlier: Vec::new(),
             newest_listed: 0,
@@ -1887,7 +1910,7 @@ impl Panel for Preview {
                 submitted.replaced = true;
                 submitted.rewritten = true;
             }
-            return Vec::new();
+            return self.ask_about_the_picked_point(state);
         }
         if message.downcast_ref::<ButtonClicked>().is_none() {
             return Vec::new();
@@ -2434,6 +2457,16 @@ mod tests {
             self.send(Event::PointerMove { pos })
         }
 
+        fn rest(&mut self, pos: Point) -> Vec<Action> {
+            let mut actions = self.move_to(pos);
+            actions.extend(self.wait(0.1));
+            actions
+        }
+
+        fn leave_the_page(&mut self) -> Vec<Action> {
+            self.rest(Point::new(0.0, WINDOW.height - 1.0))
+        }
+
         fn key(&mut self, key: Key, modifiers: Modifiers) -> Vec<Action> {
             self.send(Event::KeyDown { key, modifiers })
         }
@@ -2570,6 +2603,13 @@ mod tests {
         x: 100.0,
         y: 50.0,
         width: 200.0,
+        height: 40.0,
+    };
+
+    const ICON: CssRect = CssRect {
+        x: 140.0,
+        y: 50.0,
+        width: 40.0,
         height: 40.0,
     };
 
@@ -2716,11 +2756,20 @@ mod tests {
             .collect()
     }
 
-    fn inspections(actions: &[Action]) -> usize {
+    fn questions(actions: &[Action]) -> Vec<(f64, f64)> {
         actions
             .iter()
-            .filter(|action| matches!(action, Action::Request(Request::Inspect { .. })))
-            .count()
+            .filter_map(|action| match action {
+                Action::Request(Request::Inspect {
+                    target: Target::Point { x, y },
+                }) => Some((*x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn inspections(actions: &[Action]) -> usize {
+        questions(actions).len()
     }
 
     #[test]
@@ -4336,6 +4385,109 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_element_keeps_its_own_outline_when_a_hover_took_the_place_of_its_question() {
+        let mut bench = Bench::annotating(1);
+        bench.rest(bench.at(10.0, 10.0));
+        bench.answer(PAGE);
+        assert_eq!(questions(&bench.click(bench.at(150.0, 60.0))).len(), 1);
+        assert_eq!(questions(&bench.rest(bench.at(280.0, 60.0))).len(), 1);
+        bench.answer(BOX);
+        assert_eq!(bench.preview.marks.hover, Some(BOX));
+
+        let asked = questions(&bench.leave_the_page());
+        let [picked] = asked[..] else {
+            panic!("{asked:?}");
+        };
+        near(picked, (150.0, 60.0));
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        bench.rest(bench.at(280.0, 60.0));
+        bench.answer(BOX);
+        assert_eq!(questions(&bench.leave_the_page()), []);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+    }
+
+    #[test]
+    fn a_picked_element_is_asked_about_again_once_its_comment_is_changed_after_a_refusal() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.rest(bench.at(280.0, 60.0));
+        assert_eq!(questions(&bench.write("余白")), []);
+        bench.key(Key::Enter, Modifiers::on_apple());
+        assert_eq!(questions(&bench.leave_the_page()), []);
+        assert_eq!(questions(&bench.write("を詰める")).len(), 1);
+        assert_eq!(questions(&bench.write("。")), []);
+        bench.answer(ICON);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+    }
+
+    #[test]
+    fn the_outline_is_of_the_hovered_or_the_picked_element_in_every_order() {
+        #[derive(Clone, Copy, Debug)]
+        enum Look {
+            Rest(f32),
+            Click(f32),
+            Leave,
+            Answer,
+        }
+        const LOOKS: [Look; 10] = [
+            Look::Rest(10.0),
+            Look::Rest(150.0),
+            Look::Rest(155.0),
+            Look::Rest(280.0),
+            Look::Click(10.0),
+            Look::Click(150.0),
+            Look::Click(155.0),
+            Look::Click(280.0),
+            Look::Leave,
+            Look::Answer,
+        ];
+        let element_at = |x: f64| {
+            let is_under = |rect: &CssRect| covers(rect, (x, 60.0));
+            [ICON, BOX, PAGE].into_iter().find(is_under).unwrap()
+        };
+        let mut bench = Bench::live();
+        for order in 0..LOOKS.len().pow(4) {
+            bench.start_over();
+            bench.state.element = None;
+            bench.state.mode = Mode::Annotate;
+            bench.name_picture(1);
+            bench.receive(Some(1));
+            let looks = (0..4).map(|place| LOOKS[order / LOOKS.len().pow(place) % LOOKS.len()]);
+            let looks: Vec<Look> = looks.collect();
+            let (mut hovered, mut picked, mut question) = (None, None, None);
+            let after = [Look::Answer, Look::Leave, Look::Answer];
+            for (place, look) in looks.iter().copied().chain(after).enumerate() {
+                let actions = match look {
+                    Look::Rest(x) => {
+                        hovered = Some(f64::from(x));
+                        bench.rest(bench.at(x, 60.0))
+                    }
+                    Look::Click(x) => {
+                        (hovered, picked) = (None, Some(f64::from(x)));
+                        bench.click(bench.at(x, 60.0))
+                    }
+                    Look::Leave => {
+                        hovered = None;
+                        bench.leave_the_page()
+                    }
+                    Look::Answer => {
+                        if let Some((x, _)) = question.take() {
+                            bench.answer(element_at(x));
+                        }
+                        Vec::new()
+                    }
+                };
+                question = questions(&actions).last().copied().or(question);
+                if place >= looks.len() && question.is_none() {
+                    let expected = hovered.or(picked).map(element_at);
+                    assert_eq!(bench.preview.marks.hover, expected, "{looks:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_move_held_on_one_picture_asks_nothing_about_the_next_one() {
         let mut bench = Bench::annotating(1);
         bench.move_to(bench.at(150.0, 60.0));
@@ -4884,6 +5036,18 @@ mod tests {
         }
 
         impl Step {
+            fn next(dice: &mut Dice, scene: Scene, is_hidden: bool) -> Vec<Step> {
+                if scene != Scene::Marking || is_hidden || dice.below(2) == 0 {
+                    return vec![Step::thrown(dice, scene, is_hidden)];
+                }
+                if dice.below(2) == 0 {
+                    let spot = dice.one_of(&IN_THE_AREA);
+                    vec![Step::Press(PRIMARY, spot), Step::Release(PRIMARY, spot)]
+                } else {
+                    vec![Step::Move(dice.one_of(&ANYWHERE)), Step::Wait(0.1)]
+                }
+            }
+
             fn thrown(dice: &mut Dice, scene: Scene, is_hidden: bool) -> Step {
                 let is_in_sight = !is_hidden && scene != Scene::Gone;
                 let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
@@ -5146,6 +5310,42 @@ mod tests {
                 }
             }
 
+            fn is_hovering(&self) -> bool {
+                let now = self.log.len();
+                let sent = |heard: &Heard| heard.sends_what_waits();
+                let sent = self.log.iter().rposition(sent).unwrap_or(0);
+                let hovers = (self.beginning(now)..now)
+                    .rev()
+                    .find_map(|at| match self.log[at] {
+                        Heard::Move(place) if at < sent => {
+                            Some(place.is_inside && self.down(at).is_empty())
+                        }
+                        Heard::Press(..) if self.counts(at, at + 1) => Some(false),
+                        Heard::Leave | Heard::HideOfTheArea => Some(false),
+                        _ => None,
+                    });
+                hovers == Some(true) && self.gets(now) == Gets::Marks
+            }
+
+            fn log_what_can_end_the_hover(&mut self, heard: Heard) -> Vec<Request> {
+                let was_hovering = self.is_hovering();
+                self.log.push(heard);
+                if !was_hovering || self.is_hovering() {
+                    return Vec::new();
+                }
+                match self.picked().map(|picked| picked.mark.clone()) {
+                    Some(MarkRequest::Element(Target::Point { x, y })) => self.ask_about((x, y)),
+                    _ => Vec::new(),
+                }
+            }
+
+            fn flush(&mut self) -> Vec<Request> {
+                let waited = self.what_waits();
+                let mut sent = self.send(waited);
+                sent.extend(self.log_what_can_end_the_hover(Heard::Frame));
+                sent
+            }
+
             fn send(&mut self, requests: Vec<Request>) -> Vec<Request> {
                 self.log
                     .extend(requests.iter().cloned().map(Heard::Sending));
@@ -5165,8 +5365,7 @@ mod tests {
             }
 
             fn press(&mut self, button: MouseButton, place: Place, time: f64) -> Vec<Request> {
-                let waited = self.what_waits();
-                let mut sent = self.send(waited);
+                let mut sent = self.flush();
                 let gets_input = self.gets(self.log.len()) == Gets::Input;
                 let unseen = self
                     .counting()
@@ -5191,8 +5390,7 @@ mod tests {
             }
 
             fn let_go(&mut self, button: MouseButton, place: Place) -> Vec<Request> {
-                let waited = self.what_waits();
-                let mut sent = self.send(waited);
+                let mut sent = self.flush();
                 let counting = self.counting();
                 let counted = counting.into_iter().find(|(_, held)| *held == button);
                 match (counted, self.gets(self.log.len())) {
@@ -5269,9 +5467,7 @@ mod tests {
             fn wait(&mut self) -> Vec<Request> {
                 let waited = |heard: &Heard| matches!(heard, Heard::Wait);
                 let since = self.log.iter().rposition(waited).map_or(0, |at| at + 1);
-                let waited = self.what_waits();
-                let mut sent = self.send(waited);
-                self.log.push(Heard::Frame);
+                let mut sent = self.flush();
                 let since = since.max(self.beginning(self.log.len()));
                 let hover = (since..self.log.len())
                     .rev()
@@ -5293,8 +5489,7 @@ mod tests {
             }
 
             fn lose_the_capture(&mut self) -> Vec<Request> {
-                let waited = self.what_waits();
-                let mut sent = self.send(waited);
+                let mut sent = self.flush();
                 if self.gets(self.log.len()) == Gets::Input {
                     for (press, button) in self.counting() {
                         let release = self.release(press, button, self.last_point());
@@ -5331,9 +5526,8 @@ mod tests {
                     }
                     Step::Move(spot) => {
                         if std::mem::replace(&mut self.is_hovered, hits(spot)) && !hits(spot) {
-                            let waited = self.what_waits();
-                            sent.extend(self.send(waited));
-                            self.log.push(Heard::Leave);
+                            sent.extend(self.flush());
+                            sent.extend(self.log_what_can_end_the_hover(Heard::Leave));
                         }
                         if is_captured || hits(spot) {
                             let place = self.place(spot.on(self.page));
@@ -5640,8 +5834,12 @@ mod tests {
                 bench.receive(None);
                 let mut model = Model::new(bench.page());
                 let mut steps = Vec::new();
+                let mut next = Vec::new().into_iter();
                 for _ in 0..STEPS_OF_A_SEED {
-                    let step = Step::thrown(&mut dice, model.scene, model.is_hidden);
+                    let step = next.next().unwrap_or_else(|| {
+                        next = Step::next(&mut dice, model.scene, model.is_hidden).into_iter();
+                        next.next().unwrap()
+                    });
                     steps.push(step);
                     let expected = model.take(step, bench.now);
                     let actions = take(&mut bench, step, model.page);

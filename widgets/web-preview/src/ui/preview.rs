@@ -335,12 +335,6 @@ impl Question {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Hover {
-    at: Point,
-    css: Option<(f64, f64)>,
-}
-
 #[derive(Default)]
 struct Pointer {
     period: Period,
@@ -355,7 +349,8 @@ struct Pointer {
     caret: Point,
     moved: Option<(Point, Mods)>,
     wheeled: Vec<WheelTurn>,
-    over: Option<Hover>,
+    over: Option<Point>,
+    is_over_another_point: bool,
     question: Option<Question>,
     hover_is_due: bool,
     composition: String,
@@ -379,6 +374,7 @@ impl Pointer {
     }
 
     fn place(&mut self, map: Option<PageMap>) {
+        let hovered_before = self.hovered();
         self.map = map;
         self.goes_out_of_sight = false;
         if map.is_none() {
@@ -386,6 +382,8 @@ impl Pointer {
             self.wheeled.clear();
             self.over = None;
         }
+        let hovered = self.hovered();
+        self.is_over_another_point |= hovered.is_some() && hovered != hovered_before;
     }
 
     fn pressed(&mut self, button: MouseButton, seen: Seen) -> Vec<Told> {
@@ -470,7 +468,7 @@ impl Pointer {
                 if let Some(map) = self.map {
                     marking.follow(seen.at, map);
                 }
-                self.over = self.hover(seen.at);
+                self.over = Some(seen.at).filter(|at| self.hovers_at(*at).is_some());
                 told.push(Told::Picked(marking));
             }
             Some(Right::Nothing) | None => {}
@@ -551,21 +549,17 @@ impl Pointer {
         matches!(self.period, Period::Marks(_)) && !std::mem::replace(&mut self.hover_is_due, true)
     }
 
-    fn hover(&self, at: Point) -> Option<Hover> {
-        let css = self.map?.to_css(at).filter(|_| self.down.is_empty())?;
-        Some(Hover { at, css: Some(css) })
+    fn hovers_at(&self, at: Point) -> Option<(f64, f64)> {
+        self.map?.to_css(at).filter(|_| self.down.is_empty())
     }
 
     fn rests(&mut self) -> Option<(f64, f64)> {
         self.hover_is_due = false;
-        let at = self.over?.at;
-        let css = self.map?.to_css(at);
-        self.over = Some(Hover { at, css });
-        css
+        self.hovered()
     }
 
     fn hovered(&self) -> Option<(f64, f64)> {
-        self.over?.css
+        self.map?.to_css(self.over?)
     }
 
     fn question_about(&self, point: (f64, f64)) -> Option<Question> {
@@ -586,17 +580,17 @@ impl Pointer {
 
     fn go(&mut self, at: Point, mods: Mods) -> Option<Told> {
         let map = self.map?;
-        let over = self.hover(at);
-        let hovered = over.and_then(|hover| hover.css);
         match self.period {
             Period::Input => {
                 let held = self.held();
-                let (x, y) = held.map(|_| map.to_css_clamped(at)).or(hovered)?;
+                let hovers_at = self.hovers_at(at);
+                let (x, y) = held.map(|_| map.to_css_clamped(at)).or(hovers_at)?;
                 self.last_css = (x, y);
                 Some(Told::Page(InputEvent::Move { x, y, held, mods }))
             }
             Period::Marks(_) => {
-                let was_over = std::mem::replace(&mut self.over, over).is_some();
+                let was_over = self.over.is_some();
+                self.over = Some(at).filter(|_| self.down.is_empty());
                 let marking = self.down.iter_mut().find_map(|down| match &mut down.right {
                     Right::Mark(marking) => Some(marking),
                     Right::Page { .. } | Right::Nothing => None,
@@ -605,7 +599,7 @@ impl Pointer {
                     marking.follow(at, map);
                     return Some(Told::Dragged);
                 }
-                (was_over || hovered.is_some()).then_some(Told::Over(hovered))
+                (was_over || self.over.is_some()).then_some(Told::Over(self.hovered()))
             }
             Period::Nothing => None,
         }
@@ -1051,7 +1045,7 @@ impl Display {
     }
 
     fn outline(&self) -> Outline {
-        if !self.annotating {
+        if !self.annotating || self.frozen_frame().is_none() {
             return Outline::default();
         }
         if let Some(region) = self.region_under_way() {
@@ -1255,6 +1249,7 @@ pub(crate) struct Preview {
     surface: Surface,
     wake: Arc<dyn Fn() + Send + Sync>,
     decoder: Option<Decoder>,
+    is_demo: bool,
     trouble: Option<String>,
     display: Display,
     marks: Marks,
@@ -1343,26 +1338,28 @@ impl Preview {
 
     fn update_marks(&mut self, state: &UiState) {
         self.follow_the_question(state);
-        let Some(frame) = self.display.frozen_frame() else {
-            self.marks = Marks::default();
-            return;
-        };
+        let shown = self.display.frozen_frame();
+        self.marks.annotations = state
+            .feedback
+            .annotations
+            .iter()
+            .filter(|annotation| shown == Some(annotation.frame))
+            .cloned()
+            .collect();
+        self.update_the_outline();
+    }
+
+    fn update_the_outline(&mut self) {
         let Outline { element, region } = self.display.outline();
-        self.marks = Marks {
-            annotations: state
-                .feedback
-                .annotations
-                .iter()
-                .filter(|annotation| annotation.frame == frame)
-                .cloned()
-                .collect(),
-            hover: element,
-            drag: region,
-        };
+        (self.marks.hover, self.marks.drag) = (element, region);
     }
 
     fn show(&mut self, state: &UiState) {
         self.update_marks(state);
+        self.draw_the_marks();
+    }
+
+    fn draw_the_marks(&mut self) {
         let Some(picture) = &mut self.display.picture else {
             return;
         };
@@ -1376,11 +1373,11 @@ impl Preview {
         match self.surface.show(marked.as_ref().unwrap_or(image)) {
             Ok(()) => {
                 picture.shown = Some(self.marks.clone());
-                if picture.meta.frozen.is_none() && !state.demo {
+                if picture.meta.frozen.is_none() && !self.is_demo {
                     picture.image = None;
                 }
             }
-            Err(error) if !state.demo => self.trouble = Some(error.message),
+            Err(error) if !self.is_demo => self.trouble = Some(error.message),
             Err(_) => {}
         }
     }
@@ -1552,6 +1549,10 @@ impl Preview {
         if tree.focused() == Some(self.editor.comment) {
             tree.set_focus(Some(self.area));
         }
+        self.ask_soon_where_the_pointer_rests(tree);
+    }
+
+    fn ask_soon_where_the_pointer_rests(&self, tree: &mut UiTree) {
         if self.display.pointer.borrow_mut().starts_to_hover() {
             tree.update::<PageArea, _>(self.area, |_, cx| cx.request_timer(HOVER_INTERVAL));
         }
@@ -1687,6 +1688,11 @@ impl Preview {
         let has_begun = std::mem::take(&mut self.display.pointer.borrow_mut().has_begun);
         if has_begun && tree.focused() == Some(self.area) {
             tree.set_focus(None);
+        }
+        let is_over_another_point =
+            std::mem::take(&mut self.display.pointer.borrow_mut().is_over_another_point);
+        if is_over_another_point && self.display.draft.is_none() {
+            self.ask_soon_where_the_pointer_rests(tree);
         }
     }
 
@@ -1924,6 +1930,7 @@ impl Panel for Preview {
             surface: Surface::new(),
             wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
+            is_demo: state.demo,
             trouble: None,
             display,
             marks: Marks::default(),
@@ -2019,6 +2026,15 @@ impl Panel for Preview {
     fn placed(&mut self, tree: &UiTree) {
         let map = self.page_map(tree);
         self.display.pointer.borrow_mut().place(map);
+        let outlined = (self.marks.hover, self.marks.drag);
+        self.update_the_outline();
+        if (self.marks.hover, self.marks.drag) != outlined {
+            self.draw_the_marks();
+        }
+        let is_over_another_point = self.display.pointer.borrow().is_over_another_point;
+        if is_over_another_point && self.display.draft.is_none() {
+            (self.wake)();
+        }
         let page = map.map(|map| map.rect()).filter(|page| {
             !tree
                 .overlays()
@@ -2055,6 +2071,7 @@ pub(super) mod dice {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
@@ -2108,6 +2125,7 @@ mod tests {
         last_seq: u64,
         last_question: u64,
         arrived: Option<FrameMeta>,
+        is_called: Arc<AtomicBool>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2297,13 +2315,24 @@ mod tests {
                 last_seq: 0,
                 last_question: 0,
                 arrived: None,
+                is_called: Arc::default(),
             };
             bench.settle();
             bench
         }
 
         fn live() -> Self {
-            Self::new(false, Arc::new(|| {}))
+            Self::live_with(TextStore::new(Default::default()))
+        }
+
+        fn live_with(text: TextStore) -> Self {
+            let is_called = Arc::new(AtomicBool::new(false));
+            let call = is_called.clone();
+            let wake = Arc::new(move || call.store(true, Ordering::Relaxed));
+            Self {
+                is_called,
+                ..Self::with(text, false, wake)
+            }
         }
 
         fn browsing() -> Self {
@@ -2460,10 +2489,27 @@ mod tests {
         }
 
         fn settle(&mut self) {
+            self.place();
+            while self.is_called.swap(false, Ordering::Relaxed) {
+                assert_eq!(self.woken(), []);
+                self.place();
+            }
+        }
+
+        fn place(&mut self) {
             self.preview
                 .sync(&mut self.tree, &mut self.text, &self.state);
             self.tree.prepare(self.window, &mut self.text);
             self.preview.placed(&self.tree);
+        }
+
+        fn widen_to(&mut self, width: f32) {
+            self.window.width = width;
+            self.settle();
+        }
+
+        fn under(&self, pos: Point) -> Option<(f64, f64)> {
+            self.preview.display.pointer.borrow().map?.to_css(pos)
         }
 
         fn show_white(&mut self, pixels_per_css: f64) {
@@ -5018,6 +5064,77 @@ mod tests {
     }
 
     #[test]
+    fn the_window_asks_about_the_element_that_a_new_size_brings_under_the_pointer() {
+        let peer = Rc::new(Peer::default());
+        let link = Box::new(PeerLink(peer.clone()));
+        let mut text = TextStore::new(Default::default());
+        let is_called = Arc::new(AtomicBool::new(false));
+        let call = is_called.clone();
+        let wake = Arc::new(move || call.store(true, Ordering::Relaxed));
+        let mut screen = WebPreview::live(Path::new("/repo"), link, wake);
+        let session = SessionView {
+            frozen: Some(frozen(1)),
+            ..view()
+        };
+        let session = LinkEvent::Session(Box::new(session));
+        peer.events
+            .borrow_mut()
+            .extend([LinkEvent::Connected, session]);
+        screen.woken(&mut text);
+        screen.state.mode = Mode::Annotate;
+        let shown = Ok((meta(1, Some(1)), picture()));
+        screen.panels.preview.receive(shown);
+        screen.woken(&mut text);
+        screen.prepare(Size::new(1280.0, 860.0), &mut text);
+
+        let map = |screen: &WebPreview| screen.panels.preview.display.pointer.borrow().map;
+        let page = map(&screen).unwrap().rect();
+        let pos = Point::new(page.x + 150.0, page.y + 30.0);
+        let hear = |screen: &mut WebPreview, text: &mut TextStore| {
+            for message in screen.tree.take_messages() {
+                screen.handle(message, text);
+            }
+        };
+        let asked = |peer: &Peer| -> Vec<Target> {
+            let requests = peer.requests.borrow();
+            let targets = requests.iter().filter_map(|request| match request {
+                Request::Inspect { target } => Some(target.clone()),
+                _ => None,
+            });
+            targets.collect()
+        };
+        let target = |screen: &WebPreview| {
+            let (x, y) = map(screen).unwrap().to_css(pos).unwrap();
+            Target::Point { x, y }
+        };
+        screen.tree.dispatch(Event::PointerMove { pos }, &mut text);
+        hear(&mut screen, &mut text);
+        screen.tree.animate(0.1, &mut text);
+        hear(&mut screen, &mut text);
+        let first = target(&screen);
+        assert_eq!(asked(&peer), [first.clone()]);
+        let id = peer.requests.borrow().len() as u64;
+        let result = Ok(Reply::Element(Box::new(element(BOX))));
+        peer.events
+            .borrow_mut()
+            .push(LinkEvent::Reply { id, result });
+        screen.woken(&mut text);
+        assert_eq!(screen.panels.preview.marks.hover, Some(BOX));
+
+        is_called.store(false, Ordering::Relaxed);
+        screen.prepare(Size::new(1180.0, 860.0), &mut text);
+        assert_ne!(target(&screen), first);
+        assert_eq!(screen.panels.preview.marks.hover, None);
+        assert!(is_called.swap(false, Ordering::Relaxed));
+        screen.woken(&mut text);
+        screen.prepare(Size::new(1180.0, 860.0), &mut text);
+        assert!(!is_called.load(Ordering::Relaxed));
+        screen.tree.animate(0.2, &mut text);
+        hear(&mut screen, &mut text);
+        assert_eq!(asked(&peer), [first, target(&screen)]);
+    }
+
+    #[test]
     fn a_refused_question_about_a_pick_is_not_repeated_by_itself() {
         let mut bench = Bench::annotating(1);
         let picked = questions(&bench.click(bench.at(150.0, 60.0)));
@@ -5078,6 +5195,69 @@ mod tests {
         assert!(bench.page().contains(near_the_edge));
         assert_eq!(questions(&bench.wait(0.1)), []);
         assert_eq!(bench.preview.marks.hover, Some(PAGE));
+    }
+
+    #[test]
+    fn the_element_that_comes_under_a_still_pointer_is_outlined_when_the_page_is_placed_anew() {
+        let hovering = || {
+            let mut bench = Bench::annotating(1);
+            let pointer = bench.at(150.0, 60.0);
+            bench.rest(pointer);
+            bench.answer(ICON);
+            assert_eq!(bench.preview.marks.hover, Some(ICON));
+            (bench, pointer)
+        };
+
+        for (width, found) in [(770.0, BOX), (380.0, PAGE)] {
+            let (mut bench, pointer) = hovering();
+            bench.widen_to(width - 10.0);
+            bench.widen_to(width);
+            assert_eq!(bench.preview.marks.hover, None, "{width}");
+            let asked = questions(&bench.wait(0.1));
+            assert_eq!(asked, [bench.under(pointer).unwrap()], "{width}");
+            assert_eq!(bench.preview.marks.hover, None, "{width}");
+            bench.answer(found);
+            assert_eq!(bench.preview.marks.hover, Some(found), "{width}");
+            assert_eq!(questions(&bench.wait(1.0)), [], "{width}");
+        }
+
+        let (mut bench, pointer) = hovering();
+        bench.widen_to(1100.0);
+        assert_eq!(bench.under(pointer), None);
+        assert_eq!(bench.preview.marks.hover, None);
+        assert_eq!(questions(&bench.wait(1.0)), []);
+        bench.widen_to(WINDOW.width);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        assert_eq!(questions(&bench.wait(1.0)), []);
+    }
+
+    #[test]
+    fn the_page_that_comes_under_a_pointer_resting_beside_it_is_asked_about() {
+        let mut bench = Bench::annotating(1);
+        let beside = Point::new(bench.page().x - 20.0, bench.at(0.0, 60.0).y);
+        assert_eq!(questions(&bench.rest(beside)), []);
+        bench.widen_to(770.0);
+        let asked = questions(&bench.wait(0.1));
+        assert_eq!(asked, [bench.under(beside).unwrap()]);
+        bench.answer(PAGE);
+        assert_eq!(bench.preview.marks.hover, Some(PAGE));
+    }
+
+    #[test]
+    fn a_page_placed_anew_leaves_the_mark_being_written_outlined_and_asks_nothing() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.answer(ICON);
+        bench.write("余白");
+        bench.widen_to(770.0);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        assert_eq!(questions(&bench.wait(1.0)), []);
+        assert_eq!(bench.preview.marks.hover, Some(ICON));
+        let added = adds(bench.return_key());
+        let [(1, MarkRequest::Element(Target::Point { x, y }), _)] = added[..] else {
+            panic!("{added:?}");
+        };
+        near((x, y), (150.0, 60.0));
     }
 
     #[test]
@@ -6457,7 +6637,7 @@ mod tests {
             let mut text = TextStore::new(Default::default());
             for seed in 0..SEEDS {
                 let mut dice = Dice::new(seed);
-                let mut bench = Bench::with(text, false, Arc::new(|| {}));
+                let mut bench = Bench::live_with(text);
                 bench.receive(None);
                 let mut model = Model::new(bench.page());
                 let mut steps = Vec::new();
@@ -6520,7 +6700,11 @@ mod tests {
                     Spot::EdgeOfTheParent => (300.0, 80.0),
                     Spot::Outside => (500.0, 300.0),
                 };
-                Point::new(page.x + css_x / 2.0, page.y + css_y / 2.0)
+                let points_per_css = page.width / CSS.0 as f32;
+                Point::new(
+                    page.x + css_x * points_per_css,
+                    page.y + css_y * points_per_css,
+                )
             }
         }
 
@@ -6563,7 +6747,8 @@ mod tests {
                     Drag::Along(from, side) => {
                         let on_the_edge = side.beside(page, from.on(page), 0.0);
                         let beyond = side.beside(page, from.on(page), BEYOND);
-                        let centre = Point::new(page.x + 200.0, page.y + 120.0);
+                        let centre =
+                            Point::new(page.x + page.width / 2.0, page.y + page.height * 0.6);
                         let end = match side {
                             Side::Left | Side::Right => Point::new(beyond.x, centre.y),
                             Side::Top | Side::Bottom => Point::new(centre.x, beyond.y),
@@ -6581,6 +6766,7 @@ mod tests {
         }
 
         const WAYS: [By; 2] = [By::Button, By::Key];
+        const WIDTHS: [f32; 4] = [WINDOW.width, 830.0, 770.0, 360.0];
 
         #[derive(Clone, Copy, Debug)]
         enum Step {
@@ -6597,6 +6783,7 @@ mod tests {
             FreezeAgain,
             ShowThePictureOfTheFreeze,
             LoseTheConnection,
+            WidenTo(f32),
             Wait,
         }
 
@@ -6613,7 +6800,7 @@ mod tests {
 
         impl Step {
             fn thrown(dice: &mut Dice) -> Step {
-                match dice.below(48) {
+                match dice.below(52) {
                     0..7 => Step::Pick(dice.one_of(&SPOTS)),
                     7..14 => Step::Rest(dice.one_of(&SPOTS)),
                     14 => {
@@ -6635,6 +6822,7 @@ mod tests {
                     44 => Step::FreezeAgain,
                     45 => Step::ShowThePictureOfTheFreeze,
                     46 if dice.below(3) == 0 => Step::LoseTheConnection,
+                    47..51 => Step::WidenTo(dice.one_of(&WIDTHS)),
                     _ => Step::Wait,
                 }
             }
@@ -6655,7 +6843,8 @@ mod tests {
         enum Heard {
             APictureIsShown(u64),
             AnotherIsFrozen,
-            Pointer(Option<(Point, Option<(f64, f64)>)>),
+            Pointer(Option<Point>),
+            Placed(Rect),
             Pick((f64, f64)),
             Region(CssRect),
             EndOfTheMark,
@@ -6678,9 +6867,9 @@ mod tests {
         }
 
         impl Model {
-            fn new(picture: u64) -> Self {
+            fn new(picture: u64, page: Rect) -> Self {
                 Self {
-                    log: vec![Heard::APictureIsShown(picture)],
+                    log: vec![Heard::Placed(page), Heard::APictureIsShown(picture)],
                     last_number: 0,
                 }
             }
@@ -6715,11 +6904,29 @@ mod tests {
                 })?
             }
 
-            fn pointer(&self) -> Option<(Point, Option<(f64, f64)>)> {
-                self.latest(|heard| match heard {
+            fn page(&self, until: usize) -> Rect {
+                let placed = self.log[..until]
+                    .iter()
+                    .rev()
+                    .find_map(|heard| match heard {
+                        Heard::Placed(page) => Some(*page),
+                        _ => None,
+                    });
+                placed.unwrap()
+            }
+
+            fn place(&mut self, page: Rect) {
+                if self.page(self.log.len()) != page {
+                    self.log.push(Heard::Placed(page));
+                }
+            }
+
+            fn under_the_pointer(&self) -> Option<(f64, f64)> {
+                let at = self.latest(|heard| match heard {
                     Heard::Pointer(place) => Some(*place),
                     _ => None,
-                })?
+                })??;
+                css_on(self.page(self.log.len()), at)
             }
 
             fn own_question(&self) -> Option<(u64, (f64, f64))> {
@@ -6764,8 +6971,8 @@ mod tests {
                     Some(Mark::Region(rect)) => (None, Some(rect)),
                     Some(Mark::Element(point)) => (self.answer_about(point), None),
                     None => {
-                        let under_the_pointer = self.pointer().and_then(|(_, css)| css);
-                        (under_the_pointer.and_then(|p| self.answer_about(p)), None)
+                        let point = self.under_the_pointer();
+                        (point.and_then(|point| self.answer_about(point)), None)
                     }
                 }
             }
@@ -6806,15 +7013,15 @@ mod tests {
             }
 
             fn rest(&mut self) -> Vec<(f64, f64)> {
-                match (self.mark(), self.pointer()) {
-                    (None, Some((_, Some(css)))) => self.look_at(css),
+                match (self.mark(), self.under_the_pointer()) {
+                    (None, Some(css)) => self.look_at(css),
                     _ => Vec::new(),
                 }
             }
 
-            fn a_mark_has_ended_since_the_last_wait(&self) -> bool {
+            fn something_else_may_be_hovered_since_the_last_wait(&self) -> bool {
                 let latest = self.log.iter().rev().find_map(|heard| match heard {
-                    Heard::EndOfTheMark => Some(true),
+                    Heard::EndOfTheMark | Heard::Placed(_) => Some(true),
                     Heard::Wait => Some(false),
                     _ => None,
                 });
@@ -6884,7 +7091,7 @@ mod tests {
 
         impl Stage {
             fn new(text: TextStore) -> Self {
-                let mut bench = Bench::with(text, false, Arc::new(|| {}));
+                let mut bench = Bench::live_with(text);
                 let selector = TextField::new("CSS セレクター", 200.0);
                 let selector = bench.tree.insert(bench.tree.root(), selector);
                 let asks = bench.insert_button("調べる");
@@ -6893,9 +7100,10 @@ mod tests {
                 bench.name_picture(1);
                 bench.receive(Some(1));
                 bench.freezes = 1;
+                let model = Model::new(1, bench.page());
                 Self {
                     bench,
-                    model: Model::new(1),
+                    model,
                     asks,
                     asks_nothing,
                     selector,
@@ -6905,8 +7113,7 @@ mod tests {
             }
 
             fn point_to(&mut self, at: Point) {
-                let css = css_on(self.bench.page(), at);
-                self.model.log.push(Heard::Pointer(Some((at, css))));
+                self.model.log.push(Heard::Pointer(Some(at)));
             }
 
             fn check(&self, dragged: Option<CssRect>, story: &Story) {
@@ -7120,11 +7327,15 @@ mod tests {
                         actions
                     }
                     Step::LoseTheConnection => self.lose_the_connection(story),
+                    Step::WidenTo(width) => {
+                        self.bench.widen_to(width);
+                        Vec::new()
+                    }
                     Step::Wait => {
-                        if self.model.a_mark_has_ended_since_the_last_wait()
-                            && let Some((at, _)) = self.model.pointer()
+                        if self
+                            .model
+                            .something_else_may_be_hovered_since_the_last_wait()
                         {
-                            self.point_to(at);
                             expected = self.model.rest();
                         }
                         self.model.log.push(Heard::Wait);
@@ -7132,6 +7343,7 @@ mod tests {
                     }
                     Step::Type | Step::Add | Step::ListTheAdded | Step::GiveUp(_) => Vec::new(),
                 };
+                self.model.place(self.bench.page());
                 assert_eq!(questions(&actions), expected, "{story}");
                 assert_eq!(self.bench.last_question, self.model.last_number, "{story}");
                 self.check(None, story);

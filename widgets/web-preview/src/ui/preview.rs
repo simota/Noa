@@ -6311,6 +6311,8 @@ mod tests {
                     self.screen.woken(&mut self.text);
                     self.screen.prepare(self.size, &mut self.text);
                 }
+                let left_for_the_next_input = self.screen.tree.take_messages().len();
+                assert_eq!(left_for_the_next_input, 0);
             }
 
             pub(super) fn send(&mut self, event: Event) {
@@ -6475,12 +6477,14 @@ mod tests {
                 self.receive(Vec::new());
             }
 
-            fn hide_the_page_and_stay_asleep(&mut self) {
+            fn choose_the_side_panel_without_a_frame(&mut self) {
                 self.screen.tree.set_focus(Some(self.screen.pane_switch));
                 self.press_key(Key::ArrowRight);
-                let (key, modifiers) = (Key::Space, Modifiers::on_apple());
-                let press = Event::KeyDown { key, modifiers };
-                self.screen.dispatch(press, &mut self.text);
+                self.take_without_a_frame(&key(Key::Space));
+            }
+
+            fn hide_the_page_and_stay_asleep(&mut self) {
+                self.choose_the_side_panel_without_a_frame();
                 self.screen.prepare(self.size, &mut self.text);
                 assert!(self.map().is_none());
             }
@@ -7907,12 +7911,20 @@ mod tests {
             let lost = || LinkEvent::Lost {
                 reason: "切れました".into(),
             };
-            for end in [crashed(), lost()] {
+            let in_a_frame: fn(&mut Window) = Window::hide_the_page_and_stay_asleep;
+            let before_the_frame: fn(&mut Window) = Window::choose_the_side_panel_without_a_frame;
+            for (hide, released, end) in [
+                (in_a_frame, vec![MouseButton::Left], crashed()),
+                (in_a_frame, vec![MouseButton::Left], lost()),
+                (before_the_frame, Vec::new(), crashed()),
+                (before_the_frame, Vec::new(), lost()),
+            ] {
                 let mut window = Window::browsing(ONE_PANE);
                 let pointer = window.at(150.0, 60.0);
                 window.hold(PRIMARY, pointer);
+                let sent = window.sent_while(hide);
+                assert_eq!(pressed_and_released(&sent), [Vec::new(), released]);
                 let sent = window.sent_while(|window| {
-                    window.hide_the_page_and_stay_asleep();
                     window.receive(vec![end]);
                     let again = SessionView {
                         revision: 3,
@@ -7986,34 +7998,134 @@ mod tests {
         #[test]
         fn a_side_typed_before_a_loss_is_dropped_although_the_next_connection_came_in_the_same_poll()
          {
-            let session = SessionView {
-                viewport: Viewport {
-                    width: 600,
-                    height: 800,
-                    mobile: false,
-                    custom: true,
-                },
-                ..view()
-            };
-            let mut window = Window::connected(ONE_PANE, session.clone());
+            let mut window = Window::connected(ONE_PANE, of_a_custom_size());
             window.focus("幅");
             window.send(Event::Text("7".into()));
-            let width = window.find(|tree, id| tree.accessible_label(id) == Some("幅"));
-            let shown = |window: &Window| {
-                let field = window.screen.tree.get::<NumberInput>(width);
-                field.unwrap().text().to_owned()
-            };
-            assert_ne!(shown(&window), "600");
-            let mut events = lost_and_back(1);
-            events.pop();
-            events.push(LinkEvent::Session(Box::new(session)));
+            assert_ne!(shown_width(&window), "600");
             let sent = window.sent_while(|window| {
-                window.receive(events);
+                window.receive(lost_and_back_at_a_custom_size());
                 window.press_key(Key::Tab);
                 window.wait(A_MOMENT);
             });
-            assert_eq!(shown(&window), "600");
+            assert_eq!(shown_width(&window), "600");
             assert_eq!(sent, []);
+        }
+
+        fn of_a_custom_size() -> SessionView {
+            let viewport = Viewport {
+                width: 600,
+                height: 800,
+                mobile: false,
+                custom: true,
+            };
+            SessionView { viewport, ..view() }
+        }
+
+        fn lost_and_back_at_a_custom_size() -> Vec<LinkEvent> {
+            let mut events = lost_and_back(1);
+            events.pop();
+            events.push(LinkEvent::Session(Box::new(of_a_custom_size())));
+            events
+        }
+
+        fn shown_width(window: &Window) -> String {
+            let width = window.find(|tree, id| tree.accessible_label(id) == Some("幅"));
+            let field = window.screen.tree.get::<NumberInput>(width);
+            field.unwrap().text().to_owned()
+        }
+
+        #[test]
+        fn a_side_that_was_typed_is_sent_in_the_frame_in_which_its_field_is_left_and_never_later() {
+            let address = |window: &Window| {
+                window.find(|tree, id| tree.accessible_label(id) == Some("アドレス"))
+            };
+            let is_on_the_width = |window: &Window| {
+                let focused = window.screen.tree.focused().unwrap();
+                window.screen.tree.accessible_label(focused) == Some("幅")
+            };
+            let command_l: fn(&mut Window) = |window| {
+                window.send(Event::ModifiersChanged(COMMAND));
+                window.take_without_a_frame(&chord('l'));
+            };
+            let tab: fn(&mut Window) = |window| window.take_without_a_frame(&key(Key::Tab));
+            let ways_to_leave: [(&str, &dyn Fn(&mut Window)); 4] = [
+                ("⌘L", &command_l),
+                ("Tab", &tab),
+                ("a press", &|window| {
+                    let field = window.screen.tree.window_rect(address(window)).unwrap();
+                    let pos = Point::new(field.x + 12.0, field.y + field.height / 2.0);
+                    let button = PRIMARY;
+                    window.take_without_a_frame(&Event::PointerDown { pos, button });
+                }),
+                ("assistive technology", &|window| {
+                    let request = accesskit::ActionRequest {
+                        action: accesskit::Action::Focus,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: access_id(address(window)),
+                        data: None,
+                    };
+                    let tree = &mut window.screen.tree;
+                    tree.accessibility_action(&request, &mut window.text);
+                }),
+            ];
+            let in_one_poll: fn(&mut Window) =
+                |window| window.receive(lost_and_back_at_a_custom_size());
+            let one_by_one: fn(&mut Window) = |window| {
+                for event in lost_and_back_at_a_custom_size() {
+                    window.receive(vec![event]);
+                }
+            };
+            let another_window_chooses_a_preset: fn(&mut Window) = |window| {
+                window.receive(vec![LinkEvent::Session(Box::new(SessionView {
+                    revision: 2,
+                    viewport: Viewport::DESKTOP,
+                    ..view()
+                }))]);
+            };
+            for (way, leave) in ways_to_leave {
+                for (news, expected) in [
+                    (in_one_poll, "600"),
+                    (one_by_one, "600"),
+                    (another_window_chooses_a_preset, "1280"),
+                ] {
+                    let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                    window.focus("幅");
+                    window.draw();
+                    window.send(Event::Text("700".into()));
+                    assert!(is_on_the_width(&window));
+                    let sent = window.sent_while(|window| {
+                        leave(window);
+                        window.draw();
+                    });
+                    assert!(!is_on_the_width(&window), "{way}");
+                    let (width, height) = (Some(700), None);
+                    assert_eq!(sent, [Request::Resize { width, height }], "{way}");
+                    let sent = window.sent_while(|window| {
+                        news(window);
+                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                        window.press_key(Key::ArrowRight);
+                        window.wait(A_MOMENT);
+                    });
+                    assert_eq!(sent, [], "{way}");
+                    assert_eq!(shown_width(&window), expected, "{way}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_side_that_was_typed_is_dropped_when_the_loss_comes_before_the_frame() {
+            let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+            window.focus("幅");
+            window.draw();
+            window.send(Event::Text("700".into()));
+            let sent = window.sent_while(|window| {
+                window.take_without_a_frame(&chord('l'));
+                window.receive(lost_and_back_at_a_custom_size());
+                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                window.wait(A_MOMENT);
+            });
+            assert_eq!(sent, []);
+            assert_eq!(shown_width(&window), "600");
         }
 
         fn turns(sent: &[Request]) -> Vec<(f64, bool)> {

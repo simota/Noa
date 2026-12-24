@@ -806,6 +806,23 @@ impl WebPreview {
         self.sync(text);
     }
 
+    fn handle_messages(&mut self, text: &mut TextStore) -> bool {
+        let messages = self.tree.take_messages();
+        let has_any = !messages.is_empty();
+        for message in messages {
+            self.handle(message, text);
+        }
+        has_any
+    }
+
+    fn lay_out(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        while self.handle_messages(text) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
+    }
+
     fn wake_the_panels(&mut self, text: &mut TextStore) {
         let mut actions = Vec::new();
         for panel in self.panels.each() {
@@ -869,9 +886,7 @@ impl Screen for WebPreview {
             self.carry_out(actions, text);
         }
         self.tree.dispatch(event, text);
-        for message in self.tree.take_messages() {
-            self.handle(message, text);
-        }
+        self.handle_messages(text);
         self.after_input();
     }
 
@@ -898,12 +913,12 @@ impl Screen for WebPreview {
             self.sync(text);
         }
         self.adapt_layout(viewport);
-        let mut changed = self.tree.prepare(viewport, text).is_some();
+        let mut changed = self.lay_out(viewport, text);
         for _ in 0..HEADER_FIT_PASSES {
             if !header::fit(&mut self.tree, &self.header) {
                 break;
             }
-            changed |= self.tree.prepare(viewport, text).is_some();
+            changed |= self.lay_out(viewport, text);
         }
         for panel in self.panels.each() {
             panel.placed(&self.tree);

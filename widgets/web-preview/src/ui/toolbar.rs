@@ -510,6 +510,12 @@ mod tests {
         }
 
         fn settle(&mut self) {
+            assert_eq!(self.lay_out(), []);
+        }
+
+        fn lay_out(&mut self) -> Vec<Action> {
+            self.tree.prepare(WINDOW, &mut self.text);
+            let actions = self.handle_messages();
             self.tree.prepare(WINDOW, &mut self.text);
             self.toolbar.placed(&self.tree);
             if self.woken.swap(false, Ordering::Relaxed) {
@@ -518,6 +524,7 @@ mod tests {
                 self.toolbar.placed(&self.tree);
                 assert!(!self.woken.load(Ordering::Relaxed));
             }
+            actions
         }
 
         fn view(&mut self) -> &mut SessionView {
@@ -554,6 +561,12 @@ mod tests {
 
         fn send(&mut self, event: Event) -> Vec<Action> {
             self.tree.dispatch(event, &mut self.text);
+            let mut actions = self.handle_messages();
+            actions.extend(self.lay_out());
+            actions
+        }
+
+        fn handle_messages(&mut self) -> Vec<Action> {
             let mut actions = Vec::new();
             for message in self.tree.take_messages() {
                 let next = self.toolbar.handle(&message, &mut self.tree, &self.state);
@@ -561,7 +574,6 @@ mod tests {
                 actions.extend(next);
                 self.sync();
             }
-            self.settle();
             actions
         }
 
@@ -1104,6 +1116,7 @@ mod tests {
         Type(usize, u32),
         Commit,
         Leave,
+        EditTheAddress,
         Choose(usize),
         Deliver { leaves_views_out: bool },
         AnswerOne,
@@ -1111,7 +1124,7 @@ mod tests {
 
     impl Step {
         fn thrown(dice: &mut Dice) -> Step {
-            match dice.below(16) {
+            match dice.below(17) {
                 0..3 => Step::Raise(dice.below(2)),
                 3 => Step::Lower(dice.below(2)),
                 4..6 => Step::Type(dice.below(2), 100 + dice.below(2_000) as u32),
@@ -1122,6 +1135,7 @@ mod tests {
                 10..13 => Step::Deliver {
                     leaves_views_out: dice.below(2) == 0,
                 },
+                13 => Step::EditTheAddress,
                 _ => Step::AnswerOne,
             }
         }
@@ -1152,7 +1166,7 @@ mod tests {
                         return [Some(chosen.width), Some(chosen.height)];
                     }
                 }
-                Step::Choose(_) | Step::Commit | Step::Leave => {}
+                Step::Choose(_) | Step::Commit | Step::Leave | Step::EditTheAddress => {}
                 _ => return [None, None],
             }
             let longest = [3840.0, 2160.0];
@@ -1181,6 +1195,11 @@ mod tests {
                 Step::Leave => {
                     self.tree.set_focus(None);
                     self.send(Event::PointerLeave)
+                }
+                Step::EditTheAddress => {
+                    let actions = self.chord('l');
+                    self.tree.set_focus(None);
+                    actions
                 }
                 Step::Choose(segment) => self.choose(segment),
                 _ => Vec::new(),

@@ -3048,6 +3048,25 @@ mod tests {
             self.key(Key::Enter, Modifiers::on_apple())
         }
 
+        fn act_by_technology(&mut self, action: accesskit::Action, on: WidgetId) -> Vec<Action> {
+            let request = accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: access_id(on),
+                data: None,
+            };
+            self.tree.accessibility_action(&request, &mut self.text);
+            self.take_actions()
+        }
+
+        fn click_by_technology(&mut self, target: WidgetId) -> Vec<Action> {
+            self.act_by_technology(accesskit::Action::Click, target)
+        }
+
+        fn focus_by_technology(&mut self, target: WidgetId) -> Vec<Action> {
+            self.act_by_technology(accesskit::Action::Focus, target)
+        }
+
         fn add_region(&mut self, comment: &str) {
             self.press(self.at(100.0, 50.0));
             self.release(self.at(300.0, 90.0));
@@ -6460,6 +6479,11 @@ mod tests {
                 self.draw();
             }
 
+            pub(super) fn focus_by_assistive_technology(&mut self, target: WidgetId) {
+                self.act_by_assistive_technology(accesskit::Action::Focus, access_id(target));
+                self.draw();
+            }
+
             pub(super) fn button(&self, label: &str) -> WidgetId {
                 let has_the_label = |button: &Button| button.label() == label;
                 self.find(|tree, id| {
@@ -9699,6 +9723,8 @@ mod tests {
             Move(Spot),
             Wheel(Spot),
             KeyWithoutAMessage(Focus),
+            FocusByAssistiveTechnology(Focus),
+            GoBackByAssistiveTechnology,
             HoldCommand,
             LetGoOfCommand,
             Hide,
@@ -9707,6 +9733,7 @@ mod tests {
             Uncover,
             SwitchToTheOtherPane,
             SwitchBack,
+            SwitchByAssistiveTechnology(Pane),
             Wait(f64),
             Change(Change, Scene),
         }
@@ -9792,7 +9819,12 @@ mod tests {
                     25..27 => Step::CoverAPart,
                     27..29 if model.mods.meta => Step::LetGoOfCommand,
                     27..29 => Step::HoldCommand,
-                    29..33 => Step::KeyWithoutAMessage(Focus::thrown(dice, model)),
+                    29..31 => Step::KeyWithoutAMessage(Focus::thrown(dice, model)),
+                    31 => Step::FocusByAssistiveTechnology(
+                        dice.one_of(&[Focus::OnThePage, Focus::InTheAddress]),
+                    ),
+                    32 if dice.below(2) == 0 => Step::GoBackByAssistiveTechnology,
+                    32 => Step::SwitchByAssistiveTechnology(dice.one_of(&Pane::ALL)),
                     _ => {
                         let (change, next) = dice.one_of(scene.ways_on());
                         Step::Change(change, next)
@@ -9823,6 +9855,7 @@ mod tests {
             Wheel(Place),
             Leave,
             Key(Option<Focus>),
+            Focus(Focus),
             PointerElsewhere(Place),
             Frame,
             Loss,
@@ -9855,6 +9888,7 @@ mod tests {
             page: Rect,
             css: (f64, f64),
             scene: Scene,
+            last_change: Option<Change>,
             picture: u64,
             pane: Pane,
             is_hidden: bool,
@@ -9873,6 +9907,7 @@ mod tests {
                     page,
                     css: CSS,
                     scene: Scene::Live,
+                    last_change: None,
                     picture: 0,
                     pane: Pane::Page,
                     is_hidden: false,
@@ -9884,6 +9919,21 @@ mod tests {
 
             fn is_in_sight(&self) -> bool {
                 !self.is_hidden && self.pane == Pane::Page && self.scene != Scene::Gone
+            }
+
+            fn can_go_back(&self) -> bool {
+                match self.scene {
+                    Scene::Live | Scene::Reconnected => true,
+                    Scene::Gone => matches!(
+                        self.last_change,
+                        Some(
+                            Change::FailToLoad
+                                | Change::GoBlank
+                                | Change::DisconnectAndConnectInOnePoll
+                        )
+                    ),
+                    _ => false,
+                }
             }
 
             fn gets_nothing_done_by_the_pointer(&self) -> bool {
@@ -10317,10 +10367,29 @@ mod tests {
                         }
                     }
                     Step::KeyWithoutAMessage(focus) => sent.extend(self.key(Some(focus))),
+                    Step::FocusByAssistiveTechnology(focus) => {
+                        if focus != Focus::OnThePage || is_in_sight {
+                            self.log.push(Heard::Focus(focus));
+                        }
+                    }
+                    Step::GoBackByAssistiveTechnology => {
+                        if self.can_go_back() {
+                            sent.extend(self.flush());
+                            self.log.push(Heard::Focus(Focus::Nowhere));
+                            let step = HistoryStep::Back;
+                            sent.extend(self.send(vec![Request::History { step }]));
+                        }
+                    }
                     Step::HoldCommand => self.mods.meta = true,
                     Step::LetGoOfCommand => self.mods = NO_MODS,
                     Step::Wait(_) => sent.extend(self.wait()),
-                    Step::Hide | Step::SwitchToTheOtherPane => {
+                    Step::SwitchByAssistiveTechnology(Pane::Page) => {
+                        self.log.push(Heard::Focus(Focus::Nowhere));
+                        self.pane = Pane::Page;
+                    }
+                    Step::Hide
+                    | Step::SwitchToTheOtherPane
+                    | Step::SwitchByAssistiveTechnology(Pane::Side) => {
                         if matches!(step, Step::SwitchToTheOtherPane) {
                             sent.extend(self.key(None));
                         }
@@ -10343,6 +10412,7 @@ mod tests {
                         self.pane = Pane::Page;
                     }
                     Step::Change(change, next) => {
+                        self.last_change = Some(change);
                         self.is_hovered &= next != Scene::Gone;
                         let is_another_picture =
                             !matches!(change, Change::Browse | Change::Rescale);
@@ -10394,6 +10464,7 @@ mod tests {
                         heard,
                         Heard::Press(..)
                             | Heard::Key(_)
+                            | Heard::Focus(_)
                             | Heard::HideOfTheArea
                             | Heard::Beginning { .. }
                             | Heard::Pick(_)
@@ -10402,7 +10473,11 @@ mod tests {
                 let last = self.log.iter().rfind(decides);
                 matches!(
                     last,
-                    Some(Heard::Press(..) | Heard::Key(Some(Focus::OnThePage)))
+                    Some(
+                        Heard::Press(..)
+                            | Heard::Key(Some(Focus::OnThePage))
+                            | Heard::Focus(Focus::OnThePage)
+                    )
                 )
             }
 
@@ -10551,16 +10626,18 @@ mod tests {
                 assert_eq!(self.window.screen.pane, pane);
             }
 
-            fn focus(&mut self, focus: Focus) {
-                let panels = &self.window.screen.panels;
-                let target = match focus {
-                    Focus::OnThePage => Some(panels.preview.area),
-                    Focus::InTheAddress => Some(
-                        self.window
-                            .find(|tree, id| tree.accessible_label(id) == Some("アドレス")),
-                    ),
+            fn widget_of(&self, focus: Focus) -> Option<WidgetId> {
+                let is_the_address =
+                    |tree: &UiTree, id| tree.accessible_label(id) == Some("アドレス");
+                match focus {
+                    Focus::OnThePage => Some(self.window.screen.panels.preview.area),
+                    Focus::InTheAddress => Some(self.window.find(is_the_address)),
                     Focus::Nowhere => None,
-                };
+                }
+            }
+
+            fn focus(&mut self, focus: Focus) {
+                let target = self.widget_of(focus);
                 self.tree().set_focus(target);
                 assert_eq!(self.tree().focused(), target);
             }
@@ -10584,6 +10661,20 @@ mod tests {
                     Step::KeyWithoutAMessage(focus) => {
                         self.focus(focus);
                         self.window.send(focus.key_without_a_message());
+                    }
+                    Step::FocusByAssistiveTechnology(focus) => {
+                        let target = self.widget_of(focus).unwrap();
+                        self.window.focus_by_assistive_technology(target);
+                    }
+                    Step::GoBackByAssistiveTechnology => {
+                        let back = access_id(window.button("戻る"));
+                        window.click_by_assistive_technology(back);
+                    }
+                    Step::SwitchByAssistiveTechnology(pane) => {
+                        let switch = window.screen.pane_switch;
+                        let target = access_item_id(switch, usize::from(pane == Pane::Side));
+                        window.click_by_assistive_technology(target);
+                        assert_eq!(window.screen.pane, pane);
                     }
                     Step::HoldCommand => window.send(Event::ModifiersChanged(COMMAND)),
                     Step::LetGoOfCommand => {
@@ -10847,9 +10938,10 @@ mod tests {
         enum By {
             Button,
             Key,
+            AssistiveTechnology,
         }
 
-        const WAYS: [By; 2] = [By::Button, By::Key];
+        const WAYS: [By; 3] = [By::Button, By::Key, By::AssistiveTechnology];
         const WIDTHS: [f32; 4] = [WINDOW.width, 830.0, 770.0, 360.0];
         const HEIGHTS: [f32; 2] = [WINDOW.height, 340.0];
 
@@ -10873,6 +10965,7 @@ mod tests {
             CoverAPart,
             Uncover,
             PointAtTheComment,
+            FocusByAssistiveTechnology,
             SwitchToTheOtherPane,
             SwitchBack,
             Wait,
@@ -10894,7 +10987,7 @@ mod tests {
                 if shown == Pane::Side && dice.below(2) == 0 {
                     return Step::SwitchBack;
                 }
-                match dice.below(65) {
+                match dice.below(67) {
                     0..7 => Step::Pick(dice.one_of(&SPOTS)),
                     7..14 => Step::Rest(dice.one_of(&SPOTS)),
                     14 => {
@@ -10926,6 +11019,7 @@ mod tests {
                     ),
                     62 => Step::CoverAPart,
                     63 => Step::Uncover,
+                    64..66 => Step::FocusByAssistiveTechnology,
                     _ => Step::Wait,
                 }
             }
@@ -11477,10 +11571,11 @@ mod tests {
                     }
                     Step::GiveUp(way) if is_writing => {
                         self.model.log.push(Heard::EndOfTheMark);
-                        if way == By::Button {
-                            self.click_on(self.bench.preview.editor.cancel)
-                        } else {
-                            self.bench.key(Key::Escape, Modifiers::on_apple())
+                        let cancel = self.bench.preview.editor.cancel;
+                        match way {
+                            By::Button => self.click_on(cancel),
+                            By::Key => self.bench.key(Key::Escape, Modifiers::on_apple()),
+                            By::AssistiveTechnology => self.bench.click_by_technology(cancel),
                         }
                     }
                     Step::Settle {
@@ -11499,13 +11594,15 @@ mod tests {
                         }
                     }
                     Step::LetAnotherPanelAsk(way) => {
-                        let mut actions = if way == By::Button {
-                            self.click_on(self.asks)
-                        } else {
-                            self.bench.tree.set_focus(Some(self.selector));
-                            let mut actions = self.bench.write("#buy");
-                            actions.extend(self.bench.return_key());
-                            actions
+                        let mut actions = match way {
+                            By::Button => self.click_on(self.asks),
+                            By::Key => {
+                                self.bench.tree.set_focus(Some(self.selector));
+                                let mut actions = self.bench.write("#buy");
+                                actions.extend(self.bench.return_key());
+                                actions
+                            }
+                            By::AssistiveTechnology => self.bench.click_by_technology(self.asks),
                         };
                         self.bench.another_panel_asks();
                         self.model.ask(None);
@@ -11514,6 +11611,10 @@ mod tests {
                     }
                     Step::PressAButtonThatAsksNothing => self.click_on(self.asks_nothing),
                     Step::PointAtTheComment if is_writing => self.click_on(comment),
+                    Step::FocusByAssistiveTechnology => {
+                        let target = if is_writing { comment } else { self.selector };
+                        self.bench.focus_by_technology(target)
+                    }
                     Step::FreezeAgain => self.freeze_again(),
                     Step::ShowThePictureOfTheFreeze => {
                         let mut actions = Vec::new();

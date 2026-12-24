@@ -933,9 +933,17 @@ impl Screen for WebPreview {
 
     fn woken(&mut self, text: &mut TextStore) {
         let events = self.link.as_ref().map(|link| link.poll());
+        let mut taken = None;
         for event in events.into_iter().flatten() {
             self.on_link(event);
-            self.wake_the_panels(text);
+            let preview = &mut self.panels.preview;
+            let dropped = preview.drop_the_frame_of_a_page_that_is_gone(&self.state);
+            let is_connected = self.state.view.is_some();
+            taken = dropped.or(taken.filter(|_| is_connected));
+            self.sync(text);
+        }
+        if let Some(taken) = taken {
+            self.perform(taken);
         }
         self.wake_the_panels(text);
     }

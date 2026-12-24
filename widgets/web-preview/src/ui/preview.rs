@@ -1422,6 +1422,17 @@ impl Preview {
         is_still_connected.then_some(Action::FrameTaken(seq))
     }
 
+    pub(super) fn drop_the_frame_of_a_page_that_is_gone(
+        &mut self,
+        state: &UiState,
+    ) -> Option<Action> {
+        self.display.look(state);
+        if self.display.page != Page::Gone {
+            return None;
+        }
+        self.drop_undecoded(state)
+    }
+
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
         match decoded {
             Ok((meta, image)) => {
@@ -2156,9 +2167,9 @@ impl Panel for Preview {
     }
 
     fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
-        self.display.look(state);
+        let dropped = self.drop_the_frame_of_a_page_that_is_gone(state);
         if self.display.page == Page::Gone {
-            return self.drop_undecoded(state).into_iter().collect();
+            return dropped.into_iter().collect();
         }
         let decoded = self.decoder.as_ref().and_then(Decoder::take);
         let taken = decoded.and_then(|decoded| self.receive(decoded));
@@ -5305,6 +5316,7 @@ mod tests {
     #[derive(Default)]
     struct Peer {
         requests: RefCell<Vec<Request>>,
+        taken: RefCell<Vec<u64>>,
         events: RefCell<Vec<LinkEvent>>,
     }
 
@@ -5317,7 +5329,9 @@ mod tests {
             requests.len() as u64
         }
 
-        fn frame_taken(&self, _seq: u64) {}
+        fn frame_taken(&self, seq: u64) {
+            self.0.taken.borrow_mut().push(seq);
+        }
 
         fn poll(&self) -> Vec<LinkEvent> {
             self.0.events.take()
@@ -9822,6 +9836,524 @@ mod tests {
                         text = story.window.text;
                     }
                 }
+            }
+        }
+
+        mod in_one_poll {
+            use super::*;
+
+            const SELECTOR: &str = "調べる要素の CSS セレクター";
+
+            struct Poll {
+                session: SessionView,
+                events: Vec<LinkEvent>,
+            }
+
+            type Tail = fn(&mut Poll);
+
+            impl Poll {
+                fn after(window: &Window) -> Self {
+                    Self {
+                        session: window.screen.state.view.clone().unwrap(),
+                        events: Vec::new(),
+                    }
+                }
+
+                fn view(&mut self, change: impl FnOnce(&mut SessionView)) {
+                    self.session.revision += 1;
+                    change(&mut self.session);
+                    let session = Box::new(self.session.clone());
+                    self.events.push(LinkEvent::Session(session));
+                }
+
+                fn freeze(&mut self, id: Option<u64>) {
+                    self.view(|session| session.frozen = id.map(frozen));
+                }
+
+                fn crash(&mut self) {
+                    let reason = "落ちました".into();
+                    self.view(|session| session.phase = Phase::Crashed { reason });
+                }
+
+                fn crash_and_go_on(&mut self) {
+                    self.crash();
+                    self.view(|session| session.phase = Phase::Ready);
+                }
+
+                fn lose_the_connection(&mut self) {
+                    let reason = "切れました".into();
+                    self.events.push(LinkEvent::Lost { reason });
+                }
+
+                fn get_the_next_connection(&mut self) {
+                    self.lose_the_connection();
+                    self.events.push(LinkEvent::Connected);
+                    self.view(|_| {});
+                }
+
+                fn answer(&mut self, id: u64, result: Result<Reply>) {
+                    self.events.push(LinkEvent::Reply { id, result });
+                }
+
+                fn settle(&mut self, id: u64, found: Option<CssRect>) {
+                    let refused = || Error::new(ErrorCode::Conflict, "画面が変わりました");
+                    let found = found.map(|rect| Reply::Element(Box::new(element(rect))));
+                    self.answer(id, found.ok_or_else(refused));
+                }
+            }
+
+            fn labelled(window: &Window, label: &str) -> WidgetId {
+                window.find(|tree, id| tree.accessible_label(id) == Some(label))
+            }
+
+            fn marking_beside_the_elements(text: TextStore) -> Window {
+                let mut window = Window::marking_with(text, TWO_PANES);
+                let elements = access_item_id(labelled(&window, "デバッグの表示"), 2);
+                window.screen.show_tab(0);
+                window.draw();
+                window.click_by_assistive_technology(elements);
+                window.focus(SELECTOR);
+                window.send(Event::Text("#buy".into()));
+                window
+            }
+
+            fn ask_by_the_selector(window: &mut Window) -> u64 {
+                window.focus(SELECTOR);
+                let sent = window.sent_while(|window| window.press_key(Key::Enter));
+                let target = Target::Selector("#buy".into());
+                assert_eq!(sent, [Request::Inspect { target }]);
+                window.requests().len() as u64
+            }
+
+            fn go_on(window: &mut Window) {
+                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                window.wait(1.0);
+                window.receive(Vec::new());
+            }
+
+            #[test]
+            fn a_pick_is_asked_about_again_only_if_the_whole_poll_leaves_it_on_its_picture() {
+                const AGAIN: bool = true;
+                const GIVEN_UP: bool = false;
+                let tails: [(&str, Tail, bool); 9] = [
+                    ("nothing", |_| {}, AGAIN),
+                    ("a title", |poll| poll.view(|s| s.title.push('題')), AGAIN),
+                    ("the end of the freeze", |poll| poll.freeze(None), GIVEN_UP),
+                    (
+                        "the end and the next freeze",
+                        |poll| {
+                            poll.freeze(None);
+                            poll.freeze(Some(2));
+                        },
+                        GIVEN_UP,
+                    ),
+                    ("another freeze", |poll| poll.freeze(Some(2)), GIVEN_UP),
+                    ("a crash", Poll::crash, GIVEN_UP),
+                    ("a crash and its end", Poll::crash_and_go_on, GIVEN_UP),
+                    ("a loss", Poll::lose_the_connection, GIVEN_UP),
+                    (
+                        "the next connection",
+                        Poll::get_the_next_connection,
+                        GIVEN_UP,
+                    ),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (name, tail, is_asked_again) in tails {
+                    for found in [Some(BOX), None] {
+                        let mut window = marking_beside_the_elements(text);
+                        let picked = window.sent_while(|window| {
+                            window.click(window.at(150.0, 60.0));
+                        });
+                        assert_eq!(picked.len(), 1);
+                        let own = window.requests().len() as u64;
+                        let of_the_selector = ask_by_the_selector(&mut window);
+                        let mut poll = Poll::after(&window);
+                        poll.settle(own, Some(ICON));
+                        poll.settle(of_the_selector, found);
+                        tail(&mut poll);
+                        let sent = window.sent_while(|window| {
+                            window.receive(poll.events);
+                            go_on(window);
+                        });
+                        let expected = if is_asked_again { picked } else { Vec::new() };
+                        assert_eq!(sent, expected, "{name}, {found:?}");
+                        let is_awaited = matches!(window.screen.state.inspected, Asked::Open(_));
+                        assert_eq!(is_awaited, is_asked_again, "{name}, {found:?}");
+                        text = window.text;
+                    }
+                }
+            }
+
+            #[test]
+            fn a_pick_that_is_listed_in_the_poll_that_answers_another_panel_is_not_asked_about() {
+                let mut window = marking_beside_the_elements(TextStore::new(Default::default()));
+                window.click(window.at(150.0, 60.0));
+                window.send(Event::Text("余白".into()));
+                window.press_key(Key::Enter);
+                let added = window.requests().len() as u64;
+                let of_the_selector = ask_by_the_selector(&mut window);
+                let mut poll = Poll::after(&window);
+                poll.view(|session| session.feedback_revision = 1);
+                window.receive(poll.events);
+                assert_eq!(window.requests().last(), Some(&Request::FeedbackList));
+                let list = window.requests().len() as u64;
+
+                let annotation = Annotation {
+                    id: 1,
+                    frame: 1,
+                    mark: marked_element(ICON),
+                    comment: "余白".into(),
+                };
+                let feedback = Feedback {
+                    revision: 1,
+                    annotations: vec![annotation.clone()],
+                    ..Default::default()
+                };
+                let mut poll = Poll::after(&window);
+                poll.settle(of_the_selector, Some(BOX));
+                poll.answer(list, Ok(Reply::Feedback(feedback)));
+                poll.answer(added, Ok(Reply::Annotation(Box::new(annotation))));
+                let sent = window.sent_while(|window| window.receive(poll.events));
+                let asks = |request: &&Request| matches!(request, Request::Inspect { .. });
+                assert_eq!(sent.iter().filter(asks).count(), 0, "{sent:?}");
+                assert_eq!(window.screen.state.selected, Some(1));
+            }
+
+            #[test]
+            fn the_prompt_is_asked_for_once_the_whole_poll_is_heard() {
+                fn listed(revision: u64) -> Result<Reply> {
+                    let annotation = Annotation {
+                        id: 1,
+                        frame: 1,
+                        mark: Mark::Region(BOX),
+                        comment: "余白".into(),
+                    };
+                    Ok(Reply::Feedback(Feedback {
+                        revision,
+                        annotations: vec![annotation],
+                        ..Default::default()
+                    }))
+                }
+                const PROMPT: &[Request] = &[Request::FeedbackPrompt];
+                const LIST: &[Request] = &[Request::FeedbackList];
+                let tails: [(&str, Tail, &[Request]); 5] = [
+                    ("nothing", |_| {}, PROMPT),
+                    ("a title", |poll| poll.view(|s| s.title.push('題')), PROMPT),
+                    (
+                        "another annotation",
+                        |poll| poll.view(|session| session.feedback_revision = 2),
+                        LIST,
+                    ),
+                    ("a loss", Poll::lose_the_connection, &[]),
+                    ("the next connection", Poll::get_the_next_connection, LIST),
+                ];
+                for (name, tail, expected) in tails {
+                    let mut window = Window::browsing(TWO_PANES);
+                    window.screen.show_tab(FEEDBACK_TAB);
+                    window.draw();
+                    let mut poll = Poll::after(&window);
+                    poll.view(|session| session.feedback_revision = 1);
+                    let sent = window.sent_while(|window| window.receive(poll.events));
+                    assert_eq!(sent, LIST, "{name}");
+                    let mut poll = Poll::after(&window);
+                    poll.answer(window.requests().len() as u64, listed(1));
+                    tail(&mut poll);
+                    let sent = window.sent_while(|window| window.receive(poll.events));
+                    assert_eq!(sent, expected, "{name}");
+                    if expected == LIST {
+                        let mut poll = Poll::after(&window);
+                        let revision = poll.session.feedback_revision;
+                        poll.answer(window.requests().len() as u64, listed(revision));
+                        let sent = window.sent_while(|window| window.receive(poll.events));
+                        assert_eq!(sent, PROMPT, "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_frame_of_a_page_that_is_gone_is_taken_on_its_own_connection_and_never_shown() {
+                let tails: [(&str, Tail, &[u64]); 5] = [
+                    ("a crash", Poll::crash, &[2]),
+                    ("a crash and its end", Poll::crash_and_go_on, &[2]),
+                    ("a loss", Poll::lose_the_connection, &[]),
+                    ("the next connection", Poll::get_the_next_connection, &[]),
+                    (
+                        "a crash and the next connection",
+                        |poll| {
+                            poll.crash();
+                            poll.get_the_next_connection();
+                        },
+                        &[],
+                    ),
+                ];
+                for (name, tail, expected) in tails {
+                    let mut window = Window::connected(ONE_PANE, view());
+                    let mut poll = Poll::after(&window);
+                    let bytes = encode_png(&picture()).unwrap();
+                    poll.events.push(LinkEvent::Frame(meta(2, None), bytes));
+                    tail(&mut poll);
+                    window.receive(poll.events);
+                    assert_eq!(*window.peer.taken.borrow(), expected, "{name}");
+                    std::thread::sleep(Duration::from_millis(50));
+                    go_on(&mut window);
+                    assert_eq!(*window.peer.taken.borrow(), expected, "{name}");
+                    assert!(window.map().is_none(), "{name}");
+                }
+            }
+
+            #[derive(Clone, Copy, Debug)]
+            enum Came {
+                Answer,
+                Refusal,
+                Title,
+                EndOfTheFreeze,
+                AnotherFreeze,
+                CrashAndItsEnd,
+                TheNextConnection,
+            }
+
+            #[derive(Clone, Copy, Debug)]
+            enum Step {
+                Pick(usize),
+                AskByTheSelector,
+                GoOnMarking,
+                Receive([Option<Came>; 4]),
+                Wait,
+            }
+
+            impl Step {
+                fn thrown(dice: &mut Dice, is_marking: bool) -> Vec<Step> {
+                    if !is_marking && dice.below(2) == 0 {
+                        return vec![Step::GoOnMarking];
+                    }
+                    let one = match dice.below(12) {
+                        0..3 => {
+                            return vec![Step::Pick(dice.below(2)), Step::AskByTheSelector];
+                        }
+                        3 => Step::Pick(dice.below(2)),
+                        4 => Step::AskByTheSelector,
+                        5 => Step::GoOnMarking,
+                        6 => Step::Wait,
+                        _ => Step::Receive(std::array::from_fn(|_| match dice.below(16) {
+                            0..5 => Some(Came::Answer),
+                            5..7 => Some(Came::Refusal),
+                            7 => Some(Came::Title),
+                            8 => Some(Came::EndOfTheFreeze),
+                            9 => Some(Came::AnotherFreeze),
+                            10 if dice.below(2) == 0 => Some(Came::CrashAndItsEnd),
+                            11 if dice.below(2) == 0 => Some(Came::TheNextConnection),
+                            _ => None,
+                        })),
+                    };
+                    vec![one]
+                }
+            }
+
+            struct Picked {
+                request: Request,
+                frame: u64,
+                question: u64,
+                is_outlined: bool,
+            }
+
+            struct Question {
+                id: u64,
+                is_open: bool,
+            }
+
+            struct Story {
+                window: Window,
+                freezes: u64,
+                marks_on: Option<u64>,
+                picked: Option<Picked>,
+                newest: Option<Question>,
+                asked_again: u64,
+            }
+
+            impl Story {
+                fn new(text: TextStore) -> Self {
+                    Self {
+                        window: marking_beside_the_elements(text),
+                        freezes: 1,
+                        marks_on: Some(1),
+                        picked: None,
+                        newest: None,
+                        asked_again: 0,
+                    }
+                }
+
+                fn is_frozen_on(&self, frame: u64) -> bool {
+                    let view = self.window.screen.state.view.as_ref();
+                    let frozen = view.and_then(|view| view.frozen.as_ref());
+                    frozen.is_some_and(|frozen| frozen.id == frame)
+                }
+
+                fn asked(&mut self) -> u64 {
+                    let id = self.window.requests().len() as u64;
+                    self.newest = Some(Question { id, is_open: true });
+                    id
+                }
+
+                fn stop_marking(&mut self) {
+                    (self.marks_on, self.picked) = (None, None);
+                }
+
+                fn pick(&mut self, place: usize) -> String {
+                    let Some(frame) = self.marks_on.filter(|frame| self.is_frozen_on(*frame))
+                    else {
+                        return String::new();
+                    };
+                    let at = [(150.0, 60.0), (170.0, 60.0)][place];
+                    let at = self.window.at(at.0, at.1);
+                    let (x, y) = self.window.under(at).unwrap();
+                    let request = Request::Inspect {
+                        target: Target::Point { x, y },
+                    };
+                    let is_known = self.picked.as_ref().is_some_and(|picked| {
+                        let newest = self.newest.as_ref();
+                        let is_awaited =
+                            newest.is_some_and(|q| q.is_open && q.id == picked.question);
+                        picked.request == request && (picked.is_outlined || is_awaited)
+                    });
+                    let sent = self.window.sent_while(|window| window.click(at));
+                    if is_known {
+                        return differs(&sent, &[]);
+                    }
+                    let wrong = differs(&sent, std::slice::from_ref(&request));
+                    self.picked = Some(Picked {
+                        request,
+                        frame,
+                        question: self.asked(),
+                        is_outlined: false,
+                    });
+                    wrong
+                }
+
+                fn go_on_marking(&mut self) -> String {
+                    self.freezes += 1;
+                    let id = self.freezes;
+                    let mut poll = Poll::after(&self.window);
+                    poll.freeze(Some(id));
+                    let sent = self.window.sent_while(|window| {
+                        window.receive(poll.events);
+                        window.screen.state.mode = Mode::Annotate;
+                        window.show_picture(id);
+                    });
+                    (self.marks_on, self.picked) = (Some(id), None);
+                    differs(&sent, &[])
+                }
+
+                fn settle(&mut self, poll: &mut Poll, is_refused: bool) {
+                    let Some(newest) = self.newest.as_mut().filter(|newest| newest.is_open) else {
+                        return;
+                    };
+                    newest.is_open = false;
+                    let mut found = BOX;
+                    if let Some(picked) = &mut self.picked
+                        && picked.question == newest.id
+                    {
+                        found = ICON;
+                        let frozen = poll.session.frozen.as_ref();
+                        let is_in_time = frozen.is_some_and(|frozen| frozen.id == picked.frame);
+                        picked.is_outlined = is_in_time && !is_refused;
+                    }
+                    poll.settle(newest.id, Some(found).filter(|_| !is_refused));
+                }
+
+                fn receive(&mut self, came: &[Option<Came>]) -> String {
+                    let mut poll = Poll::after(&self.window);
+                    for came in came.iter().flatten() {
+                        match came {
+                            Came::Answer => self.settle(&mut poll, false),
+                            Came::Refusal => self.settle(&mut poll, true),
+                            Came::Title => poll.view(|session| session.title.push('題')),
+                            Came::EndOfTheFreeze => {
+                                poll.freeze(None);
+                                self.stop_marking();
+                            }
+                            Came::AnotherFreeze => {
+                                self.freezes += 1;
+                                poll.freeze(Some(self.freezes));
+                            }
+                            Came::CrashAndItsEnd => {
+                                poll.crash_and_go_on();
+                                self.stop_marking();
+                            }
+                            Came::TheNextConnection => {
+                                poll.get_the_next_connection();
+                                self.stop_marking();
+                                self.newest = None;
+                            }
+                        }
+                    }
+                    let sent = self.window.sent_while(|window| window.receive(poll.events));
+                    let newest = self.newest.as_ref();
+                    let again = self.picked.as_ref().filter(|picked| {
+                        self.is_frozen_on(picked.frame)
+                            && !picked.is_outlined
+                            && newest.is_some_and(|q| !q.is_open && q.id != picked.question)
+                    });
+                    let again: Vec<Request> =
+                        again.map(|p| p.request.clone()).into_iter().collect();
+                    let wrong = differs(&sent, &again);
+                    if !again.is_empty() {
+                        let question = self.asked();
+                        self.picked.as_mut().unwrap().question = question;
+                        self.asked_again += 1;
+                    }
+                    wrong
+                }
+
+                fn take(&mut self, step: Step) -> String {
+                    match step {
+                        Step::Pick(place) => self.pick(place),
+                        Step::AskByTheSelector => {
+                            ask_by_the_selector(&mut self.window);
+                            self.asked();
+                            String::new()
+                        }
+                        Step::GoOnMarking => self.go_on_marking(),
+                        Step::Receive(came) => self.receive(&came),
+                        Step::Wait => differs(&self.window.sent_while(go_on), &[]),
+                    }
+                }
+
+                fn outline(&self) -> Option<CssRect> {
+                    let picked = self.picked.as_ref()?;
+                    picked.is_outlined.then_some(ICON)
+                }
+            }
+
+            fn differs(sent: &[Request], expected: &[Request]) -> String {
+                if sent == expected {
+                    return String::new();
+                }
+                format!("sent {sent:?} and not {expected:?}")
+            }
+
+            #[test]
+            fn a_pick_is_asked_about_as_the_last_event_of_any_random_poll_leaves_it() {
+                const SEEDS: u64 = 500;
+                const STEPS_OF_A_SEED: usize = 60;
+                let mut text = TextStore::new(Default::default());
+                let mut asked_again = 0;
+                for seed in 0..SEEDS {
+                    let mut dice = Dice::new(seed);
+                    let mut story = Story::new(text);
+                    let mut steps = Vec::new();
+                    while steps.len() < STEPS_OF_A_SEED {
+                        for step in Step::thrown(&mut dice, story.marks_on.is_some()) {
+                            steps.push(step);
+                            let wrong = story.take(step);
+                            assert_eq!(wrong, "", "seed {seed} after {steps:?}");
+                            let outline = story.window.outline();
+                            assert_eq!(outline, story.outline(), "seed {seed} after {steps:?}");
+                        }
+                    }
+                    asked_again += story.asked_again;
+                    text = story.window.text;
+                }
+                assert!(asked_again > SEEDS, "{asked_again}");
             }
         }
     }

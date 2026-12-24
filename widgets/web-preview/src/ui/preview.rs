@@ -1051,9 +1051,7 @@ impl Display {
         let had_a_picture = self.picture.take().is_some();
         if had_a_picture {
             self.leave();
-            let mut pointer = self.pointer.borrow_mut();
-            pointer.goes_out_of_sight = true;
-            pointer.told.clear();
+            self.pointer.borrow_mut().goes_out_of_sight = true;
         }
         had_a_picture
     }
@@ -1559,12 +1557,6 @@ impl Preview {
             Told::Picked(marking) => self.pick(&marking, tree, state),
             Told::Dragged | Told::Over(_) => Vec::new(),
         }
-    }
-
-    fn has_something_to_send(&self) -> bool {
-        let pointer = self.display.pointer.borrow();
-        let has_to_ask = pointer.is_over_another_point && self.display.draft.is_none();
-        has_to_ask || !pointer.told.is_empty()
     }
 
     fn hear(&mut self, news: AreaNews, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -2163,19 +2155,16 @@ impl Panel for Preview {
         action.into_iter().collect()
     }
 
-    fn woken(&mut self, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+    fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         self.display.look(state);
-        let mut actions = self.hear(AreaNews::Told, tree, state);
         if self.display.page == Page::Gone {
-            actions.extend(self.drop_undecoded(state));
-            return actions;
+            return self.drop_undecoded(state).into_iter().collect();
         }
         let decoded = self.decoder.as_ref().and_then(Decoder::take);
         let taken = decoded.and_then(|decoded| self.receive(decoded));
         self.show(state);
-        actions.extend(taken.map(Action::FrameTaken));
-        actions.extend(self.ask_again_about_the_pick(state));
-        actions
+        let taken = taken.map(Action::FrameTaken).into_iter();
+        taken.chain(self.ask_again_about_the_pick(state)).collect()
     }
 
     fn frame(&mut self, meta: FrameMeta, bytes: Vec<u8>) {
@@ -2208,7 +2197,8 @@ impl Panel for Preview {
         if (self.marks.hover, self.marks.drag) != outlined {
             self.draw_the_marks();
         }
-        if self.has_something_to_send() {
+        let is_over_another_point = self.display.pointer.borrow().is_over_another_point;
+        if is_over_another_point && self.display.draft.is_none() {
             (self.wake)();
         }
         self.surface.place(page.filter(|_| !is_covered));
@@ -2685,16 +2675,15 @@ mod tests {
         }
 
         fn settled(&mut self) -> Vec<Action> {
-            let mut actions = Vec::new();
-            self.place();
+            let mut actions = self.place();
             while self.is_called.swap(false, Ordering::Relaxed) {
                 actions.extend(self.woken());
-                self.place();
+                actions.extend(self.place());
             }
             actions
         }
 
-        fn place(&mut self) {
+        fn place(&mut self) -> Vec<Action> {
             self.preview
                 .sync(&mut self.tree, &mut self.text, &self.state);
             if let Some(panes) = &self.panes {
@@ -2703,7 +2692,10 @@ mod tests {
                 self.tree.set_hidden(panes.side, !is_shown(Pane::Side));
             }
             self.tree.prepare(self.window, &mut self.text);
+            let actions = self.handle_messages();
+            self.tree.prepare(self.window, &mut self.text);
             self.preview.placed(&self.tree);
+            actions
         }
 
         fn widen_to(&mut self, width: f32) {
@@ -2750,7 +2742,7 @@ mod tests {
                 .all(|at| shown[at] == alone[at])
         }
 
-        fn take_actions(&mut self) -> Vec<Action> {
+        fn handle_messages(&mut self) -> Vec<Action> {
             let mut actions = Vec::new();
             for message in self.tree.take_messages() {
                 if let Some(panes) = &mut self.panes
@@ -2766,6 +2758,11 @@ mod tests {
                     .sync(&mut self.tree, &mut self.text, &self.state);
                 actions.extend(next);
             }
+            actions
+        }
+
+        fn take_actions(&mut self) -> Vec<Action> {
+            let mut actions = self.handle_messages();
             let sent_once_placed = self.settled();
             assert_eq!(inputs(&sent_once_placed).len(), sent_once_placed.len());
             actions.extend(sent_once_placed);

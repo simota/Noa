@@ -1472,6 +1472,19 @@ impl Preview {
         Some(Point::new(origin.x + local.x, origin.y + local.y))
     }
 
+    fn let_the_toolkit_hover_the_area(&self, tree: &mut UiTree, text: &mut TextStore) {
+        let whereabouts = self.display.pointer.borrow().whereabouts;
+        let is_over_the_area = matches!(whereabouts, Whereabouts::OverTheArea(_));
+        if !is_over_the_area || tree.hovered().is_some() {
+            return;
+        }
+        if let Some(pos) = self.pointer_over_the_area(tree) {
+            // noa-gpui-core 0.4.0 hovers nothing once the hovered widget was hidden, and
+            // then tells no widget that the pointer left the window.
+            tree.dispatch(Event::PointerMove { pos }, text);
+        }
+    }
+
     fn follow(&mut self, told: Told, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         match told {
             Told::Page(event) => vec![input(event)],
@@ -2009,9 +2022,10 @@ impl Panel for Preview {
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
+    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
         self.display.look(state);
         self.sync_area(tree);
+        self.let_the_toolkit_hover_the_area(tree, text);
         if let Some(picture) = &mut self.display.picture {
             picture.natural = Self::natural_size(picture, state);
         }
@@ -6488,6 +6502,26 @@ mod tests {
         }
 
         #[test]
+        fn a_pointer_that_left_the_window_is_not_followed() {
+            let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
+            window.send(Event::PointerLeave);
+            window.shows_nothing_and_asks_nothing();
+            for pane in [Pane::Side, Pane::Page] {
+                window.switch_by_keys(pane);
+                window.shows_nothing_and_asks_nothing();
+            }
+            window.send(Event::PointerMove { pos: pointer });
+            window.wait(A_MOMENT);
+            window.shows_the_icon_and_asks_nothing();
+
+            for pane in [Pane::Side, Pane::Page] {
+                window.switch_by_keys(pane);
+            }
+            window.send(Event::PointerLeave);
+            window.shows_nothing_and_asks_nothing();
+        }
+
+        #[test]
         fn a_pointer_that_is_not_heard_of_since_the_next_picture_is_not_followed() {
             let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
             let next = SessionView {
@@ -7504,6 +7538,7 @@ mod tests {
                     let expected = model.take(step, bench.now);
                     let actions = take(&mut bench, step, model.page);
                     model.picture = bench.freezes;
+                    model.is_hovered = bench.tree.hovered() == Some(bench.preview.area);
                     if model.is_in_sight() {
                         model.page = bench.page();
                     }

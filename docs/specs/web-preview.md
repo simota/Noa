@@ -335,6 +335,10 @@ While the page is frozen, no client can change it, so an annotation describes th
    - `Unfreeze`, and whatever else ends a freeze, continues what was withheld, gives back exactly what was held and lets the scripts go on, in this order (0.2). What the page itself had paused stays paused.
    - **Accepted limit.** Videos, animated images and what a worker draws on a canvas go on. They move no element, and the picture and every `Screenshot` of the viewport show the same moment of them. In a page of more than about 33,000 elements, or with more than 16 Mi characters in its attributes, animations and scrolling inside closed shadow trees and `marquee` go on too. A frame of another process that does not answer for 2 s, for example because its own next document is late, that shows nothing of its new document within 2 s, or that refuses to be stopped is not held; it is picked as a whole, and its box stays right. A frame that sets out for another document within a few ms of the freeze and gets its answer only after the end of the freeze may stay unfinished until it is loaded again (0.2).
 2. A click picks an element, a drag of more than 4 points a region, each on the picture shown at the press (1.8). Each gets a comment and can be edited or deleted.
+   - **One outline at a time.** While a mark is being written, that is from the pick to its addition or 取消, only that mark is outlined, and the pointer asks nothing. A click or a drag picks anew and replaces it. Without such a mark the hovered element is outlined.
+   - An element is outlined only from the answer to the window's own newest question, at the point that this question named, in the present period (1.7). The window keeps that point and the number of its question, and reads the answer from `UiState::inspected` (2.3). A number that it did not ask for is the question of another panel. When that one is answered or refused, the window asks its own again if a pick still lacks its outline. Until the answer comes nothing is outlined. What is pressed or typed in another panel plays no part.
+   - The point of the outline is the point that `FeedbackAdd` sends.
+   - A region lies inside the picture and covers at least one pixel of it; at the right and the lower edge its smallest side is taken inwards. One function makes it from the two ends of the drag, and its result is both drawn and sent. While a region is being dragged, Return adds nothing.
 3. `FeedbackPrompt` makes the prompt and one annotated PNG per frozen frame, once every mark that was asked for before it is stored or refused (below). The person reads and edits it in a text area.
 4. **送信** or **コピー**. Nothing is sent without this press.
 
@@ -788,7 +792,7 @@ pub(crate) struct UiState {
     pub feedback: Feedback, pub prompt: Option<Result<PromptDraft>>, pub selected: Option<u64>,
     pub resized: Asked,                                             // wp-session: SetViewport and Resize
     pub added: Asked,                                               // wp-marks, J6: FeedbackAdd
-    pub inspected: Asked,                                           // wp-input, J13: Inspect
+    pub inspected: Asked,                                           // wp-preview, J13: Inspect
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 /// What became of the newest request of one kind, by the number that `HostLink::request` gave it.
@@ -893,13 +897,13 @@ Ten units. Four are merged. Five of the six open ones run one after the other, b
 |---|---|---|---|
 | | wp-foundation, wp-browser, wp-control, wp-feedback | | merged at `91d2a33e`; their sections say what was built, and an open unit changes one of their files only where it lists it |
 | 1 | wp-session | | open: finished on its branch but for 3.3 |
-| 2 | wp-preview | | open: finished on its branch but for 3.5 |
+| 2 | wp-preview | J13 | open: finished on its branch but for 3.5 |
 | 3 | wp-marks | J1, J2, J5, J6, J11, J14 | open |
-| 4 | wp-input | J8, J9, J10, J13, J15, J16 | open |
+| 4 | wp-input | J8, J9, J10, J15, J16 | open |
 | at any time before 5 | wp-send | J12 | open |
 | 5 | wp-join | J3, J4, J7 | open |
 
-J1 to J16 are what earlier units left; each belongs to the one unit named here. `wp-preview` starts when `wp-session` is merged, and changes only the five files of its own branch. What the pointer state needs from merged files (every press of the window, the list of held buttons, the number of the live stretch) is work of `wp-input`, one row of its table each (J15, J16, J10). `wp-send` changes two files that no other unit before `wp-join` lists. `wp-join` starts when all others are merged and may touch the files of all.
+J1 to J16 are what earlier units left; each belongs to the one unit named here. `wp-preview` starts when `wp-session` is merged, and changes only the five files of its own branch and what J13 needs (3.5). What the pointer state needs from merged files (every press of the window, the list of held buttons, the number of the live stretch) is work of `wp-input`, one row of its table each (J15, J16, J10). `wp-send` changes two files that no other unit before `wp-join` lists. `wp-join` starts when all others are merged and may touch the files of all.
 
 Rules for every unit:
 
@@ -1050,8 +1054,10 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 - **State**: open. Everything but steps 2 and 3 is written and reviewed on `noa-workflow/run-1798010907061-178` (`54f04cd4`). Why it failed three times: 0.3, points 1 and 2.
 - **Prerequisites**: wp-foundation, wp-session merged.
 - **Files**:
-  - its branch, and nothing else: `widgets/web-preview/src/frame.rs`, `widgets/web-preview/src/ui/toolbar.rs`, `widgets/web-preview/src/ui/preview.rs`, `widgets/web-preview/src/ui/geometry.rs`, `widgets/web-preview/src/ui/surface.rs`
-- **Not changed**: every merged file. The unit calls what 3.3 has put there (`Request::Resize`, `UiState::resized`).
+  - its branch: `widgets/web-preview/src/frame.rs`, `widgets/web-preview/src/ui/toolbar.rs`, `widgets/web-preview/src/ui/preview.rs`, `widgets/web-preview/src/ui/geometry.rs`, `widgets/web-preview/src/ui/surface.rs`
+  - J13, moved here from `wp-input`, for `UiState::inspected` alone: `widgets/web-preview/src/ui/panel.rs`, `widgets/web-preview/src/ui/mod.rs`; and, only for its value in their test benches, `widgets/web-preview/src/ui/debug.rs` and `widgets/web-preview/src/ui/feedback.rs`
+  - this document, for the move of J13 and the one outline of 1.10
+- **Not changed**: every other merged file. The unit calls what 3.3 has put there (`Request::Resize`, `UiState::resized`).
 - **Steps**:
   1. `git merge --no-edit noa-workflow/run-1798010907061-178`. It merges without a conflict. Give the `UiState` in the test benches of `preview.rs` and `toolbar.rs` its `resized`, and their `Viewport` what 3.3 made of it, and run the crate's tests before anything else.
   2. The pointer: `Pointer` with the table of 1.7, as far as this unit can see (next point). `PageArea` and `Preview` hold the same `Rc<RefCell<Pointer>>`. The area passes on every event it gets, emits what comes back, and captures as it is told. `Preview` calls `begin` in the one place that decides what the picture takes (`Display::decide`), at another scale and at another picture, and `place` after each layout. `Begun`, `Touch`, `Click`, `PageArea::takes`, `PageArea::turn`, `Display::turn`, `serve` and `count_click` go. The composition and the hover question belong to the period and are dropped by `begin`. Write the test of the random sequences first and see it fail on the code of the branch.
@@ -1060,6 +1066,8 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
      - A `ValueChanged` of a field sends `Resize` with that side only.
      - A field takes the session's side whenever it differs, except while `resized` is `Open` or the person is editing that field (`NumberInput::is_editing`). At `Refused`, and when the fields are hidden or disabled, both take it at once.
      - `asked`, `is_custom`, `shown_viewport`, `Side::settled` and `Side::is_behind` go.
+  4. J13: `ui/mod.rs` treats `inspected` as it treats `resized`. `Open` has the number of the request, `Done` and `Refused` come by that number alone, and a lost connection makes it `Never`.
+  5. The outline as 1.10 says. `Preview` keeps one question with its point and its number, which belongs to the period and is dropped by `begin`. `outdated_element`, `allocation_of`, `outline_at` and `leave_the_next_answer_to_another_panel`, which guessed whose an answer is, go. `PageMap` makes the region.
 - **What the table lacks until wp-input.** It holds as written in 1.7, with these differences, which are no findings in this unit:
 
 | Difference here | Until |
@@ -1069,13 +1077,14 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | `Move::held` is one `Option<Button>`: the last of the buttons with *page*. A press, a release and a wheel turn name no other button | J16 |
 | A period ends at what the window sees in the view and in the frames, as the branch has it with `Shows::PastLive`. A freeze that ended before the window saw it, 中止, and a restart between two views end nothing yet; the old picture takes input during a navigation; and a press that the host refuses is not known, so its drag and release can follow | J10 |
 
-- **Also left to later units, not findings here**: the ways to know one's own mark (J6, wp-marks), the outline of the same element after a second freeze (J13, wp-input).
+- **Also left to a later unit, not a finding here**: the ways to know one's own mark (J6, wp-marks).
 - **Acceptance**:
   - `ran frame:: 9`
   - `ran-ui ui::geometry 10`, `ran-ui ui::preview 86`, `ran-ui ui::toolbar 19`, `ran-ui ui::tests 46`
-  - `git diff --quiet "$BASE" -- widgets/web-preview ':!widgets/web-preview/src/frame.rs' ':!widgets/web-preview/src/ui/toolbar.rs' ':!widgets/web-preview/src/ui/preview.rs' ':!widgets/web-preview/src/ui/geometry.rs' ':!widgets/web-preview/src/ui/surface.rs'`, where `BASE` is the commit the unit started from
+  - `git diff --quiet "$BASE" -- widgets/web-preview ':!widgets/web-preview/src/frame.rs' ':!widgets/web-preview/src/ui/toolbar.rs' ':!widgets/web-preview/src/ui/preview.rs' ':!widgets/web-preview/src/ui/geometry.rs' ':!widgets/web-preview/src/ui/surface.rs' ':!widgets/web-preview/src/ui/panel.rs' ':!widgets/web-preview/src/ui/mod.rs' ':!widgets/web-preview/src/ui/debug.rs' ':!widgets/web-preview/src/ui/feedback.rs'`, where `BASE` is the commit the unit started from
   - `cargo test --manifest-path $M --locked`
   - `! git grep -nE 'pressed_earlier|outlasts_a_release|is_an_answer|is_behind' -- widgets/web-preview/src/ui`
+  - `! git grep -nE 'outdated_element|allocation_of|outline_at|leave_the_next_answer_to_another_panel' -- widgets/web-preview/src/ui`
   - `for d in preview missing crashed failed; do cargo run --manifest-path $M --locked --bin web-preview -- --demo=$d --snapshot="$TMPDIR/wp-$d.png" || exit 1; done`; the unit looks at each picture
 - **Test cases that must exist**, new, each failing on the code of the branch or with its rule taken out:
   - **Random sequences against a second model.** The test drives the real widget tree of the bench, so that captures and focus are the toolkit's. Steps: press and release of three buttons at two places close together, one far away and one in the margin of the area; a release outside the area, with and without the capture; move inside, in the margin and outside; wheel inside and in the margin; hide the page area and show it; wait 0.1 s, or longer than a double click; and each end of a period in 1.7 that this unit sees, followed by its next picture, some of them with a move still waiting. At least 500 fixed seeds of 60 steps, from a small generator in the test (no new dependency), and a failure prints the seed and the steps. The model keeps only the list of what happened and reads each answer off it, without a type or a field of `Pointer`:
@@ -1091,7 +1100,9 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
   - A move and a wheel turn that wait when the page is frozen, by this window's button or by another window, are not sent after it.
   - **Random sizes with two windows.** Two toolbars, a host of a few lines that merges as 1.8 says, answers in order, and views of which any may be left out except the last. Steps: step or type either side in either window, choose a preset or カスタム, deliver a view or an answer, leave a field. At the end, with everything delivered and the fields left, each side is the one that reached the host last, and both windows show it. At least 500 fixed seeds.
   - By name: A steps the width up and down, one view arrives, B changes the width, A steps the height, and B's width stays. A changes the width and then the height before any view arrives, and both count. An answer to an earlier step does not undo later ones. After a refusal the fields show the session's size.
-- **Changed tests**: those of the toolbar that expect a `SetViewport` with both sides expect a `Resize` with one. `a_custom_size_is_typed_into_two_fields` expects `Resize` with neither side for カスタム; before the answer the segment is still デスクトップ and the fields are hidden; then it delivers the answer, 1280×800 with `custom`, and `resized` as `Done`, sees カスタム and the two fields, and goes on as before. `the_controls_stay_inside_the_narrowest_window` gets that answer too before it measures. The 81 tests of `preview.rs` stay; where one reads a field that goes, it reads what was sent instead. No test is removed; each keeps its sequence.
+  - **Random marks against a second model.** Steps: pick at one of five points (parent, child, their edges, outside both), rest at one of them, drag a region, also over and along each edge, type, add, list the added mark, give up, answer or refuse the oldest or the newest open question, let another panel ask, press a button of another panel that asks nothing, freeze again, lose the connection. After every step the outline is the one of 1.10, and every `FeedbackAdd` names the point or the region outlined, or nothing was outlined because its answer had not come. At least 500 fixed seeds of 60 steps, and a failure prints the seed and the steps.
+  - By name: the pointer goes from a picked element to its parent and back, and the outline stays. A button of another panel that asks nothing is pressed before the answer about the pick, and the answer still outlines it. A drag from each edge outwards is drawn and sent as one region inside the picture. J13: freeze, rest, answer, freeze again, rest at the same place, an equal answer: outlined, and not before the answer.
+- **Changed tests**: those of the outline that expect the hovered element to be asked about or outlined while a mark is written expect what 1.10 says. Those of the toolbar that expect a `SetViewport` with both sides expect a `Resize` with one. `a_custom_size_is_typed_into_two_fields` expects `Resize` with neither side for カスタム; before the answer the segment is still デスクトップ and the fields are hidden; then it delivers the answer, 1280×800 with `custom`, and `resized` as `Done`, sees カスタム and the two fields, and goes on as before. `the_controls_stay_inside_the_narrowest_window` gets that answer too before it measures. The 81 tests of `preview.rs` stay; where one reads a field that goes, it reads what was sent instead. No test is removed; each keeps its sequence.
 - **Test cases on the branch that stay**: the page's corners and centre at 390, 820 and 1280 wide, at `pageScaleFactor` 1 and 0.325; a press outside is not sent; the wheel sign; `a` a key event and `日本語` an `Insert`; one key for Space; a composition sends nothing; of ten frames put while the decoder is busy, at most two are decoded; the surface hides under a menu; a press on picture 1 gives `FeedbackAdd` with the ID of picture 1; a `conflict` keeps the comment; and every sequence that a review reported.
 
 ### 3.6 wp-feedback
@@ -1180,7 +1191,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | J11 | IDs must be higher after a new host | `session/host.rs`, `session/page.rs` | `last-id` of 1.8: `Shots` opens with the directory and the time, reads the file, and `next_id` writes it through `paths::write_private` before it returns the ID, as a `Result` that its four callers pass on | Unit: a host at the time 1000 freezes (1001) and adds three marks (1002 to 1004), makes no prompt and ends; the next one, at the time 900, freezes as 1005 and marks as 1006. The same after SIGKILL in place of the end, played by dropping the counter. A file that cannot be written gives `storage` and no ID; one that holds no number refuses the start. |
 | J14 | `a_missing_guard_leaves_no_profile` failed once with `BrowserCrashed` for `Unavailable` | `browser/chrome.rs`, `browser/guard.rs`, `tests/guard.rs` | Cause, reproduced in a small program (29 of 3,000 starts with three threads that open files, 0 without): `pre_exec` puts the CDP pipes on 3 and 4 with `dup2`. `std::process::Command` reports a failed exec over a pipe of its own, and when another thread frees 3 or 4 after `hold_browser_numbers` has looked, that pipe gets the number and is overwritten, so the failed start counts as a start. The host stops using the two numbers: `pre_exec` only clears `FD_CLOEXEC` on the two ends, which lie above 4, and the guard gets their numbers as arguments, `guard PROFILE IN OUT BROWSER …`. The guard, which has one thread then, moves them to 3 and 4 and closes the originals before it starts the browser. `held_numbers` and `hold_browser_numbers` go | 1,000 launches with a missing guard while four threads open and close files: each is `Unavailable` and leaves no profile. `tests/guard.rs` hands the numbers over in the same way, and the browser has no other open descriptor than 0 to 4 |
 
-- **Left to later units, not findings here**: what 3.5 leaves open for the pointer (J10, J15, J16), 再開 (J8), the words for a crash (J9) and the outline after a second freeze (J13), all in `wp-input`. The scenario in real Chrome for J11 is part of `wp-join` (3.10).
+- **Left to later units, not findings here**: what 3.5 leaves open for the pointer (J10, J15, J16), 再開 (J8) and the words for a crash (J9), all in `wp-input`. The scenario in real Chrome for J11 is part of `wp-join` (3.10).
 - **Steps**: J14; J5; J11; J1 and J2; J6. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
 - **Acceptance**:
   - `ran browser:: 34`, `cargo test --manifest-path $M --locked --test guard`
@@ -1192,14 +1203,13 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 
 ### 3.9 wp-input
 
-- **Covers**: AC2 (which failure it was, J9; a restart that a window did not see, J10), AC3 (J8, J10, J15, J16), AC5 (the outline on a frozen picture, J13), AC7.
-- **State**: open. Findings J8, J9, J10, J13, J15 and J16. With J10, J15 and J16 the pointer state of 3.5 becomes the whole table of 1.7, and the differences that 3.5 lists end.
+- **Covers**: AC2 (which failure it was, J9; a restart that a window did not see, J10), AC3 (J8, J10, J15, J16), AC7.
+- **State**: open. Findings J8, J9, J10, J15 and J16. J13 has moved to `wp-preview` (3.5). With J10, J15 and J16 the pointer state of 3.5 becomes the whole table of 1.7, and the differences that 3.5 lists end.
 - **Prerequisites**: wp-marks merged, and with it wp-session and wp-preview.
 - **Files**, below `widgets/web-preview/`:
   - J15: `src/ui/panel.rs`, `src/ui/mod.rs`, `src/ui/preview.rs`
   - J16: `src/wire.rs`, `src/session/page.rs`, `src/ui/preview.rs`
   - J10: `src/model.rs`, `src/wire.rs`, `src/session/host.rs`, `src/session/page.rs`, `src/ui/preview.rs`; `src/ui/panel.rs`, because `Action::is_deliberate` reads the new `Request::Input`; and, only for the values of `SessionView::live` and `FrameMeta::live`, `src/testkit.rs`, `src/client.rs`, `src/outbox.rs`, `src/service.rs`, `src/cli.rs`, `src/frame.rs`, `src/ui/mod.rs`, `src/ui/feedback.rs`, `src/ui/toolbar.rs` and `tests/control_cli.rs`
-  - J13: `src/ui/panel.rs`, `src/ui/mod.rs`, `src/ui/preview.rs`; and, only for `UiState::inspected` in their test benches, `src/ui/debug.rs`, `src/ui/feedback.rs` and `src/ui/toolbar.rs`
   - J8: `src/ui/toolbar.rs`
   - J9: `src/ui/mod.rs`, `src/ui/preview.rs`
 - **Findings.** Paths in the table are below `widgets/web-preview/src/`, but for `tests/`, which is `widgets/web-preview/tests/`. Every test is a unit test that fails before its step.
@@ -1209,7 +1219,6 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | J8 | Window A freezes and closes, window B has no way to go on | `ui/toolbar.rs` | While the page is frozen and this window is in browse mode, the button 注釈 reads 再開, is enabled, and sends `Unfreeze` | A view frozen by another window: 再開 sends `Unfreeze` once; afterwards the button is 注釈 again. |
 | J9 | A page crash is announced as a browser crash | `ui/mod.rs`, `ui/preview.rs` | The host's reasons already name it: ページがクラッシュしました, ブラウザが終了しました with exit status and last line, ブラウザを起動できません. `what_the_page_does` puts ブラウザが異常終了しました before each of them; it shows the reason alone, and so does the card, whose title stays 異常終了しました | Unit: status line and card for each reason. |
 | J10 | Coalesced views hide a restart and a freeze, during a navigation the old picture still takes input, and a press that the host refused is followed by its drag and its release | `model.rs`, `wire.rs`, `session/host.rs`, `session/page.rs`, `ui/preview.rs` | The live stretch of 1.8. `State` has one method that raises the number and publishes; it is called at `on_ready`, in `thaw`, in `fail_freeze`, at `HistoryStep::Stop` in `walk`, in `on_commit` of the main frame, and where an `Input` of the present stretch is answered without having been sent: `reserve` refuses it, its time runs out in `waiting`, or `stop_acting` drops it. `Page` stops the cast and starts it again at each rise, for a document in `on_arrival` of the main frame or at the commit when `is_restored`; while a resize is unanswered (3.3) it leaves the start to that. `show_frame` writes the number into `FrameMeta`. `start` compares `Input::live` before it sends. In the window `Period::Input` has the number of the view, the picture takes input only when it has the same, every `Input` names it, and `Shows::PastLive` stays only for a picture that a frame of a new connection has ended | See below. |
-| J13 | After a second freeze the outline of the same element does not come back | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `UiState::inspected`: an element is outlined when the question asked in this period is `Done`. `outdated_element` goes | Freeze, rest, answer, unfreeze, freeze, rest at the same place, an equal answer: outlined, and not before the answer |
 | J15 | A press spent on a menu or on another widget is not known to the page area | `ui/panel.rs`, `ui/mod.rs`, `ui/preview.rs` | `Panel::pointer`, empty by default. `WebPreview::dispatch` overrides `Screen::dispatch`: for a `PointerDown` or `PointerUp` it calls `Panel::pointer` of each panel, carries out the actions and syncs as `handle` does, and then does what the trait's own `dispatch` does. `Preview` calls `pressed` and `released` there; the area only says `given`. Rows 4, 13 and 14 now hold as written in 1.7, and `Seen::counted` goes | See below |
 | J16 | With two buttons down the page is told that the one still held is up | `wire.rs`, `session/page.rs`, `ui/preview.rs` | `held` is a list in all four mouse events (2.3). `input_calls` makes `button` and `buttons` from the event alone, as 1.7 says; `click_at` of the command line sends it empty | Session: the arguments sent to Chrome for left down, right down, right up, left drag, a wheel turn and left up have `buttons` 1, 3, 1, 1, 1 and 0; both buttons in the other order; a click of the command line 1 and 0. Window: the random test compares the whole list |
 
@@ -1224,12 +1233,12 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
   - Session: the number rises at a launch, at the end of a freeze, at a failed freeze, at 中止, at a commit, at a restored page and once for any number of inputs given up in one stretch; a move within a document, a refused input of an older stretch and an input that Chrome answers with an error do not raise it. At each rise the order is stop, answer, start; a frame before the answer is dropped, and the next one carries the new number.
   - Window: a press between the commit and the first frame of the new page sends nothing, after it sends; keys go on without a new click; one view that merges crash, start and ready ends the old picture; 中止 by this window while a button is held: the move after the new view sends nothing.
 - **Left to a later unit, not findings here**: the scenario in real Chrome for J8, J9 and J10 is part of `wp-join` (3.10).
-- **Steps**: J15; J16; J10; J13; J8; J9. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
+- **Steps**: J15; J16; J10; J8; J9. Each is a commit with its test, and after each of them `cargo test --manifest-path $M --locked` passes.
 - **Acceptance**:
   - `ran-ui ui::preview 92`, `ran-ui ui::toolbar 20`, `ran-ui ui::tests 49`
   - `ran session:: 208`, `ran wire:: 8`, `ran model:: 8`
   - `! git grep -n 'cx\.click_count' -- widgets/web-preview/src/ui`
-  - `! git grep -nE 'outdated_element|ブラウザが異常終了しました' -- widgets/web-preview/src/ui`
+  - `! git grep -n 'ブラウザが異常終了しました' -- widgets/web-preview/src/ui`
   - `cargo test --manifest-path $M --locked`
 - **Test cases that must exist**: those of the table, and those named for J15 and J10 above.
 
@@ -1287,7 +1296,7 @@ T="${CARGO_TARGET_DIR:-widgets/web-preview/target}/debug"; D="$(cd "$(mktemp -d)
 | AC2 Browser session | wp-foundation, wp-browser | wp-session (session, scale flag), wp-preview (cards), wp-marks (J14), wp-input (J9, J10), wp-join (J4) | `policy::`, `paths::`, `browser::`, `session::`, `tests/guard.rs`, e2e process cleanup, crash reasons, `file:` refusals, page-made content and the return to `about:blank` | The wording of the failure cards |
 | AC3 Preview | wp-foundation (`outbox`) | wp-session (scale, live frames, `Resize`), wp-preview (pointer, custom size), wp-marks (J5), wp-input (J8, J10, J15, J16), wp-join (J7) | `ui::geometry`, `ui::preview` with random sequences, `ui::toolbar` with two windows, `outbox::`, `session::`, e2e clicks, frames, sizes and navigation | The picture is sharp, in place and fluid; resizing, moving between displays of different scale; menus over the page; IME with a real input method |
 | AC4 Debugging | wp-foundation (`redact`), wp-feedback | wp-session (console secrets), wp-join (J3) | `redact::`, `session::`, `ui::debug`, e2e console, failed request, cookie and logged secrets | The tables are easy to read |
-| AC5 Design feedback | wp-feedback | wp-session (freeze, iframes at scale 2), wp-preview (picking), wp-send (J12), wp-marks (J1, J2, J6, J11), wp-input (J13), wp-join (e2e) | `feedback::`, `ui::feedback`, `session::` (freeze), the live program of 3.3, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
+| AC5 Design feedback | wp-feedback | wp-session (freeze, iframes at scale 2), wp-preview (picking, J13), wp-send (J12), wp-marks (J1, J2, J6, J11), wp-join (e2e) | `feedback::`, `ui::feedback`, `session::` (freeze), the live program of 3.3, e2e element pick | A prompt sent to real claude, codex and agy panes, with and without a draft; the look of the marks |
 | AC6 Agents from the shell | wp-control | wp-join | `tests/control_cli.rs`, `service::`, skill installation test, e2e through the CLI | An agent follows the skill |
 | AC7 Tests | all four | all six | All of the above without Chrome; `tests/e2e.rs` with it | |
 | AC8 Gate | wp-foundation | wp-join | `scripts/verify.sh --full` | |

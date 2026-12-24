@@ -9495,6 +9495,51 @@ mod tests {
             }
 
             #[test]
+            fn a_refusal_of_the_newest_request_leaves_only_a_side_that_is_being_typed() {
+                let compose: Act = |window| {
+                    window.press_command('a');
+                    window.send(Event::Composition {
+                        text: "７００".into(),
+                        cursor: None,
+                    });
+                };
+                let commit: Act = |window| window.send(Event::Text("700".into()));
+                let select_and_type: Act = |window| {
+                    window.press_command('a');
+                    window.send(Event::Text("70".into()));
+                };
+                let go_on: Act = |window| window.send(Event::Text("0".into()));
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for (begin, end) in [(select_and_type, go_on), (compose, commit)] {
+                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                        step_both_sides_up_from(&mut window, the_other(label));
+                        begin(&mut window);
+                        let sent = window.sent_while(|window| {
+                            window.receive(vec![is_refused(1)]);
+                            assert_eq!(shown_beside(window, label), stepped_beside(label));
+                            window.receive(vec![is_refused(2)]);
+                            assert_eq!(shown_beside(window, label), untouched_beside(label));
+                            end(window);
+                            leave_without_a_frame(window);
+                        });
+                        assert_eq!(sent, [side(label, 700)]);
+                    }
+                }
+            }
+
+            fn shown_beside(window: &Window, label: &str) -> u32 {
+                sides_shown(window)[usize::from(label == WIDTH.0)]
+            }
+
+            fn untouched_beside(label: &str) -> u32 {
+                if label == WIDTH.0 { 800 } else { 600 }
+            }
+
+            fn stepped_beside(label: &str) -> u32 {
+                untouched_beside(label) + 1
+            }
+
+            #[test]
             fn a_notice_of_what_assistive_technology_did_stays_although_a_side_was_left() {
                 let mut window = Window::browsing(TWO_PANES);
                 window.fill_the_side_panel();
@@ -9660,6 +9705,10 @@ mod tests {
                         }
                     }
 
+                    fn session(&self) -> Viewport {
+                        self.window.screen.state.view.as_ref().unwrap().viewport
+                    }
+
                     fn field(&self, at: usize) -> &NumberInput {
                         let field = named(&self.window, LABELS[at]);
                         self.window.screen.tree.get::<NumberInput>(field).unwrap()
@@ -9781,7 +9830,26 @@ mod tests {
                     }
 
                     fn can_refuse(&self) -> bool {
-                        self.host.unanswered.len() == 1 && self.host.unanswered[0].id.is_some()
+                        let oldest = self.host.unanswered.front();
+                        self.host.unanswered.len() <= 2 && oldest.is_some_and(|it| it.id.is_some())
+                    }
+
+                    fn shown_once_refused(&self) -> [String; 2] {
+                        let mut later = self.host.unanswered.iter().skip(1);
+                        let is_the_newest =
+                            self.left_before().is_empty() && later.all(|it| it.id.is_none());
+                        let session = of_both(self.session());
+                        BOTH.map(|at| {
+                            let field = self.field(at);
+                            let is_typed = field.text() != field.value().to_string();
+                            if self.has_the_focus(at) && (is_typed || !is_the_newest) {
+                                field.text().to_owned()
+                            } else if is_the_newest {
+                                session[at].to_string()
+                            } else {
+                                self.written(at).to_string()
+                            }
+                        })
                     }
 
                     fn take(&mut self, step: Step) {
@@ -9854,9 +9922,13 @@ mod tests {
                             }
                             Step::AnswerInOnePoll(answers) => self.answer_in_one_poll(answers),
                             Step::RefuseOne if self.can_refuse() => {
+                                let shown = self.shown_once_refused();
                                 let refused = self.host.unanswered.pop_front().unwrap();
-                                self.host.asked = self.host.viewport;
+                                let newest = self.host.unanswered.back();
+                                self.host.asked =
+                                    newest.map_or(self.host.viewport, |newest| newest.viewport);
                                 self.window.receive(vec![is_refused(refused.id.unwrap())]);
+                                assert_eq!(BOTH.map(|at| self.field(at).text()), shown);
                             }
                             Step::RefuseOne => self.window.draw(),
                             Step::LoseTheConnection => {

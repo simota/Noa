@@ -93,6 +93,18 @@ impl Side {
             .is_some_and(NumberInput::is_editing)
     }
 
+    fn is_being_typed(&self, tree: &UiTree, text: &TextStore) -> bool {
+        let is_composed = || {
+            tree.focused() == Some(self.field)
+                && tree
+                    .ime_context(text)
+                    .is_some_and(|context| context.composition.is_some())
+        };
+        tree.get::<NumberInput>(self.field).is_some_and(|input| {
+            input.is_editing() && (input.text() != input.value().to_string() || is_composed())
+        })
+    }
+
     fn shows(&self, tree: &UiTree, viewport: Viewport) -> bool {
         let side = (self.of)(viewport);
         tree.get::<NumberInput>(self.field).is_some_and(|input| {
@@ -155,7 +167,13 @@ impl Toolbar {
         tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, url));
     }
 
-    fn follow_viewport(&mut self, tree: &mut UiTree, viewport: Viewport, state: &UiState) {
+    fn follow_viewport(
+        &mut self,
+        tree: &mut UiTree,
+        text: &TextStore,
+        viewport: Viewport,
+        state: &UiState,
+    ) {
         let preset = preset_of(viewport);
         let segment = preset.unwrap_or(CUSTOM_SEGMENT);
         tree.update::<SegmentedControl, _>(self.viewports, |choice, cx| {
@@ -167,11 +185,15 @@ impl Toolbar {
 
         let answered = std::mem::replace(&mut self.resized, state.resized) != state.resized;
         let is_refused = answered && matches!(state.resized, Asked::Refused(_));
-        let at_once = is_refused || preset.is_some() || !is_live(state);
+        let at_once = preset.is_some() || !is_live(state);
         let is_open = matches!(state.resized, Asked::Open(_));
         for side in [&mut self.width, &mut self.height] {
             let differs = !side.shows(tree, viewport);
-            let is_edited = side.is_edited(tree);
+            let is_edited = if is_refused {
+                side.is_being_typed(tree, text)
+            } else {
+                side.is_edited(tree)
+            };
             if differs && (at_once || !(is_open || is_edited)) {
                 side.follow(tree, viewport);
             }
@@ -408,7 +430,7 @@ impl Panel for Toolbar {
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
+    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
         let loading = step(state, HistoryStep::Stop).is_some();
         tree.update::<Button, _>(self.reload, |button, cx| {
             button.set_label(cx, if loading { STOP } else { RELOAD });
@@ -428,7 +450,7 @@ impl Panel for Toolbar {
         });
         if let Some(view) = &state.view {
             self.follow_url(tree, &view.url);
-            self.follow_viewport(tree, view.viewport, state);
+            self.follow_viewport(tree, text, view.viewport, state);
         } else {
             self.width.drop_what_is_typed(tree);
             self.height.drop_what_is_typed(tree);

@@ -1403,13 +1403,14 @@ pub(super) mod stage {
 mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::stage::*;
     use super::*;
+    use crate::browser::CallId;
     use crate::model::Target;
     use crate::outbox::Outgoing;
-    use crate::testkit::{FakeBrowser, FakeLauncher, scratch};
+    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch};
 
     fn region(x: f64, y: f64, width: f64, height: f64) -> MarkRequest {
         MarkRequest::Region(CssRect {
@@ -2093,6 +2094,138 @@ mod tests {
             shown_size(stage.ask(height(500))),
             Viewport::custom(700, 500).unwrap()
         );
+    }
+
+    struct NewestSizeAnsweredFirst {
+        cdp: FakeCdp,
+        sizes: Vec<CallId>,
+        ready: Vec<CdpSignal>,
+    }
+
+    impl NewestSizeAnsweredFirst {
+        fn holds_a_size(&self) -> bool {
+            matches!(self.ready.last(), Some(CdpSignal::Answer { id, .. }) if self.sizes.contains(id))
+        }
+    }
+
+    impl Cdp for NewestSizeAnsweredFirst {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            let id = self.cdp.send(session, method, params)?;
+            if method == RESIZES {
+                self.sizes.push(id);
+            }
+            Ok(id)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.cdp.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            if self.ready.is_empty() {
+                self.ready.extend(self.cdp.next(wait));
+                while self.holds_a_size()
+                    && let Some(signal) = self.cdp.next(Duration::ZERO)
+                {
+                    self.ready.push(signal);
+                }
+            }
+            self.ready.pop()
+        }
+    }
+
+    struct LaunchesNewestSizeFirst(FakeBrowser);
+
+    impl Launcher for LaunchesNewestSizeFirst {
+        fn launch(&mut self, _browser: Option<&std::path::Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(NewestSizeAnsweredFirst {
+                    cdp: self.0.cdp.clone(),
+                    sizes: Vec::new(),
+                    ready: Vec::new(),
+                }),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_late_answer_to_an_earlier_resize_does_not_undo_a_later_one() {
+        let desktop = || Request::SetViewport {
+            viewport: Viewport::DESKTOP,
+        };
+        let neither_side = || Request::Resize {
+            width: None,
+            height: None,
+        };
+        let same_size = Viewport::custom(1280, 800).unwrap();
+        let wide = |height| Viewport::custom(700, height).unwrap();
+        let refused = || Err(Error::new(ErrorCode::Unavailable, "not supported"));
+        for (earlier, later, answers, ends_at) in [
+            (
+                desktop(),
+                neither_side(),
+                [Ok(json!({})), Ok(json!({}))],
+                same_size,
+            ),
+            (
+                width(500),
+                width(700),
+                [Ok(json!({})), Ok(json!({}))],
+                wide(844),
+            ),
+            (
+                desktop(),
+                width(700),
+                [Ok(json!({})), refused()],
+                Viewport::DESKTOP,
+            ),
+            (desktop(), width(700), [refused(), Ok(json!({}))], wide(800)),
+        ] {
+            let case = format!("{earlier:?}, {later:?}, {answers:?}");
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let launcher = Box::new(LaunchesNewestSizeFirst(browser.clone()));
+            let stage = Stage::raise_with(launcher, browser, Setting::default());
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.open(HOME);
+            let viewport = Viewport::MOBILE;
+            stage.ask(Request::SetViewport { viewport }).unwrap();
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+
+            stage.browser.cdp.hold(RESIZES);
+            let are_taken = answers.each_ref().map(|answer| answer.is_ok());
+            for answer in answers {
+                stage.browser.cdp.answer_once(RESIZES, answer);
+            }
+            let asked = [stage.later(earlier), stage.later(later)];
+            stage.settle();
+            let calls = stage.calls_during(|| stage.browser.cdp.release(RESIZES));
+            for (asked, is_taken) in asked.iter().zip(are_taken) {
+                let answered = wait_for(asked).map(|answer| answer.reply);
+                assert_eq!(answered.is_ok(), is_taken, "{case}");
+                if is_taken {
+                    assert_eq!(shown_size(answered), ends_at, "{case}");
+                }
+            }
+            assert_eq!(stage.view().viewport, ends_at, "{case}");
+            assert_eq!(methods(&calls), ["Page.startScreencast"], "{case}");
+            assert_eq!(calls[0].params["maxWidth"], ends_at.width, "{case}");
+            let next = shown_size(stage.ask(height(600)));
+            assert_eq!(
+                next,
+                Viewport::custom(ends_at.width, 600).unwrap(),
+                "{case}"
+            );
+        }
     }
 
     #[test]

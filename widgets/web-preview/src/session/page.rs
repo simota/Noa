@@ -468,6 +468,7 @@ pub(super) struct Page {
     casting: bool,
     asked_viewport: Viewport,
     unanswered_resizes: usize,
+    newest_taken_resize: u64,
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -607,6 +608,7 @@ impl Page {
                 casting: false,
                 asked_viewport: viewport,
                 unanswered_resizes: 0,
+                newest_taken_resize: 0,
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -1100,7 +1102,8 @@ impl Page {
         answer: Result<Value>,
     ) {
         self.unanswered_resizes -= 1;
-        if answer.is_ok() {
+        if answer.is_ok() && job > self.newest_taken_resize {
+            self.newest_taken_resize = job;
             state.viewport = viewport;
         }
         if self.unanswered_resizes == 0 {

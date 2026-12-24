@@ -565,12 +565,7 @@ impl WebPreview {
         let Some(link) = &self.link else {
             return false;
         };
-        let lengths = match request {
-            Request::Resize { width, height } => [width, height],
-            _ => [None, None],
-        };
         let id = link.request(request);
-        self.panels.toolbar.requested(id, lengths);
         self.pending.replies.insert(id, waiting);
         if waiting == Waiting::Resize {
             self.state.resized = Asked::Open(id);
@@ -662,7 +657,6 @@ impl WebPreview {
         let Some(waiting) = self.pending.replies.remove(&id) else {
             return;
         };
-        self.panels.toolbar.answered(id);
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
@@ -855,6 +849,12 @@ impl WebPreview {
         }
     }
 
+    fn send_a_side_that_was_left(&mut self, text: &mut TextStore) {
+        if self.panels.toolbar.has_left_a_side(&self.tree) {
+            self.catch_up(text);
+        }
+    }
+
     fn lay_out(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let mut changed = self.tree.prepare(viewport, text).is_some();
         while self.handle_messages(text) {
@@ -922,6 +922,7 @@ impl Screen for WebPreview {
         }
         self.tree.dispatch(event, text);
         self.handle_messages(text);
+        self.send_a_side_that_was_left(text);
         self.after_input();
     }
 
@@ -932,9 +933,17 @@ impl Screen for WebPreview {
     }
 
     fn woken(&mut self, text: &mut TextStore) {
-        let events = self.link.as_ref().map(|link| link.poll());
+        let events = self
+            .link
+            .as_ref()
+            .map(|link| link.poll())
+            .unwrap_or_default();
+        let is_a_loss = |event: &LinkEvent| matches!(event, LinkEvent::Lost { .. });
+        if !events.iter().any(is_a_loss) {
+            self.send_a_side_that_was_left(text);
+        }
         let mut taken = None;
-        for event in events.into_iter().flatten() {
+        for event in events {
             self.on_link(event);
             let preview = &mut self.panels.preview;
             let dropped = preview.drop_the_frame_of_a_page_that_is_gone(&self.state);

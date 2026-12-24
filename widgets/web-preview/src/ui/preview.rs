@@ -8169,6 +8169,11 @@ mod tests {
             }
         }
 
+        fn go_to_the_address_by_technology(window: &mut Window) {
+            let address = window.find(|tree, id| tree.accessible_label(id) == Some("アドレス"));
+            window.act_by_assistive_technology(accesskit::Action::Focus, access_id(address));
+        }
+
         #[test]
         fn the_frame_that_sends_a_side_already_shows_that_the_last_notice_is_over() {
             let mut window = Window::connected(ONE_PANE, of_a_custom_size());
@@ -8177,7 +8182,7 @@ mod tests {
             window.send(Event::Text("700".into()));
             window.screen.notice = "コピーしました".into();
             window.settle();
-            window.take_without_a_frame(&chord('l'));
+            go_to_the_address_by_technology(&mut window);
             assert_ne!(window.screen.notice, "");
             window.screen.prepare(window.size, &mut window.text);
             assert_eq!(window.screen.notice, "");
@@ -8194,7 +8199,7 @@ mod tests {
             window.draw();
             window.send(Event::Text("700".into()));
             let sent = window.sent_while(|window| {
-                window.take_without_a_frame(&chord('l'));
+                go_to_the_address_by_technology(window);
                 window.receive(lost_and_back_at_a_custom_size());
                 window.send(Event::ModifiersChanged(Modifiers::on_apple()));
                 window.wait(A_MOMENT);
@@ -8459,6 +8464,7 @@ mod tests {
             struct Held {
                 name: &'static str,
                 begin: Act,
+                leave: Act,
                 go_on: Act,
             }
 
@@ -8468,7 +8474,13 @@ mod tests {
             }
 
             fn held(name: &'static str, begin: Act, go_on: Act) -> Held {
-                Held { name, begin, go_on }
+                let leave = nothing;
+                Held {
+                    name,
+                    begin,
+                    leave,
+                    go_on,
+                }
             }
 
             fn later(name: &'static str, happens: Act) -> Later {
@@ -8496,6 +8508,7 @@ mod tests {
             fn what_is_sent(held: &Held, happens: Act, window: &mut Window) -> String {
                 (held.begin)(window);
                 let sent = window.sent_while(|window| {
+                    (held.leave)(window);
                     happens(window);
                     window.draw();
                     window.wait(A_MOMENT);
@@ -8546,11 +8559,6 @@ mod tests {
                 click_by_technology(window, panel);
             }
 
-            fn go_to_the_address_by_technology(window: &mut Window) {
-                let address = access_id(named(window, "アドレス"));
-                window.act_by_assistive_technology(accesskit::Action::Focus, address);
-            }
-
             fn lose_the_connection(window: &mut Window) {
                 let reason = "切れました".into();
                 window.receive(vec![LinkEvent::Lost { reason }]);
@@ -8569,7 +8577,7 @@ mod tests {
                 a press on the page      | move press release | turn press release | release press release | w700 press release | h900 press release | press w700 release ; Tab | press h900 release ; Tab | press release | press release ; open | press release
                 AT: 戻る                   | move back          | turn back          | back ; release        | w700 back          | h900 back          | w700 back                | h900 back                | back ; w392   | back ; open          | back
                 AT: モバイル                 | move preset        | turn preset        | preset ; release      | w700 preset        | h900 preset        | w700 preset              | h900 preset              | preset        | preset ; open        | preset
-                AT: a step of 高さ         | move h201          | turn h201          | h201 ; release        | w700 h201          | h901               | h201 ; w700              | h901                     | h201 ; w392   | h201 ; open          | h201
+                AT: a step of 高さ         | move h201          | turn h201          | h201 ; release        | w700 h201          | h900 h901          | h201 ; w700              | h901                     | h201 ; w392   | h201 ; open          | h201
                 AT: 注釈                   | freeze             | freeze             | freeze                | w700 freeze        | h900 freeze        | w700 freeze              | h900 freeze              | freeze        | freeze               | freeze
                 AT: パネル                  |                    |                    | release               | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
                 AT: focus                | move               | turn               | ; release             | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
@@ -8577,16 +8585,16 @@ mod tests {
                 a layout                 | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
                 a frame                  | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
                 a view                   | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a view: 500 × 901        | move               | turn               | ; release             |                    |                    | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a view: a preset         | move               | turn               | ; release             |                    |                    |                          |                          |               | ; open               |
-                a view: a freeze         |                    |                    |                       |                    |                    |                          |                          |               |                      |
-                another size and back    | move               | turn               | ; release             |                    |                    | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a preset and back        | move               | turn               | ; release             |                    |                    |                          |                          |               | ; open               |
-                a freeze and its end     |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
-                a crash and its end      |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
+                a view: 500 × 901        | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a view: a preset         | move               | turn               | ; release             | w700               | h900               |                          |                          |               | ; open               |
+                a view: a freeze         |                    |                    |                       | w700               | h900               |                          |                          |               |                      |
+                another size and back    | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
+                a preset and back        | move               | turn               | ; release             | w700               | h900               |                          |                          |               | ; open               |
+                a freeze and its end     |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
+                a crash and its end      |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
                 a frame at another scale |                    |                    |                       | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a loss                   |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
-                the next connection      |                    |                    |                       |                    |                    |                          |                          |               | ; open               |
+                a loss                   |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
+                the next connection      |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
             ";
 
             #[test]
@@ -8616,22 +8624,18 @@ mod tests {
                         |window| window.hold(PRIMARY, point(window)),
                         |window| window.let_go(PRIMARY, FAR_FROM_THE_PAGE),
                     ),
-                    held(
-                        "a width left",
-                        |window| {
-                            write_over(window, WIDTH);
-                            leave_without_a_frame(window);
-                        },
-                        nothing,
-                    ),
-                    held(
-                        "a height left",
-                        |window| {
-                            write_over(window, HEIGHT);
-                            leave_without_a_frame(window);
-                        },
-                        nothing,
-                    ),
+                    Held {
+                        leave: leave_without_a_frame,
+                        ..held("a width left", |window| write_over(window, WIDTH), nothing)
+                    },
+                    Held {
+                        leave: leave_without_a_frame,
+                        ..held(
+                            "a height left",
+                            |window| write_over(window, HEIGHT),
+                            nothing,
+                        )
+                    },
                     held(
                         "a width",
                         |window| write_over(window, WIDTH),
@@ -9051,8 +9055,13 @@ mod tests {
                 assert_eq!(sent, [side(WIDTH.0, 700), side(HEIGHT.0, 802)]);
             }
 
+            const WAYS_TO_LEAVE_WITHOUT_A_FRAME: [(&str, Act); 2] = [
+                ("⌘L", leave_without_a_frame),
+                ("assistive technology", go_to_the_address_by_technology),
+            ];
+
             #[test]
-            fn a_side_left_before_a_frame_gives_way_only_to_another_window_that_set_it() {
+            fn a_side_that_was_left_is_sent_whatever_arrives_before_the_next_frame() {
                 fn resized(window: &Window, width: u32, height: u32) -> LinkEvent {
                     news(window, |session| {
                         session.viewport = Viewport::custom(width, height).unwrap();
@@ -9082,91 +9091,51 @@ mod tests {
                 type Arrives = fn(&Window, u64) -> Vec<LinkEvent>;
                 const STEPPED: bool = true;
                 const UNTOUCHED: bool = false;
-                const SENT: &str = "w700";
-                const GIVEN_UP: &str = "";
-                let cases: [(&str, bool, Arrives, &str, &str); 9] = [
-                    (
-                        "a title",
-                        UNTOUCHED,
-                        |window, _| vec![renamed(window)],
-                        SENT,
-                        "700",
-                    ),
-                    (
-                        "height",
-                        UNTOUCHED,
-                        |window, _| vec![resized(window, 600, 500)],
-                        SENT,
-                        "700",
-                    ),
-                    (
-                        "width",
-                        UNTOUCHED,
-                        |window, _| vec![resized(window, 500, 800)],
-                        GIVEN_UP,
-                        "500",
-                    ),
-                    (
-                        "both",
-                        UNTOUCHED,
-                        |window, _| vec![resized(window, 500, 500)],
-                        GIVEN_UP,
-                        "500",
-                    ),
-                    (
-                        "the step",
-                        STEPPED,
-                        |window, _| vec![resized(window, 601, 800)],
-                        SENT,
-                        "700",
-                    ),
-                    (
-                        "its answer",
-                        STEPPED,
-                        |window, id| vec![resized(window, 601, 800), is_done(id)],
-                        SENT,
-                        "700",
-                    ),
-                    (
-                        "height after it",
-                        STEPPED,
-                        |window, id| answered_and_resized(window, id, 601, 500),
-                        SENT,
-                        "700",
-                    ),
-                    (
-                        "width after it",
-                        STEPPED,
-                        |window, id| answered_and_resized(window, id, 500, 800),
-                        GIVEN_UP,
-                        "500",
-                    ),
-                    (
-                        "its refusal",
-                        STEPPED,
-                        |_, id| vec![is_refused(id)],
-                        GIVEN_UP,
-                        "600",
-                    ),
+                let cases: [(&str, bool, Arrives); 9] = [
+                    ("a title", UNTOUCHED, |window, _| vec![renamed(window)]),
+                    ("height", UNTOUCHED, |window, _| {
+                        vec![resized(window, 600, 500)]
+                    }),
+                    ("width", UNTOUCHED, |window, _| {
+                        vec![resized(window, 500, 800)]
+                    }),
+                    ("both", UNTOUCHED, |window, _| {
+                        vec![resized(window, 500, 500)]
+                    }),
+                    ("the step", STEPPED, |window, _| {
+                        vec![resized(window, 601, 800)]
+                    }),
+                    ("its answer", STEPPED, |window, id| {
+                        vec![resized(window, 601, 800), is_done(id)]
+                    }),
+                    ("height after it", STEPPED, |window, id| {
+                        answered_and_resized(window, id, 601, 500)
+                    }),
+                    ("width after it", STEPPED, |window, id| {
+                        answered_and_resized(window, id, 500, 800)
+                    }),
+                    ("its refusal", STEPPED, |_, id| vec![is_refused(id)]),
                 ];
-                for (case, has_stepped, arrives, expected, shown) in cases {
-                    let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                    window.focus(WIDTH.0);
-                    window.draw();
-                    if has_stepped {
-                        window.press_key(Key::ArrowUp);
+                for (way, leave) in WAYS_TO_LEAVE_WITHOUT_A_FRAME {
+                    for (case, has_stepped, arrives) in cases {
+                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                        window.focus(WIDTH.0);
+                        window.draw();
+                        if has_stepped {
+                            window.press_key(Key::ArrowUp);
+                        }
+                        let own = number_of_the_newest_request(&window);
+                        write_over(&mut window, WIDTH);
+                        let sent = window.sent_while(|window| {
+                            leave(window);
+                            let events = arrives(window, own);
+                            window.receive(events);
+                            window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                            window.wait(1.0);
+                        });
+                        assert_eq!(in_words(&sent), "w700", "{way}, {case}");
+                        assert_eq!(shown_width(&window), "700", "{way}, {case}");
                     }
-                    let own = number_of_the_newest_request(&window);
-                    write_over(&mut window, WIDTH);
-                    let sent = window.sent_while(|window| {
-                        leave_without_a_frame(window);
-                        let events = arrives(window, own);
-                        window.receive(events);
-                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
-                        window.wait(1.0);
-                    });
-                    assert_eq!(in_words(&sent), expected, "{case}");
-                    assert_eq!(shown_width(&window), shown, "{case}");
                 }
             }
 
@@ -9237,8 +9206,20 @@ mod tests {
                 heard.iter().map(&mut event).collect()
             }
 
+            fn accepted(window: &Window, id: u64, viewport: Viewport) -> LinkEvent {
+                let mut session = window.screen.state.view.clone().unwrap();
+                session.revision += 1;
+                session.viewport = viewport;
+                let result = Ok(Reply::Session(Box::new(session)));
+                LinkEvent::Reply { id, result }
+            }
+
+            fn the_other(label: &str) -> &'static str {
+                if label == WIDTH.0 { HEIGHT.0 } else { WIDTH.0 }
+            }
+
             #[test]
-            fn a_side_left_before_a_frame_gives_way_to_another_window_whatever_is_heard_after_it() {
+            fn a_side_that_was_left_is_sent_once_and_stays_whatever_is_heard_after_it() {
                 use Heard::{Answer, Freeze, Preset, Size, Title};
 
                 struct Case {
@@ -9246,51 +9227,52 @@ mod tests {
                     while_typed: &'static [Heard],
                     steps_the_other_side: bool,
                     once_left: &'static [Heard],
-                    shown_once_given_up: Option<(u32, u32)>,
                 }
-                let case = |steps_of_the_typed_side, steps_the_other_side, once_left, shown| Case {
+                let case = |steps_of_the_typed_side, steps_the_other_side, once_left| Case {
                     steps_of_the_typed_side,
                     while_typed: &[],
                     steps_the_other_side,
                     once_left,
-                    shown_once_given_up: shown,
                 };
                 let cases = [
-                    case(0, false, &[Size(1, 0), Size(0, 0)], Some((0, 0))),
-                    case(0, false, &[Size(1, 0), Size(2, 0)], Some((2, 0))),
-                    case(0, false, &[Size(1, 0), Size(0, 0), Title], Some((0, 0))),
-                    case(0, false, &[Size(0, 1), Size(0, 0)], None),
-                    case(0, false, &[Preset, Size(0, 0)], Some((0, 0))),
-                    case(0, false, &[Freeze, Size(0, 0)], Some((0, 0))),
-                    case(0, true, &[Size(5, 0)], Some((5, 1))),
-                    case(0, true, &[Answer(1, 0, 1)], None),
-                    case(0, true, &[Answer(1, 5, 1)], Some((5, 1))),
-                    case(0, true, &[Answer(1, 0, 1), Size(5, 1)], Some((5, 1))),
-                    case(0, true, &[Answer(1, 0, 1), Size(0, 9)], None),
+                    case(0, false, &[Size(1, 0), Size(0, 0)]),
+                    case(0, false, &[Size(1, 0), Size(2, 0)]),
+                    case(0, false, &[Size(1, 0), Size(0, 0), Title]),
+                    case(0, false, &[Size(0, 1), Size(0, 0)]),
+                    case(0, false, &[Preset, Size(0, 0)]),
+                    case(0, false, &[Freeze, Size(0, 0)]),
+                    case(0, true, &[Size(5, 0)]),
+                    case(0, true, &[Answer(1, 0, 1)]),
+                    case(0, true, &[Answer(1, 5, 1)]),
+                    case(0, true, &[Answer(1, 0, 1), Size(5, 1)]),
+                    case(0, true, &[Answer(1, 0, 1), Size(0, 9)]),
                     Case {
                         while_typed: &[Size(300, 0)],
-                        ..case(0, true, &[Answer(1, 300, 1), Size(0, 1)], Some((0, 1)))
+                        ..case(0, true, &[Answer(1, 300, 1), Size(0, 1)])
                     },
                     Case {
                         while_typed: &[Size(300, 0)],
-                        ..case(0, true, &[Answer(1, 0, 1)], Some((0, 1)))
+                        ..case(0, true, &[Answer(1, 0, 1)])
                     },
-                    case(1, false, &[Answer(1, 1, 0)], None),
-                    case(1, false, &[Answer(1, 0, 0)], Some((0, 0))),
-                    case(1, false, &[Answer(1, 1, 0), Size(0, 0)], Some((0, 0))),
-                    case(1, false, &[Size(5, 0), Answer(1, 1, 0)], None),
-                    case(1, false, &[Size(5, 0), Answer(1, 5, 0)], Some((5, 0))),
-                    case(1, false, &[Size(5, 0)], None),
-                    case(2, false, &[Answer(1, 1, 0), Answer(2, 2, 0)], None),
-                    case(2, false, &[Answer(1, 1, 0), Answer(2, 1, 0)], Some((1, 0))),
-                    case(1, true, &[Answer(1, 1, 0), Answer(2, 1, 1)], None),
-                    case(1, true, &[Answer(1, 1, 0), Size(5, 0)], Some((5, 1))),
+                    case(1, false, &[Answer(1, 1, 0)]),
+                    case(1, false, &[Answer(1, 0, 0)]),
+                    case(1, false, &[Answer(1, 1, 0), Size(0, 0)]),
+                    case(1, false, &[Size(5, 0), Answer(1, 1, 0)]),
+                    case(1, false, &[Size(5, 0), Answer(1, 5, 0)]),
+                    case(1, false, &[Size(5, 0)]),
+                    case(2, false, &[Answer(1, 1, 0), Answer(2, 2, 0)]),
+                    case(2, false, &[Answer(1, 1, 0), Answer(2, 1, 0)]),
+                    case(1, true, &[Answer(1, 1, 0), Answer(2, 1, 1)]),
+                    case(1, true, &[Answer(1, 1, 0), Size(5, 0)]),
                 ];
                 let mut text = TextStore::new(Default::default());
                 for (label, typed) in [WIDTH, HEIGHT] {
                     for (at, case) in cases.iter().enumerate() {
-                        for in_one_poll in [true, false] {
-                            let name = format!("{label}, {at}, {:?}", case.once_left);
+                        for ((way, leave), in_one_poll) in WAYS_TO_LEAVE_WITHOUT_A_FRAME
+                            .into_iter()
+                            .flat_map(|way| [(way, true), (way, false)])
+                        {
+                            let name = format!("{label} by {way}, {at}, {:?}", case.once_left);
                             let session = of_a_custom_size();
                             let mut window = Window::connected_with(text, ONE_PANE, session);
                             window.focus(label);
@@ -9302,15 +9284,15 @@ mod tests {
                             let heard = events_of(&window, label, case.while_typed);
                             window.receive(heard);
                             if case.steps_the_other_side {
-                                let other = if label == WIDTH.0 { HEIGHT.0 } else { WIDTH.0 };
-                                let other = access_id(named(&window, other));
+                                let other = access_id(named(&window, the_other(label)));
                                 window.act_by_assistive_technology(
                                     accesskit::Action::Increment,
                                     other,
                                 );
                             }
+                            let written: u32 = typed.parse().unwrap();
                             let sent = window.sent_while(|window| {
-                                leave_without_a_frame(window);
+                                leave(window);
                                 let heard = events_of(window, label, case.once_left);
                                 if in_one_poll {
                                     window.receive(heard);
@@ -9325,19 +9307,187 @@ mod tests {
                                 window.resize_to(TWO_PANES);
                                 window.wait(1.0);
                             });
-                            let written: u32 = typed.parse().unwrap();
-                            match case.shown_once_given_up {
-                                Some(shown) => {
-                                    let shown = sized(label, shown);
-                                    assert_eq!(sent, [], "{name}");
-                                    let sides = [shown.width, shown.height];
-                                    assert_eq!(sides_shown(&window), sides, "{name}");
-                                }
-                                None => {
-                                    assert_eq!(sent, [side(label, written)], "{name}");
-                                    assert!(sides_shown(&window).contains(&written), "{name}");
-                                }
+                            assert_eq!(sent, [side(label, written)], "{name}");
+
+                            let newest = number_of_the_newest_request(&window);
+                            let last = window.screen.state.view.as_ref().unwrap().viewport;
+                            let merged = with_the_side(last, label, written);
+                            let sent = window.sent_while(|window| {
+                                window.receive(vec![accepted(window, newest, merged)]);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            let sides = [merged.width, merged.height];
+                            assert_eq!(sides_shown(&window), sides, "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            fn with_the_side(viewport: Viewport, label: &str, length: u32) -> Viewport {
+                let (width, height) = if label == WIDTH.0 {
+                    (length, viewport.height)
+                } else {
+                    (viewport.width, length)
+                };
+                Viewport::custom(width, height).unwrap()
+            }
+
+            fn step_both_sides_up_from(window: &mut Window, label: &str) {
+                for label in [label, the_other(label)] {
+                    let arrow = upper_arrow(window, label);
+                    window.click(arrow);
+                }
+            }
+
+            #[test]
+            fn a_refusal_of_an_older_request_takes_no_side_back_whenever_it_arrives() {
+                #[derive(Clone, Copy, Debug, PartialEq)]
+                enum Refused {
+                    WhileTyped,
+                    OnceLeft,
+                    AfterTheFrame,
+                }
+                use Refused::{AfterTheFrame, OnceLeft, WhileTyped};
+
+                for (label, typed) in [WIDTH, HEIGHT] {
+                    for refused in [WhileTyped, OnceLeft, AfterTheFrame] {
+                        let name = format!("{label}, {refused:?}");
+                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                        step_both_sides_up_from(&mut window, label);
+                        assert_eq!(number_of_the_newest_request(&window), 2);
+                        write_over(&mut window, (label, typed));
+                        let sent = window.sent_while(|window| {
+                            if refused == WhileTyped {
+                                window.receive(vec![is_refused(1)]);
                             }
+                            leave_without_a_frame(window);
+                            if refused == OnceLeft {
+                                window.receive(vec![is_refused(1)]);
+                            }
+                            window.draw();
+                            if refused == AfterTheFrame {
+                                window.receive(vec![is_refused(1)]);
+                            }
+                            window.wait(1.0);
+                        });
+                        let written: u32 = typed.parse().unwrap();
+                        assert_eq!(sent, [side(label, written)], "{name}");
+
+                        let both_stepped = Viewport::custom(601, 801).unwrap();
+                        let merged = with_the_side(both_stepped, label, written);
+                        for (id, viewport) in [(2, both_stepped), (3, merged)] {
+                            let sent = window.sent_while(|window| {
+                                window.receive(vec![accepted(window, id, viewport)]);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}, {id}");
+                            let sides = [merged.width, merged.height];
+                            assert_eq!(sides_shown(&window), sides, "{name}, {id}");
+                        }
+                    }
+                }
+            }
+
+            fn go_to_the_other_pane_by_keys_without_a_frame(window: &mut Window) {
+                let modifiers = Modifiers {
+                    shift: true,
+                    ..Modifiers::on_apple()
+                };
+                while window.screen.tree.focused() != Some(window.screen.pane_switch) {
+                    let key = Key::Tab;
+                    window.take_without_a_frame(&Event::KeyDown { key, modifiers });
+                }
+                for by in [Key::ArrowRight, Key::Space] {
+                    window.take_without_a_frame(&key(by));
+                }
+                assert_eq!(window.screen.pane, Pane::Side);
+            }
+
+            #[test]
+            fn a_side_is_asked_for_as_soon_as_the_event_that_leaves_it_returns() {
+                let ways: [(&str, Act); 5] = [
+                    ("Tab", |window| {
+                        window.take_without_a_frame(&key(Key::Tab));
+                    }),
+                    ("⌘L", leave_without_a_frame),
+                    ("Return", |window| {
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                    ("a press elsewhere", |window| {
+                        let pos = centre(window, named(window, "アドレス"));
+                        let button = PRIMARY;
+                        window.take_without_a_frame(&Event::PointerDown { pos, button });
+                    }),
+                    (
+                        "the other pane by keys",
+                        go_to_the_other_pane_by_keys_without_a_frame,
+                    ),
+                ];
+                type Arrives = fn(&Window, &str) -> LinkEvent;
+                let news_after_it: [(&str, Arrives); 9] = [
+                    ("a view with that side", |window, label| {
+                        news(window, |session| {
+                            session.viewport = with_the_side(session.viewport, label, 500);
+                        })
+                    }),
+                    ("a view with the other side", |window, label| {
+                        news(window, |session| {
+                            session.viewport =
+                                with_the_side(session.viewport, the_other(label), 500);
+                        })
+                    }),
+                    ("a view with a preset", |window, _| {
+                        news(window, |session| session.viewport = Viewport::TABLET)
+                    }),
+                    ("a view with a freeze", |window, _| {
+                        news(window, |session| session.frozen = Some(frozen(1)))
+                    }),
+                    ("the older answer", |window, _| {
+                        accepted(window, 1, Viewport::custom(601, 800).unwrap())
+                    }),
+                    ("the older refusal", |_, _| is_refused(1)),
+                    ("the newer answer", |window, _| {
+                        accepted(window, 2, Viewport::custom(601, 801).unwrap())
+                    }),
+                    ("the newer refusal", |_, _| is_refused(2)),
+                    ("the answer after another window", |window, label| {
+                        let stepped = Viewport::custom(601, 801).unwrap();
+                        accepted(window, 2, with_the_side(stepped, label, 500))
+                    }),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (label, typed) in [WIDTH, HEIGHT] {
+                    for (way, leave) in ways {
+                        for (heard, arrives) in news_after_it {
+                            let name = format!("{label} by {way}, then {heard}");
+                            let session = of_a_custom_size();
+                            let mut window = Window::connected_with(text, ONE_PANE, session);
+                            step_both_sides_up_from(&mut window, label);
+                            write_over(&mut window, (label, typed));
+                            let sent = window.sent_while(leave);
+                            let written: u32 = typed.parse().unwrap();
+                            assert_eq!(sent, [side(label, written)], "{name}");
+
+                            let sent = window.sent_while(|window| {
+                                let event = arrives(window, label);
+                                window.receive(vec![event]);
+                                window.press_key(Key::F5);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            let both_stepped = Viewport::custom(601, 801).unwrap();
+                            let merged = with_the_side(both_stepped, label, written);
+                            let sent = window.sent_while(|window| {
+                                let ended = news(window, |session| session.frozen = None);
+                                window.receive(vec![ended]);
+                                window.receive(vec![accepted(window, 3, merged)]);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            let sides = [merged.width, merged.height];
+                            assert_eq!(sides_shown(&window), sides, "{name}");
                             text = window.text;
                         }
                     }
@@ -9464,14 +9614,7 @@ mod tests {
 
                 struct Unanswered {
                     id: Option<u64>,
-                    names: [bool; 2],
                     viewport: Viewport,
-                }
-
-                impl Unanswered {
-                    fn is_of_the_window_and_names(&self, at: usize) -> bool {
-                        self.id.is_some() && self.names[at]
-                    }
                 }
 
                 struct Host {
@@ -9482,38 +9625,19 @@ mod tests {
 
                 impl Host {
                     fn take(&mut self, id: Option<u64>, request: &Request) {
-                        let (viewport, names) = match *request {
-                            Request::SetViewport { viewport } => (viewport, [false; 2]),
+                        let viewport = match *request {
+                            Request::SetViewport { viewport } => viewport,
                             Request::Resize { width, height } => {
                                 let merged = Viewport::custom(
                                     width.unwrap_or(self.asked.width),
                                     height.unwrap_or(self.asked.height),
                                 );
-                                (merged.unwrap(), [width.is_some(), height.is_some()])
+                                merged.unwrap()
                             }
                             _ => return,
                         };
                         self.asked = viewport;
-                        self.unanswered.push_back(Unanswered {
-                            id,
-                            names,
-                            viewport,
-                        });
-                    }
-
-                    fn sets_the_side_for_another_window(
-                        &self,
-                        at: usize,
-                        shown: Viewport,
-                        answers: usize,
-                    ) -> bool {
-                        let mut shown = of_both(shown)[at];
-                        (0..answers).any(|answer| {
-                            let now = of_both(self.unanswered[answer].viewport)[at];
-                            let is_new = std::mem::replace(&mut shown, now) != now;
-                            let mut unheard = self.unanswered.iter().skip(answer);
-                            is_new && !unheard.any(|asked| asked.is_of_the_window_and_names(at))
-                        })
+                        self.unanswered.push_back(Unanswered { id, viewport });
                     }
                 }
 
@@ -9534,10 +9658,6 @@ mod tests {
                                 unanswered: VecDeque::new(),
                             },
                         }
-                    }
-
-                    fn session(&self) -> Viewport {
-                        self.window.screen.state.view.as_ref().unwrap().viewport
                     }
 
                     fn field(&self, at: usize) -> &NumberInput {
@@ -9610,23 +9730,6 @@ mod tests {
                         })
                     }
 
-                    fn sent_once_these_are_heard(&self, answers: usize) -> Vec<Request> {
-                        let answers = answers.min(self.host.unanswered.len());
-                        let mut heard = self.host.unanswered.iter().take(answers);
-                        if heard.any(|answer| !answer.viewport.custom) {
-                            return Vec::new();
-                        }
-                        let session = self.session();
-                        let is_set = |at: &usize| {
-                            let host = &self.host;
-                            host.sets_the_side_for_another_window(*at, session, answers)
-                        };
-                        let left = BOTH.into_iter().filter(|at| !self.has_the_focus(*at));
-                        left.filter(|at| !is_set(at))
-                            .filter_map(|at| self.typed(at))
-                            .collect()
-                    }
-
                     fn expected(&self, step: Step) -> Vec<Request> {
                         let back = Request::History {
                             step: HistoryStep::Back,
@@ -9661,27 +9764,18 @@ mod tests {
                                 sent.retain(|left| Some(left) != self.typed(at).as_ref());
                                 and(sent, self.stepped(at))
                             }
-                            Step::LeaveByKeys { is_drawn: true }
+                            Step::LeaveByKeys { .. }
                             | Step::LeaveByTechnology { is_drawn: true } => self.left_now(),
-                            Step::LeaveByKeys { is_drawn: false }
-                            | Step::Frame
+                            Step::Frame
                             | Step::AnotherWindowSets(..)
                             | Step::AnotherWindowGoesThereAndBack(_)
                             | Step::AnotherWindowChooses(_)
-                            | Step::GetAnotherTitle => self.left_before(),
+                            | Step::GetAnotherTitle
+                            | Step::AnswerInOnePoll(_)
+                            | Step::RefuseOne => self.left_before(),
                             Step::Choose(segment, _) => and(self.left_now(), self.chosen(segment)),
                             Step::Reload => and(self.left_before(), Some(reload)),
                             Step::GoBackByTechnology => and(self.left_now(), Some(back)),
-                            Step::AnswerInOnePoll(answers) => {
-                                self.sent_once_these_are_heard(answers)
-                            }
-                            Step::RefuseOne => {
-                                if self.can_refuse() {
-                                    Vec::new()
-                                } else {
-                                    self.left_before()
-                                }
-                            }
                             _ => Vec::new(),
                         }
                     }

@@ -81,17 +81,10 @@ fn resize(width: Option<u32>, height: Option<u32>) -> Action {
     Action::Request(Request::Resize { width, height })
 }
 
-struct LengthRequest {
-    id: u64,
-    length: u32,
-    is_answered: bool,
-}
-
 struct Side {
     field: WidgetId,
     of: fn(Viewport) -> u32,
     follows_once_left: bool,
-    newest_request: Option<LengthRequest>,
 }
 
 impl Side {
@@ -127,14 +120,6 @@ impl Side {
     fn has_to_follow(&self, tree: &UiTree) -> bool {
         self.follows_once_left && !self.is_edited(tree)
     }
-
-    fn is_set_by_another_window(&mut self, last_seen: Viewport, viewport: Viewport) -> bool {
-        let now = (self.of)(viewport);
-        match self.newest_request.take_if(|request| request.is_answered) {
-            Some(request) => request.length != now,
-            None => self.newest_request.is_none() && (self.of)(last_seen) != now,
-        }
-    }
 }
 
 pub(crate) struct Toolbar {
@@ -149,31 +134,13 @@ pub(crate) struct Toolbar {
     height: Side,
     shown_url: String,
     edited: bool,
-    last_seen: Option<Viewport>,
     resized: Asked,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Toolbar {
-    pub(super) fn requested(&mut self, id: u64, lengths: [Option<u32>; 2]) {
-        for (side, length) in [&mut self.width, &mut self.height].into_iter().zip(lengths) {
-            if let Some(length) = length {
-                side.newest_request = Some(LengthRequest {
-                    id,
-                    length,
-                    is_answered: false,
-                });
-            }
-        }
-    }
-
-    pub(super) fn answered(&mut self, id: u64) {
-        for side in [&mut self.width, &mut self.height] {
-            let request = side.newest_request.as_mut();
-            if let Some(request) = request.filter(|request| request.id == id) {
-                request.is_answered = true;
-            }
-        }
+    pub(super) fn has_left_a_side(&self, tree: &UiTree) -> bool {
+        self.width.is_left(tree) || self.height.is_left(tree)
     }
 
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
@@ -202,10 +169,7 @@ impl Toolbar {
         let is_refused = answered && matches!(state.resized, Asked::Refused(_));
         let at_once = is_refused || preset.is_some() || !is_live(state);
         let is_open = matches!(state.resized, Asked::Open(_));
-        let last_seen = self.last_seen.replace(viewport).unwrap_or(viewport);
         for side in [&mut self.width, &mut self.height] {
-            let is_overtaken = side.is_set_by_another_window(last_seen, viewport);
-            let at_once = at_once || (is_overtaken && side.is_left(tree));
             let differs = !side.shows(tree, viewport);
             let is_edited = side.is_edited(tree);
             if differs && (at_once || !(is_open || is_edited)) {
@@ -416,7 +380,6 @@ impl Panel for Toolbar {
                 field,
                 of,
                 follows_once_left: false,
-                newest_request: None,
             }
         };
         let width = side(tree, 3840.0, "幅", |viewport| viewport.width);
@@ -440,7 +403,6 @@ impl Panel for Toolbar {
             height,
             shown_url: String::new(),
             edited: false,
-            last_seen: None,
             resized: Asked::Never,
             wake: state.wake.clone(),
         }
@@ -468,10 +430,8 @@ impl Panel for Toolbar {
             self.follow_url(tree, &view.url);
             self.follow_viewport(tree, view.viewport, state);
         } else {
-            for side in [&mut self.width, &mut self.height] {
-                side.newest_request = None;
-                side.drop_what_is_typed(tree);
-            }
+            self.width.drop_what_is_typed(tree);
+            self.height.drop_what_is_typed(tree);
         }
     }
 
@@ -600,25 +560,21 @@ mod tests {
 
         fn ask(&mut self, actions: &[Action]) {
             for action in actions {
-                let lengths = match *action {
-                    Action::Request(Request::Resize { width, height }) => [width, height],
-                    Action::Request(Request::SetViewport { .. }) => [None, None],
-                    _ => continue,
-                };
-                self.requests += 1;
-                self.state.resized = Asked::Open(self.requests);
-                self.toolbar.requested(self.requests, lengths);
+                if let Action::Request(Request::SetViewport { .. } | Request::Resize { .. }) =
+                    action
+                {
+                    self.requests += 1;
+                    self.state.resized = Asked::Open(self.requests);
+                }
             }
         }
 
         fn answer(&mut self, viewport: Viewport) {
-            self.toolbar.answered(self.requests);
             self.state.resized = Asked::Done(self.requests);
             self.change(|view| view.viewport = viewport);
         }
 
         fn refuse(&mut self) {
-            self.toolbar.answered(self.requests);
             self.state.resized = Asked::Refused(self.requests);
             self.sync();
             self.settle();
@@ -1199,7 +1155,6 @@ mod tests {
                     (revision, viewport)
                 }
                 Some(Delivery::Answer(id, revision, viewport)) => {
-                    bench.toolbar.answered(id);
                     if bench.state.resized == Asked::Open(id) {
                         bench.state.resized = Asked::Done(id);
                     }

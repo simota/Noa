@@ -840,6 +840,8 @@ impl WebPreview {
         loop {
             let held_back = self.messages_held_back(text);
             if held_back.is_empty() {
+                let toolbar = &mut self.panels.toolbar;
+                toolbar.end_the_typing_in_a_side_that_was_left(&self.tree);
                 return;
             }
             for message in held_back {

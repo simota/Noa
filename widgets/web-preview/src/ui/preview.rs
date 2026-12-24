@@ -385,6 +385,7 @@ impl Pointer {
             is_covered: self.is_covered,
             goes_out_of_sight: self.goes_out_of_sight,
             down,
+            told: std::mem::take(&mut self.told),
             ..Self::default()
         };
     }
@@ -1026,7 +1027,9 @@ impl Display {
         let had_a_picture = self.picture.take().is_some();
         if had_a_picture {
             self.leave();
-            self.pointer.borrow_mut().goes_out_of_sight = true;
+            let mut pointer = self.pointer.borrow_mut();
+            pointer.goes_out_of_sight = true;
+            pointer.told.clear();
         }
         had_a_picture
     }
@@ -1528,6 +1531,12 @@ impl Preview {
             Told::Picked(marking) => self.pick(&marking, tree, state),
             Told::Dragged | Told::Over(_) => Vec::new(),
         }
+    }
+
+    fn has_something_to_send(&self) -> bool {
+        let pointer = self.display.pointer.borrow();
+        let has_to_ask = pointer.is_over_another_point && self.display.draft.is_none();
+        has_to_ask || !pointer.told.is_empty()
     }
 
     fn hear(&mut self, news: AreaNews, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -2117,16 +2126,19 @@ impl Panel for Preview {
         action.into_iter().collect()
     }
 
-    fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+    fn woken(&mut self, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         self.display.look(state);
+        let mut actions = self.hear(AreaNews::Told, tree, state);
         if self.display.page == Page::Gone {
-            return self.drop_undecoded(state).into_iter().collect();
+            actions.extend(self.drop_undecoded(state));
+            return actions;
         }
         let decoded = self.decoder.as_ref().and_then(Decoder::take);
         let taken = decoded.and_then(|decoded| self.receive(decoded));
         self.show(state);
-        let taken = taken.map(Action::FrameTaken).into_iter();
-        taken.chain(self.ask_again_about_the_pick(state)).collect()
+        actions.extend(taken.map(Action::FrameTaken));
+        actions.extend(self.ask_again_about_the_pick(state));
+        actions
     }
 
     fn frame(&mut self, meta: FrameMeta, bytes: Vec<u8>) {
@@ -2159,8 +2171,7 @@ impl Panel for Preview {
         if (self.marks.hover, self.marks.drag) != outlined {
             self.draw_the_marks();
         }
-        let is_over_another_point = self.display.pointer.borrow().is_over_another_point;
-        if is_over_another_point && self.display.draft.is_none() {
+        if self.has_something_to_send() {
             (self.wake)();
         }
         self.surface.place(page.filter(|_| !is_covered));
@@ -2627,11 +2638,17 @@ mod tests {
         }
 
         fn settle(&mut self) {
+            assert_eq!(self.settled(), []);
+        }
+
+        fn settled(&mut self) -> Vec<Action> {
+            let mut actions = Vec::new();
             self.place();
             while self.is_called.swap(false, Ordering::Relaxed) {
-                assert_eq!(self.woken(), []);
+                actions.extend(self.woken());
                 self.place();
             }
+            actions
         }
 
         fn place(&mut self) {
@@ -2706,7 +2723,9 @@ mod tests {
                     .sync(&mut self.tree, &mut self.text, &self.state);
                 actions.extend(next);
             }
-            self.settle();
+            let sent_once_placed = self.settled();
+            assert_eq!(inputs(&sent_once_placed).len(), sent_once_placed.len());
+            actions.extend(sent_once_placed);
             actions
         }
 
@@ -6300,6 +6319,22 @@ mod tests {
                 self.peer.requests.borrow()[earlier..].to_vec()
             }
 
+            fn show_at_the_scale_of(&mut self, meta: &FrameMeta) {
+                let shown = Ok((meta.clone(), picture()));
+                self.screen.panels.preview.receive(shown);
+                self.receive(Vec::new());
+            }
+
+            fn hide_the_page_and_stay_asleep(&mut self) {
+                self.screen.tree.set_focus(Some(self.screen.pane_switch));
+                self.press_key(Key::ArrowRight);
+                let (key, modifiers) = (Key::Space, Modifiers::on_apple());
+                let press = Event::KeyDown { key, modifiers };
+                self.screen.dispatch(press, &mut self.text);
+                self.screen.prepare(self.size, &mut self.text);
+                assert!(self.map().is_none());
+            }
+
             fn cover(&mut self, corner: Point, options: OverlayOptions) -> WidgetId {
                 let cover = Container::column().width(60.0).height(60.0);
                 let tree = &mut self.screen.tree;
@@ -6943,6 +6978,132 @@ mod tests {
             });
             assert_eq!(sent, [Request::Freeze]);
         }
+
+        fn pressed_and_released(sent: &[Request]) -> [Vec<MouseButton>; 2] {
+            let (mut pressed, mut released) = (Vec::new(), Vec::new());
+            for request in sent {
+                let Request::Input { event } = request else {
+                    panic!("{sent:?}");
+                };
+                match *event {
+                    InputEvent::Press { button, .. } => pressed.push(button),
+                    InputEvent::Release {
+                        x, y, button, mods, ..
+                    } => {
+                        near((x, y), (150.0, 60.0));
+                        assert_eq!(mods, NO_MODS);
+                        released.push(button);
+                    }
+                    _ => panic!("{sent:?}"),
+                }
+            }
+            [pressed, released]
+        }
+
+        #[test]
+        fn a_button_held_on_a_page_that_goes_away_is_released_without_another_event() {
+            for is_narrowed in [false, true] {
+                for held in [&[PRIMARY][..], &[SECONDARY], &[MIDDLE, PRIMARY]] {
+                    let mut window = Window::browsing(ONE_PANE);
+                    if is_narrowed {
+                        window.switch_by_keys(Pane::Side);
+                        window.resize_to(TWO_PANES);
+                    }
+                    let pointer = window.at(150.0, 60.0);
+                    let sent = window.sent_while(|window| {
+                        for button in held {
+                            window.hold(*button, pointer);
+                        }
+                        if is_narrowed {
+                            window.resize_to(ONE_PANE);
+                        } else {
+                            window.switch_by_keys(Pane::Side);
+                        }
+                    });
+                    assert!(window.map().is_none());
+                    let buttons: Vec<MouseButton> =
+                        held.iter().map(|button| mouse_button(*button)).collect();
+                    assert_eq!(pressed_and_released(&sent), [buttons.clone(), buttons]);
+
+                    let sent = window.sent_while(|window| {
+                        window.show_at_the_scale_of(&wide(2, None));
+                        for button in held {
+                            window.let_go(*button, pointer);
+                        }
+                        window.switch_by_keys(Pane::Page);
+                        window.wait(A_MOMENT);
+                    });
+                    assert_eq!(sent, []);
+                }
+            }
+        }
+
+        #[test]
+        fn a_release_is_sent_even_if_its_period_ends_before_the_window_wakes_up() {
+            let at_another_scale: fn(&mut Window) =
+                |window| window.show_at_the_scale_of(&wide(2, None));
+            let frozen_by_another_window: fn(&mut Window) = |window| {
+                let session = SessionView {
+                    revision: 2,
+                    frozen: Some(frozen(1)),
+                    ..view()
+                };
+                let picture = encode_png(&picture()).unwrap();
+                window.receive(vec![
+                    LinkEvent::Session(Box::new(session)),
+                    LinkEvent::Frame(meta(2, Some(1)), picture),
+                ]);
+            };
+            for end in [at_another_scale, frozen_by_another_window] {
+                let mut window = Window::browsing(ONE_PANE);
+                let pointer = window.at(150.0, 60.0);
+                let sent = window.sent_while(|window| {
+                    window.hold(PRIMARY, pointer);
+                    window.hide_the_page_and_stay_asleep();
+                    end(window);
+                    window.let_go(PRIMARY, pointer);
+                    window.switch_by_keys(Pane::Page);
+                    window.wait(A_MOMENT);
+                });
+                let left = vec![MouseButton::Left];
+                assert_eq!(pressed_and_released(&sent), [left.clone(), left]);
+            }
+        }
+
+        #[test]
+        fn a_release_is_not_sent_to_a_page_that_is_gone_or_to_the_next_one() {
+            let crashed = || {
+                let reason = "終了しました".into();
+                LinkEvent::Session(Box::new(SessionView {
+                    revision: 2,
+                    phase: Phase::Crashed { reason },
+                    ..view()
+                }))
+            };
+            let lost = || LinkEvent::Lost {
+                reason: "切れました".into(),
+            };
+            for end in [crashed(), lost()] {
+                let mut window = Window::browsing(ONE_PANE);
+                let pointer = window.at(150.0, 60.0);
+                window.hold(PRIMARY, pointer);
+                let sent = window.sent_while(|window| {
+                    window.hide_the_page_and_stay_asleep();
+                    window.receive(vec![end]);
+                    let again = SessionView {
+                        revision: 3,
+                        ..view()
+                    };
+                    let again = LinkEvent::Session(Box::new(again));
+                    window.receive(vec![LinkEvent::Connected, again]);
+                    window.show(None);
+                    window.let_go(PRIMARY, pointer);
+                    window.switch_by_keys(Pane::Page);
+                    window.wait(A_MOMENT);
+                });
+                assert_eq!(sent, []);
+            }
+        }
     }
 
     mod sequences {
@@ -7212,7 +7373,6 @@ mod tests {
             is_hidden: bool,
             is_covered: bool,
             is_hovered: bool,
-            not_yet_handled: Vec<Request>,
         }
 
         impl Model {
@@ -7230,7 +7390,6 @@ mod tests {
                     is_hidden: false,
                     is_covered: false,
                     is_hovered: false,
-                    not_yet_handled: Vec::new(),
                 }
             }
 
@@ -7606,14 +7765,7 @@ mod tests {
             }
 
             fn take(&mut self, step: Step, time: f64) -> Vec<Request> {
-                let mut sent = match step {
-                    Step::Hide
-                    | Step::Show
-                    | Step::CoverAPart
-                    | Step::Uncover
-                    | Step::Change(..) => Vec::new(),
-                    _ => std::mem::take(&mut self.not_yet_handled),
-                };
+                let mut sent = Vec::new();
                 let is_captured = self.is_captured();
                 let is_in_sight = self.is_in_sight();
                 let hits = |spot: Spot| is_in_sight && spot != Spot::Outside;
@@ -7653,7 +7805,7 @@ mod tests {
                     Step::Wait(_) => sent.extend(self.wait()),
                     Step::Hide | Step::SwitchToTheOtherPane => {
                         if is_captured {
-                            self.not_yet_handled = self.lose_the_capture();
+                            sent.extend(self.lose_the_capture());
                         }
                         self.log.push(Heard::HideOfTheArea);
                         self.is_hovered = false;
@@ -7668,7 +7820,6 @@ mod tests {
                     Step::Uncover => self.is_covered = false,
                     Step::SwitchBack => self.pane = Pane::Page,
                     Step::Change(change, next) => {
-                        self.not_yet_handled.clear();
                         self.is_hovered &= next != Scene::Gone;
                         let is_another_picture =
                             !matches!(change, Change::Browse | Change::Rescale);
@@ -7830,8 +7981,7 @@ mod tests {
                 Step::Hide | Step::Show => {
                     let area = bench.preview.area;
                     bench.tree.set_hidden(area, matches!(step, Step::Hide));
-                    bench.settle();
-                    Vec::new()
+                    bench.settled()
                 }
                 Step::CoverAPart => {
                     bench.uncover();

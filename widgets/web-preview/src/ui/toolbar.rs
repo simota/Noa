@@ -415,8 +415,8 @@ impl Panel for Toolbar {
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let actions = self.act_on(message, tree, state);
-        let is_a_request = |action: &Action| matches!(action, Action::Request(_));
-        if !actions.iter().any(is_a_request) {
+        let ends_the_period = |action: &Action| matches!(action, Action::SetMode(_));
+        if actions.iter().any(ends_the_period) {
             return actions;
         }
         let mut in_order = take_the_input_that_waits(tree);

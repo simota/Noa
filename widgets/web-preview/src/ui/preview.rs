@@ -205,24 +205,23 @@ fn typed(text: &str, held: Modifiers) -> InputEvent {
     InputEvent::Insert { text: text.into() }
 }
 
-fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Option<InputEvent> {
-    let mut sum = Point::default();
-    let mut newest = None;
-    for turn in turns {
-        if let Some(css) = map.to_css(turn.pos) {
-            sum = Point::new(sum.x + turn.delta.x, sum.y + turn.delta.y);
-            newest = Some((css, turn.mods));
-        }
-    }
-    let ((x, y), mods) = newest?;
+fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Vec<InputEvent> {
+    let on_the_page = |turn: &&WheelTurn| map.to_css(turn.pos).is_some();
+    let turns: Vec<&WheelTurn> = turns.iter().filter(on_the_page).collect();
     let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
-    Some(InputEvent::Wheel {
-        x,
-        y,
-        dx: scrolled(sum.x),
-        dy: scrolled(sum.y),
-        mods,
-    })
+    let under_the_same_modifiers = turns.chunk_by(|turn, next| turn.mods == next.mods);
+    let summed = under_the_same_modifiers.filter_map(|turns| {
+        let newest = turns.last()?;
+        let (x, y) = map.to_css(newest.pos)?;
+        Some(InputEvent::Wheel {
+            x,
+            y,
+            dx: scrolled(turns.iter().map(|turn| turn.delta.x).sum()),
+            dy: scrolled(turns.iter().map(|turn| turn.delta.y).sum()),
+            mods: newest.mods,
+        })
+    });
+    summed.collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -568,11 +567,14 @@ impl Pointer {
     fn flush(&mut self) -> Vec<Told> {
         let moved = self.moved.take().and_then(|(at, mods)| self.go(at, mods));
         let wheeled = std::mem::take(&mut self.wheeled);
-        let turned = self.map.and_then(|map| wheel_over_the_page(map, &wheeled));
-        if let Some(InputEvent::Wheel { x, y, .. }) = turned {
-            self.last_css = (x, y);
+        let turned = self
+            .map
+            .map_or_else(Vec::new, |map| wheel_over_the_page(map, &wheeled));
+        if let Some(InputEvent::Wheel { x, y, .. }) = turned.last() {
+            self.last_css = (*x, *y);
         }
-        moved.into_iter().chain(turned.map(Told::Page)).collect()
+        let turned = turned.into_iter().map(Told::Page);
+        moved.into_iter().chain(turned).collect()
     }
 
     fn left(&mut self) -> Vec<Told> {
@@ -7104,6 +7106,91 @@ mod tests {
                 assert_eq!(sent, []);
             }
         }
+
+        fn turns(sent: &[Request]) -> Vec<(f64, bool)> {
+            let turn = |request: &Request| match request {
+                Request::Input {
+                    event: InputEvent::Wheel { dy, mods, .. },
+                } => (*dy, mods.meta),
+                _ => panic!("{sent:?}"),
+            };
+            sent.iter().map(turn).collect()
+        }
+
+        #[test]
+        fn a_key_that_the_window_uses_without_a_request_sends_what_waits_first() {
+            let nowhere: fn(&mut Window) = |window| window.screen.tree.set_focus(None);
+            let on_the_address: fn(&mut Window) = |window| window.press_command('l');
+            for focus in [nowhere, on_the_address] {
+                for key in ['l', '['] {
+                    let mut window = Window::browsing(ONE_PANE);
+                    window.receive(vec![LinkEvent::Session(Box::new(SessionView {
+                        revision: 2,
+                        can_go_back: false,
+                        ..view()
+                    }))]);
+                    let pointer = window.at(150.0, 60.0);
+                    focus(&mut window);
+                    window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                    window.wait(A_MOMENT);
+                    let sent = window.sent_while(|window| {
+                        window.turn_the_wheel(pointer);
+                        window.send(Event::ModifiersChanged(COMMAND));
+                        window.press_command(key);
+                    });
+                    assert_eq!(turns(&sent), [(-20.0, false)], "⌘{key}");
+                    let sent = window.sent_while(|window| {
+                        window.turn_the_wheel(pointer);
+                        window.wait(A_MOMENT);
+                    });
+                    assert_eq!(turns(&sent), [(-20.0, true)], "⌘{key}");
+                }
+            }
+        }
+
+        #[test]
+        fn what_waits_goes_before_a_question_of_another_panel_that_is_entered_by_keys() {
+            let mut window = Window::browsing(TWO_PANES);
+            let pointer = window.at(150.0, 60.0);
+            let named = |window: &Window, label: &str| {
+                window.find(|tree, id| tree.accessible_label(id) == Some(label))
+            };
+            let views = named(&window, "デバッグの表示");
+            window.screen.tree.set_focus(Some(views));
+            for key in [Key::ArrowRight, Key::ArrowRight, Key::Space] {
+                window.press_key(key);
+            }
+            let selector = named(&window, "調べる要素の CSS セレクター");
+            window.screen.tree.set_focus(Some(selector));
+            window.send(Event::Text("#a".into()));
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                window.press_key(Key::Enter);
+            });
+            assert!(
+                matches!(sent[..], [Request::Input { .. }, Request::Inspect { .. }]),
+                "{sent:?}"
+            );
+        }
+
+        #[test]
+        fn turns_of_the_wheel_add_up_only_under_the_same_modifiers() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            let beside = Point::new(pointer.x, window.map().unwrap().rect().y - 2.0);
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                window.turn_the_wheel(pointer);
+                window.send(Event::ModifiersChanged(COMMAND));
+                window.turn_the_wheel(beside);
+                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                window.turn_the_wheel(pointer);
+                window.send(Event::ModifiersChanged(COMMAND));
+                window.turn_the_wheel(pointer);
+                window.wait(A_MOMENT);
+            });
+            assert_eq!(turns(&sent), [(-60.0, false), (-20.0, true)]);
+        }
     }
 
     mod sequences {
@@ -7237,6 +7324,8 @@ mod tests {
             Release(PointerButton, Spot),
             Move(Spot),
             Wheel(Spot),
+            HoldCommand,
+            LetGoOfCommand,
             Hide,
             Show,
             CoverAPart,
@@ -7255,7 +7344,7 @@ mod tests {
                 if model.gets_nothing_done_by_the_pointer() || dice.below(2) == 0 {
                     return vec![Step::thrown(dice, model)];
                 }
-                match dice.below(7) {
+                match dice.below(8) {
                     0..2 => {
                         let spot = dice.one_of(&IN_THE_AREA);
                         vec![Step::Press(PRIMARY, spot), Step::Release(PRIMARY, spot)]
@@ -7278,6 +7367,12 @@ mod tests {
                         Step::Uncover,
                         Step::Wait(0.1),
                     ],
+                    6 => vec![
+                        Step::Wheel(dice.one_of(&IN_THE_AREA)),
+                        Step::HoldCommand,
+                        Step::Wheel(dice.one_of(&IN_THE_AREA)),
+                        Step::LetGoOfCommand,
+                    ],
                     _ => vec![
                         Step::Move(dice.one_of(&ANYWHERE)),
                         Step::SwitchToTheOtherPane,
@@ -7291,7 +7386,7 @@ mod tests {
                 let (scene, is_hidden) = (model.scene, model.is_hidden);
                 let is_in_sight = model.is_in_sight();
                 let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
-                match dice.below(if is_waiting_for_a_picture { 37 } else { 29 }) {
+                match dice.below(if is_waiting_for_a_picture { 39 } else { 31 }) {
                     0..6 if is_in_sight => {
                         Step::Press(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
                     }
@@ -7309,6 +7404,8 @@ mod tests {
                     22..25 => Step::SwitchToTheOtherPane,
                     25..27 if model.is_covered => Step::Uncover,
                     25..27 => Step::CoverAPart,
+                    27..29 if model.mods.meta => Step::LetGoOfCommand,
+                    27..29 => Step::HoldCommand,
                     _ => {
                         let (change, next) = dice.one_of(scene.ways_on());
                         Step::Change(change, next)
@@ -7322,6 +7419,7 @@ mod tests {
             at: Point,
             clamped: (f64, f64),
             is_inside: bool,
+            mods: Mods,
         }
 
         #[derive(Clone, Debug)]
@@ -7373,6 +7471,7 @@ mod tests {
             is_hidden: bool,
             is_covered: bool,
             is_hovered: bool,
+            mods: Mods,
         }
 
         impl Model {
@@ -7390,6 +7489,7 @@ mod tests {
                     is_hidden: false,
                     is_covered: false,
                     is_hovered: false,
+                    mods: NO_MODS,
                 }
             }
 
@@ -7409,6 +7509,7 @@ mod tests {
                     at,
                     clamped: (share(x, width) * self.css.0, share(y, height) * self.css.1),
                     is_inside: (0.0..=width).contains(&x) && (0.0..=height).contains(&y),
+                    mods: self.mods,
                 }
             }
 
@@ -7536,7 +7637,7 @@ mod tests {
                         x: place.clamped.0,
                         y: place.clamped.1,
                         held,
-                        mods: NO_MODS,
+                        mods: place.mods,
                     });
                 let turns: Vec<Place> = waiting
                     .iter()
@@ -7546,12 +7647,16 @@ mod tests {
                     })
                     .collect();
                 let per_point = self.css.0 / f64::from(self.page.width);
-                let turned = turns.last().map(|newest| InputEvent::Wheel {
-                    x: newest.clamped.0,
-                    y: newest.clamped.1,
-                    dx: 0.0,
-                    dy: -f64::from(TURN) * per_point * turns.len() as f64,
-                    mods: NO_MODS,
+                let runs = turns.chunk_by(|turn, next| turn.mods == next.mods);
+                let turned = runs.map(|run| {
+                    let newest = run[run.len() - 1];
+                    InputEvent::Wheel {
+                        x: newest.clamped.0,
+                        y: newest.clamped.1,
+                        dx: 0.0,
+                        dy: -f64::from(TURN) * per_point * run.len() as f64,
+                        mods: newest.mods,
+                    }
                 });
                 let events = moved.into_iter().chain(turned);
                 events.map(|event| Request::Input { event }).collect()
@@ -7618,14 +7723,20 @@ mod tests {
                 requests
             }
 
-            fn release(&self, press: usize, button: MouseButton, css: (f64, f64)) -> Request {
+            fn release(
+                &self,
+                press: usize,
+                button: MouseButton,
+                css: (f64, f64),
+                mods: Mods,
+            ) -> Request {
                 Request::Input {
                     event: InputEvent::Release {
                         x: css.0,
                         y: css.1,
                         button,
                         count: self.count_of(press),
-                        mods: NO_MODS,
+                        mods,
                     },
                 }
             }
@@ -7638,7 +7749,7 @@ mod tests {
                     .into_iter()
                     .find(|(_, held)| *held == button);
                 if let Some((press, _)) = unseen.filter(|_| gets_input) {
-                    let release = self.release(press, button, self.last_point());
+                    let release = self.release(press, button, self.last_point(), place.mods);
                     sent.extend(self.send(vec![release]));
                 }
                 self.log.push(Heard::Press(button, place, time));
@@ -7648,7 +7759,7 @@ mod tests {
                         y: place.clamped.1,
                         button,
                         count: self.count_of(self.log.len() - 1),
-                        mods: NO_MODS,
+                        mods: place.mods,
                     };
                     sent.extend(self.send(vec![Request::Input { event }]));
                 }
@@ -7661,7 +7772,7 @@ mod tests {
                 let counted = counting.into_iter().find(|(_, held)| *held == button);
                 match (counted, self.gets(self.log.len())) {
                     (Some((press, _)), Gets::Input) => {
-                        let release = self.release(press, button, place.clamped);
+                        let release = self.release(press, button, place.clamped, place.mods);
                         sent.extend(self.send(vec![release]));
                         self.log.push(Heard::Release(button, place));
                     }
@@ -7752,7 +7863,7 @@ mod tests {
                 let mut sent = self.flush();
                 if self.gets(self.log.len()) == Gets::Input {
                     for (press, button) in self.counting() {
-                        let release = self.release(press, button, self.last_point());
+                        let release = self.release(press, button, self.last_point(), NO_MODS);
                         sent.extend(self.send(vec![release]));
                     }
                 }
@@ -7802,6 +7913,8 @@ mod tests {
                             self.log.push(Heard::Wheel(place));
                         }
                     }
+                    Step::HoldCommand => self.mods.meta = true,
+                    Step::LetGoOfCommand => self.mods = NO_MODS,
                     Step::Wait(_) => sent.extend(self.wait()),
                     Step::Hide | Step::SwitchToTheOtherPane => {
                         if is_captured {
@@ -7813,12 +7926,16 @@ mod tests {
                             self.is_hidden = true;
                         } else {
                             self.pane = Pane::Side;
+                            self.mods = NO_MODS;
                         }
                     }
                     Step::Show => self.is_hidden = false,
                     Step::CoverAPart => self.is_covered = true,
                     Step::Uncover => self.is_covered = false,
-                    Step::SwitchBack => self.pane = Pane::Page,
+                    Step::SwitchBack => {
+                        self.pane = Pane::Page;
+                        self.mods = NO_MODS;
+                    }
                     Step::Change(change, next) => {
                         self.is_hovered &= next != Scene::Gone;
                         let is_another_picture =
@@ -7975,6 +8092,8 @@ mod tests {
                     pos: spot.on(page),
                     delta: Point::new(0.0, TURN),
                 }),
+                Step::HoldCommand => bench.send(Event::ModifiersChanged(COMMAND)),
+                Step::LetGoOfCommand => bench.send(Event::ModifiersChanged(Modifiers::on_apple())),
                 Step::Wait(seconds) => bench.wait(seconds),
                 Step::SwitchToTheOtherPane => bench.switch_by_keys(Pane::Side),
                 Step::SwitchBack => bench.switch_by_keys(Pane::Page),
@@ -8005,27 +8124,39 @@ mod tests {
 
         fn in_words(request: &Request) -> String {
             let at = |x: &f64, y: &f64| format!("at {}, {}", rounded(*x), rounded(*y));
+            let keys = |mods: &Mods| match *mods {
+                NO_MODS => "",
+                Mods { meta: true, .. } => " under ⌘",
+                _ => " under another key",
+            };
             match request {
                 Request::Input { event } => match event {
-                    InputEvent::Move { x, y, held, .. } => {
-                        format!("move {} with {held:?}", at(x, y))
+                    InputEvent::Move { x, y, held, mods } => {
+                        format!("move {} with {held:?}{}", at(x, y), keys(mods))
                     }
                     InputEvent::Press {
                         x,
                         y,
                         button,
                         count,
-                        ..
-                    } => format!("press {button:?} {} for the {count}.", at(x, y)),
+                        mods,
+                    } => {
+                        let at = at(x, y);
+                        format!("press {button:?} {at} for the {count}.{}", keys(mods))
+                    }
                     InputEvent::Release {
                         x,
                         y,
                         button,
                         count,
-                        ..
-                    } => format!("release {button:?} {} for the {count}.", at(x, y)),
-                    InputEvent::Wheel { x, y, dx, dy, .. } => {
-                        format!("turn {} by {}, {}", at(x, y), rounded(*dx), rounded(*dy))
+                        mods,
+                    } => {
+                        let at = at(x, y);
+                        format!("release {button:?} {at} for the {count}.{}", keys(mods))
+                    }
+                    InputEvent::Wheel { x, y, dx, dy, mods } => {
+                        let by = [rounded(*dx), rounded(*dy)];
+                        format!("turn {} by {by:?}{}", at(x, y), keys(mods))
                     }
                     other => format!("{other:?}"),
                 },

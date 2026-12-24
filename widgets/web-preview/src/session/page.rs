@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -466,9 +466,8 @@ pub(super) struct Page {
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
     casting: bool,
-    asked_viewport: Viewport,
-    unanswered_resizes: usize,
-    newest_taken_resize: u64,
+    unanswered_resizes: BTreeMap<u64, Viewport>,
+    newest_taken_resize: (u64, Viewport),
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -606,9 +605,8 @@ impl Page {
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
                 casting: false,
-                asked_viewport: viewport,
-                unanswered_resizes: 0,
-                newest_taken_resize: 0,
+                unanswered_resizes: BTreeMap::new(),
+                newest_taken_resize: (0, viewport),
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -1004,7 +1002,7 @@ impl Page {
             let full = "前に開いたページの読み込みがたまっているため、開けません。ブラウザを再起動してください";
             return refuse(state, answer, unavailable(full));
         }
-        let place = match viewport.filter(|&wanted| wanted != self.asked_viewport) {
+        let place = match viewport.filter(|&wanted| !self.surely_has(wanted)) {
             Some(viewport) => self.reserve().map(|[for_size, for_page]| {
                 self.resize(state, for_size, viewport, None);
                 for_page
@@ -1057,7 +1055,16 @@ impl Page {
     }
 
     pub(super) fn asked_viewport(&self) -> Viewport {
-        self.asked_viewport
+        let newest_unanswered = self.unanswered_resizes.last_key_value();
+        let newest_unanswered = newest_unanswered.map(|(&job, &viewport)| (job, viewport));
+        let (_, viewport) = newest_unanswered
+            .filter(|&(job, _)| job > self.newest_taken_resize.0)
+            .unwrap_or(self.newest_taken_resize);
+        viewport
+    }
+
+    fn surely_has(&self, viewport: Viewport) -> bool {
+        self.unanswered_resizes.is_empty() && self.newest_taken_resize.1 == viewport
     }
 
     pub(super) fn set_viewport(
@@ -1066,7 +1073,7 @@ impl Page {
         viewport: Viewport,
         answer: Option<Answers>,
     ) {
-        if self.asked_viewport == viewport && answer.is_none() {
+        if answer.is_none() && self.surely_has(viewport) {
             return;
         }
         match self.reserve() {
@@ -1076,10 +1083,9 @@ impl Page {
     }
 
     fn resize(&mut self, state: &State, place: Place, viewport: Viewport, answer: Option<Answers>) {
-        self.asked_viewport = viewport;
-        self.unanswered_resizes += 1;
-        self.follow_watchers(state);
         let job = self.begin(place, answer, true, WhenLate::Unknown);
+        self.unanswered_resizes.insert(job, viewport);
+        self.follow_watchers(state);
         self.send(
             "Emulation.setDeviceMetricsOverride",
             metrics_of(viewport),
@@ -1090,7 +1096,7 @@ impl Page {
     }
 
     pub(super) fn keep_viewport(&mut self, state: &mut State) {
-        let wanted = std::mem::replace(&mut state.viewport, self.asked_viewport);
+        let wanted = std::mem::replace(&mut state.viewport, self.asked_viewport());
         self.set_viewport(state, wanted, None);
     }
 
@@ -1101,13 +1107,10 @@ impl Page {
         viewport: Viewport,
         answer: Result<Value>,
     ) {
-        self.unanswered_resizes -= 1;
-        if answer.is_ok() && job > self.newest_taken_resize {
-            self.newest_taken_resize = job;
+        self.unanswered_resizes.remove(&job);
+        if answer.is_ok() && job > self.newest_taken_resize.0 {
+            self.newest_taken_resize = (job, viewport);
             state.viewport = viewport;
-        }
-        if self.unanswered_resizes == 0 {
-            self.asked_viewport = state.viewport;
         }
         self.follow_watchers(state);
         let Err(error) = answer else {
@@ -1561,7 +1564,10 @@ impl Page {
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
         let is_wanted = !self.is_still(state) && !state.watchers.is_empty();
-        self.cast(is_wanted && self.unanswered_resizes == 0, state.viewport);
+        self.cast(
+            is_wanted && self.unanswered_resizes.is_empty(),
+            state.viewport,
+        );
     }
 
     fn cast(&mut self, wanted: bool, viewport: Viewport) {

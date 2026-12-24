@@ -1401,6 +1401,8 @@ pub(super) mod stage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
@@ -2228,6 +2230,149 @@ mod tests {
         }
     }
 
+    struct FirstSizeUnanswered {
+        cdp: FakeCdp,
+        is_kept_back: Arc<AtomicBool>,
+        first: Option<CallId>,
+        answer: Option<CdpSignal>,
+    }
+
+    impl Cdp for FirstSizeUnanswered {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            let id = self.cdp.send(session, method, params)?;
+            if method == RESIZES && self.is_kept_back.load(Ordering::Relaxed) {
+                self.first.get_or_insert(id);
+            }
+            Ok(id)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.cdp.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            if !self.is_kept_back.load(Ordering::Relaxed) && self.answer.is_some() {
+                return self.answer.take();
+            }
+            let signal = self.cdp.next(wait)?;
+            if matches!(&signal, CdpSignal::Answer { id, .. } if Some(*id) == self.first) {
+                self.answer = Some(signal);
+                return None;
+            }
+            Some(signal)
+        }
+    }
+
+    struct LaunchesFirstSizeUnanswered(FakeBrowser, Arc<AtomicBool>);
+
+    impl Launcher for LaunchesFirstSizeUnanswered {
+        fn launch(&mut self, _browser: Option<&std::path::Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(FirstSizeUnanswered {
+                    cdp: self.0.cdp.clone(),
+                    is_kept_back: self.1.clone(),
+                    first: None,
+                    answer: None,
+                }),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    fn open_at(viewport: Viewport) -> Request {
+        Request::Open {
+            url: HOME.into(),
+            viewport: Some(viewport),
+        }
+    }
+
+    #[test]
+    fn a_refused_size_counts_for_nothing_while_an_earlier_one_is_unanswered() {
+        let (earlier, refused) = (Viewport::MOBILE, Viewport::TABLET);
+        let resize = |viewport| Request::SetViewport { viewport };
+        for (next, sent, ends_at) in [
+            (
+                open_at(refused),
+                &[RESIZES, "Page.navigate"] as &[_],
+                refused,
+            ),
+            (
+                open_at(earlier),
+                &[RESIZES, "Page.navigate"] as &[_],
+                earlier,
+            ),
+            (resize(refused), &[RESIZES] as &[_], refused),
+            (
+                height(600),
+                &[RESIZES] as &[_],
+                Viewport::custom(390, 600).unwrap(),
+            ),
+            (
+                width(500),
+                &[RESIZES] as &[_],
+                Viewport::custom(500, 844).unwrap(),
+            ),
+        ] {
+            let case = format!("{next:?}");
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let is_kept_back = Arc::new(AtomicBool::new(false));
+            let launcher = LaunchesFirstSizeUnanswered(browser.clone(), is_kept_back.clone());
+            let stage = Stage::raise_with(Box::new(launcher), browser, Setting::default());
+            stage.until(|view| view.phase == Phase::Ready);
+            stage.open(HOME);
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls("Page.startScreencast", 1);
+
+            is_kept_back.store(true, Ordering::Relaxed);
+            let unanswered = stage.later(resize(earlier));
+            stage.settle();
+            refuse_the_next_viewport(&stage.browser);
+            let reply = stage.ask(resize(refused));
+            assert_eq!(code(reply), ErrorCode::Unavailable, "{case}");
+            assert_eq!(stage.view().viewport, Viewport::DESKTOP, "{case}");
+
+            let calls = stage.calls_during(|| {
+                stage.ask(next).unwrap();
+            });
+            assert_eq!(methods(&calls), sent, "{case}");
+            assert_eq!(calls[0].params["width"], ends_at.width, "{case}");
+            assert_eq!(calls[0].params["height"], ends_at.height, "{case}");
+
+            let calls = stage.calls_during(|| {
+                is_kept_back.store(false, Ordering::Relaxed);
+                wait_for(&unanswered).unwrap();
+            });
+            assert_eq!(stage.view().viewport, ends_at, "{case}");
+            assert_eq!(methods(&calls), ["Page.startScreencast"], "{case}");
+            assert_eq!(calls[0].params["maxWidth"], ends_at.width, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_open_does_not_rely_on_a_size_the_browser_may_still_refuse() {
+        let stage = Stage::opened();
+        let viewport = Viewport::MOBILE;
+        stage.browser.cdp.hold(RESIZES);
+        refuse_the_next_viewport(&stage.browser);
+        let refused = stage.later(Request::SetViewport { viewport });
+        let opened = stage.later(open_at(viewport));
+        stage.settle();
+        stage.browser.cdp.release(RESIZES);
+        assert_eq!(wait_for(&refused).unwrap_err().code, ErrorCode::Unavailable);
+        wait_for(&opened).unwrap();
+        stage.settle();
+        assert_eq!(stage.view().viewport, viewport);
+        assert_eq!(metrics(&stage.browser), [1280, 390, 390]);
+    }
+
     #[test]
     fn a_size_changed_without_a_running_page_is_kept_for_the_next_start() {
         let stage = Stage::opened();
@@ -2321,7 +2466,7 @@ mod tests {
             stage.wait_for_calls("Target.getTargets", 1);
             let viewport = Viewport::TABLET;
             stage.ask(Request::SetViewport { viewport }).unwrap();
-            let answered = std::sync::atomic::AtomicBool::new(false);
+            let answered = AtomicBool::new(false);
             stage
                 .browser
                 .cdp

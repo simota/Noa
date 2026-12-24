@@ -450,6 +450,9 @@ fn holds_one_frame(above: &[Line], tail: &[(&Part, &Line)]) -> bool {
         .filter(|(_, line)| line.is_edge())
         .map(|(_, line)| line.text())
         .collect();
+    if edges.is_empty() {
+        return true;
+    }
     let another_starts_above = above
         .windows(2)
         .any(|pair| pair[0].is_edge() && pair[1].starts_with_a_sign())
@@ -1903,6 +1906,20 @@ mod tests {
         takes_the_prompt("codex", unnamed.clone());
         unnamed[CODEX_KEYS_ROW].spans.truncate(5);
         takes_the_prompt("codex", unnamed);
+    }
+
+    #[test]
+    fn the_output_above_the_sample_of_codex_is_not_read() {
+        for output in [
+            [RULE, "› 前の依頼", "", "• 直しました"].as_slice(),
+            &[RULE, "❯ 前の依頼", RULE],
+            &["", RULE, "  > 引用", "", RULE],
+        ] {
+            let below = |rows: Vec<Row>| [plain(output), rows].concat();
+            takes_the_prompt("codex", below(sample("codex")));
+            let draft = codex_sample_typed("途中の文", false);
+            refuses("codex", below(draft), DRAFT);
+        }
     }
 
     #[test]

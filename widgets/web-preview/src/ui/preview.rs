@@ -354,6 +354,7 @@ struct Pointer {
     period: Period,
     has_begun: bool,
     map: Option<PageMap>,
+    is_covered: bool,
     goes_out_of_sight: bool,
     down: Vec<Down>,
     has_just_released: bool,
@@ -381,6 +382,7 @@ impl Pointer {
             period,
             has_begun: true,
             map: self.map,
+            is_covered: self.is_covered,
             goes_out_of_sight: self.goes_out_of_sight,
             down,
             ..Self::default()
@@ -395,6 +397,12 @@ impl Pointer {
             self.moved = None;
             self.wheeled.clear();
         }
+        self.compare_with(hovered_before);
+    }
+
+    fn cover(&mut self, is_covered: bool) {
+        let hovered_before = self.hovered();
+        self.is_covered = is_covered;
         self.compare_with(hovered_before);
     }
 
@@ -426,6 +434,9 @@ impl Pointer {
         let mut told = self.flush();
         if let Some(Right::Page { count }) = self.let_go_of(button) {
             told.push(self.release(button, count, seen.mods));
+        }
+        if self.hovered().is_some() {
+            told.push(Told::Over(None));
         }
         self.down.push(Down {
             button,
@@ -473,7 +484,6 @@ impl Pointer {
                 (Right::Page { count }, Told::Page(press))
             }
             Period::Marks(frame) if button == MouseButton::Left => {
-                self.whereabouts = Whereabouts::Elsewhere;
                 let marking = Marking {
                     frame,
                     from: seen.at,
@@ -602,8 +612,8 @@ impl Pointer {
 
     fn hovered(&self) -> Option<(f64, f64)> {
         match self.whereabouts {
-            Whereabouts::OverTheArea(at) => self.map?.to_css(at),
-            Whereabouts::NotToldInThisPeriod | Whereabouts::Elsewhere => None,
+            Whereabouts::OverTheArea(at) if !self.is_covered => self.hovers_at(at),
+            _ => None,
         }
     }
 
@@ -1340,6 +1350,12 @@ pub(super) fn take_the_input_that_waits(tree: &UiTree) -> Vec<Action> {
         Told::Dragged | Told::Picked(_) | Told::Over(_) => None,
     })
     .collect()
+}
+
+fn is_something_in_front_of(page: Rect, tree: &UiTree) -> bool {
+    tree.overlays()
+        .filter_map(|overlay| tree.window_rect(overlay))
+        .any(|overlay| overlay.intersects(&page))
 }
 
 fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
@@ -2129,9 +2145,15 @@ impl Panel for Preview {
 
     fn placed(&mut self, tree: &UiTree) {
         let map = self.page_map(tree);
+        let page = map.map(|map| map.rect());
+        let is_covered = page.is_some_and(|page| is_something_in_front_of(page, tree));
         let over = self.pointer_over_the_area(tree);
-        self.display.pointer.borrow_mut().found(over);
-        self.display.pointer.borrow_mut().place(map);
+        {
+            let mut pointer = self.display.pointer.borrow_mut();
+            pointer.found(over);
+            pointer.cover(is_covered);
+            pointer.place(map);
+        }
         let outlined = (self.marks.hover, self.marks.drag);
         self.update_the_outline();
         if (self.marks.hover, self.marks.drag) != outlined {
@@ -2141,13 +2163,7 @@ impl Panel for Preview {
         if is_over_another_point && self.display.draft.is_none() {
             (self.wake)();
         }
-        let page = map.map(|map| map.rect()).filter(|page| {
-            !tree
-                .overlays()
-                .filter_map(|overlay| tree.window_rect(overlay))
-                .any(|overlay| overlay.intersects(page))
-        });
-        self.surface.place(page);
+        self.surface.place(page.filter(|_| !is_covered));
     }
 }
 
@@ -2181,7 +2197,7 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use noa_gpui_core::widgets::{SegmentMode, SegmentedControl, SelectionChanged};
+    use noa_gpui_core::widgets::{PopUpButton, SegmentMode, SegmentedControl, SelectionChanged};
     use noa_gpui_core::{OverlayOptions, Placement};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
@@ -2242,6 +2258,7 @@ mod tests {
         last_seq: u64,
         last_question: u64,
         arrived: Option<FrameMeta>,
+        cover: Option<WidgetId>,
         is_called: Arc<AtomicBool>,
     }
 
@@ -2435,6 +2452,7 @@ mod tests {
                 last_seq: 0,
                 last_question: 0,
                 arrived: None,
+                cover: None,
                 is_called: Arc::default(),
             };
             bench.settle();
@@ -2926,6 +2944,29 @@ mod tests {
             actions.extend(self.key(Key::Space, Modifiers::on_apple()));
             assert_eq!(self.panes.as_ref().unwrap().shown, pane);
             actions
+        }
+
+        fn cover_a_part_of(&mut self, page: Rect) {
+            let corner = Point::new(page.x + page.width * 0.5, page.y + page.height * 0.5);
+            let cover = Container::column().width(8.0).height(8.0);
+            let cover =
+                self.tree
+                    .open_overlay(cover, Placement::At(corner), OverlayOptions::TOOLTIP);
+            self.cover = Some(cover);
+            self.settle();
+        }
+
+        fn uncover(&mut self) {
+            if let Some(cover) = self.cover.take() {
+                let focused = self.tree.focused();
+                self.tree.close_overlay(cover, &mut self.text);
+                self.tree.set_focus(focused);
+            }
+            self.settle();
+        }
+
+        fn covered(&self) -> Option<Rect> {
+            self.tree.window_rect(self.cover?)
         }
 
         fn insert_button(&mut self, label: &str) -> WidgetId {
@@ -6211,6 +6252,14 @@ mod tests {
                 self.send(Event::PointerUp { pos, button });
             }
 
+            fn hold(&mut self, button: PointerButton, pos: Point) {
+                self.send(Event::PointerDown { pos, button });
+            }
+
+            fn let_go(&mut self, button: PointerButton, pos: Point) {
+                self.send(Event::PointerUp { pos, button });
+            }
+
             fn press_key(&mut self, key: Key) {
                 let modifiers = Modifiers::on_apple();
                 self.send(Event::KeyDown { key, modifiers });
@@ -6249,6 +6298,23 @@ mod tests {
                 let earlier = self.peer.requests.borrow().len();
                 act(self);
                 self.peer.requests.borrow()[earlier..].to_vec()
+            }
+
+            fn cover(&mut self, corner: Point, options: OverlayOptions) -> WidgetId {
+                let cover = Container::column().width(60.0).height(60.0);
+                let tree = &mut self.screen.tree;
+                let cover = tree.open_overlay(cover, Placement::At(corner), options);
+                self.draw();
+                cover
+            }
+
+            fn uncover(&mut self, cover: WidgetId) {
+                self.screen.tree.close_overlay(cover, &mut self.text);
+                self.draw();
+            }
+
+            fn is_page_in_sight(&self) -> bool {
+                self.screen.panels.preview.surface.placed().is_some()
             }
 
             fn switch_by_keys(&mut self, pane: Pane) {
@@ -6383,6 +6449,42 @@ mod tests {
             pointer.begin(Period::Marks(2));
             pointer.place(Some(on_a_page_at(10.0)));
             assert_eq!(hovered(&pointer), None);
+        }
+
+        #[test]
+        fn a_press_or_something_in_front_of_the_page_ends_the_hover_until_it_is_gone() {
+            let area = Rect::new(10.0, 20.0, 390.0, 200.0);
+            let at = Point::new(85.0, 50.0);
+            let on_the_icon = Some((150.0, 60.0));
+            let seen = super::super::Seen {
+                at,
+                now: 0.0,
+                multi_click: (0.4, 4.0),
+                counted: 1,
+                mods: NO_MODS,
+            };
+            let mut pointer = Pointer::default();
+            pointer.begin(Period::Marks(1));
+            pointer.place(PageMap::fit(area, CSS.0, CSS.1));
+            pointer.move_to(at, NO_MODS);
+            assert_eq!(
+                pointer.pressed(MouseButton::Right, seen),
+                [Told::Over(on_the_icon), Told::Over(None)]
+            );
+            assert_eq!(pointer.given(), []);
+            assert_eq!(pointer.hovered(), None);
+            assert_eq!(
+                pointer.released(MouseButton::Right, seen),
+                [Told::Over(on_the_icon)]
+            );
+
+            pointer.cover(true);
+            assert_eq!(pointer.hovered(), None);
+            pointer.begin(Period::Marks(2));
+            pointer.move_to(at, NO_MODS);
+            assert_eq!(pointer.flush(), [Told::Over(None)]);
+            pointer.cover(false);
+            assert_eq!(pointer.hovered(), on_the_icon);
         }
 
         #[test]
@@ -6635,6 +6737,139 @@ mod tests {
         }
 
         #[test]
+        fn a_held_button_that_marks_nothing_takes_the_outline_away_until_it_is_released() {
+            for button in [SECONDARY, MIDDLE] {
+                let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
+                window.hold(button, pointer);
+                window.shows_nothing_and_asks_nothing();
+                window.let_go(button, pointer);
+                window.shows_the_icon_and_asks_nothing();
+
+                window.hold(button, pointer);
+                window.resize_to(Size::new(740.0, ONE_PANE.height));
+                window.shows_nothing_and_asks_nothing();
+                window.let_go(button, pointer);
+                window.asks_once_about(pointer, BOX);
+            }
+        }
+
+        #[test]
+        fn a_button_beside_the_first_one_holds_the_outline_back_until_both_are_released() {
+            let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
+            window.hold(SECONDARY, pointer);
+            window.hold(MIDDLE, pointer);
+            window.let_go(SECONDARY, pointer);
+            window.shows_nothing_and_asks_nothing();
+            window.let_go(MIDDLE, pointer);
+            window.shows_the_icon_and_asks_nothing();
+        }
+
+        #[test]
+        fn a_button_pressed_right_after_a_move_holds_the_question_back() {
+            let mut window = Window::marking(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.send(Event::PointerMove { pos: pointer });
+            window.hold(SECONDARY, pointer);
+            window.shows_nothing_and_asks_nothing();
+            window.let_go(SECONDARY, pointer);
+            window.asks_once_about(pointer, ICON);
+        }
+
+        #[test]
+        fn a_question_that_is_answered_while_a_button_is_held_counts_once_it_is_released() {
+            let mut window = Window::marking(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.rest(pointer);
+            window.hold(SECONDARY, pointer);
+            window.answer(ICON);
+            window.shows_nothing_and_asks_nothing();
+            window.let_go(SECONDARY, pointer);
+            window.shows_the_icon_and_asks_nothing();
+        }
+
+        #[test]
+        fn a_page_that_is_hidden_and_back_under_a_held_button_is_looked_at_once_it_lost_the_pointer()
+         {
+            for (width, questions) in [(TWO_PANES.width, 1), (TWO_PANES.width - 60.0, 2)] {
+                let mut window = Window::marking(ONE_PANE);
+                window.switch_by_keys(Pane::Side);
+                window.resize_to(TWO_PANES);
+                let pointer = window.at(150.0, 60.0);
+                window.rest(pointer);
+                window.answer(ICON);
+                window.hold(SECONDARY, pointer);
+                window.resize_to(ONE_PANE);
+                assert_eq!(window.outline(), None);
+                window.resize_to(Size::new(width, TWO_PANES.height));
+                window.wait(A_MOMENT);
+                window.wait(A_MOMENT);
+                assert_eq!(window.asked().len(), questions);
+                assert_eq!(window.asked().last().copied(), window.under(pointer));
+                window.answer(ICON);
+                window.shows_the_icon_and_asks_nothing();
+            }
+        }
+
+        #[test]
+        fn something_in_front_of_another_part_of_the_page_hides_the_outline_with_the_page() {
+            for options in [
+                OverlayOptions::MENU,
+                OverlayOptions::POPOVER,
+                OverlayOptions::PASSIVE,
+                OverlayOptions::MODAL,
+                OverlayOptions::TOOLTIP,
+            ] {
+                let beside = |pointer: Point| Point::new(pointer.x + 70.0, pointer.y);
+                let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
+                let cover = window.cover(beside(pointer), options);
+                assert!(!window.is_page_in_sight());
+                window.shows_nothing_and_asks_nothing();
+                window.uncover(cover);
+                assert!(window.is_page_in_sight());
+                window.shows_the_icon_and_asks_nothing();
+
+                let cover = window.cover(beside(pointer), options);
+                window.resize_to(Size::new(740.0, ONE_PANE.height));
+                assert!(!window.is_page_in_sight());
+                window.shows_nothing_and_asks_nothing();
+                window.uncover(cover);
+                window.asks_once_about(pointer, BOX);
+            }
+        }
+
+        #[test]
+        fn a_pointer_that_moves_over_a_page_behind_something_else_asks_once_it_is_in_sight() {
+            let (mut window, pointer) = Window::resting_on_the_icon(ONE_PANE);
+            let corner = Point::new(pointer.x + 70.0, pointer.y);
+            let cover = window.cover(corner, OverlayOptions::MENU);
+            let next = Point::new(pointer.x + 20.0, pointer.y);
+            window.send(Event::PointerMove { pos: next });
+            window.shows_nothing_and_asks_nothing();
+            window.uncover(cover);
+            window.asks_once_about(next, BOX);
+        }
+
+        #[test]
+        fn a_menu_of_another_panel_that_reaches_the_page_holds_the_question_back() {
+            let mut window = Window::marking(Size::new(800.0, 560.0));
+            let pointer = window.at(400.0, 100.0);
+            window.rest(pointer);
+            window.answer(PAGE);
+            window.switch_by_keys(Pane::Side);
+            let level = window.find(|tree, id| tree.get::<PopUpButton>(id).is_some());
+            window.screen.tree.set_focus(Some(level));
+            window.press_key(Key::Space);
+            assert_eq!(window.screen.tree.overlays().count(), 1);
+            window.resize_to(Size::new(1000.0, 560.0));
+            assert!(window.map().is_some());
+            assert!(!window.is_page_in_sight());
+            window.shows_nothing_and_asks_nothing();
+            window.press_key(Key::Escape);
+            assert!(window.is_page_in_sight());
+            window.asks_once_about(pointer, PAGE);
+        }
+
+        #[test]
         fn what_waits_goes_before_a_request_of_the_toolbar_wherever_the_focus_is() {
             type Focus = fn(&mut Window, Point);
             let on_the_page: Focus = |window, pointer| window.click(pointer);
@@ -6843,6 +7078,8 @@ mod tests {
             Wheel(Spot),
             Hide,
             Show,
+            CoverAPart,
+            Uncover,
             SwitchToTheOtherPane,
             SwitchBack,
             Wait(f64),
@@ -6857,12 +7094,29 @@ mod tests {
                 if model.gets_nothing_done_by_the_pointer() || dice.below(2) == 0 {
                     return vec![Step::thrown(dice, model)];
                 }
-                match dice.below(5) {
+                match dice.below(7) {
                     0..2 => {
                         let spot = dice.one_of(&IN_THE_AREA);
                         vec![Step::Press(PRIMARY, spot), Step::Release(PRIMARY, spot)]
                     }
                     2..4 => vec![Step::Move(dice.one_of(&ANYWHERE)), Step::Wait(0.1)],
+                    4 => {
+                        let (button, spot) = (dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA));
+                        vec![
+                            Step::Move(spot),
+                            Step::Press(button, spot),
+                            Step::Wait(0.1),
+                            Step::Release(button, spot),
+                            Step::Wait(0.1),
+                        ]
+                    }
+                    5 => vec![
+                        Step::CoverAPart,
+                        Step::Move(dice.one_of(&ANYWHERE)),
+                        Step::Wait(0.1),
+                        Step::Uncover,
+                        Step::Wait(0.1),
+                    ],
                     _ => vec![
                         Step::Move(dice.one_of(&ANYWHERE)),
                         Step::SwitchToTheOtherPane,
@@ -6876,7 +7130,7 @@ mod tests {
                 let (scene, is_hidden) = (model.scene, model.is_hidden);
                 let is_in_sight = model.is_in_sight();
                 let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
-                match dice.below(if is_waiting_for_a_picture { 35 } else { 27 }) {
+                match dice.below(if is_waiting_for_a_picture { 37 } else { 29 }) {
                     0..6 if is_in_sight => {
                         Step::Press(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
                     }
@@ -6892,6 +7146,8 @@ mod tests {
                     }
                     22..25 if model.pane == Pane::Side => Step::SwitchBack,
                     22..25 => Step::SwitchToTheOtherPane,
+                    25..27 if model.is_covered => Step::Uncover,
+                    25..27 => Step::CoverAPart,
                     _ => {
                         let (change, next) = dice.one_of(scene.ways_on());
                         Step::Change(change, next)
@@ -6954,6 +7210,7 @@ mod tests {
             picture: u64,
             pane: Pane,
             is_hidden: bool,
+            is_covered: bool,
             is_hovered: bool,
             not_yet_handled: Vec<Request>,
         }
@@ -6971,6 +7228,7 @@ mod tests {
                     picture: 0,
                     pane: Pane::Page,
                     is_hidden: false,
+                    is_covered: false,
                     is_hovered: false,
                     not_yet_handled: Vec::new(),
                 }
@@ -7094,21 +7352,12 @@ mod tests {
             }
 
             fn hovered(&self, until: usize) -> Option<Place> {
-                if !self.has_heard_of_the_pointer(until) {
+                if !self.has_heard_of_the_pointer(until) || !self.down(until).is_empty() {
                     return None;
                 }
-                if self.down(until).is_empty() {
-                    let told = self.place_told_at_the_last_frame(until);
-                    let place = told.or_else(|| self.place_of_the_pointer(until));
-                    return place.filter(|place| place.is_inside);
-                }
-                (0..until).rev().find_map(|at| match self.log[at] {
-                    Heard::Press(..) if self.counts(at, at + 1) => Some(None),
-                    Heard::Press(..) => Some(self.hovered(at)),
-                    Heard::Release(..) => Some(self.hovered(at)),
-                    Heard::Move(_) => Some(None),
-                    _ => None,
-                })?
+                let told = self.place_told_at_the_last_frame(until);
+                let place = told.or_else(|| self.place_of_the_pointer(until));
+                place.filter(|place| place.is_inside)
             }
 
             fn what_waits(&self) -> Vec<Request> {
@@ -7330,6 +7579,7 @@ mod tests {
                 let mut sent = self.flush();
                 if let Some(place) = self.hovered(self.log.len())
                     && self.is_in_sight()
+                    && !self.is_covered
                     && self.gets(self.log.len()) == Gets::Marks
                     && self.picked().is_none()
                 {
@@ -7357,7 +7607,11 @@ mod tests {
 
             fn take(&mut self, step: Step, time: f64) -> Vec<Request> {
                 let mut sent = match step {
-                    Step::Hide | Step::Show | Step::Change(..) => Vec::new(),
+                    Step::Hide
+                    | Step::Show
+                    | Step::CoverAPart
+                    | Step::Uncover
+                    | Step::Change(..) => Vec::new(),
                     _ => std::mem::take(&mut self.not_yet_handled),
                 };
                 let is_captured = self.is_captured();
@@ -7410,6 +7664,8 @@ mod tests {
                         }
                     }
                     Step::Show => self.is_hidden = false,
+                    Step::CoverAPart => self.is_covered = true,
+                    Step::Uncover => self.is_covered = false,
                     Step::SwitchBack => self.pane = Pane::Page,
                     Step::Change(change, next) => {
                         self.not_yet_handled.clear();
@@ -7575,6 +7831,15 @@ mod tests {
                     let area = bench.preview.area;
                     bench.tree.set_hidden(area, matches!(step, Step::Hide));
                     bench.settle();
+                    Vec::new()
+                }
+                Step::CoverAPart => {
+                    bench.uncover();
+                    bench.cover_a_part_of(page);
+                    Vec::new()
+                }
+                Step::Uncover => {
+                    bench.uncover();
                     Vec::new()
                 }
                 Step::Change(how, _) => {
@@ -7843,6 +8108,9 @@ mod tests {
             ShowThePictureOfTheFreeze,
             LoseTheConnection,
             ResizeTo(Size),
+            HoldAButtonThatMarksNothing(PointerButton, Spot, Size),
+            CoverAPart,
+            Uncover,
             PointAtTheComment,
             SwitchToTheOtherPane,
             SwitchBack,
@@ -7865,7 +8133,7 @@ mod tests {
                 if shown == Pane::Side && dice.below(2) == 0 {
                     return Step::SwitchBack;
                 }
-                match dice.below(61) {
+                match dice.below(65) {
                     0..7 => Step::Pick(dice.one_of(&SPOTS)),
                     7..14 => Step::Rest(dice.one_of(&SPOTS)),
                     14 => {
@@ -7887,14 +8155,23 @@ mod tests {
                     46 => Step::FreezeAgain,
                     47 => Step::ShowThePictureOfTheFreeze,
                     48 if dice.below(3) == 0 => Step::LoseTheConnection,
-                    49..54 => {
-                        Step::ResizeTo(Size::new(dice.one_of(&WIDTHS), dice.one_of(&HEIGHTS)))
-                    }
+                    49..54 => Step::ResizeTo(any_size(dice)),
                     54..57 => Step::PointAtTheComment,
                     57..60 => Step::SwitchToTheOtherPane,
+                    60..62 => Step::HoldAButtonThatMarksNothing(
+                        dice.one_of(&[SECONDARY, MIDDLE]),
+                        dice.one_of(&SPOTS),
+                        any_size(dice),
+                    ),
+                    62 => Step::CoverAPart,
+                    63 => Step::Uncover,
                     _ => Step::Wait,
                 }
             }
+        }
+
+        fn any_size(dice: &mut Dice) -> Size {
+            Size::new(dice.one_of(&WIDTHS), dice.one_of(&HEIGHTS))
         }
 
         fn element_under((x, y): (f64, f64)) -> CssRect {
@@ -7915,6 +8192,8 @@ mod tests {
             PointerOnTheArea(Point),
             PointerElsewhere(Point),
             Placed(Rect),
+            Covered(Option<Rect>),
+            Held(bool),
             Switched(Pane),
             Pick((f64, f64)),
             Region(CssRect),
@@ -7992,6 +8271,14 @@ mod tests {
                 }
             }
 
+            fn cover(&self) -> Option<Rect> {
+                let cover = self.log.iter().rev().find_map(|heard| match heard {
+                    Heard::Covered(cover) => Some(*cover),
+                    _ => None,
+                });
+                cover.flatten()
+            }
+
             fn shown_pane(&self) -> Pane {
                 let switched = self.log.iter().rev().find_map(|heard| match heard {
                     Heard::Switched(pane) => Some(*pane),
@@ -8000,8 +8287,21 @@ mod tests {
                 switched.unwrap_or(Pane::Page)
             }
 
+            fn is_covered(&self) -> bool {
+                let page = self.page(self.log.len());
+                self.cover().is_some_and(|cover| cover.intersects(&page))
+            }
+
+            fn is_held(&self) -> bool {
+                let is_held = self.log.iter().rev().find_map(|heard| match heard {
+                    Heard::Held(is_held) => Some(*is_held),
+                    _ => None,
+                });
+                is_held == Some(true)
+            }
+
             fn under_the_pointer(&self) -> Option<(f64, f64)> {
-                if self.shown_pane() != Pane::Page {
+                if self.shown_pane() != Pane::Page || self.is_covered() || self.is_held() {
                     return None;
                 }
                 self.latest(|heard| matches!(heard, Heard::PointerOnTheArea(_)).then_some(()))?;
@@ -8104,7 +8404,10 @@ mod tests {
 
             fn something_else_may_be_hovered_since_the_last_wait(&self) -> bool {
                 let latest = self.log.iter().rev().find_map(|heard| match heard {
-                    Heard::EndOfTheMark | Heard::Placed(_) | Heard::Switched(_) => Some(true),
+                    Heard::EndOfTheMark
+                    | Heard::Placed(_)
+                    | Heard::Covered(_)
+                    | Heard::Switched(_) => Some(true),
                     Heard::Wait => Some(false),
                     _ => None,
                 });
@@ -8198,6 +8501,16 @@ mod tests {
 
             fn page(&self) -> Rect {
                 self.model.page(self.model.log.len())
+            }
+
+            fn look_where_the_page_is(&mut self) {
+                let cover = self.bench.covered();
+                if self.model.cover() != cover {
+                    self.model.log.push(Heard::Covered(cover));
+                }
+                if self.model.shown_pane() == Pane::Page {
+                    self.model.place(self.bench.page());
+                }
             }
 
             fn point_to(&mut self, at: Point) {
@@ -8327,6 +8640,26 @@ mod tests {
                 actions
             }
 
+            fn hold(
+                &mut self,
+                button: PointerButton,
+                at: Point,
+                window: Size,
+                story: &Story,
+            ) -> Vec<Action> {
+                self.model.log.push(Heard::Held(true));
+                let mut while_held = self.bench.move_to(at);
+                while_held.extend(self.bench.hold(button, at));
+                self.check(None, story);
+                while_held.extend(self.bench.wait(0.1));
+                self.bench.resize_to(window);
+                while_held.extend(self.bench.wait(0.1));
+                self.check(None, story);
+                assert_eq!(questions(&while_held), [], "{story}");
+                self.model.log.push(Heard::Held(false));
+                self.bench.let_go(button, at)
+            }
+
             fn take(&mut self, step: Step, story: &Story) {
                 let before = self.bench.preview.marks.clone();
                 let comment = self.bench.preview.editor.comment;
@@ -8434,6 +8767,25 @@ mod tests {
                         self.bench.resize_to(window);
                         Vec::new()
                     }
+                    Step::HoldAButtonThatMarksNothing(button, spot, window) if shows_the_page => {
+                        let at = spot.on(self.page());
+                        let mut actions = self.hold(button, at, window, story);
+                        self.point_to(at);
+                        self.look_where_the_page_is();
+                        expected = self.model.rest();
+                        self.model.log.push(Heard::Wait);
+                        actions.extend(self.bench.wait(0.1));
+                        actions
+                    }
+                    Step::CoverAPart => {
+                        self.bench.uncover();
+                        self.bench.cover_a_part_of(self.page());
+                        Vec::new()
+                    }
+                    Step::Uncover => {
+                        self.bench.uncover();
+                        Vec::new()
+                    }
                     Step::SwitchToTheOtherPane => self.switch(Pane::Side),
                     Step::SwitchBack => self.switch(Pane::Page),
                     Step::Wait => {
@@ -8452,11 +8804,10 @@ mod tests {
                     | Step::Add
                     | Step::ListTheAdded
                     | Step::GiveUp(_)
+                    | Step::HoldAButtonThatMarksNothing(..)
                     | Step::PointAtTheComment => Vec::new(),
                 };
-                if self.model.shown_pane() == Pane::Page {
-                    self.model.place(self.bench.page());
-                }
+                self.look_where_the_page_is();
                 assert_eq!(questions(&actions), expected, "{story}");
                 assert_eq!(self.bench.last_question, self.model.last_number, "{story}");
                 self.check(None, story);

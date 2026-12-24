@@ -432,8 +432,10 @@ impl Pointer {
     fn pressed(&mut self, button: MouseButton, seen: Seen) -> Vec<Told> {
         self.hear_of_the_pointer();
         let mut told = self.flush();
-        if let Some(Right::Page { count }) = self.let_go_of(button) {
-            told.push(self.release(button, count, seen.mods));
+        match self.let_go_of(button) {
+            Some(Right::Page { count }) => told.push(self.release(button, count, seen.mods)),
+            Some(Right::Mark(_)) => told.push(Told::Dragged),
+            Some(Right::Nothing) | None => {}
         }
         if self.hovered().is_some() {
             told.push(Told::Over(None));
@@ -6979,6 +6981,19 @@ mod tests {
                 window.wait(A_MOMENT);
             });
             assert_eq!(sent, [Request::Freeze]);
+        }
+
+        #[test]
+        fn a_drag_whose_release_never_came_ends_with_the_next_press_of_its_button() {
+            let mut window = Window::marking(ONE_PANE);
+            let [from, to] = [(100.0, 50.0), (300.0, 90.0)].map(|(x, y)| window.at(x, y));
+            window.hold(PRIMARY, from);
+            window.rest(to);
+            let is_outlined = |window: &Window| window.screen.panels.preview.marks.drag.is_some();
+            assert!(is_outlined(&window));
+            let page = window.map().unwrap().rect();
+            window.hold(PRIMARY, Point::new(page.x - 20.0, from.y));
+            assert!(!is_outlined(&window));
         }
 
         fn pressed_and_released(sent: &[Request]) -> [Vec<MouseButton>; 2] {

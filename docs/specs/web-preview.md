@@ -230,7 +230,7 @@ Each button is *up* or down, and a button that is down has exactly one of three 
 
 | # | Event | Condition | Sent or done | The button afterwards |
 |---|---|---|---|---|
-| 1 | Press of b, anywhere in the window | Before the tree has it | What waits. Then, when b had *page*, because its release was never seen, a `Release` at the last point | *none* |
+| 1 | Press of b, anywhere in the window | Before the tree has it | What waits. Then, when the release of b was never seen: when b had *page*, a `Release` at the last point; when it had *mark*, the mark is dropped and its outline goes | *none* |
 | 2 | That press is given | `Input`, inside | `Press` with the count below | *page* |
 | 3 | That press is given | `Marks`, inside, b is Left | A mark begins | *mark* |
 | 4 | That press is given in any other case, or not given | | Nothing | stays *none* |

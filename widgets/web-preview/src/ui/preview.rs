@@ -1347,7 +1347,11 @@ fn page_area(tree: &UiTree, within: WidgetId) -> Option<&PageArea> {
         .or_else(|| children.find_map(|&child| page_area(tree, child)))
 }
 
-pub(super) fn take_the_input_that_waits(tree: &UiTree) -> Vec<Action> {
+pub(super) fn take_the_input_that_waits(message: &Message, tree: &UiTree) -> Vec<Action> {
+    let is_of_the_area_itself = message.downcast_ref::<AreaNews>().is_some();
+    if is_of_the_area_itself {
+        return Vec::new();
+    }
     let Some(area) = tree.root().and_then(|root| page_area(tree, root)) else {
         return Vec::new();
     };
@@ -6994,6 +6998,44 @@ mod tests {
             let page = window.map().unwrap().rect();
             window.hold(PRIMARY, Point::new(page.x - 20.0, from.y));
             assert!(!is_outlined(&window));
+        }
+
+        #[test]
+        fn a_turn_goes_before_the_drag_that_leaves_the_page_in_the_same_frame() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.hold(PRIMARY, pointer);
+            let page = window.map().unwrap().rect();
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                let pos = Point::new(pointer.x, window.size.height - 4.0);
+                assert!(pos.y > page.bottom());
+                window.send(Event::PointerMove { pos });
+                window.wait(A_MOMENT);
+            });
+            assert_eq!(turned(&sent[0]), Some(FIRST_TURN), "{sent:?}");
+            let [
+                _,
+                Request::Input {
+                    event: InputEvent::Move { x, y, held, .. },
+                },
+            ] = sent[..]
+            else {
+                panic!("{sent:?}");
+            };
+            near((x, y), (150.0, CSS.1));
+            assert_eq!(held, Some(MouseButton::Left));
+        }
+
+        const FIRST_TURN: [f64; 3] = [150.0, 60.0, -20.0];
+
+        fn turned(request: &Request) -> Option<[f64; 3]> {
+            match request {
+                Request::Input {
+                    event: InputEvent::Wheel { x, y, dy, .. },
+                } => Some([x.round(), y.round(), dy.round()]),
+                _ => None,
+            }
         }
 
         fn pressed_and_released(sent: &[Request]) -> [Vec<MouseButton>; 2] {

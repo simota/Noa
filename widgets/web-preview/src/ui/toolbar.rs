@@ -419,7 +419,7 @@ impl Panel for Toolbar {
         if actions.iter().any(ends_the_period) {
             return actions;
         }
-        let mut in_order = take_the_input_that_waits(tree);
+        let mut in_order = take_the_input_that_waits(message, tree);
         in_order.extend(actions);
         in_order
     }

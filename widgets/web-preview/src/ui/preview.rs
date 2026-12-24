@@ -41,7 +41,6 @@ const HOVER_INTERVAL: f64 = 0.08;
 const CARD_WIDTH: f32 = 460.0;
 const CARD_LINES: u32 = 8;
 const HINT_HEIGHT: f32 = 22.0;
-const LEAST_REGION_SIDE: f64 = 1.0;
 const SAME_POSITION: f64 = 0.01;
 
 const PICTURE_CHANGED: &str =
@@ -241,15 +240,15 @@ struct Marking {
     frame: u64,
     from: Point,
     from_css: (f64, f64),
-    to_css: (f64, f64),
-    is_region: bool,
+    region: Option<CssRect>,
 }
 
 impl Marking {
     fn follow(&mut self, pos: Point, map: PageMap) {
         let moved = (pos.x - self.from.x).hypot(pos.y - self.from.y);
-        self.is_region |= moved > DRAG_THRESHOLD;
-        self.to_css = map.to_css_clamped(pos);
+        if self.region.is_some() || moved > DRAG_THRESHOLD {
+            self.region = Some(map.region(self.from_css, map.to_css_clamped(pos)));
+        }
     }
 }
 
@@ -420,8 +419,7 @@ impl Pointer {
                     frame,
                     from: seen.at,
                     from_css: css,
-                    to_css: css,
-                    is_region: false,
+                    region: None,
                 };
                 (Right::Mark(marking), Told::Dragged)
             }
@@ -1041,15 +1039,6 @@ struct Submitted {
     rewritten: bool,
 }
 
-fn between(a: (f64, f64), b: (f64, f64)) -> CssRect {
-    CssRect {
-        x: a.0.min(b.0),
-        y: a.1.min(b.1),
-        width: (a.0 - b.0).abs().max(LEAST_REGION_SIDE),
-        height: (a.1 - b.1).abs().max(LEAST_REGION_SIDE),
-    }
-}
-
 fn is_same_place(a: &CssRect, b: &CssRect) -> bool {
     [
         (a.x, b.x),
@@ -1309,8 +1298,8 @@ impl Preview {
             .and_then(|point| inspected?.outline_at(point));
         let draft = self.display.draft.as_ref().filter(|_| annotating);
         let dragged = marking
-            .filter(|marking| annotating && marking.is_region)
-            .map(|marking| between(marking.from_css, marking.to_css));
+            .filter(|_| annotating)
+            .and_then(|marking| marking.region);
         self.marks = Marks {
             annotations: state
                 .feedback
@@ -1367,11 +1356,9 @@ impl Preview {
             return None;
         }
         let meta = &picture.meta;
-        PageMap::fit(
-            centred(inner, picture.natural),
-            meta.css_width,
-            meta.css_height,
-        )
+        let page = centred(inner, picture.natural);
+        let map = PageMap::fit(page, meta.css_width, meta.css_height)?;
+        Some(map.drawn_with(picture.size.0))
     }
 
     fn follow(&mut self, told: Told, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -1432,12 +1419,13 @@ impl Preview {
 
     fn pick(&mut self, marking: &Marking, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let (x, y) = marking.from_css;
-        let mark = if marking.is_region {
-            MarkRequest::Region(between(marking.from_css, marking.to_css))
-        } else {
-            let mut pointer = self.display.pointer.borrow_mut();
-            pointer.forget_what_is_not_at((x, y));
-            MarkRequest::Element(Target::Point { x, y })
+        let mark = match marking.region {
+            Some(region) => MarkRequest::Region(region),
+            None => {
+                let mut pointer = self.display.pointer.borrow_mut();
+                pointer.forget_what_is_not_at((x, y));
+                MarkRequest::Element(Target::Point { x, y })
+            }
         };
         self.display.draft = Some(Draft {
             frame: marking.frame,
@@ -4092,6 +4080,40 @@ mod tests {
     }
 
     #[test]
+    fn a_region_dragged_over_an_edge_lies_on_the_picture_as_it_is_drawn_and_sent() {
+        const BEYOND: f32 = 12.0;
+        let unmarked = Bench::annotating(1).preview.picture().unwrap();
+        for (from, to) in [
+            ((390.0, 30.0), (390.0 + BEYOND, 100.0)),
+            ((30.0, 200.0), (100.0, 200.0 + BEYOND)),
+            ((0.0, 30.0), (-BEYOND, 100.0)),
+            ((30.0, 0.0), (100.0, -BEYOND)),
+            ((390.0, 200.0), (390.0 + BEYOND, 200.0 + BEYOND)),
+            ((200.0, 100.0), (390.0 + BEYOND, 200.0 + BEYOND)),
+        ] {
+            let mut bench = Bench::annotating(1);
+            let page = bench.page();
+            let on_the_page = |(x, y): (f32, f32)| Point::new(page.x + x, page.y + y);
+            bench.press(on_the_page(from));
+            bench.move_to(on_the_page(to));
+            bench.wait(0.02);
+            let dragged = bench.preview.marks.drag;
+            bench.release(on_the_page(to));
+            assert_eq!(bench.preview.marks.drag, dragged, "{from:?}");
+            let is_drawn = bench.preview.picture().unwrap() != unmarked;
+            assert!(is_drawn, "{from:?}");
+            bench.write("余白");
+            let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
+            let [(1, MarkRequest::Region(sent), _)] = &added[..] else {
+                panic!("{added:?}");
+            };
+            assert_eq!(Some(*sent), dragged, "{from:?}");
+            assert!(sent.x >= 0.0 && sent.x + sent.width <= CSS.0, "{sent:?}");
+            assert!(sent.y >= 0.0 && sent.y + sent.height <= CSS.1, "{sent:?}");
+        }
+    }
+
+    #[test]
     fn a_small_movement_is_still_a_click() {
         let mut bench = Bench::annotating(1);
         let from = bench.at(150.0, 60.0);
@@ -5623,10 +5645,22 @@ mod tests {
                     {
                         let moved = (place.at.x - from.at.x).hypot(place.at.y - from.at.y);
                         is_region |= moved > 4.0;
-                        drawn = Some(between(from.clamped, place.clamped));
+                        drawn = Some(self.region_between(from.clamped, place.clamped));
                     }
                 }
                 drawn.filter(|_| is_region)
+            }
+
+            fn region_between(&self, a: (f64, f64), b: (f64, f64)) -> CssRect {
+                let pixel = self.css.0 / f64::from(picture().width);
+                let (width, height) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+                let (width, height) = (width.max(pixel), height.max(pixel));
+                CssRect {
+                    x: a.0.min(b.0).min(self.css.0 - width),
+                    y: a.1.min(b.1).min(self.css.1 - height),
+                    width,
+                    height,
+                }
             }
 
             fn pick(&mut self, press: usize) -> Vec<Request> {

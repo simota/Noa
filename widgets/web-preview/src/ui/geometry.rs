@@ -1,10 +1,15 @@
 use noa_gpui_scene::{Point, Rect};
+use web_preview::model::CssRect;
+
+const LEAST_REGION_SIDE: f64 = 1.0;
+const A_PIXEL_DESPITE_ROUNDING: f64 = 1.0 + 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PageMap {
     page: Rect,
     css_width: f64,
     css_height: f64,
+    least_side: f64,
 }
 
 impl PageMap {
@@ -27,7 +32,16 @@ impl PageMap {
             page,
             css_width,
             css_height,
+            least_side: LEAST_REGION_SIDE,
         })
+    }
+
+    pub fn drawn_with(self, pixels_across: u32) -> PageMap {
+        let css_per_pixel = self.css_width / f64::from(pixels_across);
+        PageMap {
+            least_side: (css_per_pixel * A_PIXEL_DESPITE_ROUNDING).max(LEAST_REGION_SIDE),
+            ..self
+        }
     }
 
     pub fn rect(&self) -> Rect {
@@ -48,6 +62,21 @@ impl PageMap {
             along(pos.x, self.page.x, self.page.width, self.css_width),
             along(pos.y, self.page.y, self.page.height, self.css_height),
         )
+    }
+
+    pub fn region(&self, from: (f64, f64), to: (f64, f64)) -> CssRect {
+        let side = |from: f64, to: f64, page: f64| {
+            let length = (from - to).abs().max(self.least_side).min(page);
+            (from.min(to).min(page - length), length)
+        };
+        let (x, width) = side(from.0, to.0, self.css_width);
+        let (y, height) = side(from.1, to.1, self.css_height);
+        CssRect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     pub fn css_per_point(&self) -> f64 {
@@ -187,6 +216,62 @@ mod tests {
         assert_eq!(plain.css_per_point(), 1.0);
         let wide = PageMap::fit(area, 1200.0, 844.0 / 0.325).unwrap();
         assert!((wide.css_per_point() - 1.0 / 0.325).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_region_lies_on_the_page_and_covers_a_pixel_of_the_picture_wherever_it_was_dragged() {
+        for (css_width, css_height) in pages() {
+            for pixels_across in [390, 780, 1200, 2560] {
+                let map = PageMap::fit(NARROWER, css_width, css_height).unwrap();
+                let map = map.drawn_with(pixels_across);
+                let pixels_per_css = f64::from(pixels_across) / css_width;
+                let pixel = |css: f64| (css * pixels_per_css).round();
+                for step in 0..=400 {
+                    let from = (
+                        css_width * f64::from(step) / 400.0,
+                        css_height * f64::from(step) / 400.0,
+                    );
+                    for to in [from, (css_width, css_height), (0.0, 0.0), (from.0, 0.0)] {
+                        let CssRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } = map.region(from, to);
+                        let (right, bottom) = (x + width, y + height);
+                        assert!(x >= 0.0 && right <= css_width + 1e-9, "{from:?} {to:?}");
+                        assert!(y >= 0.0 && bottom <= css_height + 1e-9, "{from:?} {to:?}");
+                        assert!(pixel(x) < pixel(right), "{from:?} {to:?} {x} {right}");
+                        assert!(pixel(y) < pixel(bottom), "{from:?} {to:?} {y} {bottom}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_region_reaches_from_one_end_of_the_drag_to_the_other_with_a_least_side() {
+        let area = Rect::new(0.0, 0.0, 390.0, 200.0);
+        let map = PageMap::fit(area, 780.0, 400.0).unwrap();
+        for (from, to, [x, y, width, height]) in [
+            ((60.0, 40.0), (200.0, 90.0), [60.0, 40.0, 140.0, 50.0]),
+            ((200.0, 90.0), (60.0, 40.0), [60.0, 40.0, 140.0, 50.0]),
+            ((60.0, 40.0), (200.0, 40.0), [60.0, 40.0, 140.0, 1.0]),
+            ((780.0, 60.0), (780.0, 200.0), [779.0, 60.0, 1.0, 140.0]),
+            ((60.0, 400.0), (200.0, 400.0), [60.0, 399.0, 140.0, 1.0]),
+            ((0.0, 0.0), (0.0, 0.0), [0.0, 0.0, 1.0, 1.0]),
+        ] {
+            let expected = CssRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            assert_eq!(map.region(from, to), expected);
+        }
+        let coarse = map.drawn_with(390).region((780.0, 400.0), (780.0, 400.0));
+        close((coarse.x, coarse.width), (778.0, 2.0));
+        close((coarse.y, coarse.height), (398.0, 2.0));
     }
 
     #[test]

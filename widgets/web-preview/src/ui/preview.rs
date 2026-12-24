@@ -481,11 +481,11 @@ impl Pointer {
     fn flush(&mut self) -> Vec<Told> {
         let moved = self.moved.take().and_then(|(at, mods)| self.go(at, mods));
         let wheeled = std::mem::take(&mut self.wheeled);
-        let turned = self
-            .map
-            .and_then(|map| wheel_over_the_page(map, &wheeled))
-            .map(Told::Page);
-        moved.into_iter().chain(turned).collect()
+        let turned = self.map.and_then(|map| wheel_over_the_page(map, &wheeled));
+        if let Some(InputEvent::Wheel { x, y, .. }) = turned {
+            self.last_css = (x, y);
+        }
+        moved.into_iter().chain(turned.map(Told::Page)).collect()
     }
 
     fn left(&mut self) -> Vec<Told> {
@@ -2018,6 +2018,7 @@ mod tests {
         preview: Preview,
         state: UiState,
         now: f64,
+        window: Size,
         freezes: u64,
         last_seq: u64,
         arrived: Option<FrameMeta>,
@@ -2204,6 +2205,7 @@ mod tests {
                 preview,
                 state,
                 now: 0.0,
+                window: WINDOW,
                 freezes: 0,
                 last_seq: 0,
                 arrived: None,
@@ -2345,7 +2347,7 @@ mod tests {
         fn settle(&mut self) {
             self.preview
                 .sync(&mut self.tree, &mut self.text, &self.state);
-            self.tree.prepare(WINDOW, &mut self.text);
+            self.tree.prepare(self.window, &mut self.text);
             self.preview.placed(&self.tree);
         }
 
@@ -2880,6 +2882,31 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn a_button_is_released_where_the_page_was_last_turned_when_it_loses_the_pointer() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.press(pos);
+        bench.window.width -= 100.0;
+        bench.settle();
+        bench.wheel(pos);
+        bench.tree.set_hidden(bench.preview.area, true);
+        let events = inputs(&bench.send(Event::PointerLeave));
+        let [
+            InputEvent::Wheel {
+                x: turned_x,
+                y: turned_y,
+                ..
+            },
+            InputEvent::Release { x, y, .. },
+        ] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        near((turned_x, turned_y), (250.0, 60.0));
+        near((x, y), (250.0, 60.0));
     }
 
     #[test]
@@ -5088,7 +5115,8 @@ mod tests {
                             event:
                                 InputEvent::Move { x, y, .. }
                                 | InputEvent::Press { x, y, .. }
-                                | InputEvent::Release { x, y, .. },
+                                | InputEvent::Release { x, y, .. }
+                                | InputEvent::Wheel { x, y, .. },
                         } => Some((*x, *y)),
                         _ => None,
                     })

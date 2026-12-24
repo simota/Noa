@@ -5,9 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use noa_ipc::{
-    Attr, Client, ClientError, Panel, Row, Scope, ScopeSet, SendTextOptions, SpanColor, WireId,
-};
+use noa_ipc::{Attr, Client, ClientError, Panel, Row, Scope, ScopeSet, SendTextOptions, WireId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -315,11 +313,6 @@ enum InputLine {
 const SHORTEST_EDGE: usize = 20;
 const EMPTY_CELL: char = ' ';
 const SEPARATORS: [char; 2] = [EMPTY_CELL, '\u{a0}'];
-const PROMPT_SIGNS: [char; 3] = ['❯', '>', '›'];
-const CHOICE_SIGNS: [char; 8] = ['❯', '>', '›', '▶', '▸', '►', '➤', '→'];
-const ANSWERS: [&str; 2] = ["Yes", "No"];
-const DIALOG_KEYS: [&str; 2] = ["esc", "enter"];
-const DIALOG_HINTS: [&str; 6] = ["tab to ", "space to ", "any key", "y/n", "↑/↓", "↑↓"];
 const PASTED_BLOCKS: [&str; 2] = ["[Pasted", "[Image"];
 const SHORTCUTS_HINT: &str = "? for shortcuts";
 const MODE_HINT: &str = "(shift+tab to cycle)";
@@ -422,15 +415,11 @@ fn input_in(lines: &[Line], screen: EmptyScreen) -> Option<InputLine> {
     let mut tail = Vec::new();
     for part in screen.iter().rev() {
         if let Part::StatusLine = part {
-            let above_status = above
-                .iter()
-                .rposition(|line| !part.names(line))
-                .map_or(0, |at| at + 1);
-            let (rest, status) = above.split_at(above_status);
-            if fills_one_row_only(status) {
-                return None;
+            while let Some((line, rest)) = above.split_last()
+                && part.names(line)
+            {
+                above = rest;
             }
-            above = rest;
             continue;
         }
         let (line, rest) = above.split_last()?;
@@ -455,13 +444,6 @@ fn input_in(lines: &[Line], screen: EmptyScreen) -> Option<InputLine> {
     })
 }
 
-fn fills_one_row_only(rows: &[Line]) -> bool {
-    rows.iter().filter_map(Line::fill).any(|fill| {
-        rows.iter()
-            .any(|row| !row.is_blank() && row.drawn().all(|cell| cell.background != Some(fill)))
-    })
-}
-
 fn holds_one_frame(above: &[Line], tail: &[(&Part, &Line)]) -> bool {
     let edges: Vec<String> = tail
         .iter()
@@ -483,7 +465,7 @@ impl Part {
             Self::Input { sign, may_be_bare } => line
                 .after_sign(sign)
                 .is_some_and(|input| may_be_bare || !input.is_blank()),
-            Self::StatusLine => !line.is_edge() && !line.belongs_to_a_dialog(),
+            Self::StatusLine => !line.is_edge(),
             Self::ClaudeMode => line.is_claude_mode(),
             Self::Footer { text, more_after } => line.is_footer(text, more_after),
         }
@@ -506,54 +488,28 @@ impl Part {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    character: char,
-    faint: bool,
-    inverse: bool,
-    background: Option<SpanColor>,
-}
-
 #[derive(Clone, Debug)]
-struct Line(Vec<Cell>);
+struct Line(Vec<(char, bool)>);
 
 impl Line {
     fn of(row: &Row) -> Self {
         let cells = row.spans.iter().flat_map(|span| {
-            let has = |attr| {
-                span.attrs
-                    .as_ref()
-                    .is_some_and(|attrs| attrs.contains(&attr))
-            };
-            let (faint, inverse) = (has(Attr::Faint), has(Attr::Inverse));
-            span.text.chars().map(move |character| Cell {
-                character,
-                faint,
-                inverse,
-                background: span.bg,
-            })
+            let faint = span
+                .attrs
+                .as_ref()
+                .is_some_and(|attrs| attrs.contains(&Attr::Faint));
+            span.text.chars().map(move |character| (character, faint))
         });
         Self(cells.collect())
     }
 
     fn text(&self) -> String {
-        let text: String = self.0.iter().map(|cell| cell.character).collect();
+        let text: String = self.0.iter().map(|(character, _)| character).collect();
         text.trim_end_matches(EMPTY_CELL).to_owned()
     }
 
     fn is_blank(&self) -> bool {
         self.text().is_empty()
-    }
-
-    fn drawn(&self) -> impl Iterator<Item = &Cell> {
-        self.0.iter().filter(|cell| cell.character != EMPTY_CELL)
-    }
-
-    fn fill(&self) -> Option<SpanColor> {
-        let fill = self.drawn().next()?.background?;
-        self.drawn()
-            .all(|cell| cell.background == Some(fill))
-            .then_some(fill)
     }
 
     fn is_edge(&self) -> bool {
@@ -587,79 +543,29 @@ impl Line {
         let Some(mode) = text.strip_prefix("  ") else {
             return false;
         };
-        if mode.starts_with("--") {
-            return mode.starts_with("-- ") && vim_mode(mode).is_some();
-        }
-        let is_mode_text = mode.ends_with(MODE_HINT) && !mode.starts_with(EMPTY_CELL);
-        mode == SHORTCUTS_HINT || (is_mode_text && !self.belongs_to_a_dialog())
+        let names_a_vim_mode = mode.starts_with("-- ") && vim_mode(mode).is_some();
+        let ends_in_the_hint = mode.ends_with(MODE_HINT) && !mode.starts_with(EMPTY_CELL);
+        names_a_vim_mode || mode == SHORTCUTS_HINT || ends_in_the_hint
     }
 
     fn after_sign(&self, sign: char) -> Option<Line> {
-        let (first, rest) = self.0.split_first()?;
+        let ((first, _), rest) = self.0.split_first()?;
         let input = match rest.split_first() {
-            Some((separator, input)) if SEPARATORS.contains(&separator.character) => input,
+            Some(((separator, _), input)) if SEPARATORS.contains(separator) => input,
             _ => rest,
         };
-        (first.character == sign).then(|| Line(input.to_vec()))
+        (*first == sign).then(|| Line(input.to_vec()))
     }
 
     fn starts_with_a_sign(&self) -> bool {
-        self.text().trim_start().starts_with(PROMPT_SIGNS)
-    }
-
-    fn belongs_to_a_dialog(&self) -> bool {
-        let text = self.text().replace(MODE_HINT, "");
-        let framed = |character: char| character.is_whitespace() || is_box_drawing(character);
-        let text = text.trim_matches(framed);
-        self.0.iter().any(|cell| cell.inverse)
-            || is_option(text)
-            || is_command(text)
-            || asks(text)
-            || names_a_dialog_key(text)
+        self.text().trim_start().starts_with(['❯', '>', '›'])
     }
 
     fn is_untyped(&self) -> bool {
         let text = self.text();
-        self.drawn().all(|cell| cell.faint)
-            && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
+        let typed = |(character, faint): &(char, bool)| !faint && *character != EMPTY_CELL;
+        !self.0.iter().any(typed) && !PASTED_BLOCKS.iter().any(|block| text.contains(block))
     }
-}
-
-fn is_option(text: &str) -> bool {
-    let is_chosen = text
-        .strip_prefix(CHOICE_SIGNS)
-        .is_some_and(|chosen| !chosen.trim().is_empty());
-    let is_numbered = text
-        .split_once(['.', ')'])
-        .is_some_and(|(number, name)| is_number(number) && name.starts_with(char::is_whitespace));
-    let is_answer = ANSWERS.iter().any(|answer| {
-        text.strip_prefix(answer)
-            .is_some_and(|more| more.is_empty() || more.starts_with(','))
-    });
-    is_chosen || is_numbered || is_answer
-}
-
-fn is_command(text: &str) -> bool {
-    text.split_whitespace()
-        .next()
-        .and_then(|word| word.strip_prefix('/'))
-        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
-}
-
-fn asks(text: &str) -> bool {
-    text.match_indices(['?', '？']).any(|(at, mark)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + mark.len()..].chars().next();
-        before.is_some_and(|before| after.is_none() || !before.is_whitespace())
-            && !after.is_some_and(|after| after.is_ascii_alphanumeric())
-    })
-}
-
-fn names_a_dialog_key(text: &str) -> bool {
-    let text = text.to_lowercase();
-    text.split(|character: char| !character.is_alphanumeric())
-        .any(|word| DIALOG_KEYS.contains(&word))
-        || DIALOG_HINTS.iter().any(|hint| text.contains(hint))
 }
 
 fn vim_mode(text: &str) -> Option<&str> {
@@ -672,10 +578,6 @@ fn is_name(word: &str) -> bool {
         && word
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
-}
-
-fn is_box_drawing(character: char) -> bool {
-    ('\u{2500}'..='\u{257f}').contains(&character)
 }
 
 fn is_number(word: &str) -> bool {
@@ -908,7 +810,7 @@ mod tests {
 
     use noa_ipc::{
         Broadcaster, GridResult, IpcBackend, IpcError, PanelAgent, PanelExit, Server, ServerConfig,
-        Span, SpanColor, SplitDirection, TextResult, TextSource,
+        Span, SplitDirection, TextResult, TextSource,
     };
 
     use super::*;
@@ -1749,7 +1651,14 @@ mod tests {
 
     #[test]
     fn the_text_of_claudes_status_line_is_not_read() {
-        for text in ["❯ ", "下書き", PASTED_TEXT, "? for shortcuts"] {
+        for text in [
+            "❯ ",
+            "下書き",
+            PASTED_TEXT,
+            "? for shortcuts",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+        ] {
             for faint in [false, true] {
                 for at in 0..=2 {
                     let mut status = ClaudeSample::new().status;
@@ -1776,6 +1685,17 @@ mod tests {
         let vim_mode = claude.mode.spans.remove(1);
         assert_eq!(vim_mode.text, "-- INSERT -- ");
         takes_the_prompt("claude", claude.rows());
+    }
+
+    #[test]
+    fn any_text_that_ends_in_the_mode_hint_is_the_mode_row_of_claude() {
+        for text in [
+            "  ⏸ plan mode on (shift+tab to cycle)",
+            "  -- INSERT (shift+tab to cycle)",
+            "  ❯ 2. Yes (shift+tab to cycle)",
+        ] {
+            takes_the_prompt("claude", ClaudeSample::new().last(text).rows());
+        }
     }
 
     #[test]
@@ -1851,27 +1771,15 @@ mod tests {
         }
     }
 
-    fn permission_question() -> Vec<Row> {
-        plain(&[
+    #[test]
+    fn a_permission_question_in_place_of_claudes_input_leaves_it_unsure() {
+        let question = plain(&[
             " Bash command",
             "   cargo test",
             " Do you want to proceed?",
             " ❯ 1. Yes",
             "   2. No",
-        ])
-    }
-
-    fn command_menu() -> Vec<Row> {
-        plain(&[
-            "  /help     Show help",
-            "❯ /model    Set the model",
-            "  /memory   Edit the memory",
-        ])
-    }
-
-    #[test]
-    fn a_permission_question_in_place_of_claudes_input_leaves_it_unsure() {
-        let question = permission_question();
+        ]);
         refuses(
             "claude",
             ClaudeSample::new().rows_around(question.clone()),
@@ -1886,7 +1794,11 @@ mod tests {
 
     #[test]
     fn a_menu_below_claudes_input_leaves_it_unsure() {
-        let menu = command_menu();
+        let menu = plain(&[
+            "  /help     Show help",
+            "❯ /model    Set the model",
+            "  /memory   Edit the memory",
+        ]);
         let mut in_place_of_the_mode_row = ClaudeSample::new().rows();
         in_place_of_the_mode_row.pop();
         in_place_of_the_mode_row.extend(menu.clone());
@@ -1894,189 +1806,6 @@ mod tests {
         let mut below_the_mode_row = ClaudeSample::new().rows();
         below_the_mode_row.extend(menu);
         refuses("claude", below_the_mode_row, UNSURE);
-        let chosen_last = ClaudeSample::new().last("  ❯ 2. Yes (shift+tab to cycle)");
-        refuses("claude", chosen_last.rows(), UNSURE);
-    }
-
-    #[track_caller]
-    fn refuses_between_claudes_box_and_its_last_row(drawn: &[Row]) {
-        for at in 0..=2 {
-            let mut status = ClaudeSample::new().status;
-            status.splice(at..at, drawn.iter().cloned());
-            refuses("claude", ClaudeSample::new().status(status).rows(), UNSURE);
-        }
-        let alone = ClaudeSample::new().status(drawn.to_vec());
-        refuses("claude", alone.rows(), UNSURE);
-        let mut below_the_mode_row = ClaudeSample::new().rows();
-        below_the_mode_row.extend(drawn.iter().cloned());
-        below_the_mode_row.extend(plain(&["  ? for shortcuts"]));
-        refuses("claude", below_the_mode_row, UNSURE);
-    }
-
-    #[test]
-    fn a_menu_between_claudes_box_and_its_last_row_leaves_it_unsure() {
-        refuses_between_claudes_box_and_its_last_row(&command_menu());
-    }
-
-    #[test]
-    fn a_permission_question_between_claudes_box_and_its_last_row_leaves_it_unsure() {
-        refuses_between_claudes_box_and_its_last_row(&permission_question());
-    }
-
-    #[test]
-    fn one_row_of_a_choice_between_claudes_box_and_its_last_row_leaves_it_unsure() {
-        for text in [
-            "❯ Yes",
-            "❯\u{a0}Yes",
-            "❯Yes",
-            "> Yes",
-            "   › Yes",
-            "│ ❯ Yes │",
-            "  2. No",
-            "  2) No",
-            "│   2. No │",
-            " Esc to cancel · Tab to amend",
-            " Enter to select · ↑/↓ to navigate",
-        ] {
-            for faint in [false, true] {
-                refuses_between_claudes_box_and_its_last_row(&[row(&[(text, faint)])]);
-            }
-        }
-    }
-
-    #[test]
-    fn a_question_without_its_options_below_claudes_box_leaves_it_unsure() {
-        refuses_between_claudes_box_and_its_last_row(&permission_question()[..3]);
-        for text in [
-            " Do you want to proceed?",
-            " Do you want to proceed? (y/n)",
-            "│ Do you want to proceed? │",
-            "│ Do you want to proceed?│",
-            " Allow `cargo test`?",
-            " Proceed ?",
-            " 続けますか？",
-            " 続けますか？ はい",
-        ] {
-            refuses_between_claudes_box_and_its_last_row(&plain(&[text]));
-        }
-    }
-
-    fn inverse(text: &str) -> Row {
-        let mut drawn = row(&[(text, false)]);
-        drawn.spans[0].attrs = Some(vec![Attr::Inverse]);
-        drawn
-    }
-
-    fn filled(text: &str, color: u8) -> Row {
-        let mut drawn = row(&[(text, false)]);
-        drawn.spans[0].bg = Some(SpanColor::Palette(color));
-        drawn
-    }
-
-    #[test]
-    fn a_menu_that_shows_its_choice_in_inverse_leaves_claude_unsure() {
-        let mut menu = command_menu();
-        menu[1] = inverse("  /model    Set the model");
-        refuses_between_claudes_box_and_its_last_row(&menu);
-        refuses_between_claudes_box_and_its_last_row(&[
-            plain(&["  Default"]).remove(0),
-            inverse("  Opus"),
-        ]);
-        let mut buttons = plain(&["  Allow  "]);
-        buttons[0].spans.extend(inverse(" Deny ").spans);
-        refuses_between_claudes_box_and_its_last_row(&buttons);
-    }
-
-    #[test]
-    fn a_menu_that_shows_its_choice_by_its_background_leaves_claude_unsure() {
-        for chosen in [
-            filled("  Opus", 4),
-            Row {
-                row: 0,
-                spans: [row(&[("  ", false)]).spans, filled("Opus", 4).spans].concat(),
-            },
-        ] {
-            let [first, last] = ["  Default", "  Haiku"].map(|text| plain(&[text]).remove(0));
-            refuses_between_claudes_box_and_its_last_row(&[first, chosen, last]);
-        }
-    }
-
-    #[test]
-    fn a_status_line_with_a_background_of_its_own_takes_the_prompt() {
-        for status in [
-            vec![filled(" project ", 4)],
-            vec![filled(" project ", 4), filled(" main ", 4)],
-        ] {
-            takes_the_prompt("claude", ClaudeSample::new().status(status).rows());
-        }
-        let mut segments = filled(" project ", 4);
-        segments.spans.extend(filled(" main ", 5).spans);
-        let status = [vec![segments], ClaudeSample::new().status].concat();
-        takes_the_prompt("claude", ClaudeSample::new().status(status).rows());
-    }
-
-    #[test]
-    fn a_trust_question_below_claudes_box_leaves_it_unsure() {
-        let [question, no, yes, keys] = [
-            " Trust this folder?",
-            "   No, exit",
-            "   Yes, I trust this folder",
-            " enter to confirm · esc to cancel",
-        ];
-        let mut drawn = plain(&[question, no, yes, keys]);
-        drawn[1] = inverse(no);
-        refuses_between_claudes_box_and_its_last_row(&drawn);
-        for text in [question, no, yes, keys] {
-            refuses_between_claudes_box_and_its_last_row(&plain(&[text]));
-        }
-    }
-
-    #[test]
-    fn a_list_of_commands_below_claudes_box_leaves_it_unsure() {
-        for text in ["  /help     Show help", "/model", "│ /plugin:run  Run it │"] {
-            refuses_between_claudes_box_and_its_last_row(&plain(&[text]));
-        }
-    }
-
-    #[test]
-    fn the_keys_of_a_dialog_below_claudes_box_leave_it_unsure() {
-        for text in [
-            "  enter continue · esc back · ⌃c quit",
-            "  ENTER TO CONFIRM",
-            "  [Esc] cancel",
-            "  ↑/↓ Navigate",
-            "  Tab to amend",
-            "  Space to toggle",
-            "  Overwrite [y/N]",
-            "  Press any key",
-            "  ▸ Opus",
-        ] {
-            refuses_between_claudes_box_and_its_last_row(&plain(&[text]));
-        }
-    }
-
-    #[test]
-    fn a_status_line_with_a_sign_or_a_number_inside_it_takes_the_prompt() {
-        for text in [
-            "project ❯ main",
-            "➜  project",
-            "5.6 high",
-            "30% left",
-            "->12:00",
-            "/repo/widgets main",
-            "main ?2 https://example.com/?page=1",
-            "center description",
-            "Nothing to report",
-        ] {
-            let claude = ClaudeSample::new().status(plain(&[text]));
-            takes_the_prompt("claude", claude.rows());
-        }
-    }
-
-    #[test]
-    fn a_numbered_option_that_names_the_mode_key_is_no_mode_row_of_claude() {
-        let option = ClaudeSample::new().last("  2. Yes, allow all edits (shift+tab to cycle)");
-        refuses("claude", option.rows(), UNSURE);
     }
 
     #[test]
@@ -2112,8 +1841,6 @@ mod tests {
             "   -- INSERT --",
             "  --INSERT--",
             "  -- INSERT",
-            "  -- INSERT (shift+tab to cycle)",
-            "  --NORMAL-- (shift+tab to cycle)",
             "? for shortcuts",
             "  ? for shortcuts 続き",
             "⏵⏵ auto mode on (shift+tab to cycle)",

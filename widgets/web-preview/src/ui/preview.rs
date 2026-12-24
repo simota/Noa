@@ -205,21 +205,28 @@ fn typed(text: &str, held: Modifiers) -> InputEvent {
     InputEvent::Insert { text: text.into() }
 }
 
-fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Vec<InputEvent> {
-    let on_the_page = |turn: &&WheelTurn| map.to_css(turn.pos).is_some();
-    let turns: Vec<&WheelTurn> = turns.iter().filter(on_the_page).collect();
+struct Turned {
+    newest: usize,
+    css: (f64, f64),
+    event: InputEvent,
+}
+
+fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Vec<Turned> {
+    let on_the_page = |(_, turn): &(usize, &WheelTurn)| map.to_css(turn.pos).is_some();
+    let turns: Vec<(usize, &WheelTurn)> = turns.iter().enumerate().filter(on_the_page).collect();
     let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
-    let under_the_same_modifiers = turns.chunk_by(|turn, next| turn.mods == next.mods);
+    let under_the_same_modifiers = turns.chunk_by(|(_, turn), (_, next)| turn.mods == next.mods);
     let summed = under_the_same_modifiers.filter_map(|turns| {
-        let newest = turns.last()?;
-        let (x, y) = map.to_css(newest.pos)?;
-        Some(InputEvent::Wheel {
-            x,
-            y,
-            dx: scrolled(turns.iter().map(|turn| turn.delta.x).sum()),
-            dy: scrolled(turns.iter().map(|turn| turn.delta.y).sum()),
-            mods: newest.mods,
-        })
+        let (newest, WheelTurn { pos, mods, .. }) = *turns.last()?;
+        let css = map.to_css(*pos)?;
+        let event = InputEvent::Wheel {
+            x: css.0,
+            y: css.1,
+            dx: scrolled(turns.iter().map(|(_, turn)| turn.delta.x).sum()),
+            dy: scrolled(turns.iter().map(|(_, turn)| turn.delta.y).sum()),
+            mods: *mods,
+        };
+        Some(Turned { newest, css, event })
     });
     summed.collect()
 }
@@ -348,6 +355,13 @@ impl Whereabouts {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Moved {
+    at: Point,
+    mods: Mods,
+    turns_before: usize,
+}
+
 #[derive(Default)]
 struct Pointer {
     period: Period,
@@ -361,7 +375,7 @@ struct Pointer {
     last_press: Option<PagePress>,
     last_css: (f64, f64),
     caret: Point,
-    moved: Option<(Point, Mods)>,
+    moved: Option<Moved>,
     wheeled: Vec<WheelTurn>,
     whereabouts: Whereabouts,
     is_over_another_point: bool,
@@ -532,7 +546,11 @@ impl Pointer {
         let waits = self.period != Period::Nothing;
         if waits {
             self.hear_of_the_pointer();
-            self.moved = Some((at, mods));
+            self.moved = Some(Moved {
+                at,
+                mods,
+                turns_before: self.wheeled.len(),
+            });
         }
         waits
     }
@@ -567,16 +585,25 @@ impl Pointer {
     }
 
     fn flush(&mut self) -> Vec<Told> {
-        let moved = self.moved.take().and_then(|(at, mods)| self.go(at, mods));
+        let moved = self.moved.take();
         let wheeled = std::mem::take(&mut self.wheeled);
-        let turned = self
+        let mut before = self
             .map
             .map_or_else(Vec::new, |map| wheel_over_the_page(map, &wheeled));
-        if let Some(InputEvent::Wheel { x, y, .. }) = turned.last() {
-            self.last_css = (*x, *y);
+        let turns_before = moved.map_or(0, |moved| moved.turns_before);
+        let after = before.split_off(before.partition_point(|turned| turned.newest < turns_before));
+        let mut told = self.turn(before);
+        told.extend(moved.and_then(|Moved { at, mods, .. }| self.go(at, mods)));
+        told.extend(self.turn(after));
+        told
+    }
+
+    fn turn(&mut self, turned: Vec<Turned>) -> Vec<Told> {
+        if let Some(newest) = turned.last() {
+            self.last_css = newest.css;
         }
-        let turned = turned.into_iter().map(Told::Page);
-        moved.into_iter().chain(turned).collect()
+        let events = turned.into_iter().map(|turned| turned.event);
+        events.map(Told::Page).collect()
     }
 
     fn left(&mut self) -> Vec<Told> {
@@ -7138,29 +7165,144 @@ mod tests {
 
         #[test]
         fn a_turn_goes_before_the_drag_that_leaves_the_page_in_the_same_frame() {
-            let mut window = Window::browsing(ONE_PANE);
-            let pointer = window.at(150.0, 60.0);
-            window.hold(PRIMARY, pointer);
-            let page = window.map().unwrap().rect();
-            let sent = window.sent_while(|window| {
-                window.turn_the_wheel(pointer);
-                let pos = Point::new(pointer.x, window.size.height - 4.0);
-                assert!(pos.y > page.bottom());
-                window.send(Event::PointerMove { pos });
-                window.wait(A_MOMENT);
-            });
-            assert_eq!(turned(&sent[0]), Some(FIRST_TURN), "{sent:?}");
-            let [
-                _,
+            for leaves_the_area in [false, true] {
+                let mut window = Window::browsing(ONE_PANE);
+                let pointer = window.at(150.0, 60.0);
+                window.hold(PRIMARY, pointer);
+                let page = window.map().unwrap().rect();
+                let area = window.screen.panels.preview.area;
+                let area = window.screen.tree.window_rect(area).unwrap();
+                let pos = Point::new(
+                    pointer.x,
+                    if leaves_the_area {
+                        window.size.height - 4.0
+                    } else {
+                        page.bottom() + 3.0
+                    },
+                );
+                assert!(!page.contains(pos));
+                assert_eq!(area.contains(pos), !leaves_the_area);
+                let sent = window.sent_while(|window| {
+                    window.turn_the_wheel(pointer);
+                    window.send(Event::PointerMove { pos });
+                    window.wait(A_MOMENT);
+                });
+                assert_eq!(turned(&sent[0]), Some(FIRST_TURN), "{sent:?}");
+                let [
+                    _,
+                    Request::Input {
+                        event: InputEvent::Move { x, y, held, .. },
+                    },
+                ] = sent[..]
+                else {
+                    panic!("{sent:?}");
+                };
+                near((x, y), (150.0, CSS.1));
+                assert_eq!(held, Some(MouseButton::Left));
+            }
+        }
+
+        #[test]
+        fn a_move_and_the_turns_that_wait_go_in_the_order_in_which_the_last_of_each_was_made() {
+            #[derive(Clone, Copy)]
+            enum Done {
+                Move(f32),
+                Turn(f32),
+                Hold(Modifiers),
+            }
+            let plain = Modifiers::on_apple();
+            for (done, expected) in [
+                (
+                    &[Done::Move(150.0), Done::Turn(150.0)][..],
+                    &["move 150", "turn 150 by -20"][..],
+                ),
+                (
+                    &[Done::Turn(150.0), Done::Move(170.0)],
+                    &["turn 150 by -20", "move 170"],
+                ),
+                (
+                    &[Done::Move(150.0), Done::Turn(150.0), Done::Move(170.0)],
+                    &["turn 150 by -20", "move 170"],
+                ),
+                (
+                    &[Done::Turn(150.0), Done::Move(170.0), Done::Turn(170.0)],
+                    &["move 170", "turn 170 by -40"],
+                ),
+                (
+                    &[
+                        Done::Turn(150.0),
+                        Done::Move(170.0),
+                        Done::Hold(COMMAND),
+                        Done::Turn(170.0),
+                    ],
+                    &["turn 150 by -20", "move 170", "turn 170 by -20"],
+                ),
+                (
+                    &[
+                        Done::Turn(150.0),
+                        Done::Hold(COMMAND),
+                        Done::Turn(150.0),
+                        Done::Hold(plain),
+                        Done::Move(170.0),
+                    ],
+                    &["turn 150 by -20", "turn 150 by -20", "move 170"],
+                ),
+            ] {
+                for is_held in [false, true] {
+                    let mut window = Window::browsing(ONE_PANE);
+                    if is_held {
+                        window.hold(PRIMARY, window.at(150.0, 60.0));
+                    }
+                    let mut sent = window.sent_while(|window| {
+                        for step in done {
+                            match *step {
+                                Done::Move(css_x) => {
+                                    let pos = window.at(css_x, 60.0);
+                                    window.send(Event::PointerMove { pos });
+                                }
+                                Done::Turn(css_x) => window.turn_the_wheel(window.at(css_x, 60.0)),
+                                Done::Hold(keys) => window.send(Event::ModifiersChanged(keys)),
+                            }
+                        }
+                        window.wait(A_MOMENT);
+                        window
+                            .screen
+                            .tree
+                            .set_hidden(window.screen.panels.preview.area, true);
+                        window.settle();
+                    });
+                    let last = |request: &Request| match request {
+                        Request::Input {
+                            event:
+                                InputEvent::Move { x, .. }
+                                | InputEvent::Wheel { x, .. }
+                                | InputEvent::Release { x, .. },
+                        } => x.round(),
+                        _ => panic!("{request:?}"),
+                    };
+                    if is_held {
+                        let release = sent.pop().unwrap();
+                        assert_eq!(released_at(&release), Some(last(&sent[sent.len() - 1])));
+                    }
+                    let words: Vec<String> = sent
+                        .iter()
+                        .map(|request| match turned(request) {
+                            Some([x, _, by]) => format!("turn {x} by {by}"),
+                            None => format!("move {}", last(request)),
+                        })
+                        .collect();
+                    assert_eq!(words, expected, "held: {is_held}");
+                }
+            }
+        }
+
+        fn released_at(request: &Request) -> Option<f64> {
+            match request {
                 Request::Input {
-                    event: InputEvent::Move { x, y, held, .. },
-                },
-            ] = sent[..]
-            else {
-                panic!("{sent:?}");
-            };
-            near((x, y), (150.0, CSS.1));
-            assert_eq!(held, Some(MouseButton::Left));
+                    event: InputEvent::Release { x, .. },
+                } => Some(x.round()),
+                _ => None,
+            }
         }
 
         fn segment(window: &Window, label: &str) -> usize {
@@ -8455,41 +8597,48 @@ mod tests {
                     return Vec::new();
                 }
                 let waiting = self.waiting(self.log.len());
-                let newest = waiting.iter().rev().find_map(|heard| match heard {
-                    Heard::Move(place) => Some(*place),
-                    _ => None,
-                });
+                let newest =
+                    (waiting.iter().enumerate().rev()).find_map(|(at, heard)| match heard {
+                        Heard::Move(place) => Some((at, *place)),
+                        _ => None,
+                    });
                 let held = self.counting().last().map(|(_, button)| *button);
                 let is_up = self.down(self.log.len()).is_empty();
                 let moved = newest
-                    .filter(|place| held.is_some() || (is_up && place.is_inside))
-                    .map(|place| InputEvent::Move {
-                        x: place.clamped.0,
-                        y: place.clamped.1,
-                        held,
-                        mods: place.mods,
+                    .filter(|(_, place)| held.is_some() || (is_up && place.is_inside))
+                    .map(|(at, place)| {
+                        let (x, y) = place.clamped;
+                        let mods = place.mods;
+                        (at, InputEvent::Move { x, y, held, mods })
                     });
-                let turns: Vec<Place> = waiting
+                let turns: Vec<(usize, Place)> = waiting
                     .iter()
-                    .filter_map(|heard| match heard {
-                        Heard::Wheel(place) if place.is_inside => Some(*place),
+                    .enumerate()
+                    .filter_map(|(at, heard)| match heard {
+                        Heard::Wheel(place) if place.is_inside => Some((at, *place)),
                         _ => None,
                     })
                     .collect();
                 let per_point = self.css.0 / f64::from(self.page.width);
-                let runs = turns.chunk_by(|turn, next| turn.mods == next.mods);
+                let runs = turns.chunk_by(|(_, turn), (_, next)| turn.mods == next.mods);
                 let turned = runs.map(|run| {
-                    let newest = run[run.len() - 1];
-                    InputEvent::Wheel {
+                    let (at, newest) = run[run.len() - 1];
+                    let turn = InputEvent::Wheel {
                         x: newest.clamped.0,
                         y: newest.clamped.1,
                         dx: 0.0,
                         dy: -f64::from(TURN) * per_point * run.len() as f64,
                         mods: newest.mods,
-                    }
+                    };
+                    (at, turn)
                 });
-                let events = moved.into_iter().chain(turned);
-                events.map(|event| Request::Input { event }).collect()
+                let mut events: Vec<(usize, InputEvent)> =
+                    moved.into_iter().chain(turned).collect();
+                events.sort_by_key(|(at, _)| *at);
+                let in_order = events.into_iter();
+                in_order
+                    .map(|(_, event)| Request::Input { event })
+                    .collect()
             }
 
             fn sent_since_it_began(&self) -> impl DoubleEndedIterator<Item = &Request> {

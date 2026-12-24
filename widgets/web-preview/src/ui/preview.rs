@@ -1768,7 +1768,7 @@ impl Preview {
 
     fn hint(&self, tree: &UiTree, state: &UiState) -> String {
         let composition = &self.display.pointer.borrow().composition;
-        if !composition.is_empty() {
+        if !composition.is_empty() && tree.focused() == Some(self.area) {
             return format!("変換中: {composition}");
         }
         self.trouble
@@ -7190,6 +7190,24 @@ mod tests {
                 window.wait(A_MOMENT);
             });
             assert_eq!(turns(&sent), [(-60.0, false), (-20.0, true)]);
+        }
+
+        #[test]
+        fn the_line_under_the_page_drops_a_composition_that_the_focus_has_left() {
+            let mut window = Window::browsing(ONE_PANE);
+            window.click(window.at(150.0, 60.0));
+            window.send(Event::Composition {
+                text: "にほ".into(),
+                cursor: None,
+            });
+            let hint = |window: &Window| {
+                let tree = &window.screen.tree;
+                let label = tree.get::<Label>(window.screen.panels.preview.hint);
+                label.unwrap().text().to_owned()
+            };
+            assert_eq!(hint(&window), "変換中: にほ");
+            window.press_command('l');
+            assert!(!hint(&window).contains("にほ"));
         }
     }
 

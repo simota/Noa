@@ -271,7 +271,7 @@ Keyboard, while the page area has the focus:
 | `KeyDown` of Space or a character | Not sent: `Text` follows for the same press. With Ctrl no `Text` follows, so it is sent like a named key |
 | `Text` of one ASCII character, a space included | `keyDown` with `text`, then `keyUp`, so the page sees key events |
 | Any other `Text` (a committed IME text, a paste) | `Input.insertText` |
-| `Composition` | Not sent. The uncommitted text shows in a line under the page |
+| `Composition` | Not sent. The uncommitted text shows in a line under the page, as long as the page area has the focus |
 | `KeyDown` with Cmd | The widget's own shortcuts; ⌘C, ⌘X, ⌘V, ⌘A and ⌘Z go to the page as `commands` of `Input.dispatchKeyEvent` |
 | Escape | To the page; ⇧Escape leaves the page area |
 

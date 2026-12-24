@@ -1793,6 +1793,20 @@ mod tests {
     }
 
     #[test]
+    fn a_real_permission_question_under_a_dotted_rule_in_place_of_claudes_box_leaves_it_unsure() {
+        let mut screen = ClaudeSample::new().above;
+        screen.extend(plain(&[
+            &"╌".repeat(176),
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and don't ask again for NAME in PATH",
+            "   3. No",
+            " tab to amend · ctrl+x r to report unwanted prompt · esc to cancel",
+        ]));
+        refuses("claude", screen, UNSURE);
+    }
+
+    #[test]
     fn a_menu_below_claudes_input_leaves_it_unsure() {
         let menu = plain(&[
             "  /help     Show help",

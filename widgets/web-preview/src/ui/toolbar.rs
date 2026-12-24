@@ -13,6 +13,7 @@ use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
 use super::panel::{Action, Asked, Mode, Panel, UiState};
+use super::preview::take_the_input_that_waits;
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
 
@@ -198,6 +199,47 @@ impl Toolbar {
         });
     }
 
+    fn act_on(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        let source = message.source;
+        if let Some(TextSubmitted(address)) = message.downcast_ref()
+            && source == self.address
+        {
+            return self.open(address, state);
+        }
+        if message.downcast_ref::<TextChanged>().is_some() && source == self.address {
+            self.edited = true;
+            return Vec::new();
+        }
+        if let Some(SelectionChanged(segment)) = message.downcast_ref()
+            && source == self.viewports
+        {
+            return vec![Self::choose_viewport(*segment)];
+        }
+        if let Some(ValueChanged(value)) = message.downcast_ref() {
+            let changed = |side: &Side| (source == side.field).then_some(*value as u32);
+            let (width, height) = (changed(&self.width), changed(&self.height));
+            if width.or(height).is_some() {
+                return vec![resize(width, height)];
+            }
+        }
+        if message.downcast_ref::<ShortcutPressed>().is_some() {
+            if source == self.address {
+                self.edit_address(tree);
+                return Vec::new();
+            }
+            let request = if source == self.reload {
+                reload(state).map(Action::Request)
+            } else {
+                self.press(source, state)
+            };
+            return request.into_iter().collect();
+        }
+        if message.downcast_ref::<ButtonClicked>().is_some() {
+            return self.press(source, state).into_iter().collect();
+        }
+        Vec::new()
+    }
+
     fn press(&self, source: WidgetId, state: &UiState) -> Option<Action> {
         if source == self.annotate {
             return can_switch_mode(state).then_some(Action::SetMode(match state.mode {
@@ -372,44 +414,14 @@ impl Panel for Toolbar {
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
-        let source = message.source;
-        if let Some(TextSubmitted(address)) = message.downcast_ref()
-            && source == self.address
-        {
-            return self.open(address, state);
+        let actions = self.act_on(message, tree, state);
+        let is_a_request = |action: &Action| matches!(action, Action::Request(_));
+        if !actions.iter().any(is_a_request) {
+            return actions;
         }
-        if message.downcast_ref::<TextChanged>().is_some() && source == self.address {
-            self.edited = true;
-            return Vec::new();
-        }
-        if let Some(SelectionChanged(segment)) = message.downcast_ref()
-            && source == self.viewports
-        {
-            return vec![Self::choose_viewport(*segment)];
-        }
-        if let Some(ValueChanged(value)) = message.downcast_ref() {
-            let changed = |side: &Side| (source == side.field).then_some(*value as u32);
-            let (width, height) = (changed(&self.width), changed(&self.height));
-            if width.or(height).is_some() {
-                return vec![resize(width, height)];
-            }
-        }
-        if message.downcast_ref::<ShortcutPressed>().is_some() {
-            if source == self.address {
-                self.edit_address(tree);
-                return Vec::new();
-            }
-            let request = if source == self.reload {
-                reload(state).map(Action::Request)
-            } else {
-                self.press(source, state)
-            };
-            return request.into_iter().collect();
-        }
-        if message.downcast_ref::<ButtonClicked>().is_some() {
-            return self.press(source, state).into_iter().collect();
-        }
-        Vec::new()
+        let mut in_order = take_the_input_that_waits(tree);
+        in_order.extend(actions);
+        in_order
     }
 
     fn placed(&mut self, tree: &UiTree) {

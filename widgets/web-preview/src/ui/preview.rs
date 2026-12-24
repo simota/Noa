@@ -699,7 +699,10 @@ impl PageArea {
     fn key(&self, cx: &mut EventCx, key: Key, held: Modifiers) {
         let mut pointer = self.pointer.borrow_mut();
         match key_use(key, held) {
-            KeyUse::Window => return,
+            KeyUse::Window => {
+                let told = pointer.flush();
+                return tell(cx, &mut pointer, told);
+            }
             KeyUse::TextFollows => {}
             KeyUse::LeavesPage => {
                 let told = pointer.flush();
@@ -1319,6 +1322,24 @@ pub(crate) struct Preview {
 
 fn input(event: InputEvent) -> Action {
     Action::Request(Request::Input { event })
+}
+
+fn page_area(tree: &UiTree, within: WidgetId) -> Option<&PageArea> {
+    let mut children = tree.children(within).iter();
+    tree.get::<PageArea>(within)
+        .or_else(|| children.find_map(|&child| page_area(tree, child)))
+}
+
+pub(super) fn take_the_input_that_waits(tree: &UiTree) -> Vec<Action> {
+    let Some(area) = tree.root().and_then(|root| page_area(tree, root)) else {
+        return Vec::new();
+    };
+    let told = area.pointer.borrow_mut().flush().into_iter();
+    told.filter_map(|told| match told {
+        Told::Page(event) => Some(input(event)),
+        Told::Dragged | Told::Picked(_) | Told::Over(_) => None,
+    })
+    .collect()
 }
 
 fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
@@ -3488,6 +3509,26 @@ mod tests {
         }
         for key in [Key::Char('r'), Key::Char('l'), Key::Enter] {
             assert_eq!(bench.key(key, COMMAND), []);
+        }
+    }
+
+    #[test]
+    fn a_key_that_stays_with_the_window_sends_what_waits_first() {
+        let mut bench = Bench::browsing();
+        let pos = bench.at(150.0, 60.0);
+        bench.focus_page();
+        for (key, modifiers) in [(Key::Char('l'), COMMAND), (Key::Char('['), COMMAND)] {
+            bench.move_to(pos);
+            bench.wheel(pos);
+            let sent = inputs(&bench.key(key, modifiers));
+            assert!(
+                matches!(
+                    sent[..],
+                    [InputEvent::Move { .. }, InputEvent::Wheel { .. }]
+                ),
+                "{sent:?}"
+            );
+            assert_eq!(bench.wait(0.1), []);
         }
     }
 
@@ -6072,7 +6113,7 @@ mod tests {
         }
 
         impl Window {
-            fn marking(size: Size) -> Self {
+            fn connected(size: Size, session: SessionView) -> Self {
                 let peer = Rc::new(Peer::default());
                 let link = Box::new(PeerLink(peer.clone()));
                 let is_called = Arc::new(AtomicBool::new(false));
@@ -6086,14 +6127,29 @@ mod tests {
                     size,
                     now: 0.0,
                 };
+                let session = LinkEvent::Session(Box::new(session));
+                window.receive(vec![LinkEvent::Connected, session]);
+                window
+            }
+
+            fn marking(size: Size) -> Self {
                 let session = SessionView {
                     frozen: Some(frozen(1)),
                     ..view()
                 };
-                let session = LinkEvent::Session(Box::new(session));
-                window.receive(vec![LinkEvent::Connected, session]);
+                let mut window = Self::connected(size, session);
                 window.screen.state.mode = Mode::Annotate;
                 window.show_picture(1);
+                window
+            }
+
+            fn browsing(size: Size) -> Self {
+                let session = SessionView {
+                    can_go_forward: true,
+                    ..view()
+                };
+                let mut window = Self::connected(size, session);
+                window.show(None);
                 window
             }
 
@@ -6108,7 +6164,11 @@ mod tests {
             }
 
             fn show_picture(&mut self, id: u64) {
-                let shown = Ok((meta(1, Some(id)), picture()));
+                self.show(Some(id));
+            }
+
+            fn show(&mut self, frozen: Option<u64>) {
+                let shown = Ok((meta(1, frozen), picture()));
                 self.screen.panels.preview.receive(shown);
                 self.receive(Vec::new());
             }
@@ -6154,6 +6214,41 @@ mod tests {
             fn press_key(&mut self, key: Key) {
                 let modifiers = Modifiers::on_apple();
                 self.send(Event::KeyDown { key, modifiers });
+            }
+
+            fn turn_the_wheel(&mut self, pos: Point) {
+                let delta = Point::new(0.0, 10.0);
+                self.send(Event::Wheel { pos, delta });
+            }
+
+            fn press_command(&mut self, key: char) {
+                let (key, modifiers) = (Key::Char(key), COMMAND);
+                self.send(Event::KeyDown { key, modifiers });
+            }
+
+            fn find(&self, is_it: impl Fn(&UiTree, WidgetId) -> bool) -> WidgetId {
+                let tree = &self.screen.tree;
+                let mut left: Vec<WidgetId> = tree.root().into_iter().collect();
+                while let Some(id) = left.pop() {
+                    if is_it(tree, id) {
+                        return id;
+                    }
+                    left.extend(tree.children(id));
+                }
+                panic!("no such widget");
+            }
+
+            fn focus_the_button(&mut self, label: &str) {
+                let has_the_label = |button: &Button| button.label() == label;
+                let button =
+                    self.find(|tree, id| tree.get::<Button>(id).is_some_and(has_the_label));
+                self.screen.tree.set_focus(Some(button));
+            }
+
+            fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
+                let earlier = self.peer.requests.borrow().len();
+                act(self);
+                self.peer.requests.borrow()[earlier..].to_vec()
             }
 
             fn switch_by_keys(&mut self, pane: Pane) {
@@ -6537,6 +6632,81 @@ mod tests {
             }
             window.rest(pointer);
             assert_eq!(window.asked().len(), 2);
+        }
+
+        #[test]
+        fn what_waits_goes_before_a_request_of_the_toolbar_wherever_the_focus_is() {
+            type Focus = fn(&mut Window, Point);
+            let on_the_page: Focus = |window, pointer| window.click(pointer);
+            let on_the_address: Focus = |window, _| window.press_command('l');
+            let nowhere: Focus = |window, _| window.screen.tree.set_focus(None);
+            for focus in [on_the_page, on_the_address, nowhere] {
+                for (key, expected) in [
+                    ('[', HistoryStep::Back),
+                    (']', HistoryStep::Forward),
+                    ('r', HistoryStep::Reload),
+                ] {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let pointer = window.at(150.0, 60.0);
+                    focus(&mut window, pointer);
+                    window.wait(A_MOMENT);
+                    let sent = window.sent_while(|window| {
+                        window.turn_the_wheel(pointer);
+                        window.press_command(key);
+                    });
+                    let [
+                        Request::Input {
+                            event: InputEvent::Wheel { .. },
+                        },
+                        Request::History { step },
+                    ] = sent[..]
+                    else {
+                        panic!("{sent:?}");
+                    };
+                    assert_eq!(step, expected);
+                    assert_eq!(window.sent_while(|window| window.wait(A_MOMENT)), []);
+                }
+            }
+        }
+
+        #[test]
+        fn what_waits_goes_before_a_button_or_an_address_that_is_entered_by_keys() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.focus_the_button("戻る");
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                window.press_key(Key::Space);
+            });
+            assert!(
+                matches!(sent[..], [Request::Input { .. }, Request::History { .. }]),
+                "{sent:?}"
+            );
+
+            window.press_command('l');
+            window.send(Event::Text("http://localhost:4000/".into()));
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                window.press_key(Key::Enter);
+            });
+            assert!(
+                matches!(sent[..], [Request::Input { .. }, Request::Open { .. }]),
+                "{sent:?}"
+            );
+            assert_eq!(window.sent_while(|window| window.wait(A_MOMENT)), []);
+        }
+
+        #[test]
+        fn what_waits_is_dropped_when_the_page_is_frozen_by_a_key() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.focus_the_button("注釈");
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                window.press_key(Key::Space);
+                window.wait(A_MOMENT);
+            });
+            assert_eq!(sent, [Request::Freeze]);
         }
     }
 

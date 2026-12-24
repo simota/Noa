@@ -8110,6 +8110,24 @@ mod tests {
         }
 
         #[test]
+        fn the_frame_that_sends_a_side_already_shows_that_the_last_notice_is_over() {
+            let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+            window.focus("幅");
+            window.draw();
+            window.send(Event::Text("700".into()));
+            window.screen.notice = "コピーしました".into();
+            window.settle();
+            window.take_without_a_frame(&chord('l'));
+            assert_ne!(window.screen.notice, "");
+            window.screen.prepare(window.size, &mut window.text);
+            assert_eq!(window.screen.notice, "");
+            let drawn = |window: &Window| window.screen.tree.display_list().commands().to_vec();
+            let in_one_frame = drawn(&window);
+            window.draw();
+            assert_eq!(drawn(&window), in_one_frame);
+        }
+
+        #[test]
         fn a_side_that_was_typed_is_dropped_when_the_loss_comes_before_the_frame() {
             let mut window = Window::connected(ONE_PANE, of_a_custom_size());
             window.focus("幅");

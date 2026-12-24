@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.47] - 2026-12-25
+
+agy and codex workers no longer stall on their folder trust screen in a small
+pane or right after a spawn.
+
+### Changed
+
+- The orchestration skill lets the orchestrator accept the folder trust prompt
+  of a worker it spawned in this repository, not only in a worktree of it.
+
+### Fixed
+
+- Noa answers the folder trust screens of codex and agy in small panes too.
+  codex leaves out blank rows, the folder path and the end of its footer there,
+  and agy cuts its screen off, so Noa did not recognise them. A pane too small
+  to show the trusting choice still waits for you.
+- `+ctl spawn --task` waits for Noa to answer agy's trust screen before it
+  sends the task. It gave up with `"sent":false` just before the answer.
+
 ## [0.9.46] - 2026-12-24
 
 The agent skills now come with Noa, and workers started in parallel share one

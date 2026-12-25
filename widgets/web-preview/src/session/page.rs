@@ -211,12 +211,27 @@ struct Step {
 
 struct AwaitedPicture {
     due: Instant,
-    refusal: Option<Error>,
+    silent_since: Instant,
+    refused_start: Option<Error>,
+    refused_stop: Option<Error>,
 }
 
 impl AwaitedPicture {
+    fn from(now: Instant, limit: Duration) -> Self {
+        Self {
+            due: now + limit,
+            silent_since: now,
+            refused_start: None,
+            refused_stop: None,
+        }
+    }
+
+    fn forget_the_refusals(&mut self) {
+        (self.refused_start, self.refused_stop) = (None, None);
+    }
+
     fn reason(&self) -> String {
-        match &self.refusal {
+        match self.refused_stop.as_ref().or(self.refused_start.as_ref()) {
             Some(error) => {
                 let failed = "ページの画像を受け取れませんでした";
                 keeping_cause(error.clone(), ErrorCode::Unavailable, failed).message
@@ -1723,7 +1738,7 @@ impl Page {
         };
         self.cast = Cast::refused();
         if let Some(awaited) = &mut self.awaited_picture {
-            awaited.refusal = Some(error);
+            awaited.refused_start = Some(error);
         }
     }
 
@@ -1738,8 +1753,8 @@ impl Page {
             Ok(_) => Cast::Off,
             Err(_) => Cast::refused(),
         };
-        if let (Some(awaited), Err(error)) = (&mut self.awaited_picture, answer) {
-            awaited.refusal = Some(error);
+        if let Some(awaited) = &mut self.awaited_picture {
+            awaited.refused_stop = answer.err();
         }
         self.follow_watchers(state);
     }
@@ -1750,6 +1765,7 @@ impl Page {
     }
 
     fn follow_the_cast(&mut self, state: &mut State, now: Instant) {
+        let is_refused = matches!(self.cast, Cast::Refused { .. });
         if matches!(self.cast, Cast::Refused { again } if now >= again) {
             self.stop_the_cast();
         }
@@ -1757,10 +1773,14 @@ impl Page {
             return self.await_a_picture_anew(state);
         }
         let limit = self.limits.picture;
-        let awaited = self.awaited_picture.get_or_insert_with(|| AwaitedPicture {
-            due: now + limit,
-            refusal: None,
-        });
+        let awaited = self
+            .awaited_picture
+            .get_or_insert_with(|| AwaitedPicture::from(now, limit));
+        if is_refused {
+            awaited.silent_since = now;
+        } else if now >= awaited.silent_since + limit / 2 {
+            awaited.forget_the_refusals();
+        }
         state.no_picture = (now >= awaited.due).then(|| awaited.reason());
     }
 
@@ -3945,6 +3965,117 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             end(&mut bench);
             assert_eq!(bench.reason(), None, "{number}");
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Said {
+        Refuses(&'static str),
+        Confirms(&'static str),
+        Repeats,
+        Commits,
+        Paints,
+        IsResized,
+    }
+
+    impl Said {
+        fn to(self, bench: &mut CastBench) {
+            match self {
+                Said::Refuses(method) => return bench.refuse(method),
+                Said::Confirms(method) => bench.confirm(method),
+                Said::Repeats => {
+                    let stops = bench.times(STOP);
+                    bench.tick_after(2 * CAST_AGAIN_AFTER);
+                    assert_eq!(bench.times(STOP), stops + 1);
+                }
+                Said::Commits => bench.commit(),
+                Said::Paints => bench.paint(),
+                Said::IsResized => bench.resize(Viewport::MOBILE),
+            }
+            bench.tick_after(Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_silent_browser_is_not_said_to_refuse_because_it_did_so_before() {
+        let start_refused_once = [Said::Refuses(START), Said::Repeats, Said::Confirms(STOP)];
+        let stop_refused_once = [
+            Said::Commits,
+            Said::Refuses(STOP),
+            Said::Repeats,
+            Said::Confirms(STOP),
+            Said::Paints,
+        ];
+        let nothing_but_the_repetition_is_open = [Said::Refuses(START), Said::Repeats];
+        let refused_before_the_commit = [
+            Said::Refuses(START),
+            Said::Commits,
+            Said::Paints,
+            Said::Repeats,
+            Said::Confirms(STOP),
+        ];
+        let refused_before_a_resize = [
+            Said::Refuses(START),
+            Said::Repeats,
+            Said::IsResized,
+            Said::Confirms(STOP),
+        ];
+        let stories: [&[Said]; 5] = [
+            &start_refused_once,
+            &stop_refused_once,
+            &nothing_but_the_repetition_is_open,
+            &refused_before_the_commit,
+            &refused_before_a_resize,
+        ];
+        for story in stories {
+            let mut bench = CastBench::starting();
+            for said in story {
+                said.to(&mut bench);
+            }
+            bench.tick_after(Limits::default().picture);
+            assert_eq!(bench.reason().as_deref(), Some(SILENCE), "{story:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_that_succeeds_at_last_leaves_no_refusal_to_a_start_without_an_answer() {
+        let mut bench = CastBench::starting();
+        let limit = Limits::default().picture;
+        bench.tick_after(limit - 4 * CAST_AGAIN_AFTER);
+        bench.ask(stop());
+        for said in [Said::Refuses(STOP), Said::Repeats, Said::Confirms(STOP)] {
+            said.to(&mut bench);
+        }
+        assert_eq!(bench.times(START), 2);
+        bench.tick_after(2 * CAST_AGAIN_AFTER);
+        assert_eq!(bench.reason().as_deref(), Some(SILENCE));
+    }
+
+    #[test]
+    fn a_start_that_goes_on_being_refused_shows_its_reason_at_every_moment() {
+        let mut bench = CastBench::starting();
+        let round = [
+            Said::Refuses(START),
+            Said::Repeats,
+            Said::Refuses(STOP),
+            Said::Repeats,
+            Said::Confirms(STOP),
+        ];
+        let mut shown = Vec::new();
+        for _ in 0..30 {
+            for said in round {
+                said.to(&mut bench);
+                shown.extend(bench.reason());
+            }
+        }
+        let is_of = |method: &str| {
+            let mut reasons = shown.iter();
+            let whole = format!("ページの画像を受け取れませんでした（{method}）");
+            reasons.any(|reason| *reason == whole)
+        };
+        assert!(is_of(START) && is_of(STOP), "{shown:?}");
+        assert!(!shown.iter().any(|reason| reason == SILENCE), "{shown:?}");
+        assert_eq!(bench.reason(), shown.last().cloned());
+        assert!(shown.last().unwrap().contains(START), "{shown:?}");
     }
 
     #[test]

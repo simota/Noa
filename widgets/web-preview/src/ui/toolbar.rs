@@ -49,42 +49,56 @@ fn has_a_page(state: &UiState) -> bool {
     is_live(state) && state.view.as_ref().is_some_and(is_there)
 }
 
-fn is_frozen(state: &UiState) -> bool {
-    let has_a_frozen_page =
-        |view: &SessionView| view.phase == Phase::Ready && view.frozen.is_some();
-    state.lost.is_none() && state.view.as_ref().is_some_and(has_a_frozen_page)
+fn frozen_picture(state: &UiState) -> Option<u64> {
+    let view = state.view.as_ref()?;
+    let is_there = state.lost.is_none() && view.phase == Phase::Ready;
+    view.frozen
+        .as_ref()
+        .filter(|_| is_there)
+        .map(|frozen| frozen.id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Offer {
     Annotate,
-    EndAnnotating,
-    Resume,
+    EndAnnotating { picture: Option<u64> },
+    Resume { picture: u64 },
 }
 
 impl Offer {
     fn of(state: &UiState) -> Option<Self> {
-        match state.mode {
-            Mode::Annotate => Some(Offer::EndAnnotating),
-            Mode::Browse if is_frozen(state) => Some(Offer::Resume),
-            Mode::Browse => has_a_page(state).then_some(Offer::Annotate),
+        match (state.mode, frozen_picture(state)) {
+            (Mode::Annotate, picture) => Some(Offer::EndAnnotating { picture }),
+            (Mode::Browse, Some(picture)) => Some(Offer::Resume { picture }),
+            (Mode::Browse, None) => has_a_page(state).then_some(Offer::Annotate),
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Offer::Annotate | Offer::EndAnnotating => ANNOTATE,
-            Offer::Resume => RESUME,
+            Offer::Annotate | Offer::EndAnnotating { .. } => ANNOTATE,
+            Offer::Resume { .. } => RESUME,
         }
     }
 
     fn action(self) -> Action {
         match self {
             Offer::Annotate => Action::SetMode(Mode::Annotate),
-            Offer::EndAnnotating => Action::SetMode(Mode::Browse),
-            Offer::Resume => Action::Request(Request::Unfreeze),
+            Offer::EndAnnotating { .. } => Action::SetMode(Mode::Browse),
+            Offer::Resume { .. } => Action::Request(Request::Unfreeze),
         }
     }
+}
+
+fn is_still_offered(began: Option<Offer>, now: Option<Offer>) -> bool {
+    let has_got_its_picture = matches!(
+        (began, now),
+        (
+            Some(Offer::EndAnnotating { picture: None }),
+            Some(Offer::EndAnnotating { .. })
+        )
+    );
+    began == now || has_got_its_picture
 }
 
 #[derive(Default)]
@@ -114,6 +128,13 @@ impl Offered {
         };
     }
 
+    fn follow(&mut self, offer: Option<Offer>) {
+        self.newest = offer;
+        if let Some(began) = &mut self.at_the_press {
+            *began = offer.filter(|_| is_still_offered(*began, offer));
+        }
+    }
+
     fn is_drawn(&mut self) {
         self.on_show = self.newest;
         self.of_this_input = None;
@@ -122,7 +143,7 @@ impl Offered {
     fn taken(&self, state: &UiState) -> Option<Offer> {
         let present = Offer::of(state);
         let began_with = self.of_this_input.unwrap_or(present);
-        present.filter(|_| began_with == present)
+        present.filter(|_| is_still_offered(began_with, present))
     }
 }
 
@@ -548,7 +569,7 @@ impl Panel for Toolbar {
             button.set_label(cx, if loading { STOP } else { RELOAD });
         });
         let offer = Offer::of(state);
-        self.offered.newest = offer;
+        self.offered.follow(offer);
         for (button, enabled) in [
             (self.back, step(state, HistoryStep::Back).is_some()),
             (self.forward, step(state, HistoryStep::Forward).is_some()),
@@ -1951,6 +1972,95 @@ mod tests {
                     assert_eq!(bench.click_at(pos).len(), 1);
                 }
             }
+        }
+    }
+
+    fn hear_of_another_freeze(view: &mut SessionView) {
+        hear_that_it_goes_on(view);
+        let id = frozen().id + 1;
+        view.frozen = Some(FrozenFrame { id, ..frozen() });
+    }
+
+    #[test]
+    fn a_click_does_not_count_once_its_word_was_replaced_even_if_the_word_is_back() {
+        type Views = &'static [fn(&mut SessionView)];
+        let resumed = Action::Request(Request::Unfreeze);
+        let annotated = Action::SetMode(Mode::Annotate);
+        let ended = Action::SetMode(Mode::Browse);
+        let (browse, annotate) = (Mode::Browse, Mode::Annotate);
+        let stories: [(Mode, bool, Views, Action); 4] = [
+            (
+                browse,
+                true,
+                &[hear_that_it_goes_on, hear_of_another_freeze],
+                resumed.clone(),
+            ),
+            (browse, true, &[hear_of_another_freeze], resumed),
+            (annotate, true, &[hear_of_another_freeze], ended),
+            (
+                browse,
+                false,
+                &[hear_of_a_freeze, hear_that_it_goes_on],
+                annotated,
+            ),
+        ];
+        for (mode, begins_frozen, views, expected) in stories {
+            for is_drawn_in_between in [false, true] {
+                let mut bench = Bench::new();
+                bench.state.mode = mode;
+                bench.change(|_| {});
+                if begins_frozen {
+                    bench.change(hear_of_a_freeze);
+                }
+                let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                let button = PointerButton::Primary;
+                bench.send(Event::PointerDown { pos, button });
+                for hear in views {
+                    hear(bench.view());
+                    bench.sync();
+                    if is_drawn_in_between {
+                        bench.settle();
+                    }
+                }
+                let released = bench.send(Event::PointerUp { pos, button });
+                assert_eq!(released, [], "{expected:?}, {is_drawn_in_between}");
+                assert_eq!(bench.click_at(pos), [expected.clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_leaves_the_word_alone_leaves_its_click_alone() {
+        type Change = fn(&mut SessionView);
+        let new_title: Change = |view| view.title.push('題');
+        let ended = Action::SetMode(Mode::Browse);
+        let stories: [(Mode, Change, Change, Action); 4] = [
+            (
+                Mode::Browse,
+                |_| {},
+                new_title,
+                Action::SetMode(Mode::Annotate),
+            ),
+            (
+                Mode::Browse,
+                hear_of_a_freeze,
+                new_title,
+                Action::Request(Request::Unfreeze),
+            ),
+            (Mode::Annotate, hear_of_a_freeze, new_title, ended.clone()),
+            (Mode::Annotate, |_| {}, hear_of_a_freeze, ended),
+        ];
+        for (mode, before, meanwhile, expected) in stories {
+            let mut bench = Bench::new();
+            bench.state.mode = mode;
+            bench.change(before);
+            let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+            let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+            let button = PointerButton::Primary;
+            bench.send(Event::PointerDown { pos, button });
+            bench.change(meanwhile);
+            assert_eq!(bench.send(Event::PointerUp { pos, button }), [expected]);
         }
     }
 

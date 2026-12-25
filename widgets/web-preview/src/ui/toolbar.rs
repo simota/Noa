@@ -41,6 +41,11 @@ fn is_live(state: &UiState) -> bool {
             .is_some_and(|view| view.phase == Phase::Ready && view.frozen.is_none())
 }
 
+fn has_a_page(state: &UiState) -> bool {
+    let is_there = |view: &SessionView| matches!(view.load, Load::Loaded | Load::Loading);
+    is_live(state) && state.view.as_ref().is_some_and(is_there)
+}
+
 pub(super) fn reopen(view: &SessionView) -> Option<Request> {
     (!view.url.is_empty()).then(|| Request::Open {
         url: view.url.clone(),
@@ -201,7 +206,7 @@ impl Toolbar {
         });
         tree.set_hidden(self.sides, preset.is_some());
 
-        if preset.is_some() || !is_live(state) {
+        if preset.is_some() || !has_a_page(state) {
             self.end_the_typing();
         }
         let is_unanswered = matches!(state.resized, Asked::Open(_));
@@ -342,12 +347,7 @@ impl Toolbar {
 }
 
 fn can_switch_mode(state: &UiState) -> bool {
-    state.mode == Mode::Annotate
-        || (is_live(state)
-            && state
-                .view
-                .as_ref()
-                .is_some_and(|view| matches!(view.load, Load::Loaded | Load::Loading)))
+    state.mode == Mode::Annotate || has_a_page(state)
 }
 
 fn group() -> Container {
@@ -478,7 +478,7 @@ impl Panel for Toolbar {
             (self.reload, loading || reload(state).is_some()),
             (self.annotate, can_switch_mode(state)),
             (self.viewports, is_live(state)),
-            (self.sides, is_live(state)),
+            (self.sides, has_a_page(state)),
         ] {
             tree.set_enabled(button, enabled);
         }
@@ -1249,6 +1249,39 @@ mod tests {
                 assert_eq!(bench.shown_size(), ["600", "800"], "{way}");
                 assert!(!bench.can_apply(), "{way}");
                 assert_eq!(bench.write_and_return(high, 801), height(801), "{way}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_typed_before_the_page_was_gone_is_neither_kept_nor_applied_after_it() {
+        let failed = Load::Failed {
+            reason: "net::ERR".into(),
+        };
+        for gone in [failed, Load::Blank] {
+            for (typed, elsewhere, asked) in [
+                (0, size(950, 800), height(900)),
+                (1, size(600, 950), width(900)),
+            ] {
+                let mut bench = Bench::custom(600, 800);
+                let (side, other) = (bench.sides()[typed], bench.sides()[1 - typed]);
+                bench.write(side, "700");
+                bench.change(|view| view.load = Load::Loading);
+                assert_eq!(bench.shown_size()[typed], "700", "{gone:?}");
+                assert!(bench.can_apply(), "{gone:?}");
+                bench.change(|view| view.load = gone.clone());
+                for _ in 0..2 {
+                    assert_eq!(bench.shown_size(), ["600", "800"], "{gone:?}");
+                    assert!(!bench.can_apply(), "{gone:?}");
+                    assert_eq!(bench.click_apply(), [], "{gone:?}");
+                    bench.write(side, "700");
+                }
+                for load in [Load::Loading, Load::Loaded] {
+                    bench.change(|view| view.load = load);
+                }
+                bench.change(|view| view.viewport = elsewhere);
+                assert_eq!(bench.shown_size(), digits(elsewhere), "{gone:?}");
+                assert_eq!(bench.write_and_return(other, 900), asked, "{gone:?}");
             }
         }
     }

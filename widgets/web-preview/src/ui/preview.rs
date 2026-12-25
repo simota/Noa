@@ -11410,7 +11410,7 @@ mod tests {
             #[test]
             fn every_end_of_the_typing_shows_the_session_in_both_sides_and_sends_neither() {
                 const A_PRESET: &str = "preset";
-                let ends: [(&str, Act, &str); 14] = [
+                let ends: [(&str, Act, &str); 18] = [
                     (
                         "Escape in the width",
                         |window| {
@@ -11492,6 +11492,30 @@ mod tests {
                                 let reason = "落ちました".into();
                                 session.phase = Phase::Crashed { reason };
                             });
+                        },
+                        "",
+                    ),
+                    (
+                        "a failed load",
+                        |window| hear(window, |session| session.load = refused()),
+                        "",
+                    ),
+                    (
+                        "a failed load and the next one",
+                        |window| {
+                            hear_of_it_and_of_its_end(window, |session| session.load = refused());
+                        },
+                        "",
+                    ),
+                    (
+                        "a blank page",
+                        |window| hear(window, |session| session.load = Load::Blank),
+                        "",
+                    ),
+                    (
+                        "a blank page and the next one",
+                        |window| {
+                            hear_of_it_and_of_its_end(window, |session| session.load = Load::Blank);
                         },
                         "",
                     ),

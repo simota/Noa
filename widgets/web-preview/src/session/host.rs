@@ -297,6 +297,7 @@ pub(super) struct State {
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     last_frame: u64,
     pub(super) live: u64,
+    pub(super) no_picture: Option<String>,
     published: Option<SessionView>,
 }
 
@@ -321,6 +322,7 @@ impl State {
             picture: None,
             last_frame: 0,
             live: 0,
+            no_picture: None,
             published: None,
         }
     }
@@ -335,7 +337,7 @@ impl State {
             browser: self.browser.clone(),
             url: shown_url(&self.url),
             title: self.title.clone(),
-            load: self.load.clone(),
+            load: self.shown_load(),
             can_go_back: self.can_go_back,
             can_go_forward: self.can_go_forward,
             viewport: self.viewport,
@@ -359,6 +361,21 @@ impl State {
 
     fn publish(&mut self) {
         self.view();
+    }
+
+    fn shown_load(&self) -> Load {
+        match (&self.no_picture, &self.load) {
+            (Some(reason), Load::Loading | Load::Loaded) => Load::Failed {
+                reason: reason.clone(),
+            },
+            (_, load) => load.clone(),
+        }
+    }
+
+    pub(super) fn has_a_picture_again(&mut self) {
+        if self.no_picture.take().is_some() {
+            self.publish();
+        }
     }
 
     pub(super) fn begin_the_next_live_stretch(&mut self) {
@@ -412,6 +429,7 @@ impl State {
     pub(super) fn forget_page(&mut self, reason: &str) {
         self.thaw();
         self.picture = None;
+        self.no_picture = None;
         self.can_go_back = false;
         self.can_go_forward = false;
         if self.load == Load::Loading {
@@ -994,6 +1012,12 @@ impl Worker {
         };
         if matches!(self.state.phase, Phase::NoBrowser { .. }) {
             return reply(answer, Err(not_ready(&self.state.phase)));
+        }
+        if self.state.no_picture.is_some() {
+            self.retire_page(&Error::new(
+                ErrorCode::Unavailable,
+                "ページが応答しないため、ブラウザを再起動しました",
+            ));
         }
         if let Some(live) = &mut self.live {
             let state = &mut self.state;

@@ -30,6 +30,7 @@ const MAX_LOADERS: usize = 4096;
 const OVERTAKEN: &str =
     "先に開いた別のページに置き換わったため、このアドレスを表示できませんでした";
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
+const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 const ABORTED: &str = "net::ERR_ABORTED";
 
@@ -39,6 +40,7 @@ pub(super) struct Limits {
     pub freeze: Duration,
     pub frame: Duration,
     pub commit: Duration,
+    pub picture: Duration,
 }
 
 impl Default for Limits {
@@ -48,6 +50,7 @@ impl Default for Limits {
             freeze: Duration::from_secs(10),
             frame: Duration::from_secs(2),
             commit: Duration::from_secs(5),
+            picture: Duration::from_secs(10),
         }
     }
 }
@@ -115,6 +118,37 @@ fn is_input_of(stretch: u64, request: &Request) -> bool {
     matches!(request, Request::Input { live, .. } if *live == stretch)
 }
 
+fn ends_the_stretch_when_refused(stretch: u64, request: &Request) -> bool {
+    let stops = matches!(
+        request,
+        Request::History {
+            step: HistoryStep::Stop
+        }
+    );
+    stops || is_input_of(stretch, request)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cast {
+    Off,
+    Starting,
+    Running,
+    Stopping,
+    Refused { again: Instant },
+}
+
+impl Cast {
+    fn refused() -> Self {
+        Cast::Refused {
+            again: Instant::now() + CAST_AGAIN_AFTER,
+        }
+    }
+
+    fn is_on(self) -> bool {
+        matches!(self, Cast::Starting | Cast::Running)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhenLate {
     NotStarted,
@@ -166,6 +200,7 @@ enum Then {
     LetGo,
     Look,
     Resized(Viewport),
+    CastStarted,
     CastStopped,
 }
 
@@ -470,8 +505,9 @@ pub(super) struct Page {
     hold: Option<Hold>,
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
-    casting: bool,
-    is_cast_stopping: bool,
+    cast: Cast,
+    cast_refusal: Option<Error>,
+    picture_due: Option<Instant>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -610,8 +646,9 @@ impl Page {
                 hold: None,
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
-                casting: false,
-                is_cast_stopping: false,
+                cast: Cast::Off,
+                cast_refusal: None,
+                picture_due: None,
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -754,7 +791,7 @@ impl Page {
         let place = match self.reserve() {
             Ok([place]) => place,
             Err(error) => {
-                if is_input_of(state.live, &request) {
+                if ends_the_stretch_when_refused(state.live, &request) {
                     self.begin_the_next_live_stretch(state);
                 }
                 return reply(answer, Err(error));
@@ -815,7 +852,7 @@ impl Page {
         self.looking.is_some() || is_holding || self.steps.values().any(is_clicking)
     }
 
-    fn start_waiting(&mut self, state: &State) {
+    fn start_waiting(&mut self, state: &mut State) {
         let started = Instant::now();
         while started.elapsed() < STARTS_TAKE_AT_MOST
             && let Some((job, request)) = self.waiting.pop_front()
@@ -838,7 +875,7 @@ impl Page {
         }
     }
 
-    fn start(&mut self, state: &State, job: u64, request: Request) {
+    fn start(&mut self, state: &mut State, job: u64, request: Request) {
         match request {
             Request::Input { live, .. } if live != state.live => {
                 let error = Error::new(
@@ -848,8 +885,8 @@ impl Page {
                 self.finish(job, Err(error));
             }
             Request::Input { event, .. } => {
-                for (method, params) in input_calls(&event) {
-                    self.send(method, params, Some(job), Then::Nothing);
+                if !self.hand_over(job, &event) {
+                    self.begin_the_next_live_stretch(state);
                 }
             }
             Request::Click {
@@ -868,6 +905,13 @@ impl Page {
             Request::Evaluate { expression } => self.evaluate(job, &expression),
             _ => {}
         }
+    }
+
+    fn hand_over(&mut self, job: u64, event: &InputEvent) -> bool {
+        input_calls(event).into_iter().all(|(method, params)| {
+            self.send(method, params, Some(job), Then::Nothing);
+            self.is_wanted(job)
+        })
     }
 
     fn begin_the_next_live_stretch(&mut self, state: &mut State) {
@@ -1058,6 +1102,7 @@ impl Page {
         };
         self.stop_acting(state);
         self.left_for_blank = false;
+        self.picture_due = None;
         state.load = Load::Loading;
         state.url.clone_from(&url);
         let job = self.begin(place, answer, true, WhenLate::ShowSession);
@@ -1250,8 +1295,10 @@ impl Page {
                 mods,
             });
         }
-        for (method, params) in events.iter().flat_map(input_calls) {
-            self.send(method, params, Some(job), Then::Nothing);
+        for event in &events {
+            if !self.hand_over(job, event) {
+                return;
+            }
         }
     }
 
@@ -1292,9 +1339,7 @@ impl Page {
             command: None,
             mods: Mods::default(),
         };
-        for (method, params) in input_calls(&enter) {
-            self.send(method, params, Some(job), Then::Nothing);
-        }
+        self.hand_over(job, &enter);
     }
 
     fn evaluate(&mut self, job: u64, expression: &str) {
@@ -1614,43 +1659,84 @@ impl Page {
         }
     }
 
-    pub(super) fn follow_watchers(&mut self, state: &State) {
-        let is_wanted = !self.is_still(state) && !state.watchers.is_empty();
+    fn is_watched_live(&self, state: &State) -> bool {
         let shows_the_document = !self.arriving.contains_key(&self.main_frame);
-        self.cast(
-            is_wanted && shows_the_document && self.unanswered_resizes.is_empty(),
-            state.viewport,
-        );
+        !self.is_still(state) && !state.watchers.is_empty() && shows_the_document
+    }
+
+    pub(super) fn follow_watchers(&mut self, state: &State) {
+        let is_wanted = self.is_watched_live(state) && self.unanswered_resizes.is_empty();
+        self.cast(is_wanted, state.viewport);
     }
 
     fn cast(&mut self, wanted: bool, viewport: Viewport) {
-        if wanted == self.casting || (wanted && self.is_cast_stopping) {
-            return;
-        }
-        self.casting = wanted;
-        let session = self.session.clone();
-        if wanted {
+        if wanted && self.cast == Cast::Off {
+            self.cast = Cast::Starting;
             let params = json!({
                 "format": "jpeg",
                 "quality": JPEG_QUALITY,
                 "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
                 "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
             });
-            self.tell(Some(&session), "Page.startScreencast", params);
-        } else {
-            self.is_cast_stopping = true;
-            let step = Step {
-                job: None,
-                then: Then::CastStopped,
-            };
-            self.send_to(Some(&session), "Page.stopScreencast", json!({}), step);
+            self.send("Page.startScreencast", params, None, Then::CastStarted);
+        } else if !wanted && self.cast.is_on() {
+            self.stop_the_cast();
         }
+    }
+
+    fn stop_the_cast(&mut self) {
+        self.cast = Cast::Stopping;
+        self.send("Page.stopScreencast", json!({}), None, Then::CastStopped);
+    }
+
+    fn on_cast_started(&mut self, answer: Result<Value>) {
+        if !self.cast.is_on() {
+            return;
+        }
+        self.cast_refusal = answer.err();
+        self.cast = match self.cast_refusal {
+            Some(_) => Cast::refused(),
+            None => Cast::Running,
+        };
+    }
+
+    fn on_cast_stopped(&mut self, state: &State, answer: Result<Value>) {
+        self.cast = match answer {
+            Ok(_) => Cast::Off,
+            Err(error) => {
+                self.cast_refusal = Some(error);
+                Cast::refused()
+            }
+        };
+        self.follow_watchers(state);
+    }
+
+    fn follow_the_cast(&mut self, state: &mut State, now: Instant) {
+        if matches!(self.cast, Cast::Refused { again } if now >= again) {
+            self.stop_the_cast();
+        }
+        if self.cast == Cast::Running || !self.is_watched_live(state) {
+            self.picture_due = None;
+            state.no_picture = None;
+            return;
+        }
+        let due = *self
+            .picture_due
+            .get_or_insert_with(|| now + self.limits.picture);
+        state.no_picture = (now >= due).then(|| match &self.cast_refusal {
+            Some(error) => {
+                let failed = "ページの画像を受け取れませんでした";
+                keeping_cause(error.clone(), ErrorCode::Unavailable, failed).message
+            }
+            None => "ページが応答しないため、画像を受け取れませんでした".to_owned(),
+        });
     }
 
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
         for (step, error) in std::mem::take(&mut self.unsent) {
             self.on_step(state, step, Err(error));
         }
+        self.follow_the_cast(state, now);
         let is_late = |child: &Child| matches!(child.progress, Progress::Guarding { until, .. } if now >= until);
         if self.children.values().any(is_late) {
             self.leave_unguarded(state);
@@ -1728,10 +1814,8 @@ impl Page {
                 self.tell(parent.as_deref(), "Target.detachFromTarget", params);
             }
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
-            (Then::CastStopped, _) => {
-                self.is_cast_stopping = false;
-                self.follow_watchers(state);
-            }
+            (Then::CastStarted, _) => self.on_cast_started(answer),
+            (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
                     self.on_not_stopped(state, begun, child, error);
@@ -1815,6 +1899,7 @@ impl Page {
             | Then::LetGo
             | Then::Look
             | Then::Resized(_)
+            | Then::CastStarted
             | Then::CastStopped => {}
         }
     }
@@ -1965,7 +2050,10 @@ impl Page {
                     "Page.screencastFrameAck",
                     json!({"sessionId": params["sessionId"]}),
                 );
-                if from_page && self.casting {
+                if from_page && self.cast.is_on() {
+                    self.cast = Cast::Running;
+                    self.cast_refusal = None;
+                    state.has_a_picture_again();
                     show_frame(state, params);
                 }
                 return None;
@@ -2090,6 +2178,7 @@ impl Page {
             let session = self.session.clone();
             self.expect_arrival(&frame, Some(&session), Some(loader_in(params)));
         }
+        self.picture_due = None;
         self.stop_acting(state);
         self.typing = None;
         self.release(state, "ページが別のアドレスへ移動しました");
@@ -2975,7 +3064,15 @@ mod tests {
             let press = stage.input(mouse_press(Button::Left));
             assert_eq!(code(stage.ask(press)), ErrorCode::Unavailable);
         };
-        let ends: [(&str, &dyn Fn(&Stage), u64); 11] = [
+        let a_stop_that_the_host_refuses = |stage: &Stage| {
+            stage.browser.cdp.hold("Runtime.evaluate");
+            for _ in 0..MAX_JOBS {
+                drop(stage.later(evaluate("slow()")));
+            }
+            assert_eq!(code(stage.ask(stop())), ErrorCode::Unavailable);
+        };
+        let ends: [(&str, &dyn Fn(&Stage), u64); 12] = [
+            ("refused stop", &a_stop_that_the_host_refuses, 1),
             ("freeze", &freeze_and_go_on, 1),
             ("failed freeze", &fail_a_freeze, 1),
             ("stop", &stop_loading, 1),
@@ -3011,8 +3108,6 @@ mod tests {
 
     #[test]
     fn each_live_stretch_begins_with_a_cast_of_its_own() {
-        const STOP: &str = "Page.stopScreencast";
-        const START: &str = "Page.startScreencast";
         let commit = |stage: &Stage| stage.commit(NEXT);
         let paint_the_next = |stage: &Stage| paint(stage, NEXT);
         let is_shown_already = |_: &Stage| {};
@@ -3228,6 +3323,381 @@ mod tests {
         }
     }
 
+    const MOUSE: &str = "Input.dispatchMouseEvent";
+    const STOP: &str = "Page.stopScreencast";
+    const START: &str = "Page.startScreencast";
+
+    #[derive(Clone, Default)]
+    struct Queue(Arc<std::sync::Mutex<VecDeque<(&'static str, bool)>>>);
+
+    impl Queue {
+        fn is_full_for(&self, methods: &[&'static str]) {
+            let refused = methods.iter().map(|method| (*method, false));
+            self.0.lock().unwrap().extend(refused);
+        }
+
+        fn takes_one_and_is_full_for(&self, method: &'static str) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend([(method, true), (method, false)]);
+        }
+
+        fn takes(&self, method: &str) -> bool {
+            let mut expected = self.0.lock().unwrap();
+            let next = expected.iter().position(|(name, _)| *name == method);
+            next.and_then(|next| expected.remove(next))
+                .is_none_or(|(_, is_taken)| is_taken)
+        }
+    }
+
+    struct Queued(FakeCdp, Queue);
+
+    impl Cdp for Queued {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            if !self.1.takes(method) {
+                return Err(unavailable("not sent"));
+            }
+            self.0.send(session, method, params)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.0.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            self.0.next(wait)
+        }
+    }
+
+    struct LaunchedBehindAQueue(FakeBrowser, Queue);
+
+    impl Launcher for LaunchedBehindAQueue {
+        fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(Queued(self.0.cdp.clone(), self.1.clone())),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    fn opened_behind_a_queue(limits: Limits) -> (Stage, Queue) {
+        let (browser, queue) = (FakeBrowser::default(), Queue::default());
+        show_a_page(&browser);
+        let launcher = LaunchedBehindAQueue(browser.clone(), queue.clone());
+        let setting = Setting {
+            limits,
+            ..Default::default()
+        };
+        let stage = Stage::raise_with(Box::new(launcher), browser, setting);
+        stage.until(|view| view.phase == Phase::Ready);
+        stage.open(HOME);
+        (stage, queue)
+    }
+
+    fn picture_after(stage: &Stage, outbox: &Outbox, casts: usize) -> crate::model::FrameMeta {
+        stage.wait_for_calls(START, casts);
+        let before = stage.browser.cdp.calls_of("Page.screencastFrameAck").len();
+        stage.emit(PAGE, "Page.screencastFrame", frame(9, 1.0));
+        stage.wait_for_calls("Page.screencastFrameAck", before + 1);
+        stage.settle();
+        next_frame(outbox).expect("a picture of the new cast")
+    }
+
+    #[test]
+    fn nothing_follows_an_input_that_was_not_sent() {
+        let full: [&[&str]; 3] = [&[MOUSE], &[MOUSE, STOP], &[MOUSE, STOP, STOP, START]];
+        for refused in full {
+            let (stage, queue) = opened_behind_a_queue(Limits::default());
+            let outbox = Outbox::new();
+            stage.host.attach(outbox.clone());
+            stage.wait_for_calls(START, 1);
+            let live = stage.view().live;
+            queue.is_full_for(refused);
+            let left = [mouse_press, mouse_drag, mouse_release].map(|event| event(Button::Left));
+            let answers = left.map(|event| stage.later(Request::Input { live, event }));
+            let codes = answers.map(|answer| wait_for(&answer).unwrap_err().code);
+            let late = ErrorCode::Conflict;
+            assert_eq!(codes, [ErrorCode::Unavailable, late, late], "{refused:?}");
+            assert_eq!(stage.browser.cdp.calls_of(MOUSE), [], "{refused:?}");
+            assert_eq!(stage.view().live, live + 1, "{refused:?}");
+
+            let shown = picture_after(&stage, &outbox, 2);
+            assert_eq!(shown.live, live + 1, "{refused:?}");
+            for event in [mouse_press, mouse_drag, mouse_release] {
+                let sent = stage.ask(stage.input(event(Button::Right)));
+                assert_eq!(sent, Ok(Reply::Done), "{refused:?}");
+            }
+            assert_eq!(stage.browser.cdp.calls_of(MOUSE).len(), 3, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_input_of_which_only_a_part_was_sent_ends_the_stretch_too() {
+        let (stage, queue) = opened_behind_a_queue(Limits::default());
+        let key = InputEvent::Key {
+            key: "a".into(),
+            code: "KeyA".into(),
+            key_code: 65,
+            text: Some("a".into()),
+            command: None,
+            mods: Mods::default(),
+        };
+        let live = stage.view().live;
+        queue.takes_one_and_is_full_for("Input.dispatchKeyEvent");
+        assert_eq!(code(stage.ask(stage.input(key))), ErrorCode::Unavailable);
+        assert_eq!(stage.view().live, live + 1);
+    }
+
+    #[test]
+    fn a_click_of_the_command_line_ends_where_it_could_not_be_sent() {
+        let (stage, queue) = opened_behind_a_queue(Limits::default());
+        queue.takes_one_and_is_full_for(MOUSE);
+        let refused = stage.ask_from_shell(click(Target::Point { x: 1.0, y: 2.0 }, 2));
+        assert_eq!(code(refused), ErrorCode::Unavailable);
+        stage.settle();
+        let kinds = stage.browser.cdp.calls_of(MOUSE);
+        let kinds: Vec<_> = kinds.iter().map(|call| &call.params["type"]).collect();
+        assert_eq!(kinds, ["mouseMoved"]);
+    }
+
+    #[test]
+    fn a_drag_ends_with_a_stop_that_the_host_refuses() {
+        let stage = Stage::opened();
+        let live = stage.view().live;
+        let of_the_drag = |event| Request::Input { live, event };
+        let press = of_the_drag(mouse_press(Button::Left));
+        assert_eq!(stage.ask(press), Ok(Reply::Done));
+        stage.browser.cdp.hold("Runtime.evaluate");
+        for _ in 0..MAX_JOBS {
+            drop(stage.later(evaluate("slow()")));
+        }
+        assert_eq!(code(stage.ask(stop())), ErrorCode::Unavailable);
+        stage.browser.cdp.release("Runtime.evaluate");
+        stage.settle();
+        for event in [mouse_drag(Button::Left), mouse_release(Button::Left)] {
+            let refused = stage.ask(of_the_drag(event));
+            assert_eq!(code(refused), ErrorCode::Conflict);
+        }
+        assert_eq!(stage.browser.cdp.calls_of(MOUSE).len(), 1);
+    }
+
+    #[test]
+    fn no_frame_counts_before_the_browser_has_stopped_the_last_cast() {
+        for refusals in 1..=2 {
+            let stage = Stage::opened();
+            let outbox = Outbox::new();
+            stage.host.attach(outbox.clone());
+            stage.wait_for_calls(START, 1);
+            for _ in 0..refusals {
+                let refused = Err(unavailable("not stopped"));
+                stage.browser.cdp.answer_once(STOP, refused);
+            }
+            stage.commit(NEXT);
+            stage.wait_for_calls(STOP, 1);
+            paint(&stage, NEXT);
+            for stops in 1..=refusals {
+                stage.wait_for_calls(STOP, stops);
+                stage.emit(PAGE, "Page.screencastFrame", frame(1, 1.0));
+                stage.wait_for_calls("Page.screencastFrameAck", stops);
+            }
+            assert_eq!(next_frame(&outbox), None, "{refusals}");
+            assert_eq!(stage.browser.cdp.calls_of(START).len(), 1, "{refusals}");
+
+            let live = stage.view().live;
+            assert_eq!(picture_after(&stage, &outbox, 2).live, live);
+            let stops = stage.browser.cdp.calls_of(STOP).len();
+            assert_eq!(stops, refusals + 1);
+        }
+    }
+
+    fn impatient_for_a_picture() -> Limits {
+        Limits {
+            picture: Duration::from_millis(60),
+            ..Default::default()
+        }
+    }
+
+    fn has_no_picture(view: &SessionView) -> Option<&str> {
+        match &view.load {
+            Load::Failed { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_cast_that_is_refused_once_is_begun_again_without_a_request() {
+        let stage = Stage::opened();
+        let outbox = Outbox::new();
+        stage.host.attach(outbox.clone());
+        stage.wait_for_calls(START, 1);
+        let refused = Err(unavailable("not started"));
+        stage.browser.cdp.answer_once(START, refused);
+        assert_eq!(stage.ask(stop()), Ok(Reply::Done));
+        let shown = picture_after(&stage, &outbox, 3);
+        assert_eq!(shown.live, stage.view().live);
+        assert_eq!(stage.view().load, Load::Loaded);
+    }
+
+    #[test]
+    fn a_page_without_a_new_picture_says_why_until_one_comes() {
+        const RESIZE: &str = "Emulation.setDeviceMetricsOverride";
+        let refuse = |stage: &Stage, method: &str| {
+            let refused = Err(unavailable("out of order"));
+            stage.browser.cdp.answer(method, refused);
+        };
+        type Act<'a> = &'a dyn Fn(&Stage);
+        let ends: [(&str, Act, Act, &str); 5] = [
+            (
+                "stop unanswered",
+                &|stage| stage.browser.cdp.hold(STOP),
+                &|stage| stage.browser.cdp.release(STOP),
+                "応答しない",
+            ),
+            (
+                "start unanswered",
+                &|stage| stage.browser.cdp.hold(START),
+                &|stage| stage.browser.cdp.release(START),
+                "応答しない",
+            ),
+            (
+                "resize unanswered",
+                &|stage| {
+                    stage.browser.cdp.hold(RESIZE);
+                    drop(stage.later(resize(Viewport::MOBILE)));
+                },
+                &|stage| stage.browser.cdp.release(RESIZE),
+                "応答しない",
+            ),
+            (
+                "stop refused",
+                &|stage| refuse(stage, STOP),
+                &|stage| stage.browser.cdp.answer(STOP, Ok(json!({}))),
+                "out of order",
+            ),
+            (
+                "start refused",
+                &|stage| refuse(stage, START),
+                &|stage| stage.browser.cdp.answer(START, Ok(json!({}))),
+                "out of order",
+            ),
+        ];
+        for (name, fail, recover, cause) in ends {
+            let stage = Stage::set(Setting {
+                limits: impatient_for_a_picture(),
+                ..Default::default()
+            });
+            stage.open(HOME);
+            let outbox = Outbox::new();
+            stage.host.attach(outbox.clone());
+            stage.wait_for_calls(START, 1);
+            fail(&stage);
+            drop(stage.later(stop()));
+            let view = stage.until(|view| has_no_picture(view).is_some());
+            assert_eq!(view.phase, Phase::Ready, "{name}");
+            let reason = has_no_picture(&view).unwrap();
+            assert!(reason.contains(cause), "{name}: {reason}");
+
+            recover(&stage);
+            stage.until(|view| view.load == Load::Loaded);
+            while next_frame(&outbox).is_some() {}
+            let casts = stage.browser.cdp.calls_of(START).len();
+            assert_eq!(
+                picture_after(&stage, &outbox, casts).live,
+                stage.view().live
+            );
+            std::thread::sleep(2 * impatient_for_a_picture().picture);
+            assert_eq!(stage.view().load, Load::Loaded, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_picture_after_a_failure_follows_the_view_that_takes_the_failure_back() {
+        let browser = FakeBrowser::default();
+        show_a_page(&browser);
+        let cdp = Box::new(browser.cdp.clone());
+        let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Limits::default()) else {
+            panic!("the page is not attached")
+        };
+        let mut state = state_of("/repo");
+        state.load = Load::Loaded;
+        let outbox = Outbox::new();
+        state.watchers.push((1, outbox.clone()));
+        page.follow_watchers(&state);
+        state.no_picture = Some("no picture".into());
+        assert_eq!(has_no_picture(&state.view()), Some("no picture"));
+        assert!(outbox.next(Duration::ZERO).is_some());
+
+        let shown = CdpEvent {
+            session: PAGE.map(str::to_owned),
+            method: "Page.screencastFrame".into(),
+            params: frame(1, 1.0),
+        };
+        assert_eq!(page.on_event(&mut state, &shown), None);
+        let told = [(); 2].map(|()| outbox.next(Duration::ZERO).unwrap());
+        let [Outgoing::Session(view), Outgoing::Frame(..)] = told else {
+            panic!("{told:?}")
+        };
+        assert_eq!(view.load, Load::Loaded);
+    }
+
+    #[test]
+    fn a_missing_picture_is_no_failure_while_no_live_one_is_due() {
+        let stage = Stage::set(Setting {
+            limits: impatient_for_a_picture(),
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let wait = || std::thread::sleep(3 * impatient_for_a_picture().picture);
+        wait();
+        assert_eq!(stage.view().load, Load::Loaded, "without a window");
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls(START, 1);
+        stage.browser.cdp.hold(STOP);
+        stage.freeze();
+        wait();
+        assert_eq!(stage.view().load, Load::Loaded, "while frozen");
+        stage.ask(Request::Unfreeze).unwrap();
+        stage.until(|view| has_no_picture(view).is_some());
+        stage.freeze();
+        assert_eq!(stage.view().load, Load::Loaded, "frozen after a failure");
+    }
+
+    #[test]
+    fn opening_an_address_replaces_a_browser_that_gives_no_picture() {
+        for url in [HOME, NEXT] {
+            let stage = Stage::set(Setting {
+                limits: impatient_for_a_picture(),
+                ..Default::default()
+            });
+            stage.open(HOME);
+            stage.host.attach(Outbox::new());
+            stage.wait_for_calls(START, 1);
+            stage.browser.cdp.hold(STOP);
+            let live = stage.view().live;
+            drop(stage.later(stop()));
+            stage.until(|view| has_no_picture(view).is_some());
+
+            let next = stage.launcher.add();
+            show_a_page(&next);
+            stage.ask(open(url)).unwrap();
+            let navigated = next.cdp.wait_for_calls("Page.navigate", 1, SOON);
+            assert_eq!(navigated[0].params["url"], url);
+            next.cdp.wait_for_calls(START, 1, SOON);
+            assert_eq!(stage.browser.process.stops(), 1);
+            let view = stage.until(|view| view.load == Load::Loading);
+            assert_eq!(view.phase, Phase::Ready);
+            assert!(view.live > live + 1);
+        }
+    }
+
     struct Chance(u64);
 
     impl Chance {
@@ -3331,17 +3801,15 @@ mod tests {
             "Input.insertText",
             "Page.stopScreencast",
         ];
+        let mut inputs = 0;
+        let enough = (seeds.end - seeds.start) as usize;
         for seed in seeds {
             let mut chance = Chance(seed);
-            let stage = Stage::set(Setting {
-                limits: Limits {
-                    answer: Duration::from_millis(40),
-                    freeze: Duration::from_millis(40),
-                    ..Default::default()
-                },
+            let (stage, queue) = opened_behind_a_queue(Limits {
+                answer: Duration::from_millis(40),
+                freeze: Duration::from_millis(40),
                 ..Default::default()
             });
-            stage.open(HOME);
             let mut window = WatchingWindow::attach(&stage);
             let mut frames = 0;
             let mut steps = Vec::new();
@@ -3350,7 +3818,7 @@ mod tests {
                 stage.emit(PAGE, "Page.screencastFrame", frame(frames, 1.0));
             };
             for _ in 0..60 {
-                let step = chance.below(26);
+                let step = chance.below(36);
                 steps.push(step);
                 let asked = match step {
                     0..3 => window.press(),
@@ -3365,7 +3833,7 @@ mod tests {
                         None
                     }
                     17 => Some(Request::Freeze),
-                    18 => Some(Request::Unfreeze),
+                    18 | 32..36 => Some(Request::Unfreeze),
                     19 => Some(stop()),
                     20 => Some(evaluate("slow()")),
                     21 => Some(typed("A", "#a", false)),
@@ -3380,6 +3848,16 @@ mod tests {
                         stage.browser.cdp.hold(method);
                         None
                     }
+                    25 => {
+                        let method = [STOP, START][chance.below(2) as usize];
+                        let refused = Err(unavailable("out of order"));
+                        stage.browser.cdp.answer_once(method, refused);
+                        None
+                    }
+                    26..28 => {
+                        queue.is_full_for(&[[MOUSE, STOP, START][chance.below(3) as usize]]);
+                        None
+                    }
                     _ => {
                         for method in slow {
                             stage.browser.cdp.release(method);
@@ -3390,10 +3868,28 @@ mod tests {
                 if let Some(request) = asked {
                     drop(stage.later(request));
                 }
+                if chance.below(3) > 0 {
+                    stage.view();
+                }
+                if chance.below(2) == 0 {
+                    show_a_frame(&stage);
+                    stage.view();
+                    window.hear_one();
+                    window.hear_one();
+                }
             }
+            let gets_input = |call: &Call| call.method == MOUSE;
+            inputs += stage
+                .browser
+                .cdp
+                .calls()
+                .iter()
+                .filter(|c| gets_input(c))
+                .count();
             for method in slow {
                 stage.browser.cdp.release(method);
             }
+            queue.0.lock().unwrap().clear();
             drop(stage.ask(Request::Unfreeze));
             stage.emit(PAGE, "Page.loadEventFired", json!({}));
             let until = Instant::now() + SOON;
@@ -3418,16 +3914,30 @@ mod tests {
             let calls = stage.browser.cdp.calls();
             assert!(follows_its_press(&calls), "seed {seed} after {steps:?}");
         }
+        assert!(
+            inputs > enough,
+            "the orders gave the page only {inputs} inputs"
+        );
     }
 
     #[test]
     fn in_a_first_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
-        some_orders_never_part_a_drag_from_its_press(0..60);
+        some_orders_never_part_a_drag_from_its_press(0..30);
     }
 
     #[test]
     fn in_a_second_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
-        some_orders_never_part_a_drag_from_its_press(60..120);
+        some_orders_never_part_a_drag_from_its_press(30..60);
+    }
+
+    #[test]
+    fn in_a_third_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
+        some_orders_never_part_a_drag_from_its_press(60..90);
+    }
+
+    #[test]
+    fn in_a_fourth_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
+        some_orders_never_part_a_drag_from_its_press(90..120);
     }
 
     fn bounds(started: &Call) -> (u64, u64) {

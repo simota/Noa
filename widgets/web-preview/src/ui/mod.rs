@@ -829,27 +829,6 @@ impl WebPreview {
         has_any
     }
 
-    fn messages_held_back(&mut self, text: &mut TextStore) -> Vec<Message> {
-        // noa-gpui-core 0.4.0 tells a widget that it lost the focus or the pointer only at the
-        // next event, frame or layout. No widget gets this event itself.
-        self.tree.dispatch(Event::HoverChanged(false), text);
-        self.tree.take_messages()
-    }
-
-    fn act_on_what_is_held_back(&mut self, text: &mut TextStore) -> bool {
-        let held_back = self.messages_held_back(text);
-        for message in &held_back {
-            self.act_on(message);
-        }
-        !held_back.is_empty()
-    }
-
-    fn catch_up(&mut self, text: &mut TextStore) {
-        while self.act_on_what_is_held_back(text) {
-            self.sync(text);
-        }
-    }
-
     fn lay_out(&mut self, viewport: Size, text: &mut TextStore) -> bool {
         let mut changed = self.tree.prepare(viewport, text).is_some();
         while self.handle_messages(text) {
@@ -898,13 +877,11 @@ impl Screen for WebPreview {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        self.act_on_what_is_held_back(text);
         self.act_on(&message);
         self.sync(text);
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
-        self.catch_up(text);
         if reaches_the_panels_first(&event) {
             let mut actions = Vec::new();
             for panel in self.panels.each() {
@@ -916,12 +893,6 @@ impl Screen for WebPreview {
         self.tree.dispatch(event, text);
         self.handle_messages(text);
         self.after_input();
-    }
-
-    fn animate(&mut self, now: f64, text: &mut TextStore) {
-        self.catch_up(text);
-        self.tree.animate(now, text);
-        self.handle_messages(text);
     }
 
     fn woken(&mut self, text: &mut TextStore) {

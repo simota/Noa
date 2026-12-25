@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{
-    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    TabView, Tone,
+    Container, ControlSize, SearchField, SegmentMode, SegmentedControl, SelectionChanged,
+    SplitPane, SplitView, TabView, TextArea, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, Dirty, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::{ImageId, Size};
@@ -837,6 +837,20 @@ impl WebPreview {
         changed
     }
 
+    fn lay_out_the_text_that_is_pressed(&mut self, event: &Event, text: &mut TextStore) {
+        let Event::PointerDown { pos, .. } = event else {
+            return;
+        };
+        let pressed = self.tree.hit_test(*pos);
+        let Some(pressed) = pressed.filter(|&id| holds_text(&self.tree, id)) else {
+            return;
+        };
+        let viewport = self.tree.viewport();
+        if viewport.is_some_and(|viewport| self.prepare(viewport, text)) {
+            self.tree.invalidate(pressed, Dirty::COMPOSITE);
+        }
+    }
+
     fn wake_the_panels(&mut self, text: &mut TextStore) {
         let mut actions = Vec::new();
         for panel in self.panels.each() {
@@ -886,6 +900,7 @@ impl Screen for WebPreview {
         if let Some(composed) = toolbar.composition_that_a_press_ends(&event, &self.tree) {
             self.dispatch(Event::Text(composed), text);
         }
+        self.lay_out_the_text_that_is_pressed(&event, text);
         if reaches_the_panels_first(&event) {
             let mut actions = Vec::new();
             for panel in self.panels.each() {
@@ -946,6 +961,13 @@ impl Screen for WebPreview {
         self.awaits_a_layout = false;
         changed
     }
+}
+
+fn holds_text(tree: &UiTree, id: WidgetId) -> bool {
+    tree.get::<TextField>(id).is_some()
+        || tree.get::<SearchField>(id).is_some()
+        || tree.get::<TextArea>(id).is_some()
+        || tree.get::<TextView>(id).is_some()
 }
 
 fn whole() -> LayoutSize<noa_gpui_core::style::Dimension> {

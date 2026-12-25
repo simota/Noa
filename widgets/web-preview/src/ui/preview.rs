@@ -2246,7 +2246,10 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use noa_gpui_core::widgets::{PopUpButton, SegmentMode, SegmentedControl, SelectionChanged};
+    use noa_gpui_core::widgets::{
+        PopUpButton, SearchField, SegmentMode, SegmentedControl, SelectionChanged, TextArea,
+        TextView,
+    };
     use noa_gpui_core::{OverlayOptions, Placement, access_id, access_item_id};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
@@ -10705,6 +10708,189 @@ mod tests {
                         assert!(!can_apply(&window));
                     }
                 }
+            }
+
+            #[test]
+            fn a_third_click_selects_the_text_that_a_side_shows_since_the_second() {
+                type Changes = fn(&mut Window, &str);
+                let another_window_sets_it: Changes = |window, label| {
+                    let viewport = with_a_custom_side(label, 900);
+                    let set = news(window, |session| session.viewport = viewport);
+                    window.receive_without_a_frame(vec![set]);
+                };
+                let changes: [(&str, u32, &str, Changes, &str); 7] = [
+                    ("another window", 1000, "", another_window_sets_it, "900"),
+                    (
+                        "a refusal",
+                        600,
+                        "1000\n",
+                        |window, _| window.receive_without_a_frame(vec![is_refused(1)]),
+                        "600",
+                    ),
+                    (
+                        "Escape",
+                        600,
+                        "1000",
+                        |window, _| window.take_without_a_frame(&key(Key::Escape)),
+                        "600",
+                    ),
+                    (
+                        "Return",
+                        600,
+                        "99999",
+                        |window, _| window.take_without_a_frame(&key(Key::Enter)),
+                        "",
+                    ),
+                    (
+                        "a digit",
+                        1000,
+                        "",
+                        |window, _| window.take_without_a_frame(&Event::Text("5".into())),
+                        "5",
+                    ),
+                    (
+                        "Backspace",
+                        1000,
+                        "",
+                        |window, _| window.take_without_a_frame(&key(Key::Backspace)),
+                        "",
+                    ),
+                    (
+                        "more digits",
+                        600,
+                        "",
+                        |window, _| window.take_without_a_frame(&Event::Text("12345".into())),
+                        "12345",
+                    ),
+                ];
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for (change, length, written, happens, shown) in changes {
+                        let mut session = of_a_custom_size();
+                        session.viewport = with_a_custom_side(label, length);
+                        let mut window = Window::connected(ONE_PANE, session);
+                        if !written.is_empty() {
+                            write_over(&mut window, (label, written.trim_end()));
+                        }
+                        if written.ends_with('\n') {
+                            window.press_key(Key::Enter);
+                        }
+                        let edge = right_edge_of(&window, label);
+                        for _ in 0..2 {
+                            window.wait(0.1);
+                            window.click(edge);
+                        }
+                        window.wait(0.1);
+                        happens(&mut window, label);
+                        let shown = match change {
+                            "Return" => longest(label).to_string(),
+                            _ => shown.to_owned(),
+                        };
+                        assert_eq!(shown_in(&window, label), shown, "{label}, {change}");
+                        let sent = window.sent_while(|window| press_without_a_frame(window, edge));
+                        assert_eq!(sent, [], "{label}, {change}");
+                        assert_eq!(shown_in(&window, label), shown, "{label}, {change}");
+                        assert!(window.screen.needs_update(window.size), "{label}, {change}");
+                        assert!(window.screen.prepare(window.size, &mut window.text));
+                        let place = place_in_the_text(&window);
+                        assert_eq!(place, (0..shown.len(), None), "{label}, {change}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_third_click_selects_the_text_that_was_shortened_since_the_second_anywhere() {
+                const SEARCH: &str = "コンソールの絞り込み";
+                fn text_in(window: &Window, label: &str) -> String {
+                    let (tree, id) = (&window.screen.tree, named(window, label));
+                    let field = tree.get::<TextField>(id).map(TextField::text);
+                    let search = tree.get::<SearchField>(id).map(SearchField::text);
+                    let area = tree.get::<TextArea>(id).map(TextArea::text);
+                    let view = tree.get::<TextView>(id).map(TextView::text);
+                    field.or(search).or(area).or(view).unwrap().to_owned()
+                }
+                let places: [(&str, Act, Act, &str); 4] = [
+                    (
+                        "アドレス",
+                        |_| {},
+                        |window| {
+                            let event = news(window, |session| session.url = "http://a".into());
+                            window.receive_without_a_frame(vec![event]);
+                        },
+                        "http://a",
+                    ),
+                    (
+                        SEARCH,
+                        |window| {
+                            window.fill_the_side_panel();
+                            window.click(centre(window, named(window, SEARCH)));
+                            window.send(Event::Text("abcd".into()));
+                            window.wait(1.0);
+                        },
+                        |window| window.take_without_a_frame(&Event::Text("x".into())),
+                        "x",
+                    ),
+                    (
+                        "送信するプロンプト",
+                        |window| {
+                            window.fill_the_side_panel();
+                            window.screen.show_tab(FEEDBACK_TAB);
+                            window.settle();
+                        },
+                        |window| {
+                            window.screen.state.prompt = Some(Ok(PromptDraft {
+                                text: "文".into(),
+                                screenshots: Vec::new(),
+                                shortened: false,
+                            }));
+                            window.screen.sync(&mut window.text);
+                        },
+                        "文",
+                    ),
+                    (
+                        "選択した注釈のコメント",
+                        |window| {
+                            window.fill_the_side_panel();
+                            window.screen.state.selected = Some(1);
+                            window.screen.show_tab(FEEDBACK_TAB);
+                            window.settle();
+                        },
+                        |window| {
+                            window.screen.state.feedback.annotations[0].comment = "余".into();
+                            window.screen.sync(&mut window.text);
+                        },
+                        "余",
+                    ),
+                ];
+                for (label, open, shorten, shown) in places {
+                    let mut window = Window::connected(TWO_PANES, view());
+                    open(&mut window);
+                    let rect = window.screen.tree.window_rect(named(&window, label));
+                    let rect = rect.unwrap();
+                    let past_the_text = Point::new(rect.right() - 40.0, rect.y + 14.0);
+                    for _ in 0..2 {
+                        window.wait(0.1);
+                        window.click(past_the_text);
+                    }
+                    window.wait(0.1);
+                    shorten(&mut window);
+                    press_without_a_frame(&mut window, past_the_text);
+                    assert_eq!(text_in(&window, label), shown, "{label}");
+                    window.send(Event::Text("z".into()));
+                    assert_eq!(text_in(&window, label), "z", "{label}");
+                }
+            }
+
+            #[test]
+            fn a_change_that_a_press_lays_out_is_still_drawn_when_the_press_does_nothing() {
+                let mut window = COMPOSED[0].open_in(TextStore::new(Default::default()), WIDTH.0);
+                let edge = right_edge_of(&window, WIDTH.0);
+                window.take_without_a_frame(&Event::Composition {
+                    text: "7".into(),
+                    cursor: None,
+                });
+                press_without_a_frame(&mut window, edge);
+                assert!(window.screen.needs_update(window.size));
+                assert!(window.screen.prepare(window.size, &mut window.text));
             }
 
             #[test]

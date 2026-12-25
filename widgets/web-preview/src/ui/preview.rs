@@ -10881,7 +10881,7 @@ mod tests {
             }
 
             #[test]
-            fn a_change_that_a_press_lays_out_is_still_drawn_when_the_press_does_nothing() {
+            fn a_change_before_a_press_is_still_drawn_when_the_press_does_nothing() {
                 let mut window = COMPOSED[0].open_in(TextStore::new(Default::default()), WIDTH.0);
                 let edge = right_edge_of(&window, WIDTH.0);
                 window.take_without_a_frame(&Event::Composition {
@@ -10891,6 +10891,342 @@ mod tests {
                 press_without_a_frame(&mut window, edge);
                 assert!(window.screen.needs_update(window.size));
                 assert!(window.screen.prepare(window.size, &mut window.text));
+            }
+
+            const WRAPPING: Size = Size::new(965.0, 860.0);
+
+            fn about_to_wrap(text: TextStore, is_loading: bool, viewport: Viewport) -> Window {
+                let session = SessionView {
+                    load: if is_loading {
+                        Load::Loading
+                    } else {
+                        Load::Loaded
+                    },
+                    viewport,
+                    ..of_a_custom_size()
+                };
+                let mut window = Window::connected_with(text, WRAPPING, session);
+                let meta = FrameMeta {
+                    css_width: 600.0,
+                    css_height: 800.0,
+                    ..meta(1, None)
+                };
+                let shown = Ok((meta, white(600, 800)));
+                window.screen.panels.preview.receive(shown);
+                window.receive(Vec::new());
+                window
+            }
+
+            fn turn_the_load(session: &mut SessionView) {
+                session.load = match session.load {
+                    Load::Loading => Load::Loaded,
+                    _ => Load::Loading,
+                };
+            }
+
+            fn hear_that_the_load_turns(window: &mut Window) {
+                let turned = news(window, turn_the_load);
+                window.receive_without_a_frame(vec![turned]);
+            }
+
+            #[test]
+            fn a_press_before_a_frame_goes_to_the_text_that_the_last_frame_showed_there() {
+                let mut text = TextStore::new(Default::default());
+                for is_loading in [false, true] {
+                    for label in [WIDTH.0, HEIGHT.0, "アドレス"] {
+                        for clicks in 1..=4 {
+                            let name = format!("{label}, {clicks} clicks, {is_loading}");
+                            let viewport = of_a_custom_size().viewport;
+                            let mut window = about_to_wrap(text, is_loading, viewport);
+                            let field = named(&window, label);
+                            let seen = centre(&window, field);
+                            hear_that_the_load_turns(&mut window);
+                            let sent = window.sent_while(|window| {
+                                for _ in 0..clicks {
+                                    press_without_a_frame(window, seen);
+                                }
+                                window.take_without_a_frame(&chord('a'));
+                                window.take_without_a_frame(&Event::Text("700".into()));
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            window.draw();
+                            assert_ne!(centre(&window, field), seen, "{name}");
+                            assert_eq!(window.screen.tree.focused(), Some(field), "{name}");
+                            assert_eq!(shown_in(&window, label), "700", "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn a_press_before_a_frame_that_moves_a_side_keeps_its_composition() {
+                type Place = fn(&Window, &str) -> Point;
+                let itself: Place = |window, label| centre(window, named(window, label));
+                let places: [(&str, Place, bool); 5] = [
+                    ("the side", itself, true),
+                    ("its right edge", right_edge_of, true),
+                    (
+                        "the other side",
+                        |window, label| {
+                            let other = if label == WIDTH.0 { HEIGHT.0 } else { WIDTH.0 };
+                            centre(window, named(window, other))
+                        },
+                        false,
+                    ),
+                    (
+                        "the address",
+                        |window, _| centre(window, named(window, "アドレス")),
+                        false,
+                    ),
+                    (
+                        "beside the page",
+                        |window, _| {
+                            let page = window.map().unwrap().rect();
+                            Point::new(page.x - 4.0, page.y + page.height / 2.0)
+                        },
+                        false,
+                    ),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for is_loading in [false, true] {
+                    for label in [WIDTH.0, HEIGHT.0] {
+                        for (place, place_of, goes_on) in places {
+                            for clicks in 1..=3 {
+                                let name = format!("{label}, {place}, {clicks}, {is_loading}");
+                                let viewport = of_a_custom_size().viewport;
+                                let mut window = about_to_wrap(text, is_loading, viewport);
+                                window.click(centre(&window, named(&window, label)));
+                                window.press_command('a');
+                                compose(&mut window, "700");
+                                window.wait(1.0);
+                                let seen = place_of(&window, label);
+                                hear_that_the_load_turns(&mut window);
+                                let sent = window.sent_while(|window| {
+                                    for _ in 0..clicks {
+                                        press_without_a_frame(window, seen);
+                                    }
+                                    window.draw();
+                                });
+                                assert_eq!(sent, [], "{name}");
+                                assert_eq!(with_the_composition(&window, label), "700", "{name}");
+                                let field =
+                                    window.screen.tree.get::<TextField>(named(&window, label));
+                                let is_open = !field.unwrap().composition().is_empty();
+                                assert_eq!(is_open, goes_on, "{name}");
+                                let sent = window.sent_while(apply_by_a_press);
+                                assert_eq!(sent, [side(label, 700)], "{name}");
+                                let sent = window.sent_while(apply_by_a_press);
+                                assert_eq!(sent, [], "{name}");
+                                text = window.text;
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn apply_is_pressed_where_the_last_frame_showed_it() {
+                let mut text = TextStore::new(Default::default());
+                for is_loading in [false, true] {
+                    for label in [WIDTH.0, HEIGHT.0] {
+                        for is_composed in [false, true] {
+                            let name = format!("{label}, {is_composed}, {is_loading}");
+                            let viewport = of_a_custom_size().viewport;
+                            let mut window = about_to_wrap(text, is_loading, viewport);
+                            window.click(centre(&window, named(&window, label)));
+                            window.press_command('a');
+                            if is_composed {
+                                compose(&mut window, "700");
+                            } else {
+                                write_by_key(&mut window, "700");
+                            }
+                            hear_that_the_load_turns(&mut window);
+                            let seen = centre(&window, apply_button(&window));
+                            let sent = window.sent_while(apply_by_a_press);
+                            assert_eq!(sent, [side(label, 700)], "{name}");
+                            window.draw();
+                            assert_ne!(centre(&window, apply_button(&window)), seen, "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn a_third_click_on_a_side_that_is_about_to_change_and_to_move_selects_its_text() {
+                let mut text = TextStore::new(Default::default());
+                for is_loading in [false, true] {
+                    for label in [WIDTH.0, HEIGHT.0] {
+                        let name = format!("{label}, {is_loading}");
+                        let viewport = with_a_custom_side(label, 1000);
+                        let mut window = about_to_wrap(text, is_loading, viewport);
+                        let edge = right_edge_of(&window, label);
+                        for _ in 0..2 {
+                            window.wait(0.1);
+                            window.click(edge);
+                        }
+                        window.wait(0.1);
+                        let viewport = with_a_custom_side(label, 900);
+                        let changed = news(&window, |session| {
+                            turn_the_load(session);
+                            session.viewport = viewport;
+                        });
+                        window.receive_without_a_frame(vec![changed]);
+                        let sent = window.sent_while(|window| {
+                            let (pos, button) = (edge, PRIMARY);
+                            window.take_without_a_frame(&Event::PointerDown { pos, button });
+                            let pos = Point::new(edge.x + 1.0, edge.y);
+                            window.take_without_a_frame(&Event::PointerMove { pos });
+                            window.take_without_a_frame(&Event::PointerUp { pos, button });
+                            window.draw();
+                        });
+                        assert_eq!(sent, [], "{name}");
+                        assert_ne!(right_edge_of(&window, label), edge, "{name}");
+                        assert_eq!(shown_in(&window, label), "900", "{name}");
+                        assert_eq!(place_in_the_text(&window), (0..3, None), "{name}");
+                        text = window.text;
+                    }
+                }
+            }
+
+            #[test]
+            fn clicks_on_a_text_select_the_same_whatever_was_heard_before_each_of_them() {
+                const PARAGRAPHS: &str = "一 二\n三 四\n五 六";
+                const THE_SECOND: std::ops::Range<usize> = 8..15;
+                const SOON: f64 = 0.1;
+                const LATER: f64 = 1.0;
+                const CLICKS: [(f64, f32); 13] = [
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 0.0),
+                    (LATER, 0.0),
+                    (SOON, 0.0),
+                    (SOON, 12.0),
+                    (SOON, 12.0),
+                    (LATER, 12.0),
+                ];
+                fn selected_in(window: &Window, label: &str) -> std::ops::Range<usize> {
+                    let (tree, id) = (&window.screen.tree, named(window, label));
+                    assert_eq!(tree.focused(), Some(id), "{label}");
+                    let field = tree.get::<TextField>(id).map(TextField::selection);
+                    let area = tree.get::<TextArea>(id).map(TextArea::selection);
+                    let view = tree.get::<TextView>(id).map(TextView::selection);
+                    field.or(area).or(view).unwrap()
+                }
+                fn with_paragraphs(window: &mut Window) {
+                    window.fill_the_side_panel();
+                    let state = &mut window.screen.state;
+                    state.feedback.annotations[0].comment = PARAGRAPHS.into();
+                    state.selected = Some(1);
+                    state.prompt = Some(Ok(PromptDraft {
+                        text: PARAGRAPHS.into(),
+                        screenshots: Vec::new(),
+                        shortened: false,
+                    }));
+                    window.screen.show_tab(FEEDBACK_TAB);
+                    window.settle();
+                }
+                fn beside_the_start(window: &Window, label: &str) -> Point {
+                    let rect = window.screen.tree.window_rect(named(window, label));
+                    let rect = rect.unwrap();
+                    Point::new(rect.x + 14.0, rect.y + rect.height.min(28.0) / 2.0)
+                }
+                fn on_the_second_line(window: &Window, label: &str) -> Point {
+                    let first = beside_the_start(window, label);
+                    Point::new(first.x, first.y + 22.0)
+                }
+                type Place = fn(&Window, &str) -> Point;
+                let texts: [(&str, Act, Place, std::ops::Range<usize>); 4] = [
+                    (WIDTH.0, |_| {}, beside_the_start, 0..3),
+                    (
+                        "アドレス",
+                        |_| {},
+                        beside_the_start,
+                        0..of_a_custom_size().url.len(),
+                    ),
+                    (
+                        "送信するプロンプト",
+                        with_paragraphs,
+                        on_the_second_line,
+                        THE_SECOND,
+                    ),
+                    (
+                        "選択した注釈のコメント",
+                        with_paragraphs,
+                        on_the_second_line,
+                        THE_SECOND,
+                    ),
+                ];
+                for (label, open, place, whole) in texts {
+                    let [quiet, drawn, late] =
+                        [(false, true), (true, true), (true, false)].map(|(is_heard, is_drawn)| {
+                            let mut window = Window::connected(TWO_PANES, of_a_custom_size());
+                            open(&mut window);
+                            let first = place(&window, label);
+                            let clicks = if is_drawn { CLICKS.len() } else { 3 };
+                            let selected = CLICKS[..clicks].iter().map(|(pause, aside)| {
+                                let pos = Point::new(first.x + aside, first.y);
+                                if is_drawn {
+                                    window.wait(*pause);
+                                }
+                                if is_heard {
+                                    let title = news(&window, |s| s.title.push('題'));
+                                    window.receive_without_a_frame(vec![title]);
+                                    assert!(window.screen.tree.needs_update(window.size));
+                                }
+                                press_without_a_frame(&mut window, pos);
+                                let selected = selected_in(&window, label);
+                                if is_drawn {
+                                    window.draw();
+                                    assert_eq!(selected_in(&window, label), selected);
+                                }
+                                selected
+                            });
+                            selected.collect::<Vec<_>>()
+                        });
+                    assert_eq!(quiet[2], whole, "{label}");
+                    assert_eq!(quiet, drawn, "{label}");
+                    assert_eq!(quiet[..3], late, "{label}");
+                }
+            }
+
+            #[test]
+            fn a_drag_from_a_third_click_on_the_page_is_the_same_whatever_was_heard_before_it() {
+                let [quiet, heard] = [false, true].map(|is_heard| {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let (from, to) = (window.at(150.0, 60.0), window.at(170.0, 70.0));
+                    window.wait(1.0);
+                    window.sent_while(|window| {
+                        for _ in 0..2 {
+                            press_without_a_frame(window, from);
+                            window.wait(0.1);
+                        }
+                        if is_heard {
+                            let title = news(window, |session| session.title.push('題'));
+                            window.receive_without_a_frame(vec![title]);
+                            assert!(window.screen.tree.needs_update(window.size));
+                        }
+                        let button = PRIMARY;
+                        window.take_without_a_frame(&Event::PointerDown { pos: from, button });
+                        window.take_without_a_frame(&Event::PointerMove { pos: to });
+                        window.take_without_a_frame(&Event::PointerUp { pos: to, button });
+                    })
+                });
+                let is_a_move = |request: &&Request| {
+                    let event = match request {
+                        Request::Input { event } => event,
+                        _ => return false,
+                    };
+                    matches!(event, InputEvent::Move { held: Some(_), .. })
+                };
+                assert_eq!(quiet.iter().filter(is_a_move).count(), 1, "{quiet:?}");
+                assert_eq!(heard, quiet);
             }
 
             #[test]
@@ -11719,14 +12055,17 @@ mod tests {
                     sizes_asked: Vec<u64>,
                     heard: usize,
                     steps: String,
+                    turns_of_the_load: Option<Dice>,
                 }
 
                 impl Play {
                     fn new(text: TextStore, seed: u64) -> Self {
                         let session = of_a_custom_size();
                         let viewport = session.viewport;
+                        let wraps = seed % 2 == 1;
+                        let size = if wraps { WRAPPING } else { ONE_PANE };
                         let mut play = Self {
-                            window: Window::connected_with(text, ONE_PANE, session),
+                            window: Window::connected_with(text, size, session),
                             host: Host {
                                 asked: viewport,
                                 viewport,
@@ -11736,6 +12075,7 @@ mod tests {
                             sizes_asked: Vec::new(),
                             heard: 0,
                             steps: format!("seed {seed}"),
+                            turns_of_the_load: wraps.then(|| Dice::new(SEEDS + seed)),
                         };
                         play.happened(What::Heard(0, viewport));
                         play
@@ -11995,7 +12335,16 @@ mod tests {
                         }
                     }
 
+                    fn turn_the_load(&mut self) {
+                        let dice = self.turns_of_the_load.as_mut();
+                        if dice.is_some_and(|dice| dice.below(2) == 0) {
+                            self.steps.push_str(", the load turns");
+                            hear_that_the_load_turns(&mut self.window);
+                        }
+                    }
+
                     fn take(&mut self, step: Step) {
+                        self.turn_the_load();
                         self.steps.push_str(&format!(", {step:?}"));
                         let done = self.does(step);
                         let expected = self.expected(step, done.as_ref());

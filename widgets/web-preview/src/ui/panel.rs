@@ -89,7 +89,12 @@ impl Action {
 pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {
     matches!(
         event,
-        Event::KeyDown { .. } | Event::Text(_) | Event::Composition { .. }
+        Event::KeyDown { .. }
+            | Event::ModifiersChanged(_)
+            | Event::Text(_)
+            | Event::Composition { .. }
+            | Event::PointerDown { .. }
+            | Event::PointerUp { .. }
     )
 }
 

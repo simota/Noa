@@ -1591,6 +1591,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    use noa_gpui_core::widgets::PopUpButton;
     use noa_gpui_core::{Event, Key};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
@@ -1637,6 +1638,7 @@ mod tests {
         screen: WebPreview,
         peer: Rc<Peer>,
         text: TextStore,
+        now: f64,
     }
 
     impl Window {
@@ -1654,6 +1656,7 @@ mod tests {
                 ),
                 peer,
                 text,
+                now: 0.0,
             };
             window.receive([LinkEvent::Connected]);
             window
@@ -3811,6 +3814,85 @@ mod tests {
 
         screen.prepare(WIDE, &mut text);
         assert_eq!(shown(&screen), [true, true]);
+    }
+
+    fn inputs(window: &Window) -> Vec<InputEvent> {
+        let requests = window.requests().into_iter();
+        let event = |request| match request {
+            Request::Input { event } => Some(event),
+            _ => None,
+        };
+        requests.filter_map(event).collect()
+    }
+
+    fn show_the_page(window: &mut Window) {
+        let (meta, bytes) = canned::frame(Demo::Preview).unwrap();
+        window.receive([view(1, |_| {}), LinkEvent::Frame(meta, bytes)]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while window.peer.taken.borrow().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            window.receive([]);
+        }
+        window.screen.prepare(WIDE, &mut window.text);
+    }
+
+    fn find(tree: &UiTree, within: WidgetId, is_it: &dyn Fn(WidgetId) -> bool) -> Option<WidgetId> {
+        if is_it(within) {
+            return Some(within);
+        }
+        let mut children = tree.children(within).iter();
+        children.find_map(|&child| find(tree, child, is_it))
+    }
+
+    #[test]
+    fn a_press_that_closes_a_real_menu_is_known_to_the_panels_and_not_sent_to_the_page() {
+        let mut window = Window::open();
+        show_the_page(&mut window);
+        let tree = &window.screen.tree;
+        let is_a_menu_button = |id| tree.get::<PopUpButton>(id).is_some();
+        let opener = find(tree, tree.root().unwrap(), &is_a_menu_button).unwrap();
+        let centre = |rect: noa_gpui_scene::Rect| {
+            Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+        };
+        let opener = centre(tree.window_rect(opener).unwrap());
+        let page = centre(tree.window_rect(window.screen.page_pane).unwrap());
+        let button = PointerButton::Primary;
+        let take = |window: &mut Window, event: Event| {
+            window.screen.dispatch(event, &mut window.text);
+            window.now += 0.1;
+            window.screen.animate(window.now, &mut window.text);
+            window.screen.prepare(WIDE, &mut window.text);
+        };
+        take(
+            &mut window,
+            Event::PointerDown {
+                pos: opener,
+                button,
+            },
+        );
+        take(
+            &mut window,
+            Event::PointerUp {
+                pos: opener,
+                button,
+            },
+        );
+        assert_eq!(window.screen.tree.overlays().count(), 1);
+        take(&mut window, Event::PointerDown { pos: page, button });
+        assert_eq!(window.screen.tree.overlays().count(), 0);
+        for x in [10.0, 20.0] {
+            let pos = Point::new(page.x + x, page.y);
+            take(&mut window, Event::PointerMove { pos });
+        }
+        take(&mut window, Event::PointerUp { pos: page, button });
+        assert_eq!(inputs(&window), []);
+        take(&mut window, Event::PointerMove { pos: page });
+        let sent = inputs(&window);
+        assert!(
+            matches!(sent[..], [InputEvent::Move { held: None, .. }]),
+            "{sent:?}"
+        );
     }
 
     #[test]

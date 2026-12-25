@@ -271,7 +271,6 @@ struct Seen {
     at: Point,
     now: f64,
     multi_click: (f64, f32),
-    counted: u32,
     mods: Mods,
 }
 
@@ -285,7 +284,6 @@ impl PagePress {
     fn is_continued_by(&self, button: MouseButton, seen: &Seen) -> bool {
         let (longest_pause, distance) = seen.multi_click;
         self.button == button
-            && self.seen.counted + 1 == seen.counted
             && seen.now - self.seen.now <= longest_pause
             && (seen.at.x - self.seen.at.x).abs() <= distance
             && (seen.at.y - self.seen.at.y).abs() <= distance
@@ -367,7 +365,6 @@ struct Pointer {
     has_begun: bool,
     map: Option<PageMap>,
     is_covered: bool,
-    goes_out_of_sight: bool,
     down: Vec<Down>,
     has_just_released: bool,
     under_way: Option<PressUnderWay>,
@@ -395,7 +392,6 @@ impl Pointer {
             has_begun: true,
             map: self.map,
             is_covered: self.is_covered,
-            goes_out_of_sight: self.goes_out_of_sight,
             down,
             told: std::mem::take(&mut self.told),
             ..Self::default()
@@ -405,7 +401,6 @@ impl Pointer {
     fn place(&mut self, map: Option<PageMap>) {
         let hovered_before = self.hovered();
         self.map = map;
-        self.goes_out_of_sight = false;
         if map.is_none() {
             self.moved = None;
             self.wheeled.clear();
@@ -509,7 +504,7 @@ impl Pointer {
             }
             Period::Marks(_) | Period::Nothing => return Vec::new(),
         };
-        if let Some(down) = self.down.last_mut() {
+        if let Some(down) = self.down.iter_mut().find(|down| down.button == button) {
             down.right = right;
         }
         vec![told]
@@ -556,23 +551,21 @@ impl Pointer {
 
     fn capture_lost(&mut self) -> (Vec<Told>, bool) {
         if std::mem::take(&mut self.has_just_released) {
-            return (Vec::new(), !self.down.is_empty());
+            let is_in_use = |down: &Down| !matches!(down.right, Right::Nothing);
+            return (Vec::new(), self.down.iter().any(is_in_use));
         }
-        let goes_out_of_sight = std::mem::take(&mut self.goes_out_of_sight);
         let mut told = self.flush();
-        let mut still_down = Vec::new();
-        for down in std::mem::take(&mut self.down) {
-            match down.right {
+        for mut down in std::mem::take(&mut self.down) {
+            match std::mem::replace(&mut down.right, Right::Nothing) {
                 Right::Page { count } => {
                     told.push(self.release(down.button, count, Mods::default()));
                 }
                 Right::Mark(_) => told.push(Told::Dragged),
-                Right::Nothing if goes_out_of_sight => still_down.push(down),
                 Right::Nothing => {}
             }
+            self.down.push(down);
         }
-        self.down = still_down;
-        (told, !self.down.is_empty())
+        (told, false)
     }
 
     fn wheel(&mut self, turn: WheelTurn) -> bool {
@@ -713,7 +706,6 @@ impl Pointer {
 #[derive(Default)]
 struct PageArea {
     annotating: bool,
-    multi_click: (f64, f32),
     uploaded: Option<(ImageId, Rect)>,
     pointer: Rc<RefCell<Pointer>>,
     cursor_asked_at: Cell<Option<Point>>,
@@ -727,16 +719,6 @@ fn tell(cx: &mut EventCx, pointer: &mut Pointer, told: Vec<Told>) {
 }
 
 impl PageArea {
-    fn seen(&self, cx: &EventCx, at: Point) -> Seen {
-        Seen {
-            at,
-            now: cx.now(),
-            multi_click: self.multi_click,
-            counted: cx.click_count().into(),
-            mods: mods(cx.modifiers()),
-        }
-    }
-
     fn key(&self, cx: &mut EventCx, key: Key, held: Modifiers) {
         let mut pointer = self.pointer.borrow_mut();
         match key_use(key, held) {
@@ -797,29 +779,17 @@ impl Widget for PageArea {
                 }
                 cx.set_handled();
             }
-            Event::PointerDown { pos, button } => {
-                let seen = self.seen(cx, *pos);
+            Event::PointerDown { pos, .. } => {
                 let mut pointer = self.pointer.borrow_mut();
-                let mut told = pointer.pressed(mouse_button(*button), seen);
                 let given = pointer.given();
                 if matches!(given[..], [Told::Page(_)]) {
                     pointer.caret = cx.local(*pos);
                 }
-                told.extend(given);
-                tell(cx, &mut pointer, told);
+                tell(cx, &mut pointer, given);
                 cx.capture_pointer();
                 cx.set_handled();
             }
-            Event::PointerUp { pos, button } => {
-                let seen = self.seen(cx, *pos);
-                let mut pointer = self.pointer.borrow_mut();
-                let told = pointer.released(mouse_button(*button), seen);
-                tell(cx, &mut pointer, told);
-                if pointer.starts_to_hover() {
-                    cx.request_timer(HOVER_INTERVAL);
-                }
-                cx.set_handled();
-            }
+            Event::PointerUp { .. } => cx.set_handled(),
             Event::CaptureLost => {
                 let mut pointer = self.pointer.borrow_mut();
                 let (told, captures_again) = pointer.capture_lost();
@@ -1050,7 +1020,6 @@ impl Display {
         let had_a_picture = self.picture.take().is_some();
         if had_a_picture {
             self.leave();
-            self.pointer.borrow_mut().goes_out_of_sight = true;
         }
         had_a_picture
     }
@@ -1308,6 +1277,7 @@ pub(crate) struct Preview {
     display: Display,
     marks: Marks,
     submitted: Option<Submitted>,
+    mods: Mods,
 }
 
 fn input(event: InputEvent) -> Action {
@@ -1505,8 +1475,10 @@ impl Preview {
     }
 
     fn let_the_toolkit_hover_the_area(&self, tree: &mut UiTree, text: &mut TextStore) {
-        let whereabouts = self.display.pointer.borrow().whereabouts;
-        let is_over_the_area = matches!(whereabouts, Whereabouts::OverTheArea(_));
+        let is_over_the_area = {
+            let pointer = self.display.pointer.borrow();
+            pointer.down.is_empty() && matches!(pointer.whereabouts, Whereabouts::OverTheArea(_))
+        };
         if !is_over_the_area || tree.hovered().is_some() {
             return;
         }
@@ -1538,6 +1510,15 @@ impl Preview {
                 tree.focus_next(false);
                 Vec::new()
             }
+        }
+    }
+
+    fn seen(&self, at: Point, tree: &UiTree) -> Seen {
+        Seen {
+            at,
+            now: tree.now(),
+            multi_click: tree.multi_click(),
+            mods: self.mods,
         }
     }
 
@@ -1734,10 +1715,8 @@ impl Preview {
     }
 
     fn sync_area(&self, tree: &mut UiTree) {
-        let multi_click = tree.multi_click();
         tree.update::<PageArea, _>(self.area, |area, _| {
             area.annotating = self.display.annotating;
-            area.multi_click = multi_click;
         });
         let has_begun = std::mem::take(&mut self.display.pointer.borrow_mut().has_begun);
         if has_begun && tree.focused() == Some(self.area) {
@@ -1989,6 +1968,7 @@ impl Panel for Preview {
             display,
             marks: Marks::default(),
             submitted: None,
+            mods: Mods::default(),
         }
     }
 
@@ -2012,10 +1992,25 @@ impl Panel for Preview {
         if composes && tree.focused() == Some(self.editor.comment) {
             self.go_on_with_another_comment();
         }
+        if let Event::KeyDown { modifiers, .. } | Event::ModifiersChanged(modifiers) = event {
+            self.mods = mods(*modifiers);
+        }
         {
             let mut pointer = self.display.pointer.borrow_mut();
-            let waited = pointer.flush();
-            pointer.told.extend(waited);
+            let told = match event {
+                Event::ModifiersChanged(_) => return Vec::new(),
+                Event::PointerDown { pos, button } => {
+                    pointer.pressed(mouse_button(*button), self.seen(*pos, tree))
+                }
+                Event::PointerUp { pos, button } => {
+                    pointer.released(mouse_button(*button), self.seen(*pos, tree))
+                }
+                _ => pointer.flush(),
+            };
+            pointer.told.extend(told);
+        }
+        if matches!(event, Event::PointerUp { .. }) {
+            self.ask_soon_where_the_pointer_rests(tree);
         }
         self.hear(AreaNews::Told, tree, state)
     }
@@ -2156,7 +2151,7 @@ mod tests {
     use web_preview::wire::Reply;
 
     use super::super::panel::reaches_the_panels_first;
-    use super::super::{FEEDBACK_TAB, Pane, WebPreview};
+    use super::super::{FEEDBACK_TAB, Layout, Pane, WebPreview};
     use super::dice::Dice;
     use super::*;
 
@@ -2690,17 +2685,21 @@ mod tests {
         }
 
         fn send(&mut self, event: Event) -> Vec<Action> {
-            let mut actions = Vec::new();
-            if reaches_the_panels_first(&event) {
-                actions = self
-                    .preview
-                    .before_input(&event, &mut self.tree, &self.state);
-                self.perform(&actions);
-                self.preview
-                    .sync(&mut self.tree, &mut self.text, &self.state);
-            }
+            let mut actions = self.hand_to_the_panel_first(&event);
             self.tree.dispatch(event, &mut self.text);
             actions.extend(self.take_actions());
+            actions
+        }
+
+        fn hand_to_the_panel_first(&mut self, event: &Event) -> Vec<Action> {
+            if !reaches_the_panels_first(event) {
+                return Vec::new();
+            }
+            let preview = &mut self.preview;
+            let actions = preview.before_input(event, &mut self.tree, &self.state);
+            self.perform(&actions);
+            self.preview
+                .sync(&mut self.tree, &mut self.text, &self.state);
             actions
         }
 
@@ -5389,12 +5388,7 @@ mod tests {
             Event::PointerDown { pos, button },
             Event::PointerUp { pos, button },
         ] {
-            screen
-                .tree
-                .dispatch(event, &mut TextStore::new(Default::default()));
-            for message in screen.tree.take_messages() {
-                screen.handle(message, &mut TextStore::new(Default::default()));
-            }
+            screen.dispatch(event, &mut TextStore::new(Default::default()));
         }
         let asked = |peer: &Peer| -> Vec<Target> {
             let requests = peer.requests.borrow();
@@ -5759,16 +5753,9 @@ mod tests {
         assert_eq!(bench.preview.marks.hover, None);
         let (pos, button) = (last, SECONDARY);
         let up = Event::PointerUp { pos, button };
+        assert_eq!(bench.hand_to_the_panel_first(&up), []);
         bench.tree.dispatch(up, &mut bench.text);
-        for message in bench.tree.take_messages() {
-            let actions = bench
-                .preview
-                .handle(&message, &mut bench.tree, &bench.state);
-            assert_eq!(actions, []);
-            bench
-                .preview
-                .sync(&mut bench.tree, &mut bench.text, &bench.state);
-        }
+        assert_eq!(bench.handle_messages(), []);
         assert_eq!(bench.preview.marks.hover, Some(BOX));
         assert_eq!(questions(&bench.wait(0.1)), []);
     }
@@ -6742,7 +6729,6 @@ mod tests {
                 at,
                 now: 0.0,
                 multi_click: (0.4, 4.0),
-                counted: 1,
                 mods: NO_MODS,
             };
             let mut pointer = Pointer::default();
@@ -7246,6 +7232,9 @@ mod tests {
                 bench.receive(Some(2));
                 act(&mut bench, pointer);
                 bench.switch_by_keys(Pane::Side);
+                for button in [SECONDARY, MIDDLE] {
+                    bench.let_go(button, pointer);
+                }
                 bench.switch_by_keys(Pane::Page);
                 let asked = questions(&bench.wait(0.1));
                 assert_eq!(asked, [bench.under(pointer).unwrap()], "{place}");
@@ -7342,8 +7331,7 @@ mod tests {
         }
 
         #[test]
-        fn a_page_that_is_hidden_and_back_under_a_held_button_is_looked_at_once_it_lost_the_pointer()
-         {
+        fn a_page_that_is_hidden_and_back_under_a_held_button_is_looked_at_once_it_is_released() {
             for (width, questions) in [(TWO_PANES.width, 1), (TWO_PANES.width - 60.0, 2)] {
                 let mut window = Window::marking(ONE_PANE);
                 window.switch_by_keys(Pane::Side);
@@ -7355,7 +7343,8 @@ mod tests {
                 window.resize_to(ONE_PANE);
                 assert_eq!(window.outline(), None);
                 window.resize_to(Size::new(width, TWO_PANES.height));
-                window.wait(A_MOMENT);
+                window.shows_nothing_and_asks_nothing();
+                window.let_go(SECONDARY, pointer);
                 window.wait(A_MOMENT);
                 assert_eq!(window.asked().len(), questions);
                 assert_eq!(window.asked().last().copied(), window.under(pointer));
@@ -7530,6 +7519,144 @@ mod tests {
             let page = window.map().unwrap().rect();
             window.hold(PRIMARY, Point::new(page.x - 20.0, from.y));
             assert!(!is_outlined(&window));
+        }
+
+        fn counts_of_the_presses(sent: &[Request]) -> Vec<u32> {
+            let count = |request: &Request| match request {
+                Request::Input {
+                    event: InputEvent::Press { count, .. },
+                } => Some(*count),
+                _ => None,
+            };
+            sent.iter().filter_map(count).collect()
+        }
+
+        fn press_on_a_menu(window: &mut Window, pos: Point) {
+            let menu = window.cover(Point::new(0.0, 0.0), OverlayOptions::MENU);
+            window.hold(PRIMARY, pos);
+            assert!(!window.screen.tree.contains(menu));
+        }
+
+        fn press_beside_the_controls(window: &mut Window, _: Point) {
+            let pos = Point::new(20.0, ONE_PANE.height - 4.0);
+            window.hold(PRIMARY, pos);
+        }
+
+        fn press_on_the_address(window: &mut Window, _: Point) {
+            let is_the_address = |tree: &UiTree, id| tree.accessible_label(id) == Some("アドレス");
+            let field = window.find(is_the_address);
+            let Rect { x, y, .. } = window.screen.tree.window_rect(field).unwrap();
+            window.hold(PRIMARY, Point::new(x + 5.0, y + 5.0));
+        }
+
+        #[test]
+        fn a_press_that_the_page_did_not_get_holds_the_moves_over_it_back_until_its_release() {
+            let presses: [fn(&mut Window, Point); 3] = [
+                press_on_a_menu,
+                press_beside_the_controls,
+                press_on_the_address,
+            ];
+            for (place, press) in presses.into_iter().enumerate() {
+                for is_released_over_the_page in [true, false] {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let (first, last) = (window.at(150.0, 60.0), window.at(300.0, 60.0));
+                    let sent = window.sent_while(|window| {
+                        press(window, first);
+                        window.rest(first);
+                        window.rest(last);
+                        let beside = Point::new(20.0, ONE_PANE.height - 4.0);
+                        let released_at = if is_released_over_the_page {
+                            last
+                        } else {
+                            beside
+                        };
+                        window.let_go(PRIMARY, released_at);
+                    });
+                    assert_eq!(sent, [], "{place}");
+                    let sent = window.sent_while(|window| window.rest(first));
+                    let is_a_hover = matches!(
+                        sent[..],
+                        [Request::Input {
+                            event: InputEvent::Move { held: None, .. }
+                        }]
+                    );
+                    assert!(is_a_hover, "{place} {sent:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_press_between_two_clicks_that_the_page_did_not_get_ends_their_series() {
+            let in_the_margin = |window: &mut Window, pos: Point| {
+                let page = window.map().unwrap().rect();
+                window.hold(PRIMARY, Point::new(page.x - 1.0, pos.y));
+            };
+            let between: [fn(&mut Window, Point); 4] = [
+                press_on_a_menu,
+                in_the_margin,
+                press_beside_the_controls,
+                press_on_the_address,
+            ];
+            for (place, press_between) in between.into_iter().enumerate() {
+                let mut window = Window::browsing(ONE_PANE);
+                let page = window.map().unwrap().rect();
+                let at = |x: f32| Point::new(page.x + x, page.y + 30.0);
+                let sent = window.sent_while(|window| {
+                    window.click(at(14.0));
+                    window.wait(A_MOMENT);
+                    press_between(window, at(20.0));
+                    window.let_go(PRIMARY, at(20.0));
+                    window.wait(A_MOMENT);
+                    window.click(at(17.0));
+                });
+                assert_eq!(counts_of_the_presses(&sent), [1, 1], "{place}");
+                let sent = window.sent_while(|window| window.click(at(17.0)));
+                assert_eq!(counts_of_the_presses(&sent), [2], "{place}");
+            }
+        }
+
+        #[test]
+        fn a_press_on_the_button_that_annotates_sends_what_waited_before_it() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            let button = window.button("注釈");
+            let button = window.screen.tree.window_rect(button).unwrap();
+            let on_the_button = Point::new(button.x + 5.0, button.y + 5.0);
+            let mut sent_at_the_press = 0;
+            let sent = window.sent_while(|window| {
+                window.turn_the_wheel(pointer);
+                let earlier = window.requests().len();
+                window.hold(PRIMARY, on_the_button);
+                sent_at_the_press = window.requests().len() - earlier;
+                window.let_go(PRIMARY, on_the_button);
+            });
+            assert_eq!(sent_at_the_press, 1);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(turned(&sent[0]), Some(FIRST_TURN));
+            assert_eq!(sent[1], Request::Freeze);
+        }
+
+        #[test]
+        fn a_button_let_go_right_after_the_page_went_away_takes_the_other_one_with_it() {
+            let mut window = Window::browsing(ONE_PANE);
+            let pointer = window.at(150.0, 60.0);
+            window.hold(PRIMARY, pointer);
+            window.hold(SECONDARY, pointer);
+            let sent = window.sent_while(|window| {
+                window.choose_the_side_panel_without_a_frame();
+                let layout = Layout::Only(Pane::Side);
+                assert_eq!(window.screen.pane, Pane::Side);
+                let page = window.screen.page_pane;
+                window.screen.tree.set_hidden(page, true);
+                window.screen.layout = Some(layout);
+                let (pos, button) = (pointer, SECONDARY);
+                window.take_without_a_frame(&Event::PointerUp { pos, button });
+                window.draw();
+                window.let_go(PRIMARY, pointer);
+            });
+            let [pressed, released] = pressed_and_released(&sent);
+            assert_eq!(pressed, []);
+            assert_eq!(released, [MouseButton::Right, MouseButton::Left]);
         }
 
         #[test]
@@ -13417,6 +13544,9 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Step {
             Press(PointerButton, Spot),
+            PressBesideTheArea(PointerButton),
+            PressTheAddress,
+            PressThatClosesAMenu(PointerButton, Spot),
             Release(PointerButton, Spot),
             Move(Spot),
             Wheel(Spot),
@@ -13455,7 +13585,36 @@ mod tests {
                 if model.gets_nothing_done_by_the_pointer() || dice.below(2) == 0 {
                     return vec![Step::thrown(dice, model)];
                 }
-                match dice.below(8) {
+                match dice.below(11) {
+                    8 => {
+                        let (button, spot) = (dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA));
+                        let press = dice.one_of(&[
+                            Step::PressThatClosesAMenu(button, spot),
+                            Step::PressBesideTheArea(button),
+                        ]);
+                        vec![
+                            press,
+                            Step::Move(dice.one_of(&IN_THE_AREA)),
+                            Step::Wait(0.1),
+                            Step::Release(button, dice.one_of(&ANYWHERE)),
+                            Step::Move(dice.one_of(&IN_THE_AREA)),
+                            Step::Wait(0.1),
+                        ]
+                    }
+                    9..11 => vec![
+                        Step::Press(PRIMARY, Spot::Here),
+                        Step::Release(PRIMARY, Spot::Here),
+                        Step::Wait(0.1),
+                        dice.one_of(&[
+                            Step::PressThatClosesAMenu(PRIMARY, Spot::CloseToHere),
+                            Step::Press(PRIMARY, Spot::Margin),
+                            Step::PressTheAddress,
+                        ]),
+                        Step::Release(PRIMARY, Spot::CloseToHere),
+                        Step::Wait(0.1),
+                        Step::Press(PRIMARY, Spot::CloseToHere),
+                        Step::Release(PRIMARY, Spot::CloseToHere),
+                    ],
                     0..2 => {
                         let spot = dice.one_of(&IN_THE_AREA);
                         vec![Step::Press(PRIMARY, spot), Step::Release(PRIMARY, spot)]
@@ -13497,7 +13656,12 @@ mod tests {
                 let (scene, is_hidden) = (model.scene, model.is_hidden);
                 let is_in_sight = model.is_in_sight();
                 let is_waiting_for_a_picture = scene.gets() == Gets::Nothing;
-                match dice.below(if is_waiting_for_a_picture { 43 } else { 35 }) {
+                match dice.below(if is_waiting_for_a_picture { 46 } else { 38 }) {
+                    35 => Step::PressBesideTheArea(dice.one_of(&BUTTONS)),
+                    36 => Step::PressTheAddress,
+                    37 if is_in_sight => {
+                        Step::PressThatClosesAMenu(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
+                    }
                     0..6 if is_in_sight => {
                         Step::Press(dice.one_of(&BUTTONS), dice.one_of(&IN_THE_AREA))
                     }
@@ -13545,9 +13709,16 @@ mod tests {
             mark: MarkRequest,
         }
 
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum To {
+            TheArea,
+            AWidgetThatTakesThePointer,
+            Nothing,
+        }
+
         #[derive(Clone, Debug)]
         enum Heard {
-            Press(MouseButton, Place, f64),
+            Press(MouseButton, Place, f64, To),
             Release(MouseButton, Place),
             Move(Place),
             Wheel(Place),
@@ -13584,6 +13755,7 @@ mod tests {
         struct Model {
             log: Vec<Heard>,
             page: Rect,
+            address: Point,
             css: (f64, f64),
             scene: Scene,
             last_change: Option<Change>,
@@ -13596,8 +13768,9 @@ mod tests {
         }
 
         impl Model {
-            fn new(page: Rect) -> Self {
+            fn new(page: Rect, address: Point) -> Self {
                 Self {
+                    address,
                     log: vec![Heard::Beginning {
                         gets: Gets::Input,
                         is_another_picture: true,
@@ -13663,9 +13836,13 @@ mod tests {
             }
 
             fn counts(&self, press: usize, until: usize) -> bool {
-                let Heard::Press(button, place, _) = &self.log[press] else {
+                let Heard::Press(button, place, _, To::TheArea) = &self.log[press] else {
                     return false;
                 };
+                let lost = |heard: &Heard| matches!(heard, Heard::Loss);
+                if self.log[press..until].iter().any(lost) {
+                    return false;
+                }
                 let is_taken = match self.gets(press) {
                     Gets::Input => true,
                     Gets::Marks => *button == MouseButton::Left,
@@ -13681,7 +13858,6 @@ mod tests {
                 !(press + 1..until).any(|later| match self.log[later] {
                     Heard::Press(again, ..) => again == button,
                     Heard::Release(released, _) => released == button,
-                    Heard::Loss => true,
                     _ => false,
                 })
             }
@@ -13693,10 +13869,13 @@ mod tests {
             }
 
             fn counting(&self) -> Vec<(usize, MouseButton)> {
-                let now = self.log.len();
-                self.down(now)
+                self.counting_until(self.log.len())
+            }
+
+            fn counting_until(&self, until: usize) -> Vec<(usize, MouseButton)> {
+                self.down(until)
                     .into_iter()
-                    .filter(|press| self.counts(*press, now))
+                    .filter(|press| self.counts(*press, until))
                     .map(|press| match self.log[press] {
                         Heard::Press(button, ..) => (press, button),
                         _ => unreachable!(),
@@ -13730,7 +13909,7 @@ mod tests {
                     .iter()
                     .rev()
                     .find_map(|heard| match heard {
-                        Heard::Press(_, place, _)
+                        Heard::Press(_, place, ..)
                         | Heard::Release(_, place)
                         | Heard::Move(place)
                         | Heard::PointerElsewhere(place) => Some(*place),
@@ -13832,15 +14011,16 @@ mod tests {
             }
 
             fn count_of(&self, press: usize) -> u32 {
-                let Heard::Press(button, place, time) = &self.log[press] else {
+                let Heard::Press(button, place, time, _) = &self.log[press] else {
                     unreachable!();
                 };
                 let earlier = (self.beginning(press)..press)
                     .rev()
                     .find(|earlier| matches!(self.log[*earlier], Heard::Press(..)));
                 let goes_on = |earlier: &usize| match &self.log[*earlier] {
-                    Heard::Press(other, before, then) => {
+                    Heard::Press(other, before, then, to) => {
                         other == button
+                            && *to == To::TheArea
                             && before.is_inside
                             && time - then <= 0.4
                             && (place.at.x - before.at.x).abs() <= 4.0
@@ -13892,7 +14072,13 @@ mod tests {
                 }
             }
 
-            fn press(&mut self, button: MouseButton, place: Place, time: f64) -> Vec<Request> {
+            fn press(
+                &mut self,
+                button: MouseButton,
+                place: Place,
+                time: f64,
+                to: To,
+            ) -> Vec<Request> {
                 let mut sent = self.flush();
                 let gets_input = self.gets(self.log.len()) == Gets::Input;
                 let unseen = self
@@ -13903,8 +14089,11 @@ mod tests {
                     let release = self.release(press, button, self.last_point(), place.mods);
                     sent.extend(self.send(vec![release]));
                 }
-                self.log.push(Heard::Press(button, place, time));
-                if gets_input && place.is_inside {
+                self.log.push(Heard::Press(button, place, time, to));
+                if to == To::AWidgetThatTakesThePointer && self.is_captured() {
+                    sent.extend(self.lose_the_capture());
+                }
+                if to == To::TheArea && gets_input && place.is_inside {
                     let event = InputEvent::Press {
                         x: place.clamped.0,
                         y: place.clamped.1,
@@ -13939,7 +14128,7 @@ mod tests {
             }
 
             fn dragged_to(&self, press: usize) -> Option<CssRect> {
-                let Heard::Press(_, from, _) = &self.log[press] else {
+                let Heard::Press(_, from, ..) = &self.log[press] else {
                     unreachable!();
                 };
                 let mut newest = None;
@@ -13965,7 +14154,7 @@ mod tests {
             }
 
             fn pick(&mut self, press: usize) -> Vec<Request> {
-                let Heard::Press(_, from, _) = self.log[press] else {
+                let Heard::Press(_, from, ..) = self.log[press] else {
                     unreachable!();
                 };
                 let region = self.dragged_to(press);
@@ -14023,7 +14212,36 @@ mod tests {
             }
 
             fn is_captured(&self) -> bool {
-                !self.down(self.log.len()).is_empty()
+                let decides = |heard: &Heard| {
+                    matches!(
+                        heard,
+                        Heard::Press(_, _, _, To::TheArea) | Heard::Release(..) | Heard::Loss
+                    )
+                };
+                let Some(last) = self.log.iter().rposition(decides) else {
+                    return false;
+                };
+                match self.log[last] {
+                    Heard::Press(..) => true,
+                    Heard::Release(..) => !self.counting_until(last + 1).is_empty(),
+                    _ => false,
+                }
+            }
+
+            fn press_elsewhere(
+                &mut self,
+                button: PointerButton,
+                at: Point,
+                time: f64,
+                to: To,
+            ) -> Vec<Request> {
+                let place = self.place(at);
+                let sent = self.press(mouse_button(button), place, time, to);
+                self.log.push(Heard::Focus(match to {
+                    To::Nothing => Focus::Nowhere,
+                    _ => Focus::InTheAddress,
+                }));
+                sent
             }
 
             fn take(&mut self, step: Step, time: f64) -> Vec<Request> {
@@ -14035,16 +14253,25 @@ mod tests {
                     Step::Press(button, spot) => {
                         self.is_hovered = true;
                         let place = self.place(spot.on(self.page));
-                        sent.extend(self.press(mouse_button(button), place, time));
+                        let button = mouse_button(button);
+                        sent.extend(self.press(button, place, time, To::TheArea));
+                    }
+                    Step::PressBesideTheArea(button) => {
+                        let at = Spot::Outside.on(self.page);
+                        sent.extend(self.press_elsewhere(button, at, time, To::Nothing));
+                    }
+                    Step::PressTheAddress => {
+                        let (at, to) = (self.address, To::AWidgetThatTakesThePointer);
+                        sent.extend(self.press_elsewhere(PRIMARY, at, time, to));
+                    }
+                    Step::PressThatClosesAMenu(button, spot) => {
+                        let place = self.place(spot.on(self.page));
+                        let button = mouse_button(button);
+                        sent.extend(self.press(button, place, time, To::Nothing));
                     }
                     Step::Release(button, spot) => {
-                        if is_captured || hits(spot) {
-                            let place = self.place(spot.on(self.page));
-                            sent.extend(self.let_go(mouse_button(button), place));
-                        } else {
-                            let place = self.place(spot.on(self.page));
-                            self.log.push(Heard::PointerElsewhere(place));
-                        }
+                        let place = self.place(spot.on(self.page));
+                        sent.extend(self.let_go(mouse_button(button), place));
                     }
                     Step::Move(spot) => {
                         if std::mem::replace(&mut self.is_hovered, hits(spot)) && !hits(spot) {
@@ -14126,6 +14353,9 @@ mod tests {
                             gets: next.gets(),
                             is_another_picture,
                         });
+                        if next == Scene::Gone {
+                            self.log.push(Heard::Loss);
+                        }
                     }
                 }
                 sent
@@ -14160,7 +14390,7 @@ mod tests {
                 let decides = |heard: &&Heard| {
                     matches!(
                         heard,
-                        Heard::Press(..)
+                        Heard::Press(_, _, _, To::TheArea)
                             | Heard::Key(_)
                             | Heard::Focus(_)
                             | Heard::HideOfTheArea
@@ -14187,7 +14417,7 @@ mod tests {
                     .iter()
                     .rev()
                     .find_map(|heard| match heard {
-                        Heard::Press(_, place, _) if place.is_inside => Some(place.at),
+                        Heard::Press(_, place, _, To::TheArea) if place.is_inside => Some(place.at),
                         _ => None,
                     });
                 Some(last.unwrap_or(area))
@@ -14305,6 +14535,19 @@ mod tests {
                 self.window.settle();
             }
 
+            fn address(&self) -> Point {
+                let field = self.widget_of(Focus::InTheAddress).unwrap();
+                let field = self.window.screen.tree.window_rect(field).unwrap();
+                Point::new(field.x + 5.0, field.y + field.height / 2.0)
+            }
+
+            fn press_on_a_menu_over(&mut self, page: Rect, button: PointerButton, at: Point) {
+                let centre = Point::new(page.x + page.width * 0.5, page.y + page.height * 0.5);
+                let menu = self.window.cover(centre, OverlayOptions::MENU);
+                self.window.hold(button, at);
+                assert!(!self.window.screen.tree.contains(menu));
+            }
+
             fn uncover(&mut self) {
                 if let Some(cover) = self.cover.take() {
                     let focused = self.tree().focused();
@@ -14350,6 +14593,16 @@ mod tests {
                 let window = &mut self.window;
                 match step {
                     Step::Press(button, spot) => window.hold(button, spot.on(page)),
+                    Step::PressBesideTheArea(button) => {
+                        window.hold(button, Spot::Outside.on(page));
+                    }
+                    Step::PressTheAddress => {
+                        let address = self.address();
+                        self.window.hold(PRIMARY, address);
+                    }
+                    Step::PressThatClosesAMenu(button, spot) => {
+                        self.press_on_a_menu_over(page, button, spot.on(page));
+                    }
                     Step::Release(button, spot) => window.let_go(button, spot.on(page)),
                     Step::Move(spot) => window.send(Event::PointerMove { pos: spot.on(page) }),
                     Step::Wheel(spot) => window.send(Event::Wheel {
@@ -14510,7 +14763,8 @@ mod tests {
             for seed in 0..SEEDS {
                 let mut dice = Dice::new(seed);
                 let mut host = Host::new(text);
-                let mut model = Model::new(host.window.map().unwrap().rect());
+                let page = host.window.map().unwrap().rect();
+                let mut model = Model::new(page, host.address());
                 let mut steps = Vec::new();
                 let mut next = Vec::new().into_iter();
                 for _ in 0..STEPS_OF_A_SEED {

@@ -1064,9 +1064,8 @@ impl Display {
         };
         let last = self.picture.as_ref();
         let is_another_kind = last.is_none_or(|last| last.shows != shows);
-        let last = last.filter(|last| last.is_the_same_as(&next));
         let is_another_scale = last.is_some_and(|last| !last.has_the_scale_of(&next));
-        let is_another_picture = last.is_none();
+        let is_another_picture = last.is_none_or(|last| !last.is_the_same_as(&next));
         if is_another_picture {
             self.leave();
         }
@@ -7949,6 +7948,51 @@ mod tests {
         }
 
         #[test]
+        fn keys_go_on_without_a_new_click_only_at_the_same_scale() {
+            let wide = FrameMeta {
+                css_width: WIDE_CSS.0,
+                ..meta(1, None)
+            };
+            let sharp = white(780, 400);
+            let shown_next = [
+                (meta(1, None), picture(), true),
+                (wide, picture(), false),
+                (meta(1, None), sharp, false),
+            ];
+            for (next, image, has_the_same_scale) in shown_next {
+                for (raises_the_number, picture_comes_first) in
+                    [(false, false), (true, false), (true, true)]
+                {
+                    let mut window = Window::browsing(ONE_PANE);
+                    let pointer = window.at(150.0, 60.0);
+                    window.click(pointer);
+                    let live = 1 + u64::from(raises_the_number);
+                    let next = FrameMeta {
+                        live,
+                        ..next.clone()
+                    };
+                    let case = format!("{next:?}, {}, {picture_comes_first}", image.width);
+                    if raises_the_number && !picture_comes_first {
+                        begin_the_next_stretch(&mut window);
+                    }
+                    let shown = Ok((next, image.clone()));
+                    window.screen.panels.preview.receive(shown);
+                    window.receive(Vec::new());
+                    if picture_comes_first {
+                        begin_the_next_stretch(&mut window);
+                    }
+                    let sent = window.sent_while(|window| window.press_key(Key::Enter));
+                    assert_eq!(sent.len(), usize::from(has_the_same_scale), "{case}");
+
+                    window.click(window.at(150.0, 60.0));
+                    let sent = window.sent_while(|window| window.press_key(Key::Enter));
+                    let goes_to_it = |request: &Request| matches!(request, Request::Input { live: l, .. } if *l == live);
+                    assert!(sent.len() == 1 && sent.iter().all(goes_to_it), "{case}");
+                }
+            }
+        }
+
+        #[test]
         fn a_load_that_this_window_stops_ends_the_drag_under_way() {
             let by_a_press = |window: &mut Window, button: WidgetId| {
                 let at = window.screen.tree.window_rect(button).unwrap();
@@ -14779,11 +14823,12 @@ mod tests {
                         self.is_hovered &= next != Scene::Gone;
                         let is_another_picture =
                             !matches!(change, Change::Browse | Change::Rescale);
-                        let keeps_the_focus = matches!(
-                            change,
-                            Change::HearOfTheNextStretch | Change::ShowThePictureOfTheNextStretch
-                        ) || (self.scene, change)
-                            == (Scene::BeforeThePicture, Change::ShowALivePicture);
+                        let shows_the_next_stretch = change
+                            == Change::ShowThePictureOfTheNextStretch
+                            || (self.scene, change)
+                                == (Scene::BeforeThePicture, Change::ShowALivePicture);
+                        let keeps_the_focus = change == Change::HearOfTheNextStretch
+                            || shows_the_next_stretch && self.css == CSS;
                         self.scene = next;
                         match change {
                             Change::Rescale if self.css == CSS => self.css = WIDE_CSS,

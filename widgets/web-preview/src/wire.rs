@@ -42,7 +42,7 @@ pub enum InputEvent {
     Move {
         x: f64,
         y: f64,
-        held: Option<Button>,
+        held: Vec<Button>,
         mods: Mods,
     },
     Press {
@@ -50,6 +50,7 @@ pub enum InputEvent {
         y: f64,
         button: Button,
         count: u32,
+        held: Vec<Button>,
         mods: Mods,
     },
     Release {
@@ -57,6 +58,7 @@ pub enum InputEvent {
         y: f64,
         button: Button,
         count: u32,
+        held: Vec<Button>,
         mods: Mods,
     },
     Wheel {
@@ -64,6 +66,7 @@ pub enum InputEvent {
         y: f64,
         dx: f64,
         dy: f64,
+        held: Vec<Button>,
         mods: Mods,
     },
     Key {

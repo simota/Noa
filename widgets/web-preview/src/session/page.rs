@@ -1195,7 +1195,7 @@ impl Page {
         let mut events = vec![InputEvent::Move {
             x,
             y,
-            held: None,
+            held: Vec::new(),
             mods,
         }];
         for count in 1..=count {
@@ -1204,6 +1204,7 @@ impl Page {
                 y,
                 button,
                 count,
+                held: Vec::new(),
                 mods,
             });
             events.push(InputEvent::Release {
@@ -1211,6 +1212,7 @@ impl Page {
                 y,
                 button,
                 count,
+                held: Vec::new(),
                 mods,
             });
         }
@@ -2513,6 +2515,11 @@ fn button_bit(button: Button) -> u32 {
     }
 }
 
+fn button_bits(held: &[Button]) -> u32 {
+    held.iter()
+        .fold(0, |bits, button| bits | button_bit(*button))
+}
+
 fn modifier_bits(mods: Mods) -> u32 {
     u32::from(mods.alt)
         | u32::from(mods.ctrl) << 1
@@ -2530,8 +2537,8 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
                 "type": "mouseMoved",
                 "x": x,
                 "y": y,
-                "button": held.map_or("none", button_name),
-                "buttons": held.map_or(0, button_bit),
+                "button": held.last().map_or("none", |button| button_name(*button)),
+                "buttons": button_bits(held),
                 "modifiers": modifier_bits(*mods),
             }),
         )],
@@ -2540,6 +2547,7 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
             y,
             button,
             count,
+            held,
             mods,
         } => vec![(
             MOUSE,
@@ -2548,7 +2556,7 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
                 "x": x,
                 "y": y,
                 "button": button_name(*button),
-                "buttons": button_bit(*button),
+                "buttons": button_bits(held) | button_bit(*button),
                 "clickCount": count,
                 "modifiers": modifier_bits(*mods),
             }),
@@ -2558,6 +2566,7 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
             y,
             button,
             count,
+            held,
             mods,
         } => vec![(
             MOUSE,
@@ -2566,12 +2575,19 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
                 "x": x,
                 "y": y,
                 "button": button_name(*button),
-                "buttons": 0,
+                "buttons": button_bits(held),
                 "clickCount": count,
                 "modifiers": modifier_bits(*mods),
             }),
         )],
-        InputEvent::Wheel { x, y, dx, dy, mods } => vec![(
+        InputEvent::Wheel {
+            x,
+            y,
+            dx,
+            dy,
+            held,
+            mods,
+        } => vec![(
             MOUSE,
             json!({
                 "type": "mouseWheel",
@@ -2579,6 +2595,7 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
                 "y": y,
                 "deltaX": dx,
                 "deltaY": dy,
+                "buttons": button_bits(held),
                 "modifiers": modifier_bits(*mods),
             }),
         )],
@@ -4526,6 +4543,97 @@ mod tests {
         assert_eq!(methods(&calls).last(), Some(&"DOM.focus"));
     }
 
+    fn buttons_told(calls: &[Call]) -> Vec<(String, String, u64)> {
+        let is_of_the_mouse = |call: &&Call| call.method == "Input.dispatchMouseEvent";
+        let told = |call: &Call| {
+            let word = |name: &str| call.params[name].as_str().unwrap_or("-").to_owned();
+            let buttons = call.params["buttons"].as_u64().unwrap();
+            (word("type"), word("button"), buttons)
+        };
+        calls.iter().filter(is_of_the_mouse).map(told).collect()
+    }
+
+    #[test]
+    fn the_browser_is_told_every_button_that_stays_down() {
+        for (first, second, bit, other_bit) in [
+            (Button::Left, Button::Right, 1, 2),
+            (Button::Right, Button::Left, 2, 1),
+        ] {
+            let stage = Stage::opened();
+            let (x, y, count, mods) = (1.0, 2.0, 1, Mods::default());
+            let press = |button, held| InputEvent::Press {
+                x,
+                y,
+                button,
+                count,
+                held,
+                mods,
+            };
+            let release = |button, held| InputEvent::Release {
+                x,
+                y,
+                button,
+                count,
+                held,
+                mods,
+            };
+            let held = vec![first];
+            let drag = InputEvent::Move {
+                x,
+                y,
+                held: held.clone(),
+                mods,
+            };
+            let turn = InputEvent::Wheel {
+                x,
+                y,
+                dx: 0.0,
+                dy: 1.0,
+                held: held.clone(),
+                mods,
+            };
+            let calls = stage.calls_during(|| {
+                for event in [
+                    press(first, Vec::new()),
+                    press(second, held.clone()),
+                    release(second, held.clone()),
+                    drag,
+                    turn,
+                    release(first, Vec::new()),
+                ] {
+                    assert_eq!(stage.ask(Request::Input { event }), Ok(Reply::Done));
+                }
+            });
+            let (one, other) = (button_name(first), button_name(second));
+            let expected = [
+                ("mousePressed", one, bit),
+                ("mousePressed", other, bit | other_bit),
+                ("mouseReleased", other, bit),
+                ("mouseMoved", one, bit),
+                ("mouseWheel", "-", bit),
+                ("mouseReleased", one, 0),
+            ];
+            let expected = expected.map(|(kind, name, bits)| (kind.into(), name.into(), bits));
+            assert_eq!(buttons_told(&calls), expected);
+        }
+    }
+
+    #[test]
+    fn a_click_of_the_command_line_holds_no_other_button() {
+        let stage = Stage::opened();
+        let calls = stage.calls_during(|| {
+            let click = click(Target::Point { x: 1.0, y: 2.0 }, 1);
+            assert_eq!(stage.ask_from_shell(click), Ok(Reply::Done));
+        });
+        let expected = [
+            ("mouseMoved", "none", 0),
+            ("mousePressed", "left", 1),
+            ("mouseReleased", "left", 0),
+        ];
+        let expected = expected.map(|(kind, name, bits)| (kind.into(), name.into(), bits));
+        assert_eq!(buttons_told(&calls), expected);
+    }
+
     #[test]
     fn input_becomes_the_events_of_the_browser() {
         let mods = Mods {
@@ -4539,6 +4647,7 @@ mod tests {
             y: 2.0,
             dx: 3.0,
             dy: -4.0,
+            held: vec![Button::Left, Button::Right],
             mods,
         })[..] else {
             panic!("one call")
@@ -4546,12 +4655,12 @@ mod tests {
         assert_eq!(*method, "Input.dispatchMouseEvent");
         assert_eq!(
             *wheel,
-            json!({"type": "mouseWheel", "x": 1.0, "y": 2.0, "deltaX": 3.0, "deltaY": -4.0, "modifiers": 13})
+            json!({"type": "mouseWheel", "x": 1.0, "y": 2.0, "deltaX": 3.0, "deltaY": -4.0, "buttons": 3, "modifiers": 13})
         );
         let drag = input_calls(&InputEvent::Move {
             x: 1.0,
             y: 2.0,
-            held: Some(Button::Middle),
+            held: vec![Button::Middle],
             mods: Mods::default(),
         });
         assert_eq!(
@@ -6291,6 +6400,7 @@ mod tests {
             y: 1.0,
             button: Button::Left,
             count: 1,
+            held: Vec::new(),
             mods: Mods::default(),
         };
         let calls = stage.calls_during(|| {

@@ -3546,6 +3546,7 @@ mod tests {
             y,
             button,
             count: 1,
+            held: Vec::new(),
             mods,
         };
         let key = InputEvent::Key {
@@ -3559,19 +3560,25 @@ mod tests {
         let text = InputEvent::Insert {
             text: "日本語".into(),
         };
-        let held = Some(button);
+        let held = vec![button];
         let hover = InputEvent::Move {
             x,
             y,
-            held: None,
+            held: Vec::new(),
             mods,
         };
-        let drag = InputEvent::Move { x, y, held, mods };
+        let drag = InputEvent::Move {
+            x,
+            y,
+            held: held.clone(),
+            mods,
+        };
         let turn = InputEvent::Wheel {
             x,
             y,
             dx: 0.0,
             dy: 1.0,
+            held,
             mods,
         };
         let release = InputEvent::Release {
@@ -3579,6 +3586,7 @@ mod tests {
             y,
             button,
             count: 1,
+            held: Vec::new(),
             mods,
         };
         let question = Action::Request(Request::Inspect {
@@ -3890,7 +3898,7 @@ mod tests {
         take(&mut window, Event::PointerMove { pos: page });
         let sent = inputs(&window);
         assert!(
-            matches!(sent[..], [InputEvent::Move { held: None, .. }]),
+            matches!(&sent[..], [InputEvent::Move { held, .. }] if held.is_empty()),
             "{sent:?}"
         );
     }

@@ -210,7 +210,7 @@ struct Turned {
     event: InputEvent,
 }
 
-fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Vec<Turned> {
+fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn], held: &[MouseButton]) -> Vec<Turned> {
     let on_the_page = |(_, turn): &(usize, &WheelTurn)| map.to_css(turn.pos).is_some();
     let turns: Vec<(usize, &WheelTurn)> = turns.iter().enumerate().filter(on_the_page).collect();
     let scrolled = |delta: f32| -f64::from(delta) * map.css_per_point();
@@ -223,6 +223,7 @@ fn wheel_over_the_page(map: PageMap, turns: &[WheelTurn]) -> Vec<Turned> {
             y: css.1,
             dx: scrolled(turns.iter().map(|(_, turn)| turn.delta.x).sum()),
             dy: scrolled(turns.iter().map(|(_, turn)| turn.delta.y).sum()),
+            held: held.to_vec(),
             mods: *mods,
         };
         Some(Turned { newest, css, event })
@@ -489,6 +490,7 @@ impl Pointer {
                     y: css.1,
                     button,
                     count,
+                    held: self.held(),
                     mods: seen.mods,
                 };
                 (Right::Page { count }, Told::Page(press))
@@ -555,15 +557,15 @@ impl Pointer {
             return (Vec::new(), self.down.iter().any(is_in_use));
         }
         let mut told = self.flush();
-        for mut down in std::mem::take(&mut self.down) {
-            match std::mem::replace(&mut down.right, Right::Nothing) {
+        for at in 0..self.down.len() {
+            let button = self.down[at].button;
+            match std::mem::replace(&mut self.down[at].right, Right::Nothing) {
                 Right::Page { count } => {
-                    told.push(self.release(down.button, count, Mods::default()));
+                    told.push(self.release(button, count, Mods::default()));
                 }
                 Right::Mark(_) => told.push(Told::Dragged),
                 Right::Nothing => {}
             }
-            self.down.push(down);
         }
         (told, false)
     }
@@ -579,9 +581,10 @@ impl Pointer {
     fn flush(&mut self) -> Vec<Told> {
         let moved = self.moved.take();
         let wheeled = std::mem::take(&mut self.wheeled);
+        let held = self.held();
         let mut before = self
             .map
-            .map_or_else(Vec::new, |map| wheel_over_the_page(map, &wheeled));
+            .map_or_else(Vec::new, |map| wheel_over_the_page(map, &wheeled, &held));
         let turns_before = moved.map_or(0, |moved| moved.turns_before);
         let after = before.split_off(before.partition_point(|turned| turned.newest < turns_before));
         let mut told = self.turn(before);
@@ -652,9 +655,10 @@ impl Pointer {
         })
     }
 
-    fn held(&self) -> Option<MouseButton> {
+    fn held(&self) -> Vec<MouseButton> {
         let is_of_the_page = |down: &&Down| matches!(down.right, Right::Page { .. });
-        self.down.iter().rfind(is_of_the_page).map(|d| d.button)
+        let held = self.down.iter().filter(is_of_the_page);
+        held.map(|down| down.button).collect()
     }
 
     fn go(&mut self, at: Point, mods: Mods) -> Option<Told> {
@@ -662,8 +666,11 @@ impl Pointer {
         match self.period {
             Period::Input => {
                 let held = self.held();
-                let hovers_at = self.hovers_at(at);
-                let (x, y) = held.map(|_| map.to_css_clamped(at)).or(hovers_at)?;
+                let (x, y) = if held.is_empty() {
+                    self.hovers_at(at)?
+                } else {
+                    map.to_css_clamped(at)
+                };
                 self.last_css = (x, y);
                 Some(Told::Page(InputEvent::Move { x, y, held, mods }))
             }
@@ -698,6 +705,7 @@ impl Pointer {
             y,
             button,
             count,
+            held: self.held(),
             mods,
         })
     }
@@ -2745,13 +2753,13 @@ mod tests {
             self.send(Event::PointerUp { pos, button })
         }
 
-        fn held_in_a_move(&mut self, pos: Point) -> Option<MouseButton> {
+        fn held_in_a_move(&mut self, pos: Point) -> Vec<MouseButton> {
             self.move_to(pos);
             let events = inputs(&self.wait(0.02));
-            let [InputEvent::Move { held, .. }] = events[..] else {
+            let [InputEvent::Move { held, .. }] = &events[..] else {
                 panic!("{events:?}");
             };
-            held
+            held.clone()
         }
 
         fn click(&mut self, pos: Point) -> Vec<Action> {
@@ -3263,11 +3271,11 @@ mod tests {
         bench.press(bench.at(700.0, 200.0));
         assert_eq!(bench.move_to(Point::new(5000.0, 5000.0)), []);
         let events = inputs(&bench.wait(0.02));
-        let [InputEvent::Move { x, y, held, .. }] = events[..] else {
+        let [InputEvent::Move { x, y, held, .. }] = &events[..] else {
             panic!("{events:?}");
         };
-        near((x, y), CSS);
-        assert_eq!(held, Some(MouseButton::Left));
+        near((*x, *y), CSS);
+        assert_eq!(*held, [MouseButton::Left]);
         let events = inputs(&bench.release(Point::new(-50.0, -50.0)));
         let [InputEvent::Release { x, y, .. }] = events[..] else {
             panic!("{events:?}");
@@ -3300,8 +3308,8 @@ mod tests {
             for (at, button) in order.into_iter().enumerate() {
                 let css = (200.0 + 50.0 * at as f64, 100.0);
                 let pos = bench.at(css.0 as f32, css.1 as f32);
-                let last = down.last().copied().map(mouse_button);
-                assert_eq!(bench.held_in_a_move(pos), last, "{order:?} {button:?}");
+                let held: Vec<_> = down.iter().copied().map(mouse_button).collect();
+                assert_eq!(bench.held_in_a_move(pos), held, "{order:?} {button:?}");
                 let events = inputs(&bench.let_go(button, pos));
                 let [
                     InputEvent::Release {
@@ -3318,7 +3326,7 @@ mod tests {
                 near((x, y), css);
                 down.retain(|held| *held != button);
             }
-            assert_eq!(bench.held_in_a_move(start), None, "{order:?}");
+            assert_eq!(bench.held_in_a_move(start), [], "{order:?}");
         }
     }
 
@@ -3330,7 +3338,7 @@ mod tests {
         bench.hold(SECONDARY, pos);
         assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1);
         let outside = Point::new(-50.0, pos.y);
-        assert_eq!(bench.held_in_a_move(outside), Some(MouseButton::Left));
+        assert_eq!(bench.held_in_a_move(outside), [MouseButton::Left]);
         let events = inputs(&bench.release(outside));
         let [
             InputEvent::Release {
@@ -3433,13 +3441,14 @@ mod tests {
                 dy,
                 ..
             },
-        ] = events[..]
+        ] = &events[..]
         else {
             panic!("{events:?}");
         };
-        near((x, y), (30.0, 40.0));
-        assert_eq!(held, None);
-        near((wheel_x, wheel_y), (50.0, 60.0));
+        let (dx, dy) = (*dx, *dy);
+        near((*x, *y), (30.0, 40.0));
+        assert_eq!(*held, []);
+        near((*wheel_x, *wheel_y), (50.0, 60.0));
         near((dx, dy), (-6.0, -60.0));
         assert_eq!(bench.wait(0.02), []);
     }
@@ -3867,14 +3876,14 @@ mod tests {
                 dy,
                 ..
             },
-        ] = events[..]
+        ] = &events[..]
         else {
             panic!("{events:?}");
         };
-        near((x, y), (300.0, 120.0));
-        near((wheel_x, wheel_y), (300.0, 120.0));
-        near((0.0, dy), (0.0, -40.0));
-        assert_eq!(held, None);
+        near((*x, *y), (300.0, 120.0));
+        near((*wheel_x, *wheel_y), (300.0, 120.0));
+        near((0.0, *dy), (0.0, -40.0));
+        assert_eq!(*held, []);
         let events = inputs(&bench.click(pos));
         let [
             InputEvent::Press { count: 1, .. },
@@ -4105,7 +4114,7 @@ mod tests {
                     bench.move_to(pos);
                     let events = inputs(&bench.wait(0.02));
                     assert!(
-                        matches!(events[..], [InputEvent::Move { held: None, .. }]),
+                        matches!(&events[..], [InputEvent::Move { held, .. }] if held.is_empty()),
                         "{end:?} {pressed:?} {released_meanwhile} {events:?}"
                     );
                 }
@@ -4124,9 +4133,9 @@ mod tests {
             assert_eq!(inputs(&bench.press(pos)).len(), 1, "{end:?}");
             bench.move_to(pos);
             let events = inputs(&bench.wait(0.02));
-            let left = Some(MouseButton::Left);
+            let left = [MouseButton::Left];
             assert!(
-                matches!(events[..], [InputEvent::Move { held, .. }] if held == left),
+                matches!(&events[..], [InputEvent::Move { held, .. }] if *held == left),
                 "{end:?} {events:?}"
             );
             assert_eq!(inputs(&bench.release(pos)).len(), 1, "{end:?}");
@@ -4143,13 +4152,9 @@ mod tests {
             bench.resume_input(end);
             assert_eq!(inputs(&bench.hold(SECONDARY, pos)).len(), 1, "{end:?}");
             assert_eq!(bench.release(pos), [], "{end:?}");
-            assert_eq!(
-                bench.held_in_a_move(pos),
-                Some(MouseButton::Right),
-                "{end:?}"
-            );
+            assert_eq!(bench.held_in_a_move(pos), [MouseButton::Right], "{end:?}");
             assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1, "{end:?}");
-            assert_eq!(bench.held_in_a_move(pos), None, "{end:?}");
+            assert_eq!(bench.held_in_a_move(pos), [], "{end:?}");
         }
     }
 
@@ -4166,7 +4171,7 @@ mod tests {
         bench.resume_input(InputEnd::Freeze);
         bench.move_to(pos);
         let events = inputs(&bench.wait(0.02));
-        assert!(matches!(events[..], [InputEvent::Move { held: None, .. }]));
+        assert!(matches!(&events[..], [InputEvent::Move { held, .. }] if held.is_empty()));
     }
 
     #[test]
@@ -6044,7 +6049,7 @@ mod tests {
                 bench.end_input(end);
                 bench.resume_input(end);
                 assert_eq!(inputs(&bench.press(pos)).len(), 1, "{end:?}");
-                let left = Some(MouseButton::Left);
+                let left = [MouseButton::Left];
                 for further in [10.0, 20.0, 30.0] {
                     let pos = Point::new(pos.x + further, pos.y);
                     assert_eq!(bench.held_in_a_move(pos), left, "{end:?}");
@@ -6070,7 +6075,7 @@ mod tests {
                     assert_eq!(bench.wait(0.1), [], "{end:?}");
                     assert_eq!(bench.let_go(SECONDARY, pos), [], "{end:?}");
                 }
-                assert_eq!(bench.held_in_a_move(pos), None, "{end:?}");
+                assert_eq!(bench.held_in_a_move(pos), [], "{end:?}");
             }
         }
     }
@@ -6103,7 +6108,7 @@ mod tests {
             "{pressed:?}"
         );
         assert_eq!(inputs(&bench.let_go(SECONDARY, pos)).len(), 1);
-        assert_eq!(bench.held_in_a_move(pos), None);
+        assert_eq!(bench.held_in_a_move(pos), []);
     }
 
     #[test]
@@ -6114,7 +6119,7 @@ mod tests {
         bench.end_input(InputEnd::Freeze);
         assert_eq!(bench.let_go(SECONDARY, pos), []);
         bench.resume_input(InputEnd::Freeze);
-        assert_eq!(bench.held_in_a_move(pos), None);
+        assert_eq!(bench.held_in_a_move(pos), []);
     }
 
     #[test]
@@ -6122,7 +6127,7 @@ mod tests {
         let mut bench = Bench::browsing();
         let (first, last) = (bench.at(150.0, 60.0), bench.at(300.0, 100.0));
         bench.hold(SECONDARY, first);
-        assert_eq!(bench.held_in_a_move(last), Some(MouseButton::Right));
+        assert_eq!(bench.held_in_a_move(last), [MouseButton::Right]);
         let events = inputs(&bench.hold(SECONDARY, first));
         let [
             InputEvent::Release {
@@ -6145,7 +6150,7 @@ mod tests {
         near((released_x, released_y), (300.0, 100.0));
         near((x, y), (150.0, 60.0));
         assert_eq!(inputs(&bench.let_go(SECONDARY, first)).len(), 1);
-        assert_eq!(bench.held_in_a_move(first), None);
+        assert_eq!(bench.held_in_a_move(first), []);
     }
 
     #[test]
@@ -6169,7 +6174,7 @@ mod tests {
                 assert_eq!(inspections(&sent), 1);
             } else {
                 let events = inputs(&sent);
-                assert!(matches!(events[..], [InputEvent::Move { held: None, .. }]));
+                assert!(matches!(&events[..], [InputEvent::Move { held, .. }] if held.is_empty()));
             }
         }
     }
@@ -6197,7 +6202,7 @@ mod tests {
                 bench.state.mode = Mode::Browse;
                 bench.resume_input(InputEnd::Freeze);
                 assert_eq!(bench.wait(0.1), [], "{this_window_asks}");
-                assert_eq!(bench.held_in_a_move(pos), None);
+                assert_eq!(bench.held_in_a_move(pos), []);
             }
         }
     }
@@ -7574,12 +7579,7 @@ mod tests {
                     });
                     assert_eq!(sent, [], "{place}");
                     let sent = window.sent_while(|window| window.rest(first));
-                    let is_a_hover = matches!(
-                        sent[..],
-                        [Request::Input {
-                            event: InputEvent::Move { held: None, .. }
-                        }]
-                    );
+                    let is_a_hover = matches!(&sent[..], [Request::Input { event: InputEvent::Move { held, .. } }] if held.is_empty());
                     assert!(is_a_hover, "{place} {sent:?}");
                 }
             }
@@ -7689,12 +7689,12 @@ mod tests {
                     Request::Input {
                         event: InputEvent::Move { x, y, held, .. },
                     },
-                ] = sent[..]
+                ] = &sent[..]
                 else {
                     panic!("{sent:?}");
                 };
-                near((x, y), (150.0, CSS.1));
-                assert_eq!(held, Some(MouseButton::Left));
+                near((*x, *y), (150.0, CSS.1));
+                assert_eq!(*held, [MouseButton::Left]);
             }
         }
 
@@ -11667,7 +11667,7 @@ mod tests {
                         Request::Input { event } => event,
                         _ => return false,
                     };
-                    matches!(event, InputEvent::Move { held: Some(_), .. })
+                    matches!(event, InputEvent::Move { held, .. } if !held.is_empty())
                 };
                 assert_eq!(quiet.iter().filter(is_a_move).count(), 1, "{quiet:?}");
                 assert_eq!(heard, quiet);
@@ -13872,6 +13872,11 @@ mod tests {
                 self.counting_until(self.log.len())
             }
 
+            fn counting_beside(&self, button: MouseButton) -> Vec<MouseButton> {
+                let counting = self.counting().into_iter().map(|(_, held)| held);
+                counting.filter(|held| *held != button).collect()
+            }
+
             fn counting_until(&self, until: usize) -> Vec<(usize, MouseButton)> {
                 self.down(until)
                     .into_iter()
@@ -13946,13 +13951,13 @@ mod tests {
                         Heard::Move(place) => Some((at, *place)),
                         _ => None,
                     });
-                let held = self.counting().last().map(|(_, button)| *button);
+                let held: Vec<_> = self.counting().into_iter().map(|(_, held)| held).collect();
                 let is_up = self.down(self.log.len()).is_empty();
                 let moved = newest
-                    .filter(|(_, place)| held.is_some() || (is_up && place.is_inside))
+                    .filter(|(_, place)| !held.is_empty() || (is_up && place.is_inside))
                     .map(|(at, place)| {
                         let (x, y) = place.clamped;
-                        let mods = place.mods;
+                        let (mods, held) = (place.mods, held.clone());
                         (at, InputEvent::Move { x, y, held, mods })
                     });
                 let turns: Vec<(usize, Place)> = waiting
@@ -13972,6 +13977,7 @@ mod tests {
                         y: newest.clamped.1,
                         dx: 0.0,
                         dy: -f64::from(TURN) * per_point * run.len() as f64,
+                        held: held.clone(),
                         mods: newest.mods,
                     };
                     (at, turn)
@@ -14060,6 +14066,7 @@ mod tests {
                 button: MouseButton,
                 css: (f64, f64),
                 mods: Mods,
+                held: Vec<MouseButton>,
             ) -> Request {
                 Request::Input {
                     event: InputEvent::Release {
@@ -14067,6 +14074,7 @@ mod tests {
                         y: css.1,
                         button,
                         count: self.count_of(press),
+                        held,
                         mods,
                     },
                 }
@@ -14086,7 +14094,8 @@ mod tests {
                     .into_iter()
                     .find(|(_, held)| *held == button);
                 if let Some((press, _)) = unseen.filter(|_| gets_input) {
-                    let release = self.release(press, button, self.last_point(), place.mods);
+                    let held = self.counting_beside(button);
+                    let release = self.release(press, button, self.last_point(), place.mods, held);
                     sent.extend(self.send(vec![release]));
                 }
                 self.log.push(Heard::Press(button, place, time, to));
@@ -14099,6 +14108,7 @@ mod tests {
                         y: place.clamped.1,
                         button,
                         count: self.count_of(self.log.len() - 1),
+                        held: self.counting_beside(button),
                         mods: place.mods,
                     };
                     sent.extend(self.send(vec![Request::Input { event }]));
@@ -14112,7 +14122,8 @@ mod tests {
                 let counted = counting.into_iter().find(|(_, held)| *held == button);
                 match (counted, self.gets(self.log.len())) {
                     (Some((press, _)), Gets::Input) => {
-                        let release = self.release(press, button, place.clamped, place.mods);
+                        let held = self.counting_beside(button);
+                        let release = self.release(press, button, place.clamped, place.mods, held);
                         sent.extend(self.send(vec![release]));
                         self.log.push(Heard::Release(button, place));
                     }
@@ -14202,8 +14213,12 @@ mod tests {
             fn lose_the_capture(&mut self) -> Vec<Request> {
                 let mut sent = self.flush();
                 if self.gets(self.log.len()) == Gets::Input {
+                    let mut held: Vec<_> =
+                        self.counting().into_iter().map(|(_, held)| held).collect();
                     for (press, button) in self.counting() {
-                        let release = self.release(press, button, self.last_point(), NO_MODS);
+                        held.remove(0);
+                        let left = held.clone();
+                        let release = self.release(press, button, self.last_point(), NO_MODS, left);
                         sent.extend(self.send(vec![release]));
                     }
                 }
@@ -14672,24 +14687,35 @@ mod tests {
                         y,
                         button,
                         count,
+                        held,
                         mods,
                     } => {
                         let at = at(x, y);
-                        format!("press {button:?} {at} for the {count}.{}", keys(mods))
+                        let keys = keys(mods);
+                        format!("press {button:?} {at} for the {count}. with {held:?}{keys}")
                     }
                     InputEvent::Release {
                         x,
                         y,
                         button,
                         count,
+                        held,
                         mods,
                     } => {
                         let at = at(x, y);
-                        format!("release {button:?} {at} for the {count}.{}", keys(mods))
+                        let keys = keys(mods);
+                        format!("release {button:?} {at} for the {count}. with {held:?}{keys}")
                     }
-                    InputEvent::Wheel { x, y, dx, dy, mods } => {
+                    InputEvent::Wheel {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        held,
+                        mods,
+                    } => {
                         let by = [rounded(*dx), rounded(*dy)];
-                        format!("turn {} by {by:?}{}", at(x, y), keys(mods))
+                        format!("turn {} by {by:?} with {held:?}{}", at(x, y), keys(mods))
                     }
                     other => format!("{other:?}"),
                 },

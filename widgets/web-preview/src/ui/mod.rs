@@ -1248,7 +1248,7 @@ fn what_the_page_does(state: &UiState) -> String {
                 searched.join("、")
             )
         }
-        (Phase::Crashed { reason }, _) => format!("ブラウザが異常終了しました: {reason}"),
+        (Phase::Crashed { reason }, _) => reason.clone(),
         (Phase::Closed { reason }, _) => format!("プレビューを終了しました: {reason}"),
         (Phase::Starting, _) => "ブラウザを起動しています".into(),
         (Phase::Ready, Load::Failed { reason }) => {
@@ -1332,7 +1332,7 @@ mod canned {
                 searched: vec!["/Applications".into(), "~/Applications".into()],
             },
             Demo::Crashed => Phase::Crashed {
-                reason: "シグナル 9 で終了しました".into(),
+                reason: "ブラウザが終了しました（シグナル 9）".into(),
             },
             _ => Phase::Ready,
         };
@@ -3857,6 +3857,24 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_says_what_crashed_in_the_words_of_the_host() {
+        for reason in [
+            "ページがクラッシュしました",
+            "ブラウザが終了しました（終了コード 1）: Trace/BPT trap",
+            "ブラウザを起動できません（終了コード 1）: Failed to create a ProcessSingleton",
+        ] {
+            let mut window = Window::open();
+            let reason = reason.to_owned();
+            window.receive([view(1, |view| {
+                let reason = reason.clone();
+                view.phase = Phase::Crashed { reason };
+            })]);
+            let line = window.screen.status.notice;
+            assert_eq!(window.screen.tree.accessible_label(line), Some(&*reason));
+        }
+    }
+
+    #[test]
     fn a_press_that_closes_a_real_menu_is_known_to_the_panels_and_not_sent_to_the_page() {
         let mut window = Window::open();
         show_the_page(&mut window);
@@ -3940,7 +3958,7 @@ mod tests {
             (Demo::Debug, "サンプルストア"),
             (Demo::Feedback, "注釈モード"),
             (Demo::Missing, "ブラウザが見つかりません"),
-            (Demo::Crashed, "異常終了"),
+            (Demo::Crashed, "ブラウザが終了しました（シグナル 9）"),
             (Demo::Failed, "読み込めませんでした"),
         ] {
             let mut screen = WebPreview::demo(demo);

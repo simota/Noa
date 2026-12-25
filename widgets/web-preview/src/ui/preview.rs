@@ -5980,6 +5980,24 @@ mod tests {
         assert_eq!(bench.click_on(ways[1]), [open_again()]);
     }
 
+    #[test]
+    fn a_card_names_what_crashed_in_the_words_of_the_host() {
+        for reason in [
+            "ページがクラッシュしました",
+            "ブラウザが終了しました（終了コード 1）: Trace/BPT trap",
+            "ブラウザを起動できません（終了コード 1）: Failed to create a ProcessSingleton",
+        ] {
+            let mut bench = Bench::browsing();
+            let reason = reason.to_owned();
+            bench.enter(Phase::Crashed {
+                reason: reason.clone(),
+            });
+            let widgets = &bench.preview.card_widgets;
+            assert_eq!(bench.label(widgets.title), "異常終了しました");
+            assert_eq!(bench.label(widgets.cause), reason);
+        }
+    }
+
     fn open_again() -> Action {
         Action::Request(Request::Open {
             url: "http://localhost:3000/".into(),

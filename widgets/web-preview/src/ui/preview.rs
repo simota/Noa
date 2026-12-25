@@ -6439,6 +6439,7 @@ mod tests {
                     comment: "余白".into(),
                 });
                 state.prompt = Some(Ok(PromptDraft {
+                    revision: 0,
                     text: "本文".into(),
                     screenshots: Vec::new(),
                     shortened: false,
@@ -10904,6 +10905,7 @@ mod tests {
                         },
                         |window| {
                             window.screen.state.prompt = Some(Ok(PromptDraft {
+                                revision: 0,
                                 text: "文".into(),
                                 screenshots: Vec::new(),
                                 shortened: false,
@@ -11199,6 +11201,7 @@ mod tests {
                     state.feedback.annotations[0].comment = PARAGRAPHS.into();
                     state.selected = Some(1);
                     state.prompt = Some(Ok(PromptDraft {
+                        revision: 0,
                         text: PARAGRAPHS.into(),
                         screenshots: Vec::new(),
                         shortened: false,

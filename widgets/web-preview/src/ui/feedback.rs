@@ -957,6 +957,7 @@ mod tests {
 
     fn draft(text: &str) -> Option<Result<PromptDraft>> {
         Some(Ok(PromptDraft {
+            revision: 1,
             text: text.into(),
             screenshots: Vec::new(),
             shortened: false,

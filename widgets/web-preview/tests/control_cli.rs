@@ -696,6 +696,7 @@ fn feedback_list_adds_the_prompt_only_when_asked_and_when_there_is_something_to_
     let preview = Place::new().preview(|request| {
         Some(Ok(match request {
             Request::FeedbackPrompt => Reply::Prompt(PromptDraft {
+                revision: 1,
                 text: "本文".into(),
                 screenshots: vec!["/shots/5-marked.png".into()],
                 shortened: false,
@@ -735,6 +736,7 @@ fn feedback_edited_by_the_first(edits: u64) -> Preview {
             Request::FeedbackPrompt => {
                 revision = (revision + 1).min(edits + 1);
                 Reply::Prompt(PromptDraft {
+                    revision,
                     text: format!("版 {revision}"),
                     screenshots: Vec::new(),
                     shortened: false,

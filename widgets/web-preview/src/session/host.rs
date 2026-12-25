@@ -492,6 +492,11 @@ impl Launching {
     }
 }
 
+struct PromptBehindMarks {
+    lookups: Vec<u64>,
+    answer: Answers,
+}
+
 struct Ending {
     reason: String,
     answers: Vec<Answers>,
@@ -513,6 +518,7 @@ struct Worker {
     override_browser: Option<PathBuf>,
     keeper: Sender<Errand>,
     prompts: Sender<PromptOrder>,
+    behind_marks: Vec<PromptBehindMarks>,
     lease: Duration,
     started: Instant,
     last_cli: Option<Instant>,
@@ -602,6 +608,7 @@ impl Worker {
                 self.on_message(message);
             }
             self.tick(Instant::now());
+            self.compose_what_waited_for_marks();
             self.state.publish();
             if self.has_ended() {
                 break;
@@ -682,6 +689,9 @@ impl Worker {
         if let Some(live) = self.live.take() {
             let Live { page, process, .. } = *live;
             let cdp = page.abandon(&mut self.state, error);
+            for prompt in &mut self.behind_marks {
+                prompt.lookups.clear();
+            }
             self.send_errand(Errand::Retire { cdp, process });
             self.retiring += 1;
         }
@@ -828,7 +838,11 @@ impl Worker {
             ending.answers.extend(answer);
             return;
         }
-        self.retire_page(&ended_error(reason));
+        let error = ended_error(reason);
+        self.retire_page(&error);
+        for prompt in std::mem::take(&mut self.behind_marks) {
+            reply(prompt.answer, Err(error.clone()));
+        }
         self.state.phase = Phase::Closed {
             reason: reason.to_owned(),
         };
@@ -1042,6 +1056,28 @@ impl Worker {
     }
 
     fn order_prompt(&mut self, answer: Answers) {
+        let live = self.live.as_ref();
+        let lookups = live.map_or_else(Vec::new, |live| live.page.open_lookups_for_marks());
+        if lookups.is_empty() {
+            self.compose_prompt(answer);
+        } else {
+            self.behind_marks
+                .push(PromptBehindMarks { lookups, answer });
+        }
+    }
+
+    fn compose_what_waited_for_marks(&mut self) {
+        let live = self.live.as_ref();
+        let is_open = |job: &u64| live.is_some_and(|live| live.page.is_wanted(*job));
+        let has_waited =
+            |prompt: &mut PromptBehindMarks| !prompt.lookups.iter().any(|job| is_open(job));
+        let ready: Vec<_> = self.behind_marks.extract_if(.., has_waited).collect();
+        for prompt in ready {
+            self.compose_prompt(prompt.answer);
+        }
+    }
+
+    fn compose_prompt(&mut self, answer: Answers) {
         if self.state.feedback.annotations.is_empty() {
             let error = Error::new(ErrorCode::NotFound, "注釈がありません");
             return reply(answer, Err(error));
@@ -1129,6 +1165,7 @@ impl Host {
             override_browser: config.browser,
             keeper,
             prompts,
+            behind_marks: Vec::new(),
             lease: config.lease,
             started: now,
             last_cli: None,
@@ -1932,6 +1969,7 @@ mod tests {
             .map(|frame| (frame.clone(), directory.path().join(frame.id.to_string())))
             .collect();
         let draft = PromptDraft {
+            revision: 2,
             text: "prompt".into(),
             screenshots: Vec::new(),
             shortened: false,
@@ -2089,6 +2127,211 @@ mod tests {
         }
         let reply = stage.ask(Request::FeedbackPrompt);
         assert_ne!(reply.map_err(|error| error.code), Err(ErrorCode::TooLarge));
+    }
+
+    const HOLDS_THE_FIRST: &str = "DOM.getOuterHTML";
+    const HOLDS_THE_SECOND: &str = "DOM.getDocument";
+
+    fn button_with(frame: u64, comment: &str) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: MarkRequest::Element(Target::Selector("#save".into())),
+            comment: comment.into(),
+        }
+    }
+
+    fn region_with(frame: u64, comment: &str) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: region(1.0, 1.0, 5.0, 5.0),
+            comment: comment.into(),
+        }
+    }
+
+    fn marking_within(limits: Limits) -> (Stage, u64) {
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let data = STANDARD.encode(written_as_png(&white(800, 600)));
+        let taken = Ok(json!({ "data": data }));
+        stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        let frame = stage.freeze().id;
+        (stage, frame)
+    }
+
+    struct Ordered {
+        stage: Stage,
+        frame: u64,
+        marks: [Receiver<Result<Answer>>; 2],
+        prompt: Receiver<Result<Answer>>,
+    }
+
+    impl Ordered {
+        fn behind_two_marks(first_of_all: Option<&str>, limits: Limits) -> Self {
+            let (stage, frame) = marking_within(limits);
+            if let Some(comment) = first_of_all {
+                stage.ask(region_with(frame, comment)).unwrap();
+            }
+            let cdp = &stage.browser.cdp;
+            let looked_up = cdp.calls_of(HOLDS_THE_FIRST).len();
+            cdp.hold(HOLDS_THE_FIRST);
+            let marks =
+                ["甲を直す", "乙を直す"].map(|comment| stage.later(button_with(frame, comment)));
+            stage.wait_for_calls(HOLDS_THE_FIRST, looked_up + 1);
+            let prompt = stage.later(Request::FeedbackPrompt);
+            stage.settle();
+            Self {
+                stage,
+                frame,
+                marks,
+                prompt,
+            }
+        }
+
+        fn waits(&self) {
+            self.stage.settle();
+            let answered = self.prompt.recv_timeout(Duration::from_millis(100));
+            assert!(answered.is_err(), "{:?}", answered.map(|_| "a prompt"));
+        }
+
+        fn end_the_first(&self) {
+            self.stage.browser.cdp.hold(HOLDS_THE_SECOND);
+            self.stage.browser.cdp.release(HOLDS_THE_FIRST);
+            annotation(wait_for(&self.marks[0]).map(|answer| answer.reply));
+        }
+
+        fn end_the_second(&self) {
+            self.stage.browser.cdp.release(HOLDS_THE_SECOND);
+            annotation(wait_for(&self.marks[1]).map(|answer| answer.reply));
+        }
+
+        fn tells(&self, revision: u64, comments: &[&str]) {
+            let Ok(Reply::Prompt(draft)) = wait_for(&self.prompt).map(|answer| answer.reply) else {
+                panic!("no prompt");
+            };
+            assert_eq!(draft.revision, revision);
+            assert_eq!(draft.text.matches("を直す").count(), comments.len());
+            for comment in comments {
+                assert!(draft.text.contains(comment), "{comment} in {}", draft.text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_holds_every_mark_that_was_asked_for_before_it() {
+        for first_of_all in [Some("最初を直す"), None] {
+            let ordered = Ordered::behind_two_marks(first_of_all, Limits::default());
+            ordered.waits();
+            ordered.end_the_first();
+            ordered.waits();
+            ordered.end_the_second();
+            let comments: Vec<&str> = first_of_all
+                .into_iter()
+                .chain(["甲を直す", "乙を直す"])
+                .collect();
+            ordered.tells(comments.len() as u64, &comments);
+        }
+    }
+
+    #[test]
+    fn a_prompt_goes_on_without_a_mark_that_is_refused_or_takes_too_long() {
+        let short = Limits {
+            answer: Duration::from_millis(1_500),
+            ..Limits::default()
+        };
+        for (limits, is_late) in [(Limits::default(), false), (short, true)] {
+            let ordered = Ordered::behind_two_marks(Some("最初を直す"), limits);
+            ordered.end_the_first();
+            ordered.waits();
+            let cdp = &ordered.stage.browser.cdp;
+            if !is_late {
+                let gone = Error::new(ErrorCode::NotFound, "gone");
+                cdp.answer(HOLDS_THE_SECOND, Err(gone));
+                cdp.release(HOLDS_THE_SECOND);
+            }
+            let refused = wait_for(&ordered.marks[1]).unwrap_err().code;
+            assert_eq!(refused == ErrorCode::Timeout, is_late);
+            ordered.tells(2, &["最初を直す", "甲を直す"]);
+        }
+    }
+
+    #[test]
+    fn a_prompt_behind_marks_that_are_all_refused_says_that_there_is_none() {
+        let ordered = Ordered::behind_two_marks(None, Limits::default());
+        ordered.waits();
+        ordered.stage.ask(Request::Unfreeze).unwrap();
+        for mark in &ordered.marks {
+            assert_eq!(wait_for(mark).unwrap_err().code, ErrorCode::Conflict);
+        }
+        let error = wait_for(&ordered.prompt).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.message, "注釈がありません");
+    }
+
+    #[test]
+    fn a_mark_that_comes_after_a_prompt_does_not_hold_it_back() {
+        let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+        let (stage, cdp) = (&ordered.stage, &ordered.stage.browser.cdp);
+        let third = stage.later(button_with(ordered.frame, "丙を直す"));
+        stage.settle();
+        ordered.end_the_first();
+        ordered.waits();
+        cdp.hold(HOLDS_THE_FIRST);
+        let looked_up = cdp.calls_of(HOLDS_THE_FIRST).len();
+        cdp.release(HOLDS_THE_SECOND);
+        stage.wait_for_calls(HOLDS_THE_FIRST, looked_up + 1);
+        ordered.waits();
+        cdp.hold(HOLDS_THE_SECOND);
+        cdp.release(HOLDS_THE_FIRST);
+        ordered.tells(3, &["最初を直す", "甲を直す", "乙を直す"]);
+        assert!(third.try_recv().is_err());
+        cdp.release(HOLDS_THE_SECOND);
+        annotation(wait_for(&third).map(|answer| answer.reply));
+    }
+
+    #[test]
+    fn a_question_about_an_element_does_not_hold_a_prompt_back() {
+        let (stage, frame) = marking_within(Limits::default());
+        stage.ask(region_with(frame, "最初を直す")).unwrap();
+        stage.browser.cdp.hold(HOLDS_THE_FIRST);
+        let inspected = stage.later(Request::Inspect {
+            target: Target::Selector("#save".into()),
+        });
+        stage.settle();
+        let prompt = stage.ask(Request::FeedbackPrompt);
+        assert!(matches!(prompt, Ok(Reply::Prompt(draft)) if draft.revision == 1));
+        assert!(inspected.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_prompt_that_waits_for_marks_is_refused_when_the_session_ends() {
+        let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+        ordered.waits();
+        ordered.stage.ask(Request::Close).unwrap();
+        let ended = [&ordered.marks[0], &ordered.marks[1], &ordered.prompt];
+        for refused in ended.map(|answered| wait_for(answered).unwrap_err()) {
+            assert_eq!(refused.code, ErrorCode::Unavailable);
+        }
+    }
+
+    #[test]
+    fn a_prompt_goes_on_with_what_is_stored_when_the_browser_is_gone() {
+        for restarts in [false, true] {
+            let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+            ordered.end_the_first();
+            ordered.waits();
+            if restarts {
+                show_a_page(&ordered.stage.launcher.add());
+                let restart = Request::Restart { browser: None };
+                ordered.stage.ask(restart).unwrap();
+            } else {
+                ordered.stage.browser.process.exit("signal 9");
+            }
+            assert!(wait_for(&ordered.marks[1]).is_err());
+            ordered.tells(2, &["最初を直す", "甲を直す"]);
+        }
     }
 
     #[test]

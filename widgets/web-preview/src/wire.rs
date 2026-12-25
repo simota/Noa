@@ -416,6 +416,7 @@ mod tests {
             }),
             Reply::Feedback(Feedback::default()),
             Reply::Prompt(PromptDraft {
+                revision: 4,
                 text: "本文".into(),
                 screenshots: vec!["/tmp/a.png".into()],
                 shortened: true,

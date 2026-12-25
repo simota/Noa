@@ -149,6 +149,17 @@ enum Waiting {
     },
 }
 
+impl Waiting {
+    fn asked_in(self, state: &mut UiState) -> Option<&mut Asked> {
+        match self {
+            Waiting::Resize => Some(&mut state.resized),
+            Waiting::Annotation { editing: None, .. } => Some(&mut state.added),
+            Waiting::Element { .. } => Some(&mut state.inspected),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     replies: HashMap<u64, Waiting>,
@@ -397,6 +408,7 @@ impl WebPreview {
             prompt: None,
             selected: None,
             resized: Asked::Never,
+            added: Asked::Never,
             inspected: Asked::Never,
             wake,
         };
@@ -607,11 +619,8 @@ impl WebPreview {
         };
         let id = link.request(request);
         self.pending.replies.insert(id, waiting);
-        if waiting == Waiting::Resize {
-            self.state.resized = Asked::Open(id);
-        }
-        if matches!(waiting, Waiting::Element { .. }) {
-            self.state.inspected = Asked::Open(id);
+        if let Some(asked) = waiting.asked_in(&mut self.state) {
+            *asked = Asked::Open(id);
         }
         true
     }
@@ -678,6 +687,7 @@ impl WebPreview {
         self.state.view = None;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
+        self.state.added = Asked::Never;
         self.state.inspected = Asked::Never;
     }
 
@@ -699,27 +709,15 @@ impl WebPreview {
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
-            Waiting::Resize if self.state.resized == Asked::Open(id) => {
-                self.state.resized = match result {
-                    Ok(_) => Asked::Done(id),
-                    Err(_) => Asked::Refused(id),
-                };
-            }
-            Waiting::Element { .. } if self.state.inspected == Asked::Open(id) => {
-                self.state.inspected = match result {
-                    Ok(_) => Asked::Done(id),
-                    Err(_) => Asked::Refused(id),
-                };
-            }
-            Waiting::Feedback
-            | Waiting::FeedbackBeforeAdd
-            | Waiting::Prompt { .. }
-            | Waiting::Freeze
-            | Waiting::FreezeStatus
-            | Waiting::Element { .. }
-            | Waiting::Annotation { .. }
-            | Waiting::Resize
-            | Waiting::Other { .. } => {}
+            _ => {}
+        }
+        if let Some(asked) = waiting.asked_in(&mut self.state)
+            && *asked == Asked::Open(id)
+        {
+            *asked = match result {
+                Ok(_) => Asked::Done(id),
+                Err(_) => Asked::Refused(id),
+            };
         }
         match (waiting, result) {
             (Waiting::Console { after }, Ok(Reply::Console(new))) => {
@@ -1230,6 +1228,7 @@ mod canned {
             prompt: annotates.then(|| Ok(prompt())),
             selected: annotates.then_some(1),
             resized: Asked::Never,
+            added: Asked::Never,
             inspected: Asked::Never,
             wake: Arc::new(|| {}),
         }
@@ -1779,6 +1778,61 @@ mod tests {
             let reason = "切れました".into();
             window.receive([LinkEvent::Lost { reason }]);
             assert_eq!(window.state().resized, Asked::Never);
+        }
+    }
+
+    fn send(window: &mut Window, request: Request) -> u64 {
+        window.screen.perform(Action::Request(request));
+        window.last_id()
+    }
+
+    #[test]
+    fn an_added_mark_is_open_until_its_own_answer() {
+        for refused in [false, true] {
+            let mut window = Window::open();
+            window.receive([feedback_view(1)]);
+            assert_eq!(window.state().added, Asked::Never);
+            let first = send(&mut window, add());
+            assert_eq!(window.state().added, Asked::Open(first));
+            let second = send(&mut window, add());
+            let changed = send(&mut window, edit());
+            window.receive([feedback_view(2)]);
+            window.answer(&Request::FeedbackList, list(2, &[1, 2]));
+            for (id, answer) in [
+                (first, Err(refusal(ErrorCode::TooLarge))),
+                (changed, added(1)),
+            ] {
+                window.reply(id, answer);
+                assert_eq!(window.state().added, Asked::Open(second));
+            }
+            assert_eq!(window.screen.notice, "理由");
+            let (answer, expected) = if refused {
+                let answer = Err(refusal(ErrorCode::Conflict));
+                (answer, Asked::Refused(second))
+            } else {
+                (added(2), Asked::Done(second))
+            };
+            window.reply(second, answer);
+            assert_eq!(window.state().added, expected);
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_no_added_mark() {
+        for is_answered in [false, true] {
+            let mut window = Window::open();
+            window.receive([feedback_view(1)]);
+            let asked = send(&mut window, add());
+            if is_answered {
+                window.reply(asked, added(1));
+            }
+            assert_ne!(window.state().added, Asked::Never);
+            let reason = "切れました".into();
+            window.receive([LinkEvent::Lost { reason }]);
+            assert_eq!(window.state().added, Asked::Never);
+            window.receive([LinkEvent::Connected]);
+            window.reply(asked, added(1));
+            assert_eq!(window.state().added, Asked::Never);
         }
     }
 

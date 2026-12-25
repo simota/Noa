@@ -379,7 +379,7 @@ pub(crate) struct WebPreview {
     pending: Pending,
     counters: Counters,
     notice: String,
-    refused_selector: Option<String>,
+    is_notice_of_a_selector: bool,
     pane: Pane,
     layout: Option<Layout>,
     side_width: f32,
@@ -557,7 +557,7 @@ impl WebPreview {
             pending: Pending::default(),
             counters: Counters::default(),
             notice: String::new(),
-            refused_selector: None,
+            is_notice_of_a_selector: false,
             pane: Pane::Page,
             layout: None,
             side_width: SIDE_WIDTH,
@@ -784,7 +784,7 @@ impl WebPreview {
             }
             (Waiting::Freeze, Err(error)) => {
                 self.state.mode = Mode::Browse;
-                self.notice = error.message;
+                self.say(error.message);
             }
             (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
@@ -815,8 +815,8 @@ impl WebPreview {
                 },
                 Err(error),
             ) => {
-                self.refused_selector = Some(error.message.clone());
-                self.notice = error.message;
+                self.say(error.message);
+                self.is_notice_of_a_selector = true;
             }
             (
                 Waiting::Element {
@@ -827,7 +827,7 @@ impl WebPreview {
                 },
                 Err(_),
             ) => {}
-            (_, Err(error)) => self.notice = error.message,
+            (_, Err(error)) => self.say(error.message),
         }
     }
 
@@ -840,6 +840,11 @@ impl WebPreview {
                 was_outdated_once,
             },
         )
+    }
+
+    fn say(&mut self, notice: String) {
+        self.notice = notice;
+        self.is_notice_of_a_selector = false;
     }
 
     fn on_change_of_marks(&mut self, id: u64, is_stored: bool) {
@@ -914,8 +919,8 @@ impl WebPreview {
         self.pending.supersede(&action);
         let is_deliberate = action.is_deliberate();
         let is_of_a_selector = action.is_about_a_selector();
-        if is_of_a_selector && self.refused_selector.take().as_ref() == Some(&self.notice) {
-            self.notice.clear();
+        if is_of_a_selector && self.is_notice_of_a_selector {
+            self.say(String::new());
         }
         match action {
             Action::Request(request) => {
@@ -942,7 +947,7 @@ impl WebPreview {
                     _ => Waiting::Other { is_deliberate },
                 };
                 if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
-                    self.notice = SENT_NOTHING_IN_A_DEMO.into();
+                    self.say(SENT_NOTHING_IN_A_DEMO.into());
                 }
             }
             Action::FrameTaken(seq) => {
@@ -954,12 +959,12 @@ impl WebPreview {
             Action::Select(annotation) => self.state.selected = annotation,
             Action::Copy(copied) => {
                 self.tree.clipboard().write_text(&copied);
-                self.notice = "コピーしました".into();
+                self.say("コピーしました".into());
             }
-            Action::Notice(notice) => self.notice = notice,
+            Action::Notice(notice) => self.say(notice),
             Action::Reconnect => match &self.link {
                 Some(link) => link.reconnect(),
-                None => self.notice = SENT_NOTHING_IN_A_DEMO.into(),
+                None => self.say(SENT_NOTHING_IN_A_DEMO.into()),
             },
         }
     }
@@ -3635,6 +3640,24 @@ mod tests {
         window.screen.perform(Action::Notice("開けません".into()));
         look_up(&mut window, "#b");
         assert_eq!(window.screen.notice, "開けません");
+    }
+
+    #[test]
+    fn a_selector_leaves_another_reason_with_the_words_of_its_own_refusal() {
+        for request in [add(), edit(), Request::Unfreeze] {
+            let mut window = Window::open();
+            let selector = look_up(&mut window, "#a");
+            window.reply(selector, Err(refusal(ErrorCode::Timeout)));
+            let request = Action::Request(request);
+            window.screen.carry_out(vec![request.clone()]);
+            assert_eq!(window.screen.notice, "", "{request:?}");
+            window.reply(window.last_id(), Err(refusal(ErrorCode::Timeout)));
+            assert_eq!(window.screen.notice, "理由", "{request:?}");
+            let again = look_up(&mut window, "#a");
+            assert_eq!(window.screen.notice, "理由", "{request:?}");
+            window.reply(again, element("#a"));
+            assert_eq!(window.screen.notice, "理由", "{request:?}");
+        }
     }
 
     #[test]

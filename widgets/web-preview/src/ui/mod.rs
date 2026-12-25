@@ -1155,7 +1155,10 @@ mod canned {
             load,
             can_go_back: !missing,
             can_go_forward: false,
-            viewport: Viewport::DESKTOP,
+            viewport: Viewport {
+                custom: demo == Demo::Preview,
+                ..Viewport::DESKTOP
+            },
             frozen: (demo == Demo::Feedback).then(frozen),
             console_seq: 4,
             network_seq: 4,

@@ -4,7 +4,8 @@ use noa_gpui_core::widgets::{
     TextChanged, TextField, TextSubmitted, parse_number,
 };
 use noa_gpui_core::{
-    Event, Key, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
+    Event, Key, Length, Message, PointerButton, Shortcut, ShortcutPressed, Style, StylePatch,
+    UiTree, WidgetId,
 };
 use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
@@ -91,32 +92,37 @@ struct Offered {
     newest: Option<Offer>,
     on_show: Option<Offer>,
     at_the_press: Option<Option<Offer>>,
-    is_pressed: bool,
+    of_this_input: Option<Option<Offer>>,
 }
 
 impl Offered {
     fn hear(&mut self, event: &Event) {
-        match event {
-            Event::PointerDown { .. } | Event::KeyDown { .. } => {
+        self.of_this_input = match event {
+            Event::PointerDown {
+                button: PointerButton::Primary,
+                ..
+            } => {
                 self.at_the_press = Some(self.on_show);
-                self.is_pressed = matches!(event, Event::PointerDown { .. });
+                None
             }
-            Event::PointerUp { .. } => self.is_pressed = false,
-            _ => {}
-        }
+            Event::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            } => self.at_the_press.take(),
+            Event::KeyDown { .. } => Some(self.on_show),
+            _ => None,
+        };
     }
 
     fn is_drawn(&mut self) {
         self.on_show = self.newest;
-        if !self.is_pressed {
-            self.at_the_press = None;
-        }
+        self.of_this_input = None;
     }
 
     fn taken(&self, state: &UiState) -> Option<Offer> {
         let present = Offer::of(state);
-        let pressed = self.at_the_press.unwrap_or(present);
-        present.filter(|_| pressed == present)
+        let began_with = self.of_this_input.unwrap_or(present);
+        present.filter(|_| began_with == present)
     }
 }
 
@@ -758,9 +764,7 @@ mod tests {
     use std::sync::Arc;
 
     use noa_gpui_core::widgets::Container;
-    use noa_gpui_core::{
-        Event, Key, Modifiers, PointerButton, access_id, access_item_id, accesskit,
-    };
+    use noa_gpui_core::{Event, Key, Modifiers, access_id, access_item_id, accesskit};
     use noa_gpui_scene::{Point, Size};
     use web_preview::model::{Feedback, FrozenFrame};
 
@@ -1912,6 +1916,69 @@ mod tests {
                 assert_eq!(bench.click_at(pos), [expected]);
             }
         }
+    }
+
+    #[test]
+    fn nothing_done_while_the_button_is_held_makes_its_click_count_for_another_word() {
+        type Act = fn(&mut Bench);
+        let key: Act = |bench| drop(bench.press(Key::ArrowLeft));
+        let another_button: Act = |bench| {
+            let (pos, button) = (Point::new(1.0, 1.0), PointerButton::Secondary);
+            bench.send(Event::PointerDown { pos, button });
+        };
+        let text: Act = |bench| drop(bench.send(Event::Text("a".into())));
+        let hears: [fn(&mut SessionView); 2] = [hear_of_a_freeze, hear_that_it_goes_on];
+        for begins_frozen in [false, true] {
+            for (place, act) in [key, another_button, text].into_iter().enumerate() {
+                for acts_before_the_view in [false, true] {
+                    let mut bench = Bench::new();
+                    if begins_frozen {
+                        bench.change(hear_of_a_freeze);
+                    }
+                    let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                    let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                    let button = PointerButton::Primary;
+                    bench.send(Event::PointerDown { pos, button });
+                    if acts_before_the_view {
+                        act(&mut bench);
+                    }
+                    bench.change(hears[usize::from(begins_frozen)]);
+                    if !acts_before_the_view {
+                        act(&mut bench);
+                    }
+                    let sent = bench.send(Event::PointerUp { pos, button });
+                    assert_eq!(sent, [], "{begins_frozen}, {place}, {acts_before_the_view}");
+                    assert_eq!(bench.click_at(pos).len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_counts_for_the_word_it_was_pressed_on_also_while_the_button_is_held() {
+        let mut bench = Bench::new();
+        let button = bench.toolbar.annotate;
+        let rect = bench.tree.window_rect(button).unwrap();
+        let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+        let primary = PointerButton::Primary;
+        bench.send(Event::PointerDown {
+            pos,
+            button: primary,
+        });
+        bench.change(hear_of_a_freeze);
+        bench.tree.set_focus(Some(button));
+        let resumed = [Action::Request(Request::Unfreeze)];
+        assert_eq!(bench.press(Key::Space), resumed);
+        let released = Event::PointerUp {
+            pos,
+            button: primary,
+        };
+        assert_eq!(bench.send(released), []);
+
+        hear_that_it_goes_on(bench.view());
+        bench.sync();
+        assert_eq!(bench.press(Key::Space), []);
+        assert_eq!(bench.press(Key::Space), [Action::SetMode(Mode::Annotate)]);
     }
 
     #[test]

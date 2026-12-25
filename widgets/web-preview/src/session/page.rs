@@ -209,6 +209,23 @@ struct Step {
     then: Then,
 }
 
+struct AwaitedPicture {
+    due: Instant,
+    refusal: Option<Error>,
+}
+
+impl AwaitedPicture {
+    fn reason(&self) -> String {
+        match &self.refusal {
+            Some(error) => {
+                let failed = "ページの画像を受け取れませんでした";
+                keeping_cause(error.clone(), ErrorCode::Unavailable, failed).message
+            }
+            None => "ページが応答しないため、画像を受け取れませんでした".to_owned(),
+        }
+    }
+}
+
 struct Freezing {
     answer: Answers,
     until: Instant,
@@ -507,8 +524,7 @@ pub(super) struct Page {
     arriving: HashMap<String, Arriving>,
     cast: Cast,
     newest_cast: u64,
-    cast_refusal: Option<Error>,
-    picture_due: Option<Instant>,
+    awaited_picture: Option<AwaitedPicture>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -649,8 +665,7 @@ impl Page {
                 arriving: HashMap::new(),
                 cast: Cast::Off,
                 newest_cast: 0,
-                cast_refusal: None,
-                picture_due: None,
+                awaited_picture: None,
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -1104,7 +1119,7 @@ impl Page {
         };
         self.stop_acting(state);
         self.left_for_blank = false;
-        self.picture_due = None;
+        self.await_a_picture_anew(state);
         state.load = Load::Loading;
         state.url.clone_from(&url);
         let job = self.begin(place, answer, true, WhenLate::ShowSession);
@@ -1663,11 +1678,17 @@ impl Page {
 
     fn is_watched_live(&self, state: &State) -> bool {
         let shows_the_document = !self.arriving.contains_key(&self.main_frame);
-        !self.is_still(state) && !state.watchers.is_empty() && shows_the_document
+        let is_being_frozen = self.freezing.as_ref().is_some_and(|f| f.has_begun);
+        let is_live = state.frozen.is_none() && !is_being_frozen;
+        is_live && !state.watchers.is_empty() && shows_the_document
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
-        let is_wanted = self.is_watched_live(state) && self.unanswered_resizes.is_empty();
+        let is_watched_live = self.is_watched_live(state);
+        if !is_watched_live {
+            self.awaited_picture = None;
+        }
+        let is_wanted = is_watched_live && self.unanswered_resizes.is_empty();
         self.cast(is_wanted, state.viewport);
     }
 
@@ -1693,26 +1714,39 @@ impl Page {
         self.send("Page.stopScreencast", json!({}), None, Then::CastStopped);
     }
 
-    fn on_cast_started(&mut self, cast: u64, answer: Result<Value>) {
+    fn on_cast_started(&mut self, state: &mut State, cast: u64, answer: Result<Value>) {
         if cast != self.newest_cast || !self.cast.is_on() {
             return;
         }
-        self.cast_refusal = answer.err();
-        self.cast = match self.cast_refusal {
-            Some(_) => Cast::refused(),
-            None => Cast::Running,
+        let Err(error) = answer else {
+            return self.on_running_cast(state);
         };
+        self.cast = Cast::refused();
+        if let Some(awaited) = &mut self.awaited_picture {
+            awaited.refusal = Some(error);
+        }
+    }
+
+    fn on_running_cast(&mut self, state: &mut State) {
+        self.cast = Cast::Running;
+        self.awaited_picture = None;
+        state.has_a_picture_again();
     }
 
     fn on_cast_stopped(&mut self, state: &State, answer: Result<Value>) {
         self.cast = match answer {
             Ok(_) => Cast::Off,
-            Err(error) => {
-                self.cast_refusal = Some(error);
-                Cast::refused()
-            }
+            Err(_) => Cast::refused(),
         };
+        if let (Some(awaited), Err(error)) = (&mut self.awaited_picture, answer) {
+            awaited.refusal = Some(error);
+        }
         self.follow_watchers(state);
+    }
+
+    fn await_a_picture_anew(&mut self, state: &mut State) {
+        self.awaited_picture = None;
+        state.no_picture = None;
     }
 
     fn follow_the_cast(&mut self, state: &mut State, now: Instant) {
@@ -1720,20 +1754,14 @@ impl Page {
             self.stop_the_cast();
         }
         if self.cast == Cast::Running || !self.is_watched_live(state) {
-            self.picture_due = None;
-            state.no_picture = None;
-            return;
+            return self.await_a_picture_anew(state);
         }
-        let due = *self
-            .picture_due
-            .get_or_insert_with(|| now + self.limits.picture);
-        state.no_picture = (now >= due).then(|| match &self.cast_refusal {
-            Some(error) => {
-                let failed = "ページの画像を受け取れませんでした";
-                keeping_cause(error.clone(), ErrorCode::Unavailable, failed).message
-            }
-            None => "ページが応答しないため、画像を受け取れませんでした".to_owned(),
+        let limit = self.limits.picture;
+        let awaited = self.awaited_picture.get_or_insert_with(|| AwaitedPicture {
+            due: now + limit,
+            refusal: None,
         });
+        state.no_picture = (now >= awaited.due).then(|| awaited.reason());
     }
 
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
@@ -1818,7 +1846,7 @@ impl Page {
                 self.tell(parent.as_deref(), "Target.detachFromTarget", params);
             }
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
-            (Then::CastStarted(cast), _) => self.on_cast_started(cast, answer),
+            (Then::CastStarted(cast), _) => self.on_cast_started(state, cast, answer),
             (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
@@ -2055,9 +2083,7 @@ impl Page {
                     json!({"sessionId": params["sessionId"]}),
                 );
                 if from_page && self.cast.is_on() {
-                    self.cast = Cast::Running;
-                    self.cast_refusal = None;
-                    state.has_a_picture_again();
+                    self.on_running_cast(state);
                     show_frame(state, params);
                 }
                 return None;
@@ -2182,7 +2208,7 @@ impl Page {
             let session = self.session.clone();
             self.expect_arrival(&frame, Some(&session), Some(loader_in(params)));
         }
-        self.picture_due = None;
+        self.await_a_picture_anew(state);
         self.stop_acting(state);
         self.typing = None;
         self.release(state, "ページが別のアドレスへ移動しました");
@@ -3330,6 +3356,7 @@ mod tests {
     const MOUSE: &str = "Input.dispatchMouseEvent";
     const STOP: &str = "Page.stopScreencast";
     const START: &str = "Page.startScreencast";
+    const RESIZE: &str = "Emulation.setDeviceMetricsOverride";
 
     #[derive(Clone, Default)]
     struct Queue(Arc<std::sync::Mutex<VecDeque<(&'static str, bool)>>>);
@@ -3552,7 +3579,6 @@ mod tests {
 
     #[test]
     fn a_page_without_a_new_picture_says_why_until_one_comes() {
-        const RESIZE: &str = "Emulation.setDeviceMetricsOverride";
         let refuse = |stage: &Stage, method: &str| {
             let refused = Err(unavailable("out of order"));
             stage.browser.cdp.answer(method, refused);
@@ -3703,6 +3729,326 @@ mod tests {
             panic!("{told:?}")
         };
         assert_eq!(view.load, Load::Loaded);
+    }
+
+    struct CastBench {
+        browser: FakeBrowser,
+        page: Page,
+        state: State,
+        now: Instant,
+    }
+
+    impl CastBench {
+        fn starting() -> Self {
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let cdp = Box::new(browser.cdp.clone());
+            let limits = Limits::default();
+            let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, limits) else {
+                panic!("the page is not attached")
+            };
+            for method in [START, STOP, RESIZE, "Page.captureScreenshot"] {
+                browser.cdp.hold(method);
+            }
+            let mut state = state_of("/repo");
+            state.load = Load::Loaded;
+            state.watchers.push((1, Outbox::new()));
+            page.follow_watchers(&state);
+            let now = Instant::now();
+            page.tick(&mut state, now);
+            Self {
+                browser,
+                page,
+                state,
+                now,
+            }
+        }
+
+        fn tick_after(&mut self, wait: Duration) {
+            self.now += wait;
+            self.page.tick(&mut self.state, self.now);
+        }
+
+        fn times(&self, method: &str) -> usize {
+            self.browser.cdp.calls_of(method).len()
+        }
+
+        fn hear(&mut self, method: &str, answer: Result<Value>) {
+            if let Some(asked) = self.browser.cdp.calls_of(method).pop() {
+                self.page.on_answer(&mut self.state, asked.id, answer);
+            }
+        }
+
+        fn confirm(&mut self, method: &str) {
+            self.hear(method, Ok(json!({})));
+        }
+
+        fn refuse(&mut self, method: &str) {
+            self.hear(method, Err(unavailable(method)));
+        }
+
+        fn on(&mut self, method: &str, params: Value) {
+            let event = CdpEvent {
+                session: PAGE.map(str::to_owned),
+                method: method.into(),
+                params,
+            };
+            assert_eq!(self.page.on_event(&mut self.state, &event), None);
+        }
+
+        fn receive_a_picture(&mut self) {
+            self.on("Page.screencastFrame", frame(1, 1.0));
+        }
+
+        fn commit(&mut self) {
+            let next = json!({"id": "main", "loaderId": loader_of(NEXT), "url": NEXT});
+            self.on("Page.frameNavigated", json!({"frame": next}));
+        }
+
+        fn paint(&mut self) {
+            let shown = json!({"frameId": "main", "loaderId": loader_of(NEXT)});
+            let painted = json!({"name": "firstPaint"});
+            let both = [shown, painted].map(|part| part.as_object().unwrap().clone());
+            self.on(
+                "Page.lifecycleEvent",
+                Value::Object(both.into_iter().flatten().collect()),
+            );
+        }
+
+        fn ask(&mut self, request: Request) {
+            let (answer, _) = mpsc::channel();
+            self.page.request(&mut self.state, request, answer);
+            while let Some(CdpSignal::Answer { id, result }) = self.page.next(Duration::ZERO) {
+                self.page.on_answer(&mut self.state, id, result);
+            }
+        }
+
+        fn reason(&mut self) -> Option<String> {
+            has_no_picture(&self.state.view()).map(str::to_owned)
+        }
+
+        fn resize(&mut self, viewport: Viewport) {
+            let (answer, _) = mpsc::channel();
+            self.page
+                .set_viewport(&mut self.state, viewport, Some(answer));
+        }
+
+        fn attach(&mut self) {
+            self.state.watchers.push((2, Outbox::new()));
+            self.page.follow_watchers(&self.state);
+        }
+
+        fn detach(&mut self) {
+            self.state.watchers.clear();
+            self.page.follow_watchers(&self.state);
+        }
+
+        fn show_a_frozen_picture(&mut self) {
+            let (css_width, css_height) = (1280.0, 800.0);
+            let shown = FrozenFrame {
+                id: 7,
+                url: HOME.into(),
+                title: String::new(),
+                viewport: Viewport::DESKTOP,
+                css_width,
+                css_height,
+                path: "/shots/7.png".into(),
+            };
+            self.state.freeze(shown, Arc::default());
+            self.page.follow_watchers(&self.state);
+        }
+
+        fn show_another_document_in_a_frame(&mut self) {
+            let inner = json!({"id": "inner", "parentId": "main", "loaderId": "new"});
+            self.on("Page.frameNavigated", json!({"frame": inner}));
+        }
+
+        fn cast_and_wait(&mut self) -> String {
+            let cast = match self.page.cast {
+                Cast::Refused { .. } => "Refused".to_owned(),
+                cast => format!("{cast:?}"),
+            };
+            self.tick_after(Duration::ZERO);
+            self.tick_after(SHORTLY);
+            let wait = match self.reason() {
+                Some(reason) if reason == SILENCE => "kept",
+                Some(reason) if reason.contains(START) => "kept, start",
+                Some(reason) if reason.contains(STOP) => "kept, stop",
+                Some(reason) => panic!("{reason}"),
+                None => {
+                    self.tick_after(Limits::default().picture);
+                    self.reason().map_or("none", |_| "anew")
+                }
+            };
+            format!("{cast} {wait}")
+        }
+    }
+
+    const EACH_EVENT_IN_EACH_STATE_OF_THE_CAST: &str = "
+                        resizing            starting            running             stopping            start refused       stop refused        live
+start succeeds          Off kept            Running none        Running none        Stopping kept       Refused kept, start Refused kept, stop  +0
+start is refused        Off kept            Refused kept, start Refused anew        Stopping kept       Refused kept, start Refused kept, stop  +0
+stop succeeds           Off kept            Starting kept       Running none        Starting kept       Refused kept, start Refused kept, stop  +0
+stop is refused         Off kept            Starting kept       Running none        Refused kept, stop  Refused kept, start Refused kept, stop  +0
+picture                 Off kept            Running none        Running none        Stopping kept       Refused kept, start Refused kept, stop  +0
+stop of the load        Off kept            Stopping kept       Stopping anew       Stopping kept       Refused kept, start Refused kept, stop  +1
+commit                  Off none            Stopping none       Stopping none       Stopping none       Refused none        Refused none        +1
+commit and paint        Off anew            Stopping anew       Stopping anew       Stopping anew       Refused anew        Refused anew        +1
+restored page           Off anew            Stopping anew       Stopping anew       Stopping anew       Refused anew        Refused anew        +1
+open                    Off anew            Starting anew       Running none        Stopping anew       Refused anew        Refused anew        +0
+freeze begins           Off kept            Stopping none       Stopping none       Stopping none       Refused none        Refused none        +0
+freeze fails            Off kept            Stopping anew       Stopping anew       Stopping anew       Refused anew        Refused anew        +1
+freeze starts over      Off kept            Stopping none       Stopping none       Stopping none       Refused none        Refused none        +0
+frozen page goes on     Off anew            Stopping anew       Stopping anew       Stopping anew       Refused anew        Refused anew        +1
+resize                  Off kept            Stopping kept       Stopping anew       Stopping kept       Refused kept, start Refused kept, stop  +0
+resize succeeds         Starting kept       Starting kept       Running none        Stopping kept       Refused kept, start Refused kept, stop  +0
+widget comes            Off kept            Starting kept       Running none        Stopping kept       Refused kept, start Refused kept, stop  +0
+last widget goes        Off none            Stopping none       Stopping none       Stopping none       Refused none        Refused none        +0
+widget goes, next comes Off anew            Stopping anew       Stopping anew       Stopping anew       Refused anew        Refused anew        +0
+";
+
+    const SILENCE: &str = "ページが応答しないため、画像を受け取れませんでした";
+    const SHORTLY: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_picture_and_an_answered_start_give_the_stop_that_follows_its_whole_time() {
+        let ends: [fn(&mut CastBench); 2] = [CastBench::receive_a_picture, |bench| {
+            bench.confirm(START);
+        }];
+        for (number, end) in ends.into_iter().enumerate() {
+            let mut bench = CastBench::starting();
+            let limit = Limits::default().picture;
+            bench.tick_after(limit - SHORTLY);
+            end(&mut bench);
+            bench.ask(stop());
+            assert_eq!(bench.times(STOP), 1, "{number}");
+            bench.tick_after(Duration::ZERO);
+            bench.tick_after(limit - SHORTLY);
+            assert_eq!(bench.reason(), None, "{number}");
+            bench.tick_after(SHORTLY);
+            assert_eq!(bench.reason().as_deref(), Some(SILENCE), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_failure_ends_with_the_answer_to_the_start_a_picture_and_the_next_document() {
+        let ends: [fn(&mut CastBench); 4] = [
+            |bench| bench.confirm(START),
+            CastBench::receive_a_picture,
+            CastBench::commit,
+            CastBench::show_a_frozen_picture,
+        ];
+        for (number, end) in ends.into_iter().enumerate() {
+            let mut bench = CastBench::starting();
+            bench.tick_after(Limits::default().picture);
+            assert_eq!(bench.reason().as_deref(), Some(SILENCE), "{number}");
+            end(&mut bench);
+            assert_eq!(bench.reason(), None, "{number}");
+        }
+    }
+
+    #[test]
+    fn each_event_does_to_the_wait_for_a_picture_what_the_table_says_in_each_state_of_the_cast() {
+        type Act = fn(&mut CastBench);
+        let states: [(&str, Act); 6] = [
+            ("resizing", |bench| {
+                bench.resize(Viewport::MOBILE);
+                bench.confirm(STOP);
+                bench.tick_after(Limits::default().picture - SHORTLY);
+            }),
+            ("starting", |bench| {
+                bench.tick_after(Limits::default().picture - SHORTLY);
+            }),
+            ("running", |bench| {
+                bench.receive_a_picture();
+                bench.tick_after(Limits::default().picture - SHORTLY);
+            }),
+            ("stopping", |bench| {
+                bench.ask(stop());
+                bench.tick_after(Limits::default().picture - SHORTLY);
+            }),
+            ("start refused", |bench| {
+                bench.tick_after(Limits::default().picture - SHORTLY);
+                bench.refuse(START);
+            }),
+            ("stop refused", |bench| {
+                bench.ask(stop());
+                bench.tick_after(Limits::default().picture - SHORTLY);
+                bench.refuse(STOP);
+            }),
+        ];
+        let events: [(&str, Act); 19] = [
+            ("start succeeds", |bench| bench.confirm(START)),
+            ("start is refused", |bench| bench.refuse(START)),
+            ("stop succeeds", |bench| bench.confirm(STOP)),
+            ("stop is refused", |bench| bench.refuse(STOP)),
+            ("picture", CastBench::receive_a_picture),
+            ("stop of the load", |bench| bench.ask(stop())),
+            ("commit", CastBench::commit),
+            ("commit and paint", |bench| {
+                bench.commit();
+                bench.paint();
+            }),
+            ("restored page", |bench| {
+                let frame = json!({"id": "main", "loaderId": loader_of(HOME), "url": HOME});
+                let restored = json!({"type": "BackForwardCacheRestore", "frame": frame});
+                bench.on("Page.frameNavigated", restored);
+            }),
+            ("open", |bench| {
+                let answer = None;
+                bench.page.open(&mut bench.state, NEXT.into(), None, answer);
+            }),
+            ("freeze begins", |bench| bench.ask(Request::Freeze)),
+            ("freeze fails", |bench| {
+                bench.ask(Request::Freeze);
+                bench.ask(Request::Unfreeze);
+            }),
+            ("freeze starts over", |bench| {
+                bench.ask(Request::Freeze);
+                bench.show_another_document_in_a_frame();
+            }),
+            ("frozen page goes on", |bench| {
+                bench.show_a_frozen_picture();
+                bench.ask(Request::Unfreeze);
+            }),
+            ("resize", |bench| bench.resize(Viewport::TABLET)),
+            ("resize succeeds", |bench| bench.confirm(RESIZE)),
+            ("widget comes", CastBench::attach),
+            ("last widget goes", CastBench::detach),
+            ("widget goes, next comes", |bench| {
+                bench.detach();
+                bench.attach();
+            }),
+        ];
+        let line = |name: &str, cells: &[String]| {
+            let cells: Vec<_> = cells.iter().map(|cell| format!("{cell:<20}")).collect();
+            format!("{name:<24}{}", cells.concat())
+                .trim_end()
+                .to_owned()
+        };
+        let names = states.map(|(name, _)| name.to_owned());
+        let mut table = vec![line("", &[&names[..], &["live".into()]].concat())];
+        for (name, happen) in events {
+            let mut cells = Vec::new();
+            let mut rises = HashSet::new();
+            for (_, reach) in states {
+                let mut bench = CastBench::starting();
+                reach(&mut bench);
+                let live = bench.state.live;
+                happen(&mut bench);
+                rises.insert(bench.state.live - live);
+                cells.push(bench.cast_and_wait());
+            }
+            assert_eq!(rises.len(), 1, "{name}: {rises:?}");
+            cells.extend(rises.into_iter().map(|by| format!("+{by}")));
+            table.push(line(name, &cells));
+        }
+        let table = table.join("\n");
+        println!("{table}");
+        assert_eq!(
+            table,
+            EACH_EVENT_IN_EACH_STATE_OF_THE_CAST.trim_matches('\n')
+        );
     }
 
     #[test]

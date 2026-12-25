@@ -408,6 +408,7 @@ impl State {
     pub(super) fn freeze(&mut self, frame: FrozenFrame, png: Arc<Vec<u8>>) {
         let (css_width, css_height) = (frame.css_width, frame.css_height);
         self.frozen = Some(frame);
+        self.no_picture = None;
         self.show_frame(ImageFormat::Png, css_width, css_height, png);
         self.publish();
     }

@@ -9651,6 +9651,16 @@ mod tests {
                 field.unwrap().text().to_owned()
             }
 
+            fn with_the_composition(window: &Window, label: &str) -> String {
+                let field = window.screen.tree.get::<TextField>(named(window, label));
+                let field = field.unwrap();
+                let mut shown = field.text().to_owned();
+                if !field.composition().is_empty() {
+                    shown.replace_range(field.selection(), field.composition());
+                }
+                shown
+            }
+
             fn write_by_key(window: &mut Window, digits: &str) {
                 for digit in digits.chars() {
                     window.press_key(Key::Char(digit));
@@ -10222,6 +10232,16 @@ mod tests {
                     self.applies() || matches!(self, Next::APreset | Next::Escape)
                 }
 
+                fn is_a_press_elsewhere(self) -> bool {
+                    matches!(
+                        self,
+                        Next::APressOnTheAddress
+                            | Next::APressOnThePage
+                            | Next::APreset
+                            | Next::APressOnApply
+                    )
+                }
+
                 fn expected(self, label: &str, is_typed: bool, text: &str) -> Vec<Request> {
                     if self == Next::APreset {
                         let viewport = PRESETS[0];
@@ -10414,6 +10434,275 @@ mod tests {
                             }
                             text = window.text;
                         }
+                    }
+                }
+            }
+
+            struct Composed {
+                keys: &'static [Key],
+                text: &'static str,
+            }
+
+            const COMPOSED: [Composed; 3] = [
+                Composed {
+                    keys: &[],
+                    text: "700",
+                },
+                Composed {
+                    keys: &[Key::Home, Key::ArrowRight],
+                    text: "5",
+                },
+                Composed {
+                    keys: &[Key::End],
+                    text: "1",
+                },
+            ];
+
+            impl Composed {
+                fn shown_in(&self, label: &str) -> String {
+                    let session = side_of(of_a_custom_size().viewport, label).to_string();
+                    match self.keys {
+                        [] => self.text.into(),
+                        [Key::End] => format!("{session}{}", self.text),
+                        _ => format!("{}{}{}", &session[..1], self.text, &session[1..]),
+                    }
+                }
+
+                fn open_in(&self, text: TextStore, label: &str) -> Window {
+                    let mut window = Window::connected_with(text, ONE_PANE, of_a_custom_size());
+                    window.show(None);
+                    window.click(centre(&window, named(&window, label)));
+                    window.press_command('a');
+                    for by in self.keys {
+                        window.press_key(*by);
+                    }
+                    for end in 1..=self.text.len() {
+                        compose(&mut window, &self.text[..end]);
+                    }
+                    assert_eq!(with_the_composition(&window, label), self.shown_in(label));
+                    window.wait(1.0);
+                    window
+                }
+            }
+
+            #[test]
+            fn a_composition_stays_in_a_side_that_is_left_and_is_applied_once() {
+                let ways: [(&str, Act); 9] = [
+                    ("a press on the width", |window| {
+                        press_without_a_frame(window, centre(window, named(window, WIDTH.0)));
+                    }),
+                    ("a press on the height", |window| {
+                        press_without_a_frame(window, centre(window, named(window, HEIGHT.0)));
+                    }),
+                    ("a press on the address", |window| {
+                        Next::APressOnTheAddress.act(window, "");
+                    }),
+                    ("a press on the page", |window| {
+                        Next::APressOnThePage.act(window, "");
+                    }),
+                    ("a press beside every control", |window| {
+                        let field = window.screen.tree.window_rect(named(window, HEIGHT.0));
+                        let apply = window.screen.tree.window_rect(apply_button(window));
+                        let (field, apply) = (field.unwrap(), apply.unwrap());
+                        let between = (field.right() + apply.x) / 2.0;
+                        press_without_a_frame(window, Point::new(between, apply.y + 1.0));
+                    }),
+                    ("a press on the other pane", |window| {
+                        let switch = window.screen.tree.window_rect(window.screen.pane_switch);
+                        let switch = switch.unwrap();
+                        let pos = Point::new(
+                            switch.x + switch.width * 0.75,
+                            switch.y + switch.height / 2.0,
+                        );
+                        press_without_a_frame(window, pos);
+                        assert_eq!(window.screen.pane, Pane::Side);
+                    }),
+                    ("the start of a press on 適用", |window| {
+                        let pos = centre(window, apply_button(window));
+                        let button = PRIMARY;
+                        window.take_without_a_frame(&Event::PointerDown { pos, button });
+                        let pos = window.at(150.0, 60.0);
+                        window.take_without_a_frame(&Event::PointerMove { pos });
+                        window.take_without_a_frame(&Event::PointerUp { pos, button });
+                    }),
+                    ("assistive technology", |window| {
+                        go_to_the_address_by_technology(window);
+                        window.draw();
+                    }),
+                    ("戻る by assistive technology", |window| {
+                        go_back_by_technology(window);
+                        window.draw();
+                    }),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for composed in &COMPOSED {
+                        for (way, leave) in ways {
+                            let stays_there = way.ends_with(if label == WIDTH.0 {
+                                "on the width"
+                            } else {
+                                "on the height"
+                            });
+                            for (is_heard, is_drawn) in
+                                [(false, false), (false, true), (true, false), (true, true)]
+                            {
+                                let shown = composed.shown_in(label);
+                                let name =
+                                    format!("{label}, {shown} by {way}, {is_heard}, {is_drawn}");
+                                let mut window = composed.open_in(text, label);
+                                if is_heard {
+                                    hear_of_that_side(&mut window, label, 900);
+                                }
+                                let sent = window.sent_while(|window| {
+                                    leave(window);
+                                    if is_drawn {
+                                        window.wait(1.0);
+                                    }
+                                });
+                                assert_eq!(asked_for_a_size(&sent), [], "{name}");
+                                assert_eq!(with_the_composition(&window, label), shown, "{name}");
+                                let field = named(&window, label);
+                                let is_in_use = window.screen.tree.focused() == Some(field);
+                                assert_eq!(is_in_use, stays_there, "{name}");
+                                assert!(can_apply(&window), "{name}");
+                                let length = length_of(label, &shown).unwrap();
+                                for expected in [vec![side(label, length)], vec![]] {
+                                    let sent = window.sent_while(|window| {
+                                        apply_by_a_press(window);
+                                        if is_drawn {
+                                            window.wait(1.0);
+                                        }
+                                    });
+                                    assert_eq!(asked_for_a_size(&sent), expected, "{name}");
+                                    assert_eq!(shown_in(&window, label), length.to_string());
+                                    assert!(!can_apply(&window), "{name}");
+                                }
+                                text = window.text;
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn asked_for_a_size(sent: &[Request]) -> Vec<Request> {
+                let is_a_size = |request: &&Request| {
+                    matches!(
+                        request,
+                        Request::Resize { .. } | Request::SetViewport { .. }
+                    )
+                };
+                sent.iter().filter(is_a_size).cloned().collect()
+            }
+
+            #[test]
+            fn apply_sends_what_a_side_shows_during_a_composition() {
+                let ways: [(&str, Act); 2] = [
+                    ("a press", apply_by_a_press),
+                    ("assistive technology", apply_by_technology),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for composed in &COMPOSED {
+                        for (way, apply) in ways {
+                            for is_heard in [false, true] {
+                                let shown = composed.shown_in(label);
+                                let name = format!("{label}, {shown} by {way}, {is_heard}");
+                                let mut window = composed.open_in(text, label);
+                                if is_heard {
+                                    hear_of_that_side(&mut window, label, 900);
+                                }
+                                let length = length_of(label, &shown).unwrap();
+                                let sent = window.sent_while(apply);
+                                assert_eq!(sent, [side(label, length)], "{name}");
+                                window.draw();
+                                assert_eq!(
+                                    with_the_composition(&window, label),
+                                    length.to_string(),
+                                    "{name}"
+                                );
+                                let sent = window.sent_while(|window| {
+                                    apply_by_a_press(window);
+                                    apply_by_technology(window);
+                                    window.wait(1.0);
+                                });
+                                assert_eq!(sent, [], "{name}");
+                                text = window.text;
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn a_composition_that_a_press_ends_is_undone_as_one_that_was_accepted() {
+                for label in [WIDTH.0, HEIGHT.0] {
+                    let session = side_of(of_a_custom_size().viewport, label).to_string();
+                    let [pressed, accepted] = [false, true].map(|is_accepted| {
+                        let text = TextStore::new(Default::default());
+                        let mut window = COMPOSED[0].open_in(text, label);
+                        if is_accepted {
+                            window.send(Event::Text(COMPOSED[0].text.into()));
+                        }
+                        Next::APressOnTheAddress.act(&mut window, label);
+                        window.wait(1.0);
+                        window.click(centre(&window, named(&window, label)));
+                        let mut shown = vec![shown_in(&window, label)];
+                        for undoes in [true, false] {
+                            if undoes {
+                                window.press_command('z');
+                            } else {
+                                redo(&mut window);
+                            }
+                            shown.push(shown_in(&window, label));
+                        }
+                        shown
+                    });
+                    assert_eq!(pressed, ["700", &session, "700"]);
+                    assert_eq!(pressed, accepted);
+                }
+            }
+
+            #[test]
+            fn a_composition_goes_on_at_a_press_on_its_side_and_ends_unsent_at_a_preset() {
+                for label in [WIDTH.0, HEIGHT.0] {
+                    let text = TextStore::new(Default::default());
+                    let mut window = COMPOSED[0].open_in(text, label);
+                    for is_upper in [true, false] {
+                        let press = Next::TheRightEdge { is_upper };
+                        let sent = window.sent_while(|window| press.act(window, label));
+                        assert_eq!(sent, []);
+                        assert_eq!(place_in_the_text(&window).1.as_deref(), Some("700"));
+                    }
+                    let shown = |window: &Window| {
+                        [WIDTH.0, HEIGHT.0].map(|label| with_the_composition(window, label))
+                    };
+                    let mut by_technology = COMPOSED[0].open_in(window.text, label);
+                    window = COMPOSED[0].open_in(TextStore::new(Default::default()), label);
+                    for (window, choose) in [
+                        (&mut window, choose_by_a_press as fn(&mut Window, usize)),
+                        (&mut by_technology, choose_by_technology),
+                    ] {
+                        let sent = window.sent_while(|window| choose(window, 0));
+                        let viewport = PRESETS[0];
+                        assert_eq!(sent, [Request::SetViewport { viewport }]);
+                        window.draw();
+                        assert_eq!(shown(window), ["600", "800"]);
+                        assert!(!can_apply(window));
+                    }
+                }
+            }
+
+            #[test]
+            fn a_composition_without_a_number_is_not_sent_and_gives_way_to_the_session() {
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for apply in [apply_by_a_press as Act, apply_by_technology] {
+                        let mut window = typed_over(label, "70");
+                        compose(&mut window, "な");
+                        hear_of_that_side(&mut window, label, 900);
+                        assert_eq!(window.sent_while(apply), []);
+                        window.draw();
+                        assert_eq!(with_the_composition(&window, label), "900");
+                        assert!(!can_apply(&window));
                     }
                 }
             }
@@ -10787,7 +11076,7 @@ mod tests {
                         11 => Edit::SelectAll,
                         12 => Edit::Undo,
                         13 => Edit::Redo,
-                        14 => Edit::Compose(dice.one_of(&["", "１", "２３"])),
+                        14 => Edit::Compose(dice.one_of(&["", "１", "２３", "7", "89"])),
                         _ => Edit::Commit(dice.one_of(&["4", "56"])),
                     }
                 }
@@ -10884,23 +11173,28 @@ mod tests {
                         assert_eq!(place_in_the_text(&window), place, "{name}");
                         assert_eq!(can_apply(&window), is_typed, "{name}");
                     }
-                    compose(&mut window, "");
                     let next = dice.one_of(&Next::ALL);
-                    let text = shown_in(&window, label);
+                    let text = with_the_composition(&window, label);
                     let name = format!("seed {seed}, {label} after {steps:?}, {next:?}");
-                    let expected = next.expected(label, is_typed, &text);
+                    let is_composed = place_in_the_text(&window).1.is_some();
+                    let is_spent = is_composed && !next.is_a_press_elsewhere();
+                    let expected = match is_spent {
+                        true => Vec::new(),
+                        false => next.expected(label, is_typed, &text),
+                    };
                     let sent = sizes_sent_while(&mut window, |window| next.act(window, label));
                     assert_eq!(sent, expected, "{name}");
-                    let gives_up = next.ends_the_typing() && !next.applies();
-                    let is_applied = is_typed && next.applies();
+                    let ends_the_typing = next.ends_the_typing() && !is_spent;
+                    let gives_up = ends_the_typing && !next.applies();
+                    let is_applied = is_typed && ends_the_typing && next.applies();
                     let shown = match length_of(label, &text) {
                         Some(length) if is_applied => length.to_string(),
                         None if is_applied => session.to_string(),
                         _ if gives_up => session.to_string(),
                         _ => text.clone(),
                     };
-                    assert_eq!(shown_in(&window, label), shown, "{name}");
-                    is_typed &= !next.ends_the_typing();
+                    assert_eq!(with_the_composition(&window, label), shown, "{name}");
+                    is_typed &= !ends_the_typing;
                     let sent = sizes_sent_while(&mut window, |window| {
                         leave_without_a_frame(window);
                         window.wait(1.0);
@@ -11099,6 +11393,8 @@ mod tests {
                         written: Written,
                         heard_after: Option<(usize, News)>,
                     },
+                    Compose(u32, Option<News>),
+                    LeaveByAPressOn(&'static str),
                     Return,
                     Apply(By),
                     Escape,
@@ -11152,7 +11448,21 @@ mod tests {
                             _ => Step::Apply(dice.one_of(&WAYS)),
                         };
                         let no_step = [Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown];
-                        let one = match dice.below(36) {
+                        let one = match dice.below(40) {
+                            36.. => {
+                                let news = (dice.below(2) == 0).then_some(heard);
+                                let after = match dice.below(4) {
+                                    0 => Step::LeaveByAPressOn("アドレス"),
+                                    1 => Step::LeaveByAPressOn(LABELS[1 - side]),
+                                    2 => Step::LeaveByTechnology { is_drawn: true },
+                                    _ => Step::Apply(dice.one_of(&[By::APress, By::Technology])),
+                                };
+                                return vec![
+                                    Step::GoInto(side),
+                                    Step::Compose(length, news),
+                                    after,
+                                ];
+                            }
                             0..5 => return vec![Step::GoInto(side), write, leave],
                             5..11 => return vec![Step::GoInto(side), write, apply],
                             11..14 => return vec![Step::GoInto(side), write],
@@ -11177,7 +11487,7 @@ mod tests {
                             29 => Step::GetAnotherTitle,
                             30 if dice.below(4) == 0 => Step::LoseTheConnection,
                             31 => Step::Hear(News::ARefusal),
-                            _ => Step::Hear(News::Answers(1 + dice.below(4))),
+                            30 | 32..36 => Step::Hear(News::Answers(1 + dice.below(4))),
                         };
                         vec![one]
                     }
@@ -11260,7 +11570,7 @@ mod tests {
                     }
 
                     fn check(&self) {
-                        let shown = LABELS.map(|label| shown_in(&self.window, label));
+                        let shown = LABELS.map(|label| with_the_composition(&self.window, label));
                         assert_eq!(shown, self.story.shown(THIS_WINDOW), "{}", self.steps);
                         let can_apply = self.story.can_apply(THIS_WINDOW);
                         let is_enabled = super::can_apply(&self.window);
@@ -11391,6 +11701,20 @@ mod tests {
                                 heard_after,
                             } if is_in_a_side => {
                                 self.write(side_in_use.unwrap(), written, heard_after);
+                            }
+                            Step::Compose(length, news) if is_in_a_side => {
+                                window.press_command('a');
+                                compose(window, &length.to_string());
+                                let at = side_in_use.unwrap();
+                                self.happened(What::Typed(at, length.to_string()));
+                                if let Some(news) = news {
+                                    self.check();
+                                    self.hear(news);
+                                }
+                            }
+                            Step::LeaveByAPressOn(label) if has_sides => {
+                                press_without_a_frame(window, centre(window, named(window, label)));
+                                window.wait(1.0);
                             }
                             Step::Return if is_in_a_side => window.press_key(Key::Enter),
                             Step::Escape if is_in_a_side => window.press_key(Key::Escape),

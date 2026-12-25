@@ -882,6 +882,10 @@ impl Screen for WebPreview {
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        let toolbar = &self.panels.toolbar;
+        if let Some(composed) = toolbar.composition_that_a_press_ends(&event, &self.tree) {
+            self.dispatch(Event::Text(composed), text);
+        }
         if reaches_the_panels_first(&event) {
             let mut actions = Vec::new();
             for panel in self.panels.each() {
@@ -927,6 +931,8 @@ impl Screen for WebPreview {
             self.sync(text);
         }
         self.adapt_layout(viewport);
+        let toolbar = &self.panels.toolbar;
+        toolbar.keep_a_composition_without_the_focus(&mut self.tree);
         let mut changed = self.lay_out(viewport, text);
         for _ in 0..HEADER_FIT_PASSES {
             if !header::fit(&mut self.tree, &self.header) {

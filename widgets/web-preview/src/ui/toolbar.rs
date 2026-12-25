@@ -95,9 +95,25 @@ struct Side {
 }
 
 impl Side {
-    fn is_composed(&self, tree: &UiTree) -> bool {
+    fn composition<'a>(&self, tree: &'a UiTree) -> &'a str {
         tree.get::<TextField>(self.field)
-            .is_some_and(|field| !field.composition().is_empty())
+            .map_or("", TextField::composition)
+    }
+
+    fn is_composed(&self, tree: &UiTree) -> bool {
+        !self.composition(tree).is_empty()
+    }
+
+    fn keep_a_composition_without_the_focus(&self, tree: &mut UiTree) {
+        let is_left = tree.focused() != Some(self.field);
+        if !is_left || self.shows != Shows::WhatIsTyped || !self.is_composed(tree) {
+            return;
+        }
+        tree.update::<TextField, _>(self.field, |field, cx| {
+            let mut shown = field.text().to_owned();
+            shown.replace_range(field.selection(), field.composition());
+            field.set_text(cx, shown);
+        });
     }
 
     fn show(&self, tree: &mut UiTree, length: u32) {
@@ -203,7 +219,25 @@ impl Toolbar {
         }
     }
 
+    pub fn composition_that_a_press_ends(&self, event: &Event, tree: &UiTree) -> Option<String> {
+        let Event::PointerDown { pos, .. } = event else {
+            return None;
+        };
+        let focused = tree.focused()?;
+        let mut sides = [&self.width, &self.height].into_iter();
+        let side = sides.find(|side| side.field == focused)?;
+        let is_ended = side.is_composed(tree) && tree.hit_test(*pos) != Some(focused);
+        is_ended.then(|| side.composition(tree).to_owned())
+    }
+
+    pub fn keep_a_composition_without_the_focus(&self, tree: &mut UiTree) {
+        for side in [&self.width, &self.height] {
+            side.keep_a_composition_without_the_focus(tree);
+        }
+    }
+
     fn apply_what_is_typed(&mut self, tree: &mut UiTree) -> Vec<Action> {
+        self.keep_a_composition_without_the_focus(tree);
         let [width, height] = self.both_sides().map(|side| side.apply(tree));
         let has_a_side = width.or(height).is_some();
         let resized = has_a_side.then(|| resize(width, height));

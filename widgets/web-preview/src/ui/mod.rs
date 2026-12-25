@@ -1,17 +1,19 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{
-    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    TabView, Tone,
+    Container, ControlSize, SearchField, SegmentMode, SegmentedControl, SelectionChanged,
+    SplitPane, SplitView, TabView, TextArea, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, Event, Length, Message, PointerButton, Role, Style, StylePatch, Theme, UiTree,
+    Widget, WidgetId,
 };
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::{ImageId, Size};
+use noa_gpui_scene::{ImageId, Point, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
@@ -36,7 +38,7 @@ mod toolbar;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
-use panel::{Action, Asked, Mode, Panel, UiState};
+use panel::{Action, Asked, Mode, Panel, UiState, reaches_the_panels_first};
 use preview::Preview;
 use toolbar::Toolbar;
 
@@ -337,6 +339,39 @@ pub(crate) struct WebPreview {
     layout: Option<Layout>,
     side_width: f32,
     synced: bool,
+    awaits_a_layout: bool,
+    clicks: Clicks,
+}
+
+#[derive(Default)]
+struct Clicks {
+    last: Option<(f64, Point, PointerButton)>,
+    count: u8,
+    has_forgotten_a_text: bool,
+}
+
+impl Clicks {
+    fn place_of_a_third(&mut self, event: &Event, tree: &UiTree) -> Option<Point> {
+        let Event::PointerDown { pos, button } = *event else {
+            return None;
+        };
+        let (interval, distance) = tree.multi_click();
+        let now = tree.now();
+        let goes_on = self.last.is_some_and(|(then, place, pressed)| {
+            pressed == button
+                && now - then <= interval
+                && (pos.x - place.x).abs() <= distance
+                && (pos.y - place.y).abs() <= distance
+        });
+        self.count = if goes_on {
+            self.count.saturating_add(1)
+        } else {
+            1
+        };
+        self.last = Some((now, pos, button));
+        let is_a_third = self.count.is_multiple_of(3) && button == PointerButton::Primary;
+        is_a_third.then_some(pos)
+    }
 }
 
 impl WebPreview {
@@ -357,6 +392,7 @@ impl WebPreview {
             prompt: None,
             selected: None,
             resized: Asked::Never,
+            inspected: Asked::Never,
             wake,
         };
         Self::build(identity, state, Some(link))
@@ -479,6 +515,8 @@ impl WebPreview {
             layout: None,
             side_width: SIDE_WIDTH,
             synced: false,
+            awaits_a_layout: true,
+            clicks: Clicks::default(),
         }
     }
 
@@ -494,6 +532,7 @@ impl WebPreview {
         let presence = presence(&self.state);
         show_status(&mut self.tree, &self.status, Some(&presence), &notice);
         self.synced = true;
+        self.awaits_a_layout = true;
     }
 
     fn adapt_layout(&mut self, viewport: Size) {
@@ -566,6 +605,9 @@ impl WebPreview {
         if waiting == Waiting::Resize {
             self.state.resized = Asked::Open(id);
         }
+        if waiting == Waiting::Element {
+            self.state.inspected = Asked::Open(id);
+        }
         true
     }
 
@@ -632,6 +674,7 @@ impl WebPreview {
         self.state.view = None;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
+        self.state.inspected = Asked::Never;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -654,6 +697,12 @@ impl WebPreview {
             Waiting::Network { .. } => self.counters.network.asking = false,
             Waiting::Resize if self.state.resized == Asked::Open(id) => {
                 self.state.resized = match result {
+                    Ok(_) => Asked::Done(id),
+                    Err(_) => Asked::Refused(id),
+                };
+            }
+            Waiting::Element if self.state.inspected == Asked::Open(id) => {
+                self.state.inspected = match result {
                     Ok(_) => Asked::Done(id),
                     Err(_) => Asked::Refused(id),
                 };
@@ -782,6 +831,83 @@ impl WebPreview {
         }
     }
 
+    fn carry_out(&mut self, actions: Vec<Action>) {
+        if !actions.is_empty() {
+            self.notice.clear();
+        }
+        for action in actions {
+            self.perform(action);
+        }
+    }
+
+    fn act_on(&mut self, message: &Message) {
+        if message.source == self.pane_switch
+            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
+            && let Some(&pane) = Pane::ALL.get(*chosen)
+        {
+            self.pane = pane;
+            return;
+        }
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.handle(message, &mut self.tree, &self.state));
+        }
+        self.carry_out(actions);
+    }
+
+    fn handle_messages(&mut self, text: &mut TextStore) -> bool {
+        let messages = self.tree.take_messages();
+        let has_any = !messages.is_empty();
+        for message in messages {
+            self.handle(message, text);
+        }
+        has_any
+    }
+
+    fn lay_out(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        let mut changed = self.tree.prepare(viewport, text).is_some();
+        while self.handle_messages(text) {
+            changed |= self.tree.prepare(viewport, text).is_some();
+        }
+        changed
+    }
+
+    fn hand_on(&mut self, event: Event, text: &mut TextStore) {
+        if self.clicks.has_forgotten_a_text && matches!(event, Event::PointerMove { .. }) {
+            return;
+        }
+        let tree = &mut self.tree;
+        let third = self.clicks.place_of_a_third(&event, tree);
+        let viewport = tree.viewport();
+        let awaits_a_frame = viewport.is_some_and(|viewport| tree.needs_update(viewport));
+        let pressed = third.filter(|_| awaits_a_frame);
+        let Some(pressed) = pressed.and_then(|pos| tree.hit_test(pos)) else {
+            tree.dispatch(event, text);
+            return;
+        };
+        let paragraph = selected_paragraph(tree, pressed);
+        self.clicks.has_forgotten_a_text = forget_the_drawn_text::<TextField>(tree, pressed, text)
+            || forget_the_drawn_text::<SearchField>(tree, pressed, text)
+            || forget_the_drawn_text::<TextArea>(tree, pressed, text)
+            || forget_the_drawn_text::<TextView>(tree, pressed, text);
+        tree.dispatch(event, text);
+        if let Some(paragraph) = paragraph {
+            tree.update::<TextArea, _>(pressed, |area, cx| area.select(cx, paragraph.clone()));
+            tree.update::<TextView, _>(pressed, |view, cx| view.select(cx, paragraph));
+        }
+    }
+
+    fn wake_the_panels(&mut self, text: &mut TextStore) {
+        let mut actions = Vec::new();
+        for panel in self.panels.each() {
+            actions.extend(panel.woken(&mut self.tree, &self.state));
+        }
+        for action in actions {
+            self.perform(action);
+        }
+        self.sync(text);
+    }
+
     fn set_mode(&mut self, mode: Mode) {
         self.state.mode = mode;
         match mode {
@@ -811,39 +937,53 @@ impl Screen for WebPreview {
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
-        if message.source == self.pane_switch
-            && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
-            && let Some(&pane) = Pane::ALL.get(*chosen)
-        {
-            self.pane = pane;
-            return;
-        }
-        let mut actions = Vec::new();
-        for panel in self.panels.each() {
-            actions.extend(panel.handle(&message, &mut self.tree, &self.state));
-        }
-        if !actions.is_empty() {
-            self.notice.clear();
-        }
-        for action in actions {
-            self.perform(action);
-        }
+        self.act_on(&message);
         self.sync(text);
     }
 
+    fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        let toolbar = &self.panels.toolbar;
+        if let Some(composed) = toolbar.composition_that_a_press_ends(&event, &self.tree) {
+            self.dispatch(Event::Text(composed), text);
+        }
+        if reaches_the_panels_first(&event) {
+            let mut actions = Vec::new();
+            for panel in self.panels.each() {
+                actions.extend(panel.before_input(&event, &mut self.tree, &self.state));
+            }
+            self.carry_out(actions);
+            self.sync(text);
+        }
+        self.hand_on(event, text);
+        self.handle_messages(text);
+        self.after_input();
+    }
+
     fn woken(&mut self, text: &mut TextStore) {
-        let events = self.link.as_ref().map(|link| link.poll());
-        for event in events.into_iter().flatten() {
+        let events = self
+            .link
+            .as_ref()
+            .map(|link| link.poll())
+            .unwrap_or_default();
+        let mut taken = None;
+        for event in events {
             self.on_link(event);
+            let preview = &mut self.panels.preview;
+            let dropped = preview.drop_the_frame_of_a_page_that_is_gone(&self.state);
+            let is_connected = self.state.view.is_some();
+            taken = dropped.or(taken.filter(|_| is_connected));
+            self.sync(text);
         }
-        let mut actions = Vec::new();
-        for panel in self.panels.each() {
-            actions.extend(panel.woken(&mut self.tree, &self.state));
+        if let Some(taken) = taken {
+            self.perform(taken);
         }
-        for action in actions {
-            self.perform(action);
-        }
-        self.sync(text);
+        self.wake_the_panels(text);
+    }
+
+    fn needs_update(&self, viewport: Size) -> bool {
+        self.awaits_a_layout
+            || self.tree.needs_update(viewport)
+            || self.tree.wants_animation_frame()
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
@@ -851,18 +991,44 @@ impl Screen for WebPreview {
             self.sync(text);
         }
         self.adapt_layout(viewport);
-        let mut changed = self.tree.prepare(viewport, text).is_some();
+        let toolbar = &self.panels.toolbar;
+        toolbar.keep_a_composition_without_the_focus(&mut self.tree);
+        let mut changed = self.lay_out(viewport, text);
         for _ in 0..HEADER_FIT_PASSES {
             if !header::fit(&mut self.tree, &self.header) {
                 break;
             }
-            changed |= self.tree.prepare(viewport, text).is_some();
+            changed |= self.lay_out(viewport, text);
         }
         for panel in self.panels.each() {
             panel.placed(&self.tree);
         }
+        self.awaits_a_layout = false;
+        self.clicks.has_forgotten_a_text = false;
         changed
     }
+}
+
+fn forget_the_drawn_text<W: Widget>(tree: &mut UiTree, id: WidgetId, text: &mut TextStore) -> bool {
+    let forgotten = tree.update::<W, _>(id, |widget, cx| {
+        widget.removed(text);
+        cx.request_layout();
+    });
+    forgotten.is_some()
+}
+
+fn selected_paragraph(tree: &UiTree, id: WidgetId) -> Option<Range<usize>> {
+    let area = tree.get::<TextArea>(id);
+    let area = area.map(|area| (area.text(), area.selection(), area.composition()));
+    let view = tree.get::<TextView>(id);
+    let view = view.map(|view| (view.text(), view.selection(), view.composition()));
+    let (text, selected, composition) = area.or(view)?;
+    let (before, after) = text.split_at(selected.start);
+    let start = before.rfind('\n').map_or(0, |end| end + 1);
+    let end = after
+        .find('\n')
+        .map_or(text.len(), |end| before.len() + end);
+    composition.is_empty().then_some(start..end)
 }
 
 fn whole() -> LayoutSize<noa_gpui_core::style::Dimension> {
@@ -1011,6 +1177,7 @@ mod canned {
             prompt: annotates.then(|| Ok(prompt())),
             selected: annotates.then_some(1),
             resized: Asked::Never,
+            inspected: Asked::Never,
             wake: Arc::new(|| {}),
         }
     }
@@ -1048,7 +1215,10 @@ mod canned {
             load,
             can_go_back: !missing,
             can_go_forward: false,
-            viewport: Viewport::DESKTOP,
+            viewport: Viewport {
+                custom: demo == Demo::Preview,
+                ..Viewport::DESKTOP
+            },
             frozen: (demo == Demo::Feedback).then(frozen),
             console_seq: 4,
             network_seq: 4,
@@ -2445,6 +2615,54 @@ mod tests {
         window.answer(&inspect("#b"), Err(refusal(ErrorCode::NotFound)));
         assert_eq!(window.state().element.as_ref().unwrap().selector, "#a");
         assert_eq!(window.screen.notice, "理由");
+    }
+
+    fn look_up(window: &mut Window, selector: &str) -> u64 {
+        window.screen.perform(Action::Request(inspect(selector)));
+        window.last_id()
+    }
+
+    #[test]
+    fn a_question_about_an_element_is_open_until_its_own_answer() {
+        for refused in [false, true] {
+            let mut window = Window::open();
+            assert_eq!(window.state().inspected, Asked::Never);
+            let first = look_up(&mut window, "#a");
+            assert_eq!(window.state().inspected, Asked::Open(first));
+            let second = look_up(&mut window, "#b");
+            assert_eq!(window.state().inspected, Asked::Open(second));
+
+            window.reply(first, element("#a"));
+            assert_eq!(window.state().inspected, Asked::Open(second));
+            change_width(&mut window, 500);
+            window.reply(window.last_id(), Ok(Reply::Done));
+            assert_eq!(window.state().inspected, Asked::Open(second));
+            let (answer, expected) = if refused {
+                let answer = Err(refusal(ErrorCode::NotFound));
+                (answer, Asked::Refused(second))
+            } else {
+                (element("#b"), Asked::Done(second))
+            };
+            window.reply(second, answer);
+            assert_eq!(window.state().inspected, expected);
+            window.reply(first, Err(refusal(ErrorCode::NotFound)));
+            assert_eq!(window.state().inspected, expected);
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_no_question_about_an_element() {
+        for is_answered in [false, true] {
+            let mut window = Window::open();
+            let asked = look_up(&mut window, "#a");
+            if is_answered {
+                window.reply(asked, element("#a"));
+            }
+            assert_ne!(window.state().inspected, Asked::Never);
+            let reason = "切れました".into();
+            window.receive([LinkEvent::Lost { reason }]);
+            assert_eq!(window.state().inspected, Asked::Never);
+        }
     }
 
     #[test]

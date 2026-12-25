@@ -1003,6 +1003,7 @@ mod tests {
                 prompt: draft("本文"),
                 selected: None,
                 resized: Asked::Never,
+                inspected: Asked::Never,
                 wake: Arc::new(move || *wakes.lock().unwrap() += 1),
             };
             let letters = Rc::new(RefCell::new(Letters::default()));

@@ -669,6 +669,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 resized: Asked::Never,
+                inspected: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let panel = DebugPanel::build(&mut tree, window, &state);

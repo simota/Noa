@@ -1367,6 +1367,7 @@ mod canned {
             console_seq: 4,
             network_seq: 4,
             feedback_revision: 2,
+            live: 1,
         }
     }
 
@@ -1532,6 +1533,7 @@ mod canned {
             css_width: f64::from(Viewport::DESKTOP.width),
             css_height: f64::from(Viewport::DESKTOP.height),
             frozen,
+            live: 1,
         };
         Some((meta, picture()))
     }
@@ -1719,6 +1721,7 @@ mod tests {
             console_seq: 0,
             network_seq: 0,
             feedback_revision: 0,
+            live: 1,
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))
@@ -3539,7 +3542,7 @@ mod tests {
     fn only_what_the_person_means_to_do_takes_the_reason_of_a_refusal_away() {
         let mods = Mods::default();
         let button = MouseButton::Left;
-        let input = |event| Action::Request(Request::Input { event });
+        let input = |event| Action::Request(Request::Input { live: 1, event });
         let (x, y) = (1.0, 2.0);
         let press = InputEvent::Press {
             x,
@@ -3827,7 +3830,7 @@ mod tests {
     fn inputs(window: &Window) -> Vec<InputEvent> {
         let requests = window.requests().into_iter();
         let event = |request| match request {
-            Request::Input { event } => Some(event),
+            Request::Input { event, .. } => Some(event),
             _ => None,
         };
         requests.filter_map(event).collect()

@@ -751,6 +751,7 @@ mod tests {
                 css_width: 390.0,
                 css_height: 844.0,
                 frozen: None,
+                live: 1,
             };
             outbox.put_frame(meta.clone(), Arc::new(vec![seq as u8]));
             assert_eq!(watched.next(), LinkEvent::Frame(meta, vec![seq as u8]));

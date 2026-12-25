@@ -346,6 +346,7 @@ pub struct SessionView {
     pub console_seq: u64,
     pub network_seq: u64,
     pub feedback_revision: u64,
+    pub live: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +363,7 @@ pub struct FrameMeta {
     pub css_width: f64,
     pub css_height: f64,
     pub frozen: Option<u64>,
+    pub live: u64,
 }
 
 #[cfg(test)]

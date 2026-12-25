@@ -107,6 +107,7 @@ pub fn session_view() -> SessionView {
         console_seq: 0,
         network_seq: 0,
         feedback_revision: 0,
+        live: 1,
     }
 }
 

@@ -66,7 +66,7 @@ impl Action {
             Action::FrameTaken(_) => false,
             Action::Request(request) => match request {
                 Request::Inspect { .. } => false,
-                Request::Input { event } => !matches!(
+                Request::Input { event, .. } => !matches!(
                     event,
                     InputEvent::Move { .. } | InputEvent::Wheel { .. } | InputEvent::Release { .. }
                 ),

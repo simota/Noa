@@ -904,6 +904,7 @@ mod tests {
             console_seq: 0,
             network_seq: 0,
             feedback_revision: 1,
+            live: 1,
         }
     }
 

@@ -106,6 +106,7 @@ pub enum Request {
     },
     Close,
     Input {
+        live: u64,
         event: InputEvent,
     },
     Click {
@@ -386,6 +387,7 @@ mod tests {
             css_width: 1200.0,
             css_height: 2596.5,
             frozen: Some(4),
+            live: 6,
         }));
         let refused = ServerMessage::Reply {
             id: 2,
@@ -464,6 +466,26 @@ mod tests {
             assert_eq!(read, resize);
             assert_eq!(round_trip(&resize, b"").0, resize);
         }
+    }
+
+    #[test]
+    fn an_input_names_its_stretch_and_every_other_button_held() {
+        let input = Request::Input {
+            live: 7,
+            event: InputEvent::Press {
+                x: 1.0,
+                y: 2.0,
+                button: Button::Right,
+                count: 1,
+                held: vec![Button::Left, Button::Middle],
+                mods: Mods::default(),
+            },
+        };
+        assert_eq!(round_trip(&input, b"").0, input);
+        let sent = serde_json::to_value(&input).unwrap();
+        assert_eq!(sent["input"]["live"], 7);
+        let held = &sent["input"]["event"]["press"]["held"];
+        assert_eq!(*held, serde_json::json!(["left", "middle"]));
     }
 
     #[test]

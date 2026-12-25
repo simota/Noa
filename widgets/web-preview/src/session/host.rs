@@ -296,6 +296,7 @@ pub(super) struct State {
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     last_frame: u64,
+    pub(super) live: u64,
     published: Option<SessionView>,
 }
 
@@ -319,6 +320,7 @@ impl State {
             watchers: Vec::new(),
             picture: None,
             last_frame: 0,
+            live: 0,
             published: None,
         }
     }
@@ -341,6 +343,7 @@ impl State {
             console_seq,
             network_seq,
             feedback_revision: self.feedback.revision,
+            live: self.live,
         };
         if self.published.as_ref() != Some(&view) {
             if self.published.is_some() {
@@ -358,6 +361,11 @@ impl State {
         self.view();
     }
 
+    pub(super) fn begin_the_next_live_stretch(&mut self) {
+        self.live += 1;
+        self.publish();
+    }
+
     pub(super) fn show_frame(
         &mut self,
         format: ImageFormat,
@@ -372,6 +380,7 @@ impl State {
             css_width,
             css_height,
             frozen: self.frozen.as_ref().map(|frame| frame.id),
+            live: self.live,
         };
         for (_, outbox) in &self.watchers {
             outbox.put_frame(meta.clone(), bytes.clone());
@@ -395,7 +404,7 @@ impl State {
         let was_frozen = self.frozen.take().is_some();
         if was_frozen {
             self.picture = None;
-            self.publish();
+            self.begin_the_next_live_stretch();
         }
         was_frozen
     }
@@ -770,6 +779,7 @@ impl Worker {
             live.page
                 .open(&mut self.state, last_address, None, launching.open);
         }
+        self.state.begin_the_next_live_stretch();
         if let Some(answer) = launching.restart {
             let view = Box::new(self.state.view());
             reply(answer, Ok(plain(Reply::Session(view))));
@@ -1239,6 +1249,7 @@ pub(super) mod stage {
     use super::super::inspect::tests::show_a_button;
     use super::*;
     use crate::testkit::{Call, FakeBrowser, FakeLauncher, scratch};
+    use crate::wire::InputEvent;
 
     pub const SOON: Duration = Duration::from_secs(20);
     pub const PAGE: Option<&str> = Some("page");
@@ -1406,6 +1417,11 @@ pub(super) mod stage {
 
         pub fn ask_from_shell(&self, request: Request) -> Result<Reply> {
             wait_for(&self.host.submit(request, Origin::Cli)).map(|answer| answer.reply)
+        }
+
+        pub fn input(&self, event: InputEvent) -> Request {
+            let live = self.view().live;
+            Request::Input { live, event }
         }
 
         pub fn view(&self) -> SessionView {

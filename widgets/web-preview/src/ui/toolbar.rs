@@ -3,17 +3,19 @@ use std::sync::Arc;
 use noa_gpui_core::style::{AlignItems, FlexDirection, FlexWrap, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, NumberInput, SegmentMode, SegmentedControl,
-    SelectionChanged, TextChanged, TextField, TextSubmitted, ValueChanged,
+    SelectionChanged, TextChanged, TextField, TextSubmitted, ValueChanged, parse_number,
 };
 use noa_gpui_core::{
-    Event, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
+    Event, ImeContext, Key, Length, Message, PointerButton, Shortcut, ShortcutPressed, Style,
+    StylePatch, UiTree, WidgetId,
 };
+use noa_gpui_scene::Rect;
 use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
 use super::panel::{Action, Asked, Mode, Panel, UiState};
-use super::preview::take_the_input_that_waits;
+use super::preview::{flush_the_page_area, take_the_input_that_waits};
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
 
@@ -21,6 +23,8 @@ const ADDRESS_MIN_WIDTH: f32 = 180.0;
 const FIELD_MAX_WIDTH: f32 = 4_000.0;
 const SIDE_FIELD_WIDTH: f32 = 84.0;
 const SHORTEST_SIDE: f64 = 200.0;
+const ARROWS_WIDTH: f32 = 16.0;
+const ARROWS_INSET: f32 = 3.0;
 const GAP: f32 = 8.0;
 const PRESETS: [(&str, Viewport); 3] = [
     ("モバイル", Viewport::MOBILE),
@@ -81,23 +85,20 @@ fn resize(width: Option<u32>, height: Option<u32>) -> Action {
     Action::Request(Request::Resize { width, height })
 }
 
-struct Writing {
-    text: String,
-    anchor: usize,
-    caret: usize,
-    composition: Option<Event>,
-}
-
-impl Writing {
-    fn is_all_selected(&self) -> bool {
-        self.anchor.abs_diff(self.caret) == self.text.len()
-    }
+fn resize_if_any(width: Option<u32>, height: Option<u32>) -> Vec<Action> {
+    let has_a_side = width.or(height).is_some();
+    has_a_side
+        .then(|| resize(width, height))
+        .into_iter()
+        .collect()
 }
 
 struct Side {
     field: WidgetId,
     of: fn(Viewport) -> u32,
     typed: Option<String>,
+    is_undone: bool,
+    counts_from: u32,
     follows_once_left: bool,
 }
 
@@ -112,102 +113,152 @@ impl Side {
         self.is_edited(tree) && input.map(NumberInput::text) == self.typed.as_deref()
     }
 
-    fn writing(&self, tree: &UiTree, text: &TextStore) -> Option<Writing> {
-        if tree.focused() != Some(self.field) {
-            return None;
-        }
-        let written = tree.get::<NumberInput>(self.field)?.text().to_owned();
-        let context = tree.ime_context(text)?;
-        let selected = context.selection;
-        let (anchor, caret, composition) = match context.composition {
-            Some(composed) => {
-                let behind = context.text.len() - composed.end;
-                let from_its_start = |place: usize| place - composed.start;
-                let cursor = (from_its_start(selected.start), from_its_start(selected.end));
-                let composition = Event::Composition {
-                    text: context.text[composed.clone()].to_owned(),
-                    cursor: Some(cursor),
-                };
-                (composed.start, written.len() - behind, Some(composition))
-            }
-            None if tree.text_input_area()?.x < context.caret.x => {
-                (selected.end, selected.start, None)
-            }
-            None => (selected.start, selected.end, None),
-        };
-        Some(Writing {
-            text: written,
-            anchor,
-            caret,
-            composition,
-        })
-    }
-
-    fn shows(&self, tree: &UiTree, viewport: Viewport) -> bool {
-        let side = (self.of)(viewport);
-        tree.get::<NumberInput>(self.field).is_some_and(|input| {
-            input.value() == f64::from(side) && input.text() == side.to_string()
-        })
-    }
-
     fn is_left(&self, tree: &UiTree) -> bool {
         self.is_edited(tree) && tree.focused() != Some(self.field)
     }
 
-    fn follow(&self, tree: &mut UiTree, viewport: Viewport) {
-        tree.update::<NumberInput, _>(self.field, |input, cx| {
-            input.set_value(cx, (self.of)(viewport).into());
-        });
+    fn length(&self, tree: &UiTree) -> Option<u32> {
+        let input = tree.get::<NumberInput>(self.field)?;
+        Some(input.value() as u32)
     }
 
-    fn follow_beneath_the_text(
-        &self,
-        tree: &mut UiTree,
-        text: &mut TextStore,
-        viewport: Viewport,
-        is_refused: bool,
-    ) {
-        let side = (self.of)(viewport);
-        let value = tree.get::<NumberInput>(self.field).map(NumberInput::value);
-        if value == Some(side.into()) {
-            return;
+    fn shows(&self, tree: &UiTree, length: u32) -> bool {
+        tree.get::<NumberInput>(self.field).is_some_and(|input| {
+            input.value() == f64::from(length) && input.text() == length.to_string()
+        })
+    }
+
+    fn show(&mut self, tree: &mut UiTree, length: u32) {
+        self.typed = None;
+        self.is_undone = false;
+        self.counts_from = length;
+        if !self.shows(tree, length) {
+            tree.update::<NumberInput, _>(self.field, |input, cx| {
+                input.set_value(cx, length.into());
+            });
         }
-        let Some(writing) = self.writing(tree, text) else {
-            return;
-        };
-        let is_typed = self.is_typed(tree);
-        if !is_typed && !(is_refused && writing.is_all_selected()) {
-            return;
-        }
-        if writing.composition.is_some() {
+    }
+
+    fn show_as_a_whole(&mut self, tree: &mut UiTree, text: &mut TextStore, length: u32) {
+        self.show(tree, length);
+        tree.dispatch(Event::ImeSelect(0..length.to_string().len()), text);
+    }
+
+    fn show_beneath_a_composition(&mut self, tree: &mut UiTree, text: &mut TextStore, length: u32) {
+        let composition = composition_in(tree, text);
+        if composition.is_some() {
             let nothing = Event::Composition {
                 text: String::new(),
                 cursor: None,
             };
             tree.dispatch(nothing, text);
         }
-        // NumberInput::set_value of noa-gpui-core 0.4.0 also replaces the text and the selection.
-        self.follow(tree, viewport);
-        tree.dispatch(Event::ImeSelect(0..side.to_string().len()), text);
-        if is_typed {
-            tree.dispatch(Event::Text(writing.text), text);
-            tree.dispatch(Event::ImeSelect(writing.anchor..writing.caret), text);
-        }
-        if let Some(composition) = writing.composition {
+        self.show_as_a_whole(tree, text, length);
+        if let Some(composition) = composition {
             tree.dispatch(composition, text);
         }
     }
 
+    fn is_selected_as_a_whole(&self, tree: &UiTree, text: &TextStore) -> bool {
+        let is_whole = |context: ImeContext| {
+            let replaced = context.composition.unwrap_or(context.selection);
+            replaced == (0..context.text.len())
+        };
+        tree.focused() == Some(self.field) && tree.ime_context(text).is_some_and(is_whole)
+    }
+
+    fn is_stepped_by(&self, event: &Event, tree: &UiTree) -> bool {
+        match event {
+            Event::KeyDown { key, .. } => matches!(
+                key,
+                Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
+            ),
+            Event::PointerDown {
+                pos,
+                button: PointerButton::Primary,
+            } => {
+                // NumberInput::stepper_rect of noa-gpui-core 0.4.0.
+                let arrows = tree.window_rect(self.field).map(|field| {
+                    let left = field.right() - ARROWS_WIDTH - ARROWS_INSET;
+                    let height = field.height - 2.0 * ARROWS_INSET;
+                    Rect::new(left, field.y + ARROWS_INSET, ARROWS_WIDTH, height)
+                });
+                arrows.is_some_and(|arrows| arrows.contains(*pos))
+                    && tree.hit_test(*pos) == Some(self.field)
+            }
+            _ => false,
+        }
+    }
+
+    fn before_the_field_has(&mut self, event: &Event, tree: &mut UiTree, text: &mut TextStore) {
+        let Some(typed) = self.typed.clone().filter(|_| self.is_typed(tree)) else {
+            return;
+        };
+        if tree.focused() != Some(self.field) || composition_in(tree, text).is_some() {
+            return;
+        }
+        let is_key = |wanted| matches!(event, Event::KeyDown { key, .. } if *key == wanted);
+        let is_a_number = parse_number(&typed, "").is_some();
+        let is_replaced = self.is_stepped_by(event, tree) || !is_a_number && is_key(Key::Enter);
+        if is_key(Key::Escape) {
+            self.show_as_a_whole(tree, text, self.counts_from);
+        } else if is_replaced && self.length(tree) != Some(self.counts_from) {
+            self.show_as_a_whole(tree, text, self.counts_from);
+            tree.dispatch(Event::Text(typed), text);
+        }
+    }
+
+    fn has_typed(&mut self, typed: &str, is_undone: bool, tree: &UiTree) {
+        let before = self.length(tree);
+        let before = before.filter(|before| is_undone && before.to_string() == typed);
+        self.is_undone = before.is_some();
+        match before {
+            Some(before) => {
+                self.typed = None;
+                self.counts_from = before;
+            }
+            None => self.typed = Some(typed.to_owned()),
+        }
+    }
+
+    fn takes(&mut self, length: u32) -> Option<u32> {
+        self.typed = None;
+        self.is_undone = false;
+        let counted_from = std::mem::replace(&mut self.counts_from, length);
+        (length != counted_from).then_some(length)
+    }
+
+    fn takes_what_is_typed(&mut self, tree: &mut UiTree) -> Option<u32> {
+        let typed = self.typed.take()?;
+        if parse_number(&typed, "").is_none() {
+            self.show(tree, self.counts_from);
+            return None;
+        }
+        self.takes(self.length(tree)?)
+    }
+
     fn drop_what_is_typed(&mut self, tree: &mut UiTree) {
         self.follows_once_left = false;
-        tree.update::<NumberInput, _>(self.field, |input, cx| {
-            input.set_value(cx, input.value());
-        });
+        self.show(tree, self.counts_from);
     }
 
     fn has_to_follow(&self, tree: &UiTree) -> bool {
         self.follows_once_left && !self.is_edited(tree)
     }
+}
+
+fn composition_in(tree: &UiTree, text: &TextStore) -> Option<Event> {
+    let context = tree.ime_context(text)?;
+    let composed = context.composition?;
+    let from_its_start = |place: usize| place - composed.start;
+    let cursor = (
+        from_its_start(context.selection.start),
+        from_its_start(context.selection.end),
+    );
+    Some(Event::Composition {
+        text: context.text[composed].to_owned(),
+        cursor: Some(cursor),
+    })
 }
 
 pub(crate) struct Toolbar {
@@ -222,6 +273,7 @@ pub(crate) struct Toolbar {
     height: Side,
     shown_url: String,
     edited: bool,
+    is_undoing: bool,
     resized: Asked,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -231,12 +283,36 @@ impl Toolbar {
         self.width.is_left(tree) || self.height.is_left(tree)
     }
 
-    pub(super) fn end_the_typing_in_a_side_that_was_left(&mut self, tree: &UiTree) {
+    pub(super) fn before_a_field_has(
+        &mut self,
+        event: &Event,
+        tree: &mut UiTree,
+        text: &mut TextStore,
+    ) {
+        self.is_undoing = matches!(
+            event,
+            Event::KeyDown { key: Key::Char('z'), modifiers }
+                if modifiers.command && !modifiers.shift
+        );
         for side in [&mut self.width, &mut self.height] {
-            if !side.is_edited(tree) {
-                side.typed = None;
-            }
+            side.before_the_field_has(event, tree, text);
         }
+    }
+
+    pub(super) fn ask_for_what_was_left(&mut self, tree: &mut UiTree) -> Vec<Action> {
+        let mut left = |side: &mut Side| {
+            if side.is_edited(tree) {
+                return None;
+            }
+            side.is_undone = false;
+            side.takes_what_is_typed(tree)
+        };
+        let (width, height) = (left(&mut self.width), left(&mut self.height));
+        let asked = resize_if_any(width, height);
+        if asked.is_empty() {
+            return asked;
+        }
+        flush_the_page_area(tree).into_iter().chain(asked).collect()
     }
 
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
@@ -272,13 +348,20 @@ impl Toolbar {
         let at_once = preset.is_some() || !is_live(state);
         let is_open = matches!(state.resized, Asked::Open(_));
         for side in [&mut self.width, &mut self.height] {
-            let is_held = side.is_edited(tree) && !at_once;
-            if is_held && !is_open {
-                side.follow_beneath_the_text(tree, text, viewport, is_refused);
-            } else if (at_once || !is_open) && !side.shows(tree, viewport) {
-                side.follow(tree, viewport);
+            let length = (side.of)(viewport);
+            let is_held = !at_once && (side.is_edited(tree) || side.typed.is_some());
+            if !is_held {
+                if at_once || !is_open {
+                    side.show(tree, length);
+                }
+            } else if !is_open {
+                if side.is_typed(tree) {
+                    side.counts_from = length;
+                } else if is_refused && !side.is_undone && side.is_selected_as_a_whole(tree, text) {
+                    side.show_beneath_a_composition(tree, text, length);
+                }
             }
-            side.follows_once_left = is_held && !is_open && !side.shows(tree, viewport);
+            side.follows_once_left = is_held && !is_open && !side.shows(tree, length);
         }
     }
 
@@ -335,16 +418,19 @@ impl Toolbar {
             self.edited |= source == self.address;
             for side in [&mut self.width, &mut self.height] {
                 if source == side.field {
-                    side.typed = Some(text.clone());
+                    side.has_typed(text, self.is_undoing, tree);
                 }
             }
             return Vec::new();
         }
         if message.downcast_ref::<TextSubmitted>().is_some() {
-            for side in [&mut self.width, &mut self.height] {
-                side.typed.take_if(|_| source == side.field);
-            }
-            return Vec::new();
+            let mut taken = |side: &mut Side| {
+                let is_submitted = source == side.field;
+                is_submitted
+                    .then(|| side.takes_what_is_typed(tree))
+                    .flatten()
+            };
+            return resize_if_any(taken(&mut self.width), taken(&mut self.height));
         }
         if let Some(SelectionChanged(segment)) = message.downcast_ref()
             && source == self.viewports
@@ -352,11 +438,12 @@ impl Toolbar {
             return vec![self.choose_viewport(*segment, tree)];
         }
         if let Some(ValueChanged(value)) = message.downcast_ref() {
-            let changed = |side: &Side| (source == side.field).then_some(*value as u32);
-            let (width, height) = (changed(&self.width), changed(&self.height));
-            if width.or(height).is_some() {
-                return vec![resize(width, height)];
-            }
+            let length = *value as u32;
+            let changed = |side: &mut Side| {
+                let is_changed = source == side.field;
+                is_changed.then(|| side.takes(length)).flatten()
+            };
+            return resize_if_any(changed(&mut self.width), changed(&mut self.height));
         }
         if message.downcast_ref::<ShortcutPressed>().is_some() {
             if source == self.address {
@@ -494,6 +581,8 @@ impl Panel for Toolbar {
                 field,
                 of,
                 typed: None,
+                is_undone: false,
+                counts_from: SHORTEST_SIDE as u32,
                 follows_once_left: false,
             }
         };
@@ -518,6 +607,7 @@ impl Panel for Toolbar {
             height,
             shown_url: String::new(),
             edited: false,
+            is_undoing: false,
             resized: Asked::Never,
             wake: state.wake.clone(),
         }
@@ -696,6 +786,8 @@ mod tests {
         }
 
         fn send(&mut self, event: Event) -> Vec<Action> {
+            self.toolbar
+                .before_a_field_has(&event, &mut self.tree, &mut self.text);
             self.tree.dispatch(event, &mut self.text);
             let mut actions = self.handle_messages();
             actions.extend(self.lay_out());
@@ -710,6 +802,10 @@ mod tests {
                 actions.extend(next);
                 self.sync();
             }
+            let left = self.toolbar.ask_for_what_was_left(&mut self.tree);
+            self.ask(&left);
+            actions.extend(left);
+            self.sync();
             actions
         }
 

@@ -6849,6 +6849,33 @@ mod tests {
         }
 
         #[test]
+        fn a_mark_added_by_the_keyboard_ends_the_prompt_that_lacks_it() {
+            let mut window = Window::marking(Size::new(1280.0, 1250.0));
+            window.screen.show_tab(FEEDBACK_TAB);
+            window.fill_the_side_panel();
+            window.settle();
+            let copy = window.button("コピー");
+            assert!(window.screen.tree.is_enabled(copy));
+            window.click(window.at(150.0, 60.0));
+            window.answer(ICON);
+            window.send(Event::Text("2件目".into()));
+            let sent = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(sent[..], [Request::FeedbackAdd { .. }]));
+            assert!(window.screen.tree.is_enabled(copy));
+            let id = window.requests().len() as u64;
+            let annotation = Box::new(Annotation {
+                id: 3,
+                frame: 1,
+                mark: marked_element(ICON),
+                comment: "2件目".into(),
+            });
+            let result = Ok(Reply::Annotation(annotation));
+            window.receive(vec![LinkEvent::Reply { id, result }]);
+            assert_eq!(window.comment(), "");
+            assert!(!window.screen.tree.is_enabled(copy));
+        }
+
+        #[test]
         fn the_reason_of_a_refused_mark_stays_with_its_comment_until_it_is_sent_again() {
             let mut window = Window::marking(TWO_PANES);
             let pos = window.at(150.0, 60.0);

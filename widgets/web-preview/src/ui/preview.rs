@@ -880,7 +880,7 @@ impl Widget for PageArea {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Page {
     Live,
-    Frozen,
+    Frozen(u64),
     #[default]
     Gone,
 }
@@ -892,11 +892,11 @@ impl Page {
                 && view.phase == Phase::Ready
                 && matches!(view.load, Load::Loading | Load::Loaded)
         };
-        match state.view.as_ref().filter(has_a_page) {
-            Some(view) if view.frozen.is_some() => Page::Frozen,
-            Some(_) => Page::Live,
-            None => Page::Gone,
-        }
+        let Some(view) = state.view.as_ref().filter(has_a_page) else {
+            return Page::Gone;
+        };
+        let frozen = view.frozen.as_ref();
+        frozen.map_or(Page::Live, |frozen| Page::Frozen(frozen.id))
     }
 }
 
@@ -1096,7 +1096,11 @@ impl Display {
             (Some((Shows::Live, live)), Page::Live) if !self.annotating && live == self.live => {
                 Period::Input(live)
             }
-            (Some((Shows::Frozen(id), _)), Page::Frozen) if self.annotating => Period::Marks(id),
+            (Some((Shows::Frozen(shown), _)), Page::Frozen(id))
+                if self.annotating && shown == id =>
+            {
+                Period::Marks(id)
+            }
             _ => Period::Nothing,
         };
         let mut pointer = self.pointer.borrow_mut();
@@ -1711,7 +1715,13 @@ impl Preview {
             .into();
         }
         if !matches!(self.display.period(), Period::Marks(_)) {
-            return "ページの停止を待っています".into();
+            let is_frozen_again = matches!(self.display.page, Page::Frozen(_));
+            return if is_frozen_again && self.display.draft.is_some() {
+                PICTURE_CHANGED
+            } else {
+                "ページの停止を待っています"
+            }
+            .into();
         }
         let written = self.comment(tree).chars().count();
         if self.display.draft.is_none() && written == 0 {
@@ -2292,7 +2302,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     struct Seen {
         step: Step,
-        page: Option<bool>,
+        page: Option<Option<u64>>,
         live: Option<u64>,
         annotating: bool,
         is_of_a_new_connection: bool,
@@ -2314,15 +2324,16 @@ mod tests {
         };
         let now = log[log.len() - 1];
         if log[arrival].step == Step::FrozenArrives {
-            let is_frozen = now.page == Some(true);
-            return if is_frozen && now.annotating {
+            let shown = log[arrival].arrived.and_then(|(frozen, ..)| frozen);
+            let is_frozen_as_shown = shown.is_some() && now.page == Some(shown);
+            return if is_frozen_as_shown && now.annotating {
                 Takes::Marks
             } else {
                 Takes::Nothing
             };
         }
         let shown = log[arrival].arrived.and_then(|(_, live, _)| live);
-        let is_of_the_present_stretch = now.page == Some(false) && now.live == shown;
+        let is_of_the_present_stretch = now.page == Some(None) && now.live == shown;
         let is_connected_as_before = !log[arrival + 1..]
             .iter()
             .any(|seen| seen.is_of_a_new_connection);
@@ -2566,7 +2577,9 @@ mod tests {
             };
             Seen {
                 step,
-                page: view.filter(has_a_page).map(|view| view.frozen.is_some()),
+                page: view
+                    .filter(has_a_page)
+                    .map(|view| view.frozen.as_ref().map(|frozen| frozen.id)),
                 live: view.map(|view| view.live),
                 annotating: self.state.mode == Mode::Annotate,
                 is_of_a_new_connection,
@@ -4661,10 +4674,10 @@ mod tests {
     #[test]
     fn a_mark_names_the_picture_it_was_made_on_and_not_the_newest_view() {
         let mut bench = Bench::annotating(1);
-        bench.name_picture(2);
         let pos = bench.at(150.0, 60.0);
         bench.click(pos);
         bench.write("余白を詰める");
+        bench.name_picture(2);
         let added = adds(bench.key(Key::Enter, Modifiers::on_apple()));
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].0, 1);
@@ -5007,6 +5020,54 @@ mod tests {
         bench.release(bench.at(300.0, 200.0));
         assert!(bench.preview.display.draft.is_none());
         assert_eq!(bench.comment(), "書きかけ");
+    }
+
+    #[test]
+    fn the_view_of_another_freeze_alone_ends_what_was_begun_on_the_last_picture() {
+        for is_dragged in [false, true] {
+            let mut bench = Bench::annotating(1);
+            bench.state.element = Some(element(BOX));
+            bench.press(bench.at(150.0, 60.0));
+            if is_dragged {
+                bench.move_to(bench.at(300.0, 200.0));
+                bench.wait(0.02);
+                assert!(bench.preview.marks.drag.is_some());
+            }
+            bench.go_on();
+            bench.name_picture(2);
+            assert_eq!(bench.preview.display.period(), Period::Nothing);
+            assert_eq!(bench.preview.marks, Marks::default());
+            assert_eq!(bench.guidance(), "ページの停止を待っています");
+            bench.move_to(bench.at(310.0, 210.0));
+            assert_eq!(bench.wait(0.1), []);
+            assert_eq!(bench.release(bench.at(310.0, 210.0)), []);
+            assert_eq!(bench.click(bench.at(150.0, 60.0)), []);
+            assert!(bench.preview.display.draft.is_none());
+            assert_ne!(bench.tree.focused(), Some(bench.preview.editor.comment));
+
+            bench.receive(Some(2));
+            bench.press(bench.at(150.0, 60.0));
+            bench.move_to(bench.at(300.0, 200.0));
+            bench.release(bench.at(300.0, 200.0));
+            let draft = bench.preview.display.draft.as_ref().unwrap();
+            assert_eq!(draft.frame, 2);
+            assert!(draft.region().is_some());
+        }
+    }
+
+    #[test]
+    fn a_picture_that_overtakes_the_view_of_its_freeze_takes_marks_once_the_view_is_there() {
+        let mut bench = Bench::annotating(1);
+        bench.press(bench.at(150.0, 60.0));
+        bench.move_to(bench.at(300.0, 200.0));
+        bench.receive(Some(2));
+        assert_eq!(bench.release(bench.at(300.0, 200.0)), []);
+        bench.click(bench.at(150.0, 60.0));
+        assert!(bench.preview.display.draft.is_none());
+        bench.go_on();
+        bench.name_picture(2);
+        bench.click(bench.at(150.0, 60.0));
+        assert_eq!(bench.preview.display.draft.as_ref().unwrap().frame, 2);
     }
 
     #[test]
@@ -13698,6 +13759,7 @@ mod tests {
                             Came::AnotherFreeze => {
                                 self.freezes += 1;
                                 poll.freeze(Some(self.freezes));
+                                self.stop_marking();
                             }
                             Came::CrashAndItsEnd => {
                                 poll.crash_and_go_on();
@@ -15641,7 +15703,8 @@ mod tests {
             }
 
             fn under_the_pointer(&self) -> Option<(f64, f64)> {
-                if self.shown_pane() != Pane::Page || self.is_covered() || self.is_held() {
+                let is_hidden = self.shown_pane() != Pane::Page || self.is_covered();
+                if is_hidden || self.is_held() || !self.is_the_newest_picture() {
                     return None;
                 }
                 self.latest(|heard| matches!(heard, Heard::PointerOnTheArea(_)).then_some(()))?;
@@ -15675,14 +15738,15 @@ mod tests {
             }
 
             fn answer_about(&self, point: (f64, f64)) -> Option<CssRect> {
+                if !self.is_the_newest_picture() {
+                    return None;
+                }
                 let (own, _) = self.own_question().filter(|(_, at)| *at == point)?;
-                let another = |heard: &Heard| matches!(heard, Heard::AnotherIsFrozen);
                 self.log.iter().enumerate().find_map(|(at, heard)| {
                     let was_the_newest = self.newest_question(at)?.number == own;
-                    let in_time = !self.log[self.beginning().min(at)..at].iter().any(another);
                     match heard {
                         Heard::Settled(number, rect) if *number == own => {
-                            rect.filter(|_| was_the_newest && in_time)
+                            rect.filter(|_| was_the_newest)
                         }
                         _ => None,
                     }
@@ -15982,6 +16046,11 @@ mod tests {
                 let mut actions = self.bench.press(from);
                 actions.extend(self.bench.move_to(to));
                 actions.extend(self.bench.wait(0.02));
+                if !self.model.is_the_newest_picture() {
+                    self.check(None, story);
+                    actions.extend(self.bench.release(to));
+                    return actions;
+                }
                 let region = region_on(page, from, to);
                 self.check(Some(region), story);
                 self.bench
@@ -16026,10 +16095,12 @@ mod tests {
                 let actions = match step {
                     Step::Pick(spot) if shows_the_page => {
                         let at = spot.on(self.page());
-                        let css = css_on(self.page(), at).unwrap();
-                        self.model.log.push(Heard::Pick(css));
-                        self.point_to(at);
-                        expected = self.model.look_at(css);
+                        if self.model.is_the_newest_picture() {
+                            let css = css_on(self.page(), at).unwrap();
+                            self.model.log.push(Heard::Pick(css));
+                            self.point_to(at);
+                            expected = self.model.look_at(css);
+                        }
                         self.bench.click(at)
                     }
                     Step::Rest(spot) => {
@@ -16202,7 +16273,12 @@ mod tests {
                     steps: Vec::new(),
                 };
                 for _ in 0..STEPS_OF_A_SEED {
-                    let step = Step::thrown(&mut dice, stage.model.shown_pane());
+                    let awaits_a_picture = !stage.model.is_the_newest_picture();
+                    let step = if awaits_a_picture && dice.below(4) == 0 {
+                        Step::ShowThePictureOfTheFreeze
+                    } else {
+                        Step::thrown(&mut dice, stage.model.shown_pane())
+                    };
                     story.steps.push(step);
                     stage.take(step, &story);
                 }

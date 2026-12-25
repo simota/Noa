@@ -4,9 +4,9 @@ use noa_gpui_core::{Event, Message, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
-    ConsoleEntry, ElementInfo, Feedback, FrameMeta, NetworkEntry, PromptDraft, SessionView,
+    ConsoleEntry, ElementInfo, Feedback, FrameMeta, NetworkEntry, PromptDraft, SessionView, Target,
 };
-use web_preview::wire::Request;
+use web_preview::wire::{InputEvent, Request};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -57,6 +57,23 @@ pub(crate) enum Action {
     Copy(String),
     Notice(String),
     Reconnect,
+}
+
+impl Action {
+    pub fn is_deliberate(&self) -> bool {
+        match self {
+            Action::FrameTaken(_) => false,
+            Action::Request(request) => match request {
+                Request::Inspect { target } => matches!(target, Target::Selector(_)),
+                Request::Input { event } => !matches!(
+                    event,
+                    InputEvent::Move { .. } | InputEvent::Wheel { .. } | InputEvent::Release { .. }
+                ),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
 }
 
 pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {

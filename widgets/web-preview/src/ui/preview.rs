@@ -6609,6 +6609,17 @@ mod tests {
                 self.answer_with(Ok(Reply::Element(Box::new(element(rect)))));
             }
 
+            fn refuse_the_newest(&mut self, reason: &str) {
+                let id = self.requests().len() as u64;
+                let result = Err(Error::new(ErrorCode::Conflict, reason));
+                self.receive(vec![LinkEvent::Reply { id, result }]);
+            }
+
+            fn shown_notice(&self) -> &str {
+                let label = self.screen.status.notice;
+                self.screen.tree.accessible_label(label).unwrap_or_default()
+            }
+
             fn asked(&self) -> Vec<(f64, f64)> {
                 let requests = self.peer.requests.borrow().clone();
                 questions(
@@ -6732,6 +6743,61 @@ mod tests {
             assert_eq!(pointer.flush(), [Told::Over(None)]);
             pointer.cover(false);
             assert_eq!(pointer.hovered(), on_the_icon);
+        }
+
+        fn refuse_an_address(window: &mut Window) {
+            let open = Request::Open {
+                url: "file:///etc/hosts".into(),
+                viewport: None,
+            };
+            window.screen.carry_out(vec![Action::Request(open)]);
+            window.refuse_the_newest("開けません");
+            assert_eq!(window.shown_notice(), "開けません");
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_pointer_over_a_live_page() {
+            let mut window = Window::browsing(ONE_PANE);
+            refuse_an_address(&mut window);
+            let pos = window.at(150.0, 60.0);
+            let moved = window.sent_while(|window| window.rest(pos));
+            assert!(matches!(
+                moved[..],
+                [Request::Input {
+                    event: InputEvent::Move { .. }
+                }]
+            ));
+            window.refuse_the_newest("動きは届きません");
+            assert_eq!(window.shown_notice(), "開けません");
+            let turned = window.sent_while(|window| window.turn_at_the_next_place());
+            assert!(!turned.is_empty());
+            assert_eq!(window.shown_notice(), "開けません");
+
+            window.hold(PRIMARY, pos);
+            assert_ne!(window.shown_notice(), "開けません");
+            window.refuse_the_newest("押せません");
+            assert_eq!(window.shown_notice(), "押せません");
+            let released = window.sent_while(|window| window.let_go(PRIMARY, pos));
+            assert_eq!(released.len(), 1);
+            assert_eq!(window.shown_notice(), "押せません");
+            window.press_key(Key::Enter);
+            assert_ne!(window.shown_notice(), "押せません");
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_question_of_a_still_pointer() {
+            let mut window = Window::marking(ONE_PANE);
+            refuse_an_address(&mut window);
+            let pos = window.at(150.0, 60.0);
+            let asked = window.sent_while(|window| window.rest(pos));
+            assert!(matches!(asked[..], [Request::Inspect { .. }]));
+            assert_eq!(window.shown_notice(), "開けません");
+            window.answer(ICON);
+            assert_eq!(window.shown_notice(), "開けません");
+            let next = window.at(20.0, 20.0);
+            window.rest(next);
+            window.refuse_the_newest("要素がありません");
+            assert_eq!(window.shown_notice(), "開けません");
         }
 
         #[test]

@@ -133,14 +133,18 @@ enum Waiting {
     RefreshPrompt,
     Freeze,
     FreezeStatus,
-    Element,
+    Element {
+        is_deliberate: bool,
+    },
     Annotation {
         after: u64,
         editing: Option<u64>,
         select: bool,
     },
     Resize,
-    Other,
+    Other {
+        is_deliberate: bool,
+    },
 }
 
 #[derive(Default)]
@@ -163,7 +167,9 @@ impl Pending {
                     Waiting::Prompt | Waiting::RefreshPrompt,
                     Action::Request(Request::FeedbackPrompt),
                 )
-                | (Waiting::Element, Action::Request(Request::Inspect { .. })) => return false,
+                | (Waiting::Element { .. }, Action::Request(Request::Inspect { .. })) => {
+                    return false;
+                }
                 (
                     Waiting::Annotation {
                         editing: Some(target),
@@ -605,7 +611,7 @@ impl WebPreview {
         if waiting == Waiting::Resize {
             self.state.resized = Asked::Open(id);
         }
-        if waiting == Waiting::Element {
+        if matches!(waiting, Waiting::Element { .. }) {
             self.state.inspected = Asked::Open(id);
         }
         true
@@ -701,7 +707,7 @@ impl WebPreview {
                     Err(_) => Asked::Refused(id),
                 };
             }
-            Waiting::Element if self.state.inspected == Asked::Open(id) => {
+            Waiting::Element { .. } if self.state.inspected == Asked::Open(id) => {
                 self.state.inspected = match result {
                     Ok(_) => Asked::Done(id),
                     Err(_) => Asked::Refused(id),
@@ -713,10 +719,10 @@ impl WebPreview {
             | Waiting::RefreshPrompt
             | Waiting::Freeze
             | Waiting::FreezeStatus
-            | Waiting::Element
+            | Waiting::Element { .. }
             | Waiting::Annotation { .. }
             | Waiting::Resize
-            | Waiting::Other => {}
+            | Waiting::Other { .. } => {}
         }
         match (waiting, result) {
             (Waiting::Console { after }, Ok(Reply::Console(new))) => {
@@ -754,7 +760,7 @@ impl WebPreview {
                 self.state.mode = Mode::Browse;
                 self.notice = error.message;
             }
-            (Waiting::Element, Ok(Reply::Element(element))) => {
+            (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
             (
@@ -777,6 +783,15 @@ impl WebPreview {
             }
             (_, Ok(Reply::Session(view))) => self.on_view(*view),
             (_, Ok(_)) => {}
+            (
+                Waiting::Element {
+                    is_deliberate: false,
+                }
+                | Waiting::Other {
+                    is_deliberate: false,
+                },
+                Err(_),
+            ) => {}
             (_, Err(error)) => self.notice = error.message,
         }
     }
@@ -789,12 +804,13 @@ impl WebPreview {
             return;
         }
         self.pending.supersede(&action);
+        let is_deliberate = action.is_deliberate();
         match action {
             Action::Request(request) => {
                 let waiting = match request {
                     Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt,
-                    Request::Inspect { .. } => Waiting::Element,
+                    Request::Inspect { .. } => Waiting::Element { is_deliberate },
                     Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: self.pending.feedback_revision(&self.state),
@@ -806,9 +822,9 @@ impl WebPreview {
                         editing: Some(id),
                         select: true,
                     },
-                    _ => Waiting::Other,
+                    _ => Waiting::Other { is_deliberate },
                 };
-                if !self.ask(request, waiting) {
+                if !self.ask(request, waiting) && is_deliberate {
                     self.notice = SENT_NOTHING_IN_A_DEMO.into();
                 }
             }
@@ -832,7 +848,7 @@ impl WebPreview {
     }
 
     fn carry_out(&mut self, actions: Vec<Action>) {
-        if !actions.is_empty() {
+        if actions.iter().any(Action::is_deliberate) {
             self.notice.clear();
         }
         for action in actions {
@@ -917,7 +933,8 @@ impl WebPreview {
                 self.ask(Request::Freeze, Waiting::Freeze);
             }
             Mode::Browse => {
-                self.ask(Request::Unfreeze, Waiting::Other);
+                let is_deliberate = true;
+                self.ask(Request::Unfreeze, Waiting::Other { is_deliberate });
             }
         }
     }
@@ -1451,7 +1468,7 @@ mod tests {
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
         PromptDraft, Target, Viewport,
     };
-    use web_preview::wire::MarkRequest;
+    use web_preview::wire::{Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods};
 
     use super::*;
 
@@ -2620,6 +2637,111 @@ mod tests {
     fn look_up(window: &mut Window, selector: &str) -> u64 {
         window.screen.perform(Action::Request(inspect(selector)));
         window.last_id()
+    }
+
+    #[test]
+    fn only_what_the_person_means_to_do_takes_the_reason_of_a_refusal_away() {
+        let mods = Mods::default();
+        let button = MouseButton::Left;
+        let input = |event| Action::Request(Request::Input { event });
+        let (x, y) = (1.0, 2.0);
+        let press = InputEvent::Press {
+            x,
+            y,
+            button,
+            count: 1,
+            mods,
+        };
+        let key = InputEvent::Key {
+            key: "a".into(),
+            code: "KeyA".into(),
+            key_code: 65,
+            text: Some("a".into()),
+            command: None,
+            mods,
+        };
+        let text = InputEvent::Insert {
+            text: "日本語".into(),
+        };
+        let held = Some(button);
+        let hover = InputEvent::Move {
+            x,
+            y,
+            held: None,
+            mods,
+        };
+        let drag = InputEvent::Move { x, y, held, mods };
+        let turn = InputEvent::Wheel {
+            x,
+            y,
+            dx: 0.0,
+            dy: 1.0,
+            mods,
+        };
+        let release = InputEvent::Release {
+            x,
+            y,
+            button,
+            count: 1,
+            mods,
+        };
+        let question = Action::Request(Request::Inspect {
+            target: Target::Point { x, y },
+        });
+        let back = Action::Request(Request::History {
+            step: HistoryStep::Back,
+        });
+        for (action, is_deliberate) in [
+            (input(hover), false),
+            (input(drag), false),
+            (input(turn), false),
+            (input(release), false),
+            (question, false),
+            (Action::FrameTaken(3), false),
+            (input(press), true),
+            (input(key), true),
+            (input(text), true),
+            (back, true),
+            (Action::Request(inspect("#a")), true),
+            (Action::Select(Some(1)), true),
+        ] {
+            let mut window = Window::open();
+            let open = Request::Open {
+                url: "file:///etc/hosts".into(),
+                viewport: None,
+            };
+            window.screen.carry_out(vec![Action::Request(open.clone())]);
+            window.answer(&open, Err(refusal(ErrorCode::NavigationRefused)));
+            assert_eq!(window.screen.notice, "理由");
+
+            window.screen.carry_out(vec![action.clone()]);
+            let left = if is_deliberate { "" } else { "理由" };
+            assert_eq!(window.screen.notice, left, "{action:?}");
+            if !matches!(action, Action::Request(_)) {
+                continue;
+            }
+            let other = Error::new(ErrorCode::Conflict, "別の理由");
+            window.reply(window.last_id(), Err(other));
+            let shown = if is_deliberate {
+                "別の理由"
+            } else {
+                "理由"
+            };
+            assert_eq!(window.screen.notice, shown, "{action:?}");
+        }
+    }
+
+    #[test]
+    fn what_goes_with_a_press_does_not_keep_an_old_reason() {
+        let mut window = Window::open();
+        window.screen.notice = "理由".into();
+        window.screen.carry_out(Vec::new());
+        assert_eq!(window.screen.notice, "理由");
+        let taken = Action::FrameTaken(1);
+        window
+            .screen
+            .carry_out(vec![taken.clone(), Action::Reconnect, taken]);
+        assert_eq!(window.screen.notice, "");
     }
 
     #[test]

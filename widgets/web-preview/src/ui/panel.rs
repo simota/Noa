@@ -65,7 +65,7 @@ impl Action {
         match self {
             Action::FrameTaken(_) => false,
             Action::Request(request) => match request {
-                Request::Inspect { target } => matches!(target, Target::Selector(_)),
+                Request::Inspect { .. } => false,
                 Request::Input { event } => !matches!(
                     event,
                     InputEvent::Move { .. } | InputEvent::Wheel { .. } | InputEvent::Release { .. }
@@ -74,6 +74,15 @@ impl Action {
             },
             _ => true,
         }
+    }
+
+    pub fn is_about_a_selector(&self) -> bool {
+        matches!(
+            self,
+            Action::Request(Request::Inspect {
+                target: Target::Selector(_),
+            })
+        )
     }
 }
 

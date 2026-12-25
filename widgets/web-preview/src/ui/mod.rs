@@ -136,7 +136,7 @@ enum Waiting {
     Freeze,
     FreezeStatus,
     Element {
-        is_deliberate: bool,
+        is_of_a_selector: bool,
     },
     Annotation {
         after: u64,
@@ -351,6 +351,7 @@ pub(crate) struct WebPreview {
     pending: Pending,
     counters: Counters,
     notice: String,
+    refused_selector: Option<String>,
     pane: Pane,
     layout: Option<Layout>,
     side_width: f32,
@@ -528,6 +529,7 @@ impl WebPreview {
             pending: Pending::default(),
             counters: Counters::default(),
             notice: String::new(),
+            refused_selector: None,
             pane: Pane::Page,
             layout: None,
             side_width: SIDE_WIDTH,
@@ -777,7 +779,16 @@ impl WebPreview {
             (_, Ok(_)) => {}
             (
                 Waiting::Element {
-                    is_deliberate: false,
+                    is_of_a_selector: true,
+                },
+                Err(error),
+            ) => {
+                self.refused_selector = Some(error.message.clone());
+                self.notice = error.message;
+            }
+            (
+                Waiting::Element {
+                    is_of_a_selector: false,
                 }
                 | Waiting::Other {
                     is_deliberate: false,
@@ -832,6 +843,10 @@ impl WebPreview {
         }
         self.pending.supersede(&action);
         let is_deliberate = action.is_deliberate();
+        let is_of_a_selector = action.is_about_a_selector();
+        if is_of_a_selector && self.refused_selector.take().as_ref() == Some(&self.notice) {
+            self.notice.clear();
+        }
         match action {
             Action::Request(request) => {
                 let newest_before = newest_feedback(&self.state);
@@ -841,7 +856,7 @@ impl WebPreview {
                         newest_before,
                         was_outdated_once: false,
                     },
-                    Request::Inspect { .. } => Waiting::Element { is_deliberate },
+                    Request::Inspect { .. } => Waiting::Element { is_of_a_selector },
                     Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: newest_before,
@@ -855,7 +870,7 @@ impl WebPreview {
                     },
                     _ => Waiting::Other { is_deliberate },
                 };
-                if !self.ask(request, waiting) && is_deliberate {
+                if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
                     self.notice = SENT_NOTHING_IN_A_DEMO.into();
                 }
             }
@@ -3110,6 +3125,7 @@ mod tests {
         let back = Action::Request(Request::History {
             step: HistoryStep::Back,
         });
+        let selector = Action::Request(inspect("#a"));
         for (action, is_deliberate) in [
             (input(hover), false),
             (input(drag), false),
@@ -3121,7 +3137,7 @@ mod tests {
             (input(key), true),
             (input(text), true),
             (back, true),
-            (Action::Request(inspect("#a")), true),
+            (selector.clone(), false),
             (Action::Select(Some(1)), true),
         ] {
             let mut window = Window::open();
@@ -3141,13 +3157,30 @@ mod tests {
             }
             let other = Error::new(ErrorCode::Conflict, "別の理由");
             window.reply(window.last_id(), Err(other));
-            let shown = if is_deliberate {
+            let shown = if is_deliberate || action == selector {
                 "別の理由"
             } else {
                 "理由"
             };
             assert_eq!(window.screen.notice, shown, "{action:?}");
         }
+    }
+
+    #[test]
+    fn the_reason_of_a_refused_selector_goes_with_the_next_selector() {
+        let mut window = Window::open();
+        for _ in 0..2 {
+            let refused = look_up(&mut window, "#a");
+            assert_eq!(window.screen.notice, "");
+            window.reply(refused, Err(refusal(ErrorCode::NotFound)));
+            assert_eq!(window.screen.notice, "理由");
+        }
+        let point = Target::Point { x: 1.0, y: 2.0 };
+        send(&mut window, Request::Inspect { target: point });
+        assert_eq!(window.screen.notice, "理由");
+        window.screen.perform(Action::Notice("開けません".into()));
+        look_up(&mut window, "#b");
+        assert_eq!(window.screen.notice, "開けません");
     }
 
     #[test]

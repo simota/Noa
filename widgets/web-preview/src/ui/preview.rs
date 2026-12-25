@@ -6825,6 +6825,30 @@ mod tests {
         }
 
         #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_question_about_a_selector() {
+            let mut window = Window::browsing(TWO_PANES);
+            refuse_an_address(&mut window);
+            let views = window.find(|tree, id| {
+                let views = tree.get::<SegmentedControl>(id);
+                id != window.screen.pane_switch && views.is_some() && tree.is_visible(id)
+            });
+            window.screen.tree.set_focus(Some(views));
+            for key in [Key::ArrowRight, Key::ArrowRight, Key::Space] {
+                window.press_key(key);
+            }
+            window.focus("調べる要素の CSS セレクター");
+            window.send(Event::Text("#icon".into()));
+            let asked = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(asked[..], [Request::Inspect { .. }]));
+            assert_eq!(window.shown_notice(), "開けません");
+            window.refuse_the_newest("要素がありません");
+            assert_eq!(window.shown_notice(), "要素がありません");
+            window.press_key(Key::Enter);
+            window.answer(ICON);
+            assert_ne!(window.shown_notice(), "要素がありません");
+        }
+
+        #[test]
         fn the_reason_of_a_refused_mark_stays_with_its_comment_until_it_is_sent_again() {
             let mut window = Window::marking(TWO_PANES);
             let pos = window.at(150.0, 60.0);

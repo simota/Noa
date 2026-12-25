@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use noa_gpui_core::{Event, Message, UiTree, WidgetId};
+use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
@@ -96,6 +96,61 @@ pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {
             | Event::PointerDown { .. }
             | Event::PointerUp { .. }
     )
+}
+
+pub(super) struct Aim<T> {
+    newest: Option<T>,
+    on_show: Option<T>,
+    at_the_press: Option<Option<T>>,
+    of_this_input: Option<Option<T>>,
+}
+
+impl<T: Clone + PartialEq> Aim<T> {
+    pub fn new() -> Self {
+        Self {
+            newest: None,
+            on_show: None,
+            at_the_press: None,
+            of_this_input: None,
+        }
+    }
+
+    pub fn hear(&mut self, event: &Event) {
+        self.of_this_input = match event {
+            Event::PointerDown {
+                button: PointerButton::Primary,
+                ..
+            } => {
+                self.at_the_press = Some(self.on_show.clone());
+                None
+            }
+            Event::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            } => self.at_the_press.take(),
+            Event::KeyDown { .. } => Some(self.on_show.clone()),
+            _ => None,
+        };
+    }
+
+    pub fn follow(&mut self, target: Option<T>) {
+        if let Some(began) = &mut self.at_the_press
+            && *began != target
+        {
+            *began = None;
+        }
+        self.newest = target;
+    }
+
+    pub fn is_drawn(&mut self) {
+        self.on_show.clone_from(&self.newest);
+        self.of_this_input = None;
+    }
+
+    pub fn hit(&self) -> Option<&T> {
+        let aimed_at = self.of_this_input.as_ref().unwrap_or(&self.newest);
+        aimed_at.as_ref().filter(|_| *aimed_at == self.newest)
+    }
 }
 
 pub(crate) trait Panel {

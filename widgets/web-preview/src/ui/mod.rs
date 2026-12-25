@@ -1593,7 +1593,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use noa_gpui_core::widgets::PopUpButton;
+    use noa_gpui_core::widgets::{Button, PopUpButton};
     use noa_gpui_core::{Event, Key};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
@@ -3854,6 +3854,92 @@ mod tests {
         }
         let mut children = tree.children(within).iter();
         children.find_map(|&child| find(tree, child, is_it))
+    }
+
+    fn button(window: &Window, label: &str) -> WidgetId {
+        let tree = &window.screen.tree;
+        let reads =
+            |id| tree.get::<Button>(id).is_some_and(|b| b.label() == label) && !tree.is_hidden(id);
+        find(tree, tree.root().unwrap(), &reads).unwrap_or_else(|| panic!("no button {label}"))
+    }
+
+    fn point_on(window: &Window, id: WidgetId) -> Point {
+        let rect = window.screen.tree.window_rect(id).unwrap();
+        Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+    }
+
+    fn take(window: &mut Window, event: Event) {
+        window.screen.dispatch(event, &mut window.text);
+        window.screen.prepare(WIDE, &mut window.text);
+    }
+
+    fn hold(window: &mut Window, id: WidgetId) {
+        let (pos, button) = (point_on(window, id), PointerButton::Primary);
+        take(window, Event::PointerDown { pos, button });
+    }
+
+    fn let_go(window: &mut Window, id: WidgetId) {
+        let (pos, button) = (point_on(window, id), PointerButton::Primary);
+        take(window, Event::PointerUp { pos, button });
+    }
+
+    fn click(window: &mut Window, id: WidgetId) {
+        hold(window, id);
+        let_go(window, id);
+    }
+
+    fn stretch(revision: u64, live: u64, picture: Option<u64>) -> LinkEvent {
+        view(revision, |view| {
+            view.live = live;
+            view.frozen = picture.map(|id| FrozenFrame { id, ..frozen() });
+        })
+    }
+
+    #[test]
+    fn a_click_held_while_a_freeze_is_awaited_ends_that_freeze_and_no_other() {
+        type Views = &'static [(u64, Option<u64>)];
+        let own_picture: Views = &[(1, Some(7))];
+        let stories: [(Views, bool); 5] = [
+            (own_picture, true),
+            (&[(2, Some(8))], false),
+            (&[(1, Some(7)), (2, None), (2, Some(8))], false),
+            (&[(1, Some(7)), (2, Some(8))], false),
+            (&[(2, None)], false),
+        ];
+        for (views, counts) in stories {
+            for is_drawn in [false, true] {
+                for is_answered in [false, true] {
+                    let mut window = Window::open();
+                    window.receive([stretch(1, 1, None)]);
+                    window.screen.prepare(WIDE, &mut window.text);
+                    let annotate = button(&window, "注釈");
+                    click(&mut window, annotate);
+                    assert_eq!(window.requests(), [Request::Freeze]);
+                    hold(&mut window, annotate);
+                    for (revision, &(live, picture)) in (2..).zip(views) {
+                        window.receive([stretch(revision, live, picture)]);
+                        if is_drawn {
+                            window.screen.prepare(WIDE, &mut window.text);
+                        }
+                    }
+                    if is_answered {
+                        window.answer(&Request::Freeze, Ok(Reply::Done));
+                    }
+                    let_go(&mut window, annotate);
+                    let ends = |window: &Window| {
+                        let requests = window.requests();
+                        requests.iter().filter(|r| **r == Request::Unfreeze).count()
+                    };
+                    let story = format!("{views:?}, {is_drawn}, {is_answered}");
+                    assert_eq!(ends(&window), usize::from(counts), "{story}");
+                    if !counts {
+                        assert_eq!(window.state().mode, Mode::Annotate, "{story}");
+                        click(&mut window, annotate);
+                        assert_eq!(ends(&window), 1, "{story}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

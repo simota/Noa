@@ -4,14 +4,13 @@ use noa_gpui_core::widgets::{
     TextChanged, TextField, TextSubmitted, parse_number,
 };
 use noa_gpui_core::{
-    Event, Key, Length, Message, PointerButton, Shortcut, ShortcutPressed, Style, StylePatch,
-    UiTree, WidgetId,
+    Event, Key, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
 };
 use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
-use super::panel::{Action, Asked, Mode, Panel, UiState};
+use super::panel::{Action, Aim, Asked, Mode, Panel, UiState};
 use super::preview::take_the_input_that_waits;
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
@@ -49,101 +48,40 @@ fn has_a_page(state: &UiState) -> bool {
     is_live(state) && state.view.as_ref().is_some_and(is_there)
 }
 
-fn frozen_picture(state: &UiState) -> Option<u64> {
-    let view = state.view.as_ref()?;
-    let is_there = state.lost.is_none() && view.phase == Phase::Ready;
-    view.frozen
-        .as_ref()
-        .filter(|_| is_there)
-        .map(|frozen| frozen.id)
+fn is_frozen(state: &UiState) -> bool {
+    let is_there = |view: &SessionView| view.phase == Phase::Ready && view.frozen.is_some();
+    state.lost.is_none() && state.view.as_ref().is_some_and(is_there)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Offer {
     Annotate,
-    EndAnnotating { picture: Option<u64> },
-    Resume { picture: u64 },
+    EndAnnotating,
+    Resume,
 }
 
 impl Offer {
     fn of(state: &UiState) -> Option<Self> {
-        match (state.mode, frozen_picture(state)) {
-            (Mode::Annotate, picture) => Some(Offer::EndAnnotating { picture }),
-            (Mode::Browse, Some(picture)) => Some(Offer::Resume { picture }),
-            (Mode::Browse, None) => has_a_page(state).then_some(Offer::Annotate),
+        match state.mode {
+            Mode::Annotate => Some(Offer::EndAnnotating),
+            Mode::Browse if is_frozen(state) => Some(Offer::Resume),
+            Mode::Browse => has_a_page(state).then_some(Offer::Annotate),
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Offer::Annotate | Offer::EndAnnotating { .. } => ANNOTATE,
-            Offer::Resume { .. } => RESUME,
+            Offer::Annotate | Offer::EndAnnotating => ANNOTATE,
+            Offer::Resume => RESUME,
         }
     }
 
     fn action(self) -> Action {
         match self {
             Offer::Annotate => Action::SetMode(Mode::Annotate),
-            Offer::EndAnnotating { .. } => Action::SetMode(Mode::Browse),
-            Offer::Resume { .. } => Action::Request(Request::Unfreeze),
+            Offer::EndAnnotating => Action::SetMode(Mode::Browse),
+            Offer::Resume => Action::Request(Request::Unfreeze),
         }
-    }
-}
-
-fn is_still_offered(began: Option<Offer>, now: Option<Offer>) -> bool {
-    let has_got_its_picture = matches!(
-        (began, now),
-        (
-            Some(Offer::EndAnnotating { picture: None }),
-            Some(Offer::EndAnnotating { .. })
-        )
-    );
-    began == now || has_got_its_picture
-}
-
-#[derive(Default)]
-struct Offered {
-    newest: Option<Offer>,
-    on_show: Option<Offer>,
-    at_the_press: Option<Option<Offer>>,
-    of_this_input: Option<Option<Offer>>,
-}
-
-impl Offered {
-    fn hear(&mut self, event: &Event) {
-        self.of_this_input = match event {
-            Event::PointerDown {
-                button: PointerButton::Primary,
-                ..
-            } => {
-                self.at_the_press = Some(self.on_show);
-                None
-            }
-            Event::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            } => self.at_the_press.take(),
-            Event::KeyDown { .. } => Some(self.on_show),
-            _ => None,
-        };
-    }
-
-    fn follow(&mut self, offer: Option<Offer>) {
-        self.newest = offer;
-        if let Some(began) = &mut self.at_the_press {
-            *began = offer.filter(|_| is_still_offered(*began, offer));
-        }
-    }
-
-    fn is_drawn(&mut self) {
-        self.on_show = self.newest;
-        self.of_this_input = None;
-    }
-
-    fn taken(&self, state: &UiState) -> Option<Offer> {
-        let present = Offer::of(state);
-        let began_with = self.of_this_input.unwrap_or(present);
-        present.filter(|_| is_still_offered(began_with, present))
     }
 }
 
@@ -273,7 +211,7 @@ pub(crate) struct Toolbar {
     session: Option<Viewport>,
     shown_url: String,
     edited: bool,
-    offered: Offered,
+    offer_in_a_stretch: Aim<(Offer, Option<u64>)>,
 }
 
 impl Toolbar {
@@ -430,7 +368,10 @@ impl Toolbar {
 
     fn press(&self, source: WidgetId, state: &UiState) -> Option<Action> {
         if source == self.annotate {
-            return self.offered.taken(state).map(Offer::action);
+            return self
+                .offer_in_a_stretch
+                .hit()
+                .map(|(offer, _)| offer.action());
         }
         let request = if source == self.back {
             step(state, HistoryStep::Back)
@@ -559,7 +500,7 @@ impl Panel for Toolbar {
             session: None,
             shown_url: String::new(),
             edited: false,
-            offered: Offered::default(),
+            offer_in_a_stretch: Aim::new(),
         }
     }
 
@@ -569,7 +510,9 @@ impl Panel for Toolbar {
             button.set_label(cx, if loading { STOP } else { RELOAD });
         });
         let offer = Offer::of(state);
-        self.offered.follow(offer);
+        let live = state.view.as_ref().map(|view| view.live);
+        self.offer_in_a_stretch
+            .follow(offer.map(|offer| (offer, live)));
         for (button, enabled) in [
             (self.back, step(state, HistoryStep::Back).is_some()),
             (self.forward, step(state, HistoryStep::Forward).is_some()),
@@ -591,11 +534,11 @@ impl Panel for Toolbar {
     }
 
     fn placed(&mut self, _tree: &UiTree) {
-        self.offered.is_drawn();
+        self.offer_in_a_stretch.is_drawn();
     }
 
     fn before_input(&mut self, event: &Event, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
-        self.offered.hear(event);
+        self.offer_in_a_stretch.hear(event);
         let focused = tree.focused();
         let is_focused = |side: &&mut Side| Some(side.field) == focused;
         let Some(side) = self.both_sides().into_iter().find(is_focused) else {
@@ -785,7 +728,9 @@ mod tests {
     use std::sync::Arc;
 
     use noa_gpui_core::widgets::Container;
-    use noa_gpui_core::{Event, Key, Modifiers, access_id, access_item_id, accesskit};
+    use noa_gpui_core::{
+        Event, Key, Modifiers, PointerButton, access_id, access_item_id, accesskit,
+    };
     use noa_gpui_scene::{Point, Size};
     use web_preview::model::{Feedback, FrozenFrame};
 
@@ -1988,7 +1933,9 @@ mod tests {
         let annotated = Action::SetMode(Mode::Annotate);
         let ended = Action::SetMode(Mode::Browse);
         let (browse, annotate) = (Mode::Browse, Mode::Annotate);
-        let stories: [(Mode, bool, Views, Action); 4] = [
+        let stories: [(Mode, bool, Views, Action); 6] = [
+            (browse, false, &[hear_that_it_goes_on], annotated.clone()),
+            (annotate, false, &[hear_that_it_goes_on], ended.clone()),
             (
                 browse,
                 true,

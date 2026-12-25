@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::find::{self, OVERRIDE_VARIABLE};
-use super::guard::{self, BROWSER_INPUT, BROWSER_OUTPUT, Group, Report};
+use super::guard::{self, BROWSER_OUTPUT, Group, Report};
 use super::pipe::{Connection, PipeCdp};
 use super::{BrowserProcess, Cdp, Launched, Launcher};
 use crate::error::{Error, ErrorCode, Result};
@@ -54,29 +54,15 @@ const MAX_REASON_CHARS: usize = 300;
 pub struct ChromeLauncher {
     guard: PathBuf,
     state: PathBuf,
-    held_numbers: Vec<File>,
     previous: Option<Arc<Progress>>,
 }
 
 impl ChromeLauncher {
     pub fn new(guard: PathBuf, state: PathBuf) -> Self {
-        let mut launcher = Self {
+        Self {
             guard,
             state,
-            held_numbers: Vec::new(),
             previous: None,
-        };
-        let _ = launcher.hold_browser_numbers();
-        launcher
-    }
-
-    fn hold_browser_numbers(&mut self) -> io::Result<()> {
-        loop {
-            let file = File::open("/dev/null")?;
-            if file.as_raw_fd() > BROWSER_OUTPUT {
-                return Ok(());
-            }
-            self.held_numbers.push(file);
         }
     }
 
@@ -117,23 +103,21 @@ impl ChromeLauncher {
         let (guard_lifetime, lifetime) = io::pipe()?;
         let (reports, guard_reports) = io::pipe()?;
         let (stderr, guard_stderr) = io::pipe()?;
-        let ends = [
-            (browser_input.as_raw_fd(), BROWSER_INPUT),
-            (browser_output.as_raw_fd(), BROWSER_OUTPUT),
-        ];
+        let ends = [browser_input.as_raw_fd(), browser_output.as_raw_fd()];
         let mut command = Command::new(&self.guard);
         command
             .arg(guard::COMMAND)
             .arg(profile)
+            .args(ends.map(|end| end.to_string()))
             .arg(browser)
             .args(browser_arguments(profile))
             .stdin(guard_lifetime)
             .stdout(guard_reports)
             .stderr(guard_stderr)
             .process_group(0);
-        // SAFETY: the closure only calls dup2, which is async-signal-safe, on
+        // SAFETY: the closure only calls fcntl, which is async-signal-safe, on
         // descriptors that `browser_input` and `browser_output` keep open.
-        unsafe { command.pre_exec(move || ends.into_iter().try_for_each(duplicate)) };
+        unsafe { command.pre_exec(move || ends.into_iter().try_for_each(keep_at_exec)) };
         Ok(Started {
             guard: command.spawn()?,
             input,
@@ -159,9 +143,9 @@ fn above_browser_numbers(fd: OwnedFd) -> io::Result<OwnedFd> {
     }
 }
 
-fn duplicate((from, to): (RawFd, RawFd)) -> io::Result<()> {
-    // SAFETY: dup2 accesses no memory of this process.
-    match unsafe { libc::dup2(from, to) } {
+fn keep_at_exec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl with F_SETFD accesses no memory of this process.
+    match unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } {
         -1 => Err(io::Error::last_os_error()),
         _ => Ok(()),
     }
@@ -178,7 +162,6 @@ impl Launcher for ChromeLauncher {
                 format!("ブラウザを起動できません: {error}"),
             )
         };
-        self.hold_browser_numbers().map_err(failed)?;
         let profile = fresh_profile(&self.state, std::process::id())?;
         let started = match self.start(&browser, &profile) {
             Ok(started) => started,
@@ -484,8 +467,10 @@ impl BrowserProcess for ChromeProcess {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::paths::Lease;
@@ -593,6 +578,38 @@ mod tests {
         let error = launcher.launch(Some(&browser)).err().unwrap();
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_missing_guard_is_unavailable_while_other_threads_open_and_close_files() {
+        let base = scratch();
+        let state = base.path().join("key");
+        let browser = std::env::current_exe().unwrap();
+        let is_over = AtomicBool::new(false);
+        let outcomes: Vec<_> = thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !is_over.load(Ordering::Relaxed) {
+                        drop(File::open("/dev/null"));
+                    }
+                });
+            }
+            let outcomes = (0..1_000)
+                .map(|_| {
+                    let guard = base.path().join("missing");
+                    let launched = ChromeLauncher::new(guard, state.clone()).launch(Some(&browser));
+                    let left = names_in(&state);
+                    (launched.err().map(|error| error.code), left)
+                })
+                .collect();
+            is_over.store(true, Ordering::Relaxed);
+            outcomes
+        });
+        let wrong: Vec<_> = outcomes
+            .into_iter()
+            .filter(|outcome| *outcome != (Some(ErrorCode::Unavailable), Vec::new()))
+            .collect();
+        assert_eq!(wrong, []);
     }
 
     #[test]

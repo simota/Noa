@@ -1,11 +1,11 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,15 +70,6 @@ fn assert_gone(pids: &[i32], profile: &Path) {
     });
 }
 
-fn hold_low_numbers() {
-    static HELD: OnceLock<Vec<File>> = OnceLock::new();
-    HELD.get_or_init(|| {
-        std::iter::repeat_with(|| File::open("/dev/null").unwrap())
-            .take_while(|file| file.as_raw_fd() <= 4)
-            .collect()
-    });
-}
-
 fn above_low_numbers(fd: impl Into<OwnedFd>) -> OwnedFd {
     let fd = fd.into();
     // SAFETY: fcntl accesses no memory of this process; the assertion keeps -1 out.
@@ -136,7 +127,6 @@ impl Guarded {
 
     fn reporting_to((reports, guard_reports): (PipeReader, PipeWriter), body: &str) -> Guarded {
         let _alone = no_other_test_forks();
-        hold_low_numbers();
         let directory = tempfile::tempdir().unwrap();
         let browser = script(directory.path(), body);
         let profile = directory.path().join("profile-1");
@@ -147,22 +137,21 @@ impl Guarded {
         let (from_browser, browser_output) = io::pipe().unwrap();
         let browser_input = above_low_numbers(browser_input);
         let browser_output = above_low_numbers(browser_output);
-        let ends = [
-            (browser_input.as_raw_fd(), 3),
-            (browser_output.as_raw_fd(), 4),
-        ];
+        let ends = [browser_input.as_raw_fd(), browser_output.as_raw_fd()];
         let mut command = Command::new(CONTROL);
         command
             .arg("guard")
-            .args([&profile, &browser])
+            .arg(&profile)
+            .args(ends.map(|end| end.to_string()))
+            .arg(&browser)
             .env("NOA_SECRET", "secret")
             .stdin(guard_lifetime)
             .stdout(guard_reports);
-        // SAFETY: dup2 is async-signal-safe and the pipes stay open until the spawn returns.
+        // SAFETY: fcntl is async-signal-safe and the pipes stay open until the spawn returns.
         unsafe {
             command.pre_exec(move || {
-                for (from, to) in ends {
-                    if libc::dup2(from, to) == -1 {
+                for end in ends {
+                    if libc::fcntl(end, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());
                     }
                 }
@@ -263,6 +252,34 @@ fn the_browser_reads_fd_3_and_writes_fd_4_until_it_exits() {
     assert!(guarded.guard.wait().unwrap().success());
 }
 
+const LIST_DESCRIPTORS: &str = r#"
+found=
+for fd in {0..254}; do
+    [ -e /dev/fd/$fd ] && found="$found$fd "
+done
+echo "$found" > "$HERE/descriptors"
+"#;
+
+fn descriptors(directory: &Path) -> String {
+    fs::read_to_string(directory.join("descriptors")).unwrap()
+}
+
+#[test]
+fn the_browser_has_no_descriptor_besides_its_standard_ones_and_the_two_pipes() {
+    let mut guarded = Guarded::start(LIST_DESCRIPTORS);
+    assert!(guarded.guard.wait().unwrap().success());
+    assert_eq!(descriptors(guarded.directory.path()), "0 1 2 3 4 \n");
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut launched = launch(
+        directory.path(),
+        &format!("{LIST_DESCRIPTORS}\n{ANSWER_VERSION}"),
+    )
+    .unwrap();
+    launched.process.stop().unwrap();
+    assert_eq!(descriptors(directory.path()), "0 1 2 3 4 \n");
+}
+
 #[test]
 fn only_sigterm_ends_the_guard_early() {
     let mut guarded = Guarded::start(&format!("trap '' TERM\n{WITH_A_CHILD}\nwait"));
@@ -286,7 +303,14 @@ fn a_guard_without_its_pipes_starts_and_deletes_nothing() {
     let browser = script(directory.path(), "touch \"$HERE/started\"");
     let profile = directory.path().join("profile-1");
     private_dir(&profile).unwrap();
-    for arguments in [vec![], vec![&profile, &browser]] {
+    let (profile_name, browser) = (profile.to_str().unwrap(), browser.to_str().unwrap());
+    for arguments in [
+        vec![],
+        vec![profile_name, browser],
+        vec![profile_name, "200", "201", browser],
+        vec![profile_name, "0", "1", browser],
+        vec![profile_name, "-1", "x", browser],
+    ] {
         let _alone = no_other_test_forks();
         let output = Command::new(CONTROL)
             .arg("guard")

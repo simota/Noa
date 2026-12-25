@@ -2292,7 +2292,7 @@ fn committed_url(commit: &Value) -> String {
 }
 
 fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
-    let id = state.shots.next_id();
+    let id = state.shots.next_id()?;
     let path = state.store_shot(id, "page", &picture.png)?;
     Ok(Answer {
         reply: Reply::Shot(Shot {
@@ -2305,7 +2305,7 @@ fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
 }
 
 fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
-    let id = state.shots.next_id();
+    let id = state.shots.next_id()?;
     let path = state.store_shot(id, "frozen", &picture.png)?;
     let frame = FrozenFrame {
         id,

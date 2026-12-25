@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +35,8 @@ const IN_USE_AFTER_A_MESSAGE: Duration = Duration::from_secs(2);
 const TIME_FOR_AN_EXIT_REPORT: Duration = Duration::from_millis(500);
 const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
+const SHOTS: &str = "shots";
+const LAST_ID: &str = "last-id";
 
 enum Message {
     Request {
@@ -193,15 +196,54 @@ fn draw_marks(image: &mut Rgba, shown: &FrozenFrame, annotations: &[Annotation])
     annotate::draw(image, shown.css_width, &overlay);
 }
 
+fn recorded_id(record: &Path) -> Result<Option<u64>> {
+    let refused = |reason: String| {
+        Error::new(
+            ErrorCode::Storage,
+            format!("最後の ID を読めません: {}: {reason}", record.display()),
+        )
+    };
+    match std::fs::read(record) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .map(Some)
+            .ok_or_else(|| refused("数字ではありません".into())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refused(error.to_string())),
+    }
+}
+
 pub(super) struct Shots {
     directory: PathBuf,
+    record: PathBuf,
     last_id: u64,
 }
 
 impl Shots {
-    pub(super) fn next_id(&mut self) -> u64 {
-        self.last_id += 1;
-        self.last_id
+    fn open(state: &Path, now: u64) -> Result<Self> {
+        let directory = state.join(SHOTS);
+        paths::private_dir(&directory)?;
+        let record = state.join(LAST_ID);
+        let last_id = recorded_id(&record)?.map_or(now, |recorded| recorded.max(now));
+        Ok(Self {
+            directory,
+            record,
+            last_id,
+        })
+    }
+
+    pub(super) fn next_id(&mut self) -> Result<u64> {
+        let id = self.last_id.checked_add(1).ok_or_else(|| {
+            let full = "これ以上 ID を作れません";
+            Error::new(
+                ErrorCode::Storage,
+                format!("{full}: {}", self.record.display()),
+            )
+        })?;
+        paths::write_private(&self.record, id.to_string().as_bytes())?;
+        self.last_id = id;
+        Ok(id)
     }
 
     fn path(&self, id: u64, kind: &str) -> PathBuf {
@@ -258,7 +300,7 @@ pub(super) struct State {
 }
 
 impl State {
-    fn new(config: &Config, shots: PathBuf) -> Self {
+    fn new(config: &Config, shots: Shots) -> Self {
         Self {
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
@@ -273,10 +315,7 @@ impl State {
             frozen: None,
             feedback: Feedback::default(),
             recorder: Recorder::new(),
-            shots: Shots {
-                directory: shots,
-                last_id: now_ms(),
-            },
+            shots,
             watchers: Vec::new(),
             picture: None,
             last_frame: 0,
@@ -412,7 +451,7 @@ impl State {
     pub(super) fn annotate(&mut self, frame: u64, mark: Mark, comment: String) -> Result<Reply> {
         let shown = self.picture_to_mark(frame)?;
         let annotation = Annotation {
-            id: self.shots.next_id(),
+            id: self.shots.next_id()?,
             frame,
             mark,
             comment,
@@ -1011,14 +1050,14 @@ impl Worker {
             return reply(answer, Err(error));
         }
         let feedback = self.state.feedback.clone();
-        let shots = feedback
-            .frames
-            .iter()
-            .map(|frame| {
-                let id = self.state.shots.next_id();
-                (frame.clone(), self.state.shots.path(id, "annotated"))
-            })
-            .collect();
+        let named = feedback.frames.iter().map(|frame| {
+            let id = self.state.shots.next_id()?;
+            Ok((frame.clone(), self.state.shots.path(id, "annotated")))
+        });
+        let shots = match named.collect::<Result<_>>() {
+            Ok(shots) => shots,
+            Err(error) => return reply(answer, Err(error)),
+        };
         self.prompts
             .send(PromptOrder {
                 feedback,
@@ -1054,16 +1093,16 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
 
 impl Host {
     pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
-        Self::start_within(config, launcher, Limits::default())
+        Self::start_within(config, launcher, Limits::default(), now_ms())
     }
 
     fn start_within(
         config: Config,
         launcher: Box<dyn Launcher>,
         limits: Limits,
+        now_ms: u64,
     ) -> Result<Arc<Host>> {
-        let shots = config.state.join("shots");
-        paths::private_dir(&shots)?;
+        let shots = Shots::open(&config.state, now_ms)?;
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
@@ -1172,6 +1211,8 @@ pub(super) mod stage {
         pub file_root: Option<PathBuf>,
         pub lease: Duration,
         pub limits: Limits,
+        pub now_ms: u64,
+        pub files: TempDir,
     }
 
     impl Default for Setting {
@@ -1180,6 +1221,8 @@ pub(super) mod stage {
                 file_root: None,
                 lease: SOON,
                 limits: Limits::default(),
+                now_ms: now_ms(),
+                files: scratch(),
             }
         }
     }
@@ -1199,7 +1242,12 @@ pub(super) mod stage {
             browser: None,
             lease: SOON,
         };
-        State::new(&config, identity.into())
+        let shots = Shots {
+            directory: identity.into(),
+            record: identity.into(),
+            last_id: 0,
+        };
+        State::new(&config, shots)
     }
 
     pub fn loader_of(url: &str) -> String {
@@ -1263,7 +1311,7 @@ pub(super) mod stage {
             browser: FakeBrowser,
             setting: Setting,
         ) -> Self {
-            let files = scratch();
+            let files = setting.files;
             let config = Config {
                 identity: "/repo".into(),
                 file_root: setting.file_root,
@@ -1271,7 +1319,8 @@ pub(super) mod stage {
                 browser: None,
                 lease: setting.lease,
             };
-            let host = Host::start_within(config, launcher, setting.limits).unwrap();
+            let host = Host::start_within(config, launcher, setting.limits, setting.now_ms);
+            let host = host.unwrap();
             Self {
                 host,
                 launcher: FakeLauncher::new(),
@@ -1406,6 +1455,8 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
+
+    use tempfile::TempDir;
 
     use super::stage::*;
     use super::*;
@@ -1722,6 +1773,106 @@ mod tests {
         assert_eq!(stage.feedback().annotations.len(), MAX_ANNOTATIONS);
         stage.ask(Request::FeedbackClear).unwrap();
         assert!(stage.feedback().annotations.is_empty());
+    }
+
+    fn started_at(now_ms: u64, files: TempDir) -> Stage {
+        let stage = Stage::set(Setting {
+            now_ms,
+            files,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage
+    }
+
+    fn mark_id(stage: &Stage, frame: u64) -> u64 {
+        annotation(stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0)))).id
+    }
+
+    #[test]
+    fn the_ids_of_the_next_host_are_higher_whatever_its_clock_says() {
+        let first = started_at(1_000, scratch());
+        let frame = first.freeze().id;
+        assert_eq!(frame, 1_001);
+        let marks = [(); 3].map(|()| mark_id(&first, frame));
+        assert_eq!(marks, [1_002, 1_003, 1_004]);
+        first.ask(Request::Close).unwrap();
+        first.wait_for_end();
+
+        let next = started_at(900, first.files);
+        let frame = next.freeze().id;
+        assert_eq!(frame, 1_005);
+        assert_eq!(mark_id(&next, frame), 1_006);
+    }
+
+    #[test]
+    fn the_ids_of_a_host_that_was_killed_are_not_used_again() {
+        let files = scratch();
+        let mut killed = Shots::open(files.path(), 1_000).unwrap();
+        for id in 1_001..=1_004 {
+            assert_eq!(killed.next_id(), Ok(id));
+        }
+        drop(killed);
+        let mut next = Shots::open(files.path(), 900).unwrap();
+        assert_eq!(next.next_id(), Ok(1_005));
+        assert_eq!(next.next_id(), Ok(1_006));
+        drop(next);
+        let mut later = Shots::open(files.path(), 5_000).unwrap();
+        assert_eq!(later.next_id(), Ok(5_001));
+        drop(later);
+        std::fs::write(files.path().join(LAST_ID), u64::MAX.to_string()).unwrap();
+        let mut last = Shots::open(files.path(), 900).unwrap();
+        assert_eq!(last.next_id().unwrap_err().code, ErrorCode::Storage);
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_written_down_is_not_given_out() {
+        let stage = started_at(1_000, scratch());
+        let frame = stage.freeze().id;
+        assert_eq!(mark_id(&stage, frame), 1_002);
+        let listed = stage.feedback();
+        let record = stage.files.path().join(LAST_ID);
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let button = MarkRequest::Element(Target::Selector("#save".into()));
+        for refused in [
+            add(frame, region(1.0, 1.0, 5.0, 5.0)),
+            add(frame, button),
+            Request::Screenshot { full_page: false },
+            Request::FeedbackPrompt,
+        ] {
+            assert_eq!(code(stage.ask(refused)), ErrorCode::Storage);
+        }
+        assert_eq!(stage.feedback(), listed);
+        stage.ask(Request::Unfreeze).unwrap();
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Storage);
+        assert_eq!(stage.view().frozen, None);
+
+        std::fs::remove_dir(&record).unwrap();
+        assert_eq!(stage.freeze().id, 1_003);
+    }
+
+    #[test]
+    fn a_record_without_a_number_refuses_the_start_and_is_named() {
+        for written in [&b""[..], b"abc", b"-1", b"\xff", b"1 2"] {
+            let files = scratch();
+            let record = files.path().join(LAST_ID);
+            std::fs::write(&record, written).unwrap();
+            let config = Config {
+                identity: "/repo".into(),
+                file_root: None,
+                state: files.path().to_owned(),
+                browser: None,
+                lease: SOON,
+            };
+            let launcher = FakeLauncher::new();
+            let started = Host::start(config, Box::new(launcher.clone()));
+            let refused = started.err().unwrap();
+            assert_eq!(refused.code, ErrorCode::Storage);
+            assert!(refused.message.contains(record.to_str().unwrap()));
+            assert!(launcher.asked().is_empty());
+            assert_eq!(std::fs::read(&record).unwrap(), written);
+        }
     }
 
     #[test]

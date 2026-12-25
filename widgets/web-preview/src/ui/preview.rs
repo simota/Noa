@@ -11085,6 +11085,14 @@ mod tests {
                         assert_ne!(right_edge_of(&window, label), edge, "{name}");
                         assert_eq!(shown_in(&window, label), "900", "{name}");
                         assert_eq!(place_in_the_text(&window), (0..3, None), "{name}");
+                        window.wait(1.0);
+                        let (pos, button) = (right_edge_of(&window, label), PRIMARY);
+                        window.send(Event::PointerDown { pos, button });
+                        assert_eq!(place_in_the_text(&window), (3..3, None), "{name}");
+                        let pos = Point::new(pos.x - 50.0, pos.y);
+                        window.send(Event::PointerMove { pos });
+                        window.send(Event::PointerUp { pos, button });
+                        assert_eq!(place_in_the_text(&window), (0..3, None), "{name}");
                         text = window.text;
                     }
                 }

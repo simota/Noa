@@ -25,7 +25,7 @@ use web_preview::wire::{
 };
 
 use super::geometry::{Outlines, PageMap};
-use super::panel::{Action, Asked, Mode, Panel, UiState};
+use super::panel::{Action, Aim, Asked, Mode, Panel, UiState};
 use super::surface::Surface;
 use super::toolbar::{full_width_field, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
@@ -1288,6 +1288,7 @@ pub(crate) struct Preview {
     editor: Editor,
     card_widgets: CardWidgets,
     card: Option<Card>,
+    ways_to_an_address: [Aim<(WayOn, String)>; 2],
     surface: Surface,
     wake: Arc<dyn Fn() + Send + Sync>,
     decoder: Option<Decoder>,
@@ -1773,6 +1774,11 @@ impl Preview {
         let card = Card::of(state, self.display.picture.is_some());
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
+        let ways = card.as_ref().map_or([None, None], |card| card.ways);
+        let address = state.view.as_ref().map_or("", |view| &view.url);
+        for (aim, way) in self.ways_to_an_address.iter_mut().zip(ways) {
+            aim.follow(way.map(|(_, way)| (way, address.to_owned())));
+        }
         if self.card == card {
             return;
         }
@@ -1794,7 +1800,7 @@ impl Preview {
     }
 
     fn take_way(&self, place: usize, tree: &UiTree, state: &UiState) -> Option<Action> {
-        let (_, way) = self.card.as_ref()?.ways[place]?;
+        let (way, _) = self.ways_to_an_address[place].hit()?;
         let request = match way {
             WayOn::Reconnect => return Some(Action::Reconnect),
             WayOn::Search => {
@@ -1985,6 +1991,7 @@ impl Panel for Preview {
             editor,
             card_widgets,
             card: None,
+            ways_to_an_address: [Aim::new(), Aim::new()],
             surface: Surface::new(),
             wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
@@ -2013,6 +2020,9 @@ impl Panel for Preview {
     }
 
     fn before_input(&mut self, event: &Event, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        for aim in &mut self.ways_to_an_address {
+            aim.hear(event);
+        }
         let composes = matches!(event, Event::Composition { text, .. } if !text.is_empty());
         if composes && tree.focused() == Some(self.editor.comment) {
             self.go_on_with_another_comment();
@@ -2107,6 +2117,9 @@ impl Panel for Preview {
     }
 
     fn placed(&mut self, tree: &UiTree) {
+        for aim in &mut self.ways_to_an_address {
+            aim.is_drawn();
+        }
         let map = self.page_map(tree);
         let page = map.map(|map| map.rect());
         let is_covered = page.is_some_and(|page| is_something_in_front_of(page, tree));

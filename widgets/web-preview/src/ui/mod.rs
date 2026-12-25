@@ -3943,6 +3943,128 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_card_counts_for_the_way_on_that_it_began_on() {
+        type Change = fn(&mut SessionView);
+        let failed: Change = |view| {
+            let reason = "net::ERR_CONNECTION_REFUSED".into();
+            view.load = Load::Failed { reason };
+            view.can_go_back = true;
+        };
+        let failed_otherwise: Change = |view| {
+            let reason = "net::ERR_EMPTY_RESPONSE".into();
+            view.load = Load::Failed { reason };
+            view.can_go_back = true;
+        };
+        let failed_elsewhere: Change = |view| {
+            let reason = "net::ERR_CONNECTION_REFUSED".into();
+            view.load = Load::Failed { reason };
+            view.can_go_back = true;
+            view.url = "http://localhost:4000/".into();
+        };
+        let crashed: Change = |view| {
+            let reason = "ページがクラッシュしました".into();
+            view.phase = Phase::Crashed { reason };
+        };
+        let missing: Change = |view| {
+            let searched = vec!["/Applications".into()];
+            view.phase = Phase::NoBrowser { searched };
+        };
+        let open = |url: &str| Request::Open {
+            url: url.into(),
+            viewport: None,
+        };
+        let restart = Request::Restart { browser: None };
+        let step = HistoryStep::Back;
+        let back = Request::History { step };
+        let here = open("http://localhost:3000/");
+        let elsewhere = open("http://localhost:4000/");
+        let stories = [
+            (failed, "再試行", crashed, "再起動", false, &restart),
+            (failed, "再試行", missing, "再試行", false, &restart),
+            (
+                failed,
+                "再試行",
+                failed_elsewhere,
+                "再試行",
+                false,
+                &elsewhere,
+            ),
+            (crashed, "再起動", failed, "再試行", false, &here),
+            (missing, "再試行", crashed, "再起動", false, &restart),
+            (crashed, "再読み込み", failed, "戻る", false, &back),
+            (failed, "戻る", crashed, "再読み込み", false, &here),
+            (failed, "再試行", failed_otherwise, "再試行", true, &here),
+            (failed, "戻る", failed_otherwise, "戻る", true, &back),
+        ];
+        for (before, held, after, then, counts, expected) in stories {
+            for is_drawn in [false, true] {
+                for is_by_key in [false, true] {
+                    let mut window = Window::open();
+                    window.receive([view(1, before)]);
+                    window.screen.prepare(WIDE, &mut window.text);
+                    let on_the_card = |window: &Window, label: &str| {
+                        let pane = window.screen.page_pane;
+                        let tree = &window.screen.tree;
+                        let reads = |id| {
+                            let button = tree.get::<Button>(id);
+                            button.is_some_and(|b| b.label() == label) && !tree.is_hidden(id)
+                        };
+                        find(tree, pane, &reads).unwrap()
+                    };
+                    let way = on_the_card(&window, held);
+                    let space = Event::KeyDown {
+                        key: Key::Space,
+                        modifiers: Default::default(),
+                    };
+                    if is_by_key {
+                        window.screen.tree.set_focus(Some(way));
+                    } else {
+                        hold(&mut window, way);
+                    }
+                    window.receive([view(2, after)]);
+                    if is_drawn {
+                        window.screen.prepare(WIDE, &mut window.text);
+                    }
+                    assert_eq!(on_the_card(&window, then), way);
+                    if is_by_key {
+                        take(&mut window, space.clone());
+                    } else {
+                        let_go(&mut window, way);
+                    }
+                    let story = format!("{held} -> {then}, {is_drawn}, {is_by_key}");
+                    let counts = counts || (is_by_key && is_drawn);
+                    let sent = [expected.clone()];
+                    assert_eq!(window.requests(), sent[..usize::from(counts)], "{story}");
+                    if !counts {
+                        click(&mut window, way);
+                        assert_eq!(window.requests(), sent, "{story}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_that_began_before_a_loss_neither_opens_nor_connects() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| {
+            let reason = "net::ERR_CONNECTION_REFUSED".into();
+            view.load = Load::Failed { reason };
+        })]);
+        window.screen.prepare(WIDE, &mut window.text);
+        let again = button(&window, "再試行");
+        hold(&mut window, again);
+        let reason = "切れました".into();
+        window.receive([LinkEvent::Lost { reason }]);
+        let_go(&mut window, again);
+        assert_eq!(*window.peer.reconnects.borrow(), 0);
+        assert_eq!(button(&window, "再接続"), again);
+        click(&mut window, again);
+        assert_eq!(*window.peer.reconnects.borrow(), 1);
+        assert_eq!(window.requests(), []);
+    }
+
+    #[test]
     fn the_status_line_says_what_crashed_in_the_words_of_the_host() {
         for reason in [
             "ページがクラッシュしました",

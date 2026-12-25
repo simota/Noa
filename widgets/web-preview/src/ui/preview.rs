@@ -1370,10 +1370,6 @@ pub(super) fn take_the_input_that_waits(message: &Message, tree: &UiTree) -> Vec
     if is_of_the_area_itself {
         return Vec::new();
     }
-    flush_the_page_area(tree)
-}
-
-pub(super) fn flush_the_page_area(tree: &UiTree) -> Vec<Action> {
     let Some(area) = tree.root().and_then(|root| page_area(tree, root)) else {
         return Vec::new();
     };
@@ -2250,9 +2246,7 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
-    use noa_gpui_core::widgets::{
-        NumberInput, PopUpButton, SegmentMode, SegmentedControl, SelectionChanged,
-    };
+    use noa_gpui_core::widgets::{PopUpButton, SegmentMode, SegmentedControl, SelectionChanged};
     use noa_gpui_core::{OverlayOptions, Placement, access_id, access_item_id};
     use noa_gpui_platform::Screen;
     use web_preview::error::{Error, ErrorCode};
@@ -7650,10 +7644,10 @@ mod tests {
                     [key(Key::ArrowLeft), key(Key::Backspace), unused()],
                 ),
                 Place::new(
-                    "a number field",
+                    "a side of the size",
                     ONE_PANE,
                     on_the_width,
-                    [key(Key::ArrowLeft), key(Key::ArrowUp), unused()],
+                    [key(Key::ArrowLeft), key(Key::Backspace), unused()],
                 ),
                 Place::new(
                     "a button",
@@ -8091,12 +8085,12 @@ mod tests {
 
         fn shown_width(window: &Window) -> String {
             let width = window.find(|tree, id| tree.accessible_label(id) == Some("幅"));
-            let field = window.screen.tree.get::<NumberInput>(width);
+            let field = window.screen.tree.get::<TextField>(width);
             field.unwrap().text().to_owned()
         }
 
         #[test]
-        fn a_side_that_was_typed_is_sent_in_the_frame_in_which_its_field_is_left_and_never_later() {
+        fn leaving_a_typed_side_sends_nothing_and_a_loss_or_a_preset_ends_its_typing() {
             let address = |window: &Window| {
                 window.find(|tree, id| tree.accessible_label(id) == Some("アドレス"))
             };
@@ -8152,6 +8146,7 @@ mod tests {
                     let mut window = Window::connected(ONE_PANE, of_a_custom_size());
                     window.focus("幅");
                     window.draw();
+                    window.press_command('a');
                     window.send(Event::Text("700".into()));
                     assert!(is_on_the_width(&window));
                     let sent = window.sent_while(|window| {
@@ -8159,8 +8154,8 @@ mod tests {
                         window.draw();
                     });
                     assert!(!is_on_the_width(&window), "{way}");
-                    let (width, height) = (Some(700), None);
-                    assert_eq!(sent, [Request::Resize { width, height }], "{way}");
+                    assert_eq!(sent, [], "{way}");
+                    assert_eq!(shown_width(&window), "700", "{way}");
                     let sent = window.sent_while(|window| {
                         news(window);
                         window.send(Event::ModifiersChanged(Modifiers::on_apple()));
@@ -8179,15 +8174,21 @@ mod tests {
         }
 
         #[test]
-        fn the_frame_that_sends_a_side_already_shows_that_the_last_notice_is_over() {
+        fn leaving_a_side_keeps_the_last_notice_and_the_frame_that_applies_it_shows_none() {
             let mut window = Window::connected(ONE_PANE, of_a_custom_size());
             window.focus("幅");
             window.draw();
+            window.press_command('a');
             window.send(Event::Text("700".into()));
             window.screen.notice = "コピーしました".into();
             window.settle();
             go_to_the_address_by_technology(&mut window);
             assert_ne!(window.screen.notice, "");
+            window.screen.prepare(window.size, &mut window.text);
+            assert_eq!(window.screen.notice, "コピーしました");
+
+            let apply = access_id(window.button("適用"));
+            window.act_by_assistive_technology(accesskit::Action::Click, apply);
             window.screen.prepare(window.size, &mut window.text);
             assert_eq!(window.screen.notice, "");
             let drawn = |window: &Window| window.screen.tree.display_list().commands().to_vec();
@@ -8201,6 +8202,7 @@ mod tests {
             let mut window = Window::connected(ONE_PANE, of_a_custom_size());
             window.focus("幅");
             window.draw();
+            window.press_command('a');
             window.send(Event::Text("700".into()));
             let sent = window.sent_while(|window| {
                 go_to_the_address_by_technology(window);
@@ -8352,10 +8354,34 @@ mod tests {
                 Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
             }
 
-            fn upper_arrow(window: &Window, label: &str) -> Point {
+            fn right_edge_of(window: &Window, label: &str) -> Point {
                 let rect = window.screen.tree.window_rect(named(window, label));
                 let rect = rect.unwrap();
                 Point::new(rect.right() - 10.0, rect.y + rect.height / 4.0)
+            }
+
+            fn apply_button(window: &Window) -> WidgetId {
+                let is_it = |button: &Button| button.label() == "適用";
+                window.find(|tree, id| tree.get::<Button>(id).is_some_and(is_it))
+            }
+
+            fn can_apply(window: &Window) -> bool {
+                window.screen.tree.is_enabled(apply_button(window))
+            }
+
+            fn apply_by_technology(window: &mut Window) {
+                let apply = access_id(apply_button(window));
+                click_by_technology(window, apply);
+            }
+
+            fn apply_by_a_press(window: &mut Window) {
+                let apply = centre(window, apply_button(window));
+                press_without_a_frame(window, apply);
+            }
+
+            fn write_and_return(window: &mut Window, label: &str, length: u32) {
+                write_over(window, (label, &length.to_string()));
+                window.press_key(Key::Enter);
             }
 
             fn click_by_technology(window: &mut Window, target: accesskit::NodeId) {
@@ -8449,7 +8475,8 @@ mod tests {
                     Request::Resize { width, height } => match (width, height) {
                         (Some(width), None) => format!("w{width}"),
                         (None, Some(height)) => format!("h{height}"),
-                        both => format!("{both:?}"),
+                        (Some(width), Some(height)) => format!("w{width}h{height}"),
+                        (None, None) => "custom".into(),
                     },
                     Request::SetViewport { .. } => "preset".into(),
                     Request::Open { .. } => "open".into(),
@@ -8573,32 +8600,33 @@ mod tests {
             }
 
             const WHILE_BROWSING: &str = "
-                                         | a move             | a turn             | a button              | a width left       | a height left      | a width                  | a height                 | an arrow      | an address           | a composition
-                ⌘R                       | move reload        | turn reload        | reload ; release      | w700 reload        | h900 reload        | reload ; w700            | reload ; h900            | reload ; w392 | reload ; open        | reload
-                Return                   | move               | turn               | Enter ; release       | w700 open          | h900 open          | w700                     | h900                     | ; w392        | open ; open          | Enter
-                a text                   | move               | turn               | x ; release           | w700               | h900               |                          |                          | ; w392        | ; open               | x
-                a press on 戻る            | move back          | turn back          | release back          | w700 back          | h900 back          | w700 back                | h900 back                | back          | back ; open          | back
-                a press on the page      | move press release | turn press release | release press release | w700 press release | h900 press release | press w700 release ; Tab | press h900 release ; Tab | press release | press release ; open | press release
-                AT: 戻る                   | move back          | turn back          | back ; release        | w700 back          | h900 back          | w700 back                | h900 back                | back ; w392   | back ; open          | back
-                AT: モバイル                 | move preset        | turn preset        | preset ; release      | w700 preset        | h900 preset        | w700 preset              | h900 preset              | preset        | preset ; open        | preset
-                AT: a step of 高さ         | move h201          | turn h201          | h201 ; release        | w700 h201          | h900 h901          | h201 ; w700              | h901                     | h201 ; w392   | h201 ; open          | h201
-                AT: 注釈                   | freeze             | freeze             | freeze                | w700 freeze        | h900 freeze        | w700 freeze              | h900 freeze              | freeze        | freeze               | freeze
-                AT: パネル                  |                    |                    | release               | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
-                AT: focus                | move               | turn               | ; release             | w700               | h900               | w700                     | h900                     | ; w392        | ; open               |
-                AT: focus, 戻る            | move back          | turn back          | back ; release        | w700 back          | h900 back          | w700 back                | h900 back                | back ; w392   | back ; open          | back
-                a layout                 | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a frame                  | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a view                   | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a view: 500 × 901        | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a view: a preset         | move               | turn               | ; release             | w700               | h900               |                          |                          |               | ; open               |
-                a view: a freeze         |                    |                    |                       | w700               | h900               |                          |                          |               |                      |
-                another size and back    | move               | turn               | ; release             | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a preset and back        | move               | turn               | ; release             | w700               | h900               |                          |                          |               | ; open               |
-                a freeze and its end     |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
-                a crash and its end      |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
-                a frame at another scale |                    |                    |                       | w700               | h900               | ; w700                   | ; h900                   | ; w392        | ; open               |
-                a loss                   |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
-                the next connection      |                    |                    |                       | w700               | h900               |                          |                          |               | ; open               |
+                                         | a move             | a turn             | a button              | a width left         | a height left        | a width              | a height             | an address           | a composition
+                ⌘R                       | move reload        | turn reload        | reload ; release      | reload ; w700        | reload ; h900        | reload ; w700        | reload ; h900        | reload ; open        | reload
+                Return                   | move               | turn               | Enter ; release       | open ; w700          | open ; h900          | w700                 | h900                 | open ; open          | Enter
+                a text                   | move               | turn               | x ; release           | ; w700               | ; h900               |                      |                      | ; open               | x
+                a press on 戻る            | move back          | turn back          | release back          | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
+                a press on the page      | move press release | turn press release | release press release | press release ; w700 | press release ; h900 | press release ; w700 | press release ; h900 | press release ; open | press release
+                AT: 戻る                   | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
+                AT: モバイル                 | move preset        | turn preset        | preset ; release      | preset               | preset               | preset               | preset               | preset ; open        | preset
+                a press on 適用            | move               | turn               | release               | w700                 | h900                 | w700                 | h900                 | ; open               |
+                AT: 適用                   | move               | turn               | ; release             | w700                 | h900                 | w700                 | h900                 | ; open               |
+                AT: 注釈                   | freeze             | freeze             | freeze                | freeze               | freeze               | freeze               | freeze               | freeze               | freeze
+                AT: パネル                  |                    |                    | release               | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                AT: focus                | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                AT: focus, 戻る            | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
+                a layout                 | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a frame                  | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a view                   | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a view: 500 × 901        | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a view: a preset         | move               | turn               | ; release             |                      |                      |                      |                      | ; open               |
+                a view: a freeze         |                    |                    |                       |                      |                      |                      |                      |                      |
+                another size and back    | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a preset and back        | move               | turn               | ; release             |                      |                      |                      |                      | ; open               |
+                a freeze and its end     |                    |                    |                       |                      |                      |                      |                      | ; open               |
+                a crash and its end      |                    |                    |                       |                      |                      |                      |                      | ; open               |
+                a frame at another scale |                    |                    |                       | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
+                a loss                   |                    |                    |                       |                      |                      |                      |                      | ; open               |
+                the next connection      |                    |                    |                       |                      |                      |                      |                      | ; open               |
             ";
 
             #[test]
@@ -8630,33 +8658,29 @@ mod tests {
                     ),
                     Held {
                         leave: leave_without_a_frame,
-                        ..held("a width left", |window| write_over(window, WIDTH), nothing)
+                        ..held(
+                            "a width left",
+                            |window| write_over(window, WIDTH),
+                            apply_by_technology,
+                        )
                     },
                     Held {
                         leave: leave_without_a_frame,
                         ..held(
                             "a height left",
                             |window| write_over(window, HEIGHT),
-                            nothing,
+                            apply_by_technology,
                         )
                     },
                     held(
                         "a width",
                         |window| write_over(window, WIDTH),
-                        |window| window.press_key(Key::Tab),
+                        apply_by_technology,
                     ),
                     held(
                         "a height",
                         |window| write_over(window, HEIGHT),
-                        |window| window.press_key(Key::Tab),
-                    ),
-                    held(
-                        "an arrow",
-                        |window| window.hold(PRIMARY, upper_arrow(window, WIDTH.0)),
-                        |window| {
-                            window.wait(1.0);
-                            window.let_go(PRIMARY, FAR_FROM_THE_PAGE);
-                        },
+                        apply_by_technology,
                     ),
                     held(
                         "an address",
@@ -8696,10 +8720,8 @@ mod tests {
                     }),
                     later("AT: 戻る", go_back_by_technology),
                     later("AT: モバイル", |window| choose_by_technology(window, 0)),
-                    later("AT: a step of 高さ", |window| {
-                        let height = access_id(named(window, HEIGHT.0));
-                        window.act_by_assistive_technology(accesskit::Action::Increment, height);
-                    }),
+                    later("a press on 適用", apply_by_a_press),
+                    later("AT: 適用", apply_by_technology),
                     later("AT: 注釈", annotate_by_technology),
                     later("AT: パネル", choose_the_side_panel_by_technology),
                     later("AT: focus", go_to_the_address_by_technology),
@@ -8969,7 +8991,7 @@ mod tests {
                     }),
                 ];
                 let mut text = TextStore::new(Default::default());
-                for (edited, value) in [(WIDTH, 700), (HEIGHT, 900)] {
+                for edited in [WIDTH, HEIGHT] {
                     for (segment, viewport) in PRESETS.into_iter().enumerate() {
                         for (way, choose) in ways {
                             for is_taken in [true, false] {
@@ -8981,24 +9003,17 @@ mod tests {
                                     choose(window, segment);
                                     window.draw();
                                 });
-                                let preset = Request::SetViewport { viewport };
-                                assert_eq!(sent, [side(edited.0, value), preset], "{case}");
+                                assert_eq!(sent, [Request::SetViewport { viewport }], "{case}");
+                                assert_eq!(sides_shown(&window), [600, 800], "{case}");
+                                assert!(!can_apply(&window), "{case}");
 
                                 let newest = number_of_the_newest_request(&window);
-                                let merged = Viewport::custom(
-                                    if edited == WIDTH { value } else { 600 },
-                                    if edited == HEIGHT { value } else { 800 },
-                                );
                                 let answers = if is_taken {
-                                    let first =
-                                        news(&window, |session| session.viewport = merged.unwrap());
-                                    let second = news(&window, |session| {
-                                        session.revision += 1;
-                                        session.viewport = viewport;
-                                    });
-                                    vec![first, is_done(newest - 1), second, is_done(newest)]
+                                    let taken =
+                                        news(&window, |session| session.viewport = viewport);
+                                    vec![taken, is_done(newest)]
                                 } else {
-                                    vec![is_refused(newest - 1), is_refused(newest)]
+                                    vec![is_refused(newest)]
                                 };
                                 for answer in std::iter::once(Vec::new())
                                     .chain(answers.into_iter().map(|answer| vec![answer]))
@@ -9023,128 +9038,129 @@ mod tests {
                 }
             }
 
-            #[test]
-            fn an_arrow_that_is_still_held_steps_no_more_once_a_preset_is_chosen() {
-                for label in [WIDTH.0, HEIGHT.0] {
-                    for choose in [choose_by_technology, choose_by_keys] {
-                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                        let arrow = upper_arrow(&window, label);
-                        window.hold(PRIMARY, arrow);
-                        let sent = window.sent_while(|window| window.wait(1.0));
-                        let stepped = if label == WIDTH.0 { 602 } else { 802 };
-                        assert_eq!(sent, [side(label, stepped)]);
-                        let sent = window.sent_while(|window| {
-                            choose(window, 0);
-                            window.draw();
-                            window.wait(1.0);
-                            window.wait(1.0);
-                            window.let_go(PRIMARY, arrow);
-                            window.wait(1.0);
-                        });
-                        let viewport = Viewport::MOBILE;
-                        assert_eq!(sent, [Request::SetViewport { viewport }], "{label}");
-                    }
-                }
-            }
-
-            #[test]
-            fn a_side_left_before_a_frame_goes_before_the_step_that_the_frame_makes() {
-                let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                window.hold(PRIMARY, upper_arrow(&window, HEIGHT.0));
-                write_over(&mut window, WIDTH);
-                let sent = window.sent_while(|window| {
-                    leave_without_a_frame(window);
-                    window.wait(1.0);
-                });
-                assert_eq!(sent, [side(WIDTH.0, 700), side(HEIGHT.0, 802)]);
-            }
-
             const WAYS_TO_LEAVE_WITHOUT_A_FRAME: [(&str, Act); 2] = [
                 ("⌘L", leave_without_a_frame),
                 ("assistive technology", go_to_the_address_by_technology),
             ];
 
+            fn resized(window: &Window, width: u32, height: u32) -> LinkEvent {
+                news(window, |session| {
+                    session.viewport = Viewport::custom(width, height).unwrap();
+                })
+            }
+
+            fn answered_and_resized(
+                window: &Window,
+                id: u64,
+                width: u32,
+                height: u32,
+            ) -> Vec<LinkEvent> {
+                let mut session = window.screen.state.view.clone().unwrap();
+                let mut next = |width, height| {
+                    session.revision += 1;
+                    session.viewport = Viewport::custom(width, height).unwrap();
+                    Box::new(session.clone())
+                };
+                let result = Ok(Reply::Session(next(601, 800)));
+                vec![
+                    LinkEvent::Reply { id, result },
+                    LinkEvent::Session(next(width, height)),
+                ]
+            }
+
+            type Arrives = fn(&Window, u64) -> Vec<LinkEvent>;
+
+            const HAS_APPLIED: bool = true;
+            const UNTOUCHED: bool = false;
+            const ARRIVES_BEFORE_THE_NEXT_FRAME: [(&str, bool, Arrives); 9] = [
+                ("a title", UNTOUCHED, |window, _| {
+                    vec![news(window, |session| session.title = "題".into())]
+                }),
+                ("height", UNTOUCHED, |window, _| {
+                    vec![resized(window, 600, 500)]
+                }),
+                ("width", UNTOUCHED, |window, _| {
+                    vec![resized(window, 500, 800)]
+                }),
+                ("both", UNTOUCHED, |window, _| {
+                    vec![resized(window, 500, 500)]
+                }),
+                ("the first size", HAS_APPLIED, |window, _| {
+                    vec![resized(window, 601, 800)]
+                }),
+                ("its answer", HAS_APPLIED, |window, id| {
+                    vec![resized(window, 601, 800), is_done(id)]
+                }),
+                ("height after it", HAS_APPLIED, |window, id| {
+                    answered_and_resized(window, id, 601, 500)
+                }),
+                ("width after it", HAS_APPLIED, |window, id| {
+                    answered_and_resized(window, id, 500, 800)
+                }),
+                ("its refusal", HAS_APPLIED, |_, id| vec![is_refused(id)]),
+            ];
+
+            fn leave_a_typed_width_before(
+                text: TextStore,
+                leave: Act,
+                has_applied: bool,
+                arrives: Arrives,
+            ) -> (Window, Vec<Request>) {
+                let mut window = Window::connected_with(text, ONE_PANE, of_a_custom_size());
+                window.focus(WIDTH.0);
+                window.draw();
+                if has_applied {
+                    write_and_return(&mut window, WIDTH.0, 601);
+                }
+                let own = number_of_the_newest_request(&window);
+                write_over(&mut window, WIDTH);
+                let sent = window.sent_while(|window| {
+                    leave(window);
+                    let events = arrives(window, own);
+                    window.receive(events);
+                    window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                    window.wait(1.0);
+                });
+                (window, sent)
+            }
+
             #[test]
-            fn a_side_that_was_left_is_sent_whatever_arrives_before_the_next_frame() {
-                fn resized(window: &Window, width: u32, height: u32) -> LinkEvent {
-                    news(window, |session| {
-                        session.viewport = Viewport::custom(width, height).unwrap();
-                    })
+            fn a_side_left_before_a_frame_stays_typed_also_when_another_window_set_it() {
+                let mut text = TextStore::new(Default::default());
+                for (case, has_applied, arrives) in ARRIVES_BEFORE_THE_NEXT_FRAME {
+                    let leave = leave_without_a_frame;
+                    let (window, sent) =
+                        leave_a_typed_width_before(text, leave, has_applied, arrives);
+                    assert_eq!(in_words(&sent), "", "{case}");
+                    assert_eq!(shown_width(&window), "700", "{case}");
+                    assert!(can_apply(&window), "{case}");
+                    text = window.text;
                 }
-                fn renamed(window: &Window) -> LinkEvent {
-                    news(window, |session| session.title = "題".into())
-                }
-                fn answered_and_resized(
-                    window: &Window,
-                    id: u64,
-                    width: u32,
-                    height: u32,
-                ) -> Vec<LinkEvent> {
-                    let mut session = window.screen.state.view.clone().unwrap();
-                    let mut next = |width, height| {
-                        session.revision += 1;
-                        session.viewport = Viewport::custom(width, height).unwrap();
-                        Box::new(session.clone())
-                    };
-                    let result = Ok(Reply::Session(next(601, 800)));
-                    vec![
-                        LinkEvent::Reply { id, result },
-                        LinkEvent::Session(next(width, height)),
-                    ]
-                }
-                type Arrives = fn(&Window, u64) -> Vec<LinkEvent>;
-                const STEPPED: bool = true;
-                const UNTOUCHED: bool = false;
-                let cases: [(&str, bool, Arrives); 9] = [
-                    ("a title", UNTOUCHED, |window, _| vec![renamed(window)]),
-                    ("height", UNTOUCHED, |window, _| {
-                        vec![resized(window, 600, 500)]
-                    }),
-                    ("width", UNTOUCHED, |window, _| {
-                        vec![resized(window, 500, 800)]
-                    }),
-                    ("both", UNTOUCHED, |window, _| {
-                        vec![resized(window, 500, 500)]
-                    }),
-                    ("the step", STEPPED, |window, _| {
-                        vec![resized(window, 601, 800)]
-                    }),
-                    ("its answer", STEPPED, |window, id| {
-                        vec![resized(window, 601, 800), is_done(id)]
-                    }),
-                    ("height after it", STEPPED, |window, id| {
-                        answered_and_resized(window, id, 601, 500)
-                    }),
-                    ("width after it", STEPPED, |window, id| {
-                        answered_and_resized(window, id, 500, 800)
-                    }),
-                    ("its refusal", STEPPED, |_, id| vec![is_refused(id)]),
-                ];
+            }
+
+            #[test]
+            fn a_side_that_was_left_is_applied_whatever_arrives_before_the_next_frame() {
+                let mut text = TextStore::new(Default::default());
                 for (way, leave) in WAYS_TO_LEAVE_WITHOUT_A_FRAME {
-                    for (case, has_stepped, arrives) in cases {
-                        let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                        window.focus(WIDTH.0);
-                        window.draw();
-                        if has_stepped {
-                            window.press_key(Key::ArrowUp);
-                        }
-                        let own = number_of_the_newest_request(&window);
-                        write_over(&mut window, WIDTH);
+                    for (case, has_applied, arrives) in ARRIVES_BEFORE_THE_NEXT_FRAME {
+                        let (mut window, sent) =
+                            leave_a_typed_width_before(text, leave, has_applied, arrives);
+                        assert_eq!(in_words(&sent), "", "{way}, {case}");
+                        assert_eq!(shown_width(&window), "700", "{way}, {case}");
                         let sent = window.sent_while(|window| {
-                            leave(window);
-                            let events = arrives(window, own);
-                            window.receive(events);
-                            window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                            apply_by_a_press(window);
+                            apply_by_a_press(window);
                             window.wait(1.0);
                         });
                         assert_eq!(in_words(&sent), "w700", "{way}, {case}");
                         assert_eq!(shown_width(&window), "700", "{way}, {case}");
+                        text = window.text;
                     }
                 }
             }
 
             #[test]
-            fn a_side_typed_after_another_window_set_it_is_sent_when_it_is_left() {
+            fn a_side_typed_after_another_window_set_it_is_applied_as_it_was_typed() {
                 let mut window = Window::connected(ONE_PANE, of_a_custom_size());
                 window.focus(WIDTH.0);
                 window.draw();
@@ -9156,6 +9172,8 @@ mod tests {
                     leave_without_a_frame(window);
                     hear(window, |session| session.title = "題".into());
                 });
+                assert_eq!(sent, []);
+                let sent = window.sent_while(apply_by_a_press);
                 assert_eq!(sent, [side(WIDTH.0, 700)]);
             }
 
@@ -9178,10 +9196,7 @@ mod tests {
             }
 
             fn sides_shown(window: &Window) -> [u32; 2] {
-                [WIDTH.0, HEIGHT.0].map(|label| {
-                    let field = window.screen.tree.get::<NumberInput>(named(window, label));
-                    field.unwrap().text().parse().unwrap()
-                })
+                [WIDTH.0, HEIGHT.0].map(|label| shown_in(window, label).parse().unwrap())
             }
 
             fn events_of(window: &Window, label: &str, heard: &[Heard]) -> Vec<LinkEvent> {
@@ -9222,95 +9237,158 @@ mod tests {
                 if label == WIDTH.0 { HEIGHT.0 } else { WIDTH.0 }
             }
 
-            #[test]
-            fn a_side_that_was_left_is_sent_once_and_stays_whatever_is_heard_after_it() {
+            struct Case {
+                sizes_of_the_typed_side: u32,
+                while_typed: &'static [Heard],
+                applies_the_other_side: bool,
+                once_left: &'static [Heard],
+            }
+
+            impl Case {
+                const fn new(
+                    sizes_of_the_typed_side: u32,
+                    applies_the_other_side: bool,
+                    once_left: &'static [Heard],
+                ) -> Self {
+                    Self {
+                        sizes_of_the_typed_side,
+                        while_typed: &[],
+                        applies_the_other_side,
+                        once_left,
+                    }
+                }
+
+                fn ends_the_typing(&self) -> bool {
+                    let ends = [Heard::Preset, Heard::Freeze];
+                    self.once_left.iter().any(|heard| ends.contains(heard))
+                }
+
+                fn after_a_side_is_left(
+                    &self,
+                    text: TextStore,
+                    (label, typed): (&str, &str),
+                    leave: Act,
+                    in_one_poll: bool,
+                ) -> (Window, Vec<Request>) {
+                    let mut window = Window::connected_with(text, ONE_PANE, of_a_custom_size());
+                    let base = if label == WIDTH.0 { 600 } else { 800 };
+                    for further in 1..=self.sizes_of_the_typed_side {
+                        write_and_return(&mut window, label, base + further);
+                    }
+                    if self.applies_the_other_side {
+                        let further = stepped_beside(label);
+                        write_and_return(&mut window, the_other(label), further);
+                    }
+                    write_over(&mut window, (label, typed));
+                    let heard = events_of(&window, label, self.while_typed);
+                    window.receive(heard);
+                    let sent = window.sent_while(|window| {
+                        leave(window);
+                        let heard = events_of(window, label, self.once_left);
+                        if in_one_poll {
+                            window.receive(heard);
+                        } else {
+                            for event in heard {
+                                window.receive_without_a_frame(vec![event]);
+                            }
+                            window.draw();
+                        }
+                        window.send(Event::ModifiersChanged(Modifiers::on_apple()));
+                        window.press_key(Key::F5);
+                        window.resize_to(TWO_PANES);
+                        window.wait(1.0);
+                    });
+                    (window, sent)
+                }
+            }
+
+            const HEARD_ONCE_A_SIDE_IS_LEFT: [Case; 23] = {
                 use Heard::{Answer, Freeze, Preset, Size, Title};
 
-                struct Case {
-                    steps_of_the_typed_side: u32,
-                    while_typed: &'static [Heard],
-                    steps_the_other_side: bool,
-                    once_left: &'static [Heard],
-                }
-                let case = |steps_of_the_typed_side, steps_the_other_side, once_left| Case {
-                    steps_of_the_typed_side,
-                    while_typed: &[],
-                    steps_the_other_side,
-                    once_left,
-                };
-                let cases = [
-                    case(0, false, &[Size(1, 0), Size(0, 0)]),
-                    case(0, false, &[Size(1, 0), Size(2, 0)]),
-                    case(0, false, &[Size(1, 0), Size(0, 0), Title]),
-                    case(0, false, &[Size(0, 1), Size(0, 0)]),
-                    case(0, false, &[Preset, Size(0, 0)]),
-                    case(0, false, &[Freeze, Size(0, 0)]),
-                    case(0, true, &[Size(5, 0)]),
-                    case(0, true, &[Answer(1, 0, 1)]),
-                    case(0, true, &[Answer(1, 5, 1)]),
-                    case(0, true, &[Answer(1, 0, 1), Size(5, 1)]),
-                    case(0, true, &[Answer(1, 0, 1), Size(0, 9)]),
+                [
+                    Case::new(0, false, &[Size(1, 0), Size(0, 0)]),
+                    Case::new(0, false, &[Size(1, 0), Size(2, 0)]),
+                    Case::new(0, false, &[Size(1, 0), Size(0, 0), Title]),
+                    Case::new(0, false, &[Size(0, 1), Size(0, 0)]),
+                    Case::new(0, false, &[Preset, Size(0, 0)]),
+                    Case::new(0, false, &[Freeze, Size(0, 0)]),
+                    Case::new(0, true, &[Size(5, 0)]),
+                    Case::new(0, true, &[Answer(1, 0, 1)]),
+                    Case::new(0, true, &[Answer(1, 5, 1)]),
+                    Case::new(0, true, &[Answer(1, 0, 1), Size(5, 1)]),
+                    Case::new(0, true, &[Answer(1, 0, 1), Size(0, 9)]),
                     Case {
                         while_typed: &[Size(300, 0)],
-                        ..case(0, true, &[Answer(1, 300, 1), Size(0, 1)])
+                        ..Case::new(0, true, &[Answer(1, 300, 1), Size(0, 1)])
                     },
                     Case {
                         while_typed: &[Size(300, 0)],
-                        ..case(0, true, &[Answer(1, 0, 1)])
+                        ..Case::new(0, true, &[Answer(1, 0, 1)])
                     },
-                    case(1, false, &[Answer(1, 1, 0)]),
-                    case(1, false, &[Answer(1, 0, 0)]),
-                    case(1, false, &[Answer(1, 1, 0), Size(0, 0)]),
-                    case(1, false, &[Size(5, 0), Answer(1, 1, 0)]),
-                    case(1, false, &[Size(5, 0), Answer(1, 5, 0)]),
-                    case(1, false, &[Size(5, 0)]),
-                    case(2, false, &[Answer(1, 1, 0), Answer(2, 2, 0)]),
-                    case(2, false, &[Answer(1, 1, 0), Answer(2, 1, 0)]),
-                    case(1, true, &[Answer(1, 1, 0), Answer(2, 1, 1)]),
-                    case(1, true, &[Answer(1, 1, 0), Size(5, 0)]),
-                ];
+                    Case::new(1, false, &[Answer(1, 1, 0)]),
+                    Case::new(1, false, &[Answer(1, 0, 0)]),
+                    Case::new(1, false, &[Answer(1, 1, 0), Size(0, 0)]),
+                    Case::new(1, false, &[Size(5, 0), Answer(1, 1, 0)]),
+                    Case::new(1, false, &[Size(5, 0), Answer(1, 5, 0)]),
+                    Case::new(1, false, &[Size(5, 0)]),
+                    Case::new(2, false, &[Answer(1, 1, 0), Answer(2, 2, 0)]),
+                    Case::new(2, false, &[Answer(1, 1, 0), Answer(2, 1, 0)]),
+                    Case::new(1, true, &[Answer(1, 1, 0), Answer(2, 1, 1)]),
+                    Case::new(1, true, &[Answer(1, 1, 0), Size(5, 0)]),
+                ]
+            };
+
+            #[test]
+            fn a_side_left_before_a_frame_stays_typed_until_a_preset_or_a_freeze_whatever_is_heard()
+            {
                 let mut text = TextStore::new(Default::default());
                 for (label, typed) in [WIDTH, HEIGHT] {
-                    for (at, case) in cases.iter().enumerate() {
+                    for (at, case) in HEARD_ONCE_A_SIDE_IS_LEFT.iter().enumerate() {
+                        for in_one_poll in [true, false] {
+                            let name = format!("{label}, {at}, {:?}", case.once_left);
+                            let leave = leave_without_a_frame;
+                            let (window, sent) =
+                                case.after_a_side_is_left(text, (label, typed), leave, in_one_poll);
+                            assert_eq!(sent, [], "{name}");
+                            let is_ended = case.ends_the_typing();
+                            let session = window.screen.state.view.as_ref().unwrap().viewport;
+                            let shown = if is_ended {
+                                side_of(session, label).to_string()
+                            } else {
+                                typed.into()
+                            };
+                            assert_eq!(shown_in(&window, label), shown, "{name}");
+                            assert_eq!(can_apply(&window), !is_ended, "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn a_side_that_was_left_is_applied_once_and_stays_whatever_was_heard_before_it() {
+                let mut text = TextStore::new(Default::default());
+                for (label, typed) in [WIDTH, HEIGHT] {
+                    for (at, case) in HEARD_ONCE_A_SIDE_IS_LEFT.iter().enumerate() {
                         for ((way, leave), in_one_poll) in WAYS_TO_LEAVE_WITHOUT_A_FRAME
                             .into_iter()
                             .flat_map(|way| [(way, true), (way, false)])
                         {
                             let name = format!("{label} by {way}, {at}, {:?}", case.once_left);
-                            let session = of_a_custom_size();
-                            let mut window = Window::connected_with(text, ONE_PANE, session);
-                            window.focus(label);
-                            window.draw();
-                            for _ in 0..case.steps_of_the_typed_side {
-                                window.press_key(Key::ArrowUp);
-                            }
-                            write_over(&mut window, (label, typed));
-                            let heard = events_of(&window, label, case.while_typed);
-                            window.receive(heard);
-                            if case.steps_the_other_side {
-                                let other = access_id(named(&window, the_other(label)));
-                                window.act_by_assistive_technology(
-                                    accesskit::Action::Increment,
-                                    other,
-                                );
-                            }
+                            let (mut window, sent) =
+                                case.after_a_side_is_left(text, (label, typed), leave, in_one_poll);
+                            assert_eq!(sent, [], "{name}");
                             let written: u32 = typed.parse().unwrap();
                             let sent = window.sent_while(|window| {
-                                leave(window);
-                                let heard = events_of(window, label, case.once_left);
-                                if in_one_poll {
-                                    window.receive(heard);
-                                } else {
-                                    for event in heard {
-                                        window.receive_without_a_frame(vec![event]);
-                                    }
-                                    window.draw();
-                                }
-                                window.send(Event::ModifiersChanged(Modifiers::on_apple()));
-                                window.press_key(Key::F5);
-                                window.resize_to(TWO_PANES);
+                                apply_by_technology(window);
+                                apply_by_technology(window);
                                 window.wait(1.0);
                             });
+                            if case.ends_the_typing() {
+                                assert_eq!(sent, [], "{name}");
+                                text = window.text;
+                                continue;
+                            }
                             assert_eq!(sent, [side(label, written)], "{name}");
 
                             let newest = number_of_the_newest_request(&window);
@@ -9329,6 +9407,14 @@ mod tests {
                 }
             }
 
+            fn side_of(viewport: Viewport, label: &str) -> u32 {
+                if label == WIDTH.0 {
+                    viewport.width
+                } else {
+                    viewport.height
+                }
+            }
+
             fn with_the_side(viewport: Viewport, label: &str, length: u32) -> Viewport {
                 let (width, height) = if label == WIDTH.0 {
                     (length, viewport.height)
@@ -9338,10 +9424,10 @@ mod tests {
                 Viewport::custom(width, height).unwrap()
             }
 
-            fn step_both_sides_up_from(window: &mut Window, label: &str) {
+            fn apply_both_sides_one_further_from(window: &mut Window, label: &str) {
                 for label in [label, the_other(label)] {
-                    let arrow = upper_arrow(window, label);
-                    window.click(arrow);
+                    let further = untouched_beside(the_other(label)) + 1;
+                    write_and_return(window, label, further);
                 }
             }
 
@@ -9359,7 +9445,7 @@ mod tests {
                     for refused in [WhileTyped, OnceLeft, AfterTheFrame] {
                         let name = format!("{label}, {refused:?}");
                         let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                        step_both_sides_up_from(&mut window, label);
+                        apply_both_sides_one_further_from(&mut window, label);
                         assert_eq!(number_of_the_newest_request(&window), 2);
                         write_over(&mut window, (label, typed));
                         let sent = window.sent_while(|window| {
@@ -9376,12 +9462,15 @@ mod tests {
                             }
                             window.wait(1.0);
                         });
+                        assert_eq!(sent, [], "{name}");
+                        assert_eq!(shown_in(&window, label), typed, "{name}");
                         let written: u32 = typed.parse().unwrap();
+                        let sent = window.sent_while(apply_by_a_press);
                         assert_eq!(sent, [side(label, written)], "{name}");
 
-                        let both_stepped = Viewport::custom(601, 801).unwrap();
-                        let merged = with_the_side(both_stepped, label, written);
-                        for (id, viewport) in [(2, both_stepped), (3, merged)] {
+                        let both_further = Viewport::custom(601, 801).unwrap();
+                        let merged = with_the_side(both_further, label, written);
+                        for (id, viewport) in [(2, both_further), (3, merged)] {
                             let sent = window.sent_while(|window| {
                                 window.receive(vec![accepted(window, id, viewport)]);
                                 window.wait(1.0);
@@ -9410,13 +9499,14 @@ mod tests {
             }
 
             #[test]
-            fn a_side_is_asked_for_as_soon_as_the_event_that_leaves_it_returns() {
+            fn only_return_asks_for_a_side_as_soon_as_its_event_returns_and_leaving_never_does() {
+                const RETURN: &str = "Return";
                 let ways: [(&str, Act); 5] = [
                     ("Tab", |window| {
                         window.take_without_a_frame(&key(Key::Tab));
                     }),
                     ("⌘L", leave_without_a_frame),
-                    ("Return", |window| {
+                    (RETURN, |window| {
                         window.take_without_a_frame(&key(Key::Enter));
                     }),
                     ("a press elsewhere", |window| {
@@ -9430,49 +9520,59 @@ mod tests {
                     ),
                 ];
                 type Arrives = fn(&Window, &str) -> LinkEvent;
-                let news_after_it: [(&str, Arrives); 9] = [
-                    ("a view with that side", |window, label| {
+                const ENDS_THE_TYPING: bool = true;
+                const LEAVES_IT: bool = false;
+                let news_after_it: [(&str, bool, Arrives); 9] = [
+                    ("a view with that side", LEAVES_IT, |window, label| {
                         news(window, |session| {
                             session.viewport = with_the_side(session.viewport, label, 500);
                         })
                     }),
-                    ("a view with the other side", |window, label| {
+                    ("a view with the other side", LEAVES_IT, |window, label| {
                         news(window, |session| {
                             session.viewport =
                                 with_the_side(session.viewport, the_other(label), 500);
                         })
                     }),
-                    ("a view with a preset", |window, _| {
+                    ("a view with a preset", ENDS_THE_TYPING, |window, _| {
                         news(window, |session| session.viewport = Viewport::TABLET)
                     }),
-                    ("a view with a freeze", |window, _| {
+                    ("a view with a freeze", ENDS_THE_TYPING, |window, _| {
                         news(window, |session| session.frozen = Some(frozen(1)))
                     }),
-                    ("the older answer", |window, _| {
+                    ("the older answer", LEAVES_IT, |window, _| {
                         accepted(window, 1, Viewport::custom(601, 800).unwrap())
                     }),
-                    ("the older refusal", |_, _| is_refused(1)),
-                    ("the newer answer", |window, _| {
+                    ("the older refusal", LEAVES_IT, |_, _| is_refused(1)),
+                    ("the newer answer", LEAVES_IT, |window, _| {
                         accepted(window, 2, Viewport::custom(601, 801).unwrap())
                     }),
-                    ("the newer refusal", |_, _| is_refused(2)),
-                    ("the answer after another window", |window, label| {
-                        let stepped = Viewport::custom(601, 801).unwrap();
-                        accepted(window, 2, with_the_side(stepped, label, 500))
-                    }),
+                    ("the newer refusal", LEAVES_IT, |_, _| is_refused(2)),
+                    (
+                        "the answer after another window",
+                        LEAVES_IT,
+                        |window, label| {
+                            let further = Viewport::custom(601, 801).unwrap();
+                            accepted(window, 2, with_the_side(further, label, 500))
+                        },
+                    ),
                 ];
                 let mut text = TextStore::new(Default::default());
                 for (label, typed) in [WIDTH, HEIGHT] {
                     for (way, leave) in ways {
-                        for (heard, arrives) in news_after_it {
+                        for (heard, ends_the_typing, arrives) in news_after_it {
                             let name = format!("{label} by {way}, then {heard}");
                             let session = of_a_custom_size();
                             let mut window = Window::connected_with(text, ONE_PANE, session);
-                            step_both_sides_up_from(&mut window, label);
+                            apply_both_sides_one_further_from(&mut window, label);
                             write_over(&mut window, (label, typed));
-                            let sent = window.sent_while(leave);
                             let written: u32 = typed.parse().unwrap();
-                            assert_eq!(sent, [side(label, written)], "{name}");
+                            let asked = [side(label, written)];
+                            let (at_once, never) = (&asked[..], &asked[..0]);
+                            let sent = window.sent_while(leave);
+                            let expected = if way == RETURN { at_once } else { never };
+                            assert_eq!(sent, expected, "{name}");
+                            assert_eq!(shown_in(&window, label), typed, "{name}");
 
                             let sent = window.sent_while(|window| {
                                 let event = arrives(window, label);
@@ -9481,11 +9581,24 @@ mod tests {
                                 window.wait(1.0);
                             });
                             assert_eq!(sent, [], "{name}");
-                            let both_stepped = Viewport::custom(601, 801).unwrap();
-                            let merged = with_the_side(both_stepped, label, written);
                             let sent = window.sent_while(|window| {
                                 let ended = news(window, |session| session.frozen = None);
                                 window.receive(vec![ended]);
+                                apply_by_technology(window);
+                            });
+                            let is_still_typed = way != RETURN && !ends_the_typing;
+                            let expected = if is_still_typed { at_once } else { never };
+                            assert_eq!(sent, expected, "{name}");
+                            if way != RETURN && ends_the_typing {
+                                let session = window.screen.state.view.as_ref().unwrap();
+                                let sides = [session.viewport.width, session.viewport.height];
+                                assert_eq!(sides_shown(&window), sides, "{name}");
+                                text = window.text;
+                                continue;
+                            }
+                            let both_further = Viewport::custom(601, 801).unwrap();
+                            let merged = with_the_side(both_further, label, written);
+                            let sent = window.sent_while(|window| {
                                 window.receive(vec![accepted(window, 3, merged)]);
                                 window.wait(1.0);
                             });
@@ -9516,7 +9629,7 @@ mod tests {
                 for label in [WIDTH.0, HEIGHT.0] {
                     for (begin, end) in [(select_and_type, go_on), (compose, commit)] {
                         let mut window = Window::connected(ONE_PANE, of_a_custom_size());
-                        step_both_sides_up_from(&mut window, the_other(label));
+                        apply_both_sides_one_further_from(&mut window, the_other(label));
                         begin(&mut window);
                         let sent = window.sent_while(|window| {
                             window.receive(vec![is_refused(1)]);
@@ -9526,13 +9639,15 @@ mod tests {
                             end(window);
                             leave_without_a_frame(window);
                         });
+                        assert_eq!(sent, []);
+                        let sent = window.sent_while(apply_by_a_press);
                         assert_eq!(sent, [side(label, 700)]);
                     }
                 }
             }
 
             fn shown_in(window: &Window, label: &str) -> String {
-                let field = window.screen.tree.get::<NumberInput>(named(window, label));
+                let field = window.screen.tree.get::<TextField>(named(window, label));
                 field.unwrap().text().to_owned()
             }
 
@@ -9559,18 +9674,26 @@ mod tests {
                 window.send(Event::KeyDown { key, modifiers });
             }
 
-            fn stepped_up_from(text: TextStore, label: &str, length: u32) -> Window {
+            fn applied_one_further_from(text: TextStore, label: &str, length: u32) -> Window {
                 let mut session = of_a_custom_size();
                 session.viewport = with_the_side(session.viewport, label, length);
                 let mut window = Window::connected_with(text, ONE_PANE, session);
-                let arrow = upper_arrow(&window, label);
-                let sent = window.sent_while(|window| window.click(arrow));
+                let sent = window.sent_while(|window| write_and_return(window, label, length + 1));
                 assert_eq!(sent, [side(label, length + 1)]);
                 window
             }
 
+            fn longest(label: &str) -> u32 {
+                if label == WIDTH.0 { 3840 } else { 2160 }
+            }
+
+            fn length_of(label: &str, text: &str) -> Option<u32> {
+                let written = text.parse::<f64>().ok()?;
+                Some(written.clamp(200.0, longest(label).into()) as u32)
+            }
+
             #[test]
-            fn a_side_is_sent_as_it_was_written_wherever_the_refusal_of_its_step_falls() {
+            fn a_side_is_applied_as_it_was_written_wherever_the_refusal_of_the_last_size_falls() {
                 let mut text = TextStore::new(Default::default());
                 for label in [WIDTH.0, HEIGHT.0] {
                     for (length, written) in [
@@ -9587,29 +9710,40 @@ mod tests {
                                     "{label} {length}, {written} refused after {before}, \
                                      {is_selected_again}"
                                 );
-                                let mut window = stepped_up_from(text, label, length);
+                                let mut window = applied_one_further_from(text, label, length);
                                 if is_selected_again {
                                     window.press_command('a');
                                 }
                                 let (earlier, later) = written.split_at(before);
                                 write_by_key(&mut window, earlier);
                                 window.receive(vec![is_refused(1)]);
-                                let kept = if earlier.is_empty() {
+                                let there_before = match (is_selected_again, before) {
+                                    (true, _) => String::new(),
+                                    (false, 0) => length.to_string(),
+                                    (false, _) => (length + 1).to_string(),
+                                };
+                                let kept = if before == 0 {
                                     length.to_string()
                                 } else {
-                                    earlier.to_owned()
+                                    format!("{there_before}{earlier}")
                                 };
                                 assert_eq!(shown_in(&window, label), kept, "{name}");
                                 write_by_key(&mut window, later);
-                                assert_eq!(shown_in(&window, label), written, "{name}");
+                                let whole = format!("{there_before}{written}");
+                                assert_eq!(shown_in(&window, label), whole, "{name}");
 
                                 let sent = window.sent_while(leave_without_a_frame);
-                                let written: u32 = written.parse().unwrap();
-                                let expected = (written != length).then(|| side(label, written));
-                                assert_eq!(sent, Vec::from_iter(expected), "{name}");
-                                let sent = window.sent_while(|window| window.wait(1.0));
                                 assert_eq!(sent, [], "{name}");
-                                assert_eq!(shown_in(&window, label), written.to_string(), "{name}");
+                                assert_eq!(shown_in(&window, label), whole, "{name}");
+                                let sent = window.sent_while(apply_by_a_press);
+                                let asked = length_of(label, &whole).unwrap();
+                                assert_eq!(sent, [side(label, asked)], "{name}");
+                                let sent = window.sent_while(|window| {
+                                    apply_by_a_press(window);
+                                    window.wait(1.0);
+                                });
+                                assert_eq!(sent, [], "{name}");
+                                assert_eq!(shown_in(&window, label), asked.to_string(), "{name}");
                                 text = window.text;
                             }
                         }
@@ -9624,7 +9758,7 @@ mod tests {
             }
 
             #[test]
-            fn the_place_in_a_side_stays_when_its_step_is_refused() {
+            fn the_place_in_a_side_stays_when_the_last_size_is_refused() {
                 let cases: [(&str, Act, Act, &str, Option<u32>); 12] = [
                     (
                         "between two digits",
@@ -9652,38 +9786,38 @@ mod tests {
                         Some(250),
                     ),
                     (
-                        "at the end of the step",
+                        "at the end of the size",
                         |window| window.press_key(Key::ArrowRight),
                         |window| {
                             window.press_key(Key::Backspace);
                             write_by_key(window, "5");
                         },
-                        "610",
-                        Some(615),
+                        "609",
+                        Some(605),
                     ),
                     (
-                        "at the end of the step and left",
+                        "at the end of the size and left",
                         |window| window.press_key(Key::ArrowRight),
                         |_| {},
-                        "610",
+                        "609",
                         None,
                     ),
                     (
-                        "in a composition over the step",
+                        "in a composition over the size",
                         |window| compose(window, "６"),
                         |window| {
                             compose(window, "６１");
                             window.send(Event::Text("610".into()));
                         },
-                        "609",
+                        "610",
                         Some(610),
                     ),
                     (
-                        "in a composition over the step that is given up",
+                        "in a composition over the size that is given up",
                         |window| compose(window, "６"),
                         |window| compose(window, ""),
-                        "609",
-                        None,
+                        "610",
+                        Some(610),
                     ),
                     (
                         "in a composition behind what is typed",
@@ -9730,18 +9864,19 @@ mod tests {
                         None,
                     ),
                     (
-                        "in what is typed before the next step",
+                        "in what is typed before an arrow key",
                         |window| write_by_key(window, "608"),
                         |window| window.press_key(Key::ArrowUp),
                         "608",
-                        None,
+                        Some(608),
                     ),
                 ];
                 let mut text = TextStore::new(Default::default());
                 for label in [WIDTH.0, HEIGHT.0] {
                     for (name, before, after, kept, expected) in cases {
                         let name = format!("{label}, {name}");
-                        let mut window = stepped_up_from(text, label, 609);
+                        let mut window = applied_one_further_from(text, label, 609);
+                        window.press_command('a');
                         let sent = window.sent_while(|window| {
                             before(window);
                             let place = place_in_the_text(window);
@@ -9750,6 +9885,11 @@ mod tests {
                             assert_eq!(place_in_the_text(window), place, "{name}");
                             after(window);
                             leave_without_a_frame(window);
+                            window.wait(1.0);
+                        });
+                        assert_eq!(sent, [], "{name}");
+                        let sent = window.sent_while(|window| {
+                            apply_by_a_press(window);
                             window.wait(1.0);
                         });
                         let sent_side = expected.map(|length| side(label, length));
@@ -9781,11 +9921,12 @@ mod tests {
             }
 
             #[test]
-            fn a_typed_side_that_was_stepped_is_not_sent_again_when_it_is_left() {
+            fn a_side_that_was_applied_is_not_sent_again_when_it_is_left() {
                 for label in [WIDTH.0, HEIGHT.0] {
                     let mut window = typed_over(label, "700");
-                    for (id, by, length) in [(1, Key::ArrowUp, 701), (2, Key::ArrowDown, 700)] {
-                        let sent = window.sent_while(|window| window.press_key(by));
+                    for (id, length) in [(1, 701), (2, 700)] {
+                        let sent =
+                            window.sent_while(|window| write_and_return(window, label, length));
                         assert_eq!(sent, [side(label, length)]);
                         let viewport = with_a_custom_side(label, length);
                         window.receive(vec![accepted(&window, id, viewport)]);
@@ -9793,25 +9934,106 @@ mod tests {
                     hear_of_that_side(&mut window, label, 900);
                     let sent = window.sent_while(|window| {
                         leave_without_a_frame(window);
+                        apply_by_a_press(window);
                         window.wait(1.0);
                     });
                     assert_eq!(sent, [], "{label}");
                     assert_eq!(shown_in(&window, label), "900");
 
                     let mut window = typed_over(label, "700");
-                    window.press_key(Key::ArrowUp);
-                    window.press_key(Key::ArrowDown);
-                    let up = accepted(&window, 1, with_a_custom_side(label, 701));
-                    window.receive(vec![up]);
+                    write_and_return(&mut window, label, 701);
+                    write_and_return(&mut window, label, 700);
+                    let first = accepted(&window, 1, with_a_custom_side(label, 701));
+                    window.receive(vec![first]);
                     window.receive(vec![is_refused(2)]);
                     assert_eq!(shown_in(&window, label), "701");
-                    let sent = window.sent_while(leave_without_a_frame);
+                    let sent = window.sent_while(|window| {
+                        leave_without_a_frame(window);
+                        apply_by_a_press(window);
+                    });
                     assert_eq!(sent, [], "{label}");
                 }
             }
 
             #[test]
-            fn a_selection_grows_the_same_way_wherever_the_refusal_of_a_step_falls() {
+            fn a_side_typed_as_it_was_at_a_limit_is_sent_by_no_key_and_by_no_way_out() {
+                for (label, limit, further, before) in [
+                    (WIDTH.0, 200, Key::ArrowDown, 201),
+                    (HEIGHT.0, 200, Key::ArrowDown, 201),
+                    (WIDTH.0, 3840, Key::ArrowUp, 3839),
+                    (HEIGHT.0, 2160, Key::ArrowUp, 2159),
+                ] {
+                    for is_refused_before in [false, true] {
+                        let name = format!("{label} {limit}, {is_refused_before}");
+                        let shown = limit.to_string();
+                        let mut session = of_a_custom_size();
+                        let earlier = if is_refused_before { before } else { limit };
+                        session.viewport = with_the_side(session.viewport, label, earlier);
+                        let mut window = Window::connected(ONE_PANE, session);
+                        if is_refused_before {
+                            write_and_return(&mut window, label, limit);
+                        }
+                        let sent = window.sent_while(|window| {
+                            window.click(centre(window, named(window, label)));
+                            window.press_command('a');
+                            write_by_key(window, &shown);
+                            window.press_key(further);
+                            if is_refused_before {
+                                window.receive(vec![is_refused(1)]);
+                            }
+                            hear_of_that_side(window, label, 900);
+                            leave_without_a_frame(window);
+                            window.wait(1.0);
+                        });
+                        assert_eq!(sent, [], "{name}");
+                        assert_eq!(shown_in(&window, label), shown, "{name}");
+                        let session = window.screen.state.view.as_ref().unwrap().viewport;
+                        assert_eq!(side_of(session, label), 900, "{name}");
+
+                        let sent = window.sent_while(|window| {
+                            window.click(centre(window, named(window, label)));
+                            window.press_key(Key::Escape);
+                            apply_by_a_press(window);
+                        });
+                        assert_eq!(sent, [], "{name}");
+                        assert_eq!(shown_in(&window, label), "900", "{name}");
+                    }
+                }
+            }
+
+            #[test]
+            fn a_refusal_changes_nothing_in_a_side_that_was_emptied_or_written_as_it_was() {
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for (written, asked) in [("", None), ("600", Some(600)), ("601", Some(601))] {
+                        let text = TextStore::new(Default::default());
+                        let mut window = applied_one_further_from(text, label, 600);
+                        window.press_command('a');
+                        window.press_key(Key::Backspace);
+                        write_by_key(&mut window, written);
+                        let place = place_in_the_text(&window);
+                        let sent = window.sent_while(|window| {
+                            window.receive(vec![is_refused(1)]);
+                            window.wait(0.41);
+                            window.wait(1.0);
+                        });
+                        assert_eq!(sent, [], "{label} {written:?}");
+                        assert_eq!(shown_in(&window, label), written);
+                        assert_eq!(place_in_the_text(&window), place);
+                        assert!(can_apply(&window));
+                        let sent = window.sent_while(|window| {
+                            window.press_key(Key::Enter);
+                            window.press_key(Key::Enter);
+                        });
+                        let expected = asked.map(|length| side(label, length));
+                        assert_eq!(sent, Vec::from_iter(expected), "{label} {written:?}");
+                        let shown = asked.unwrap_or(600).to_string();
+                        assert_eq!(shown_in(&window, label), shown);
+                    }
+                }
+            }
+
+            #[test]
+            fn a_selection_grows_the_same_way_wherever_the_refusal_of_a_size_falls() {
                 let shift_left = Event::KeyDown {
                     key: Key::ArrowLeft,
                     modifiers: Modifiers {
@@ -9822,7 +10044,8 @@ mod tests {
                 for label in [WIDTH.0, HEIGHT.0] {
                     for (is_drawn, composes) in [(false, false), (true, false), (true, true)] {
                         let text = TextStore::new(Default::default());
-                        let mut window = stepped_up_from(text, label, 600);
+                        let mut window = applied_one_further_from(text, label, 600);
+                        window.press_command('a');
                         write_by_key(&mut window, "2016");
                         window.take_without_a_frame(&shift_left);
                         if is_drawn {
@@ -9840,20 +10063,24 @@ mod tests {
                         write_by_key(&mut window, "5");
                         assert_eq!(shown_in(&window, label), "205");
                         let sent = window.sent_while(leave_without_a_frame);
+                        assert_eq!(sent, [], "{is_drawn} {composes}");
+                        let sent = window.sent_while(apply_by_a_press);
                         assert_eq!(sent, [side(label, 205)], "{is_drawn} {composes}");
                     }
                 }
             }
 
+            fn redo(window: &mut Window) {
+                let modifiers = Modifiers {
+                    shift: true,
+                    ..COMMAND
+                };
+                let key = Key::Char('z');
+                window.send(Event::KeyDown { key, modifiers });
+            }
+
             #[test]
             fn what_is_typed_is_undone_as_if_no_other_window_had_changed_the_side() {
-                let press_shifted = |window: &mut Window, key| {
-                    let modifiers = Modifiers {
-                        shift: true,
-                        ..COMMAND
-                    };
-                    window.send(Event::KeyDown { key, modifiers });
-                };
                 for (label, length) in [(WIDTH.0, "600"), (HEIGHT.0, "800")] {
                     for undone in 0..=2 {
                         let mut window = typed_over(label, "700");
@@ -9872,22 +10099,26 @@ mod tests {
                             window.wait(1.0);
                         });
                         assert_eq!(sent, [], "{label} {undone}");
-                        assert_eq!(shown_in(&window, label), "900");
+                        assert_eq!(shown_in(&window, label), length);
+                        let sent = window.sent_while(apply_by_a_press);
+                        assert_eq!(sent, [side(label, length.parse().unwrap())]);
                     }
 
                     let mut window = typed_over(label, "700");
                     hear_of_that_side(&mut window, label, 900);
                     window.press_command('z');
                     assert_eq!(shown_in(&window, label), length);
-                    press_shifted(&mut window, Key::Char('z'));
+                    redo(&mut window);
                     assert_eq!(shown_in(&window, label), "700");
                     let sent = window.sent_while(leave_without_a_frame);
+                    assert_eq!(sent, []);
+                    let sent = window.sent_while(apply_by_a_press);
                     assert_eq!(sent, [side(label, 700)]);
                 }
             }
 
             #[test]
-            fn a_step_from_what_was_there_before_the_typing_is_sent_whatever_was_heard() {
+            fn an_arrow_key_after_the_typing_was_undone_changes_no_length_whatever_was_heard() {
                 for (label, length) in [(WIDTH.0, 600), (HEIGHT.0, 800)] {
                     let mut window = typed_over(label, "700");
                     hear_of_that_side(&mut window, label, length + 1);
@@ -9895,7 +10126,10 @@ mod tests {
                     hear_of_that_side(&mut window, label, 1000);
                     assert_eq!(shown_in(&window, label), length.to_string());
                     let sent = window.sent_while(|window| window.press_key(Key::ArrowUp));
-                    assert_eq!(sent, [side(label, length + 1)]);
+                    assert_eq!(sent, []);
+                    assert_eq!(shown_in(&window, label), length.to_string());
+                    let sent = window.sent_while(apply_by_a_press);
+                    assert_eq!(sent, [side(label, length)]);
                 }
             }
 
@@ -9906,7 +10140,8 @@ mod tests {
                     for typed in ["", "601"] {
                         for by in keys {
                             let text = TextStore::new(Default::default());
-                            let mut window = stepped_up_from(text, label, 600);
+                            let mut window = applied_one_further_from(text, label, 600);
+                            window.press_command('a');
                             window.press_key(Key::Backspace);
                             write_by_key(&mut window, typed);
                             compose(&mut window, "５");
@@ -9916,13 +10151,14 @@ mod tests {
                             assert_eq!(sent, [], "{label}, {typed:?}, {by:?}");
                             assert_eq!(shown_in(&window, label), typed);
                             assert_eq!(place_in_the_text(&window), place);
+                            assert!(can_apply(&window));
                         }
                     }
                 }
             }
 
             #[derive(Clone, Copy, Debug, PartialEq)]
-            enum Ends {
+            enum Next {
                 Leaving,
                 Return,
                 Tab,
@@ -9930,79 +10166,69 @@ mod tests {
                 APressOnThePage,
                 APreset,
                 Escape,
-                TheArrow(bool),
+                TheRightEdge { is_upper: bool },
                 TheKey(Key),
+                APressOnApply,
             }
 
-            impl Ends {
-                const ALL: [Ends; 13] = [
-                    Ends::Leaving,
-                    Ends::Return,
-                    Ends::Tab,
-                    Ends::APressOnTheAddress,
-                    Ends::APressOnThePage,
-                    Ends::APreset,
-                    Ends::Escape,
-                    Ends::TheArrow(true),
-                    Ends::TheArrow(false),
-                    Ends::TheKey(Key::ArrowUp),
-                    Ends::TheKey(Key::ArrowDown),
-                    Ends::TheKey(Key::PageUp),
-                    Ends::TheKey(Key::PageDown),
+            impl Next {
+                const ALL: [Next; 14] = [
+                    Next::Leaving,
+                    Next::Return,
+                    Next::Tab,
+                    Next::APressOnTheAddress,
+                    Next::APressOnThePage,
+                    Next::APreset,
+                    Next::Escape,
+                    Next::TheRightEdge { is_upper: true },
+                    Next::TheRightEdge { is_upper: false },
+                    Next::TheKey(Key::ArrowUp),
+                    Next::TheKey(Key::ArrowDown),
+                    Next::TheKey(Key::PageUp),
+                    Next::TheKey(Key::PageDown),
+                    Next::APressOnApply,
                 ];
-
-                fn step(self) -> i64 {
-                    match self {
-                        Ends::TheArrow(true) | Ends::TheKey(Key::ArrowUp) => 1,
-                        Ends::TheArrow(false) | Ends::TheKey(Key::ArrowDown) => -1,
-                        Ends::TheKey(Key::PageUp) => 10,
-                        Ends::TheKey(Key::PageDown) => -10,
-                        _ => 0,
-                    }
-                }
 
                 fn act(self, window: &mut Window, label: &str) {
                     match self {
-                        Ends::Leaving => leave_without_a_frame(window),
-                        Ends::Return => window.take_without_a_frame(&key(Key::Enter)),
-                        Ends::Tab => window.take_without_a_frame(&key(Key::Tab)),
-                        Ends::APressOnTheAddress => {
+                        Next::Leaving => leave_without_a_frame(window),
+                        Next::Return => window.take_without_a_frame(&key(Key::Enter)),
+                        Next::Tab => window.take_without_a_frame(&key(Key::Tab)),
+                        Next::APressOnTheAddress => {
                             let address = centre(window, named(window, "アドレス"));
                             press_without_a_frame(window, address);
                         }
-                        Ends::APressOnThePage => {
+                        Next::APressOnThePage => {
                             let page = window.at(150.0, 60.0);
                             press_without_a_frame(window, page);
                         }
-                        Ends::APreset => choose_by_a_press(window, 0),
-                        Ends::Escape => window.take_without_a_frame(&key(Key::Escape)),
-                        Ends::TheArrow(is_up) => {
-                            let upper = upper_arrow(window, label);
-                            let below = if is_up { 0.0 } else { 12.0 };
+                        Next::APreset => choose_by_a_press(window, 0),
+                        Next::Escape => window.take_without_a_frame(&key(Key::Escape)),
+                        Next::TheRightEdge { is_upper } => {
+                            let upper = right_edge_of(window, label);
+                            let below = if is_upper { 0.0 } else { 12.0 };
                             press_without_a_frame(window, Point::new(upper.x, upper.y + below));
                         }
-                        Ends::TheKey(by) => window.take_without_a_frame(&key(by)),
+                        Next::TheKey(by) => window.take_without_a_frame(&key(by)),
+                        Next::APressOnApply => apply_by_a_press(window),
                     }
                 }
 
-                fn expected(
-                    self,
-                    label: &str,
-                    is_typed: bool,
-                    text: &str,
-                    counts_from: u32,
-                ) -> Vec<Request> {
-                    let longest = if label == WIDTH.0 { 3840 } else { 2160 };
-                    let written = text.parse::<i64>().ok();
-                    let from = written.unwrap_or(counts_from.into());
-                    let length = (from + self.step()).clamp(200, longest) as u32;
-                    let is_given_up = self == Ends::Escape
-                        || self.step() == 0 && (!is_typed || written.is_none());
-                    let sent = (!is_given_up && length != counts_from).then(|| side(label, length));
-                    let preset = (self == Ends::APreset).then_some(Request::SetViewport {
-                        viewport: PRESETS[0],
-                    });
-                    sent.into_iter().chain(preset).collect()
+                fn applies(self) -> bool {
+                    matches!(self, Next::Return | Next::APressOnApply)
+                }
+
+                fn ends_the_typing(self) -> bool {
+                    self.applies() || matches!(self, Next::APreset | Next::Escape)
+                }
+
+                fn expected(self, label: &str, is_typed: bool, text: &str) -> Vec<Request> {
+                    if self == Next::APreset {
+                        let viewport = PRESETS[0];
+                        return vec![Request::SetViewport { viewport }];
+                    }
+                    let asked = length_of(label, text).filter(|_| is_typed && self.applies());
+                    Vec::from_iter(asked.map(|length| side(label, length)))
                 }
             }
 
@@ -10016,36 +10242,38 @@ mod tests {
             }
 
             #[test]
-            fn every_end_of_the_typing_counts_from_the_session_once_a_step_is_refused() {
+            fn only_return_and_apply_send_a_side_and_only_a_preset_and_escape_give_it_up() {
                 let mut text = TextStore::new(Default::default());
                 for label in [WIDTH.0, HEIGHT.0] {
                     for typed in ["", "599", "600", "601", "602", "0601", "591", "611"] {
-                        for ends in Ends::ALL {
-                            let name = format!("{label}, {typed:?}, {ends:?}");
-                            let mut window = stepped_up_from(text, label, 600);
+                        for next in Next::ALL {
+                            let name = format!("{label}, {typed:?}, {next:?}");
+                            let mut window = applied_one_further_from(text, label, 600);
                             window.show(None);
+                            window.press_command('a');
                             window.press_key(Key::Backspace);
                             write_by_key(&mut window, typed);
                             window.receive(vec![is_refused(1)]);
                             assert_eq!(shown_in(&window, label), typed, "{name}");
                             let sent =
-                                sizes_sent_while(&mut window, |window| ends.act(window, label));
-                            assert_eq!(sent, ends.expected(label, true, typed, 600), "{name}");
-                            if ends == Ends::APreset {
+                                sizes_sent_while(&mut window, |window| next.act(window, label));
+                            assert_eq!(sent, next.expected(label, true, typed), "{name}");
+                            let asked = length_of(label, typed).filter(|_| next.applies());
+                            let length = asked.unwrap_or(600);
+                            let shown = if next.ends_the_typing() {
+                                length.to_string()
+                            } else {
+                                typed.into()
+                            };
+                            assert_eq!(shown_in(&window, label), shown, "{name}");
+                            assert_eq!(can_apply(&window), !next.ends_the_typing(), "{name}");
+                            if next == Next::APreset {
                                 text = window.text;
                                 continue;
                             }
 
                             let is_a_size = |sent: &Request| matches!(sent, Request::Resize { .. });
                             let newest = window.requests().iter().rposition(is_a_size).unwrap();
-                            let length = match *sent {
-                                [Request::Resize { width, height }] => width.or(height).unwrap(),
-                                _ => 600,
-                            };
-                            assert_eq!(shown_in(&window, label), length.to_string(), "{name}");
-                            if ends == Ends::Return {
-                                assert_eq!(place_in_the_text(&window), (0..3, None), "{name}");
-                            }
                             let viewport = with_a_custom_side(label, length);
                             let answer = accepted(&window, newest as u64 + 1, viewport);
                             window.receive(vec![answer]);
@@ -10055,7 +10283,12 @@ mod tests {
                                 window.wait(1.0);
                             });
                             assert_eq!(sent, [], "{name}");
-                            assert_eq!(shown_in(&window, label), "1000", "{name}");
+                            let is_typed = !next.ends_the_typing();
+                            let shown = if is_typed { typed } else { "1000" };
+                            assert_eq!(shown_in(&window, label), shown, "{name}");
+                            let sent = sizes_sent_while(&mut window, apply_by_a_press);
+                            let expected = Next::APressOnApply.expected(label, is_typed, typed);
+                            assert_eq!(sent, expected, "{name}");
                             text = window.text;
                         }
                     }
@@ -10063,49 +10296,469 @@ mod tests {
             }
 
             #[test]
-            fn a_side_left_with_the_length_it_had_goes_after_the_turn_of_the_wheel_before_it() {
+            fn what_waits_on_the_page_goes_before_a_side_that_is_applied() {
+                let turn: Act = |window| {
+                    let delta = Point::new(0.0, 10.0);
+                    let pos = window.at(150.0, 60.0);
+                    window.take_without_a_frame(&Event::Wheel { pos, delta });
+                };
+                let move_over_the_page: Act = |window| {
+                    let pos = window.at(170.0, 60.0);
+                    window.take_without_a_frame(&Event::PointerMove { pos });
+                };
+                let in_the_field_and_return: Act = |window| {
+                    window.focus(WIDTH.0);
+                    window.take_without_a_frame(&key(Key::Enter));
+                };
                 for (label, length) in [(WIDTH.0, "600"), (HEIGHT.0, "800")] {
-                    let mut window = typed_over(label, length);
-                    window.show(None);
-                    hear_of_that_side(&mut window, label, 900);
-                    let sent = window.sent_while(|window| {
-                        let delta = Point::new(0.0, 10.0);
-                        let pos = window.at(150.0, 60.0);
-                        window.take_without_a_frame(&Event::Wheel { pos, delta });
-                        Ends::APressOnTheAddress.act(window, label);
-                    });
-                    let written = length.parse().unwrap();
-                    let [turn, last] = &sent[..] else {
-                        panic!("{sent:?}");
-                    };
-                    assert!(matches!(
-                        turn,
-                        Request::Input {
-                            event: InputEvent::Wheel { .. }
+                    for (waits, word) in [(turn, "turn"), (move_over_the_page, "move")] {
+                        for apply in [
+                            apply_by_a_press,
+                            apply_by_technology,
+                            in_the_field_and_return,
+                        ] {
+                            let mut window = typed_over(label, length);
+                            window.show(None);
+                            hear_of_that_side(&mut window, label, 900);
+                            let sent = window.sent_while(|window| {
+                                waits(window);
+                                Next::APressOnTheAddress.act(window, label);
+                                window.wait(A_MOMENT);
+                            });
+                            assert_eq!(in_words(&sent), word, "{label}");
+                            let sent = window.sent_while(|window| {
+                                Next::APressOnThePage.act(window, label);
+                            });
+                            assert_eq!(in_words(&sent), "press release", "{label}");
+                            let sent = window.sent_while(|window| {
+                                waits(window);
+                                apply(window);
+                                window.wait(1.0);
+                            });
+                            let size = in_a_word(&side(label, length.parse().unwrap()));
+                            assert_eq!(in_words(&sent), format!("{word} {size}"), "{label}");
                         }
-                    ));
-                    assert_eq!(*last, side(label, written));
+                    }
+                }
+            }
 
-                    let mut window = typed_over(label, length);
-                    window.show(None);
-                    hear_of_that_side(&mut window, label, 900);
-                    let sent = window.sent_while(|window| Ends::APressOnThePage.act(window, label));
-                    let [press, size, release] = &sent[..] else {
-                        panic!("{sent:?}");
+            #[test]
+            fn a_side_that_was_left_in_any_way_is_still_there_and_is_applied_once() {
+                let shift_tab: Act = |window| {
+                    let modifiers = Modifiers {
+                        shift: true,
+                        ..Modifiers::on_apple()
                     };
-                    assert!(matches!(
-                        press,
-                        Request::Input {
-                            event: InputEvent::Press { .. }
+                    let key = Key::Tab;
+                    window.take_without_a_frame(&Event::KeyDown { key, modifiers });
+                };
+                let ways: [(&str, Act); 9] = [
+                    ("Tab", |window| {
+                        window.take_without_a_frame(&key(Key::Tab));
+                    }),
+                    ("⇧Tab", shift_tab),
+                    ("⌘L", leave_without_a_frame),
+                    ("a press on the address", |window| {
+                        Next::APressOnTheAddress.act(window, "");
+                    }),
+                    ("a press on the page", |window| {
+                        Next::APressOnThePage.act(window, "");
+                    }),
+                    ("a press on 戻る", |window| {
+                        let back = centre(window, window.button("戻る"));
+                        press_without_a_frame(window, back);
+                    }),
+                    (
+                        "the other pane by keys",
+                        go_to_the_other_pane_by_keys_without_a_frame,
+                    ),
+                    ("assistive technology", go_to_the_address_by_technology),
+                    ("戻る by assistive technology", go_back_by_technology),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for (label, typed) in [WIDTH, HEIGHT] {
+                    for (way, leave) in ways {
+                        for is_drawn in [false, true] {
+                            let name = format!("{label} by {way}, {is_drawn}");
+                            let session = of_a_custom_size();
+                            let mut window = Window::connected_with(text, ONE_PANE, session);
+                            window.show(None);
+                            write_over(&mut window, (label, typed));
+                            let field = named(&window, label);
+                            let is_a_size = |request: &Request| {
+                                matches!(
+                                    request,
+                                    Request::Resize { .. } | Request::SetViewport { .. }
+                                )
+                            };
+                            let mut sent = window.sent_while(|window| {
+                                leave(window);
+                                if is_drawn {
+                                    window.wait(1.0);
+                                }
+                            });
+                            sent.retain(is_a_size);
+                            assert_eq!(sent, [], "{name}");
+                            assert_ne!(window.screen.tree.focused(), Some(field), "{name}");
+                            assert_eq!(shown_in(&window, label), typed, "{name}");
+                            assert!(can_apply(&window), "{name}");
+                            for expected in [vec![side(label, typed.parse().unwrap())], vec![]] {
+                                let sent = window.sent_while(|window| {
+                                    apply_by_a_press(window);
+                                    if is_drawn {
+                                        window.wait(1.0);
+                                    }
+                                });
+                                assert_eq!(sent, expected, "{name}");
+                                assert!(!can_apply(&window), "{name}");
+                            }
+                            text = window.text;
                         }
-                    ));
-                    assert_eq!(*size, side(label, written));
-                    assert!(matches!(
-                        release,
-                        Request::Input {
-                            event: InputEvent::Release { .. }
+                    }
+                }
+            }
+
+            #[test]
+            fn exactly_the_typed_sides_are_asked_for_once_by_every_way_to_apply_them() {
+                let ways: [(&str, Act); 6] = [
+                    ("a press", apply_by_a_press),
+                    ("Tab and Space", |window| {
+                        while window.screen.tree.focused() != Some(apply_button(window)) {
+                            window.take_without_a_frame(&key(Key::Tab));
                         }
-                    ));
+                        window.take_without_a_frame(&key(Key::Space));
+                    }),
+                    ("assistive technology", apply_by_technology),
+                    ("Return where it was typed", |window| {
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                    ("Return in the width", |window| {
+                        press_without_a_frame(window, centre(window, named(window, WIDTH.0)));
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                    ("Return in the height", |window| {
+                        press_without_a_frame(window, centre(window, named(window, HEIGHT.0)));
+                        window.take_without_a_frame(&key(Key::Enter));
+                    }),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for typed in [&[WIDTH][..], &[HEIGHT], &[WIDTH, HEIGHT], &[HEIGHT, WIDTH]] {
+                    for (way, apply) in ways {
+                        for is_answered in [false, true] {
+                            let name = format!("{typed:?} by {way}, {is_answered}");
+                            let session = of_a_custom_size();
+                            let mut window = Window::connected_with(text, ONE_PANE, session);
+                            for (label, length) in typed {
+                                window.focus(label);
+                                for input in [chord('a'), Event::Text((*length).into())] {
+                                    window.take_without_a_frame(&input);
+                                }
+                            }
+                            let sent = window.sent_while(apply);
+                            let length_of_the = |label| {
+                                let side = typed.iter().find(|(of, _)| *of == label);
+                                side.map(|(_, length)| length.parse::<u32>().unwrap())
+                            };
+                            let (width, height) = (length_of_the(WIDTH.0), length_of_the(HEIGHT.0));
+                            assert_eq!(sent, [Request::Resize { width, height }], "{name}");
+                            let shown = [width.unwrap_or(600), height.unwrap_or(800)];
+                            assert_eq!(sides_shown(&window), shown, "{name}");
+                            if is_answered {
+                                let viewport = Viewport::custom(shown[0], shown[1]).unwrap();
+                                window.receive(vec![accepted(&window, 1, viewport)]);
+                            }
+                            assert!(!can_apply(&window), "{name}");
+                            let sent = window.sent_while(|window| {
+                                if way != "Tab and Space" {
+                                    apply(window);
+                                }
+                                window.take_without_a_frame(&key(Key::Space));
+                                apply_by_a_press(window);
+                                apply_by_technology(window);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn news_between_any_two_inputs_changes_nothing_in_a_typed_side() {
+                let selecting_back = Event::KeyDown {
+                    key: Key::ArrowLeft,
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..Modifiers::on_apple()
+                    },
+                };
+                let redoing = Event::KeyDown {
+                    key: Key::Char('z'),
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..COMMAND
+                    },
+                };
+                let written = |text: &str| Event::Text(text.into());
+                let composed = |text: &str| Event::Composition {
+                    text: text.into(),
+                    cursor: None,
+                };
+                let typed_first = [
+                    chord('a'),
+                    written("2"),
+                    written("0"),
+                    written("16"),
+                    selecting_back.clone(),
+                    selecting_back.clone(),
+                    composed("５"),
+                    composed("５６"),
+                    written("56"),
+                    selecting_back.clone(),
+                    composed("７"),
+                    composed(""),
+                    selecting_back.clone(),
+                    chord('z'),
+                    chord('z'),
+                    redoing.clone(),
+                    chord('z'),
+                    chord('z'),
+                    redoing.clone(),
+                ];
+                let composed_first = [
+                    chord('a'),
+                    composed("７"),
+                    composed("７０"),
+                    composed(""),
+                    selecting_back.clone(),
+                    written("5"),
+                    chord('z'),
+                    redoing,
+                ];
+                type Arrives = fn(&Window, &str) -> LinkEvent;
+                let news: [(&str, Arrives); 5] = [
+                    ("a refusal", |_, _| is_refused(1)),
+                    ("an answer", |window, label| {
+                        accepted(window, 1, with_a_custom_side(label, 601))
+                    }),
+                    ("an answer with another length", |window, label| {
+                        accepted(window, 1, with_a_custom_side(label, 1000))
+                    }),
+                    ("a view of that side", |window, label| {
+                        news(window, |session| {
+                            session.viewport = with_the_side(session.viewport, label, 1000);
+                        })
+                    }),
+                    ("a view of the other side", |window, label| {
+                        news(window, |session| {
+                            session.viewport =
+                                with_the_side(session.viewport, the_other(label), 1000);
+                        })
+                    }),
+                ];
+                let mut texts = [0; 2].map(|_| TextStore::new(Default::default()));
+                for label in [WIDTH.0, HEIGHT.0] {
+                    for inputs in [&typed_first[..], &composed_first] {
+                        for (heard, arrives) in news {
+                            for after in 2..=inputs.len() {
+                                let name = format!("{label}, {heard} after {after} of {inputs:?}");
+                                let mut windows =
+                                    texts.map(|text| applied_one_further_from(text, label, 600));
+                                for (at, input) in inputs.iter().enumerate() {
+                                    let [window, in_silence] = &mut windows;
+                                    window.take_without_a_frame(input);
+                                    if at + 1 == after {
+                                        let event = arrives(window, label);
+                                        window.receive_without_a_frame(vec![event]);
+                                    }
+                                    in_silence.take_without_a_frame(input);
+                                    window.draw();
+                                    in_silence.draw();
+                                    let shown = windows.each_ref().map(|window| {
+                                        (shown_in(window, label), place_in_the_text(window))
+                                    });
+                                    assert_eq!(shown[0], shown[1], "{name}, at {at}");
+                                    assert_eq!(can_apply(&windows[0]), at > 0, "{name}, at {at}");
+                                }
+                                texts = windows.map(|window| window.text);
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn every_end_of_the_typing_shows_the_session_in_both_sides_and_sends_neither() {
+                const A_PRESET: &str = "preset";
+                let ends: [(&str, Act, &str); 14] = [
+                    (
+                        "Escape in the width",
+                        |window| {
+                            window.focus(WIDTH.0);
+                            window.take_without_a_frame(&key(Key::Escape));
+                        },
+                        "",
+                    ),
+                    (
+                        "Escape in the height",
+                        |window| {
+                            window.focus(HEIGHT.0);
+                            window.take_without_a_frame(&key(Key::Escape));
+                        },
+                        "",
+                    ),
+                    (
+                        "モバイル by a press",
+                        |window| choose_by_a_press(window, 0),
+                        A_PRESET,
+                    ),
+                    (
+                        "タブレット by keys",
+                        |window| choose_by_keys(window, 1),
+                        A_PRESET,
+                    ),
+                    (
+                        "デスクトップ by assistive technology",
+                        |window| choose_by_technology(window, 2),
+                        A_PRESET,
+                    ),
+                    (
+                        "a preset by another window",
+                        |window| {
+                            hear(window, |session| session.viewport = Viewport::TABLET);
+                        },
+                        "",
+                    ),
+                    (
+                        "a preset and back",
+                        |window| {
+                            hear_of_it_and_of_its_end(window, |session| {
+                                session.viewport = Viewport::TABLET;
+                            });
+                        },
+                        "",
+                    ),
+                    (
+                        "注釈",
+                        |window| {
+                            let annotate = centre(window, window.button("注釈"));
+                            press_without_a_frame(window, annotate);
+                        },
+                        "freeze",
+                    ),
+                    (
+                        "注釈 by assistive technology",
+                        annotate_by_technology,
+                        "freeze",
+                    ),
+                    (
+                        "a freeze by another window",
+                        |window| hear(window, |session| session.frozen = Some(frozen(1))),
+                        "",
+                    ),
+                    (
+                        "a freeze and its end",
+                        |window| {
+                            hear_of_it_and_of_its_end(window, |session| {
+                                session.frozen = Some(frozen(1));
+                            });
+                        },
+                        "",
+                    ),
+                    (
+                        "a crash",
+                        |window| {
+                            hear(window, |session| {
+                                let reason = "落ちました".into();
+                                session.phase = Phase::Crashed { reason };
+                            });
+                        },
+                        "",
+                    ),
+                    ("a loss", lose_the_connection, ""),
+                    (
+                        "the next connection",
+                        |window| window.receive(lost_and_back_at_a_custom_size()),
+                        "",
+                    ),
+                ];
+                let mut text = TextStore::new(Default::default());
+                for typed in [&[WIDTH][..], &[HEIGHT], &[WIDTH, HEIGHT]] {
+                    for (end, ends_it, expected) in ends {
+                        for has_applied in [false, true] {
+                            let name = format!("{typed:?}, {end}, {has_applied}");
+                            let session = of_a_custom_size();
+                            let mut window = Window::connected_with(text, ONE_PANE, session);
+                            if has_applied {
+                                write_and_return(&mut window, WIDTH.0, 1000);
+                            }
+                            for side in typed {
+                                write_over(&mut window, *side);
+                            }
+                            assert!(can_apply(&window), "{name}");
+                            let sent = window.sent_while(ends_it);
+                            assert_eq!(in_words(&sent), expected, "{name}");
+                            let session = window.screen.state.view.as_ref();
+                            let viewport = session.map(|session| session.viewport);
+                            let viewport = viewport.unwrap_or(of_a_custom_size().viewport);
+                            let sides = [viewport.width, viewport.height];
+                            assert_eq!(sides_shown(&window), sides, "{name}");
+                            assert!(!can_apply(&window), "{name}");
+                            let sent = window.sent_while(|window| {
+                                apply_by_technology(window);
+                                window.wait(1.0);
+                            });
+                            assert_eq!(sent, [], "{name}");
+                            text = window.text;
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn a_side_typed_again_before_the_answer_keeps_what_is_typed() {
+                type Arrives = fn(&Window, &str) -> LinkEvent;
+                let news: [(&str, u32, Arrives); 3] = [
+                    ("its answer", 700, |window, label| {
+                        accepted(window, 1, with_a_custom_side(label, 700))
+                    }),
+                    ("its refusal", 0, |_, _| is_refused(1)),
+                    ("another window after it", 1000, |window, label| {
+                        accepted(window, 1, with_a_custom_side(label, 1000))
+                    }),
+                ];
+                for (label, base) in [(WIDTH.0, 600), (HEIGHT.0, 800)] {
+                    for (heard, answered, arrives) in news {
+                        let name = format!("{label}, {heard}");
+                        let session = if answered == 0 { base } else { answered };
+                        for is_typed_again in [false, true] {
+                            let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                            write_and_return(&mut window, label, 700);
+                            hear_of_that_side(&mut window, label, base);
+                            assert_eq!(shown_in(&window, label), "700", "{name}");
+                            if is_typed_again {
+                                window.press_key(Key::Backspace);
+                                assert_eq!(shown_in(&window, label), "70", "{name}");
+                            }
+                            let event = arrives(&window, label);
+                            window.receive(vec![event]);
+                            let shown = if is_typed_again {
+                                "70".into()
+                            } else {
+                                session.to_string()
+                            };
+                            assert_eq!(shown_in(&window, label), shown, "{name}");
+                            assert_eq!(can_apply(&window), is_typed_again, "{name}");
+                            let sent = window.sent_while(|window| {
+                                write_by_key(window, "5");
+                                window.press_key(Key::Enter);
+                            });
+                            let written = format!("{shown}5");
+                            let asked = length_of(label, &written).unwrap();
+                            assert_eq!(sent, [side(label, asked)], "{name}");
+                        }
+                    }
                 }
             }
 
@@ -10167,6 +10820,14 @@ mod tests {
                         Edit::Commit(text) => Event::Text(text.into()),
                     }
                 }
+
+                fn puts_something_in(self) -> bool {
+                    match self {
+                        Edit::Digit(_) | Edit::Commit(_) => true,
+                        Edit::Compose(text) => !text.is_empty(),
+                        _ => false,
+                    }
+                }
             }
 
             #[test]
@@ -10178,20 +10839,20 @@ mod tests {
                 for seed in 0..SEEDS {
                     let mut dice = Dice::new(seed);
                     let label = dice.one_of(&[WIDTH.0, HEIGHT.0]);
-                    let is_stepped = dice.below(2) == 0;
-                    let [first, second] = texts;
-                    let [mut window, mut in_silence] = [first, second].map(|text| {
-                        let mut window = stepped_up_from(text, label, 600);
+                    let is_unanswered = dice.below(2) == 0;
+                    let [mut window, mut in_silence] = texts.map(|text| {
+                        let mut window = applied_one_further_from(text, label, 600);
                         window.show(None);
-                        if !is_stepped {
+                        if !is_unanswered {
                             let answer = accepted(&window, 1, with_a_custom_side(label, 601));
                             window.receive(vec![answer]);
                         }
+                        window.press_command('a');
                         window
                     });
-                    let mut is_open = is_stepped;
-                    let (mut session, mut counts_from) = (if is_stepped { 600 } else { 601 }, 601);
-                    let (mut is_typed, mut was_typed) = (false, false);
+                    let mut is_open = is_unanswered;
+                    let mut session = if is_unanswered { 600 } else { 601 };
+                    let mut is_typed = false;
                     let mut steps = Vec::new();
                     for _ in 0..1 + dice.below(EDITS_OF_A_SEED) {
                         let edit = Edit::thrown(&mut dice);
@@ -10199,17 +10860,15 @@ mod tests {
                         in_silence.send(edit.event());
                         window.take_without_a_frame(&edit.event());
                         let shown = shown_in(&in_silence, label);
-                        let is_back = matches!(edit, Edit::Undo) && shown == "601";
-                        is_typed = !is_back && (is_typed || shown != before);
-                        was_typed |= is_typed;
+                        is_typed |= edit.puts_something_in() || shown != before;
                         let mut news = String::new();
                         match dice.below(6) {
-                            0 if is_open && was_typed => {
+                            0 if is_open && is_typed => {
                                 window.receive_without_a_frame(vec![is_refused(1)]);
                                 is_open = false;
                                 news = "a refusal".into();
                             }
-                            1 => {
+                            1 if is_typed => {
                                 session = 200 + dice.below(1900) as u32;
                                 hear_of_that_side(&mut window, label, session);
                                 news = format!("{session}");
@@ -10217,30 +10876,39 @@ mod tests {
                             2 => hear(&mut window, |session| session.title.push('題')),
                             _ => {}
                         }
-                        if is_back {
-                            counts_from = 601;
-                        } else if is_typed && !is_open {
-                            counts_from = session;
-                        }
                         steps.push((edit, news));
                         window.draw();
                         let name = format!("seed {seed}, {label} after {steps:?}");
                         assert_eq!(shown_in(&window, label), shown, "{name}");
                         let place = place_in_the_text(&in_silence);
                         assert_eq!(place_in_the_text(&window), place, "{name}");
+                        assert_eq!(can_apply(&window), is_typed, "{name}");
                     }
                     compose(&mut window, "");
-                    let ends = dice.one_of(&Ends::ALL);
+                    let next = dice.one_of(&Next::ALL);
                     let text = shown_in(&window, label);
-                    let name = format!("seed {seed}, {label} after {steps:?}, {ends:?}");
-                    let expected = ends.expected(label, is_typed, &text, counts_from);
-                    let sent = sizes_sent_while(&mut window, |window| ends.act(window, label));
+                    let name = format!("seed {seed}, {label} after {steps:?}, {next:?}");
+                    let expected = next.expected(label, is_typed, &text);
+                    let sent = sizes_sent_while(&mut window, |window| next.act(window, label));
                     assert_eq!(sent, expected, "{name}");
+                    let gives_up = next.ends_the_typing() && !next.applies();
+                    let is_applied = is_typed && next.applies();
+                    let shown = match length_of(label, &text) {
+                        Some(length) if is_applied => length.to_string(),
+                        None if is_applied => session.to_string(),
+                        _ if gives_up => session.to_string(),
+                        _ => text.clone(),
+                    };
+                    assert_eq!(shown_in(&window, label), shown, "{name}");
+                    is_typed &= !next.ends_the_typing();
                     let sent = sizes_sent_while(&mut window, |window| {
                         leave_without_a_frame(window);
                         window.wait(1.0);
                     });
                     assert_eq!(sent, [], "{name}");
+                    let sent = sizes_sent_while(&mut window, apply_by_a_press);
+                    let expected = Next::APressOnApply.expected(label, is_typed, &text);
+                    assert_eq!(sent, expected, "{name}");
                     texts = [window.text, in_silence.text];
                 }
             }
@@ -10249,23 +10917,27 @@ mod tests {
             fn a_side_sent_by_return_is_written_over_once_it_is_refused() {
                 for label in [WIDTH.0, HEIGHT.0] {
                     let text = TextStore::new(Default::default());
-                    let mut window = stepped_up_from(text, label, 600);
+                    let mut window = applied_one_further_from(text, label, 600);
                     let sent = window.sent_while(|window| {
+                        window.press_command('a');
                         write_by_key(window, "700");
                         window.press_key(Key::Enter);
                         window.receive(vec![is_refused(1)]);
                         assert_eq!(shown_in(window, label), "700");
                         window.receive(vec![is_refused(2)]);
                         assert_eq!(shown_in(window, label), "600");
+                        window.press_command('a');
                         write_by_key(window, "650");
                         leave_without_a_frame(window);
                     });
-                    assert_eq!(sent, [side(label, 700), side(label, 650)]);
+                    assert_eq!(sent, [side(label, 700)]);
+                    let sent = window.sent_while(apply_by_a_press);
+                    assert_eq!(sent, [side(label, 650)]);
                 }
             }
 
             #[test]
-            fn a_side_written_as_it_was_is_sent_once_another_window_has_changed_it() {
+            fn a_side_written_as_it_was_is_applied_after_another_window_has_changed_it() {
                 for (label, (width, height)) in [(WIDTH.0, (900, 800)), (HEIGHT.0, (600, 900))] {
                     let length = if label == WIDTH.0 { "600" } else { "800" };
                     for before in 1..=length.len() {
@@ -10281,6 +10953,8 @@ mod tests {
                         window.receive(vec![set]);
                         write_by_key(&mut window, later);
                         let sent = window.sent_while(leave_without_a_frame);
+                        assert_eq!(sent, [], "{label} after {before}");
+                        let sent = window.sent_while(apply_by_a_press);
                         let written = length.parse().unwrap();
                         assert_eq!(sent, [side(label, written)], "{label} after {before}");
                     }
@@ -10288,7 +10962,7 @@ mod tests {
             }
 
             #[test]
-            fn a_side_written_and_left_earlier_gives_way_to_another_window() {
+            fn a_side_written_and_left_earlier_stays_typed_when_another_window_sets_it() {
                 for (label, (width, height)) in [(WIDTH.0, (900, 800)), (HEIGHT.0, (600, 900))] {
                     let ways: [(&str, Act, Act); 2] = [
                         (
@@ -10330,7 +11004,9 @@ mod tests {
                             window.wait(1.0);
                         });
                         assert_eq!(sent, [], "{name}");
-                        assert_eq!(shown_in(&window, label), "900", "{name}");
+                        assert_eq!(shown_in(&window, label), shown, "{name}");
+                        let sent = window.sent_while(apply_by_a_press);
+                        assert_eq!(sent, [side(label, shown.parse().unwrap())], "{name}");
                     }
                 }
             }
@@ -10358,7 +11034,8 @@ mod tests {
                     window.press_by_assistive_technology("コピー");
                     window.wait(A_MOMENT);
                 });
-                assert_eq!(sent, [side(WIDTH.0, 700)]);
+                assert_eq!(sent, []);
+                assert_eq!(shown_width(&window), "700");
                 assert_eq!(window.screen.notice, "コピーしました");
             }
 
@@ -10381,6 +11058,7 @@ mod tests {
                 use std::collections::VecDeque;
 
                 use super::*;
+                use crate::ui::toolbar::story::{Story, What};
 
                 const SEEDS: u64 = 600;
                 const STEPS_OF_A_SEED: usize = 60;
@@ -10388,6 +11066,7 @@ mod tests {
                 const LONGEST: [u32; 2] = [3840, 2160];
                 const MOST_DIGITS: usize = 4;
                 const BOTH: [usize; 2] = [0, 1];
+                const THIS_WINDOW: usize = 0;
 
                 #[derive(Clone, Copy, Debug)]
                 enum By {
@@ -10403,6 +11082,14 @@ mod tests {
                     Length(u32),
                     WhatIsShown,
                     WhatIsShownAnd(usize),
+                    NoNumber,
+                    Nothing,
+                }
+
+                #[derive(Clone, Copy, Debug)]
+                enum News {
+                    ARefusal,
+                    Answers(usize),
                 }
 
                 #[derive(Clone, Copy, Debug)]
@@ -10410,12 +11097,12 @@ mod tests {
                     GoInto(usize),
                     Type {
                         written: Written,
-                        refused_after: Option<usize>,
+                        heard_after: Option<(usize, News)>,
                     },
                     Return,
-                    PressTheArrow(usize),
-                    StepByKey(Key),
-                    StepByTechnology(usize),
+                    Apply(By),
+                    Escape,
+                    PressInASide(Key),
                     LeaveByKeys {
                         is_drawn: bool,
                     },
@@ -10429,9 +11116,11 @@ mod tests {
                     AnotherWindowSets(Option<u32>, Option<u32>),
                     AnotherWindowGoesThereAndBack(usize),
                     AnotherWindowChooses(usize),
+                    AnotherWindowFreezesAndGoesOn {
+                        in_one_poll: bool,
+                    },
                     GetAnotherTitle,
-                    AnswerInOnePoll(usize),
-                    RefuseOne,
+                    Hear(News),
                     LoseTheConnection,
                 }
 
@@ -10439,46 +11128,56 @@ mod tests {
                     fn thrown(dice: &mut Dice) -> Vec<Step> {
                         let side = dice.below(2);
                         let length = 100 + dice.below(2_200) as u32;
+                        let heard = match dice.below(2) {
+                            0 => News::ARefusal,
+                            _ => News::Answers(1 + dice.below(2)),
+                        };
                         let write = Step::Type {
-                            written: match dice.below(4) {
-                                0 => Written::WhatIsShown,
-                                1 => Written::WhatIsShownAnd(dice.below(10)),
+                            written: match dice.below(12) {
+                                0..3 => Written::WhatIsShown,
+                                3..6 => Written::WhatIsShownAnd(dice.below(10)),
+                                6 => Written::NoNumber,
+                                7 => Written::Nothing,
                                 _ => Written::Length(length),
                             },
-                            refused_after: (dice.below(2) == 0).then(|| dice.below(5)),
+                            heard_after: (dice.below(2) == 0).then(|| (dice.below(5), heard)),
                         };
                         let is_drawn = dice.below(3) == 0;
-                        let leave = [
+                        let leave = dice.one_of(&[
                             Step::LeaveByKeys { is_drawn },
                             Step::LeaveByTechnology { is_drawn },
-                        ];
-                        let by = dice.one_of(&[Key::ArrowUp, Key::ArrowDown]);
-                        let one = match dice.below(35) {
-                            0..9 => {
-                                return vec![Step::GoInto(side), write, dice.one_of(&leave)];
+                        ]);
+                        let apply = match dice.below(2) {
+                            0 => Step::Return,
+                            _ => Step::Apply(dice.one_of(&WAYS)),
+                        };
+                        let no_step = [Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown];
+                        let one = match dice.below(36) {
+                            0..5 => return vec![Step::GoInto(side), write, leave],
+                            5..11 => return vec![Step::GoInto(side), write, apply],
+                            11..14 => return vec![Step::GoInto(side), write],
+                            14 => return vec![write, Step::Escape],
+                            15 => Step::GoInto(side),
+                            16..18 => apply,
+                            18 => Step::PressInASide(dice.one_of(&no_step)),
+                            19 => leave,
+                            20 => Step::Choose(dice.below(PRESETS.len()), dice.one_of(&WAYS)),
+                            21..24 => Step::Choose(CUSTOM_SEGMENT, dice.one_of(&WAYS)),
+                            24 => Step::Reload,
+                            25 => Step::GoBackByTechnology,
+                            26 => Step::Frame,
+                            27 if side == 0 => Step::AnotherWindowSets(Some(length.max(200)), None),
+                            27 => Step::AnotherWindowSets(None, Some(length.clamp(200, 2_160))),
+                            28 if side == 0 => Step::AnotherWindowGoesThereAndBack(dice.below(2)),
+                            28 => Step::AnotherWindowChooses(dice.below(PRESETS.len())),
+                            29 if side == 0 => {
+                                let in_one_poll = is_drawn;
+                                Step::AnotherWindowFreezesAndGoesOn { in_one_poll }
                             }
-                            9 => return vec![Step::GoInto(side), write],
-                            28..30 => return vec![Step::PressTheArrow(side), write],
-                            30 => Step::GoInto(side),
-                            31..33 => return vec![Step::GoInto(side), write, Step::StepByKey(by)],
-                            33..35 => Step::StepByKey(by),
-                            10 => Step::Return,
-                            11 => Step::PressTheArrow(side),
-                            12 => Step::StepByTechnology(side),
-                            13 => dice.one_of(&leave),
-                            14..17 => Step::Choose(dice.below(PRESETS.len()), dice.one_of(&WAYS)),
-                            17..19 => Step::Choose(CUSTOM_SEGMENT, dice.one_of(&WAYS)),
-                            19 => Step::Reload,
-                            20 => Step::GoBackByTechnology,
-                            21 => Step::Frame,
-                            22 if side == 0 => Step::AnotherWindowSets(Some(length.max(200)), None),
-                            22 => Step::AnotherWindowSets(None, Some(length.clamp(200, 2_160))),
-                            23 if side == 0 => Step::AnotherWindowGoesThereAndBack(dice.below(2)),
-                            23 => Step::AnotherWindowChooses(dice.below(PRESETS.len())),
-                            24 => Step::GetAnotherTitle,
-                            25 if side == 0 => Step::RefuseOne,
-                            26 if dice.below(4) == 0 => Step::LoseTheConnection,
-                            _ => Step::AnswerInOnePoll(1 + dice.below(4)),
+                            29 => Step::GetAnotherTitle,
+                            30 if dice.below(4) == 0 => Step::LoseTheConnection,
+                            31 => Step::Hear(News::ARefusal),
+                            _ => Step::Hear(News::Answers(1 + dice.below(4))),
                         };
                         vec![one]
                     }
@@ -10486,10 +11185,6 @@ mod tests {
 
                 fn of_both(viewport: Viewport) -> [u32; 2] {
                     [viewport.width, viewport.height]
-                }
-
-                fn one_side(at: usize, length: u32) -> Request {
-                    side(LABELS[at], length)
                 }
 
                 struct Unanswered {
@@ -10521,213 +11216,134 @@ mod tests {
                     }
                 }
 
-                struct Story {
+                struct Play {
                     window: Window,
                     host: Host,
-                    is_typed: [bool; 2],
-                    has_a_caret_inside: [bool; 2],
-                    counts_from: [u32; 2],
-                    has_heard_of_a_preset: bool,
+                    story: Story,
+                    sizes_asked: Vec<u64>,
+                    heard: usize,
+                    steps: String,
                 }
 
-                impl Story {
-                    fn new(text: TextStore) -> Self {
+                impl Play {
+                    fn new(text: TextStore, seed: u64) -> Self {
                         let session = of_a_custom_size();
                         let viewport = session.viewport;
-                        Self {
+                        let mut play = Self {
                             window: Window::connected_with(text, ONE_PANE, session),
                             host: Host {
                                 asked: viewport,
                                 viewport,
                                 unanswered: VecDeque::new(),
                             },
-                            is_typed: [false; 2],
-                            has_a_caret_inside: [false; 2],
-                            counts_from: of_both(viewport),
-                            has_heard_of_a_preset: false,
-                        }
-                    }
-
-                    fn session(&self) -> Viewport {
-                        self.window.screen.state.view.as_ref().unwrap().viewport
-                    }
-
-                    fn field(&self, at: usize) -> &NumberInput {
-                        let field = named(&self.window, LABELS[at]);
-                        self.window.screen.tree.get::<NumberInput>(field).unwrap()
-                    }
-
-                    fn has_the_focus(&self, at: usize) -> bool {
-                        let field = named(&self.window, LABELS[at]);
-                        self.window.screen.tree.focused() == Some(field)
-                    }
-
-                    fn has_sides(&self) -> bool {
-                        let field = named(&self.window, LABELS[0]);
-                        !self.window.screen.tree.is_hidden(field)
-                    }
-
-                    fn written_and(&self, at: usize, step: i32) -> u32 {
-                        let written: u32 = self
-                            .field(at)
-                            .text()
-                            .parse()
-                            .unwrap_or(self.counts_from[at]);
-                        written.saturating_add_signed(step).clamp(200, LONGEST[at])
-                    }
-
-                    fn written(&self, at: usize) -> u32 {
-                        self.written_and(at, 0)
-                    }
-
-                    fn typed(&self, at: usize) -> Option<Request> {
-                        (self.is_typed[at] && self.written(at) != self.counts_from[at])
-                            .then(|| one_side(at, self.written(at)))
-                    }
-
-                    fn left_before(&self) -> Vec<Request> {
-                        let left = BOTH.into_iter().filter(|at| !self.has_the_focus(*at));
-                        left.filter_map(|at| self.typed(at)).collect()
-                    }
-
-                    fn left_now(&self) -> Vec<Request> {
-                        BOTH.into_iter().filter_map(|at| self.typed(at)).collect()
-                    }
-
-                    fn stepped(&self, at: usize, step: i32) -> Option<Request> {
-                        let next = self.written_and(at, step);
-                        (next != self.counts_from[at]).then(|| one_side(at, next))
-                    }
-
-                    fn stepped_after_what_was_left(&self, at: usize) -> Vec<Request> {
-                        let left = self.left_before();
-                        let is_left = !self.has_the_focus(at) && self.typed(at).is_some();
-                        let next = (self.written(at) + 1).min(LONGEST[at]);
-                        let step = if is_left {
-                            (next != self.written(at)).then(|| one_side(at, next))
-                        } else {
-                            self.stepped(at, 1)
+                            story: Story::default(),
+                            sizes_asked: Vec::new(),
+                            heard: 0,
+                            steps: format!("seed {seed}"),
                         };
-                        left.into_iter().chain(step).collect()
+                        play.happened(What::Heard(0, viewport));
+                        play
                     }
 
-                    fn chosen(&self, segment: usize) -> Option<Request> {
-                        if super::super::segment(&self.window, SIZES) == segment {
-                            return None;
-                        }
-                        Some(match PRESETS.get(segment) {
-                            Some(&viewport) => Request::SetViewport { viewport },
-                            None => Request::Resize {
-                                width: None,
-                                height: None,
-                            },
-                        })
+                    fn happened(&mut self, what: What) {
+                        self.story.0.push((THIS_WINDOW, what));
                     }
 
-                    fn expected(&self, step: Step) -> Vec<Request> {
-                        let back = Request::History {
-                            step: HistoryStep::Back,
-                        };
-                        let reload = Request::History {
-                            step: HistoryStep::Reload,
-                        };
-                        let and = |sent: Vec<Request>, last: Option<Request>| {
-                            sent.into_iter().chain(last).collect()
-                        };
+                    fn has_heard_of(&mut self, viewport: Viewport) {
+                        self.heard += 1;
+                        self.happened(What::Heard(self.heard as u64, viewport));
+                    }
+
+                    fn is_answered(&mut self, id: u64) {
+                        let place = self.sizes_asked.iter().position(|asked| *asked == id);
+                        self.happened(What::Answered(place.unwrap() as u64 + 1));
+                    }
+
+                    fn check(&self) {
+                        let shown = LABELS.map(|label| shown_in(&self.window, label));
+                        assert_eq!(shown, self.story.shown(THIS_WINDOW), "{}", self.steps);
+                        let can_apply = self.story.can_apply(THIS_WINDOW);
+                        let is_enabled = super::can_apply(&self.window);
+                        assert_eq!(is_enabled, can_apply, "{}", self.steps);
+                    }
+
+                    fn side_in_use(&self) -> Option<usize> {
+                        let focused = self.window.screen.tree.focused();
+                        let is_in_use =
+                            |at: &usize| Some(named(&self.window, LABELS[*at])) == focused;
+                        BOTH.into_iter().find(is_in_use)
+                    }
+
+                    fn does(&self, step: Step) -> Option<What> {
                         match step {
-                            Step::GoInto(at) if self.has_sides() => {
-                                let mut sent = self.left_now();
-                                if self.has_the_focus(at) {
-                                    sent.clear();
-                                }
-                                sent
+                            Step::Return if self.side_in_use().is_some() => Some(What::Applied),
+                            Step::Apply(_) if self.story.has_sides(THIS_WINDOW) => {
+                                Some(What::Applied)
                             }
-                            Step::Return if BOTH.iter().any(|at| self.has_the_focus(*at)) => {
-                                self.left_now()
-                            }
-                            Step::PressTheArrow(at) if self.has_sides() => {
-                                let other = 1 - at;
-                                let mut sent = self.stepped_after_what_was_left(at);
-                                if self.has_the_focus(other) {
-                                    sent.extend(self.typed(other));
-                                }
-                                sent
-                            }
-                            Step::StepByKey(by)
-                                if BOTH.iter().any(|at| self.has_the_focus(*at)) =>
-                            {
-                                let step = if by == Key::ArrowUp { 1 } else { -1 };
-                                let side_in_use = BOTH.iter().find(|at| self.has_the_focus(**at));
-                                let stepped = side_in_use.and_then(|at| self.stepped(*at, step));
-                                and(self.left_before(), stepped)
-                            }
-                            Step::StepByTechnology(at) if self.has_sides() => {
-                                let mut sent = self.left_before();
-                                sent.retain(|left| Some(left) != self.typed(at).as_ref());
-                                and(sent, self.stepped(at, 1))
-                            }
-                            Step::LeaveByKeys { .. }
-                            | Step::LeaveByTechnology { is_drawn: true } => self.left_now(),
-                            Step::Frame
-                            | Step::AnotherWindowSets(..)
-                            | Step::AnotherWindowGoesThereAndBack(_)
-                            | Step::AnotherWindowChooses(_)
-                            | Step::GetAnotherTitle
-                            | Step::AnswerInOnePoll(_)
-                            | Step::RefuseOne => self.left_before(),
-                            Step::Choose(segment, _) => and(self.left_now(), self.chosen(segment)),
-                            Step::Reload => and(self.left_before(), Some(reload)),
-                            Step::GoBackByTechnology => and(self.left_now(), Some(back)),
-                            _ => Vec::new(),
+                            Step::Escape if self.side_in_use().is_some() => Some(What::GivenUp),
+                            Step::Choose(segment, _) => self.story.chosen(THIS_WINDOW, segment),
+                            _ => None,
                         }
                     }
 
-                    fn can_refuse(&self) -> bool {
-                        let oldest = self.host.unanswered.front();
-                        self.host.unanswered.len() <= 2 && oldest.is_some_and(|it| it.id.is_some())
+                    fn expected(&self, step: Step, done: Option<&What>) -> Vec<Request> {
+                        let beside = match step {
+                            Step::Reload => Some(HistoryStep::Reload),
+                            Step::GoBackByTechnology => Some(HistoryStep::Back),
+                            _ => None,
+                        };
+                        let beside = beside.map(|step| Request::History { step });
+                        let size = self.story.asked_by(THIS_WINDOW, done);
+                        size.into_iter().chain(beside).collect()
                     }
 
-                    fn refuses_the_newest(&self) -> bool {
-                        let mut later = self.host.unanswered.iter().skip(1);
-                        self.left_before().is_empty() && later.all(|it| it.id.is_none())
-                    }
-
-                    fn is_held(&self, at: usize) -> bool {
-                        self.has_the_focus(at) && (self.is_typed[at] || self.has_a_caret_inside[at])
-                    }
-
-                    fn shown_once_refused(&self) -> [String; 2] {
-                        let is_the_newest = self.refuses_the_newest();
-                        let session = of_both(self.session());
-                        BOTH.map(|at| {
-                            if self.is_held(at) || self.has_the_focus(at) && !is_the_newest {
-                                self.field(at).text().to_owned()
-                            } else if is_the_newest {
-                                session[at].to_string()
-                            } else {
-                                self.written(at).to_string()
-                            }
-                        })
+                    fn hear(&mut self, news: News) {
+                        match news {
+                            News::ARefusal => self.refuse_one(),
+                            News::Answers(answers) => self.answer_in_one_poll(answers),
+                        }
                     }
 
                     fn refuse_one(&mut self) {
-                        let shown = self.shown_once_refused();
-                        let is_the_newest = self.refuses_the_newest();
-                        let refused = self.host.unanswered.pop_front().unwrap();
+                        let oldest = self.host.unanswered.front().and_then(|it| it.id);
+                        let Some(id) = oldest.filter(|_| self.host.unanswered.len() <= 2) else {
+                            return;
+                        };
+                        self.host.unanswered.pop_front();
                         let newest = self.host.unanswered.back();
                         self.host.asked =
                             newest.map_or(self.host.viewport, |newest| newest.viewport);
-                        self.window.receive(vec![is_refused(refused.id.unwrap())]);
-                        assert_eq!(BOTH.map(|at| self.field(at).text()), shown);
-                        for at in BOTH {
-                            if is_the_newest && !self.is_held(at) {
-                                self.counts_from[at] = of_both(self.session())[at];
-                            }
-                        }
+                        self.window.receive(vec![is_refused(id)]);
+                        self.is_answered(id);
                     }
 
-                    fn write(&mut self, at: usize, written: Written, refused_after: Option<usize>) {
-                        let shown = self.field(at).text().to_owned();
+                    fn answer_in_one_poll(&mut self, answers: usize) {
+                        let mut session = self.window.screen.state.view.clone().unwrap();
+                        let answers = answers.min(self.host.unanswered.len());
+                        let answered: Vec<Unanswered> =
+                            self.host.unanswered.drain(..answers).collect();
+                        let mut events = Vec::new();
+                        for answer in answered {
+                            self.host.viewport = answer.viewport;
+                            session.revision += 1;
+                            session.viewport = answer.viewport;
+                            events.push(LinkEvent::Session(Box::new(session.clone())));
+                            events.extend(answer.id.map(is_done));
+                            self.has_heard_of(answer.viewport);
+                            if let Some(id) = answer.id {
+                                self.is_answered(id);
+                            }
+                        }
+                        self.window.receive(events);
+                    }
+
+                    fn write(
+                        &mut self,
+                        at: usize,
+                        written: Written,
+                        heard_after: Option<(usize, News)>,
+                    ) {
+                        let shown = shown_in(&self.window, LABELS[at]);
                         let written = match written {
                             Written::Length(length) => length.to_string(),
                             Written::WhatIsShown => shown,
@@ -10735,83 +11351,63 @@ mod tests {
                                 .chars()
                                 .take(MOST_DIGITS)
                                 .collect(),
+                            Written::NoNumber => "7?".into(),
+                            Written::Nothing => String::new(),
                         };
                         self.window.press_command('a');
-                        self.has_a_caret_inside[at] = false;
-                        for before in 0..=written.len() {
-                            if refused_after == Some(before) && self.can_refuse() {
-                                self.refuse_one();
-                                self.notice(&[]);
-                            }
-                            if let Some(digit) = written.get(before..before + 1) {
-                                write_by_key(&mut self.window, digit);
-                                self.is_typed[at] = true;
-                                self.has_a_caret_inside[at] = true;
-                            }
+                        if written.is_empty() {
+                            self.window.press_key(Key::Backspace);
+                            self.happened(What::Typed(at, String::new()));
+                            self.check();
                         }
-                        assert_eq!(self.field(at).text(), written);
-                    }
-
-                    fn notice(&mut self, sent: &[Request]) {
-                        let session = of_both(self.session());
-                        let is_open = self.host.unanswered.iter().any(|it| it.id.is_some());
-                        let is_overtaken = std::mem::take(&mut self.has_heard_of_a_preset);
-                        for at in BOTH {
-                            for request in sent.iter().filter(|_| !is_overtaken) {
-                                if let Request::Resize { width, height } = *request {
-                                    let length = [width, height][at];
-                                    self.counts_from[at] = length.unwrap_or(self.counts_from[at]);
+                        for before in 0..=written.len() {
+                            if let Some((_, news)) = heard_after.filter(|(at, _)| *at == before) {
+                                self.hear(news);
+                                self.check();
+                                if self.side_in_use() != Some(at) {
+                                    return;
                                 }
                             }
-                            let is_held = self.field(at).is_editing() && self.has_sides();
-                            self.is_typed[at] &= is_held;
-                            self.has_a_caret_inside[at] &= is_held;
-                            if !self.has_sides() || !is_open && (self.is_typed[at] || !is_held) {
-                                self.counts_from[at] = session[at];
+                            if let Some(character) = written.get(before..before + 1) {
+                                write_by_key(&mut self.window, character);
+                                self.happened(What::Typed(at, written[..=before].into()));
+                                self.check();
                             }
                         }
                     }
 
-                    fn take(&mut self, step: Step) {
-                        let has_sides = self.has_sides();
-                        let side_in_use = BOTH.into_iter().find(|at| self.has_the_focus(*at));
+                    fn act(&mut self, step: Step) {
+                        let has_sides = self.story.has_sides(THIS_WINDOW);
+                        let side_in_use = self.side_in_use();
                         let is_in_a_side = side_in_use.is_some();
                         let window = &mut self.window;
                         match step {
                             Step::GoInto(at) if has_sides => {
                                 window.click(centre(window, named(window, LABELS[at])));
                                 window.press_key(Key::ArrowRight);
-                                self.is_typed[at] &= side_in_use == Some(at);
-                                self.has_a_caret_inside[at] = true;
                             }
                             Step::Type {
                                 written,
-                                refused_after,
+                                heard_after,
                             } if is_in_a_side => {
-                                self.write(side_in_use.unwrap(), written, refused_after);
+                                self.write(side_in_use.unwrap(), written, heard_after);
                             }
-                            Step::Return if is_in_a_side => {
-                                window.press_key(Key::Enter);
-                                self.is_typed = [false; 2];
-                                self.has_a_caret_inside = [false; 2];
-                            }
-                            Step::PressTheArrow(at) if has_sides => {
-                                window.click(upper_arrow(window, LABELS[at]));
-                                self.is_typed[at] = false;
-                                self.has_a_caret_inside[at] = false;
-                            }
-                            Step::StepByKey(by) if is_in_a_side => {
-                                window.press_key(by);
-                                self.is_typed = [false; 2];
-                                self.has_a_caret_inside = [false; 2];
-                            }
-                            Step::StepByTechnology(at) if has_sides => {
-                                let field = access_id(named(window, LABELS[at]));
-                                let step = accesskit::Action::Increment;
-                                window.act_by_assistive_technology(step, field);
+                            Step::Return if is_in_a_side => window.press_key(Key::Enter),
+                            Step::Escape if is_in_a_side => window.press_key(Key::Escape),
+                            Step::PressInASide(by) if is_in_a_side => window.press_key(by),
+                            Step::Apply(by) if has_sides && super::can_apply(window) => {
+                                match by {
+                                    By::APress => apply_by_a_press(window),
+                                    By::Keys => {
+                                        let apply = apply_button(window);
+                                        while window.screen.tree.focused() != Some(apply) {
+                                            window.take_without_a_frame(&key(Key::Tab));
+                                        }
+                                        window.take_without_a_frame(&key(Key::Space));
+                                    }
+                                    By::Technology => apply_by_technology(window),
+                                }
                                 window.draw();
-                                self.is_typed[at] = false;
-                                self.has_a_caret_inside[at] = false;
                             }
                             Step::LeaveByKeys { is_drawn } => {
                                 leave_without_a_frame(window);
@@ -10847,7 +11443,7 @@ mod tests {
                                 let there = of_both(self.host.asked).map(|side| side + 1);
                                 let back = of_both(self.host.asked);
                                 for length in [there[at].min(LONGEST[at]), back[at]] {
-                                    self.host.take(None, &one_side(at, length));
+                                    self.host.take(None, &side(LABELS[at], length));
                                 }
                                 window.draw();
                             }
@@ -10856,12 +11452,22 @@ mod tests {
                                 self.host.take(None, &Request::SetViewport { viewport });
                                 window.draw();
                             }
+                            Step::AnotherWindowFreezesAndGoesOn { in_one_poll } => {
+                                let freeze = |session: &mut SessionView| {
+                                    session.frozen = Some(frozen(1));
+                                };
+                                if in_one_poll {
+                                    hear_of_it_and_of_its_end(window, freeze);
+                                } else {
+                                    hear(window, freeze);
+                                    hear(window, |session| session.frozen = None);
+                                }
+                                self.happened(What::GivenUp);
+                            }
                             Step::GetAnotherTitle => {
                                 hear(window, |session| session.title.push('題'));
                             }
-                            Step::AnswerInOnePoll(answers) => self.answer_in_one_poll(answers),
-                            Step::RefuseOne if self.can_refuse() => self.refuse_one(),
-                            Step::RefuseOne => self.window.draw(),
+                            Step::Hear(news) => self.hear(news),
                             Step::LoseTheConnection => {
                                 let mut events = lost_and_back(1);
                                 events.pop();
@@ -10872,73 +11478,63 @@ mod tests {
                                     ..view()
                                 })));
                                 self.window.receive(events);
+                                self.happened(What::GivenUp);
+                                self.has_heard_of(self.host.viewport);
                             }
                             _ => {}
                         }
                     }
 
-                    fn answer_in_one_poll(&mut self, answers: usize) {
-                        let mut session = self.window.screen.state.view.clone().unwrap();
-                        let answers = answers.min(self.host.unanswered.len());
-                        let mut events = Vec::new();
-                        for answer in self.host.unanswered.drain(..answers) {
-                            self.host.viewport = answer.viewport;
-                            if !answer.viewport.custom {
-                                self.counts_from = of_both(answer.viewport);
-                                self.has_heard_of_a_preset = true;
-                                self.is_typed = [false; 2];
-                                self.has_a_caret_inside = [false; 2];
-                            }
-                            session.revision += 1;
-                            session.viewport = answer.viewport;
-                            events.push(LinkEvent::Session(Box::new(session.clone())));
-                            events.extend(answer.id.map(is_done));
-                        }
-                        self.window.receive(events);
-                    }
-
-                    fn sent_while(&mut self, act: impl FnOnce(&mut Self)) -> Vec<Request> {
+                    fn take(&mut self, step: Step) {
+                        self.steps.push_str(&format!(", {step:?}"));
+                        let done = self.does(step);
+                        let expected = self.expected(step, done.as_ref());
                         let earlier = self.window.requests().len();
-                        act(self);
+                        self.act(step);
                         let sent = self.window.requests()[earlier..].to_vec();
+                        assert_eq!(sent, expected, "{}", self.steps);
                         for (id, request) in (earlier as u64 + 1..).zip(&sent) {
                             self.host.take(Some(id), request);
+                            let is_a_reload = matches!(request, Request::History { .. });
+                            self.sizes_asked.extend((!is_a_reload).then_some(id));
                         }
-                        self.notice(&sent);
-                        sent
+                        if let Some(what) = done {
+                            self.happened(what);
+                        }
+                        self.check();
                     }
                 }
 
                 #[test]
-                fn every_side_goes_before_what_the_person_did_later_or_not_at_all() {
+                fn only_what_was_applied_is_sent_and_only_what_was_typed_stays() {
                     let mut text = TextStore::new(Default::default());
                     for seed in 0..SEEDS {
                         let mut dice = Dice::new(seed);
-                        let mut story = Story::new(text);
-                        let mut steps = Vec::new();
-                        while steps.len() < STEPS_OF_A_SEED {
+                        let mut play = Play::new(text, seed);
+                        let mut steps = 0;
+                        while steps < STEPS_OF_A_SEED {
                             for step in Step::thrown(&mut dice) {
-                                steps.push(step);
-                                println!("seed {seed}, {step:?}");
-                                let expected = story.expected(step);
-                                let sent = story.sent_while(|story| story.take(step));
-                                assert_eq!(sent, expected, "seed {seed} after {steps:?}");
+                                steps += 1;
+                                play.take(step);
                             }
                         }
-                        let leave = Step::LeaveByKeys { is_drawn: true };
-                        story.sent_while(|story| story.take(leave));
-                        while !story.host.unanswered.is_empty() {
-                            let sent = story.sent_while(|story| story.answer_in_one_poll(1));
-                            assert_eq!(sent, [], "seed {seed} after {steps:?}");
+                        for step in [
+                            Step::Apply(By::APress),
+                            Step::LeaveByKeys { is_drawn: true },
+                        ] {
+                            play.take(step);
                         }
-                        let viewport = story.host.viewport;
+                        while !play.host.unanswered.is_empty() {
+                            play.take(Step::Hear(News::Answers(1)));
+                        }
+                        let viewport = play.host.viewport;
                         let is_the_session = |preset: &Viewport| *preset == viewport;
                         let segment = PRESETS.iter().position(is_the_session);
-                        let shown = super::super::segment(&story.window, SIZES);
-                        assert_eq!(shown, segment.unwrap_or(CUSTOM_SEGMENT), "seed {seed}");
-                        let sides = BOTH.map(|at| story.written(at));
-                        assert_eq!(sides, of_both(viewport), "seed {seed} after {steps:?}");
-                        text = story.window.text;
+                        let shown = super::super::segment(&play.window, SIZES);
+                        let steps = &play.steps;
+                        assert_eq!(shown, segment.unwrap_or(CUSTOM_SEGMENT), "{steps}");
+                        assert_eq!(sides_shown(&play.window), of_both(viewport), "{steps}");
+                        text = play.window.text;
                     }
                 }
             }

@@ -1,30 +1,24 @@
-use std::sync::Arc;
-
 use noa_gpui_core::style::{AlignItems, FlexDirection, FlexWrap, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, NumberInput, SegmentMode, SegmentedControl,
-    SelectionChanged, TextChanged, TextField, TextSubmitted, ValueChanged, parse_number,
+    Button, ButtonClicked, Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged,
+    TextChanged, TextField, TextSubmitted, parse_number,
 };
 use noa_gpui_core::{
-    Event, ImeContext, Key, Length, Message, PointerButton, Shortcut, ShortcutPressed, Style,
-    StylePatch, UiTree, WidgetId,
+    Event, Key, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
 };
-use noa_gpui_scene::Rect;
 use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
 use super::panel::{Action, Asked, Mode, Panel, UiState};
-use super::preview::{flush_the_page_area, take_the_input_that_waits};
+use super::preview::take_the_input_that_waits;
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
 
 const ADDRESS_MIN_WIDTH: f32 = 180.0;
 const FIELD_MAX_WIDTH: f32 = 4_000.0;
-const SIDE_FIELD_WIDTH: f32 = 84.0;
+const SIDE_FIELD_WIDTH: f32 = 64.0;
 const SHORTEST_SIDE: f64 = 200.0;
-const ARROWS_WIDTH: f32 = 16.0;
-const ARROWS_INSET: f32 = 3.0;
 const GAP: f32 = 8.0;
 const PRESETS: [(&str, Viewport); 3] = [
     ("モバイル", Viewport::MOBILE),
@@ -35,6 +29,7 @@ const CUSTOM: &str = "カスタム";
 const CUSTOM_SEGMENT: usize = PRESETS.len();
 const RELOAD: &str = "再読み込み";
 const STOP: &str = "中止";
+const APPLY: &str = "適用";
 const FROZEN: &str = "ページは注釈のために止まっています。注釈を終えてから操作してください";
 
 fn is_live(state: &UiState) -> bool {
@@ -85,180 +80,61 @@ fn resize(width: Option<u32>, height: Option<u32>) -> Action {
     Action::Request(Request::Resize { width, height })
 }
 
-fn resize_if_any(width: Option<u32>, height: Option<u32>) -> Vec<Action> {
-    let has_a_side = width.or(height).is_some();
-    has_a_side
-        .then(|| resize(width, height))
-        .into_iter()
-        .collect()
+#[derive(Clone, Copy, PartialEq)]
+enum Shows {
+    TheSession,
+    WhatIsTyped,
+    WhatWasApplied,
 }
 
 struct Side {
     field: WidgetId,
     of: fn(Viewport) -> u32,
-    typed: Option<String>,
-    is_undone: bool,
-    counts_from: u32,
-    follows_once_left: bool,
+    longest: f64,
+    shows: Shows,
 }
 
 impl Side {
-    fn is_edited(&self, tree: &UiTree) -> bool {
-        tree.get::<NumberInput>(self.field)
-            .is_some_and(NumberInput::is_editing)
+    fn is_composed(&self, tree: &UiTree) -> bool {
+        tree.get::<TextField>(self.field)
+            .is_some_and(|field| !field.composition().is_empty())
     }
 
-    fn is_typed(&self, tree: &UiTree) -> bool {
-        let input = tree.get::<NumberInput>(self.field);
-        self.is_edited(tree) && input.map(NumberInput::text) == self.typed.as_deref()
-    }
-
-    fn is_left(&self, tree: &UiTree) -> bool {
-        self.is_edited(tree) && tree.focused() != Some(self.field)
-    }
-
-    fn length(&self, tree: &UiTree) -> Option<u32> {
-        let input = tree.get::<NumberInput>(self.field)?;
-        Some(input.value() as u32)
-    }
-
-    fn shows(&self, tree: &UiTree, length: u32) -> bool {
-        tree.get::<NumberInput>(self.field).is_some_and(|input| {
-            input.value() == f64::from(length) && input.text() == length.to_string()
-        })
-    }
-
-    fn show(&mut self, tree: &mut UiTree, length: u32) {
-        self.typed = None;
-        self.is_undone = false;
-        self.counts_from = length;
-        if !self.shows(tree, length) {
-            tree.update::<NumberInput, _>(self.field, |input, cx| {
-                input.set_value(cx, length.into());
-            });
-        }
-    }
-
-    fn show_as_a_whole(&mut self, tree: &mut UiTree, text: &mut TextStore, length: u32) {
-        self.show(tree, length);
-        tree.dispatch(Event::ImeSelect(0..length.to_string().len()), text);
-    }
-
-    fn show_beneath_a_composition(&mut self, tree: &mut UiTree, text: &mut TextStore, length: u32) {
-        let composition = composition_in(tree, text);
-        if composition.is_some() {
-            let nothing = Event::Composition {
-                text: String::new(),
-                cursor: None,
-            };
-            tree.dispatch(nothing, text);
-        }
-        self.show_as_a_whole(tree, text, length);
-        if let Some(composition) = composition {
-            tree.dispatch(composition, text);
-        }
-    }
-
-    fn is_selected_as_a_whole(&self, tree: &UiTree, text: &TextStore) -> bool {
-        let is_whole = |context: ImeContext| {
-            let replaced = context.composition.unwrap_or(context.selection);
-            replaced == (0..context.text.len())
-        };
-        tree.focused() == Some(self.field) && tree.ime_context(text).is_some_and(is_whole)
-    }
-
-    fn is_stepped_by(&self, event: &Event, tree: &UiTree) -> bool {
-        match event {
-            Event::KeyDown { key, .. } => matches!(
-                key,
-                Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown
-            ),
-            Event::PointerDown {
-                pos,
-                button: PointerButton::Primary,
-            } => {
-                // NumberInput::stepper_rect of noa-gpui-core 0.4.0.
-                let arrows = tree.window_rect(self.field).map(|field| {
-                    let left = field.right() - ARROWS_WIDTH - ARROWS_INSET;
-                    let height = field.height - 2.0 * ARROWS_INSET;
-                    Rect::new(left, field.y + ARROWS_INSET, ARROWS_WIDTH, height)
-                });
-                arrows.is_some_and(|arrows| arrows.contains(*pos))
-                    && tree.hit_test(*pos) == Some(self.field)
+    fn show(&self, tree: &mut UiTree, length: u32) {
+        let length = length.to_string();
+        tree.update::<TextField, _>(self.field, |field, cx| {
+            if field.text() == length {
+                return;
             }
-            _ => false,
-        }
-    }
-
-    fn before_the_field_has(&mut self, event: &Event, tree: &mut UiTree, text: &mut TextStore) {
-        let Some(typed) = self.typed.clone().filter(|_| self.is_typed(tree)) else {
-            return;
-        };
-        if tree.focused() != Some(self.field) || composition_in(tree, text).is_some() {
-            return;
-        }
-        let is_key = |wanted| matches!(event, Event::KeyDown { key, .. } if *key == wanted);
-        let is_a_number = parse_number(&typed, "").is_some();
-        let is_replaced = self.is_stepped_by(event, tree) || !is_a_number && is_key(Key::Enter);
-        if is_key(Key::Escape) {
-            self.show_as_a_whole(tree, text, self.counts_from);
-        } else if is_replaced && self.length(tree) != Some(self.counts_from) {
-            self.show_as_a_whole(tree, text, self.counts_from);
-            tree.dispatch(Event::Text(typed), text);
-        }
-    }
-
-    fn has_typed(&mut self, typed: &str, is_undone: bool, tree: &UiTree) {
-        let before = self.length(tree);
-        let before = before.filter(|before| is_undone && before.to_string() == typed);
-        self.is_undone = before.is_some();
-        match before {
-            Some(before) => {
-                self.typed = None;
-                self.counts_from = before;
+            let was_selected_as_a_whole = field.selection() == (0..field.text().len());
+            let whole = 0..length.len();
+            field.set_text(cx, length);
+            if was_selected_as_a_whole {
+                field.select(cx, whole);
             }
-            None => self.typed = Some(typed.to_owned()),
+        });
+    }
+
+    fn follow(&mut self, tree: &mut UiTree, session: Viewport, is_unanswered: bool) {
+        if self.shows == Shows::WhatWasApplied && !is_unanswered {
+            self.shows = Shows::TheSession;
+        }
+        if self.shows == Shows::TheSession {
+            self.show(tree, (self.of)(session));
         }
     }
 
-    fn takes(&mut self, length: u32) -> Option<u32> {
-        self.typed = None;
-        self.is_undone = false;
-        let counted_from = std::mem::replace(&mut self.counts_from, length);
-        (length != counted_from).then_some(length)
-    }
-
-    fn takes_what_is_typed(&mut self, tree: &mut UiTree) -> Option<u32> {
-        let typed = self.typed.take()?;
-        if parse_number(&typed, "").is_none() {
-            self.show(tree, self.counts_from);
+    fn apply(&mut self, tree: &mut UiTree) -> Option<u32> {
+        if self.shows != Shows::WhatIsTyped {
             return None;
         }
-        self.takes(self.length(tree)?)
+        self.shows = Shows::TheSession;
+        let typed = parse_number(tree.get::<TextField>(self.field)?.text(), "")?;
+        let length = typed.clamp(SHORTEST_SIDE, self.longest).round() as u32;
+        self.shows = Shows::WhatWasApplied;
+        self.show(tree, length);
+        Some(length)
     }
-
-    fn drop_what_is_typed(&mut self, tree: &mut UiTree) {
-        self.follows_once_left = false;
-        self.show(tree, self.counts_from);
-    }
-
-    fn has_to_follow(&self, tree: &UiTree) -> bool {
-        self.follows_once_left && !self.is_edited(tree)
-    }
-}
-
-fn composition_in(tree: &UiTree, text: &TextStore) -> Option<Event> {
-    let context = tree.ime_context(text)?;
-    let composed = context.composition?;
-    let from_its_start = |place: usize| place - composed.start;
-    let cursor = (
-        from_its_start(context.selection.start),
-        from_its_start(context.selection.end),
-    );
-    Some(Event::Composition {
-        text: context.text[composed].to_owned(),
-        cursor: Some(cursor),
-    })
 }
 
 pub(crate) struct Toolbar {
@@ -271,50 +147,13 @@ pub(crate) struct Toolbar {
     sides: WidgetId,
     width: Side,
     height: Side,
+    apply: WidgetId,
+    session: Option<Viewport>,
     shown_url: String,
     edited: bool,
-    is_undoing: bool,
-    resized: Asked,
-    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Toolbar {
-    pub(super) fn has_left_a_side(&self, tree: &UiTree) -> bool {
-        self.width.is_left(tree) || self.height.is_left(tree)
-    }
-
-    pub(super) fn before_a_field_has(
-        &mut self,
-        event: &Event,
-        tree: &mut UiTree,
-        text: &mut TextStore,
-    ) {
-        self.is_undoing = matches!(
-            event,
-            Event::KeyDown { key: Key::Char('z'), modifiers }
-                if modifiers.command && !modifiers.shift
-        );
-        for side in [&mut self.width, &mut self.height] {
-            side.before_the_field_has(event, tree, text);
-        }
-    }
-
-    pub(super) fn ask_for_what_was_left(&mut self, tree: &mut UiTree) -> Vec<Action> {
-        let mut left = |side: &mut Side| {
-            if side.is_edited(tree) {
-                return None;
-            }
-            side.is_undone = false;
-            side.takes_what_is_typed(tree)
-        };
-        let (width, height) = (left(&mut self.width), left(&mut self.height));
-        let asked = resize_if_any(width, height);
-        if asked.is_empty() {
-            return asked;
-        }
-        flush_the_page_area(tree).into_iter().chain(asked).collect()
-    }
-
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
         if self.shown_url == url {
             return;
@@ -327,14 +166,17 @@ impl Toolbar {
         tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, url));
     }
 
-    fn follow_viewport(
-        &mut self,
-        tree: &mut UiTree,
-        text: &mut TextStore,
-        viewport: Viewport,
-        state: &UiState,
-    ) {
-        let preset = preset_of(viewport);
+    fn both_sides(&mut self) -> [&mut Side; 2] {
+        [&mut self.width, &mut self.height]
+    }
+
+    fn follow_viewport(&mut self, tree: &mut UiTree, state: &UiState) {
+        let viewport = state.view.as_ref().map(|view| view.viewport);
+        self.session = viewport.or(self.session);
+        let Some(session) = self.session else {
+            return;
+        };
+        let preset = preset_of(session);
         let segment = preset.unwrap_or(CUSTOM_SEGMENT);
         tree.update::<SegmentedControl, _>(self.viewports, |choice, cx| {
             if !choice.selected()[segment] {
@@ -343,44 +185,37 @@ impl Toolbar {
         });
         tree.set_hidden(self.sides, preset.is_some());
 
-        let answered = std::mem::replace(&mut self.resized, state.resized) != state.resized;
-        let is_refused = answered && matches!(state.resized, Asked::Refused(_));
-        let at_once = preset.is_some() || !is_live(state);
-        let is_open = matches!(state.resized, Asked::Open(_));
-        for side in [&mut self.width, &mut self.height] {
-            let length = (side.of)(viewport);
-            let is_held = !at_once && (side.is_edited(tree) || side.typed.is_some());
-            if !is_held {
-                if at_once || !is_open {
-                    side.show(tree, length);
-                }
-            } else if !is_open {
-                if side.is_typed(tree) {
-                    side.counts_from = length;
-                } else if is_refused && !side.is_undone && side.is_selected_as_a_whole(tree, text) {
-                    side.show_beneath_a_composition(tree, text, length);
-                }
-            }
-            side.follows_once_left = is_held && !is_open && !side.shows(tree, length);
+        if preset.is_some() || !is_live(state) {
+            self.end_the_typing();
+        }
+        let is_unanswered = matches!(state.resized, Asked::Open(_));
+        let mut is_any_typed = false;
+        for side in self.both_sides() {
+            side.follow(tree, session, is_unanswered);
+            is_any_typed |= side.shows == Shows::WhatIsTyped;
+        }
+        tree.set_enabled(self.apply, is_any_typed);
+    }
+
+    fn end_the_typing(&mut self) {
+        for side in self.both_sides() {
+            side.shows = Shows::TheSession;
         }
     }
 
-    fn choose_viewport(&mut self, segment: usize, tree: &mut UiTree) -> Action {
+    fn apply_what_is_typed(&mut self, tree: &mut UiTree) -> Vec<Action> {
+        let [width, height] = self.both_sides().map(|side| side.apply(tree));
+        let has_a_side = width.or(height).is_some();
+        let resized = has_a_side.then(|| resize(width, height));
+        resized.into_iter().collect()
+    }
+
+    fn choose_viewport(&mut self, segment: usize) -> Action {
+        self.end_the_typing();
         match PRESETS.get(segment) {
-            Some(&(_, viewport)) => {
-                self.end_the_editing(tree);
-                Action::Request(Request::SetViewport { viewport })
-            }
+            Some(&(_, viewport)) => Action::Request(Request::SetViewport { viewport }),
             None => resize(None, None),
         }
-    }
-
-    fn end_the_editing(&mut self, tree: &mut UiTree) {
-        for side in [&mut self.width, &mut self.height] {
-            side.drop_what_is_typed(tree);
-        }
-        // noa-gpui-core 0.4.0 repeats the step of a held arrow until its field loses the pointer.
-        tree.set_enabled(self.sides, false);
     }
 
     fn open(&mut self, address: &str, state: &UiState) -> Vec<Action> {
@@ -414,36 +249,25 @@ impl Toolbar {
         {
             return self.open(address, state);
         }
-        if let Some(TextChanged(text)) = message.downcast_ref() {
+        let is_a_click = message.downcast_ref::<ButtonClicked>().is_some();
+        let is_a_return = message.downcast_ref::<TextSubmitted>().is_some();
+        let ways_to_apply = [self.apply, self.width.field, self.height.field];
+        if (is_a_click || is_a_return) && ways_to_apply.contains(&source) {
+            return self.apply_what_is_typed(tree);
+        }
+        if message.downcast_ref::<TextChanged>().is_some() {
             self.edited |= source == self.address;
-            for side in [&mut self.width, &mut self.height] {
+            for side in self.both_sides() {
                 if source == side.field {
-                    side.has_typed(text, self.is_undoing, tree);
+                    side.shows = Shows::WhatIsTyped;
                 }
             }
             return Vec::new();
         }
-        if message.downcast_ref::<TextSubmitted>().is_some() {
-            let mut taken = |side: &mut Side| {
-                let is_submitted = source == side.field;
-                is_submitted
-                    .then(|| side.takes_what_is_typed(tree))
-                    .flatten()
-            };
-            return resize_if_any(taken(&mut self.width), taken(&mut self.height));
-        }
         if let Some(SelectionChanged(segment)) = message.downcast_ref()
             && source == self.viewports
         {
-            return vec![self.choose_viewport(*segment, tree)];
-        }
-        if let Some(ValueChanged(value)) = message.downcast_ref() {
-            let length = *value as u32;
-            let changed = |side: &mut Side| {
-                let is_changed = source == side.field;
-                is_changed.then(|| side.takes(length)).flatten()
-            };
-            return resize_if_any(changed(&mut self.width), changed(&mut self.height));
+            return vec![self.choose_viewport(*segment)];
         }
         if message.downcast_ref::<ShortcutPressed>().is_some() {
             if source == self.address {
@@ -457,7 +281,7 @@ impl Toolbar {
             };
             return request.into_iter().collect();
         }
-        if message.downcast_ref::<ButtonClicked>().is_some() {
+        if is_a_click {
             return self.press(source, state).into_iter().collect();
         }
         Vec::new()
@@ -513,7 +337,7 @@ pub(super) fn full_width_field(
 }
 
 impl Panel for Toolbar {
-    fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
+    fn build(tree: &mut UiTree, parent: WidgetId, _state: &UiState) -> Self {
         let bar = tree.insert(
             Some(parent),
             Container::new(Style {
@@ -558,7 +382,7 @@ impl Panel for Toolbar {
         let address = full_width_field(tree, address_slot, "http://localhost:3000", "アドレス");
         let annotate = button(tree, bar, "注釈");
 
-        let sizes = tree.insert(Some(bar), group());
+        let sizes = tree.insert(Some(bar), group().wrap(true));
         let viewports = tree.insert(
             Some(sizes),
             SegmentedControl::new(
@@ -572,23 +396,20 @@ impl Panel for Toolbar {
         let side = |tree: &mut UiTree, longest: f64, label: &str, of| {
             let field = tree.insert(
                 Some(sides),
-                NumberInput::new(SHORTEST_SIDE, longest, SHORTEST_SIDE)
-                    .width(SIDE_FIELD_WIDTH)
-                    .scrubbable(false),
+                TextField::new("", crate::appearance::font(SIDE_FIELD_WIDTH)),
             );
             tree.set_accessible_label(field, label);
             Side {
                 field,
                 of,
-                typed: None,
-                is_undone: false,
-                counts_from: SHORTEST_SIDE as u32,
-                follows_once_left: false,
+                longest,
+                shows: Shows::TheSession,
             }
         };
         let width = side(tree, 3840.0, "幅", |viewport| viewport.width);
         tree.insert(Some(sides), Text::Note.label("×"));
         let height = side(tree, 2160.0, "高さ", |viewport| viewport.height);
+        let apply = button(tree, sides, APPLY);
         tree.set_hidden(sides, true);
 
         tree.add_shortcut(Shortcut::command('l'), address);
@@ -605,15 +426,14 @@ impl Panel for Toolbar {
             sides,
             width,
             height,
+            apply,
+            session: None,
             shown_url: String::new(),
             edited: false,
-            is_undoing: false,
-            resized: Asked::Never,
-            wake: state.wake.clone(),
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
+    fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
         let loading = step(state, HistoryStep::Stop).is_some();
         tree.update::<Button, _>(self.reload, |button, cx| {
             button.set_label(cx, if loading { STOP } else { RELOAD });
@@ -633,11 +453,24 @@ impl Panel for Toolbar {
         });
         if let Some(view) = &state.view {
             self.follow_url(tree, &view.url);
-            self.follow_viewport(tree, text, view.viewport, state);
-        } else {
-            self.width.drop_what_is_typed(tree);
-            self.height.drop_what_is_typed(tree);
         }
+        self.follow_viewport(tree, state);
+    }
+
+    fn before_input(&mut self, event: &Event, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
+        let focused = tree.focused();
+        let is_focused = |side: &&mut Side| Some(side.field) == focused;
+        let Some(side) = self.both_sides().into_iter().find(is_focused) else {
+            return Vec::new();
+        };
+        match event {
+            Event::Composition { text, .. } if !text.is_empty() => side.shows = Shows::WhatIsTyped,
+            Event::KeyDown {
+                key: Key::Escape, ..
+            } if !side.is_composed(tree) => self.end_the_typing(),
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -650,10 +483,160 @@ impl Panel for Toolbar {
         in_order.extend(actions);
         in_order
     }
+}
 
-    fn placed(&mut self, tree: &UiTree) {
-        if self.width.has_to_follow(tree) || self.height.has_to_follow(tree) {
-            (self.wake)();
+#[cfg(test)]
+pub(super) mod story {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(in crate::ui) enum What {
+        Typed(usize, String),
+        Applied,
+        GivenUp,
+        Chosen(usize),
+        Heard(u64, Viewport),
+        Answered(u64),
+    }
+
+    #[derive(Default)]
+    pub(in crate::ui) struct Story(pub Vec<(usize, What)>);
+
+    impl Story {
+        fn backwards(
+            &self,
+            window: usize,
+            until: usize,
+        ) -> impl Iterator<Item = (usize, &What)> + '_ {
+            let is_of_the_window = move |(_, (of, _)): &(usize, &(usize, What))| *of == window;
+            let earlier = self.0[..until].iter().enumerate();
+            let of_the_window = earlier.filter(is_of_the_window);
+            of_the_window.map(|(place, (_, what))| (place, what)).rev()
+        }
+
+        fn session(&self, window: usize, until: usize) -> Viewport {
+            let heard = self.backwards(window, until).filter_map(|(_, what)| {
+                let What::Heard(revision, viewport) = what else {
+                    return None;
+                };
+                Some((*revision, *viewport))
+            });
+            let newest = heard.max_by_key(|(revision, _)| *revision);
+            newest.map_or(Viewport::DESKTOP, |(_, viewport)| viewport)
+        }
+
+        pub fn has_sides(&self, window: usize) -> bool {
+            self.session(window, self.0.len()).custom
+        }
+
+        fn ends_the_typing(&self, window: usize, place: usize) -> bool {
+            match self.0[place].1 {
+                What::GivenUp | What::Chosen(_) => true,
+                What::Heard(..) => !self.session(window, place + 1).custom,
+                What::Typed(..) | What::Applied | What::Answered(_) => false,
+            }
+        }
+
+        fn typed(&self, window: usize, side: usize, until: usize) -> Option<&str> {
+            for (place, what) in self.backwards(window, until) {
+                match what {
+                    What::Typed(of, text) if *of == side => return Some(text),
+                    What::Applied => return None,
+                    _ if self.ends_the_typing(window, place) => return None,
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn applied(&self, window: usize, until: usize) -> [Option<u32>; 2] {
+            [(0, 3840), (1, 2160)].map(|(side, longest)| {
+                let written = self.typed(window, side, until)?.parse::<u32>().ok()?;
+                Some(written.clamp(200, longest))
+            })
+        }
+
+        pub fn requests(&self, window: usize, until: usize) -> usize {
+            let asks = |(place, what): &(usize, &What)| match what {
+                What::Applied => self.applied(window, *place) != [None, None],
+                What::Chosen(_) => true,
+                _ => false,
+            };
+            self.backwards(window, until).filter(asks).count()
+        }
+
+        fn kept_until_the_answer(&self, window: usize, side: usize) -> Option<u32> {
+            let (mut later_answers, end) = (Vec::new(), self.0.len());
+            for (place, what) in self.backwards(window, end) {
+                match what {
+                    What::Answered(id) => later_answers.push((place, *id)),
+                    What::Applied if self.typed(window, side, place).is_some() => {
+                        let settles_the_newest = |(place, id): &(usize, u64)| {
+                            self.requests(window, *place) as u64 == *id
+                        };
+                        let is_settled = later_answers.iter().any(settles_the_newest);
+                        return self.applied(window, place)[side].filter(|_| !is_settled);
+                    }
+                    _ if self.ends_the_typing(window, place) => return None,
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        pub fn shown(&self, window: usize) -> [String; 2] {
+            let end = self.0.len();
+            let session = self.session(window, end);
+            [(0, session.width), (1, session.height)].map(|(side, length)| {
+                let typed = self.typed(window, side, end).map(str::to_owned);
+                let kept = || self.kept_until_the_answer(window, side);
+                typed.unwrap_or_else(|| kept().unwrap_or(length).to_string())
+            })
+        }
+
+        pub fn can_apply(&self, window: usize) -> bool {
+            let is_typed = |side| self.typed(window, side, self.0.len()).is_some();
+            [0, 1].into_iter().any(is_typed)
+        }
+
+        pub fn reached_last(&self) -> [u32; 2] {
+            let mut reached = [1280, 800];
+            for (place, (window, what)) in self.0.iter().enumerate() {
+                let asked = match what {
+                    What::Applied => self.applied(*window, place),
+                    What::Chosen(segment) => match PRESETS.get(*segment) {
+                        Some((_, preset)) => [Some(preset.width), Some(preset.height)],
+                        None => [None, None],
+                    },
+                    _ => continue,
+                };
+                for (side, length) in reached.iter_mut().zip(asked) {
+                    *side = length.unwrap_or(*side);
+                }
+            }
+            reached
+        }
+
+        pub fn chosen(&self, window: usize, segment: usize) -> Option<What> {
+            let session = self.session(window, self.0.len());
+            let shown = preset_of(session).unwrap_or(CUSTOM_SEGMENT);
+            (segment != shown).then_some(What::Chosen(segment))
+        }
+
+        pub fn asked_by(&self, window: usize, done: Option<&What>) -> Option<Request> {
+            let [width, height] = match done? {
+                What::Applied => {
+                    let applied = self.applied(window, self.0.len());
+                    applied.iter().flatten().next()?;
+                    applied
+                }
+                What::Chosen(segment) => match PRESETS.get(*segment) {
+                    Some(&(_, viewport)) => return Some(Request::SetViewport { viewport }),
+                    None => [None, None],
+                },
+                _ => return None,
+            };
+            Some(Request::Resize { width, height })
         }
     }
 }
@@ -662,7 +645,6 @@ impl Panel for Toolbar {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     use noa_gpui_core::widgets::Container;
     use noa_gpui_core::{
@@ -671,7 +653,9 @@ mod tests {
     use noa_gpui_scene::{Point, Size};
     use web_preview::model::{Feedback, FrozenFrame};
 
+    use super::super::panel::reaches_the_panels_first;
     use super::super::preview::dice::Dice;
+    use super::story::{Story, What};
     use super::*;
 
     const WINDOW: Size = Size::new(900.0, 200.0);
@@ -681,7 +665,6 @@ mod tests {
         text: TextStore,
         toolbar: Toolbar,
         state: UiState,
-        woken: Arc<AtomicBool>,
         requests: u64,
     }
 
@@ -693,8 +676,6 @@ mod tests {
         fn with(text: TextStore) -> Self {
             let mut tree = UiTree::new();
             let root = tree.insert(None, Container::column());
-            let woken = Arc::new(AtomicBool::new(false));
-            let wake = woken.clone();
             let state = UiState {
                 view: Some(view()),
                 lost: None,
@@ -708,7 +689,7 @@ mod tests {
                 selected: None,
                 resized: Asked::Never,
                 inspected: Asked::Never,
-                wake: Arc::new(move || wake.store(true, Ordering::Relaxed)),
+                wake: Arc::new(|| {}),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);
             let mut bench = Self {
@@ -716,7 +697,6 @@ mod tests {
                 text,
                 toolbar,
                 state,
-                woken,
                 requests: 0,
             };
             bench.sync();
@@ -743,13 +723,6 @@ mod tests {
             self.tree.prepare(WINDOW, &mut self.text);
             let actions = self.handle_messages();
             self.tree.prepare(WINDOW, &mut self.text);
-            self.toolbar.placed(&self.tree);
-            if self.woken.swap(false, Ordering::Relaxed) {
-                self.sync();
-                self.tree.prepare(WINDOW, &mut self.text);
-                self.toolbar.placed(&self.tree);
-                assert!(!self.woken.load(Ordering::Relaxed));
-            }
             actions
         }
 
@@ -786,8 +759,14 @@ mod tests {
         }
 
         fn send(&mut self, event: Event) -> Vec<Action> {
-            self.toolbar
-                .before_a_field_has(&event, &mut self.tree, &mut self.text);
+            if reaches_the_panels_first(&event) {
+                let toolbar = &mut self.toolbar;
+                assert_eq!(
+                    toolbar.before_input(&event, &mut self.tree, &self.state),
+                    []
+                );
+                self.sync();
+            }
             self.tree.dispatch(event, &mut self.text);
             let mut actions = self.handle_messages();
             actions.extend(self.lay_out());
@@ -802,10 +781,6 @@ mod tests {
                 actions.extend(next);
                 self.sync();
             }
-            let left = self.toolbar.ask_for_what_was_left(&mut self.tree);
-            self.ask(&left);
-            actions.extend(left);
-            self.sync();
             actions
         }
 
@@ -824,7 +799,7 @@ mod tests {
             actions
         }
 
-        fn step_up(&mut self, side: WidgetId) -> Vec<Action> {
+        fn click_at_the_right_edge_of(&mut self, side: WidgetId) -> Vec<Action> {
             let rect = self.tree.window_rect(side).unwrap();
             self.click_at(Point::new(rect.right() - 10.0, rect.y + rect.height / 4.0))
         }
@@ -842,13 +817,26 @@ mod tests {
             assert_eq!(self.send(Event::Text(text.into())), []);
         }
 
+        fn write_and_return(&mut self, side: WidgetId, length: u32) -> Vec<Action> {
+            self.write(side, &length.to_string());
+            self.press(Key::Enter)
+        }
+
+        fn click_apply(&mut self) -> Vec<Action> {
+            self.click(self.toolbar.apply)
+        }
+
+        fn can_apply(&self) -> bool {
+            self.tree.is_enabled(self.toolbar.apply)
+        }
+
         fn sides(&self) -> [WidgetId; 2] {
             [self.toolbar.width.field, self.toolbar.height.field]
         }
 
         fn shown_size(&self) -> [&str; 2] {
             self.sides()
-                .map(|side| self.tree.get::<NumberInput>(side).unwrap().text())
+                .map(|side| self.tree.get::<TextField>(side).unwrap().text())
         }
 
         fn choose(&mut self, segment: usize) -> Vec<Action> {
@@ -1101,80 +1089,98 @@ mod tests {
     }
 
     #[test]
-    fn a_side_that_was_not_changed_follows_another_window_once_it_is_left() {
+    fn a_side_that_was_not_changed_follows_another_window_also_while_it_has_the_focus() {
         let ways_to_leave: [fn(&mut Bench, WidgetId) -> Vec<Action>; 3] = [
             |bench, other| bench.click(other),
             |bench, _| bench.press(Key::Tab),
             |bench, _| bench.click(bench.toolbar.address),
         ];
-        for (left, elsewhere, asked) in [
-            (0, size(900, 800), height(801)),
-            (1, size(600, 900), width(601)),
-        ] {
+        for (left, elsewhere) in [(0, size(900, 800)), (1, size(600, 900))] {
             for leave in ways_to_leave {
                 let mut bench = Bench::custom(600, 800);
                 let (side, other) = (bench.sides()[left], bench.sides()[1 - left]);
                 bench.click(side);
                 bench.change(|view| view.viewport = elsewhere);
-                assert_eq!(bench.shown_size(), ["600", "800"]);
+                assert_eq!(bench.shown_size(), digits(elsewhere));
                 assert_eq!(leave(&mut bench, other), []);
                 assert_eq!(bench.shown_size(), digits(elsewhere));
                 bench.click(other);
-                assert_eq!(bench.press(Key::ArrowUp), asked);
+                assert_eq!(bench.press(Key::ArrowUp), []);
+                assert_eq!(bench.shown_size(), digits(elsewhere));
+                assert!(!bench.can_apply());
             }
         }
     }
 
     #[test]
-    fn a_step_of_one_side_keeps_the_other_as_another_window_set_it() {
-        for (left, elsewhere, asked, merged) in [
-            (0, size(900, 800), height(801), size(900, 801)),
-            (1, size(600, 900), width(601), size(601, 900)),
+    fn no_key_steps_a_side() {
+        for at in [0, 1] {
+            let mut bench = Bench::custom(600, 800);
+            let side = bench.sides()[at];
+            for (is_typed, shown) in [(false, ["600", "800"][at]), (true, "700")] {
+                if is_typed {
+                    bench.write(side, shown);
+                }
+                for key in [Key::ArrowUp, Key::ArrowDown, Key::PageUp, Key::PageDown] {
+                    assert_eq!(bench.press(key), [], "{key:?}");
+                    assert_eq!(bench.shown_size()[at], shown, "{key:?}");
+                    assert_eq!(bench.can_apply(), is_typed, "{key:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_of_one_side_keeps_the_other_as_another_window_set_it() {
+        for (left, elsewhere, length, asked, merged) in [
+            (0, size(900, 800), 801, height(801), size(900, 801)),
+            (1, size(600, 900), 601, width(601), size(601, 900)),
         ] {
             let mut bench = Bench::custom(600, 800);
             let (side, other) = (bench.sides()[left], bench.sides()[1 - left]);
             bench.click(side);
             bench.change(|view| view.viewport = elsewhere);
-            assert_eq!(bench.step_up(other), asked);
+            assert_eq!(bench.write_and_return(other, length), asked);
             bench.answer(merged);
             assert_eq!(bench.shown_size(), digits(merged));
         }
     }
 
     #[test]
-    fn a_side_that_was_typed_is_sent_although_another_window_set_it() {
-        for leave_by_a_step in [false, true] {
+    fn a_side_that_was_typed_is_applied_although_another_window_set_it() {
+        for leave_at_the_edge in [false, true] {
             let mut bench = Bench::custom(600, 800);
             let [wide, high] = bench.sides();
             bench.write(wide, "700");
             bench.change(|view| view.viewport = size(900, 800));
-            let (sent, asked, merged) = if leave_by_a_step {
-                let asked = [height(801), width(700)].concat();
-                (bench.step_up(high), asked, size(700, 801))
+            let sent = if leave_at_the_edge {
+                bench.click_at_the_right_edge_of(high)
             } else {
-                (bench.click(high), width(700), size(700, 800))
+                bench.click(high)
             };
-            assert_eq!(sent, asked);
+            assert_eq!(sent, []);
+            assert_eq!(bench.shown_size(), ["700", "800"]);
+            assert_eq!(bench.click_apply(), width(700));
             assert_eq!(bench.shown_size()[0], "700");
-            bench.answer(merged);
-            assert_eq!(bench.shown_size(), digits(merged));
-            assert_eq!(bench.press(Key::ArrowUp), height(merged.height + 1));
+            bench.answer(size(700, 800));
+            assert_eq!(bench.shown_size(), ["700", "800"]);
+            bench.click(high);
+            assert_eq!(bench.press(Key::ArrowUp), []);
         }
     }
 
     #[test]
-    fn an_answer_to_an_earlier_step_does_not_undo_the_later_ones() {
+    fn an_answer_to_an_earlier_size_does_not_undo_the_later_ones() {
         let mut bench = Bench::custom(600, 800);
         let [wide, high] = bench.sides();
-        bench.click(wide);
-        for stepped in 601..=603 {
-            assert_eq!(bench.press(Key::ArrowUp), width(stepped));
+        for length in 601..=603 {
+            assert_eq!(bench.write_and_return(wide, length), width(length));
         }
         bench.change(|view| view.viewport = size(601, 800));
-        assert_eq!(bench.step_up(high), height(801));
+        assert_eq!(bench.write_and_return(high, 801), height(801));
         bench.change(|view| view.viewport = size(602, 800));
         assert_eq!(bench.shown_size(), ["603", "801"]);
-        assert_eq!(bench.press(Key::ArrowUp), height(802));
+        assert_eq!(bench.write_and_return(high, 802), height(802));
         for viewport in [size(603, 800), size(603, 801)] {
             bench.change(|view| view.viewport = viewport);
             assert_eq!(bench.shown_size(), ["603", "802"]);
@@ -1207,7 +1213,8 @@ mod tests {
                 });
                 assert_eq!(bench.send(Event::PointerLeave), [], "{way}");
                 assert_eq!(bench.shown_size(), ["600", "800"], "{way}");
-                assert_eq!(bench.step_up(high), height(801), "{way}");
+                assert!(!bench.can_apply(), "{way}");
+                assert_eq!(bench.write_and_return(high, 801), height(801), "{way}");
             }
         }
     }
@@ -1238,6 +1245,7 @@ mod tests {
         bench.state.lost = Some("終了しました".into());
         bench.sync();
         bench.settle();
+        assert_eq!(bench.shown_size(), ["600", "800"]);
         (bench.state.view, bench.state.lost) = (view, None);
         bench.sync();
         bench.settle();
@@ -1260,16 +1268,15 @@ mod tests {
     }
 
     #[test]
-    fn a_width_stepped_up_and_down_leaves_the_width_that_another_window_set() {
+    fn a_width_applied_up_and_down_leaves_the_width_that_another_window_set() {
         let mut bench = Bench::custom(600, 800);
         let [wide, high] = bench.sides();
-        bench.click(wide);
-        assert_eq!(bench.press(Key::ArrowUp), width(601));
-        assert_eq!(bench.press(Key::ArrowDown), width(600));
+        assert_eq!(bench.write_and_return(wide, 601), width(601));
+        assert_eq!(bench.write_and_return(wide, 600), width(600));
         bench.change(|view| view.viewport = size(601, 800));
         bench.answer(size(600, 800));
         bench.change(|view| view.viewport = size(900, 800));
-        assert_eq!(bench.step_up(high), height(801));
+        assert_eq!(bench.write_and_return(high, 801), height(801));
         bench.answer(size(900, 801));
         assert_eq!(bench.shown_size(), ["900", "801"]);
     }
@@ -1278,8 +1285,8 @@ mod tests {
     fn a_width_and_a_height_changed_before_any_view_arrives_both_count() {
         let mut bench = Bench::custom(600, 800);
         let [wide, high] = bench.sides();
-        assert_eq!(bench.step_up(wide), width(601));
-        assert_eq!(bench.step_up(high), height(801));
+        assert_eq!(bench.write_and_return(wide, 601), width(601));
+        assert_eq!(bench.write_and_return(high, 801), height(801));
         assert_eq!(bench.shown_size(), ["601", "801"]);
         bench.change(|view| view.viewport = size(601, 800));
         assert_eq!(bench.shown_size(), ["601", "801"]);
@@ -1291,9 +1298,8 @@ mod tests {
     fn a_refusal_brings_the_size_of_the_session_back_and_leaves_what_is_typed_after_it() {
         let mut bench = Bench::custom(600, 800);
         let [wide, _] = bench.sides();
-        bench.click(wide);
-        for stepped in 601..=602 {
-            assert_eq!(bench.press(Key::ArrowUp), width(stepped));
+        for length in 601..=602 {
+            assert_eq!(bench.write_and_return(wide, length), width(length));
         }
         bench.refuse();
         assert_eq!(bench.shown_size(), ["600", "800"]);
@@ -1303,6 +1309,61 @@ mod tests {
         assert_eq!(bench.press(Key::Enter), width(700));
         bench.refuse();
         assert_eq!(bench.shown_size(), ["600", "800"]);
+    }
+
+    #[test]
+    fn what_a_side_holds_is_applied_within_the_range_of_the_browser() {
+        for (typed, lengths) in [
+            ("1", [Some(200); 2]),
+            ("9999", [Some(3840), Some(2160)]),
+            (" 700.4 ", [Some(700); 2]),
+            ("", [None; 2]),
+            ("幅", [None; 2]),
+        ] {
+            for at in [0, 1] {
+                let mut bench = Bench::custom(600, 800);
+                let side = bench.sides()[at];
+                bench.write(side, "1");
+                bench.chord('a');
+                match typed {
+                    "" => bench.press(Key::Backspace),
+                    _ => bench.send(Event::Text(typed.into())),
+                };
+                assert!(bench.can_apply(), "{typed:?}");
+                let asked = lengths[at].map(|length| [width(length), height(length)][at].clone());
+                assert_eq!(bench.click_apply(), asked.unwrap_or_default(), "{typed:?}");
+                let shown = lengths[at].unwrap_or([600, 800][at]).to_string();
+                assert_eq!(bench.shown_size()[at], shown, "{typed:?}");
+                assert!(!bench.can_apply(), "{typed:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_side_without_a_number_is_left_out_of_what_is_applied() {
+        for (at, asked) in [(0, height(700)), (1, width(700))] {
+            let mut bench = Bench::custom(600, 800);
+            let (side, other) = (bench.sides()[at], bench.sides()[1 - at]);
+            bench.write(side, "?");
+            bench.write(other, "700");
+            assert_eq!(bench.press(Key::Enter), asked);
+            assert_eq!(bench.shown_size()[at], ["600", "800"][at]);
+            assert_eq!(bench.shown_size()[1 - at], "700");
+        }
+    }
+
+    #[test]
+    fn a_side_that_is_selected_as_a_whole_stays_so_when_another_window_sets_it() {
+        for (at, elsewhere) in [(0, size(1000, 800)), (1, size(600, 1000))] {
+            let mut bench = Bench::custom(600, 800);
+            let side = bench.sides()[at];
+            bench.click(side);
+            bench.chord('a');
+            bench.change(|view| view.viewport = elsewhere);
+            assert_eq!(bench.shown_size(), digits(elsewhere));
+            bench.send(Event::Text("7".into()));
+            assert_eq!(bench.shown_size()[at], "7");
+        }
     }
 
     enum Delivery {
@@ -1354,14 +1415,20 @@ mod tests {
             self.on_their_way[window].push_back(answer);
         }
 
-        fn deliver_one(&mut self, window: usize, bench: &mut Bench, leaves_views_out: bool) {
+        fn deliver_one(
+            &mut self,
+            window: usize,
+            bench: &mut Bench,
+            leaves_views_out: bool,
+        ) -> Vec<What> {
             let way = &mut self.on_their_way[window];
+            let mut told = Vec::new();
             let (revision, viewport) = match way.pop_front() {
-                None => return,
+                None => return told,
                 Some(Delivery::View(revision, viewport)) => {
                     let is_a_view = |next: &Delivery| matches!(next, Delivery::View(..));
                     if leaves_views_out && way.iter().any(is_a_view) {
-                        return;
+                        return told;
                     }
                     (revision, viewport)
                 }
@@ -1369,23 +1436,33 @@ mod tests {
                     if bench.state.resized == Asked::Open(id) {
                         bench.state.resized = Asked::Done(id);
                     }
+                    told.push(What::Answered(id));
                     (revision, viewport)
                 }
             };
+            told.push(What::Heard(revision, viewport));
             bench.change(|view| {
                 if view.revision < revision {
                     (view.revision, view.viewport) = (revision, viewport);
                 }
             });
+            told
         }
     }
 
+    const TEXTS: [&str; 10] = [
+        "", "?", "1", "199", "200", "600", "700", "2160", "2161", "3841",
+    ];
+
     #[derive(Clone, Copy, Debug)]
     enum Step {
-        Raise(usize),
-        Lower(usize),
-        Type(usize, u32),
-        Commit,
+        Type(usize, &'static str),
+        GoInto(usize),
+        Return(usize),
+        Escape(usize),
+        ClickApply,
+        ApplyByAssistiveTechnology,
+        PressAnArrow(usize, Key),
         Leave,
         EditTheAddress,
         EditTheAddressByAssistiveTechnology,
@@ -1397,83 +1474,50 @@ mod tests {
 
     impl Step {
         fn thrown(dice: &mut Dice) -> Step {
-            match dice.below(20) {
-                0..3 => Step::Raise(dice.below(2)),
-                3 => Step::Lower(dice.below(2)),
-                4..6 => Step::Type(dice.below(2), 100 + dice.below(2_000) as u32),
-                6 => Step::Commit,
-                7 => Step::Leave,
-                8 => Step::Choose(dice.below(PRESETS.len())),
-                9 => Step::Choose(CUSTOM_SEGMENT),
-                10..13 => Step::Deliver {
+            let side = dice.below(2);
+            match dice.below(32) {
+                0..8 => Step::Type(side, dice.one_of(&TEXTS)),
+                8..10 => Step::Return(side),
+                10..13 => Step::ClickApply,
+                13 => Step::ApplyByAssistiveTechnology,
+                14 => Step::Escape(side),
+                15 => Step::GoInto(side),
+                16 => Step::PressAnArrow(side, dice.one_of(&[Key::ArrowUp, Key::ArrowDown])),
+                17 => Step::Leave,
+                18 => Step::EditTheAddress,
+                19 => Step::EditTheAddressByAssistiveTechnology,
+                20 => Step::Choose(dice.below(PRESETS.len())),
+                21..23 => Step::Choose(CUSTOM_SEGMENT),
+                23..25 => Step::ChooseByAssistiveTechnology(dice.below(CUSTOM_SEGMENT + 1)),
+                25..29 => Step::Deliver {
                     leaves_views_out: dice.below(2) == 0,
                 },
-                13 => Step::EditTheAddress,
-                14 => Step::EditTheAddressByAssistiveTechnology,
-                15..17 => Step::ChooseByAssistiveTechnology(dice.below(CUSTOM_SEGMENT + 1)),
                 _ => Step::AnswerOne,
             }
         }
     }
 
     impl Bench {
-        fn what_the_person_changes(&self, step: Step) -> [Option<u32>; 2] {
-            let sides = self
-                .sides()
-                .map(|side| self.tree.get::<NumberInput>(side).unwrap());
-            let written = sides.map(|side| side.text().parse::<f64>().unwrap());
-            let mut entered = sides.map(|side| side.is_editing());
-            let mut next = written;
-            let has_sides = !self.tree.is_hidden(self.toolbar.sides);
-            match step {
-                Step::Raise(side) if has_sides => {
-                    entered[side] = true;
-                    next[side] += 1.0;
-                }
-                Step::Lower(side) if has_sides => {
-                    entered[side] = true;
-                    next[side] -= 1.0;
-                }
-                Step::Type(side, _) if has_sides => entered[side] = false,
-                Step::Choose(segment) | Step::ChooseByAssistiveTechnology(segment)
-                    if segment < PRESETS.len() =>
-                {
-                    let chosen = PRESETS[segment].1;
-                    if self.segment() != segment {
-                        return [Some(chosen.width), Some(chosen.height)];
-                    }
-                }
-                Step::Choose(_)
-                | Step::ChooseByAssistiveTechnology(_)
-                | Step::Commit
-                | Step::Leave
-                | Step::EditTheAddress
-                | Step::EditTheAddressByAssistiveTechnology => {}
-                _ => return [None, None],
-            }
-            let longest = [3840.0, 2160.0];
-            [0, 1].map(|side| {
-                let value = next[side].clamp(200.0, longest[side]);
-                (entered[side] && value != sides[side].value()).then_some(value as u32)
-            })
-        }
-
         fn take(&mut self, step: Step) -> Vec<Action> {
             let has_sides = !self.tree.is_hidden(self.toolbar.sides);
             match step {
-                Step::Raise(side) if has_sides => self.step_up(self.sides()[side]),
-                Step::Lower(side) if has_sides => {
-                    let mut actions = self.click(self.sides()[side]);
-                    actions.extend(self.press(Key::ArrowDown));
-                    actions
+                Step::Type(at, text) if has_sides => {
+                    self.write(self.sides()[at], "0");
+                    self.chord('a');
+                    match text {
+                        "" => self.press(Key::Backspace),
+                        _ => self.send(Event::Text(text.into())),
+                    }
                 }
-                Step::Type(side, value) if has_sides => {
-                    let mut actions = self.click(self.sides()[side]);
-                    actions.extend(self.chord('a'));
-                    actions.extend(self.send(Event::Text(value.to_string())));
-                    actions
+                Step::GoInto(at) if has_sides => self.click(self.sides()[at]),
+                Step::Return(at) if has_sides => self.go_into_and_press(at, Key::Enter),
+                Step::Escape(at) if has_sides => self.go_into_and_press(at, Key::Escape),
+                Step::PressAnArrow(at, key) if has_sides => self.go_into_and_press(at, key),
+                Step::ClickApply if has_sides => self.click_apply(),
+                Step::ApplyByAssistiveTechnology if has_sides => {
+                    let apply = access_id(self.toolbar.apply);
+                    self.act_by_technology(accesskit::Action::Click, apply)
                 }
-                Step::Commit if has_sides => self.press(Key::Enter),
                 Step::Leave => {
                     self.tree.set_focus(None);
                     self.send(Event::PointerLeave)
@@ -1494,6 +1538,31 @@ mod tests {
                 _ => Vec::new(),
             }
         }
+
+        fn go_into_and_press(&mut self, at: usize, key: Key) -> Vec<Action> {
+            let mut actions = self.click(self.sides()[at]);
+            actions.extend(self.press(key));
+            actions
+        }
+    }
+
+    impl Step {
+        fn does(self, story: &Story, window: usize) -> Option<What> {
+            let has_sides = story.has_sides(window);
+            match self {
+                Step::Type(side, text) if has_sides => Some(What::Typed(side, text.into())),
+                Step::Return(_) | Step::ClickApply | Step::ApplyByAssistiveTechnology
+                    if has_sides =>
+                {
+                    Some(What::Applied)
+                }
+                Step::Escape(_) if has_sides => Some(What::GivenUp),
+                Step::Choose(segment) | Step::ChooseByAssistiveTechnology(segment) => {
+                    story.chosen(window, segment)
+                }
+                _ => None,
+            }
+        }
     }
 
     #[test]
@@ -1503,47 +1572,80 @@ mod tests {
             let mut dice = Dice::new(seed);
             let mut windows = texts.map(Bench::with);
             let mut host = Host::new();
+            let mut story = Story::default();
             let mut steps = Vec::new();
-            let mut reached_last = [1280, 800];
-            let mut act = |host: &mut Host, windows: &mut [Bench; 2], window: usize, step: Step| {
+            let act = |host: &mut Host,
+                       windows: &mut [Bench; 2],
+                       story: &mut Story,
+                       steps: &mut Vec<(usize, Step)>,
+                       window: usize,
+                       step: Step| {
+                steps.push((window, step));
+                let done = step.does(story, window);
+                let expected = story.asked_by(window, done.as_ref());
                 let bench = &mut windows[window];
-                for (reached, changed) in reached_last
-                    .iter_mut()
-                    .zip(bench.what_the_person_changes(step))
-                {
-                    *reached = changed.unwrap_or(*reached);
-                }
                 let first = bench.requests + 1;
                 let actions = bench.take(step);
+                let expected = Vec::from_iter(expected.map(Action::Request));
+                assert_eq!(actions, expected, "seed {seed} after {steps:#?}");
                 for (id, action) in (first..).zip(&actions) {
                     host.take(window, id, action);
                 }
+                story.0.extend(done.map(|what| (window, what)));
                 match step {
                     Step::AnswerOne => host.answer_one(),
                     Step::Deliver { leaves_views_out } => {
-                        host.deliver_one(window, bench, leaves_views_out);
+                        let told = host.deliver_one(window, bench, leaves_views_out);
+                        story.0.extend(told.into_iter().map(|what| (window, what)));
                     }
                     _ => {}
                 }
+                let shown = bench.shown_size().map(str::to_owned);
+                assert_eq!(shown, story.shown(window), "seed {seed} after {steps:#?}");
+                let can_apply = story.can_apply(window);
+                assert_eq!(bench.can_apply(), can_apply, "seed {seed} after {steps:#?}");
             };
             for _ in 0..60 {
                 let (window, step) = (dice.below(2), Step::thrown(&mut dice));
-                steps.push((window, step));
-                act(&mut host, &mut windows, window, step);
+                act(
+                    &mut host,
+                    &mut windows,
+                    &mut story,
+                    &mut steps,
+                    window,
+                    step,
+                );
             }
             for window in [0, 1] {
-                act(&mut host, &mut windows, window, Step::Leave);
+                let last = dice.one_of(&[Step::ClickApply, Step::Escape(0), Step::Return(1)]);
+                act(
+                    &mut host,
+                    &mut windows,
+                    &mut story,
+                    &mut steps,
+                    window,
+                    last,
+                );
             }
             while !host.unanswered.is_empty() {
                 host.answer_one();
             }
             for window in [0, 1] {
                 while !host.on_their_way[window].is_empty() {
-                    host.deliver_one(window, &mut windows[window], false);
+                    let leaves_views_out = false;
+                    let step = Step::Deliver { leaves_views_out };
+                    act(
+                        &mut host,
+                        &mut windows,
+                        &mut story,
+                        &mut steps,
+                        window,
+                        step,
+                    );
                 }
             }
             let segment = preset_of(host.viewport).unwrap_or(CUSTOM_SEGMENT);
-            let expected = (segment, reached_last.map(|side: u32| side.to_string()));
+            let expected = (segment, story.reached_last().map(|side| side.to_string()));
             let told = (segment, digits(host.viewport));
             assert_eq!(told, expected, "seed {seed} after {steps:#?}");
             for bench in &windows {
@@ -1602,6 +1704,7 @@ mod tests {
             toolbar.annotate,
             toolbar.viewports,
             bench.sides()[1],
+            toolbar.apply,
         ] {
             let rect = bench.tree.window_rect(id).unwrap();
             assert!(rect.x >= 0.0 && rect.right() <= narrow.width, "{rect:?}");

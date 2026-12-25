@@ -826,17 +826,6 @@ impl WebPreview {
         for message in messages {
             self.handle(message, text);
         }
-        let has_asked = self.ask_for_what_was_left();
-        if has_asked {
-            self.sync(text);
-        }
-        has_any || has_asked
-    }
-
-    fn ask_for_what_was_left(&mut self) -> bool {
-        let asked = self.panels.toolbar.ask_for_what_was_left(&mut self.tree);
-        let has_any = !asked.is_empty();
-        self.carry_out(asked);
         has_any
     }
 
@@ -848,24 +837,16 @@ impl WebPreview {
     }
 
     fn act_on_what_is_held_back(&mut self, text: &mut TextStore) -> bool {
-        let has_left_a_side = self.panels.toolbar.has_left_a_side(&self.tree);
         let held_back = self.messages_held_back(text);
         for message in &held_back {
             self.act_on(message);
         }
-        let has_asked = has_left_a_side && self.ask_for_what_was_left();
-        !held_back.is_empty() || has_asked
+        !held_back.is_empty()
     }
 
     fn catch_up(&mut self, text: &mut TextStore) {
         while self.act_on_what_is_held_back(text) {
             self.sync(text);
-        }
-    }
-
-    fn send_a_side_that_was_left(&mut self, text: &mut TextStore) {
-        if self.panels.toolbar.has_left_a_side(&self.tree) {
-            self.catch_up(text);
         }
     }
 
@@ -932,11 +913,8 @@ impl Screen for WebPreview {
             self.carry_out(actions);
             self.sync(text);
         }
-        let toolbar = &mut self.panels.toolbar;
-        toolbar.before_a_field_has(&event, &mut self.tree, text);
         self.tree.dispatch(event, text);
         self.handle_messages(text);
-        self.send_a_side_that_was_left(text);
         self.after_input();
     }
 
@@ -952,10 +930,6 @@ impl Screen for WebPreview {
             .as_ref()
             .map(|link| link.poll())
             .unwrap_or_default();
-        let is_a_loss = |event: &LinkEvent| matches!(event, LinkEvent::Lost { .. });
-        if !events.iter().any(is_a_loss) {
-            self.send_a_side_that_was_left(text);
-        }
         let mut taken = None;
         for event in events {
             self.on_link(event);

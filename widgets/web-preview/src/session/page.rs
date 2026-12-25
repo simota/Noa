@@ -3228,6 +3228,208 @@ mod tests {
         }
     }
 
+    struct Chance(u64);
+
+    impl Chance {
+        fn below(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (mixed ^ (mixed >> 31)) % sides
+        }
+    }
+
+    struct WatchingWindow {
+        outbox: Arc<Outbox>,
+        view: SessionView,
+        picture: Option<u64>,
+        period: Option<u64>,
+        held: Option<u32>,
+        presses: u32,
+    }
+
+    impl WatchingWindow {
+        fn attach(stage: &Stage) -> Self {
+            let outbox = Outbox::new();
+            stage.host.attach(outbox.clone());
+            Self {
+                outbox,
+                view: stage.view(),
+                picture: None,
+                period: None,
+                held: None,
+                presses: 0,
+            }
+        }
+
+        fn hear_one(&mut self) {
+            match self.outbox.next(Duration::ZERO) {
+                Some(Outgoing::Session(view)) => self.view = *view,
+                Some(Outgoing::Frame(meta, _)) => {
+                    self.outbox.frame_taken(meta.seq);
+                    self.picture = meta.frozen.is_none().then_some(meta.live);
+                }
+                _ => {}
+            }
+            let live = Some(self.view.live).filter(|_| self.view.frozen.is_none());
+            let period = live.filter(|_| self.picture == live);
+            if std::mem::replace(&mut self.period, period) != period {
+                self.held = None;
+            }
+        }
+
+        fn at(&self, event: InputEvent, number: u32) -> Option<Request> {
+            let mut event = event;
+            if let InputEvent::Press { x, .. }
+            | InputEvent::Move { x, .. }
+            | InputEvent::Release { x, .. } = &mut event
+            {
+                *x = number.into();
+            }
+            let live = self.period?;
+            Some(Request::Input { live, event })
+        }
+
+        fn press(&mut self) -> Option<Request> {
+            self.presses += 1;
+            self.held = self.period.map(|_| self.presses);
+            self.at(mouse_press(Button::Left), self.presses)
+        }
+
+        fn drag(&self) -> Option<Request> {
+            self.at(mouse_drag(Button::Left), self.held?)
+        }
+
+        fn let_go(&mut self) -> Option<Request> {
+            let held = self.held.take()?;
+            self.at(mouse_release(Button::Left), held)
+        }
+    }
+
+    fn follows_its_press(calls: &[Call]) -> bool {
+        let mut pressed = HashSet::new();
+        let of_the_mouse = calls
+            .iter()
+            .filter(|call| call.method == "Input.dispatchMouseEvent");
+        let mut numbered = of_the_mouse.map(|call| {
+            let number = call.params["x"].as_f64().unwrap() as u32;
+            (call.params["type"] == "mousePressed", number)
+        });
+        numbered.all(|(is_a_press, number)| {
+            if is_a_press {
+                pressed.insert(number)
+            } else {
+                pressed.contains(&number)
+            }
+        })
+    }
+
+    fn some_orders_never_part_a_drag_from_its_press(seeds: std::ops::Range<u64>) {
+        let slow = [
+            "Runtime.evaluate",
+            "Input.insertText",
+            "Page.stopScreencast",
+        ];
+        for seed in seeds {
+            let mut chance = Chance(seed);
+            let stage = Stage::set(Setting {
+                limits: Limits {
+                    answer: Duration::from_millis(40),
+                    freeze: Duration::from_millis(40),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            stage.open(HOME);
+            let mut window = WatchingWindow::attach(&stage);
+            let mut frames = 0;
+            let mut steps = Vec::new();
+            let mut show_a_frame = |stage: &Stage| {
+                frames += 1;
+                stage.emit(PAGE, "Page.screencastFrame", frame(frames, 1.0));
+            };
+            for _ in 0..60 {
+                let step = chance.below(26);
+                steps.push(step);
+                let asked = match step {
+                    0..3 => window.press(),
+                    3..7 => window.drag(),
+                    7..9 => window.let_go(),
+                    9..14 => {
+                        window.hear_one();
+                        None
+                    }
+                    14..17 => {
+                        show_a_frame(&stage);
+                        None
+                    }
+                    17 => Some(Request::Freeze),
+                    18 => Some(Request::Unfreeze),
+                    19 => Some(stop()),
+                    20 => Some(evaluate("slow()")),
+                    21 => Some(typed("A", "#a", false)),
+                    22 => Some(open(NEXT)),
+                    23 => {
+                        stage.commit(NEXT);
+                        paint(&stage, NEXT);
+                        None
+                    }
+                    24 => {
+                        let method = slow[chance.below(3) as usize];
+                        stage.browser.cdp.hold(method);
+                        None
+                    }
+                    _ => {
+                        for method in slow {
+                            stage.browser.cdp.release(method);
+                        }
+                        None
+                    }
+                };
+                if let Some(request) = asked {
+                    drop(stage.later(request));
+                }
+            }
+            for method in slow {
+                stage.browser.cdp.release(method);
+            }
+            drop(stage.ask(Request::Unfreeze));
+            stage.emit(PAGE, "Page.loadEventFired", json!({}));
+            let until = Instant::now() + SOON;
+            loop {
+                stage.settle();
+                show_a_frame(&stage);
+                stage.settle();
+                for _ in 0..3 {
+                    window.hear_one();
+                }
+                let newest = stage.view();
+                if window.period == Some(newest.live) && newest.frozen.is_none() {
+                    break;
+                }
+                assert!(Instant::now() < until, "seed {seed} after {steps:?}");
+            }
+            let requests = [window.press(), window.drag(), window.let_go()];
+            for request in requests {
+                let sent = stage.ask(request.unwrap());
+                assert_eq!(sent, Ok(Reply::Done), "seed {seed} after {steps:?}");
+            }
+            let calls = stage.browser.cdp.calls();
+            assert!(follows_its_press(&calls), "seed {seed} after {steps:?}");
+        }
+    }
+
+    #[test]
+    fn in_a_first_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
+        some_orders_never_part_a_drag_from_its_press(0..60);
+    }
+
+    #[test]
+    fn in_a_second_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
+        some_orders_never_part_a_drag_from_its_press(60..120);
+    }
+
     fn bounds(started: &Call) -> (u64, u64) {
         let side = |name: &str| started.params[name].as_u64().unwrap();
         (side("maxWidth"), side("maxHeight"))

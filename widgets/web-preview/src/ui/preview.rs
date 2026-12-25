@@ -6876,6 +6876,90 @@ mod tests {
         }
 
         #[test]
+        fn a_stored_mark_ends_the_prompt_of_another_window_before_its_own_notice() {
+            let mut window = Window::marking(Size::new(1280.0, 1250.0));
+            let notice = |revision| {
+                LinkEvent::Session(Box::new(SessionView {
+                    revision: revision + 1,
+                    feedback_revision: revision,
+                    frozen: Some(frozen(1)),
+                    ..view()
+                }))
+            };
+            let listed = |revision| {
+                Reply::Feedback(Feedback {
+                    revision,
+                    frames: vec![frozen(1)],
+                    annotations: vec![Annotation {
+                        id: 2,
+                        frame: 1,
+                        mark: Mark::Region(BOX),
+                        comment: format!("版 {revision}"),
+                    }],
+                })
+            };
+            let composed = |revision, text: &str| {
+                Reply::Prompt(PromptDraft {
+                    revision,
+                    text: text.into(),
+                    screenshots: Vec::new(),
+                    shortened: false,
+                })
+            };
+            let reply = |window: &mut Window, id, reply| {
+                let result = Ok(reply);
+                window.receive(vec![LinkEvent::Reply { id, result }]);
+            };
+            let offered = |window: &Window| {
+                let copy = window.button("コピー");
+                let is_shown =
+                    |tree: &UiTree, id| tree.accessible_label(id) == Some("送信するプロンプト");
+                let prompt = window.find(is_shown);
+                let prompt = window.screen.tree.get::<TextView>(prompt).unwrap();
+                (
+                    window.screen.tree.is_enabled(copy),
+                    prompt.text().to_owned(),
+                )
+            };
+            window.screen.show_tab(FEEDBACK_TAB);
+            window.settle();
+            window.click(window.at(150.0, 60.0));
+            window.answer(ICON);
+            window.send(Event::Text("Aの追加".into()));
+            window.receive(vec![notice(2)]);
+            let list = window.requests().len() as u64;
+            reply(&mut window, list, listed(2));
+            let prompt = window.requests().len() as u64;
+            assert_eq!(window.requests().last(), Some(&Request::FeedbackPrompt));
+            let sent = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(sent[..], [Request::FeedbackAdd { .. }]));
+            let add = window.requests().len() as u64;
+            window.receive(vec![notice(3)]);
+            let list = window.requests().len() as u64;
+            reply(&mut window, prompt, composed(3, "Bの編集のみ"));
+            reply(&mut window, list, listed(3));
+            assert_eq!(offered(&window), (true, "Bの編集のみ".into()));
+
+            let annotation = Box::new(Annotation {
+                id: 3,
+                frame: 1,
+                mark: marked_element(ICON),
+                comment: "Aの追加".into(),
+            });
+            reply(&mut window, add, Reply::Annotation(annotation));
+            assert_eq!(window.comment(), "");
+            assert_eq!(offered(&window), (false, String::new()));
+
+            let is_a_prompt = |request: &Request| *request == Request::FeedbackPrompt;
+            let newest = window.requests().iter().rposition(is_a_prompt);
+            let newest = newest.unwrap() as u64 + 1;
+            assert!(newest > add);
+            reply(&mut window, newest, composed(4, "AとB"));
+            window.receive(vec![notice(4)]);
+            assert_eq!(offered(&window), (true, "AとB".into()));
+        }
+
+        #[test]
         fn the_reason_of_a_refused_mark_stays_with_its_comment_until_it_is_sent_again() {
             let mut window = Window::marking(TWO_PANES);
             let pos = window.at(150.0, 60.0);

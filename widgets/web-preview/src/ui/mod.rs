@@ -143,9 +143,7 @@ enum Waiting {
         editing: Option<u64>,
         select: bool,
     },
-    Deletion {
-        after: u64,
-    },
+    Deletion,
     Resize,
     Other {
         is_deliberate: bool,
@@ -161,14 +159,20 @@ impl Waiting {
             _ => None,
         }
     }
+
+    fn is_a_change_of_marks(self) -> bool {
+        matches!(self, Waiting::Annotation { .. } | Waiting::Deletion)
+    }
 }
 
 #[derive(Default)]
 struct Pending {
     replies: HashMap<u64, Waiting>,
     freeze_after: Option<u64>,
-    stored_after: Vec<u64>,
-    reached_feedback: u64,
+    composed_feedback: u64,
+    last_stored_change: u64,
+    last_answered_prompt: u64,
+    has_an_outdated_prompt_behind_changes: bool,
 }
 
 impl Pending {
@@ -179,18 +183,29 @@ impl Pending {
     fn newest_feedback(&self, state: &UiState) -> u64 {
         let announced = state.view.as_ref().map_or(0, |view| view.feedback_revision);
         let listed = state.feedback.revision;
-        self.reached_feedback.max(listed).max(announced)
+        self.composed_feedback.max(listed).max(announced)
     }
 
-    fn change_was_stored(&mut self, after: u64) {
-        let earlier = self.stored_after.partition_point(|&other| other >= after);
-        self.stored_after.insert(earlier, after);
-        let least = self.stored_after.iter().zip(1..);
-        let least = least.map(|(after, changes)| after + changes).max();
-        self.reached_feedback = self.reached_feedback.max(least.unwrap_or(0));
+    fn has_an_open_change_of_marks(&self) -> bool {
+        let mut waiting = self.replies.values();
+        waiting.any(|waiting| waiting.is_a_change_of_marks())
+    }
+
+    fn count_outdated_prompts_anew(&mut self) {
+        for waiting in self.replies.values_mut() {
+            if let Waiting::Prompt {
+                was_outdated_once, ..
+            } = waiting
+            {
+                *was_outdated_once = false;
+            }
+        }
     }
 
     fn supersede(&mut self, action: &Action) {
+        if *action == Action::Request(Request::FeedbackPrompt) {
+            self.has_an_outdated_prompt_behind_changes = false;
+        }
         self.replies.retain(|_, waiting| {
             match (waiting, action) {
                 (Waiting::Freeze | Waiting::FreezeStatus, Action::SetMode(_))
@@ -215,16 +230,6 @@ impl Pending {
                         | Request::FeedbackClear,
                     ),
                 ) => *select = false,
-                (
-                    Waiting::Prompt {
-                        was_outdated_once, ..
-                    },
-                    Action::Request(
-                        Request::FeedbackAdd { .. }
-                        | Request::FeedbackEdit { .. }
-                        | Request::FeedbackDelete { .. },
-                    ),
-                ) => *was_outdated_once = false,
                 _ => {}
             }
             true
@@ -267,7 +272,8 @@ impl Pending {
 
     fn has_a_prompt_under_way(&self) -> bool {
         let mut waiting = self.replies.values();
-        waiting.any(|waiting| matches!(waiting, Waiting::Prompt { .. }))
+        self.has_an_outdated_prompt_behind_changes
+            || waiting.any(|waiting| matches!(waiting, Waiting::Prompt { .. }))
     }
 
     fn reconcile_prompt(&self, state: &mut UiState, newest_before: u64) {
@@ -303,6 +309,13 @@ impl Pending {
             state.mode = Mode::Browse;
         }
     }
+}
+
+fn changed_again() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "注釈が再び変更されました。プロンプトを作り直してください",
+    )
 }
 
 fn contains_annotation(feedback: &Feedback, id: u64) -> bool {
@@ -737,10 +750,8 @@ impl WebPreview {
                 Err(_) => Asked::Refused(id),
             };
         }
-        if let Waiting::Annotation { after, .. } | Waiting::Deletion { after } = waiting
-            && result.is_ok()
-        {
-            self.pending.change_was_stored(after);
+        if waiting.is_a_change_of_marks() {
+            self.on_change_of_marks(id, result.is_ok());
         }
         match (waiting, result) {
             (Waiting::Console { after }, Ok(Reply::Console(new))) => {
@@ -761,7 +772,7 @@ impl WebPreview {
                     was_outdated_once,
                 },
                 result,
-            ) => self.on_prompt(newest_before, was_outdated_once, result),
+            ) => self.on_prompt(id, newest_before, was_outdated_once, result),
             (Waiting::Freeze, Ok(Reply::Done)) => {
                 self.ask(Request::Status, Waiting::FreezeStatus);
             }
@@ -831,33 +842,66 @@ impl WebPreview {
         )
     }
 
-    fn on_prompt(&mut self, newest_before: u64, was_outdated_once: bool, result: Result<Reply>) {
-        let made_from = match &result {
-            Ok(Reply::Prompt(draft)) => draft.revision,
-            _ => 0,
-        };
-        self.pending.reached_feedback = self.pending.reached_feedback.max(made_from);
-        let newest = self.pending.newest_feedback(&self.state);
-        self.state.prompt = Some(match result {
-            Ok(Reply::Prompt(draft)) if draft.revision >= newest => Ok(draft),
-            Ok(Reply::Prompt(_)) if was_outdated_once => Err(Error::new(
-                ErrorCode::Conflict,
-                "注釈が再び変更されました。プロンプトを作り直してください",
-            )),
-            Ok(Reply::Prompt(_)) => {
-                self.ask_for_a_prompt(true);
-                return;
+    fn on_change_of_marks(&mut self, id: u64, is_stored: bool) {
+        let pending = &mut self.pending;
+        if is_stored {
+            pending.last_stored_change = pending.last_stored_change.max(id);
+            pending.count_outdated_prompts_anew();
+            let lacks_the_change = pending.last_answered_prompt < id;
+            let ends_the_prompt = self.state.prompt.is_some() && lacks_the_change;
+            let was_waiting = std::mem::take(&mut pending.has_an_outdated_prompt_behind_changes);
+            if ends_the_prompt {
+                self.state.prompt = None;
             }
-            Ok(_) => Err(Error::new(
+            if was_waiting || (ends_the_prompt && !pending.has_a_prompt_under_way()) {
+                self.ask_for_a_prompt(false);
+            }
+        } else if pending.has_an_outdated_prompt_behind_changes
+            && !pending.has_an_open_change_of_marks()
+        {
+            pending.has_an_outdated_prompt_behind_changes = false;
+            self.state.prompt = Some(Err(changed_again()));
+        }
+    }
+
+    fn on_prompt(
+        &mut self,
+        id: u64,
+        newest_before: u64,
+        was_outdated_once: bool,
+        result: Result<Reply>,
+    ) {
+        let pending = &mut self.pending;
+        if let Ok(Reply::Prompt(draft)) = &result {
+            pending.composed_feedback = pending.composed_feedback.max(draft.revision);
+        }
+        if id < pending.last_stored_change {
+            self.ask_for_a_prompt(false);
+            return;
+        }
+        pending.last_answered_prompt = id;
+        let newest = pending.newest_feedback(&self.state);
+        self.state.prompt = match result {
+            Ok(Reply::Prompt(draft)) if draft.revision >= newest => Some(Ok(draft)),
+            Ok(Reply::Prompt(_)) if !was_outdated_once => {
+                self.ask_for_a_prompt(true);
+                None
+            }
+            Ok(Reply::Prompt(_)) if pending.has_an_open_change_of_marks() => {
+                pending.has_an_outdated_prompt_behind_changes = true;
+                None
+            }
+            Ok(Reply::Prompt(_)) => Some(Err(changed_again())),
+            Ok(_) => Some(Err(Error::new(
                 ErrorCode::Unavailable,
                 "プロンプトを受け取れませんでした",
-            )),
+            ))),
             Err(_) if newest_before < newest => {
                 self.ask_for_a_prompt(was_outdated_once);
-                return;
+                None
             }
-            Err(error) => Err(error),
-        });
+            Err(error) => Some(Err(error)),
+        };
     }
 
     fn perform(&mut self, action: Action) {
@@ -894,9 +938,7 @@ impl WebPreview {
                         editing: Some(id),
                         select: true,
                     },
-                    Request::FeedbackDelete { .. } => Waiting::Deletion {
-                        after: newest_before,
-                    },
+                    Request::FeedbackDelete { .. } => Waiting::Deletion,
                     _ => Waiting::Other { is_deliberate },
                 };
                 if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
@@ -1642,6 +1684,12 @@ mod tests {
             requests
         }
 
+        fn prompts_asked_for(&self) -> usize {
+            let requests = self.peer.requests.borrow();
+            let is_a_prompt = |request: &&Request| **request == Request::FeedbackPrompt;
+            requests.iter().filter(is_a_prompt).count()
+        }
+
         fn state(&self) -> &UiState {
             &self.screen.state
         }
@@ -2229,6 +2277,19 @@ mod tests {
         }
     }
 
+    fn add_a_region() -> Request {
+        Request::FeedbackAdd {
+            frame: 1,
+            mark: MarkRequest::Region(CssRect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            }),
+            comment: "追加".into(),
+        }
+    }
+
     fn list(revision: u64, ids: &[u64]) -> Result<Reply> {
         Ok(Reply::Feedback(Feedback {
             revision,
@@ -2557,6 +2618,14 @@ mod tests {
         }
     }
 
+    fn made(revision: u64) -> Result<Reply> {
+        Ok(Reply::Prompt(draft(revision, "本文")))
+    }
+
+    fn says_changed_again(window: &Window) -> bool {
+        matches!(&window.state().prompt, Some(Err(error)) if error.message.starts_with(CHANGED_AGAIN))
+    }
+
     #[test]
     fn a_prompt_requested_after_an_add_survives_its_delayed_notice() {
         for reply_first in [false, true] {
@@ -2647,13 +2716,160 @@ mod tests {
                 window.reply(first, added(2));
             }
             window.reply(prompt, Ok(Reply::Prompt(draft(2, "two"))));
-            assert_eq!(window.state().prompt, Some(Ok(draft(2, "two"))));
+            let offered = Some(Ok(draft(2, "two"))).filter(|_| !later_first);
+            assert_eq!(window.state().prompt, offered);
             if later_first {
                 window.reply(first, added(2));
             } else {
                 window.reply(second, added(3));
             }
             assert_eq!(window.state().prompt, None);
+            window.answer(&Request::FeedbackPrompt, made(3));
+            assert_eq!(window.state().prompt, Some(Ok(draft(3, "本文"))));
+        }
+    }
+
+    #[test]
+    fn a_stored_change_ends_a_prompt_that_holds_only_unseen_changes_of_another_window() {
+        let delete = Request::FeedbackDelete { id: 1 };
+        for (change, stored) in [
+            (add(), added(2)),
+            (edit(), added(1)),
+            (delete, Ok(Reply::Done)),
+        ] {
+            for prompt_first in [false, true] {
+                let mut window = on_screen_with_a_prompt();
+                window.receive([feedback_view(2)]);
+                window.answer(&Request::FeedbackList, list(2, &[1]));
+                let prompt = window.last_id();
+                let changed = send(&mut window, change.clone());
+                window.receive([feedback_view(3)]);
+                if prompt_first {
+                    window.reply(prompt, made(3));
+                    assert_eq!(window.state().prompt, Some(Ok(draft(3, "本文"))));
+                }
+                window.answer(&Request::FeedbackList, list(3, &[1]));
+                window.reply(changed, stored.clone());
+                if !prompt_first {
+                    window.reply(prompt, made(3));
+                }
+                assert_eq!(window.state().prompt, None, "{change:?}");
+
+                window.answer(&Request::FeedbackPrompt, made(4));
+                let whole = Some(Ok(draft(4, "本文")));
+                assert_eq!(window.state().prompt, whole);
+                let asked = window.prompts_asked_for();
+                window.receive([feedback_view(4)]);
+                window.answer(&Request::FeedbackList, list(4, &[1, 2]));
+                assert_eq!(window.state().prompt, whole);
+                assert_eq!(window.prompts_asked_for(), asked);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_the_list_came_before_is_asked_for_again_after_a_stored_change() {
+        let mut window = on_screen_with_a_prompt();
+        let lookup = send(&mut window, add());
+        let prompt = send(&mut window, Request::FeedbackPrompt);
+        let changed = send(&mut window, edit());
+        window.receive([feedback_view(3)]);
+        window.answer(&Request::FeedbackList, list(3, &[1, 3]));
+        window.reply(prompt, made(3));
+        window.reply(lookup, added(3));
+        window.reply(changed, added(1));
+        window.answer(&Request::FeedbackPrompt, made(3));
+        assert_eq!(window.state().prompt, Some(Ok(draft(3, "本文"))));
+    }
+
+    #[test]
+    fn only_a_stored_change_starts_the_count_of_outdated_prompts_anew() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Answered {
+            BeforeThePrompt,
+            AfterThePrompt,
+        }
+        for change in [add(), edit(), Request::FeedbackDelete { id: 1 }] {
+            for answered in [Answered::BeforeThePrompt, Answered::AfterThePrompt] {
+                for is_stored in [false, true] {
+                    let context = format!("{change:?}, {answered:?}, stored: {is_stored}");
+                    let mut window = on_screen_with_a_prompt();
+                    let first = send(&mut window, Request::FeedbackPrompt);
+                    let asked = window.prompts_asked_for();
+                    window.receive([feedback_view(2)]);
+                    window.reply(first, made(1));
+                    let second = window.last_id();
+                    assert_eq!(window.prompts_asked_for(), asked + 1);
+                    window.answer(&Request::FeedbackList, list(2, &[1]));
+
+                    let changed = send(&mut window, change.clone());
+                    let answer = match (&change, is_stored) {
+                        (_, false) => Err(refusal(ErrorCode::Conflict)),
+                        (Request::FeedbackDelete { .. }, true) => Ok(Reply::Done),
+                        (_, true) => added(1),
+                    };
+                    if answered == Answered::BeforeThePrompt {
+                        window.reply(changed, answer.clone());
+                    }
+                    window.receive([feedback_view(3)]);
+                    window.reply(second, made(2));
+                    if answered == Answered::AfterThePrompt {
+                        assert_eq!(window.state().prompt, None, "{context}");
+                        window.answer(&Request::FeedbackList, list(3, &[1]));
+                        assert_eq!(window.prompts_asked_for(), asked + 1, "{context}");
+                        window.reply(changed, answer);
+                    }
+                    assert_eq!(says_changed_again(&window), !is_stored, "{context}");
+                    let more = usize::from(is_stored);
+                    assert_eq!(window.prompts_asked_for(), asked + 1 + more, "{context}");
+                    if !is_stored {
+                        continue;
+                    }
+                    window.answer(&Request::FeedbackPrompt, made(4));
+                    let whole = Some(Ok(draft(4, "本文")));
+                    assert_eq!(window.state().prompt, whole, "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_waits_for_the_last_of_several_changes_before_it_is_given_up() {
+        for ends_by in ["refusals", "a prompt of the person", "a lost connection"] {
+            let mut window = on_screen_with_a_prompt();
+            let first = send(&mut window, Request::FeedbackPrompt);
+            window.receive([feedback_view(2)]);
+            window.reply(first, made(1));
+            let second = window.last_id();
+            let changes = [add(), add()];
+            let changes = changes.map(|change| send(&mut window, change));
+            window.receive([feedback_view(3)]);
+            window.reply(second, made(2));
+            window.reply(changes[0], Err(refusal(ErrorCode::Timeout)));
+            assert_eq!(window.state().prompt, None);
+            match ends_by {
+                "refusals" => {
+                    window.reply(changes[1], Err(refusal(ErrorCode::Timeout)));
+                    assert!(says_changed_again(&window));
+                }
+                "a prompt of the person" => {
+                    let prompt = send(&mut window, Request::FeedbackPrompt);
+                    window.reply(changes[1], Err(refusal(ErrorCode::Timeout)));
+                    assert_eq!(window.state().prompt, None);
+                    window.reply(prompt, made(3));
+                    assert_eq!(window.state().prompt, Some(Ok(draft(3, "本文"))));
+                }
+                _ => {
+                    let reason = "切れました".into();
+                    window.receive([LinkEvent::Lost { reason }, LinkEvent::Connected]);
+                    window.reply(changes[1], Err(refusal(ErrorCode::Timeout)));
+                    assert_eq!(window.state().prompt, None);
+                    window.receive([feedback_view(3)]);
+                    window.answer(&Request::FeedbackList, list(3, &[1]));
+                    window.answer(&Request::FeedbackPrompt, made(3));
+                    assert_eq!(window.state().prompt, Some(Ok(draft(3, "本文"))));
+                }
+            }
         }
     }
 
@@ -2745,6 +2961,7 @@ mod tests {
     enum Act {
         Edit,
         Add,
+        AddAnElement,
         AnotherWindowEdits,
         AnotherWindowClears,
         Prompt,
@@ -2755,6 +2972,7 @@ mod tests {
         Act(Act),
         Answer,
         Notice { merges: bool },
+        LookupEnds { is_refused: bool },
         Reconnect,
     }
 
@@ -2768,7 +2986,8 @@ mod tests {
         ids: Vec<u64>,
         too_large_at: Option<u64>,
         said_changed_again: bool,
-        made_unseen: Vec<u64>,
+        lookups: Vec<u64>,
+        behind_lookups: Vec<(u64, Vec<u64>)>,
         stored: HashMap<u64, u64>,
         known_as_stored: u64,
     }
@@ -2790,7 +3009,8 @@ mod tests {
                 ids: vec![1],
                 too_large_at: None,
                 said_changed_again: false,
-                made_unseen: Vec::new(),
+                lookups: Vec::new(),
+                behind_lookups: Vec::new(),
                 stored: HashMap::new(),
                 known_as_stored: 0,
             };
@@ -2803,26 +3023,15 @@ mod tests {
             self.notices.push_back(self.revision);
         }
 
-        fn change_by_another(&mut self) {
+        fn change_by_the_window(&mut self, request: u64) {
             self.change();
-            self.made_unseen.push(self.revision);
+            self.stored.insert(request, self.revision);
         }
 
-        fn change_by_the_window(&mut self) {
-            let knows_the_state = self.knows_what_it_changes();
-            self.change();
-            if knows_the_state {
-                self.stored.insert(self.heard as u64, self.revision);
-            } else {
-                self.made_unseen.push(self.revision);
-            }
-        }
-
-        fn knows_what_it_changes(&self) -> bool {
-            let state = self.window.state();
-            let announced = state.view.as_ref().map_or(0, |view| view.feedback_revision);
-            let known = announced.max(state.feedback.revision);
-            self.made_unseen.iter().all(|&change| change <= known)
+        fn add_a_mark(&mut self, request: u64) {
+            self.change_by_the_window(request);
+            self.ids.push(self.revision);
+            self.answers.push_back((request, added(self.revision)));
         }
 
         fn never_offers_a_prompt_without_a_stored_change(&self, context: &str) {
@@ -2835,22 +3044,52 @@ mod tests {
             let requests = self.window.peer.requests.borrow().clone();
             for request in &requests[self.heard..] {
                 self.heard += 1;
+                let asked = self.heard as u64;
                 let answer = match request {
                     Request::FeedbackEdit { id, .. } if self.ids.contains(id) => {
-                        self.change_by_the_window();
+                        self.change_by_the_window(asked);
                         added(*id)
                     }
                     Request::FeedbackEdit { .. } => Err(refusal(ErrorCode::NotFound)),
+                    Request::FeedbackAdd {
+                        mark: MarkRequest::Element(_),
+                        ..
+                    } => {
+                        self.lookups.push(asked);
+                        continue;
+                    }
                     Request::FeedbackAdd { .. } => {
-                        self.change_by_the_window();
-                        self.ids.push(self.revision);
-                        added(self.revision)
+                        self.add_a_mark(asked);
+                        continue;
+                    }
+                    Request::FeedbackPrompt if !self.lookups.is_empty() => {
+                        self.behind_lookups.push((asked, self.lookups.clone()));
+                        continue;
                     }
                     Request::FeedbackList => list(self.revision, &self.ids),
                     Request::FeedbackPrompt => self.composed(),
                     other => panic!("{other:?}"),
                 };
-                self.answers.push_back((self.heard as u64, answer));
+                self.answers.push_back((asked, answer));
+            }
+        }
+
+        fn end_a_lookup(&mut self, is_refused: bool) {
+            let ended = self.lookups.remove(0);
+            if is_refused {
+                let refused = Err(refusal(ErrorCode::Timeout));
+                self.answers.push_back((ended, refused));
+            } else {
+                self.add_a_mark(ended);
+            }
+            let has_waited = |(_, lookups): &mut (u64, Vec<u64>)| {
+                lookups.retain(|&lookup| lookup != ended);
+                lookups.is_empty()
+            };
+            let ready: Vec<_> = self.behind_lookups.extract_if(.., has_waited).collect();
+            for (prompt, _) in ready {
+                let composed = self.composed();
+                self.answers.push_back((prompt, composed));
             }
         }
 
@@ -2866,15 +3105,16 @@ mod tests {
 
         fn take(&mut self, step: Step) {
             match step {
-                Step::Act(Act::AnotherWindowEdits) => self.change_by_another(),
+                Step::Act(Act::AnotherWindowEdits) => self.change(),
                 Step::Act(Act::AnotherWindowClears) => {
                     self.ids.clear();
-                    self.change_by_another();
+                    self.change();
                 }
                 Step::Act(act) => {
                     let request = match act {
                         Act::Edit => edit(),
-                        Act::Add => add(),
+                        Act::Add => add_a_region(),
+                        Act::AddAnElement => add(),
                         _ => Request::FeedbackPrompt,
                     };
                     let screen = &mut self.window.screen;
@@ -2883,13 +3123,15 @@ mod tests {
                 }
                 Step::Reconnect => {
                     self.known_as_stored = 0;
-                    self.made_unseen.push(self.revision);
+                    self.lookups.clear();
+                    self.behind_lookups.clear();
                     self.answers.clear();
                     self.notices = [self.revision].into();
                     let reason = "切れました".into();
                     let events = [LinkEvent::Lost { reason }, LinkEvent::Connected];
                     self.window.receive(events);
                 }
+                Step::LookupEnds { is_refused } => self.end_a_lookup(is_refused),
                 Step::Answer => {
                     let (id, answer) = self.answers.pop_front().unwrap();
                     let stored = self.stored.get(&id).copied().unwrap_or(0);
@@ -2904,14 +3146,16 @@ mod tests {
                     self.window.receive([notice]);
                 }
             }
-            let prompt = &self.window.state().prompt;
-            self.said_changed_again |=
-                matches!(prompt, Some(Err(error)) if error.message.starts_with(CHANGED_AGAIN));
+            self.said_changed_again |= says_changed_again(&self.window);
             self.hear_the_window();
         }
 
         fn deliverable(&self) -> Vec<Step> {
             let mut steps = Vec::new();
+            if !self.lookups.is_empty() {
+                steps.push(Step::LookupEnds { is_refused: true });
+                steps.push(Step::LookupEnds { is_refused: false });
+            }
             if !self.answers.is_empty() {
                 steps.push(Step::Answer);
             }
@@ -2935,9 +3179,7 @@ mod tests {
         }
 
         fn prompts_asked_for(&self) -> usize {
-            let requests = self.window.peer.requests.borrow();
-            let is_a_prompt = |request: &&Request| **request == Request::FeedbackPrompt;
-            requests.iter().filter(is_a_prompt).count()
+            self.window.prompts_asked_for()
         }
     }
 
@@ -3021,7 +3263,7 @@ mod tests {
             let mut taken = Vec::new();
             for _ in 0..30 {
                 let mut open = exchange.deliverable();
-                let mut acts = vec![Act::Edit, Act::Add, Act::Prompt];
+                let mut acts = vec![Act::Edit, Act::Add, Act::AddAnElement, Act::Prompt];
                 if !is_alone {
                     acts.push(Act::AnotherWindowEdits);
                 }
@@ -3080,22 +3322,16 @@ mod tests {
 
     #[test]
     fn a_visible_panel_also_asks_once_more_and_then_waits_for_the_next_change() {
-        let made = |revision| Ok(Reply::Prompt(draft(revision, "本文")));
         for list_first in [false, true] {
             let mut window = Window::open();
             window.screen.show_tab(FEEDBACK_TAB);
             window.screen.prepare(WIDE, &mut window.text);
-            let asked = |window: &Window| {
-                let requests = window.peer.requests.borrow();
-                let is_a_prompt = |request: &&Request| **request == Request::FeedbackPrompt;
-                requests.iter().filter(is_a_prompt).count()
-            };
             window.receive([feedback_view(1)]);
             window.answer(&Request::FeedbackList, list(1, &[1]));
             window.receive([feedback_view(2)]);
             window.answer(&Request::FeedbackPrompt, made(1));
             window.answer(&Request::FeedbackList, list(2, &[1]));
-            assert_eq!(asked(&window), 2);
+            assert_eq!(window.prompts_asked_for(), 2);
             window.receive([feedback_view(3)]);
             if list_first {
                 window.answer(&Request::FeedbackList, list(3, &[1]));
@@ -3105,7 +3341,7 @@ mod tests {
                 window.answer(&Request::FeedbackList, list(3, &[1]));
             }
             window.receive([feedback_view(3)]);
-            assert_eq!(asked(&window), 2);
+            assert_eq!(window.prompts_asked_for(), 2);
             let Some(Err(error)) = &window.state().prompt else {
                 panic!("{:?}", window.state().prompt);
             };
@@ -3113,7 +3349,7 @@ mod tests {
 
             window.receive([feedback_view(4)]);
             window.answer(&Request::FeedbackList, list(4, &[1]));
-            assert_eq!(asked(&window), 3);
+            assert_eq!(window.prompts_asked_for(), 3);
             window.answer(&Request::FeedbackPrompt, made(4));
             assert_eq!(window.state().prompt, Some(Ok(draft(4, "本文"))));
         }
@@ -3166,7 +3402,7 @@ mod tests {
                 Waiting::Feedback,
                 Waiting::FreezeStatus,
                 Waiting::Prompt {
-                    newest_before: 2,
+                    newest_before: 1,
                     was_outdated_once: true,
                 },
             ] {

@@ -200,7 +200,7 @@ enum Then {
     LetGo,
     Look,
     Resized(Viewport),
-    CastStarted,
+    CastStarted(u64),
     CastStopped,
 }
 
@@ -506,6 +506,7 @@ pub(super) struct Page {
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
     cast: Cast,
+    newest_cast: u64,
     cast_refusal: Option<Error>,
     picture_due: Option<Instant>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
@@ -647,6 +648,7 @@ impl Page {
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
                 cast: Cast::Off,
+                newest_cast: 0,
                 cast_refusal: None,
                 picture_due: None,
                 unanswered_resizes: BTreeMap::new(),
@@ -1672,13 +1674,15 @@ impl Page {
     fn cast(&mut self, wanted: bool, viewport: Viewport) {
         if wanted && self.cast == Cast::Off {
             self.cast = Cast::Starting;
+            self.newest_cast = self.number();
             let params = json!({
                 "format": "jpeg",
                 "quality": JPEG_QUALITY,
                 "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
                 "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
             });
-            self.send("Page.startScreencast", params, None, Then::CastStarted);
+            let started = Then::CastStarted(self.newest_cast);
+            self.send("Page.startScreencast", params, None, started);
         } else if !wanted && self.cast.is_on() {
             self.stop_the_cast();
         }
@@ -1689,8 +1693,8 @@ impl Page {
         self.send("Page.stopScreencast", json!({}), None, Then::CastStopped);
     }
 
-    fn on_cast_started(&mut self, answer: Result<Value>) {
-        if !self.cast.is_on() {
+    fn on_cast_started(&mut self, cast: u64, answer: Result<Value>) {
+        if cast != self.newest_cast || !self.cast.is_on() {
             return;
         }
         self.cast_refusal = answer.err();
@@ -1814,7 +1818,7 @@ impl Page {
                 self.tell(parent.as_deref(), "Target.detachFromTarget", params);
             }
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
-            (Then::CastStarted, _) => self.on_cast_started(answer),
+            (Then::CastStarted(cast), _) => self.on_cast_started(cast, answer),
             (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
@@ -1899,7 +1903,7 @@ impl Page {
             | Then::LetGo
             | Then::Look
             | Then::Resized(_)
-            | Then::CastStarted
+            | Then::CastStarted(_)
             | Then::CastStopped => {}
         }
     }
@@ -3615,6 +3619,59 @@ mod tests {
             );
             std::thread::sleep(2 * impatient_for_a_picture().picture);
             assert_eq!(stage.view().load, Load::Loaded, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_answer_to_the_start_of_an_earlier_cast_says_nothing_about_the_present_one() {
+        let answers: [Option<fn() -> Result<Value>>; 3] = [
+            None,
+            Some(|| Ok(json!({}))),
+            Some(|| Err(unavailable("not started"))),
+        ];
+        for answer in answers {
+            for comes_before_the_stop in [false, true] {
+                let browser = FakeBrowser::default();
+                show_a_page(&browser);
+                let cdp = Box::new(browser.cdp.clone());
+                let limits = Limits::default();
+                let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, limits) else {
+                    panic!("the page is not attached")
+                };
+                let mut state = state_of("/repo");
+                state.load = Load::Loaded;
+                state.watchers.push((1, Outbox::new()));
+                browser.cdp.hold(START);
+                browser.cdp.hold(STOP);
+                page.follow_watchers(&state);
+                let first = browser.cdp.calls_of(START)[0].id;
+                page.begin_the_next_live_stretch(&mut state);
+                let stop = browser.cdp.calls_of(STOP)[0].id;
+                let hear_of_the_first = |page: &mut Page, state: &mut State| {
+                    if let Some(answer) = answer {
+                        page.on_answer(state, first, answer());
+                    }
+                };
+                if comes_before_the_stop {
+                    hear_of_the_first(&mut page, &mut state);
+                }
+                page.on_answer(&mut state, stop, Ok(json!({})));
+                let second = browser.cdp.calls_of(START)[1].id;
+                let now = Instant::now();
+                page.tick(&mut state, now);
+                if !comes_before_the_stop {
+                    hear_of_the_first(&mut page, &mut state);
+                }
+                page.tick(&mut state, now + limits.picture + Duration::from_secs(1));
+                let reason = "ページが応答しないため、画像を受け取れませんでした";
+                assert_eq!(has_no_picture(&state.view()), Some(reason));
+                assert_eq!(browser.cdp.calls_of(STOP).len(), 1);
+
+                page.on_answer(&mut state, second, Ok(json!({})));
+                page.tick(&mut state, now + 2 * limits.picture);
+                assert_eq!(state.view().load, Load::Loaded);
+                assert_eq!(browser.cdp.calls_of(START).len(), 2);
+            }
         }
     }
 

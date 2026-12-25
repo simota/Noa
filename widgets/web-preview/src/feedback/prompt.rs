@@ -63,6 +63,7 @@ pub fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDr
     let sections = sections(feedback, shots)?;
     let (text, shortened) = within_limit(&sections)?;
     Ok(PromptDraft {
+        revision: feedback.revision,
         text,
         screenshots: sections
             .into_iter()

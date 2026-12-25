@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +35,8 @@ const IN_USE_AFTER_A_MESSAGE: Duration = Duration::from_secs(2);
 const TIME_FOR_AN_EXIT_REPORT: Duration = Duration::from_millis(500);
 const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
+const SHOTS: &str = "shots";
+const LAST_ID: &str = "last-id";
 
 enum Message {
     Request {
@@ -193,15 +196,54 @@ fn draw_marks(image: &mut Rgba, shown: &FrozenFrame, annotations: &[Annotation])
     annotate::draw(image, shown.css_width, &overlay);
 }
 
+fn recorded_id(record: &Path) -> Result<Option<u64>> {
+    let refused = |reason: String| {
+        Error::new(
+            ErrorCode::Storage,
+            format!("最後の ID を読めません: {}: {reason}", record.display()),
+        )
+    };
+    match std::fs::read(record) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .map(Some)
+            .ok_or_else(|| refused("数字ではありません".into())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(refused(error.to_string())),
+    }
+}
+
 pub(super) struct Shots {
     directory: PathBuf,
+    record: PathBuf,
     last_id: u64,
 }
 
 impl Shots {
-    pub(super) fn next_id(&mut self) -> u64 {
-        self.last_id += 1;
-        self.last_id
+    fn open(state: &Path, now: u64) -> Result<Self> {
+        let directory = state.join(SHOTS);
+        paths::private_dir(&directory)?;
+        let record = state.join(LAST_ID);
+        let last_id = recorded_id(&record)?.map_or(now, |recorded| recorded.max(now));
+        Ok(Self {
+            directory,
+            record,
+            last_id,
+        })
+    }
+
+    pub(super) fn next_id(&mut self) -> Result<u64> {
+        let id = self.last_id.checked_add(1).ok_or_else(|| {
+            let full = "これ以上 ID を作れません";
+            Error::new(
+                ErrorCode::Storage,
+                format!("{full}: {}", self.record.display()),
+            )
+        })?;
+        paths::write_private(&self.record, id.to_string().as_bytes())?;
+        self.last_id = id;
+        Ok(id)
     }
 
     fn path(&self, id: u64, kind: &str) -> PathBuf {
@@ -258,7 +300,7 @@ pub(super) struct State {
 }
 
 impl State {
-    fn new(config: &Config, shots: PathBuf) -> Self {
+    fn new(config: &Config, shots: Shots) -> Self {
         Self {
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
@@ -273,10 +315,7 @@ impl State {
             frozen: None,
             feedback: Feedback::default(),
             recorder: Recorder::new(),
-            shots: Shots {
-                directory: shots,
-                last_id: now_ms(),
-            },
+            shots,
             watchers: Vec::new(),
             picture: None,
             last_frame: 0,
@@ -412,7 +451,7 @@ impl State {
     pub(super) fn annotate(&mut self, frame: u64, mark: Mark, comment: String) -> Result<Reply> {
         let shown = self.picture_to_mark(frame)?;
         let annotation = Annotation {
-            id: self.shots.next_id(),
+            id: self.shots.next_id()?,
             frame,
             mark,
             comment,
@@ -453,6 +492,11 @@ impl Launching {
     }
 }
 
+struct PromptBehindMarks {
+    lookups: Vec<u64>,
+    answer: Answers,
+}
+
 struct Ending {
     reason: String,
     answers: Vec<Answers>,
@@ -474,6 +518,7 @@ struct Worker {
     override_browser: Option<PathBuf>,
     keeper: Sender<Errand>,
     prompts: Sender<PromptOrder>,
+    behind_marks: Vec<PromptBehindMarks>,
     lease: Duration,
     started: Instant,
     last_cli: Option<Instant>,
@@ -563,6 +608,7 @@ impl Worker {
                 self.on_message(message);
             }
             self.tick(Instant::now());
+            self.compose_what_waited_for_marks();
             self.state.publish();
             if self.has_ended() {
                 break;
@@ -643,6 +689,9 @@ impl Worker {
         if let Some(live) = self.live.take() {
             let Live { page, process, .. } = *live;
             let cdp = page.abandon(&mut self.state, error);
+            for prompt in &mut self.behind_marks {
+                prompt.lookups.clear();
+            }
             self.send_errand(Errand::Retire { cdp, process });
             self.retiring += 1;
         }
@@ -789,7 +838,11 @@ impl Worker {
             ending.answers.extend(answer);
             return;
         }
-        self.retire_page(&ended_error(reason));
+        let error = ended_error(reason);
+        self.retire_page(&error);
+        for prompt in std::mem::take(&mut self.behind_marks) {
+            reply(prompt.answer, Err(error.clone()));
+        }
         self.state.phase = Phase::Closed {
             reason: reason.to_owned(),
         };
@@ -1003,6 +1056,28 @@ impl Worker {
     }
 
     fn order_prompt(&mut self, answer: Answers) {
+        let live = self.live.as_ref();
+        let lookups = live.map_or_else(Vec::new, |live| live.page.open_lookups_for_marks());
+        if lookups.is_empty() {
+            self.compose_prompt(answer);
+        } else {
+            self.behind_marks
+                .push(PromptBehindMarks { lookups, answer });
+        }
+    }
+
+    fn compose_what_waited_for_marks(&mut self) {
+        let live = self.live.as_ref();
+        let is_open = |job: &u64| live.is_some_and(|live| live.page.is_wanted(*job));
+        let has_waited =
+            |prompt: &mut PromptBehindMarks| !prompt.lookups.iter().any(|job| is_open(job));
+        let ready: Vec<_> = self.behind_marks.extract_if(.., has_waited).collect();
+        for prompt in ready {
+            self.compose_prompt(prompt.answer);
+        }
+    }
+
+    fn compose_prompt(&mut self, answer: Answers) {
         if self.state.feedback.annotations.is_empty() {
             let error = Error::new(ErrorCode::NotFound, "注釈がありません");
             return reply(answer, Err(error));
@@ -1011,14 +1086,14 @@ impl Worker {
             return reply(answer, Err(error));
         }
         let feedback = self.state.feedback.clone();
-        let shots = feedback
-            .frames
-            .iter()
-            .map(|frame| {
-                let id = self.state.shots.next_id();
-                (frame.clone(), self.state.shots.path(id, "annotated"))
-            })
-            .collect();
+        let named = feedback.frames.iter().map(|frame| {
+            let id = self.state.shots.next_id()?;
+            Ok((frame.clone(), self.state.shots.path(id, "annotated")))
+        });
+        let shots = match named.collect::<Result<_>>() {
+            Ok(shots) => shots,
+            Err(error) => return reply(answer, Err(error)),
+        };
         self.prompts
             .send(PromptOrder {
                 feedback,
@@ -1054,16 +1129,16 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
 
 impl Host {
     pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
-        Self::start_within(config, launcher, Limits::default())
+        Self::start_within(config, launcher, Limits::default(), now_ms())
     }
 
     fn start_within(
         config: Config,
         launcher: Box<dyn Launcher>,
         limits: Limits,
+        now_ms: u64,
     ) -> Result<Arc<Host>> {
-        let shots = config.state.join("shots");
-        paths::private_dir(&shots)?;
+        let shots = Shots::open(&config.state, now_ms)?;
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
@@ -1090,6 +1165,7 @@ impl Host {
             override_browser: config.browser,
             keeper,
             prompts,
+            behind_marks: Vec::new(),
             lease: config.lease,
             started: now,
             last_cli: None,
@@ -1172,6 +1248,8 @@ pub(super) mod stage {
         pub file_root: Option<PathBuf>,
         pub lease: Duration,
         pub limits: Limits,
+        pub now_ms: u64,
+        pub files: TempDir,
     }
 
     impl Default for Setting {
@@ -1180,6 +1258,8 @@ pub(super) mod stage {
                 file_root: None,
                 lease: SOON,
                 limits: Limits::default(),
+                now_ms: now_ms(),
+                files: scratch(),
             }
         }
     }
@@ -1199,7 +1279,12 @@ pub(super) mod stage {
             browser: None,
             lease: SOON,
         };
-        State::new(&config, identity.into())
+        let shots = Shots {
+            directory: identity.into(),
+            record: identity.into(),
+            last_id: 0,
+        };
+        State::new(&config, shots)
     }
 
     pub fn loader_of(url: &str) -> String {
@@ -1263,7 +1348,7 @@ pub(super) mod stage {
             browser: FakeBrowser,
             setting: Setting,
         ) -> Self {
-            let files = scratch();
+            let files = setting.files;
             let config = Config {
                 identity: "/repo".into(),
                 file_root: setting.file_root,
@@ -1271,7 +1356,8 @@ pub(super) mod stage {
                 browser: None,
                 lease: setting.lease,
             };
-            let host = Host::start_within(config, launcher, setting.limits).unwrap();
+            let host = Host::start_within(config, launcher, setting.limits, setting.now_ms);
+            let host = host.unwrap();
             Self {
                 host,
                 launcher: FakeLauncher::new(),
@@ -1406,6 +1492,8 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
+
+    use tempfile::TempDir;
 
     use super::stage::*;
     use super::*;
@@ -1724,6 +1812,106 @@ mod tests {
         assert!(stage.feedback().annotations.is_empty());
     }
 
+    fn started_at(now_ms: u64, files: TempDir) -> Stage {
+        let stage = Stage::set(Setting {
+            now_ms,
+            files,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage
+    }
+
+    fn mark_id(stage: &Stage, frame: u64) -> u64 {
+        annotation(stage.ask(add(frame, region(1.0, 1.0, 5.0, 5.0)))).id
+    }
+
+    #[test]
+    fn the_ids_of_the_next_host_are_higher_whatever_its_clock_says() {
+        let first = started_at(1_000, scratch());
+        let frame = first.freeze().id;
+        assert_eq!(frame, 1_001);
+        let marks = [(); 3].map(|()| mark_id(&first, frame));
+        assert_eq!(marks, [1_002, 1_003, 1_004]);
+        first.ask(Request::Close).unwrap();
+        first.wait_for_end();
+
+        let next = started_at(900, first.files);
+        let frame = next.freeze().id;
+        assert_eq!(frame, 1_005);
+        assert_eq!(mark_id(&next, frame), 1_006);
+    }
+
+    #[test]
+    fn the_ids_of_a_host_that_was_killed_are_not_used_again() {
+        let files = scratch();
+        let mut killed = Shots::open(files.path(), 1_000).unwrap();
+        for id in 1_001..=1_004 {
+            assert_eq!(killed.next_id(), Ok(id));
+        }
+        drop(killed);
+        let mut next = Shots::open(files.path(), 900).unwrap();
+        assert_eq!(next.next_id(), Ok(1_005));
+        assert_eq!(next.next_id(), Ok(1_006));
+        drop(next);
+        let mut later = Shots::open(files.path(), 5_000).unwrap();
+        assert_eq!(later.next_id(), Ok(5_001));
+        drop(later);
+        std::fs::write(files.path().join(LAST_ID), u64::MAX.to_string()).unwrap();
+        let mut last = Shots::open(files.path(), 900).unwrap();
+        assert_eq!(last.next_id().unwrap_err().code, ErrorCode::Storage);
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_written_down_is_not_given_out() {
+        let stage = started_at(1_000, scratch());
+        let frame = stage.freeze().id;
+        assert_eq!(mark_id(&stage, frame), 1_002);
+        let listed = stage.feedback();
+        let record = stage.files.path().join(LAST_ID);
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let button = MarkRequest::Element(Target::Selector("#save".into()));
+        for refused in [
+            add(frame, region(1.0, 1.0, 5.0, 5.0)),
+            add(frame, button),
+            Request::Screenshot { full_page: false },
+            Request::FeedbackPrompt,
+        ] {
+            assert_eq!(code(stage.ask(refused)), ErrorCode::Storage);
+        }
+        assert_eq!(stage.feedback(), listed);
+        stage.ask(Request::Unfreeze).unwrap();
+        assert_eq!(code(stage.ask(Request::Freeze)), ErrorCode::Storage);
+        assert_eq!(stage.view().frozen, None);
+
+        std::fs::remove_dir(&record).unwrap();
+        assert_eq!(stage.freeze().id, 1_003);
+    }
+
+    #[test]
+    fn a_record_without_a_number_refuses_the_start_and_is_named() {
+        for written in [&b""[..], b"abc", b"-1", b"\xff", b"1 2"] {
+            let files = scratch();
+            let record = files.path().join(LAST_ID);
+            std::fs::write(&record, written).unwrap();
+            let config = Config {
+                identity: "/repo".into(),
+                file_root: None,
+                state: files.path().to_owned(),
+                browser: None,
+                lease: SOON,
+            };
+            let launcher = FakeLauncher::new();
+            let started = Host::start(config, Box::new(launcher.clone()));
+            let refused = started.err().unwrap();
+            assert_eq!(refused.code, ErrorCode::Storage);
+            assert!(refused.message.contains(record.to_str().unwrap()));
+            assert!(launcher.asked().is_empty());
+            assert_eq!(std::fs::read(&record).unwrap(), written);
+        }
+    }
+
     #[test]
     fn a_late_mark_never_lands_on_a_picture_another_widget_froze() {
         let stage = Stage::opened();
@@ -1781,6 +1969,7 @@ mod tests {
             .map(|frame| (frame.clone(), directory.path().join(frame.id.to_string())))
             .collect();
         let draft = PromptDraft {
+            revision: 2,
             text: "prompt".into(),
             screenshots: Vec::new(),
             shortened: false,
@@ -1938,6 +2127,211 @@ mod tests {
         }
         let reply = stage.ask(Request::FeedbackPrompt);
         assert_ne!(reply.map_err(|error| error.code), Err(ErrorCode::TooLarge));
+    }
+
+    const HOLDS_THE_FIRST: &str = "DOM.getOuterHTML";
+    const HOLDS_THE_SECOND: &str = "DOM.getDocument";
+
+    fn button_with(frame: u64, comment: &str) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: MarkRequest::Element(Target::Selector("#save".into())),
+            comment: comment.into(),
+        }
+    }
+
+    fn region_with(frame: u64, comment: &str) -> Request {
+        Request::FeedbackAdd {
+            frame,
+            mark: region(1.0, 1.0, 5.0, 5.0),
+            comment: comment.into(),
+        }
+    }
+
+    fn marking_within(limits: Limits) -> (Stage, u64) {
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let data = STANDARD.encode(written_as_png(&white(800, 600)));
+        let taken = Ok(json!({ "data": data }));
+        stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        let frame = stage.freeze().id;
+        (stage, frame)
+    }
+
+    struct Ordered {
+        stage: Stage,
+        frame: u64,
+        marks: [Receiver<Result<Answer>>; 2],
+        prompt: Receiver<Result<Answer>>,
+    }
+
+    impl Ordered {
+        fn behind_two_marks(first_of_all: Option<&str>, limits: Limits) -> Self {
+            let (stage, frame) = marking_within(limits);
+            if let Some(comment) = first_of_all {
+                stage.ask(region_with(frame, comment)).unwrap();
+            }
+            let cdp = &stage.browser.cdp;
+            let looked_up = cdp.calls_of(HOLDS_THE_FIRST).len();
+            cdp.hold(HOLDS_THE_FIRST);
+            let marks =
+                ["甲を直す", "乙を直す"].map(|comment| stage.later(button_with(frame, comment)));
+            stage.wait_for_calls(HOLDS_THE_FIRST, looked_up + 1);
+            let prompt = stage.later(Request::FeedbackPrompt);
+            stage.settle();
+            Self {
+                stage,
+                frame,
+                marks,
+                prompt,
+            }
+        }
+
+        fn waits(&self) {
+            self.stage.settle();
+            let answered = self.prompt.recv_timeout(Duration::from_millis(100));
+            assert!(answered.is_err(), "{:?}", answered.map(|_| "a prompt"));
+        }
+
+        fn end_the_first(&self) {
+            self.stage.browser.cdp.hold(HOLDS_THE_SECOND);
+            self.stage.browser.cdp.release(HOLDS_THE_FIRST);
+            annotation(wait_for(&self.marks[0]).map(|answer| answer.reply));
+        }
+
+        fn end_the_second(&self) {
+            self.stage.browser.cdp.release(HOLDS_THE_SECOND);
+            annotation(wait_for(&self.marks[1]).map(|answer| answer.reply));
+        }
+
+        fn tells(&self, revision: u64, comments: &[&str]) {
+            let Ok(Reply::Prompt(draft)) = wait_for(&self.prompt).map(|answer| answer.reply) else {
+                panic!("no prompt");
+            };
+            assert_eq!(draft.revision, revision);
+            assert_eq!(draft.text.matches("を直す").count(), comments.len());
+            for comment in comments {
+                assert!(draft.text.contains(comment), "{comment} in {}", draft.text);
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_holds_every_mark_that_was_asked_for_before_it() {
+        for first_of_all in [Some("最初を直す"), None] {
+            let ordered = Ordered::behind_two_marks(first_of_all, Limits::default());
+            ordered.waits();
+            ordered.end_the_first();
+            ordered.waits();
+            ordered.end_the_second();
+            let comments: Vec<&str> = first_of_all
+                .into_iter()
+                .chain(["甲を直す", "乙を直す"])
+                .collect();
+            ordered.tells(comments.len() as u64, &comments);
+        }
+    }
+
+    #[test]
+    fn a_prompt_goes_on_without_a_mark_that_is_refused_or_takes_too_long() {
+        let short = Limits {
+            answer: Duration::from_millis(1_500),
+            ..Limits::default()
+        };
+        for (limits, is_late) in [(Limits::default(), false), (short, true)] {
+            let ordered = Ordered::behind_two_marks(Some("最初を直す"), limits);
+            ordered.end_the_first();
+            ordered.waits();
+            let cdp = &ordered.stage.browser.cdp;
+            if !is_late {
+                let gone = Error::new(ErrorCode::NotFound, "gone");
+                cdp.answer(HOLDS_THE_SECOND, Err(gone));
+                cdp.release(HOLDS_THE_SECOND);
+            }
+            let refused = wait_for(&ordered.marks[1]).unwrap_err().code;
+            assert_eq!(refused == ErrorCode::Timeout, is_late);
+            ordered.tells(2, &["最初を直す", "甲を直す"]);
+        }
+    }
+
+    #[test]
+    fn a_prompt_behind_marks_that_are_all_refused_says_that_there_is_none() {
+        let ordered = Ordered::behind_two_marks(None, Limits::default());
+        ordered.waits();
+        ordered.stage.ask(Request::Unfreeze).unwrap();
+        for mark in &ordered.marks {
+            assert_eq!(wait_for(mark).unwrap_err().code, ErrorCode::Conflict);
+        }
+        let error = wait_for(&ordered.prompt).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(error.message, "注釈がありません");
+    }
+
+    #[test]
+    fn a_mark_that_comes_after_a_prompt_does_not_hold_it_back() {
+        let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+        let (stage, cdp) = (&ordered.stage, &ordered.stage.browser.cdp);
+        let third = stage.later(button_with(ordered.frame, "丙を直す"));
+        stage.settle();
+        ordered.end_the_first();
+        ordered.waits();
+        cdp.hold(HOLDS_THE_FIRST);
+        let looked_up = cdp.calls_of(HOLDS_THE_FIRST).len();
+        cdp.release(HOLDS_THE_SECOND);
+        stage.wait_for_calls(HOLDS_THE_FIRST, looked_up + 1);
+        ordered.waits();
+        cdp.hold(HOLDS_THE_SECOND);
+        cdp.release(HOLDS_THE_FIRST);
+        ordered.tells(3, &["最初を直す", "甲を直す", "乙を直す"]);
+        assert!(third.try_recv().is_err());
+        cdp.release(HOLDS_THE_SECOND);
+        annotation(wait_for(&third).map(|answer| answer.reply));
+    }
+
+    #[test]
+    fn a_question_about_an_element_does_not_hold_a_prompt_back() {
+        let (stage, frame) = marking_within(Limits::default());
+        stage.ask(region_with(frame, "最初を直す")).unwrap();
+        stage.browser.cdp.hold(HOLDS_THE_FIRST);
+        let inspected = stage.later(Request::Inspect {
+            target: Target::Selector("#save".into()),
+        });
+        stage.settle();
+        let prompt = stage.ask(Request::FeedbackPrompt);
+        assert!(matches!(prompt, Ok(Reply::Prompt(draft)) if draft.revision == 1));
+        assert!(inspected.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_prompt_that_waits_for_marks_is_refused_when_the_session_ends() {
+        let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+        ordered.waits();
+        ordered.stage.ask(Request::Close).unwrap();
+        let ended = [&ordered.marks[0], &ordered.marks[1], &ordered.prompt];
+        for refused in ended.map(|answered| wait_for(answered).unwrap_err()) {
+            assert_eq!(refused.code, ErrorCode::Unavailable);
+        }
+    }
+
+    #[test]
+    fn a_prompt_goes_on_with_what_is_stored_when_the_browser_is_gone() {
+        for restarts in [false, true] {
+            let ordered = Ordered::behind_two_marks(Some("最初を直す"), Limits::default());
+            ordered.end_the_first();
+            ordered.waits();
+            if restarts {
+                show_a_page(&ordered.stage.launcher.add());
+                let restart = Request::Restart { browser: None };
+                ordered.stage.ask(restart).unwrap();
+            } else {
+                ordered.stage.browser.process.exit("signal 9");
+            }
+            assert!(wait_for(&ordered.marks[1]).is_err());
+            ordered.tells(2, &["最初を直す", "甲を直す"]);
+        }
     }
 
     #[test]

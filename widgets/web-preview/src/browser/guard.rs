@@ -52,12 +52,28 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 
 fn supervise(args: Vec<OsString>) -> Result<()> {
     let mut args = args.into_iter();
-    let (Some(profile), Some(browser)) = (args.next().map(PathBuf::from), args.next()) else {
+    let (Some(profile), Some(input), Some(output), Some(browser)) = (
+        args.next().map(PathBuf::from),
+        args.next().as_deref().and_then(handed_number),
+        args.next().as_deref().and_then(handed_number),
+        args.next(),
+    ) else {
         return Err(not_for_people());
     };
-    let pipes = [LIFETIME, REPORTS, BROWSER_INPUT, BROWSER_OUTPUT];
-    if !pipes.into_iter().all(is_pipe) || !profile.file_name().is_some_and(names_profile) {
+    let pipes = [LIFETIME, REPORTS, input, output];
+    if input == output
+        || !pipes.into_iter().all(is_pipe)
+        || !profile.file_name().is_some_and(names_profile)
+    {
         return Err(not_for_people());
+    }
+    for (handed, wanted) in [(input, BROWSER_INPUT), (output, BROWSER_OUTPUT)] {
+        renumber(handed, wanted).map_err(|error| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("ブラウザへのパイプを用意できません: {error}"),
+            )
+        })?;
     }
     let ending = EndingSignals::block()?;
     paths::private_dir(&profile)?;
@@ -77,6 +93,23 @@ fn not_for_people() -> Error {
         ErrorCode::InvalidRequest,
         "guard は web-preview-control serve だけが起動します",
     )
+}
+
+fn handed_number(argument: &OsStr) -> Option<RawFd> {
+    let number = argument.to_str()?.parse().ok()?;
+    (number > BROWSER_OUTPUT).then_some(number)
+}
+
+fn renumber(handed: RawFd, wanted: RawFd) -> io::Result<()> {
+    // SAFETY: `supervise` found an open pipe at `handed`, which nothing else in this process owns,
+    // and dup2 accesses no memory of this process.
+    let (_closed_at_the_end, moved) =
+        unsafe { (OwnedFd::from_raw_fd(handed), libc::dup2(handed, wanted)) };
+    if moved == wanted {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn is_pipe(fd: RawFd) -> bool {
@@ -122,7 +155,7 @@ fn start(browser: &OsStr, args: impl Iterator<Item = OsString>) -> Result<Child>
     }
     let started = command.spawn();
     for fd in [BROWSER_INPUT, BROWSER_OUTPUT] {
-        // SAFETY: `supervise` found an open pipe here, and nothing else in this process owns it.
+        // SAFETY: `supervise` put a pipe here, and nothing else in this process owns it.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
     }
     started.map_err(failed)

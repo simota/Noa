@@ -324,6 +324,7 @@ pub struct Feedback {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PromptDraft {
+    pub revision: u64,
     pub text: String,
     pub screenshots: Vec<PathBuf>,
     pub shortened: bool,

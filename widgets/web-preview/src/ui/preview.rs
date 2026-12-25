@@ -18,8 +18,8 @@ use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::feedback::annotate::{Overlay, draw};
 use web_preview::frame::{Decoder, Rgba, decode};
-use web_preview::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
-use web_preview::model::{Annotation, CssRect, FrameMeta, Load, Mark, Phase, SessionView, Target};
+use web_preview::limits::MAX_COMMENT_CHARS;
+use web_preview::model::{Annotation, CssRect, FrameMeta, Load, Phase, SessionView, Target};
 use web_preview::wire::{
     Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods, Request,
 };
@@ -39,7 +39,6 @@ const HOVER_INTERVAL: f64 = 0.08;
 const CARD_WIDTH: f32 = 460.0;
 const CARD_LINES: u32 = 8;
 const HINT_HEIGHT: f32 = 22.0;
-const SAME_POSITION: f64 = 0.01;
 
 const PICTURE_CHANGED: &str =
     "画面が変わりました。コメントは残っています。今の画面でもう一度選んでください";
@@ -1170,52 +1169,10 @@ impl Display {
     }
 }
 
-struct SentMark {
-    frame: u64,
-    mark: MarkRequest,
-    comment: String,
-}
-
-impl SentMark {
-    fn resembles(&self, annotation: &Annotation) -> bool {
-        self.frame == annotation.frame
-            && self.comment == annotation.comment
-            && match (&self.mark, &annotation.mark) {
-                (MarkRequest::Region(sent), Mark::Region(listed)) => is_same_place(sent, listed),
-                (MarkRequest::Element(_), Mark::Element(_)) => true,
-                _ => false,
-            }
-    }
-
-    fn lies_on(&self, annotation: &Annotation) -> bool {
-        match self.mark {
-            MarkRequest::Element(Target::Point { x, y }) => covers(&annotation.mark.rect(), (x, y)),
-            MarkRequest::Element(Target::Selector(_)) | MarkRequest::Region(_) => true,
-        }
-    }
-}
-
+#[derive(Default)]
 struct Submitted {
-    sent: SentMark,
-    selected_before: Option<u64>,
-    listed_before: u64,
     replaced: bool,
     rewritten: bool,
-}
-
-fn is_same_place(a: &CssRect, b: &CssRect) -> bool {
-    [
-        (a.x, b.x),
-        (a.y, b.y),
-        (a.width, b.width),
-        (a.height, b.height),
-    ]
-    .iter()
-    .all(|(a, b)| (a - b).abs() < SAME_POSITION)
-}
-
-fn covers(rect: &CssRect, (x, y): (f64, f64)) -> bool {
-    (rect.x..=rect.x + rect.width).contains(&x) && (rect.y..=rect.y + rect.height).contains(&y)
 }
 
 fn centred(area: Rect, (width, height): (f64, f64)) -> Rect {
@@ -1351,8 +1308,6 @@ pub(crate) struct Preview {
     display: Display,
     marks: Marks,
     submitted: Option<Submitted>,
-    sent_earlier: Vec<SentMark>,
-    newest_listed: u64,
 }
 
 fn input(event: InputEvent) -> Action {
@@ -1666,37 +1621,27 @@ impl Preview {
             && !self.awaits_an_add()
     }
 
-    fn add(&mut self, tree: &UiTree, state: &UiState) -> Vec<Action> {
+    fn add(&mut self, tree: &UiTree) -> Vec<Action> {
         if !self.can_add(tree) {
             return Vec::new();
         }
         let Some(draft) = self.display.draft_on_show() else {
             return Vec::new();
         };
-        let (frame, mark) = (draft.frame, draft.mark.clone());
-        let comment = self.comment(tree).to_owned();
-        self.let_go_of_the_sent_mark();
-        self.submitted = Some(Submitted {
-            sent: SentMark {
-                frame,
-                mark: mark.clone(),
-                comment: comment.clone(),
-            },
-            selected_before: state.selected,
-            listed_before: self.newest_listed,
-            replaced: false,
-            rewritten: false,
-        });
-        vec![Action::Request(Request::FeedbackAdd {
-            frame,
-            mark,
-            comment,
-        })]
+        let request = Request::FeedbackAdd {
+            frame: draft.frame,
+            mark: draft.mark.clone(),
+            comment: self.comment(tree).to_owned(),
+        };
+        self.submitted = Some(Submitted::default());
+        vec![Action::Request(request)]
     }
 
-    fn let_go_of_the_sent_mark(&mut self) {
-        let sent = self.submitted.take().map(|submitted| submitted.sent);
-        self.sent_earlier.extend(sent);
+    fn go_on_with_another_comment(&mut self) {
+        if let Some(submitted) = &mut self.submitted {
+            submitted.replaced = true;
+            submitted.rewritten = true;
+        }
     }
 
     fn clear_comment(&self, tree: &mut UiTree) {
@@ -1717,62 +1662,12 @@ impl Preview {
         }
     }
 
-    fn finish_listed_adds(&mut self, tree: &mut UiTree, state: &UiState) {
-        let annotations = &state.feedback.annotations;
-        let answer = annotations
-            .iter()
-            .find(|annotation| self.answer_selected(annotation, state.selected))
-            .map(|annotation| annotation.id);
-        if answer.is_some() {
-            self.finish_submitted(tree);
+    fn follow_the_add(&mut self, tree: &mut UiTree, state: &UiState) {
+        match state.added {
+            Asked::Open(_) => {}
+            Asked::Done(_) => self.finish_submitted(tree),
+            Asked::Refused(_) | Asked::Never => self.submitted = None,
         }
-        let listed_before = self.newest_listed;
-        for annotation in annotations.iter().filter(|a| a.id > listed_before) {
-            self.newest_listed = self.newest_listed.max(annotation.id);
-            if answer == Some(annotation.id) {
-                continue;
-            }
-            let earlier = self
-                .sent_earlier
-                .iter()
-                .position(|sent| sent.resembles(annotation));
-            match earlier {
-                Some(place) if self.sent_earlier[place].lies_on(annotation) => {
-                    self.sent_earlier.remove(place);
-                }
-                Some(_) => {}
-                None if self.submitted_is(annotation) => self.finish_submitted(tree),
-                None => {}
-            }
-        }
-        self.forget_old_sends();
-    }
-
-    fn forget_old_sends(&mut self) {
-        let shown = self.display.frozen_frame();
-        let awaited = self
-            .submitted
-            .as_ref()
-            .map(|submitted| submitted.sent.frame);
-        self.sent_earlier
-            .retain(|sent| [shown, awaited].contains(&Some(sent.frame)));
-        let surplus = self.sent_earlier.len().saturating_sub(MAX_ANNOTATIONS);
-        self.sent_earlier.drain(..surplus);
-    }
-
-    fn answer_selected(&self, annotation: &Annotation, selected: Option<u64>) -> bool {
-        self.submitted.as_ref().is_some_and(|submitted| {
-            selected == Some(annotation.id)
-                && submitted.selected_before != selected
-                && annotation.id > submitted.listed_before
-                && submitted.sent.resembles(annotation)
-        })
-    }
-
-    fn submitted_is(&self, annotation: &Annotation) -> bool {
-        self.submitted.as_ref().is_some_and(|submitted| {
-            submitted.sent.resembles(annotation) && submitted.sent.lies_on(annotation)
-        })
     }
 
     fn finish_submitted(&mut self, tree: &mut UiTree) {
@@ -1833,7 +1728,7 @@ impl Preview {
             return format!("コメントは {MAX_COMMENT_CHARS} 文字までです（今は {written} 文字）");
         }
         if self.awaits_an_add() {
-            return "追加しています。追加されないときは、もう一度選んでください".into();
+            return "追加しています".into();
         }
         "コメントを書いて Return で追加します".into()
     }
@@ -2094,8 +1989,6 @@ impl Panel for Preview {
             display,
             marks: Marks::default(),
             submitted: None,
-            sent_earlier: Vec::new(),
-            newest_listed: 0,
         }
     }
 
@@ -2106,7 +1999,7 @@ impl Panel for Preview {
         if let Some(picture) = &mut self.display.picture {
             picture.natural = Self::natural_size(picture, state);
         }
-        self.finish_listed_adds(tree, state);
+        self.follow_the_add(tree, state);
         self.sync_card(tree, state);
         self.sync_editor(tree, state);
         self.show(state);
@@ -2114,7 +2007,11 @@ impl Panel for Preview {
         say(tree, self.hint, &hint);
     }
 
-    fn before_input(&mut self, _event: &Event, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+    fn before_input(&mut self, event: &Event, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        let composes = matches!(event, Event::Composition { text, .. } if !text.is_empty());
+        if composes && tree.focused() == Some(self.editor.comment) {
+            self.go_on_with_another_comment();
+        }
         {
             let mut pointer = self.display.pointer.borrow_mut();
             let waited = pointer.flush();
@@ -2132,7 +2029,7 @@ impl Panel for Preview {
         let widgets = &self.card_widgets;
         if message.downcast_ref::<TextSubmitted>().is_some() {
             return if source == editor.comment {
-                self.add(tree, state)
+                self.add(tree)
             } else if source == widgets.browser {
                 self.take_way(0, tree, state).into_iter().collect()
             } else {
@@ -2143,20 +2040,17 @@ impl Panel for Preview {
             if source != editor.comment {
                 return Vec::new();
             }
-            if let Some(submitted) = &mut self.submitted {
-                submitted.replaced = true;
-                submitted.rewritten = true;
-            }
+            self.go_on_with_another_comment();
             return self.ask_again_about_the_pick(state);
         }
         if message.downcast_ref::<ButtonClicked>().is_none() {
             return Vec::new();
         }
         if source == editor.add {
-            return self.add(tree, state);
+            return self.add(tree);
         }
         if source == editor.cancel {
-            self.let_go_of_the_sent_mark();
+            self.submitted = None;
             self.clear_comment(tree);
             self.end_the_mark(tree);
             return Vec::new();
@@ -2313,6 +2207,7 @@ mod tests {
         freezes: u64,
         last_seq: u64,
         last_question: u64,
+        last_add: u64,
         arrived: Option<FrameMeta>,
         cover: Option<WidgetId>,
         is_called: Arc<AtomicBool>,
@@ -2490,6 +2385,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 resized: Asked::Never,
+                added: Asked::Never,
                 inspected: Asked::Never,
                 wake,
             };
@@ -2507,6 +2403,7 @@ mod tests {
                 freezes: 0,
                 last_seq: 0,
                 last_question: 0,
+                last_add: 0,
                 arrived: None,
                 cover: None,
                 is_called: Arc::default(),
@@ -2668,6 +2565,17 @@ mod tests {
             for _ in 0..inspections(actions) {
                 self.ask();
             }
+            for _ in adds(actions.to_vec()) {
+                self.last_add += 1;
+                self.state.added = Asked::Open(self.last_add);
+            }
+        }
+
+        fn end_the_add(&mut self, number: u64, end: fn(u64) -> Asked) {
+            if self.state.added == Asked::Open(number) {
+                self.state.added = end(number);
+            }
+            self.settle();
         }
 
         fn ask(&mut self) -> u64 {
@@ -3245,6 +3153,21 @@ mod tests {
             ),
             other => panic!("not one key: {other:?}"),
         }
+    }
+
+    fn is_same_place(a: &CssRect, b: &CssRect) -> bool {
+        [
+            (a.x, b.x),
+            (a.y, b.y),
+            (a.width, b.width),
+            (a.height, b.height),
+        ]
+        .iter()
+        .all(|(a, b)| (a - b).abs() < 0.01)
+    }
+
+    fn covers(rect: &CssRect, (x, y): (f64, f64)) -> bool {
+        (rect.x..=rect.x + rect.width).contains(&x) && (rect.y..=rect.y + rect.height).contains(&y)
     }
 
     fn near((x, y): (f64, f64), (css_x, css_y): (f64, f64)) {
@@ -4719,7 +4642,7 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_is_sent_once_and_cleared_when_it_is_listed() {
+    fn a_comment_is_sent_once_and_cleared_when_it_is_answered() {
         let mut bench = Bench::annotating(1);
         bench.list(4, 1, marked_element(BOX), "同じ文");
         bench.click(bench.at(150.0, 60.0));
@@ -4730,19 +4653,21 @@ mod tests {
         bench.list(5, 1, marked_element(BOX), "別の人の注釈");
         assert_eq!(bench.comment(), "同じ文");
         bench.list(6, 1, marked_element(BOX), "同じ文");
+        assert_eq!(bench.comment(), "同じ文");
+        bench.end_the_add(1, Asked::Done);
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.display.draft.is_none());
         assert!(bench.tree.is_hidden(bench.preview.editor.row));
     }
 
     #[test]
-    fn a_mark_made_while_the_last_one_is_being_added_survives_its_listing() {
+    fn a_mark_made_while_the_last_one_is_being_added_survives_its_answer() {
         let mut bench = Bench::annotating(1);
         bench.click(bench.at(150.0, 60.0));
         bench.write("一つ目");
         bench.key(Key::Enter, Modifiers::on_apple());
         bench.click(bench.at(10.0, 10.0));
-        bench.list(1, 1, marked_element(BOX), "一つ目");
+        bench.end_the_add(1, Asked::Done);
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.display.draft.is_some());
         assert_eq!(bench.tree.focused(), Some(bench.preview.editor.comment));
@@ -4764,17 +4689,18 @@ mod tests {
             bench.key(Key::Backspace, Modifiers::on_apple());
         }
         bench.write("余白");
-        bench.list(1, 1, marked_element(BOX), "余白");
+        bench.end_the_add(1, Asked::Done);
         assert_eq!(bench.comment(), "余白");
         assert_eq!(bench.tree.focused(), Some(bench.preview.editor.comment));
         assert_eq!(adds(bench.key(Key::Enter, Modifiers::on_apple())).len(), 1);
     }
 
     #[test]
-    fn an_earlier_mark_that_is_listed_leaves_the_next_one_with_the_same_comment() {
+    fn an_earlier_mark_that_is_answered_leaves_the_next_one_with_the_same_comment() {
         let mut bench = Bench::annotating(1);
         bench.add_region("余白");
         bench.add_element(500.0, 200.0);
+        bench.end_the_add(1, Asked::Done);
         bench.list(1, 1, Mark::Region(BOX), "余白");
         assert_eq!(bench.comment(), "余白");
         assert!(bench.preview.display.draft.is_some());
@@ -4785,39 +4711,46 @@ mod tests {
         assert_eq!(bench.comment(), "余白");
         assert_eq!(bench.guidance(), PICTURE_CHANGED);
         bench.add_element(500.0, 200.0);
-        bench.list(2, 2, marked_element(PAGE), "余白");
+        bench.end_the_add(2, Asked::Refused);
+        assert_eq!(bench.comment(), "余白");
+        bench.end_the_add(3, Asked::Done);
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.display.draft.is_none());
     }
 
     #[test]
-    fn marks_with_one_comment_on_nested_elements_are_told_apart_by_their_order() {
+    fn marks_with_one_comment_on_nested_elements_are_told_apart_by_their_answers() {
         let mut bench = Bench::annotating(1);
         bench.click(bench.at(10.0, 10.0));
         bench.write("余白");
         bench.key(Key::Enter, Modifiers::on_apple());
         bench.add_element(150.0, 60.0);
+        bench.end_the_add(1, Asked::Done);
         bench.list(1, 1, marked_element(PAGE), "余白");
         assert_eq!(bench.comment(), "余白");
         bench.list(2, 1, marked_element(BOX), "余白");
+        assert_eq!(bench.comment(), "余白");
+        bench.end_the_add(2, Asked::Done);
         assert_eq!(bench.comment(), "");
         assert!(bench.preview.display.draft.is_none());
     }
 
     #[test]
-    fn a_mark_added_after_a_refused_one_is_known_by_the_answer_that_selects_it() {
+    fn a_mark_added_after_a_refused_one_is_known_by_its_answer() {
         for list_comes_first in [false, true] {
             let mut bench = Bench::annotating(1);
             bench.click(bench.at(150.0, 60.0));
             bench.write("余白");
             bench.key(Key::Enter, Modifiers::on_apple());
             bench.add_element(150.0, 60.0);
+            bench.end_the_add(1, Asked::Refused);
+            assert_eq!(bench.comment(), "余白");
+            assert!(bench.preview.awaits_an_add());
             if !list_comes_first {
-                bench.state.selected = Some(7);
+                bench.end_the_add(2, Asked::Done);
             }
             bench.list(7, 1, marked_element(BOX), "余白");
-            bench.state.selected = Some(7);
-            bench.settle();
+            bench.end_the_add(2, Asked::Done);
             assert_eq!(bench.comment(), "", "{list_comes_first}");
             assert!(bench.preview.display.draft.is_none());
             assert!(!bench.preview.awaits_an_add());
@@ -4835,6 +4768,8 @@ mod tests {
         bench.settle();
         assert_eq!(bench.comment(), "余白");
         assert!(bench.preview.display.draft.is_some());
+        bench.end_the_add(1, Asked::Done);
+        assert_eq!(bench.comment(), "");
     }
 
     #[test]
@@ -4845,6 +4780,7 @@ mod tests {
         bench.write("余白");
         bench.key(Key::Enter, Modifiers::on_apple());
         let view = bench.state.view.take();
+        bench.state.added = Asked::Never;
         bench.state.feedback = Feedback::default();
         bench.settle();
         bench.state.view = view;
@@ -4853,19 +4789,23 @@ mod tests {
     }
 
     #[test]
-    fn marks_that_are_never_listed_are_remembered_for_their_picture_only() {
+    fn marks_that_are_never_answered_do_not_keep_the_newest_from_its_answer() {
         let mut bench = Bench::annotating(1);
         bench.click(bench.at(150.0, 60.0));
         bench.write("余白");
-        for _ in 0..2 * MAX_ANNOTATIONS {
+        for _ in 0..40 {
             bench.add_element(150.0, 60.0);
         }
-        assert_eq!(bench.preview.sent_earlier.len(), MAX_ANNOTATIONS);
         bench.name_picture(2);
         bench.receive(Some(2));
         bench.add_element(150.0, 60.0);
-        assert_eq!(bench.preview.sent_earlier.len(), 0);
         assert_eq!(bench.comment(), "余白");
+        for earlier in 1..=40 {
+            bench.end_the_add(earlier, Asked::Done);
+        }
+        assert_eq!(bench.comment(), "余白");
+        bench.end_the_add(41, Asked::Done);
+        assert_eq!(bench.comment(), "");
     }
 
     #[test]
@@ -4875,7 +4815,10 @@ mod tests {
         bench.write("余白");
         bench.key(Key::Enter, Modifiers::on_apple());
         bench.state.selected = Some(7);
-        bench.settle();
+        bench.end_the_add(1, Asked::Done);
+        assert_eq!(bench.comment(), "");
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
         bench.add_element(150.0, 60.0);
         bench.list(7, 1, marked_element(PAGE), "余白");
         assert_eq!(bench.comment(), "余白");
@@ -4891,10 +4834,86 @@ mod tests {
         bench.release(bench.at(300.0, 90.0));
         bench.write("余白");
         bench.key(Key::Enter, Modifiers::on_apple());
-        bench.list(1, 1, Mark::Region(BOX), "余白");
+        bench.end_the_add(1, Asked::Done);
         assert_eq!(bench.comment(), "余白");
-        bench.list(2, 1, Mark::Region(BOX), "余白");
+        bench.end_the_add(2, Asked::Done);
         assert_eq!(bench.comment(), "");
+    }
+
+    #[test]
+    fn a_refused_mark_keeps_its_comment_and_its_outline_and_can_be_sent_again() {
+        let pick = |bench: &mut Bench| {
+            bench.click(bench.at(150.0, 60.0));
+            bench.answer(ICON);
+        };
+        let drag = |bench: &mut Bench| {
+            bench.press(bench.at(100.0, 50.0));
+            bench.release(bench.at(300.0, 90.0));
+        };
+        for mark in [pick as fn(&mut Bench), drag as fn(&mut Bench)] {
+            let mut bench = Bench::annotating(1);
+            mark(&mut bench);
+            bench.write("余白");
+            let sent = adds(bench.return_key());
+            assert_eq!(sent.len(), 1);
+            let outlined = bench.preview.marks.clone();
+            assert_ne!(outlined, Marks::default());
+            assert!(bench.guidance().contains("追加しています"));
+            assert!(!bench.tree.is_enabled(bench.preview.editor.add));
+
+            bench.end_the_add(1, Asked::Refused);
+            assert_eq!(bench.comment(), "余白");
+            assert_eq!(bench.preview.marks, outlined);
+            assert!(bench.guidance().contains("Return で追加します"));
+            assert!(bench.tree.is_enabled(bench.preview.editor.add));
+            assert_eq!(adds(bench.click_on(bench.preview.editor.add)), sent);
+            bench.end_the_add(1, Asked::Done);
+            assert_eq!(bench.comment(), "余白");
+            bench.end_the_add(2, Asked::Done);
+            assert_eq!(bench.comment(), "");
+            assert!(bench.preview.display.draft.is_none());
+        }
+    }
+
+    #[test]
+    fn a_mark_whose_connection_is_lost_keeps_its_comment_for_the_next_picture() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        assert_eq!(adds(bench.return_key()).len(), 1);
+        bench.end_input(InputEnd::Loss);
+        bench.end_the_add(1, |_| Asked::Never);
+        bench.state.added = Asked::Never;
+        bench.settle();
+        assert_eq!(bench.comment(), "余白");
+        assert!(!bench.preview.awaits_an_add());
+
+        (bench.state.view, bench.state.lost) = (Some(view()), None);
+        bench.name_picture(2);
+        bench.receive(Some(2));
+        assert_eq!(bench.guidance(), PICTURE_CHANGED);
+        assert_eq!(adds(bench.return_key()), []);
+        bench.click(bench.at(150.0, 60.0));
+        let again = adds(bench.click_on(bench.preview.editor.add));
+        assert_eq!((again[0].0, again[0].2.as_str()), (2, "余白"));
+    }
+
+    #[test]
+    fn a_comment_being_composed_for_the_next_mark_outlives_the_answer_to_the_last_one() {
+        let mut bench = Bench::annotating(1);
+        bench.click(bench.at(150.0, 60.0));
+        bench.write("余白");
+        assert_eq!(adds(bench.return_key()).len(), 1);
+        bench.click(bench.at(10.0, 10.0));
+        bench.compose("にほん");
+        bench.end_the_add(1, Asked::Done);
+        let comment = bench.preview.editor.comment;
+        let field = bench.tree.get::<TextField>(comment).unwrap();
+        assert_eq!(field.composition().len(), "にほん".len());
+        bench.compose("");
+        bench.write("日本");
+        assert_eq!(bench.comment(), "余白日本");
+        assert!(bench.preview.display.draft.is_some());
     }
 
     #[test]
@@ -5502,7 +5521,7 @@ mod tests {
             bench.write("余白");
             assert_eq!(adds(bench.return_key()).len(), 1);
             let id = bench.state.feedback.annotations.len() as u64 + 1;
-            bench.state.selected = Some(id);
+            bench.end_the_add(bench.last_add, Asked::Done);
             bench.list(id, 1, marked_element(ICON), "余白");
         };
         for end in [give_up as fn(&mut Bench), add as fn(&mut Bench)] {
@@ -5697,7 +5716,7 @@ mod tests {
         let add = |bench: &mut Bench| {
             bench.write("余白");
             assert_eq!(adds(bench.return_key()).len(), 1);
-            bench.state.selected = Some(1);
+            bench.end_the_add(1, Asked::Done);
             bench.list(1, 1, marked_element(ICON), "余白");
         };
         for end in [give_up as fn(&mut Bench), add as fn(&mut Bench)] {
@@ -6439,6 +6458,7 @@ mod tests {
                     comment: "余白".into(),
                 });
                 state.prompt = Some(Ok(PromptDraft {
+                    revision: 0,
                     text: "本文".into(),
                     screenshots: Vec::new(),
                     shortened: false,
@@ -6609,6 +6629,21 @@ mod tests {
                 self.answer_with(Ok(Reply::Element(Box::new(element(rect)))));
             }
 
+            fn comment(&self) -> &str {
+                self.screen.panels.preview.comment(&self.screen.tree)
+            }
+
+            fn refuse_the_newest(&mut self, reason: &str) {
+                let id = self.requests().len() as u64;
+                let result = Err(Error::new(ErrorCode::Conflict, reason));
+                self.receive(vec![LinkEvent::Reply { id, result }]);
+            }
+
+            fn shown_notice(&self) -> &str {
+                let label = self.screen.status.notice;
+                self.screen.tree.accessible_label(label).unwrap_or_default()
+            }
+
             fn asked(&self) -> Vec<(f64, f64)> {
                 let requests = self.peer.requests.borrow().clone();
                 questions(
@@ -6732,6 +6767,278 @@ mod tests {
             assert_eq!(pointer.flush(), [Told::Over(None)]);
             pointer.cover(false);
             assert_eq!(pointer.hovered(), on_the_icon);
+        }
+
+        fn refuse_an_address(window: &mut Window) {
+            let open = Request::Open {
+                url: "file:///etc/hosts".into(),
+                viewport: None,
+            };
+            window.screen.carry_out(vec![Action::Request(open)]);
+            window.refuse_the_newest("開けません");
+            assert_eq!(window.shown_notice(), "開けません");
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_pointer_over_a_live_page() {
+            let mut window = Window::browsing(ONE_PANE);
+            refuse_an_address(&mut window);
+            let pos = window.at(150.0, 60.0);
+            let moved = window.sent_while(|window| window.rest(pos));
+            assert!(matches!(
+                moved[..],
+                [Request::Input {
+                    event: InputEvent::Move { .. }
+                }]
+            ));
+            window.refuse_the_newest("動きは届きません");
+            assert_eq!(window.shown_notice(), "開けません");
+            let turned = window.sent_while(|window| window.turn_at_the_next_place());
+            assert!(!turned.is_empty());
+            assert_eq!(window.shown_notice(), "開けません");
+
+            window.hold(PRIMARY, pos);
+            assert_ne!(window.shown_notice(), "開けません");
+            window.refuse_the_newest("押せません");
+            assert_eq!(window.shown_notice(), "押せません");
+            let released = window.sent_while(|window| window.let_go(PRIMARY, pos));
+            assert_eq!(released.len(), 1);
+            assert_eq!(window.shown_notice(), "押せません");
+            window.press_key(Key::Enter);
+            assert_ne!(window.shown_notice(), "押せません");
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_question_of_a_still_pointer() {
+            let mut window = Window::marking(ONE_PANE);
+            refuse_an_address(&mut window);
+            let pos = window.at(150.0, 60.0);
+            let asked = window.sent_while(|window| window.rest(pos));
+            assert!(matches!(asked[..], [Request::Inspect { .. }]));
+            assert_eq!(window.shown_notice(), "開けません");
+            window.answer(ICON);
+            assert_eq!(window.shown_notice(), "開けません");
+            let next = window.at(20.0, 20.0);
+            window.rest(next);
+            window.refuse_the_newest("要素がありません");
+            assert_eq!(window.shown_notice(), "開けません");
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_address_outlasts_the_question_about_a_selector() {
+            let mut window = Window::browsing(TWO_PANES);
+            refuse_an_address(&mut window);
+            let views = window.find(|tree, id| {
+                let views = tree.get::<SegmentedControl>(id);
+                id != window.screen.pane_switch && views.is_some() && tree.is_visible(id)
+            });
+            window.screen.tree.set_focus(Some(views));
+            for key in [Key::ArrowRight, Key::ArrowRight, Key::Space] {
+                window.press_key(key);
+            }
+            window.focus("調べる要素の CSS セレクター");
+            window.send(Event::Text("#icon".into()));
+            let asked = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(asked[..], [Request::Inspect { .. }]));
+            assert_eq!(window.shown_notice(), "開けません");
+            window.refuse_the_newest("要素がありません");
+            assert_eq!(window.shown_notice(), "要素がありません");
+            window.press_key(Key::Enter);
+            window.answer(ICON);
+            assert_ne!(window.shown_notice(), "要素がありません");
+        }
+
+        #[test]
+        fn a_mark_added_by_the_keyboard_ends_the_prompt_that_lacks_it() {
+            let mut window = Window::marking(Size::new(1280.0, 1250.0));
+            window.screen.show_tab(FEEDBACK_TAB);
+            window.fill_the_side_panel();
+            window.settle();
+            let copy = window.button("コピー");
+            assert!(window.screen.tree.is_enabled(copy));
+            window.click(window.at(150.0, 60.0));
+            window.answer(ICON);
+            window.send(Event::Text("2件目".into()));
+            let sent = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(sent[..], [Request::FeedbackAdd { .. }]));
+            assert!(window.screen.tree.is_enabled(copy));
+            let id = window.requests().len() as u64;
+            let annotation = Box::new(Annotation {
+                id: 3,
+                frame: 1,
+                mark: marked_element(ICON),
+                comment: "2件目".into(),
+            });
+            let result = Ok(Reply::Annotation(annotation));
+            window.receive(vec![LinkEvent::Reply { id, result }]);
+            assert_eq!(window.comment(), "");
+            assert!(!window.screen.tree.is_enabled(copy));
+        }
+
+        #[test]
+        fn a_stored_mark_ends_the_prompt_of_another_window_before_its_own_notice() {
+            let mut window = Window::marking(Size::new(1280.0, 1250.0));
+            let notice = |revision| {
+                LinkEvent::Session(Box::new(SessionView {
+                    revision: revision + 1,
+                    feedback_revision: revision,
+                    frozen: Some(frozen(1)),
+                    ..view()
+                }))
+            };
+            let listed = |revision| {
+                Reply::Feedback(Feedback {
+                    revision,
+                    frames: vec![frozen(1)],
+                    annotations: vec![Annotation {
+                        id: 2,
+                        frame: 1,
+                        mark: Mark::Region(BOX),
+                        comment: format!("版 {revision}"),
+                    }],
+                })
+            };
+            let composed = |revision, text: &str| {
+                Reply::Prompt(PromptDraft {
+                    revision,
+                    text: text.into(),
+                    screenshots: Vec::new(),
+                    shortened: false,
+                })
+            };
+            let reply = |window: &mut Window, id, reply| {
+                let result = Ok(reply);
+                window.receive(vec![LinkEvent::Reply { id, result }]);
+            };
+            let offered = |window: &Window| {
+                let copy = window.button("コピー");
+                let is_shown =
+                    |tree: &UiTree, id| tree.accessible_label(id) == Some("送信するプロンプト");
+                let prompt = window.find(is_shown);
+                let prompt = window.screen.tree.get::<TextView>(prompt).unwrap();
+                (
+                    window.screen.tree.is_enabled(copy),
+                    prompt.text().to_owned(),
+                )
+            };
+            window.screen.show_tab(FEEDBACK_TAB);
+            window.settle();
+            window.click(window.at(150.0, 60.0));
+            window.answer(ICON);
+            window.send(Event::Text("Aの追加".into()));
+            window.receive(vec![notice(2)]);
+            let list = window.requests().len() as u64;
+            reply(&mut window, list, listed(2));
+            let prompt = window.requests().len() as u64;
+            assert_eq!(window.requests().last(), Some(&Request::FeedbackPrompt));
+            let sent = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(sent[..], [Request::FeedbackAdd { .. }]));
+            let add = window.requests().len() as u64;
+            window.receive(vec![notice(3)]);
+            let list = window.requests().len() as u64;
+            reply(&mut window, prompt, composed(3, "Bの編集のみ"));
+            reply(&mut window, list, listed(3));
+            assert_eq!(offered(&window), (true, "Bの編集のみ".into()));
+
+            let annotation = Box::new(Annotation {
+                id: 3,
+                frame: 1,
+                mark: marked_element(ICON),
+                comment: "Aの追加".into(),
+            });
+            reply(&mut window, add, Reply::Annotation(annotation));
+            assert_eq!(window.comment(), "");
+            assert_eq!(offered(&window), (false, String::new()));
+
+            let is_a_prompt = |request: &Request| *request == Request::FeedbackPrompt;
+            let newest = window.requests().iter().rposition(is_a_prompt);
+            let newest = newest.unwrap() as u64 + 1;
+            assert!(newest > add);
+            reply(&mut window, newest, composed(4, "AとB"));
+            window.receive(vec![notice(4)]);
+            assert_eq!(offered(&window), (true, "AとB".into()));
+        }
+
+        #[test]
+        fn the_reason_of_a_refused_mark_stays_with_its_comment_until_it_is_sent_again() {
+            let mut window = Window::marking(TWO_PANES);
+            let pos = window.at(150.0, 60.0);
+            window.rest(pos);
+            window.click(pos);
+            window.answer(ICON);
+            window.send(Event::Text("余白".into()));
+            let sent = window.sent_while(|window| window.press_key(Key::Enter));
+            assert!(matches!(sent[..], [Request::FeedbackAdd { .. }]));
+            window.refuse_the_newest("注釈は 20 件までです");
+            let next = window.at(20.0, 20.0);
+            window.rest(next);
+            window.rest(pos);
+            assert_eq!(window.shown_notice(), "注釈は 20 件までです");
+            assert_eq!(window.outline(), Some(ICON));
+            assert_eq!(window.comment(), "余白");
+
+            let again = window.sent_while(|window| window.press_key(Key::Enter));
+            assert_eq!(again, sent);
+            assert_ne!(window.shown_notice(), "注釈は 20 件までです");
+            let id = window.requests().len() as u64;
+            let annotation = Box::new(Annotation {
+                id: 2,
+                frame: 1,
+                mark: marked_element(ICON),
+                comment: "余白".into(),
+            });
+            let result = Ok(Reply::Annotation(annotation));
+            window.receive(vec![LinkEvent::Reply { id, result }]);
+            assert_eq!(window.comment(), "");
+            assert!(window.screen.panels.preview.display.draft.is_none());
+        }
+
+        #[test]
+        fn a_mark_that_was_under_way_when_the_connection_was_lost_can_be_made_again() {
+            for reconnects_at_once in [false, true] {
+                let mut window = Window::marking(TWO_PANES);
+                let pos = window.at(150.0, 60.0);
+                window.click(pos);
+                window.send(Event::Text("余白".into()));
+                window.press_key(Key::Enter);
+                let id = window.requests().len() as u64;
+                let lost = LinkEvent::Lost {
+                    reason: "切れました".into(),
+                };
+                let session = SessionView {
+                    frozen: Some(frozen(2)),
+                    ..view()
+                };
+                let mut next = vec![
+                    LinkEvent::Connected,
+                    LinkEvent::Session(Box::new(session)),
+                    LinkEvent::Reply {
+                        id,
+                        result: Err(Error::new(ErrorCode::Conflict, "古い回答")),
+                    },
+                ];
+                if reconnects_at_once {
+                    next.insert(0, lost);
+                } else {
+                    window.receive(vec![lost]);
+                }
+                window.receive(next);
+                assert_eq!(window.comment(), "余白");
+                window.screen.state.mode = Mode::Annotate;
+                window.show_picture(2);
+                let pos = window.at(150.0, 60.0);
+                window.click(pos);
+                let again = window.sent_while(|window| window.press_key(Key::Enter));
+                let [
+                    Request::FeedbackAdd {
+                        frame: 2, comment, ..
+                    },
+                ] = &again[..]
+                else {
+                    panic!("{again:?}");
+                };
+                assert_eq!(comment, "余白");
+            }
         }
 
         #[test]
@@ -10838,6 +11145,7 @@ mod tests {
                         },
                         |window| {
                             window.screen.state.prompt = Some(Ok(PromptDraft {
+                                revision: 0,
                                 text: "文".into(),
                                 screenshots: Vec::new(),
                                 shortened: false,
@@ -11133,6 +11441,7 @@ mod tests {
                     state.feedback.annotations[0].comment = PARAGRAPHS.into();
                     state.selected = Some(1);
                     state.prompt = Some(Ok(PromptDraft {
+                        revision: 0,
                         text: PARAGRAPHS.into(),
                         screenshots: Vec::new(),
                         shortened: false,
@@ -14341,7 +14650,7 @@ mod tests {
             Drag(Drag),
             Type,
             Add,
-            ListTheAdded,
+            EndTheAdd { is_refused: bool },
             GiveUp(By),
             Settle { is_newest: bool, is_refused: bool },
             LetAnotherPanelAsk(By),
@@ -14376,7 +14685,7 @@ mod tests {
                 if shown == Pane::Side && dice.below(2) == 0 {
                     return Step::SwitchBack;
                 }
-                match dice.below(67) {
+                match dice.below(73) {
                     0..7 => Step::Pick(dice.one_of(&SPOTS)),
                     7..14 => Step::Rest(dice.one_of(&SPOTS)),
                     14 => {
@@ -14387,7 +14696,9 @@ mod tests {
                     16 => Step::Drag(Drag::Along(dice.one_of(&SPOTS), dice.one_of(&SIDES))),
                     17..22 => Step::Type,
                     22..27 => Step::Add,
-                    27..29 => Step::ListTheAdded,
+                    27..29 => Step::EndTheAdd {
+                        is_refused: dice.below(3) == 0,
+                    },
                     29..32 => Step::GiveUp(dice.one_of(&WAYS)),
                     32..41 => Step::Settle {
                         is_newest: dice.below(3) > 0,
@@ -14409,6 +14720,8 @@ mod tests {
                     62 => Step::CoverAPart,
                     63 => Step::Uncover,
                     64..66 => Step::FocusByAssistiveTechnology,
+                    67..70 => Step::Type,
+                    70..73 => Step::Add,
                     _ => Step::Wait,
                 }
             }
@@ -14446,6 +14759,7 @@ mod tests {
             Settled(u64, Option<CssRect>),
             Comment,
             Adding,
+            Added { is_refused: bool },
             Wait,
         }
 
@@ -14658,25 +14972,40 @@ mod tests {
                 latest == Some(true)
             }
 
-            fn can_add(&self, has_a_comment: bool) -> bool {
-                let is_adding = self.log.iter().rev().find_map(|heard| match heard {
-                    Heard::Adding => Some(true),
-                    Heard::Comment | Heard::Pick(_) | Heard::Region(_) | Heard::EndOfTheMark => {
-                        Some(false)
-                    }
-                    _ => None,
-                });
-                has_a_comment && self.mark().is_some() && is_adding != Some(true)
+            fn since_the_open_add(&self) -> Option<&[Heard]> {
+                let sent = |heard: &Heard| matches!(heard, Heard::Adding | Heard::Added { .. });
+                let latest = self.log.iter().rposition(sent)?;
+                matches!(self.log[latest], Heard::Adding).then_some(&self.log[latest..])
             }
 
-            fn is_adding(&self) -> bool {
-                self.latest(|heard| match heard {
-                    Heard::Adding => Some(true),
-                    Heard::Comment | Heard::Pick(_) | Heard::Region(_) | Heard::EndOfTheMark => {
-                        Some(false)
-                    }
-                    _ => None,
-                }) == Some(true)
+            fn goes_on_with_another_mark(since: &[Heard]) -> bool {
+                since.iter().any(|heard| {
+                    matches!(
+                        heard,
+                        Heard::Comment | Heard::Pick(_) | Heard::Region(_) | Heard::EndOfTheMark
+                    )
+                })
+            }
+
+            fn can_add(&self, has_a_comment: bool) -> bool {
+                let is_free = self
+                    .since_the_open_add()
+                    .is_none_or(Self::goes_on_with_another_mark);
+                has_a_comment && self.mark().is_some() && is_free
+            }
+
+            fn end_the_add(&mut self, is_refused: bool, comment: &str) -> String {
+                let since = self.since_the_open_add().unwrap();
+                let writes_the_next =
+                    |heard: &Heard| matches!(heard, Heard::Comment | Heard::EndOfTheMark);
+                let keeps_the_comment = is_refused || since.iter().any(writes_the_next);
+                let ends_the_mark = !is_refused && !Self::goes_on_with_another_mark(since);
+                self.log.push(Heard::Added { is_refused });
+                if ends_the_mark {
+                    self.log.push(Heard::EndOfTheMark);
+                }
+                let left = if keeps_the_comment { comment } else { "" };
+                left.to_owned()
             }
 
             fn open_questions(&self, of_this_connection: usize) -> Vec<Asked> {
@@ -14849,6 +15178,8 @@ mod tests {
                 (state.view, state.lost) = (None, Some("切れました".into()));
                 state.mode = Mode::Browse;
                 state.inspected = super::Asked::Never;
+                state.added = super::Asked::Never;
+                self.model.log.push(Heard::Added { is_refused: true });
                 assert_eq!(self.bench.wake(), [], "{story}");
                 assert_eq!(self.bench.preview.marks, Marks::default(), "{story}");
                 let state = &mut self.bench.state;
@@ -14946,16 +15277,21 @@ mod tests {
                         }
                         Vec::new()
                     }
-                    Step::ListTheAdded if self.model.is_adding() => {
-                        let id = self.model.log.len() as u64;
-                        let mark = match self.model.mark().unwrap() {
-                            Mark::Element(point) => marked_element(element_under(point)),
-                            Mark::Region(_) => super::Mark::Region(before.drag.unwrap()),
+                    Step::EndTheAdd { is_refused } if self.model.since_the_open_add().is_some() => {
+                        let left = self.model.end_the_add(is_refused, self.bench.comment());
+                        let end = if is_refused {
+                            super::Asked::Refused
+                        } else {
+                            super::Asked::Done
                         };
-                        let comment = self.bench.comment().to_owned();
-                        self.bench.state.selected = Some(id);
-                        self.bench.list(id, self.model.picture(), mark, &comment);
-                        self.model.log.push(Heard::EndOfTheMark);
+                        self.bench.end_the_add(self.bench.last_add, end);
+                        assert_eq!(self.bench.comment(), left, "{story}");
+                        if !is_refused {
+                            let id = self.model.log.len() as u64;
+                            let mark = marked_element(ICON);
+                            self.bench.state.selected = Some(id);
+                            self.bench.list(id, self.model.picture(), mark, COMMENT);
+                        }
                         self.bench.wake()
                     }
                     Step::GiveUp(way) if is_writing => {
@@ -15053,7 +15389,7 @@ mod tests {
                     | Step::Drag(_)
                     | Step::Type
                     | Step::Add
-                    | Step::ListTheAdded
+                    | Step::EndTheAdd { .. }
                     | Step::GiveUp(_)
                     | Step::HoldAButtonThatMarksNothing(..)
                     | Step::PointAtTheComment => Vec::new(),

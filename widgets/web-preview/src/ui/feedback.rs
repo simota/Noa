@@ -957,6 +957,7 @@ mod tests {
 
     fn draft(text: &str) -> Option<Result<PromptDraft>> {
         Some(Ok(PromptDraft {
+            revision: 1,
             text: text.into(),
             screenshots: Vec::new(),
             shortened: false,
@@ -1003,6 +1004,7 @@ mod tests {
                 prompt: draft("本文"),
                 selected: None,
                 resized: Asked::Never,
+                added: Asked::Never,
                 inspected: Asked::Never,
                 wake: Arc::new(move || *wakes.lock().unwrap() += 1),
             };

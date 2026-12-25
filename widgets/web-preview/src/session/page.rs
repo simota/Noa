@@ -708,7 +708,7 @@ impl Page {
         }
     }
 
-    fn is_wanted(&self, job: u64) -> bool {
+    pub(super) fn is_wanted(&self, job: u64) -> bool {
         self.jobs.get(&job).is_some_and(|job| job.answer.is_some())
     }
 
@@ -898,6 +898,17 @@ impl Page {
             purpose,
         });
         self.start_looking(state);
+    }
+
+    pub(super) fn open_lookups_for_marks(&self) -> Vec<u64> {
+        let waiting = self.looks.iter().map(|look| (look.job, &look.purpose));
+        let begun = self.looking.iter().map(|look| (look.job, &look.purpose));
+        let is_for_a_mark = |purpose: &Purpose| matches!(purpose, Purpose::Annotation { .. });
+        waiting
+            .chain(begun)
+            .filter(|&(job, purpose)| is_for_a_mark(purpose) && self.is_wanted(job))
+            .map(|(job, _)| job)
+            .collect()
     }
 
     fn start_looking(&mut self, state: &mut State) {
@@ -2292,7 +2303,7 @@ fn committed_url(commit: &Value) -> String {
 }
 
 fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
-    let id = state.shots.next_id();
+    let id = state.shots.next_id()?;
     let path = state.store_shot(id, "page", &picture.png)?;
     Ok(Answer {
         reply: Reply::Shot(Shot {
@@ -2305,7 +2316,7 @@ fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
 }
 
 fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
-    let id = state.shots.next_id();
+    let id = state.shots.next_id()?;
     let path = state.store_shot(id, "frozen", &picture.png)?;
     let frame = FrozenFrame {
         id,

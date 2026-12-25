@@ -722,6 +722,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 resized: Asked::Never,
+                added: Asked::Never,
                 inspected: Asked::Never,
                 wake: Arc::new(|| {}),
             };

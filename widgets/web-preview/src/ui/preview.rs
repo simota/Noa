@@ -15400,6 +15400,7 @@ mod tests {
         use super::*;
 
         const SEEDS: u64 = 600;
+        const SEEDS_OF_A_CLICK_BESIDE_A_NEW_PICTURE: [u64; 2] = [2_000_070, 7_000_417];
         const STEPS_OF_A_SEED: usize = 60;
         const BEYOND: f32 = 12.0;
         const COMMENT: &str = "余白";
@@ -15605,6 +15606,7 @@ mod tests {
             AnotherIsFrozen,
             PointerOnTheArea(Point),
             PointerElsewhere(Point),
+            ClickElsewhere(Point),
             Placed(Rect),
             Covered(Option<Rect>),
             Held(bool),
@@ -15720,9 +15722,14 @@ mod tests {
                 if is_hidden || self.is_held() || !self.is_the_newest_picture() {
                     return None;
                 }
-                self.latest(|heard| matches!(heard, Heard::PointerOnTheArea(_)).then_some(()))?;
+                let tells_the_area = |heard: &Heard| {
+                    matches!(heard, Heard::PointerOnTheArea(_) | Heard::ClickElsewhere(_))
+                };
+                self.latest(|heard| tells_the_area(heard).then_some(()))?;
                 let at = self.latest(|heard| match heard {
-                    Heard::PointerOnTheArea(at) | Heard::PointerElsewhere(at) => Some(*at),
+                    Heard::PointerOnTheArea(at)
+                    | Heard::PointerElsewhere(at)
+                    | Heard::ClickElsewhere(at) => Some(*at),
                     _ => None,
                 })?;
                 css_on(self.page(self.log.len()), at)
@@ -15963,7 +15970,7 @@ mod tests {
             fn click_on(&mut self, target: WidgetId) -> Vec<Action> {
                 let rect = self.bench.tree.window_rect(target).unwrap();
                 let centre = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
-                self.model.log.push(Heard::PointerElsewhere(centre));
+                self.model.log.push(Heard::ClickElsewhere(centre));
                 self.bench.click(centre)
             }
 
@@ -16278,7 +16285,7 @@ mod tests {
         fn one_element_or_region_is_outlined_after_any_random_sequence_and_added_as_it_is() {
             let mut text = TextStore::new(Default::default());
             let mut added = 0;
-            for seed in 0..SEEDS {
+            for seed in (0..SEEDS).chain(SEEDS_OF_A_CLICK_BESIDE_A_NEW_PICTURE) {
                 let mut dice = Dice::new(seed);
                 let mut stage = Stage::new(text);
                 let mut story = Story {

@@ -42,7 +42,14 @@ fn a_volatile_snapshot_updates_in_place() {
     let page_down = |dashboard: &mut Dashboard, text: &mut TextStore| {
         let pos = center(&dashboard.tree, list_of(dashboard));
         let delta = Point::new(0.0, -40.0);
-        dashboard.dispatch(Event::Wheel { pos, delta }, text);
+        dashboard.dispatch(
+            Event::Wheel {
+                pos,
+                delta,
+                glide: false,
+            },
+            text,
+        );
         dashboard.prepare(window(), text);
     };
     page_down(&mut dashboard, &mut text);

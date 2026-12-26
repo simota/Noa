@@ -319,7 +319,14 @@ fn a_selected_worker_that_needs_attention_stays_selected() {
             dashboard.registry.list.as_ref().unwrap().list,
         );
         let delta = Point::new(0.0, -40.0);
-        dashboard.dispatch(Event::Wheel { pos, delta }, &mut text);
+        dashboard.dispatch(
+            Event::Wheel {
+                pos,
+                delta,
+                glide: false,
+            },
+            &mut text,
+        );
         dashboard.prepare(small, &mut text);
     }
     // A running worker on the page, not its first row.

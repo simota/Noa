@@ -57,7 +57,14 @@ fn shows(dashboard: &Dashboard, pane: u64) -> bool {
 fn wheel_at(dashboard: &mut Dashboard, text: &mut TextStore, size: Size, dy: f32) {
     let pos = center(&dashboard.tree, parts(dashboard).list);
     let delta = Point::new(0.0, dy);
-    dashboard.dispatch(Event::Wheel { pos, delta }, text);
+    dashboard.dispatch(
+        Event::Wheel {
+            pos,
+            delta,
+            glide: false,
+        },
+        text,
+    );
     dashboard.prepare(size, text);
 }
 
@@ -303,7 +310,14 @@ fn a_wheel_after_a_selection_turns_from_its_page() {
     dashboard.dispatch(Event::KeyDown { key, modifiers }, &mut text);
     let pos = center(&dashboard.tree, parts(&dashboard).list);
     let delta = Point::new(0.0, WHEEL_STEP);
-    dashboard.dispatch(Event::Wheel { pos, delta }, &mut text);
+    dashboard.dispatch(
+        Event::Wheel {
+            pos,
+            delta,
+            glide: false,
+        },
+        &mut text,
+    );
     dashboard.prepare(SMALL, &mut text);
     assert_eq!(dashboard.view.selected, Some(last));
     assert_eq!(dashboard.view.first, first - 1);
@@ -345,7 +359,14 @@ fn a_wheel_that_turns_no_page_presents_nothing() {
     // Back at the top: nothing above.
     let pos = center(&dashboard.tree, parts(&dashboard).list);
     let delta = Point::new(0.0, WHEEL_STEP);
-    dashboard.dispatch(Event::Wheel { pos, delta }, &mut text);
+    dashboard.dispatch(
+        Event::Wheel {
+            pos,
+            delta,
+            glide: false,
+        },
+        &mut text,
+    );
     assert!(!dashboard.needs_update(SMALL));
     assert!(!dashboard.prepare(SMALL, &mut text));
     assert_eq!(dashboard.view.first, 0);

@@ -1668,6 +1668,7 @@ fn a_state_change_follows_the_new_wait_until_a_wheel_or_scrollbar_moves_the_canv
         Event::Wheel {
             pos: Point::new(host.x + 40.0, host.y + 40.0),
             delta: Point::new(0.0, -40.0),
+            glide: false,
         },
         &mut text,
     );

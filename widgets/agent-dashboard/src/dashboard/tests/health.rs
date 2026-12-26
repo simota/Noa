@@ -761,7 +761,14 @@ fn a_very_long_reason_keeps_the_list_on_screen_and_scrolls_inside_the_band() {
     let first = dashboard.view.first;
     let pos = center(&dashboard.tree, viewport);
     let delta = Point::new(0.0, -40.0);
-    dashboard.dispatch(Event::Wheel { pos, delta }, &mut text);
+    dashboard.dispatch(
+        Event::Wheel {
+            pos,
+            delta,
+            glide: false,
+        },
+        &mut text,
+    );
     dashboard.prepare(size, &mut text);
     let scrolled = dashboard.tree.get::<ScrollView>(viewport).unwrap();
     assert!(scrolled.offset() > 0.0, "the wheel scrolls the band");

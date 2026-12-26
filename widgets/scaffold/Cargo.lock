@@ -1969,9 +1969,9 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "noa-gpui-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbb0c43e03d7f95a767caa81c6f8b2db6d0ad8ae13920b9dfb53c3fc7d0ddfb3"
+checksum = "63b671c39ea3002ceaba8edb860b799c99f48dcb5f01b9512da2d28f55d92ede"
 dependencies = [
  "accesskit",
  "noa-gpui-layout",
@@ -1983,9 +1983,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-layout"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ad69ab9a5c10c8bd80adad281200648d796ede0c390c993535c876ca0bdb0c8"
+checksum = "cf918e60986036a99f3541d7522c21a24b0a1796cd2d39b17079ad690faeadc6"
 dependencies = [
  "noa-gpui-scene",
  "taffy",
@@ -1993,9 +1993,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-platform"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c385027c752c0772b91a6f0f56c5e3b3a224a125419592581c1ac80dfae117df"
+checksum = "acf6dc6604dbccba508f9bd99bcb4c6d961f5491b6f5b962970c5b4f99363775"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2019,9 +2019,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-render-wgpu"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a67538848c26091b72df8dd9c8dc50a80bd1a0e35a43525f12ef4cca88dc78b"
+checksum = "506c3df62bd57ab17f1644112f6661a7ec426fd20c7bc26fd1378d693035ff77"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -2033,15 +2033,15 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-scene"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc427887ffb694412603d81e16a6afa5841211d3b6340612f747f6d0d090c3f"
+checksum = "35e5f6b1637f5001c73e78328f665dffb5485f2493c59ff23c5d745a36d68b03"
 
 [[package]]
 name = "noa-gpui-text"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3be8e693c78b3cf8ad81d4dc8358a35fc42340ad0a4eb6df12d8b8d11150974c"
+checksum = "ab0cfd024e20d3fa8e6a39bf40f56287b47786f3f5ac75d4a2e7601aa00869eb"
 dependencies = [
  "cosmic-text",
  "noa-gpui-scene",

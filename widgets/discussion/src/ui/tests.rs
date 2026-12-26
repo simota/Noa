@@ -2595,6 +2595,7 @@ fn the_map_scrolls_both_ways() {
         Event::Wheel {
             pos,
             delta: Point::new(-120.0, -80.0),
+            glide: false,
         },
         &mut text,
     );
@@ -2682,6 +2683,7 @@ fn scrolled_across_an_update(
         Event::Wheel {
             pos: Point::new(x + w / 2.0, y + height / 2.0),
             delta,
+            glide: false,
         },
         &mut h.text,
     );
@@ -2800,6 +2802,7 @@ fn six_panel_rows_fit_the_card_and_scroll_into_a_short_window() {
             Event::Wheel {
                 pos: Point::new(x + w / 2.0, y + height / 2.0),
                 delta: Point::new(0.0, -2000.0),
+                glide: false,
             },
             &mut h.text,
         );

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use super::devtools::{Recorder, now_ms, shown_text, shown_url};
 use super::page::{
@@ -37,6 +40,7 @@ const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
 const SHOTS: &str = "shots";
 const LAST_ID: &str = "last-id";
+pub(super) const MOST_ADDRESSES_OF_A_TARGET: usize = 256;
 
 enum Message {
     Request {
@@ -278,6 +282,27 @@ impl Shots {
     }
 }
 
+#[derive(Default)]
+struct AddressesOfATarget {
+    newest: String,
+    behind_what_is_shown: HashMap<String, [u8; 32]>,
+}
+
+impl AddressesOfATarget {
+    fn can_tell_apart(&mut self, url: &str) -> bool {
+        if self.newest == url {
+            return true;
+        }
+        url.clone_into(&mut self.newest);
+        let digest = Sha256::digest(url).into();
+        let known = self
+            .behind_what_is_shown
+            .entry(shown_url(url))
+            .or_insert(digest);
+        *known == digest && self.behind_what_is_shown.len() <= MOST_ADDRESSES_OF_A_TARGET
+    }
+}
+
 pub(super) struct State {
     identity: PathBuf,
     pub(super) file_root: Option<PathBuf>,
@@ -298,6 +323,7 @@ pub(super) struct State {
     last_frame: u64,
     pub(super) live: u64,
     target: u64,
+    addresses: AddressesOfATarget,
     pub(super) no_picture: Option<String>,
     published: Option<SessionView>,
 }
@@ -324,12 +350,17 @@ impl State {
             last_frame: 0,
             live: 0,
             target: 0,
+            addresses: AddressesOfATarget::default(),
             no_picture: None,
             published: None,
         }
     }
 
     pub(super) fn view(&mut self) -> SessionView {
+        if self.frozen.is_none() && !self.addresses.can_tell_apart(&self.url) {
+            self.begin_the_next_target();
+            self.addresses.can_tell_apart(&self.url);
+        }
         let (console_seq, network_seq) = self.recorder.seqs();
         let revision = self.published.as_ref().map_or(1, |view| view.revision);
         let mut view = SessionView {
@@ -387,8 +418,13 @@ impl State {
     }
 
     pub(super) fn replace_the_target(&mut self) {
-        self.target += 1;
+        self.begin_the_next_target();
         self.publish();
+    }
+
+    fn begin_the_next_target(&mut self) {
+        self.target += 1;
+        self.addresses = AddressesOfATarget::default();
     }
 
     pub(super) fn show_frame(
@@ -933,13 +969,14 @@ impl Worker {
         }
     }
 
-    fn is_on_show(&self, target: u64, request: &Request) -> bool {
+    fn is_on_show(&mut self, target: u64, request: &Request) -> bool {
+        let view = self.state.view();
         let is_there = match request.inside() {
-            Request::Open { url, .. } => *url == shown_url(&self.state.url),
-            Request::Unfreeze => self.state.frozen.is_some(),
+            Request::Open { url, .. } => *url == view.url,
+            Request::Unfreeze => view.frozen.is_some(),
             _ => true,
         };
-        target == self.state.target && is_there
+        target == view.target && is_there
     }
 
     fn on_request(&mut self, mut request: Request, answer: Answers) {

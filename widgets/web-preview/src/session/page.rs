@@ -2860,6 +2860,7 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::host::MOST_ADDRESSES_OF_A_TARGET;
     use super::super::host::stage::*;
     use super::super::inspect::tests::show_a_frame_of_another_process;
     use super::*;
@@ -3907,6 +3908,132 @@ mod tests {
         stage.ask(open(&newest.url).at(newest.target)).unwrap();
         let navigated = stage.browser.cdp.calls_of("Page.navigate").pop().unwrap();
         assert_eq!(navigated.params["url"], format!("{HOME}next?token=dummy-2"));
+    }
+
+    const HIDES_1: &str = "http://localhost:3000/export?token=dummy-1";
+    const HIDES_2: &str = "http://localhost:3000/export?token=dummy-2";
+
+    fn navigated_to(stage: &Stage) -> Vec<Value> {
+        let navigations = stage.browser.cdp.calls_of("Page.navigate");
+        let urls = navigations.iter().map(|call| call.params["url"].clone());
+        urls.collect()
+    }
+
+    #[test]
+    fn a_change_of_a_hidden_value_within_the_document_voids_what_was_aimed_before() {
+        for between in [&[][..], &[NEXT], &[NEXT, FIRST]] {
+            for aimed in [None, Some(RELOAD), Some(RESTART)] {
+                let stage = Stage::opened();
+                let show = |url: &str| {
+                    move_within(&stage, url);
+                    stage.settle();
+                    stage.view()
+                };
+                let seen = show(HIDES_1);
+                for url in between {
+                    assert_eq!(show(url).target, seen.target);
+                }
+                let newest = show(HIDES_2);
+                assert_eq!(newest.url, seen.url);
+                assert_eq!(newest.target, seen.target + 1);
+
+                let request = aimed.unwrap_or_else(|| open(&seen.url));
+                refuses_as_replaced(&stage, request.at(seen.target));
+                stage.ask(open(&newest.url).at(newest.target)).unwrap();
+                assert_eq!(navigated_to(&stage).last().unwrap(), HIDES_2);
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_that_comes_back_within_the_document_leaves_the_target() {
+        let stage = Stage::opened();
+        let show = |url: &str| {
+            move_within(&stage, url);
+            stage.settle();
+            stage.view()
+        };
+        let seen = show(HIDES_1);
+        show(NEXT);
+        let back = show(HIDES_1);
+        assert_eq!((back.target, &back.url), (seen.target, &seen.url));
+        stage.ask(open(&seen.url).at(seen.target)).unwrap();
+        assert_eq!(navigated_to(&stage).last().unwrap(), HIDES_1);
+    }
+
+    #[test]
+    fn a_hidden_change_that_no_view_has_told_yet_counts_for_an_aimed_request() {
+        for _ in 0..20 {
+            let stage = Stage::opened();
+            move_within(&stage, HIDES_1);
+            stage.settle();
+            let seen = stage.view();
+            let before = navigated_to(&stage).len();
+            move_within(&stage, HIDES_2);
+            drop(stage.ask(open(&seen.url).at(seen.target)));
+            let since = navigated_to(&stage).split_off(before);
+            assert!(since.iter().all(|url| url == HIDES_1), "{since:?}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_that_changes_a_hidden_value_voids_what_was_aimed_before() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.navigate");
+        let navigations = navigated_to(&stage).len();
+        let opening = stage.later(open(HIDES_1));
+        stage.wait_for_calls("Page.navigate", navigations + 1);
+        let loader = loader_of(HIDES_1);
+        set_out_as(&stage, &loader, HIDES_2);
+        let frame = json!({"id": "main", "loaderId": loader, "url": HIDES_2});
+        stage.emit(PAGE, "Page.frameNavigated", json!({"frame": frame}));
+        stage.settle();
+        let seen = stage.view();
+        stage.browser.cdp.release("Page.navigate");
+        wait_for(&opening).unwrap();
+        stage.settle();
+        let newest = stage.view();
+        assert_eq!(newest.url, seen.url);
+        refuses_as_replaced(&stage, open(&seen.url).at(seen.target));
+        stage.ask(open(&newest.url).at(newest.target)).unwrap();
+        assert_eq!(navigated_to(&stage).last().unwrap(), HIDES_2);
+    }
+
+    #[test]
+    fn a_hidden_change_under_a_frozen_picture_leaves_the_number_of_the_freeze() {
+        let stage = Stage::opened();
+        move_within(&stage, HIDES_1);
+        stage.settle();
+        let seen = stage.view();
+        let own = frozen_as(stage.ask(Request::Freeze));
+        move_within(&stage, HIDES_2);
+        stage.settle();
+        assert_eq!(stage.view().target, own.target);
+        assert_eq!(stage.ask(Request::Unfreeze.at(own.target)), Ok(Reply::Done));
+        for late in [&seen, &own] {
+            refuses_as_replaced(&stage, open(&late.url).at(late.target));
+        }
+        let newest = stage.view();
+        stage.ask(open(&newest.url).at(newest.target)).unwrap();
+        assert_eq!(navigated_to(&stage).last().unwrap(), HIDES_2);
+    }
+
+    #[test]
+    fn a_target_names_a_bounded_number_of_addresses() {
+        let stage = Stage::opened();
+        let show = |url: &str| {
+            move_within(&stage, url);
+            stage.settle();
+            stage.view()
+        };
+        let seen = show(HIDES_1);
+        let most = MOST_ADDRESSES_OF_A_TARGET;
+        for number in 0..most {
+            show(&format!("{HOME}{number}"));
+        }
+        assert_eq!(stage.view().target, seen.target + 1);
+        show(HIDES_2);
+        refuses_as_replaced(&stage, open(&seen.url).at(seen.target));
     }
 
     #[test]

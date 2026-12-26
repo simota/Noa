@@ -35,7 +35,7 @@ const POLL_WITH_A_REPLY_DUE: Duration = Duration::from_millis(2);
 
 pub(crate) fn may_change_the_session(request: &Request) -> bool {
     !matches!(
-        request,
+        request.inside(),
         Request::Attach
             | Request::Status
             | Request::Console { .. }
@@ -1108,6 +1108,8 @@ mod tests {
         for (request, code) in [
             (Request::Status, ErrorCode::Unavailable),
             (Request::Unfreeze, ErrorCode::OutcomeUnknown),
+            (Request::Status.at(3), ErrorCode::Unavailable),
+            (Request::Unfreeze.at(3), ErrorCode::OutcomeUnknown),
         ] {
             caller.ask(1, request);
             drop(session.take(0));

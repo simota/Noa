@@ -151,6 +151,24 @@ pub enum Request {
     },
     FeedbackClear,
     FeedbackPrompt,
+    At {
+        target: u64,
+        request: Box<Request>,
+    },
+}
+
+impl Request {
+    pub fn at(self, target: u64) -> Request {
+        let request = Box::new(self);
+        Request::At { target, request }
+    }
+
+    pub fn inside(&self) -> &Request {
+        match self {
+            Request::At { request, .. } => request.inside(),
+            request => request,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -486,6 +504,59 @@ mod tests {
         assert_eq!(sent["input"]["live"], 7);
         let held = &sent["input"]["event"]["press"]["held"];
         assert_eq!(*held, serde_json::json!(["left", "middle"]));
+    }
+
+    #[test]
+    fn an_aimed_request_carries_its_target_and_the_request_in_both_directions() {
+        let url = "http://localhost:3000/?token=[非表示]";
+        let (step, viewport) = (HistoryStep::Reload, None);
+        for (request, on_the_wire) in [
+            (Request::Unfreeze, serde_json::json!("unfreeze")),
+            (
+                Request::History { step },
+                serde_json::json!({"history": {"step": "reload"}}),
+            ),
+            (
+                Request::Restart { browser: None },
+                serde_json::json!({"restart": {"browser": null}}),
+            ),
+            (
+                Request::Open {
+                    url: url.into(),
+                    viewport,
+                },
+                serde_json::json!({"open": {"url": url, "viewport": null}}),
+            ),
+        ] {
+            let aimed = request.clone().at(7);
+            assert_eq!(aimed.inside(), &request);
+            assert_eq!(request.inside(), &request);
+            assert_eq!(serde_json::to_value(&request).unwrap(), on_the_wire);
+            let on_the_wire = serde_json::json!({"at": {"target": 7, "request": on_the_wire}});
+            assert_eq!(serde_json::to_value(&aimed).unwrap(), on_the_wire);
+            assert_eq!(
+                serde_json::from_value::<Request>(on_the_wire).unwrap(),
+                aimed
+            );
+            let message = ClientMessage::Request {
+                id: 9,
+                protocol_version: PROTOCOL_VERSION,
+                request: aimed,
+            };
+            assert_eq!(round_trip(&message, b"").0, message);
+        }
+    }
+
+    #[test]
+    fn a_view_tells_the_number_of_its_target() {
+        let view = SessionView {
+            target: 12,
+            ..crate::testkit::session_view()
+        };
+        let message = ServerMessage::Event(Event::Session(Box::new(view)));
+        assert_eq!(round_trip(&message, b"").0, message);
+        let sent = serde_json::to_value(&message).unwrap();
+        assert_eq!(sent["event"]["data"]["target"], 12);
     }
 
     #[test]

@@ -3111,6 +3111,7 @@ mod tests {
             network_seq: 0,
             feedback_revision: 0,
             live: 1,
+            target: 1,
         }
     }
 

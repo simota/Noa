@@ -111,6 +111,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
         | Request::Freeze => false,
+        Request::At { request, .. } => is_answered_while_frozen(request),
     }
 }
 
@@ -1137,6 +1138,7 @@ impl Page {
         self.await_a_picture_anew(state);
         state.load = Load::Loading;
         state.url.clone_from(&url);
+        state.replace_the_target();
         let job = self.begin(place, answer, true, WhenLate::ShowSession);
         self.navigate(state, &url, Some(job));
         self.settle(job);
@@ -2184,6 +2186,7 @@ impl Page {
                     state.url = url.to_owned();
                     if has_failed {
                         state.load = Load::Loading;
+                        state.replace_the_target();
                     }
                 }
                 self.show_history();
@@ -2206,6 +2209,7 @@ impl Page {
             {
                 self.main_request = None;
                 self.failure = Some(explained(text_of(params, "errorText")));
+                state.replace_the_target();
             }
             _ => {}
         }
@@ -2223,6 +2227,8 @@ impl Page {
     fn on_commit(&mut self, state: &mut State, params: &Value) {
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.arriving.clear();
+        self.main_request
+            .take_if(|request| request == loader_in(params));
         if !is_restored(params) {
             let frame = self.main_frame.clone();
             let session = self.session.clone();
@@ -3145,6 +3151,364 @@ mod tests {
             act(&stage);
             stage.settle();
             assert_eq!(stage.view().live, before + by, "{name}");
+        }
+    }
+
+    const REPLACED: &str = "その間にページが別のものに替わったため、この操作は実行しませんでした。今のページでもう一度操作してください";
+    const RELOAD: Request = Request::History {
+        step: HistoryStep::Reload,
+    };
+    const RESTART: Request = Request::Restart { browser: None };
+
+    fn refuse_downloads(stage: &Stage) {
+        stage.browser.cdp.answer(
+            "Page.navigate",
+            Ok(json!({"frameId": "main", "errorText": ABORTED, "isDownload": true})),
+        );
+    }
+
+    fn set_out(stage: &Stage, url: &str) {
+        let request = json!({"requestId": loader_of(url), "loaderId": loader_of(url),
+            "frameId": "main", "type": "Document", "request": {"url": url}});
+        stage.emit(PAGE, "Network.requestWillBeSent", request);
+        stage.emit(PAGE, "Page.frameStartedLoading", json!({"frameId": "main"}));
+    }
+
+    fn end_the_request(stage: &Stage, url: &str) {
+        let failed = json!({"requestId": loader_of(url), "errorText": ABORTED});
+        stage.emit(PAGE, "Network.loadingFailed", failed);
+        stage.emit(PAGE, "Page.frameStoppedLoading", json!({"frameId": "main"}));
+    }
+
+    fn move_within(stage: &Stage, url: &str) {
+        let moved = json!({"frameId": "main", "url": url});
+        stage.emit(PAGE, "Page.navigatedWithinDocument", moved);
+    }
+
+    type Happens<'a> = &'a dyn Fn(&Stage);
+
+    #[test]
+    fn whatever_replaces_what_a_window_shows_raises_its_target_and_nothing_else_does() {
+        let opened = |stage: &Stage| drop(stage.ask(open(NEXT)).unwrap());
+        let refused_as_a_download = |stage: &Stage| {
+            refuse_downloads(stage);
+            assert_eq!(code(stage.ask(open(NEXT))), ErrorCode::LoadFailed);
+        };
+        let document_that_was_on_its_way = |stage: &Stage| {
+            set_out(stage, NEXT);
+            stage.commit(NEXT);
+        };
+        let download_of_the_page = |stage: &Stage| {
+            set_out(stage, NEXT);
+            end_the_request(stage, NEXT);
+        };
+        let document_behind_a_failure = |stage: &Stage| {
+            refused_as_a_download(stage);
+            move_within(stage, &format!("{HOME}#a"));
+        };
+        let freeze = |stage: &Stage| drop(stage.freeze());
+        let freeze_and_go_on = |stage: &Stage| {
+            stage.freeze();
+            stage.ask(Request::Unfreeze).unwrap();
+        };
+        let stop_loading = |stage: &Stage| assert_eq!(stage.ask(stop()), Ok(Reply::Done));
+        let open_without_a_browser = |stage: &Stage| {
+            stage.browser.process.exit("signal 9");
+            stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+            stage.launcher.add_failure(unavailable("no start"));
+            assert_eq!(code(stage.ask(open(NEXT))), ErrorCode::Unavailable);
+        };
+
+        let within_the_document = |stage: &Stage| {
+            for part in ["#a", "?page=2"] {
+                move_within(stage, &format!("{HOME}{part}"));
+                stage.until(|view| view.url.ends_with(part));
+            }
+        };
+        let title = |stage: &Stage| {
+            let entry = json!({"id": 1, "url": HOME, "title": "題"});
+            let history = json!({"currentIndex": 0, "entries": [entry]});
+            let method = "Page.getNavigationHistory";
+            stage.browser.cdp.answer(method, Ok(history));
+            let info = json!({"targetId": "main", "type": "page", "title": "題"});
+            let changed = json!({"targetInfo": info});
+            stage.emit(None, "Target.targetInfoChanged", changed);
+            stage.until(|view| view.title == "題");
+        };
+        let size = |stage: &Stage| {
+            stage.ask(resize(Viewport::MOBILE)).unwrap();
+            assert_eq!(stage.view().viewport, Viewport::MOBILE);
+        };
+        let load_state = |stage: &Stage| {
+            stage.emit(PAGE, "Page.frameStartedLoading", json!({"frameId": "main"}));
+            stage.until(|view| view.load == Load::Loading);
+            stage.emit(PAGE, "Page.frameStoppedLoading", json!({"frameId": "main"}));
+            stage.until(|view| view.load == Load::Loaded);
+        };
+        let broken_body = |stage: &Stage| end_the_request(stage, HOME);
+        let refused_address = |stage: &Stage| {
+            let refused = stage.ask(open("file:///etc/hosts"));
+            assert_eq!(code(refused), ErrorCode::NavigationRefused);
+        };
+        let crash = |stage: &Stage| {
+            stage.emit(PAGE, "Inspector.targetCrashed", json!({}));
+            stage.until(|view| matches!(view.phase, Phase::Crashed { .. }));
+        };
+        let frame = |stage: &Stage| {
+            let inner = json!({"id": "inner", "parentId": "main", "loaderId": "new"});
+            stage.emit(PAGE, "Page.frameNavigated", json!({"frame": inner}));
+        };
+
+        let happens: [(&str, Happens, u64); 21] = [
+            ("open", &opened, 1),
+            ("refused as a download", &refused_as_a_download, 1),
+            ("open without a browser", &open_without_a_browser, 1),
+            ("commit", &document_that_was_on_its_way, 1),
+            ("restored page", &restore, 1),
+            ("download of the page", &download_of_the_page, 1),
+            ("document behind a failure", &document_behind_a_failure, 2),
+            ("freeze", &freeze, 1),
+            ("freeze and go on", &freeze_and_go_on, 2),
+            ("failed freeze", &fail_a_freeze, 1),
+            ("stop", &stop_loading, 1),
+            ("input given up", &give_an_input_up, 1),
+            ("launch", &crash_and_restart, 2),
+            ("same document", &within_the_document, 0),
+            ("title", &title, 0),
+            ("size", &size, 0),
+            ("load state", &load_state, 0),
+            ("broken body", &broken_body, 0),
+            ("refused address", &refused_address, 0),
+            ("crash", &crash, 0),
+            ("frame", &frame, 0),
+        ];
+        for (name, happens, by) in happens {
+            let stage = with_short_limits();
+            set_out(&stage, HOME);
+            stage.commit(HOME);
+            stage.emit(PAGE, "Page.loadEventFired", json!({}));
+            stage.until(|view| view.load == Load::Loaded);
+            stage.settle();
+            let before = stage.view().target;
+            happens(&stage);
+            stage.settle();
+            assert_eq!(stage.view().target, before + by, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_does_not_come_is_a_new_reason_and_no_new_target() {
+        let stage = Stage::set(Setting {
+            limits: impatient_for_a_picture(),
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.hold(START);
+        let target = stage.view().target;
+        stage.host.attach(Outbox::new());
+        let failed = stage.until(|view| has_no_picture(view).is_some());
+        assert_eq!(failed.target, target);
+        stage.browser.cdp.release(START);
+        let back = stage.until(|view| view.load == Load::Loaded);
+        assert_eq!(back.target, target);
+    }
+
+    #[test]
+    fn a_request_that_was_aimed_at_what_has_been_replaced_reaches_no_browser() {
+        let go_on = |stage: &Stage| drop(stage.ask(Request::Unfreeze).unwrap());
+        let open_elsewhere = |stage: &Stage| {
+            go_on(stage);
+            stage.open(NEXT);
+        };
+        let refused_as_a_download = |stage: &Stage| {
+            go_on(stage);
+            refuse_downloads(stage);
+            stage.ask(open(NEXT)).unwrap_err();
+        };
+        let download_of_the_page = |stage: &Stage| {
+            go_on(stage);
+            set_out(stage, NEXT);
+            end_the_request(stage, NEXT);
+        };
+        let reload = |stage: &Stage| {
+            go_on(stage);
+            stage.ask(RELOAD).unwrap();
+            stage.commit(HOME);
+        };
+        let freeze = |stage: &Stage| {
+            go_on(stage);
+            stage.freeze();
+        };
+        let end_of_a_freeze_and_a_new_one = |stage: &Stage| {
+            if stage.view().frozen.is_none() {
+                stage.freeze();
+            }
+            go_on(stage);
+            stage.freeze();
+        };
+        let restart = |stage: &Stage| {
+            show_a_page(&stage.launcher.add());
+            stage.ask(RESTART).unwrap();
+        };
+        let replacements: [(&str, Happens); 8] = [
+            ("another address", &open_elsewhere),
+            ("refused as a download", &refused_as_a_download),
+            ("download of the page", &download_of_the_page),
+            ("reload", &reload),
+            ("freeze", &freeze),
+            ("another freeze", &end_of_a_freeze_and_a_new_one),
+            ("restart", &restart),
+            ("crash and new launch", &crash_and_restart),
+        ];
+        for (name, replace) in replacements {
+            for is_frozen in [false, true] {
+                let stage = Stage::opened();
+                if is_frozen {
+                    stage.freeze();
+                }
+                let seen = stage.view();
+                replace(&stage);
+                stage.settle();
+                let newest = stage.view();
+                assert!(newest.target > seen.target, "{name}");
+                let launches = stage.launcher.asked();
+                for request in [RELOAD, open(&seen.url), RESTART, Request::Unfreeze] {
+                    let story = format!("{name}, {is_frozen}, {request:?}");
+                    let calls = stage.calls_during(|| {
+                        let late = stage.ask(request.clone().at(seen.target));
+                        let refused = Error::new(ErrorCode::Conflict, REPLACED);
+                        assert_eq!(late, Err(refused), "{story}");
+                    });
+                    assert_eq!(calls, [], "{story}");
+                    assert_eq!(stage.view(), newest, "{story}");
+                }
+                assert_eq!(stage.launcher.asked(), launches, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_freeze_refuses_an_aimed_request_as_the_one_inside() {
+        for (request, is_answered) in [
+            (RELOAD, false),
+            (open(HOME), false),
+            (RESTART, true),
+            (Request::Unfreeze, true),
+        ] {
+            for request in [request.clone(), request.at(3)] {
+                let answered = is_answered_while_frozen(&request);
+                assert_eq!(answered, is_answered, "{request:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_with_the_present_number_is_carried_out_as_the_one_inside() {
+        let last_call = |stage: &Stage, method: &str| stage.browser.cdp.calls_of(method).pop();
+        let stage = Stage::opened();
+        let aim = |request: Request| request.at(stage.view().target);
+        assert_eq!(stage.ask(aim(RELOAD)), Ok(Reply::Done));
+        assert!(last_call(&stage, "Page.reload").is_some());
+        stage.ask(aim(open(HOME))).unwrap();
+        let navigated = last_call(&stage, "Page.navigate").unwrap();
+        assert_eq!(navigated.params["url"], HOME);
+        stage.commit(HOME);
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+
+        stage.freeze();
+        for refused in [RELOAD, open(HOME)] {
+            let held = held_for_annotating();
+            assert_eq!(stage.ask(aim(refused)), Err(held));
+        }
+        assert_eq!(stage.ask(aim(Request::Unfreeze)), Ok(Reply::Done));
+        assert_eq!(stage.view().frozen, None);
+
+        show_a_page(&stage.launcher.add());
+        stage.ask(aim(RESTART)).unwrap();
+        assert_eq!(stage.launcher.asked().len(), 2);
+    }
+
+    #[test]
+    fn a_retry_reaches_the_address_it_was_aimed_at_also_when_another_reads_the_same() {
+        for (first, second) in [
+            (
+                "http://localhost:3000/export?token=dummy-1",
+                "http://localhost:3000/export?token=dummy-2",
+            ),
+            (
+                "http://dummy:1@localhost:3000/export",
+                "http://dummy:2@localhost:3000/export",
+            ),
+        ] {
+            for is_refused in [false, true] {
+                let stage = Stage::new();
+                if is_refused {
+                    refuse_downloads(&stage);
+                }
+                let show = |url: &str| {
+                    let opened = stage.ask(open(url));
+                    assert_eq!(opened.is_err(), is_refused);
+                    if !is_refused {
+                        stage.commit(url);
+                    }
+                    stage.settle();
+                    stage.view()
+                };
+                let (seen, newest) = (show(first), show(second));
+                assert_eq!(seen.url, newest.url);
+                for view in [&seen, &newest] {
+                    let sent = serde_json::to_string(view).unwrap();
+                    assert!(!sent.contains("dummy"), "{sent}");
+                }
+                let navigations = || stage.browser.cdp.calls_of("Page.navigate");
+                let before = navigations();
+                let late = stage.ask(open(&seen.url).at(seen.target));
+                assert_eq!(late, Err(Error::new(ErrorCode::Conflict, REPLACED)));
+                assert_eq!(navigations(), before);
+                assert_eq!(stage.view(), newest);
+
+                let again = stage.ask(open(&newest.url).at(newest.target));
+                assert_eq!(again.is_err(), is_refused);
+                assert_eq!(navigations().len(), before.len() + 1);
+                assert_eq!(navigations().last().unwrap().params["url"], second);
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_that_the_document_has_left_since_is_not_opened_in_its_place() {
+        let stage = Stage::opened();
+        move_within(&stage, &format!("{HOME}?token=dummy-1"));
+        let seen = stage.until(|view| view.url.contains("token"));
+        move_within(&stage, &format!("{HOME}next?token=dummy-2"));
+        let newest = stage.until(|view| view.url.contains("next"));
+        assert_eq!(newest.target, seen.target);
+        let calls = stage.calls_during(|| {
+            let late = stage.ask(open(&seen.url).at(seen.target));
+            assert_eq!(late, Err(Error::new(ErrorCode::Conflict, REPLACED)));
+        });
+        assert_eq!(calls, []);
+        stage.ask(open(&newest.url).at(newest.target)).unwrap();
+        let navigated = stage.browser.cdp.calls_of("Page.navigate").pop().unwrap();
+        assert_eq!(navigated.params["url"], format!("{HOME}next?token=dummy-2"));
+    }
+
+    #[test]
+    fn a_typed_address_that_only_resembles_a_hidden_value_is_opened() {
+        for typed in [
+            "http://localhost:3000/[非表示項目]/index.html",
+            "http://localhost:3000/?q=[非表示項目]",
+        ] {
+            let stage = Stage::new();
+            let secret = "http://localhost:3000/?token=dummy";
+            stage.ask(open(secret)).unwrap();
+            stage.commit(secret);
+            assert_eq!(stage.view().url, "http://localhost:3000/?token=[非表示]");
+            stage.ask(open(typed)).unwrap();
+            let navigated = stage.browser.cdp.calls_of("Page.navigate").pop().unwrap();
+            let expected = policy::normalize(typed, None).unwrap();
+            assert_eq!(navigated.params["url"], expected);
         }
     }
 
@@ -7751,6 +8115,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let after_an_input_that_was_given_up = SessionView {
             revision: view.revision + 1,
             live: view.live + 1,
+            target: view.target + 1,
             ..view
         };
         assert_eq!(stage.view(), after_an_input_that_was_given_up);

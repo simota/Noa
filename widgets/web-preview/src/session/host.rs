@@ -297,6 +297,7 @@ pub(super) struct State {
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     last_frame: u64,
     pub(super) live: u64,
+    target: u64,
     pub(super) no_picture: Option<String>,
     published: Option<SessionView>,
 }
@@ -322,6 +323,7 @@ impl State {
             picture: None,
             last_frame: 0,
             live: 0,
+            target: 0,
             no_picture: None,
             published: None,
         }
@@ -346,6 +348,7 @@ impl State {
             network_seq,
             feedback_revision: self.feedback.revision,
             live: self.live,
+            target: self.target,
         };
         if self.published.as_ref() != Some(&view) {
             if self.published.is_some() {
@@ -380,6 +383,11 @@ impl State {
 
     pub(super) fn begin_the_next_live_stretch(&mut self) {
         self.live += 1;
+        self.replace_the_target();
+    }
+
+    pub(super) fn replace_the_target(&mut self) {
+        self.target += 1;
         self.publish();
     }
 
@@ -410,7 +418,7 @@ impl State {
         self.frozen = Some(frame);
         self.no_picture = None;
         self.show_frame(ImageFormat::Png, css_width, css_height, png);
-        self.publish();
+        self.replace_the_target();
     }
 
     pub(super) fn frozen_picture(&self) -> Option<Arc<Vec<u8>>> {
@@ -621,6 +629,13 @@ fn within(region: CssRect, frame: &FrozenFrame) -> Result<CssRect> {
     }
 }
 
+fn replaced_meanwhile() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "その間にページが別のものに替わったため、この操作は実行しませんでした。今のページでもう一度操作してください",
+    )
+}
+
 fn no_annotation(id: u64) -> Error {
     Error::new(ErrorCode::NotFound, format!("注釈 {id} はありません"))
 }
@@ -789,7 +804,6 @@ impl Worker {
         let Some(live) = &mut self.live else {
             return;
         };
-        self.state.phase = Phase::Ready;
         self.state.browser = Some(live.product.clone());
         live.page.keep_viewport(&mut self.state);
         live.page.follow_watchers(&self.state);
@@ -798,6 +812,7 @@ impl Worker {
             live.page
                 .open(&mut self.state, last_address, None, launching.open);
         }
+        self.state.phase = Phase::Ready;
         self.state.begin_the_next_live_stretch();
         if let Some(answer) = launching.restart {
             let view = Box::new(self.state.view());
@@ -918,7 +933,22 @@ impl Worker {
         }
     }
 
+    fn is_on_show(&self, target: u64, request: &Request) -> bool {
+        let names_another_address = matches!(
+            request.inside(),
+            Request::Open { url, .. } if *url != shown_url(&self.state.url)
+        );
+        target == self.state.target && !names_another_address
+    }
+
     fn on_request(&mut self, request: Request, answer: Answers) {
+        let request = match request {
+            Request::At { target, request } if self.is_on_show(target, &request) => {
+                return self.on_request(*request, answer);
+            }
+            Request::At { .. } => return reply(answer, Err(replaced_meanwhile())),
+            request => request,
+        };
         let is_held = self
             .live
             .as_ref()
@@ -1046,6 +1076,7 @@ impl Worker {
                 open: Some(answer),
             }),
         }
+        self.state.replace_the_target();
     }
 
     fn add_annotation(&mut self, frame: u64, mark: MarkRequest, comment: String, answer: Answers) {

@@ -63,6 +63,7 @@ fn view(load: Load) -> SessionView {
         network_seq: 3,
         feedback_revision: 1,
         live: 1,
+        target: 1,
     }
 }
 

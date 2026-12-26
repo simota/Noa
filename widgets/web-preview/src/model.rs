@@ -347,6 +347,7 @@ pub struct SessionView {
     pub network_seq: u64,
     pub feedback_revision: u64,
     pub live: u64,
+    pub target: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

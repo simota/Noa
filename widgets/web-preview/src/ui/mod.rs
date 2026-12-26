@@ -1368,6 +1368,7 @@ mod canned {
             network_seq: 4,
             feedback_revision: 2,
             live: 1,
+            target: 1,
         }
     }
 
@@ -1722,6 +1723,7 @@ mod tests {
             network_seq: 0,
             feedback_revision: 0,
             live: 1,
+            target: 1,
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))

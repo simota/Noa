@@ -335,7 +335,7 @@ enum Arrival {
 
 struct Navigation {
     request: u64,
-    unanswered: usize,
+    unanswered: BTreeMap<u64, String>,
     replaced: HashSet<String>,
     given_up: VecDeque<String>,
     awaited: Option<Awaited>,
@@ -363,7 +363,7 @@ impl Navigation {
     fn of_a_loaded_page() -> Self {
         Self {
             request: 0,
-            unanswered: 0,
+            unanswered: BTreeMap::new(),
             replaced: HashSet::new(),
             given_up: VecDeque::new(),
             awaited: None,
@@ -374,12 +374,12 @@ impl Navigation {
     }
 
     fn can_tell_one_more_apart(&self) -> bool {
-        self.replaced.len() + self.unanswered < MAX_LOADERS
+        self.replaced.len() + self.unanswered.len() < MAX_LOADERS
     }
 
-    fn ask(&mut self) -> u64 {
+    fn ask(&mut self, url: &str) -> u64 {
         self.request += 1;
-        self.unanswered += 1;
+        self.unanswered.insert(self.request, url.to_owned());
         let mut before = self.awaited.take().unwrap_or_default();
         self.replaced.extend(before.loader.take());
         self.awaited = Some(Awaited {
@@ -427,13 +427,19 @@ impl Navigation {
         self.arrived()
     }
 
+    fn same_address_under_way(&self) -> Option<u64> {
+        let url = self.unanswered.get(&self.request)?;
+        let (&older, under_way) = self.unanswered.range(..self.request).next_back()?;
+        (under_way == url).then_some(older)
+    }
+
     fn on_answer(
         &mut self,
         request: u64,
         loader: Option<&str>,
         is_given_up: bool,
     ) -> Option<Arrival> {
-        self.unanswered -= 1;
+        self.unanswered.remove(&request);
         match (loader, &mut self.awaited) {
             (Some(loader), _) if is_given_up => keep_newest(&mut self.given_up, loader),
             (Some(loader), _) if request != self.request => {
@@ -466,7 +472,7 @@ impl Navigation {
             awaited.newest = None;
             return Some(Arrival::Overtaken);
         }
-        let is_of_the_page = is_restored(commit) || self.unanswered == 0;
+        let is_of_the_page = is_restored(commit) || self.unanswered.is_empty();
         let is_ignored = has_failed && is_blank(&committed_url(commit));
         if !is_own && (is_ignored || !is_of_the_page) {
             return None;
@@ -490,7 +496,7 @@ impl Navigation {
         let Some(awaited) = &mut self.awaited else {
             return true;
         };
-        if has_failed && self.unanswered == 0 && self.has_document_loaded {
+        if has_failed && self.unanswered.is_empty() && self.has_document_loaded {
             self.awaited = None;
             return true;
         }
@@ -1155,7 +1161,7 @@ impl Page {
         self.main_request = None;
         self.refusal = None;
         self.failure = None;
-        let request = self.navigation.ask();
+        let request = self.navigation.ask(url);
         self.send(
             "Page.navigate",
             json!({"url": url}),
@@ -2005,6 +2011,42 @@ impl Page {
         }
     }
 
+    fn goes_on_with_the_load_under_way(
+        &mut self,
+        job: Option<u64>,
+        request: u64,
+        answer: &Result<Value>,
+    ) -> bool {
+        let is_ignored = |answer: &Value| {
+            answer["errorText"] == ABORTED
+                && answer["loaderId"].is_null()
+                && answer["isDownload"] != true
+        };
+        if request != self.navigation.request || !answer.as_ref().is_ok_and(is_ignored) {
+            return false;
+        }
+        let Some(older) = self.navigation.same_address_under_way() else {
+            return false;
+        };
+        let is_older = |step: &&mut Step| matches!(step.then, Then::Navigated(n) if n == older);
+        let Some(step) = self.steps.values_mut().find(is_older) else {
+            return false;
+        };
+        step.then = Then::Navigated(request);
+        let older_job = std::mem::replace(&mut step.job, job);
+        self.navigation.unanswered.remove(&older);
+        if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.unanswered += 1;
+        }
+        if let Some(older_job) = older_job {
+            if let Some(job) = self.jobs.get_mut(&older_job) {
+                job.unanswered -= 1;
+            }
+            self.settle(older_job);
+        }
+        true
+    }
+
     fn on_navigated(
         &mut self,
         state: &mut State,
@@ -2012,6 +2054,9 @@ impl Page {
         request: u64,
         answer: Result<Value>,
     ) {
+        if self.goes_on_with_the_load_under_way(job, request, &answer) {
+            return;
+        }
         let is_download = |answer: &Value| answer["isDownload"] == true;
         let (loader, is_given_up) = match &answer {
             Ok(answer) => (
@@ -3566,6 +3611,48 @@ mod tests {
         let older = stage.later(open(url));
         stage.wait_for_calls(OLDER_NAVIGATION, 1);
         (stage, older)
+    }
+
+    #[test]
+    fn an_address_opened_again_while_it_loads_goes_on_with_that_load() {
+        let refused = json!({"loaderId": loader_of(NEXT),
+            "errorText": "net::ERR_CONNECTION_REFUSED"});
+        for (outcome, is_loaded) in [
+            (json!({"loaderId": loader_of(NEXT)}), true),
+            (refused, false),
+        ] {
+            let (stage, older) = opened_with_an_older_open(NEXT);
+            let ignored = Ok(json!({"frameId": "main", "errorText": ABORTED}));
+            stage.browser.cdp.answer("Page.navigate", ignored);
+            let newer = stage.later(open(NEXT));
+            assert_eq!(
+                wait_for(&older).unwrap_err(),
+                replaced_by_another_open(),
+                "{outcome}"
+            );
+            stage.wait_for_calls("Page.navigate", 2);
+            let opened = stage.view();
+            assert_eq!((opened.url.as_str(), &opened.load), (NEXT, &Load::Loading));
+            assert!(newer.try_recv().is_err());
+
+            stage.browser.cdp.answer(OLDER_NAVIGATION, Ok(outcome));
+            stage.browser.cdp.release(OLDER_NAVIGATION);
+            let answered = wait_for(&newer);
+            if is_loaded {
+                assert!(matches!(answered.unwrap().reply, Reply::Session(_)));
+                stage.commit(NEXT);
+                stage.emit(PAGE, "Page.loadEventFired", json!({}));
+                stage.until(|view| view.load == Load::Loaded && view.url == NEXT);
+                stage
+                    .ask(Request::Evaluate {
+                        expression: "1".into(),
+                    })
+                    .unwrap();
+            } else {
+                assert_eq!(answered.unwrap_err().code, ErrorCode::LoadFailed);
+                assert!(matches!(stage.view().load, Load::Failed { .. }));
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

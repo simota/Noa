@@ -4551,6 +4551,32 @@ mod tests {
     }
 
     #[test]
+    fn a_held_click_on_back_of_the_card_leaves_no_page_that_came_since() {
+        let mut text = TextStore::new(Default::default());
+        let back = Aimed::new(fails, On::TheCard, "戻る", |_| {
+            let step = HistoryStep::Back;
+            Request::History { step }
+        });
+        for (replacement, steps) in REPLACEMENTS {
+            let mut window = Window::open_with(text);
+            let mut session = first_view();
+            session.can_go_back = true;
+            tell(&mut window, &mut session, back.state, true);
+            let button = button_on(&window, back.on, back.label);
+            hold(&mut window, button);
+            for step in steps.iter().chain(&[goes_on, back.state]) {
+                step(&mut session);
+            }
+            tell(&mut window, &mut session, |_| {}, true);
+            let_go(&mut window, button);
+            assert_eq!(window.requests(), [], "{replacement}");
+            click(&mut window, button);
+            assert_eq!(window.requests(), [(back.asks)(&session)], "{replacement}");
+            text = window.text;
+        }
+    }
+
+    #[test]
     fn a_typed_address_is_opened_as_it_is_whatever_the_page_became() {
         for typed in [
             "http://localhost:3000/[非表示項目]/index.html",

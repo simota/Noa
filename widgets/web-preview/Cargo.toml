@@ -36,6 +36,11 @@ required-features = ["native"]
 name = "web-preview-control"
 path = "src/bin/web-preview-control.rs"
 
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+harness = false
+
 [dependencies]
 noa-gpui-platform = { version = "0.4.0", features = ["native"], optional = true }
 noa-gpui-core = { version = "0.4.0", optional = true }

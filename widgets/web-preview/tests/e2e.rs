@@ -1,0 +1,1484 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use web_preview::browser::find::{self, OVERRIDE_VARIABLE};
+use web_preview::client::{Client, Link};
+use web_preview::error::{Error, ErrorCode, Result};
+use web_preview::frame::{Rgba, decode};
+use web_preview::link::{HostLink, LinkEvent};
+use web_preview::model::{
+    Annotation, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView, Target,
+    Viewport,
+};
+use web_preview::paths;
+use web_preview::wire::{
+    Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, replaced_by_another_open,
+};
+
+const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
+const ROOTS: &str = "NOA_WEB_PREVIEW_E2E_ROOTS";
+const INDEX: &str = include_str!("fixture/index.html");
+const WIDE: &str = include_str!("fixture/wide.html");
+const INLINE: &str = include_str!("fixture/inline.html");
+const LOCAL_FILE: &str = "/etc/hosts";
+const LONG: Duration = Duration::from_secs(30);
+const GONE_LIMIT: Duration = Duration::from_secs(10);
+const GONE_LIMIT_WITHOUT_HOST_AND_GUARD: Duration = Duration::from_secs(180);
+const POLL: Duration = Duration::from_millis(10);
+const LOOK_AT_PROCESSES: Duration = Duration::from_millis(100);
+const DAY_IN_MS: u64 = 24 * 60 * 60 * 1_000;
+const COOKIE_SECRET: &str = "e2e-cookie-4f1d9c";
+const LOGGED_SECRETS: [&str; 2] = ["e2e-array-81b2e7", "e2e-argument-c07a35"];
+const WHITE: [u8; 3] = [255, 255, 255];
+const RED: [u8; 3] = [200, 30, 30];
+const BLUE: [u8; 3] = [20, 90, 200];
+const GREEN: [u8; 3] = [20, 140, 60];
+const COLOUR_TOLERANCE: u8 = 24;
+
+type Scenario = (&'static str, fn(&World));
+
+const SCENARIOS: &[Scenario] = &[
+    ("a page loads and has its title", loads),
+    ("clicks arrive by selector and by point", clicks),
+    ("Japanese text is typed into a field", types),
+    ("a console error and a failed request are listed", reports),
+    ("secrets appear in no output", hides_secrets),
+    ("screenshots have their sizes and are complete", screenshots),
+    ("live frames follow the viewport", live_frames),
+    ("elements are picked where the picture shows them", picks),
+    (
+        "local files outside the worktree stay closed",
+        refuses_files,
+    ),
+    (
+        "a directory without a worktree opens no file",
+        needs_a_worktree,
+    ),
+    ("content that a page makes works", page_made_content),
+    ("a frame inside a frame of other sites logs", nested_sites),
+    ("a popup does not stop the frames", popup),
+    ("an animation is shown to its end", animation),
+    (
+        "clicks and lookups by selector do not disturb each other",
+        clicks_and_lookups,
+    ),
+    (
+        "another window ends the freeze of one that is gone",
+        unfreezes_for_another,
+    ),
+    ("a crash names the page or the browser", crashes),
+    ("a press on a page that is gone reaches no page", late_press),
+    (
+        "a request aimed at a replaced page is refused",
+        aimed_at_a_replaced_page,
+    ),
+    ("an address opened twice in a row loads", opened_twice),
+    (
+        "IDs rise over a restart and a clock that lies behind",
+        ids_rise,
+    ),
+    ("close leaves nothing behind", ends_by_close),
+    ("killing the host leaves nothing behind", ends_without_host),
+    (
+        "killing the guard leaves nothing behind",
+        ends_without_guard,
+    ),
+    (
+        "killing host and guard leaves nothing behind",
+        ends_without_both,
+    ),
+];
+
+fn main() -> ExitCode {
+    let mut words = Vec::new();
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--list" => {
+                for (name, _) in SCENARIOS {
+                    println!("{name}: test");
+                }
+                return ExitCode::SUCCESS;
+            }
+            option if option.starts_with('-') => {}
+            _ => words.push(argument),
+        }
+    }
+    let chosen: Vec<&Scenario> = SCENARIOS
+        .iter()
+        .filter(|(name, _)| words.is_empty() || words.iter().any(|word| name.contains(word)))
+        .collect();
+    if chosen.is_empty() {
+        println!("e2e: no scenario is named like {words:?}");
+        return ExitCode::SUCCESS;
+    }
+    let roots = std::env::var_os(ROOTS);
+    let named = match roots {
+        Some(_) => None,
+        None => std::env::var_os(OVERRIDE_VARIABLE),
+    };
+    let roots = roots.map_or_else(find::default_roots, |roots| {
+        std::env::split_paths(&roots).collect()
+    });
+    let search = find::find(None, named.as_deref(), None, &roots).unwrap();
+    let Some(browser) = search.browser else {
+        println!("e2e: SKIPPED: no Chrome, Chromium, Edge or Brave found");
+        for path in search.searched {
+            println!("e2e:   searched {path}");
+        }
+        return ExitCode::SUCCESS;
+    };
+    println!("e2e: {}", browser.display());
+    let world = World::new(browser.into_os_string());
+    let mut failed = Vec::new();
+    for (name, scenario) in &chosen {
+        let started = Instant::now();
+        let passed = catch_unwind(AssertUnwindSafe(|| scenario(&world))).is_ok();
+        let outcome = if passed { "ok" } else { "FAILED" };
+        let seconds = started.elapsed().as_secs_f64();
+        println!("e2e: {outcome:6} {seconds:5.1} s  {name}");
+        if !passed {
+            failed.push(name);
+        }
+    }
+    drop(world);
+    if !failed.is_empty() {
+        println!(
+            "e2e: {} of {} failed: {failed:?}",
+            failed.len(),
+            chosen.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    if chosen.len() == SCENARIOS.len() {
+        println!("e2e: ok");
+    } else {
+        println!(
+            "e2e: {} of {} scenarios passed",
+            chosen.len(),
+            SCENARIOS.len()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn until<T>(limit: Duration, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "not within {limit:?}: {what}");
+        thread::sleep(POLL);
+    }
+}
+
+fn temporary() -> TempDir {
+    const LONGEST_BASE_OF_A_SOCKET: usize = 48;
+    let directory = tempfile::tempdir().unwrap();
+    let length = directory.path().canonicalize().unwrap().as_os_str().len();
+    if length <= LONGEST_BASE_OF_A_SOCKET {
+        directory
+    } else {
+        tempfile::tempdir_in("/tmp").unwrap()
+    }
+}
+
+fn git_init(directory: &Path) {
+    let done = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(["init", "--quiet"])
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
+fn file_url(path: &Path) -> String {
+    format!("file://{}", path.canonicalize().unwrap().display())
+}
+
+struct World {
+    shared: Session,
+    site: Site,
+    _places: TempDir,
+}
+
+impl World {
+    fn new(browser: OsString) -> World {
+        let places = temporary();
+        let (state, runtime) = (places.path().join("state"), places.path().join("run"));
+        fs::create_dir(&runtime).unwrap();
+        // SAFETY: no other thread of this process runs yet.
+        unsafe {
+            std::env::set_var("NOA_WEB_PREVIEW_STATE_DIR", state);
+            std::env::set_var("NOA_WEB_PREVIEW_RUNTIME_DIR", runtime);
+            std::env::set_var(OVERRIDE_VARIABLE, browser);
+        }
+        World {
+            shared: Session::in_a_worktree(),
+            site: Site::start(),
+            _places: places,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Hit {
+    path: String,
+    cookie: Option<String>,
+}
+
+struct Site {
+    port: u16,
+    hits: Arc<Mutex<Vec<Hit>>>,
+}
+
+struct Page {
+    after: Duration,
+    kind: &'static str,
+    headers: String,
+    body: String,
+}
+
+fn html(body: impl Into<String>) -> Option<Page> {
+    Some(Page {
+        after: Duration::ZERO,
+        kind: "text/html; charset=utf-8",
+        headers: String::new(),
+        body: body.into(),
+    })
+}
+
+fn document(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=utf-8>\
+         <meta name=viewport content='width=device-width, initial-scale=1'>\
+         <link rel=icon href='data:,'><title>{title}</title>\
+         <style>body {{ margin: 0; background: rgb(255, 255, 255) }}</style>{body}"
+    )
+}
+
+fn page_at(path: &str, port: u16) -> Option<Page> {
+    let named = |title: &str, body: &str| html(document(title, body));
+    match path {
+        "/" => {
+            let mut page = html(INDEX)?;
+            page.headers = format!("Set-Cookie: session={COOKIE_SECRET}; Path=/\r\n");
+            Some(page)
+        }
+        "/wide.html" => html(WIDE),
+        "/inline.html" => html(INLINE),
+        "/inner" => named(
+            "Inner",
+            "<div id=inside style='position: absolute; left: 30px; top: 50px; width: 90px;\
+             height: 70px; background: rgb(20, 90, 200)'></div>\
+             <script>console.log('the inner frame is ready')</script>",
+        ),
+        "/secrets" => {
+            let [array, argument] = LOGGED_SECRETS;
+            named(
+                "Secrets",
+                &format!(
+                    "<script>console.log(Object.assign([1], {{Authorization: '{array}'}}));\
+                     console.log('Cookie:', '{argument}');\
+                     fetch('/items').then(() => console.log('secrets are logged'));</script>"
+                ),
+            )
+        }
+        "/outer" => named(
+            "Outer",
+            &format!("<iframe src='http://localhost:{port}/middle'></iframe>"),
+        ),
+        "/middle" => named(
+            "Middle",
+            &format!("<iframe src='http://nested.localhost:{port}/innermost'></iframe>"),
+        ),
+        "/innermost" => named(
+            "Innermost",
+            "<script>console.log('from the innermost frame')</script>",
+        ),
+        "/files" => named(
+            "Files",
+            &format!(
+                "<a id=leave href='file://{LOCAL_FILE}'>leave</a>\
+                 <iframe src='file://{LOCAL_FILE}'></iframe>"
+            ),
+        ),
+        "/opener" => named(
+            "Opener",
+            "<button id=open style='width: 100px; height: 40px'\
+             onclick=\"window.open('/popup')\">open</button>",
+        ),
+        "/animation" => named(
+            "Animation",
+            "<div id=box style='width: 50px; height: 50px; background: rgb(200, 30, 30)'></div>\
+             <script>function start() {\
+               let step = 0;\
+               const next = () => {\
+                 step += 1;\
+                 box.style.marginLeft = step * 4 + 'px';\
+                 if (step < 60) return requestAnimationFrame(next);\
+                 document.body.style.background = 'rgb(20, 140, 60)';\
+                 window.isOver = true;\
+               };\
+               requestAnimationFrame(next);\
+             }</script>",
+        ),
+        "/old" => named(
+            "Old",
+            "<a id=go href='/late'>go</a>\
+             <div id=place style='position: absolute; left: 100px; top: 200px; width: 100px;\
+             height: 100px; background: rgb(200, 30, 30)'></div>\
+             <script>place.addEventListener('mousedown', () => fetch('/pressed-old'))</script>",
+        ),
+        "/late" => {
+            let mut page = named(
+                "Late",
+                "<link rel=stylesheet href='/late.css'>\
+                 <script>addEventListener('mousedown', () => fetch('/pressed-new'))</script>\
+                 <p>late</p>",
+            )?;
+            page.after = Duration::from_secs(1);
+            Some(page)
+        }
+        "/late.css" => Some(Page {
+            after: Duration::from_millis(1_500),
+            kind: "text/css",
+            headers: String::new(),
+            body: "p { color: rgb(20, 90, 200) }".into(),
+        }),
+        "/slow" => {
+            let mut page = named("Slow", "slow")?;
+            page.after = Duration::from_millis(500);
+            Some(page)
+        }
+        "/popup" | "/one" | "/two" => named(path, path),
+        "/items" | "/pressed-old" | "/pressed-new" => html("[]"),
+        _ => None,
+    }
+}
+
+impl Site {
+    fn start() -> Site {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = hits.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hits = recorded.clone();
+                thread::spawn(move || answer(stream, port, &hits));
+            }
+        });
+        Site { port, hits }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    fn hits(&self, path: &str) -> Vec<Hit> {
+        let hits = lock(&self.hits);
+        hits.iter()
+            .filter(|hit| hit.path == path)
+            .cloned()
+            .collect()
+    }
+}
+
+fn answer(stream: TcpStream, port: u16, hits: &Mutex<Vec<Hit>>) -> Option<()> {
+    let mut lines = BufReader::new(&stream)
+        .lines()
+        .map_while(std::io::Result::ok);
+    let path = lines.next()?.split(' ').nth(1)?.to_owned();
+    let mut cookie = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        if let Some((name, value)) = line.split_once(": ")
+            && name.eq_ignore_ascii_case("cookie")
+        {
+            cookie = Some(value.to_owned());
+        }
+    }
+    lock(hits).push(Hit {
+        path: path.clone(),
+        cookie,
+    });
+    if path == "/broken" {
+        return None;
+    }
+    let (status, page) = match page_at(&path, port) {
+        Some(page) => ("200 OK", page),
+        None => ("404 Not Found", html("")?),
+    };
+    thread::sleep(page.after);
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         {}Connection: close\r\n\r\n",
+        page.kind,
+        page.body.len(),
+        page.headers
+    );
+    (&stream).write_all((head + &page.body).as_bytes()).ok()
+}
+
+static SAID: Mutex<String> = Mutex::new(String::new());
+
+fn hear(output: &str) {
+    let mut said = lock(&SAID);
+    said.push_str(output);
+    said.push('\n');
+}
+
+#[derive(Debug)]
+struct Said {
+    code: i32,
+    json: Value,
+}
+
+struct Session {
+    repo: PathBuf,
+    _directory: Option<TempDir>,
+}
+
+impl Session {
+    fn in_a_worktree() -> Session {
+        let session = Session::without_a_worktree();
+        git_init(&session.repo);
+        session
+    }
+
+    fn without_a_worktree() -> Session {
+        let directory = tempfile::tempdir().unwrap();
+        Session {
+            repo: directory.path().canonicalize().unwrap(),
+            _directory: Some(directory),
+        }
+    }
+
+    fn of_the_root() -> Session {
+        Session {
+            repo: "/".into(),
+            _directory: None,
+        }
+    }
+
+    fn state(&self) -> PathBuf {
+        paths::state_dir(&self.repo).unwrap()
+    }
+
+    fn run(&self, arguments: &[&str]) -> Said {
+        let output = Command::new(CONTROL)
+            .args(arguments)
+            .arg(format!("--repo={}", self.repo.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        hear(&text);
+        hear(&String::from_utf8_lossy(&output.stderr));
+        Said {
+            code: output.status.code().unwrap(),
+            json: serde_json::from_str(&text).unwrap(),
+        }
+    }
+
+    fn ask(&self, arguments: &[&str]) -> Value {
+        let said = self.run(arguments);
+        assert_eq!(said.code, 0, "{arguments:?}: {}", said.json);
+        said.json
+    }
+
+    fn open(&self, url: &str) -> Value {
+        self.open_at(url, "mobile")
+    }
+
+    fn open_at(&self, url: &str, viewport: &str) -> Value {
+        self.ask(&["open", url, "--viewport", viewport])
+    }
+
+    fn evaluate(&self, expression: &str) -> Value {
+        self.ask(&["evaluate", expression])["page"]["value"].clone()
+    }
+
+    fn status(&self) -> Value {
+        self.ask(&["status"])
+    }
+
+    fn status_when(&self, what: &str, is_so: impl Fn(&Value) -> bool) -> Value {
+        until(LONG, what, || {
+            Some(self.status()).filter(|status| is_so(status))
+        })
+    }
+
+    fn entries(&self, list: &str) -> Vec<Value> {
+        let listed = self.ask(&[list, "--limit", "500"]);
+        listed["page"][list].as_array().unwrap().clone()
+    }
+
+    fn entry_when(&self, list: &str, what: &str, is_it: impl Fn(&Value) -> bool) -> Value {
+        until(LONG, what, || {
+            self.entries(list)
+                .into_iter()
+                .rev()
+                .find(|entry| is_it(entry))
+        })
+    }
+
+    fn message(&self, text: &str) -> Value {
+        self.entry_when("console", text, |entry| {
+            entry["text"].as_str().unwrap().contains(text)
+        })
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.repo)
+            .unwrap()
+            .expect("a running host")
+    }
+
+    fn profiles(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.state()).unwrap();
+        entries
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                name.starts_with("profile-")
+            })
+            .collect()
+    }
+
+    fn running(&self) -> Running {
+        let host = self
+            .profiles()
+            .iter()
+            .filter_map(|profile| profile.file_name()?.to_str()?.strip_prefix("profile-"))
+            .find_map(|pid| pid.parse().ok())
+            .expect("a profile named after its host");
+        let processes = processes();
+        let child_of = |parent: i32| {
+            let child = processes.iter().find(|process| process.parent == parent);
+            child.expect("a child process").pid
+        };
+        let guard = child_of(host);
+        let browser = child_of(guard);
+        assert!([host, guard, browser].iter().all(|pid| *pid > 1));
+        Running {
+            host,
+            guard,
+            browser,
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = Command::new(CONTROL)
+            .arg("close")
+            .arg(format!("--repo={}", self.repo.display()))
+            .output();
+    }
+}
+
+struct Process {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    command: String,
+}
+
+fn processes() -> Vec<Process> {
+    let listed = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,pgid=,command="])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let mut number = || words.next()?.parse().ok();
+            Some(Process {
+                pid: number()?,
+                parent: number()?,
+                group: number()?,
+                command: words.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+fn kill(pid: i32) {
+    // SAFETY: kill accesses no memory of this process; every pid is a child of a host this test started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+}
+
+fn has_a_process(group: i32) -> bool {
+    // SAFETY: killpg with signal 0 only asks whether the group exists.
+    unsafe { libc::killpg(group, 0) == 0 }
+}
+
+struct Running {
+    host: i32,
+    guard: i32,
+    browser: i32,
+}
+
+impl Running {
+    fn renderers(&self) -> Vec<i32> {
+        processes()
+            .into_iter()
+            .filter(|process| {
+                process.group == self.browser && process.command.contains("--type=renderer")
+            })
+            .map(|process| process.pid)
+            .collect()
+    }
+
+    fn wait_for_the_end_of_the_group(&self, limit: Duration) -> Duration {
+        let started = Instant::now();
+        while has_a_process(self.browser) {
+            assert!(
+                started.elapsed() < limit,
+                "processes of the browser are left after {limit:?}: {:?}",
+                processes()
+                    .iter()
+                    .filter(|process| process.group == self.browser)
+                    .map(|process| &process.command)
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(LOOK_AT_PROCESSES);
+        }
+        started.elapsed()
+    }
+}
+
+struct Window {
+    link: Link,
+    view: Option<SessionView>,
+    frames: Vec<(FrameMeta, Rgba)>,
+    replies: HashMap<u64, Result<Reply>>,
+}
+
+impl Window {
+    fn open(session: &Session) -> Window {
+        let mut window = Window {
+            link: Link::open(session.repo.clone(), Arc::new(|| {})),
+            view: None,
+            frames: Vec::new(),
+            replies: HashMap::new(),
+        };
+        window.until("the first view", |window| window.view.clone());
+        window
+    }
+
+    fn listen(&mut self) {
+        for event in self.link.poll() {
+            match event {
+                LinkEvent::Session(view) => {
+                    hear(&format!("{view:?}"));
+                    self.view = Some(*view);
+                }
+                LinkEvent::Frame(meta, bytes) => {
+                    self.link.frame_taken(meta.seq);
+                    let picture = decode(meta.format, &bytes).unwrap();
+                    self.frames.push((meta, picture));
+                }
+                LinkEvent::Reply { id, result } => {
+                    hear(&format!("{result:?}"));
+                    self.replies.insert(id, result);
+                }
+                LinkEvent::Lost { reason } => panic!("the connection was lost: {reason}"),
+                LinkEvent::Connected => {}
+            }
+        }
+    }
+
+    fn until<T>(&mut self, what: &str, mut look: impl FnMut(&mut Window) -> Option<T>) -> T {
+        until(LONG, what, || {
+            self.listen();
+            look(self)
+        })
+    }
+
+    fn view(&self) -> &SessionView {
+        self.view.as_ref().unwrap()
+    }
+
+    fn ask(&mut self, request: Request) -> Result<Reply> {
+        let what = format!("an answer to {request:?}");
+        let id = self.link.request(request);
+        self.until(&what, |window| window.replies.remove(&id))
+    }
+
+    fn live_picture(
+        &mut self,
+        what: &str,
+        is_it: impl Fn(&FrameMeta, &Rgba) -> bool,
+    ) -> (FrameMeta, Rgba) {
+        self.until(what, |window| {
+            let live = window.view().live;
+            let of_now = |meta: &FrameMeta| meta.frozen.is_none() && meta.live == live;
+            window
+                .frames
+                .iter()
+                .rev()
+                .find(|(meta, picture)| of_now(meta) && is_it(meta, picture))
+                .cloned()
+        })
+    }
+
+    fn freeze(&mut self) -> FrozenFrame {
+        match self.ask(Request::Freeze) {
+            Ok(Reply::Session(view)) => view.frozen.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn mark(&mut self, frame: u64, mark: MarkRequest) -> Annotation {
+        let request = Request::FeedbackAdd {
+            frame,
+            mark,
+            comment: "ここを直す".into(),
+        };
+        match self.ask(request) {
+            Ok(Reply::Annotation(annotation)) => *annotation,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn press(&mut self, live: u64, (x, y): (f64, f64)) -> [Result<Reply>; 2] {
+        let (button, count, held, mods) = (Button::Left, 1, Vec::new(), Mods::default());
+        let press = InputEvent::Press {
+            x,
+            y,
+            button,
+            count,
+            held: held.clone(),
+            mods,
+        };
+        let release = InputEvent::Release {
+            x,
+            y,
+            button,
+            count,
+            held,
+            mods,
+        };
+        [press, release].map(|event| self.ask(Request::Input { live, event }))
+    }
+}
+
+fn is_like(colour: [u8; 3], wanted: [u8; 3]) -> bool {
+    let near = |(a, b): (u8, u8)| a.abs_diff(b) <= COLOUR_TOLERANCE;
+    colour.into_iter().zip(wanted).all(near)
+}
+
+fn shows_at(picture: &Rgba, (x, y): (f64, f64), wanted: [u8; 3]) -> bool {
+    let is_inside = x < f64::from(picture.width) && y < f64::from(picture.height);
+    is_inside && is_like(colour_at(picture, x, y), wanted)
+}
+
+fn colour_at(picture: &Rgba, x: f64, y: f64) -> [u8; 3] {
+    let (x, y) = (x as usize, y as usize);
+    let at = (y * picture.width as usize + x) * 4;
+    picture.pixels[at..at + 3].try_into().unwrap()
+}
+
+fn assert_shows(picture: &Rgba, scale: f64, rect: CssRect, wanted: [u8; 3]) {
+    let inset = 2.0;
+    let (left, top) = (rect.x, rect.y);
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let middle = ((left + right) / 2.0, (top + bottom) / 2.0);
+    let places = |distance: f64| {
+        [
+            (left + distance, middle.1),
+            (right - distance, middle.1),
+            (middle.0, top + distance),
+            (middle.0, bottom - distance),
+        ]
+    };
+    let at = |(x, y): (f64, f64)| colour_at(picture, x * scale, y * scale);
+    for place in places(inset) {
+        assert!(is_like(at(place), wanted), "{place:?}: {:?}", at(place));
+    }
+    for place in places(-inset) {
+        assert!(!is_like(at(place), wanted), "outside at {place:?}");
+    }
+}
+
+fn picture_in(path: &Path) -> Rgba {
+    decode(ImageFormat::Png, &fs::read(path).unwrap()).unwrap()
+}
+
+fn centre_of(element: &Value) -> (f64, f64) {
+    let side = |name: &str| element["rect"][name].as_f64().unwrap();
+    (
+        side("x") + side("width") / 2.0,
+        side("y") + side("height") / 2.0,
+    )
+}
+
+fn error_code(said: &Said) -> &str {
+    said.json["error"]["code"].as_str().unwrap()
+}
+
+fn assert_no_content_of_the_local_file(text: &str) {
+    let content = fs::read_to_string(LOCAL_FILE).unwrap();
+    for line in content.lines().filter(|line| line.len() > 8) {
+        let escaped = json!(line).to_string();
+        let escaped = escaped.trim_matches('"');
+        assert!(!text.contains(line) && !text.contains(escaped), "{line}");
+    }
+}
+
+fn loads(world: &World) {
+    let url = world.site.url("/");
+    let opened = world.shared.open(&url);
+    assert_eq!(opened["result"]["load"]["state"], "loaded");
+    assert_eq!(opened["page"]["url"], *url);
+    let status = world.shared.status_when("the title", |status| {
+        status["page"]["title"] == "Web Preview fixture"
+    });
+    assert_eq!(status["result"]["phase"]["state"], "ready");
+    assert_eq!(status["result"]["viewport"]["width"], 390);
+}
+
+fn clicks(world: &World) {
+    let session = &world.shared;
+    let mut window = Window::open(session);
+    for (path, button, css_width) in [("/", "#save", 390.0), ("/wide.html", "#far", 1200.0)] {
+        window.frames.clear();
+        session.open(&world.site.url(path));
+        window.live_picture("a frame of the page's own width", |meta, _| {
+            (meta.css_width - css_width).abs() < 5.0
+        });
+        session.ask(&["click", "--selector", button]);
+        let found = session.ask(&["inspect", "--selector", button]);
+        let (x, y) = centre_of(&found["page"]["element"]);
+        session.ask(&["click", "--at", &format!("{x},{y}")]);
+        assert_eq!(
+            session.evaluate("window.presses"),
+            json!([[x as i64, y as i64], [x as i64, y as i64]]),
+            "{path}"
+        );
+    }
+}
+
+fn types(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.ask(&["type", "日本語", "--selector", "#name"]);
+    let typed = session.evaluate("document.getElementById('name').value");
+    assert_eq!(typed, "日本語");
+}
+
+fn reports(world: &World) {
+    let session = &world.shared;
+    let url = world.site.url("/");
+    session.open(&url);
+    let error = session.message("the fixture reports an error");
+    let line = INDEX
+        .lines()
+        .position(|line| line.contains("console.error("));
+    assert_eq!(error["level"], "error");
+    assert_eq!(error["url"], *url);
+    assert_eq!(error["line"], line.unwrap() + 1);
+    let failed = session.entry_when("network", "the failed request", |entry| {
+        entry["url"] == *world.site.url("/broken") && !entry["failure"].is_null()
+    });
+    let cause = failed["failure"].as_str().unwrap();
+    assert!(cause.contains("net::ERR_EMPTY_RESPONSE"), "{cause}");
+    assert_eq!(failed["method"], "GET");
+    let served = session.entry_when("network", "the served request", |entry| {
+        entry["url"] == *world.site.url("/items") && !entry["duration_ms"].is_null()
+    });
+    assert_eq!(served["status"], 200);
+}
+
+fn hides_secrets(world: &World) {
+    let session = &world.shared;
+    let mut window = Window::open(session);
+    session.open(&world.site.url("/"));
+    session.open(&world.site.url("/secrets"));
+    session.message("secrets are logged");
+    let cookies = world.site.hits("/items");
+    assert!(cookies.iter().any(|hit| {
+        let cookie = hit.cookie.as_deref();
+        cookie.is_some_and(|cookie| cookie.contains(COOKIE_SECRET))
+    }));
+    let hidden = |name: &str| {
+        session.message(&format!("（機密の可能性があるため非表示: {name}）"));
+    };
+    hidden("authorization");
+    hidden("cookie");
+    session.entries("network");
+    for request in [
+        Request::Console {
+            filter: Default::default(),
+        },
+        Request::Network {
+            filter: Default::default(),
+        },
+    ] {
+        window.ask(request).unwrap();
+    }
+    let said = lock(&SAID);
+    for secret in LOGGED_SECRETS.iter().chain([&COOKIE_SECRET]) {
+        assert!(!said.contains(secret), "{secret}");
+    }
+}
+
+fn screenshots(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let shot = session.ask(&["screenshot"]);
+    let size = |shot: &Value| {
+        let side = |name: &str| shot["result"][name].as_u64().unwrap();
+        (side("width"), side("height"))
+    };
+    let picture = |shot: &Value| {
+        let picture = picture_in(Path::new(shot["result"]["path"].as_str().unwrap()));
+        let sides = (u64::from(picture.width), u64::from(picture.height));
+        assert_eq!(sides, size(shot));
+        picture
+    };
+    assert_eq!(size(&shot), (780, 1688));
+    let save = CssRect {
+        x: 40.0,
+        y: 60.0,
+        width: 120.0,
+        height: 40.0,
+    };
+    assert_shows(&picture(&shot), 2.0, save, RED);
+
+    session.open(&world.site.url("/wide.html"));
+    let full = session.ask(&["screenshot", "--full-page"]);
+    assert_eq!(size(&full), (983, 8192));
+    let full = picture(&full);
+    let scale = f64::from(full.height) / 10_000.0;
+    for y in [9_810.0, 9_900.0, 9_990.0] {
+        for x in [10.0, 600.0, 1_190.0] {
+            let colour = colour_at(&full, x * scale, y * scale);
+            assert!(is_like(colour, BLUE), "{x},{y}: {colour:?}");
+        }
+    }
+    assert!(is_like(
+        colour_at(&full, 600.0 * scale, 9_790.0 * scale),
+        WHITE
+    ));
+}
+
+fn live_frames(world: &World) {
+    let session = &world.shared;
+    session.open_at(&world.site.url("/"), "desktop");
+    let mut window = Window::open(session);
+    let resized = |window: &mut Window, request: Request, (width, height): (u32, u32)| {
+        window.frames.clear();
+        match window.ask(request) {
+            Ok(Reply::Session(view)) => {
+                assert_eq!((view.viewport.width, view.viewport.height), (width, height));
+            }
+            other => panic!("{other:?}"),
+        }
+        let what = format!("a live frame of {width}×{height}");
+        window.live_picture(&what, |_, picture| {
+            (picture.width, picture.height) == (width, height)
+        });
+    };
+    let viewport = Viewport::MOBILE;
+    resized(&mut window, Request::SetViewport { viewport }, (390, 844));
+    let both = Request::Resize {
+        width: Some(600),
+        height: Some(700),
+    };
+    resized(&mut window, both, (600, 700));
+    let one = Request::Resize {
+        width: None,
+        height: Some(500),
+    };
+    resized(&mut window, one, (600, 500));
+}
+
+fn picks(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let is_ready = |entries: Vec<Value>| {
+        let ready = |entry: &Value| entry["text"] == "the inner frame is ready";
+        let opened = |entry: &Value| entry["text"] == "the fixture reports an error";
+        entries.iter().rposition(ready) > entries.iter().rposition(opened)
+    };
+    until(LONG, "the inner frame", || {
+        is_ready(session.entries("console")).then_some(())
+    });
+    let mut window = Window::open(session);
+    let frame = window.freeze();
+    let picture = picture_in(&frame.path);
+    assert_eq!((picture.width, picture.height), (780, 1688));
+    let scale = f64::from(picture.width) / frame.css_width;
+    let save = CssRect {
+        x: 40.0,
+        y: 60.0,
+        width: 120.0,
+        height: 40.0,
+    };
+    let inside = CssRect {
+        x: 75.0,
+        y: 255.0,
+        width: 90.0,
+        height: 70.0,
+    };
+    for (selector, rect, colour) in [("#save", save, RED), ("#other >>> #inside", inside, BLUE)] {
+        let point = Target::Point {
+            x: rect.x + rect.width / 3.0,
+            y: rect.y + rect.height / 3.0,
+        };
+        let annotation = window.mark(frame.id, MarkRequest::Element(point));
+        let Mark::Element(element) = annotation.mark else {
+            panic!("a region");
+        };
+        assert_eq!(element.selector, selector);
+        let sides = |rect: CssRect| [rect.x, rect.y, rect.width, rect.height];
+        for (found, wanted) in sides(element.rect).into_iter().zip(sides(rect)) {
+            assert!(
+                (found - wanted).abs() < 0.5,
+                "{selector}: {:?}",
+                element.rect
+            );
+        }
+        assert_shows(&picture, scale, element.rect, colour);
+    }
+    let listed = session.ask(&["feedback", "list", "--prompt"]);
+    let prompt = listed["page"]["prompt"].as_str().unwrap();
+    for part in ["#save", "#other >>> #inside", "ここを直す"] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    let shown = listed["result"]["prompt"]["screenshots"][0]
+        .as_str()
+        .unwrap();
+    assert!(prompt.contains(shown) && Path::new(shown).is_absolute());
+    let annotated = picture_in(Path::new(shown));
+    assert_eq!((annotated.width, annotated.height), (780, 1688));
+    assert_ne!(annotated, picture);
+    window.ask(Request::FeedbackClear).unwrap();
+    window.ask(Request::Unfreeze).unwrap();
+}
+
+fn refuses_files(world: &World) {
+    let session = Session::in_a_worktree();
+    let local = format!("file://{LOCAL_FILE}");
+    let refused = session.run(&["open", &local]);
+    assert_eq!(
+        (refused.code, error_code(&refused)),
+        (1, "navigation_refused")
+    );
+
+    let page = session.repo.join("page.html");
+    let body = format!("<a id=leave href='{local}'>leave</a><iframe src='{local}'></iframe>");
+    fs::write(&page, document("From the worktree", &body)).unwrap();
+    let url = file_url(&page);
+    let is_stopped = |entry: &Value| entry["url"] == *local && !entry["failure"].is_null();
+    session.open(&url);
+    session.status_when("the title of the file", |status| {
+        status["page"]["title"] == "From the worktree"
+    });
+    session.message(&format!("ファイルの読み込みを止めました: {local}"));
+    session.entry_when("network", "the stopped frame", is_stopped);
+    session.ask(&["click", "--selector", "#leave"]);
+    let left = session.status_when("the refusal of the link", |status| {
+        status["result"]["load"]["state"] == "failed"
+    });
+    let reason = left["page"]["load_reason"].as_str().unwrap();
+    assert!(reason.contains("ワークツリー"), "{reason}");
+    let shown = session.evaluate("document.documentElement.innerText");
+    assert_no_content_of_the_local_file(shown.as_str().unwrap());
+
+    session.open(&world.site.url("/files"));
+    session.ask(&["click", "--selector", "#leave"]);
+    let shown = session.evaluate("location.pathname + document.documentElement.innerText");
+    assert!(shown.as_str().unwrap().starts_with("/files"), "{shown}");
+    let in_the_frame = session.run(&["inspect", "--at", "50,60"]);
+    assert_eq!(in_the_frame.code, 0, "{in_the_frame:?}");
+    assert_no_content_of_the_local_file(&lock(&SAID));
+}
+
+fn needs_a_worktree(_: &World) {
+    let bare = Session::without_a_worktree();
+    let with_an_empty_entry = Session::without_a_worktree();
+    fs::create_dir(with_an_empty_entry.repo.join(".git")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let root = Session::of_the_root();
+    for (session, directory) in [
+        (&bare, bare.repo.as_path()),
+        (&with_an_empty_entry, &with_an_empty_entry.repo),
+        (&root, elsewhere.path()),
+    ] {
+        let page = directory.join("page.html");
+        fs::write(&page, document("A file", "")).unwrap();
+        let refused = session.run(&["open", &file_url(&page)]);
+        assert_eq!(
+            (refused.code, error_code(&refused)),
+            (1, "navigation_refused"),
+            "{}",
+            session.repo.display()
+        );
+        assert_eq!(session.status()["page"]["url"], "");
+    }
+}
+
+fn page_made_content(world: &World) {
+    let bare = Session::without_a_worktree();
+    for session in [&world.shared, &bare] {
+        session.open(&world.site.url("/inline.html"));
+        let kinds = [
+            "data image",
+            "blob image",
+            "data style sheet",
+            "blob worker",
+            "data frame",
+            "blob frame",
+            "srcdoc frame",
+            "sandboxed frame",
+        ];
+        for kind in kinds {
+            until(LONG, kind, || {
+                (session.evaluate("window.works")[kind] == true).then_some(())
+            });
+        }
+        session.ask(&["click", "--selector", "#leave"]);
+        let left = session.status_when("the reason", |status| {
+            status["result"]["load"]["state"] == "failed"
+        });
+        let reason = left["page"]["load_reason"].as_str().unwrap();
+        assert!(reason.contains("（blob:）"), "{reason}");
+        until(LONG, "about:blank", || {
+            (session.evaluate("location.href") == "about:blank").then_some(())
+        });
+        assert_eq!(session.status()["page"]["load_reason"], *reason);
+    }
+}
+
+fn nested_sites(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/outer"));
+    let entry = session.message("from the innermost frame");
+    let url = format!("http://nested.localhost:{}/innermost", world.site.port);
+    assert_eq!(entry["url"], *url);
+}
+
+fn popup(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/opener"));
+    let mut window = Window::open(session);
+    window.live_picture("the page", |_, _| true);
+    session.ask(&["click", "--selector", "#open"]);
+    let popup = world.site.url("/popup");
+    session.message(&format!("ポップアップを閉じました: {popup}"));
+    until(LONG, "the page in its own size", || {
+        thread::sleep(Duration::from_millis(300));
+        window.listen();
+        let (_, picture) = window.frames.last()?;
+        ((picture.width, picture.height) == (390, 844)).then_some(())
+    });
+    session.evaluate("document.body.style.background = 'rgb(20, 90, 200)'");
+    window.live_picture("a frame after the popup", |_, picture| {
+        shows_at(picture, (200.0, 400.0), BLUE)
+    });
+    assert_eq!(session.evaluate("location.pathname"), "/opener");
+}
+
+fn animation(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/animation"));
+    let mut window = Window::open(session);
+    window.live_picture("the page", |_, picture| {
+        shows_at(picture, (25.0, 25.0), RED)
+    });
+    window.frames.clear();
+    session.evaluate("start()");
+    let is_over = |picture: &Rgba| {
+        shows_at(picture, (200.0, 400.0), GREEN) && shows_at(picture, (265.0, 25.0), RED)
+    };
+    window.live_picture("the final state", |_, picture| is_over(picture));
+    let on_the_way = window
+        .frames
+        .iter()
+        .filter(|(_, picture)| !is_over(picture));
+    let on_the_way: Vec<_> = on_the_way.map(|(_, picture)| picture).collect();
+    let is_white = |picture: &&Rgba| shows_at(picture, (200.0, 400.0), WHITE);
+    assert!(on_the_way.iter().all(is_white));
+    println!("e2e:   {} frames before the final one", on_the_way.len());
+    assert!(window.frames.len() >= 3);
+}
+
+fn clicks_and_lookups(world: &World) {
+    const ROUNDS: usize = 40;
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let target = || Target::Selector("#save".into());
+    let requests = [
+        Request::Click {
+            target: target(),
+            button: Button::Left,
+            count: 1,
+        },
+        Request::Inspect { target: target() },
+    ];
+    let at_once = Barrier::new(requests.len());
+    thread::scope(|scope| {
+        for request in &requests {
+            let (at_once, mut client) = (&at_once, session.client());
+            scope.spawn(move || {
+                let answers: Vec<_> = (0..ROUNDS)
+                    .map(|_| {
+                        at_once.wait();
+                        client.request(request, LONG).map(|answer| answer.reply)
+                    })
+                    .collect();
+                assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+            });
+        }
+    });
+    assert_eq!(session.evaluate("window.presses.length"), ROUNDS);
+}
+
+fn unfreezes_for_another(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let (mut first, mut second) = (Window::open(session), Window::open(session));
+    second.live_picture("a live picture", |_, _| true);
+    let frame = first.freeze();
+    let is_shown = |view: &SessionView| view.frozen.as_ref().map(|shown| shown.id);
+    second.until("the freeze of the other window", |window| {
+        (is_shown(window.view()) == Some(frame.id)).then_some(())
+    });
+    drop(first);
+    thread::sleep(Duration::from_millis(300));
+    second.listen();
+    assert_eq!(is_shown(second.view()), Some(frame.id));
+    second.frames.clear();
+    let target = second.view().target;
+    assert_eq!(second.ask(Request::Unfreeze.at(target)), Ok(Reply::Done));
+    second.until("the end of the freeze", |window| {
+        window.view().frozen.is_none().then_some(())
+    });
+    second.live_picture("a live picture after the freeze", |_, _| true);
+}
+
+fn crashes(world: &World) {
+    let session = Session::in_a_worktree();
+    let reason_after = |what: &str| {
+        let crashed = session.status_when(what, |status| {
+            status["result"]["phase"]["state"] == "crashed"
+        });
+        crashed["page"]["crash_reason"].as_str().unwrap().to_owned()
+    };
+    session.open(&world.site.url("/"));
+    let renderers = session.running().renderers();
+    assert!(!renderers.is_empty());
+    renderers.into_iter().for_each(kill);
+    assert_eq!(
+        reason_after("the crash of the page"),
+        "ページがクラッシュしました"
+    );
+    session.open(&world.site.url("/"));
+    kill(session.running().browser);
+    let reason = reason_after("the end of the browser");
+    assert!(reason.starts_with("ブラウザが終了しました"), "{reason}");
+    assert!(reason.contains("シグナル 9"), "{reason}");
+}
+
+fn late_press(world: &World) {
+    const PLACE: (f64, f64) = (150.0, 250.0);
+    let session = &world.shared;
+    session.open(&world.site.url("/old"));
+    let mut window = Window::open(session);
+    let is_the_old_page = |picture: &Rgba| shows_at(picture, PLACE, RED);
+    window.live_picture("the old page", |_, picture| is_the_old_page(picture));
+    let pressed = |path: &str| world.site.hits(path).len();
+    let old = window.view().live;
+    assert_eq!(window.press(old, PLACE), [Ok(Reply::Done), Ok(Reply::Done)]);
+    until(LONG, "the press on the old page", || {
+        (pressed("/pressed-old") == 1).then_some(())
+    });
+
+    session.ask(&["click", "--selector", "#go"]);
+    window.until("the commit of the next page", |window| {
+        (window.view().live > old).then_some(())
+    });
+    for refused in window.press(old, PLACE) {
+        assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict);
+    }
+    assert!(window.frames.iter().all(|(meta, _)| meta.live == old));
+    let (meta, _) = window.live_picture("the new page", |_, picture| !is_the_old_page(picture));
+    assert_eq!((pressed("/pressed-old"), pressed("/pressed-new")), (1, 0));
+    assert_eq!(
+        window.press(meta.live, PLACE),
+        [Ok(Reply::Done), Ok(Reply::Done)]
+    );
+    until(LONG, "the press on the new page", || {
+        (pressed("/pressed-new") == 1).then_some(())
+    });
+    assert_eq!(pressed("/pressed-old"), 1);
+}
+
+fn aimed_at_a_replaced_page(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/one"));
+    let mut window = Window::open(session);
+    let seen = window.view().target;
+    session.open(&world.site.url("/two"));
+    let reload = || Request::History {
+        step: HistoryStep::Reload,
+    };
+    let refused = window.ask(reload().at(seen)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(world.site.hits("/two").len(), 1);
+    let now = window.until("the second page", |window| {
+        let view = window.view();
+        (view.url.ends_with("/two") && view.load == Load::Loaded).then_some(view.target)
+    });
+    window.ask(reload().at(now)).unwrap();
+    until(LONG, "the reload", || {
+        (world.site.hits("/two").len() == 2).then_some(())
+    });
+}
+
+fn opened_twice(world: &World) {
+    let session = &world.shared;
+    let url = world.site.url("/slow");
+    let open = || Request::Open {
+        url: url.clone(),
+        viewport: None,
+    };
+    for between in [0, 50, 150, 280, 450] {
+        session.open(&world.site.url("/"));
+        let (mut first, mut second) = (session.client(), session.client());
+        let answers = thread::scope(|scope| {
+            let first = scope.spawn(|| first.request(&open(), LONG).map(|answer| answer.reply));
+            thread::sleep(Duration::from_millis(between));
+            let second = second.request(&open(), LONG).map(|answer| answer.reply);
+            [first.join().unwrap(), second]
+        });
+        let shown = session.status_when("the end of the load", |status| {
+            status["page"]["title"] == "Slow" || status["result"]["load"]["state"] == "failed"
+        });
+        let state = &shown["result"]["load"]["state"];
+        assert!(state != "failed", "{between} ms: {shown} {answers:?}");
+        session.status_when("the loaded page", |status| {
+            status["result"]["load"]["state"] == "loaded"
+        });
+        let [first, second] = answers;
+        let is_replaced = |error: Error| error == replaced_by_another_open();
+        assert!(first.err().is_none_or(is_replaced), "{between} ms");
+        assert!(second.is_ok(), "{between} ms: {second:?}");
+    }
+}
+
+fn ids_rise(world: &World) {
+    let session = Session::in_a_worktree();
+    let region = |number: u8| {
+        MarkRequest::Region(CssRect {
+            x: 10.0 * f64::from(number),
+            y: 10.0,
+            width: 50.0,
+            height: 50.0,
+        })
+    };
+    let mut given = Vec::new();
+    session.open(&world.site.url("/"));
+    let mut window = Window::open(&session);
+    let frame = window.freeze().id;
+    given.push(frame);
+    for number in 1..=3 {
+        given.push(window.mark(frame, region(number)).id);
+    }
+    session.ask(&["close"]);
+    drop(window);
+
+    let record = session.state().join("last-id");
+    let last: u64 = fs::read_to_string(&record).unwrap().parse().unwrap();
+    assert_eq!(given.iter().max(), Some(&last));
+    let raised = last + DAY_IN_MS;
+    fs::write(&record, raised.to_string()).unwrap();
+    given.push(raised);
+
+    session.open(&world.site.url("/"));
+    let mut window = Window::open(&session);
+    let frame = window.freeze().id;
+    let mark = window.mark(frame, region(1)).id;
+    for earlier in given {
+        assert!(
+            frame > earlier && mark > earlier,
+            "{frame} {mark} {earlier}"
+        );
+    }
+    assert_ne!(frame, mark);
+}
+
+fn assert_no_profile_within(session: &Session, limit: Duration) {
+    until(limit, "the profile is gone", || {
+        session.profiles().is_empty().then_some(())
+    });
+}
+
+fn opened(world: &World) -> (Session, Running) {
+    let session = Session::in_a_worktree();
+    session.open(&world.site.url("/"));
+    let running = session.running();
+    assert!(has_a_process(running.browser));
+    (session, running)
+}
+
+fn ends_by_close(world: &World) {
+    let (session, running) = opened(world);
+    session.ask(&["close"]);
+    running.wait_for_the_end_of_the_group(GONE_LIMIT);
+    assert_no_profile_within(&session, GONE_LIMIT);
+    assert_eq!(session.status()["result"]["running"], false);
+}
+
+fn ends_without_host(world: &World) {
+    let (session, running) = opened(world);
+    kill(running.host);
+    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT);
+    assert_no_profile_within(&session, GONE_LIMIT.saturating_sub(took));
+}
+
+fn ends_without_guard(world: &World) {
+    let (session, running) = opened(world);
+    kill(running.guard);
+    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT);
+    assert_no_profile_within(&session, GONE_LIMIT.saturating_sub(took));
+}
+
+fn ends_without_both(world: &World) {
+    let (session, running) = opened(world);
+    let abandoned = session.profiles();
+    kill(running.guard);
+    kill(running.host);
+    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT_WITHOUT_HOST_AND_GUARD);
+    println!(
+        "e2e:   the browser was gone after {:.1} s",
+        took.as_secs_f64()
+    );
+    session.open(&world.site.url("/"));
+    assert!(abandoned.iter().all(|profile| !profile.exists()));
+    session.ask(&["close"]);
+    assert_no_profile_within(&session, GONE_LIMIT);
+}

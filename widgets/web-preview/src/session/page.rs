@@ -1999,8 +1999,12 @@ impl Page {
         request: u64,
         answer: Result<Value>,
     ) {
+        let is_download = |answer: &Value| answer["isDownload"] == true;
         let (loader, is_given_up) = match &answer {
-            Ok(answer) => (answer["loaderId"].as_str(), answer["errorText"] == ABORTED),
+            Ok(answer) => (
+                answer["loaderId"].as_str(),
+                is_download(answer) || answer["errorText"] == ABORTED,
+            ),
             Err(_) => (None, false),
         };
         let arrival = self.navigation.on_answer(request, loader, is_given_up);
@@ -2014,11 +2018,11 @@ impl Page {
             }
         };
         let failed = match answer {
+            Ok(answer) if is_download(&answer) => {
+                Some("ダウンロードは許可していないため、開けませんでした".to_owned())
+            }
             Ok(answer) => match text_of(&answer, "errorText") {
                 "" => self.navigation.has_failed().then(|| OVERTAKEN.to_owned()),
-                _ if answer["isDownload"] == true => {
-                    Some("ダウンロードは許可していないため、開けませんでした".to_owned())
-                }
                 text => Some(explained(text)),
             },
             Err(error) => Some(error.message),
@@ -6021,16 +6025,32 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     }
 
     #[test]
-    fn an_open_that_the_browser_has_given_up_leaves_nothing_to_remember() {
-        let mut bench = Bench::new();
-        for number in 0..=MAX_LOADERS {
-            drop(bench.open(FIRST));
-            let given_up = json!({"loaderId": format!("old {number}"), "errorText": ABORTED});
-            bench.answered(given_up);
+    fn a_download_is_a_failed_open_whether_or_not_the_browser_names_an_error() {
+        for error in ["", ABORTED] {
+            let mut bench = Bench::new();
+            let opened = bench.open(FIRST);
+            let refused = json!({"loaderId": "1", "isDownload": true, "errorText": error});
+            bench.answered(refused);
+            let refused = opened.try_recv().unwrap().unwrap_err();
+            assert_eq!(refused.code, ErrorCode::LoadFailed, "{error}");
+            assert!(refused.message.contains("ダウンロード"), "{refused:?}");
+            let reason = refused.message;
+            assert_eq!(bench.shows(), (FIRST, &Load::Failed { reason }), "{error}");
         }
-        let newest = bench.open(SECOND);
-        bench.answered(json!({"loaderId": loader_of(SECOND)}));
-        assert!(newest.try_recv().unwrap().is_ok());
+    }
+
+    #[test]
+    fn an_open_that_the_browser_has_given_up_leaves_nothing_to_remember() {
+        for (name, value) in [("errorText", json!(ABORTED)), ("isDownload", json!(true))] {
+            let mut bench = Bench::new();
+            for number in 0..=MAX_LOADERS {
+                drop(bench.open(FIRST));
+                bench.answered(json!({"loaderId": format!("old {number}"), name: value}));
+            }
+            let newest = bench.open(SECOND);
+            bench.answered(json!({"loaderId": loader_of(SECOND)}));
+            assert!(newest.try_recv().unwrap().is_ok(), "{name}");
+        }
     }
 
     #[test]

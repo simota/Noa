@@ -10,7 +10,7 @@ use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
-use super::panel::{Action, Aim, Asked, Mode, Panel, UiState};
+use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
 use super::preview::take_the_input_that_waits;
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
@@ -76,20 +76,21 @@ impl Offer {
         }
     }
 
-    fn action(self) -> Action {
+    fn action(self, target: u64) -> Action {
         match self {
             Offer::Annotate => Action::SetMode(Mode::Annotate),
             Offer::EndAnnotating => Action::SetMode(Mode::Browse),
-            Offer::Resume => Action::Request(Request::Unfreeze),
+            Offer::Resume => Action::Request(Request::Unfreeze.at(target)),
         }
     }
 }
 
 pub(super) fn reopen(view: &SessionView) -> Option<Request> {
-    (!view.url.is_empty()).then(|| Request::Open {
+    let open = || Request::Open {
         url: view.url.clone(),
         viewport: None,
-    })
+    };
+    (!view.url.is_empty()).then(|| open().at(view.target))
 }
 
 fn reload(state: &UiState) -> Option<Request> {
@@ -98,9 +99,10 @@ fn reload(state: &UiState) -> Option<Request> {
         (Phase::Crashed { .. }, _) => reopen(view),
         (Phase::Ready, _) if !is_live(state) => None,
         (Phase::Ready, Load::Failed { .. }) => reopen(view),
-        (Phase::Ready, Load::Loaded | Load::Loading) => Some(Request::History {
-            step: HistoryStep::Reload,
-        }),
+        (Phase::Ready, Load::Loaded | Load::Loading) => {
+            let step = HistoryStep::Reload;
+            Some(Request::History { step }.at(view.target))
+        }
         _ => None,
     }
 }
@@ -211,10 +213,44 @@ pub(crate) struct Toolbar {
     session: Option<Viewport>,
     shown_url: String,
     edited: bool,
-    offer_in_a_stretch: Aim<(Offer, Option<u64>)>,
+    annotating: Offered<(Offer, u64)>,
+    awaits_its_picture_in: Option<u64>,
+    reload_button: Offered<Action>,
+    reload_key: Offered<Action>,
+    address_on_show: Offered<Action>,
 }
 
 impl Toolbar {
+    fn requests_offered(&mut self) -> [&mut Offered<Action>; 3] {
+        [
+            &mut self.reload_button,
+            &mut self.reload_key,
+            &mut self.address_on_show,
+        ]
+    }
+
+    fn follow_the_offers(&mut self, state: &UiState) {
+        let view = state.view.as_ref();
+        let stop_or_reload = step(state, HistoryStep::Stop).or_else(|| reload(state));
+        let offers = [stop_or_reload, reload(state), view.and_then(reopen)];
+        for (offered, request) in self.requests_offered().into_iter().zip(offers) {
+            offered.follow(request.map(Action::Request));
+        }
+
+        let annotating = Offer::of(state).zip(view.map(|view| view.target));
+        let annotated_stretch = view
+            .filter(|_| state.mode == Mode::Annotate)
+            .map(|view| view.live);
+        let has_its_picture = is_frozen(state);
+        let awaited = self.awaits_its_picture_in.take();
+        if has_its_picture && awaited.is_some() && awaited == annotated_stretch {
+            self.annotating.go_on_as(annotating);
+        } else {
+            self.annotating.follow(annotating);
+        }
+        self.awaits_its_picture_in = annotated_stretch.filter(|_| !has_its_picture);
+    }
+
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
         if self.shown_url == url {
             return;
@@ -306,7 +342,11 @@ impl Toolbar {
         if state.mode == Mode::Annotate || frozen {
             return vec![Action::Notice(FROZEN.into())];
         }
+        let is_the_one_on_show = !self.edited && address == self.shown_url;
         self.edited = false;
+        if is_the_one_on_show {
+            return self.address_on_show.taken().cloned().into_iter().collect();
+        }
         vec![Action::Request(Request::Open {
             url: address.to_owned(),
             viewport: None,
@@ -353,12 +393,12 @@ impl Toolbar {
                 self.edit_address(tree);
                 return Vec::new();
             }
-            let request = if source == self.reload {
-                reload(state).map(Action::Request)
+            let action = if source == self.reload {
+                self.reload_key.taken().cloned()
             } else {
                 self.press(source, state)
             };
-            return request.into_iter().collect();
+            return action.into_iter().collect();
         }
         if is_a_click {
             return self.press(source, state).into_iter().collect();
@@ -368,17 +408,16 @@ impl Toolbar {
 
     fn press(&self, source: WidgetId, state: &UiState) -> Option<Action> {
         if source == self.annotate {
-            return self
-                .offer_in_a_stretch
-                .hit()
-                .map(|(offer, _)| offer.action());
+            let taken = self.annotating.taken();
+            return taken.map(|(offer, target)| offer.action(*target));
+        }
+        if source == self.reload {
+            return self.reload_button.taken().cloned();
         }
         let request = if source == self.back {
             step(state, HistoryStep::Back)
         } else if source == self.forward {
             step(state, HistoryStep::Forward)
-        } else if source == self.reload {
-            step(state, HistoryStep::Stop).or_else(|| reload(state))
         } else {
             None
         };
@@ -500,7 +539,11 @@ impl Panel for Toolbar {
             session: None,
             shown_url: String::new(),
             edited: false,
-            offer_in_a_stretch: Aim::new(),
+            annotating: Offered::new(),
+            awaits_its_picture_in: None,
+            reload_button: Offered::new(),
+            reload_key: Offered::new(),
+            address_on_show: Offered::new(),
         }
     }
 
@@ -510,9 +553,7 @@ impl Panel for Toolbar {
             button.set_label(cx, if loading { STOP } else { RELOAD });
         });
         let offer = Offer::of(state);
-        let live = state.view.as_ref().map(|view| view.live);
-        self.offer_in_a_stretch
-            .follow(offer.map(|offer| (offer, live)));
+        self.follow_the_offers(state);
         for (button, enabled) in [
             (self.back, step(state, HistoryStep::Back).is_some()),
             (self.forward, step(state, HistoryStep::Forward).is_some()),
@@ -534,11 +575,17 @@ impl Panel for Toolbar {
     }
 
     fn placed(&mut self, _tree: &UiTree) {
-        self.offer_in_a_stretch.is_drawn();
+        self.annotating.is_drawn();
+        for offered in self.requests_offered() {
+            offered.is_drawn();
+        }
     }
 
     fn before_input(&mut self, event: &Event, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
-        self.offer_in_a_stretch.hear(event);
+        self.annotating.hear(event);
+        for offered in self.requests_offered() {
+            offered.hear(event);
+        }
         let focused = tree.focused();
         let is_focused = |side: &&mut Side| Some(side.field) == focused;
         let Some(side) = self.both_sides().into_iter().find(is_focused) else {
@@ -1033,6 +1080,14 @@ mod tests {
         })]
     }
 
+    fn aimed(actions: Vec<Action>) -> Vec<Action> {
+        let aim = |action| match action {
+            Action::Request(request) => Action::Request(request.at(1)),
+            other => other,
+        };
+        actions.into_iter().map(aim).collect()
+    }
+
     fn size(width: u32, height: u32) -> Viewport {
         Viewport::custom(width, height).unwrap()
     }
@@ -1063,7 +1118,7 @@ mod tests {
         );
         assert_eq!(bench.click(back), history(HistoryStep::Back));
         assert_eq!(bench.click(forward), history(HistoryStep::Forward));
-        assert_eq!(bench.click(reload), history(HistoryStep::Reload));
+        assert_eq!(bench.click(reload), aimed(history(HistoryStep::Reload)));
         bench.change(|view| view.can_go_back = false);
         assert_eq!(bench.click(back), []);
         assert_eq!(bench.chord('['), []);
@@ -1089,13 +1144,13 @@ mod tests {
                 reason: "net::ERR".into(),
             }
         });
-        assert_eq!(bench.click(reload), open("http://localhost:3000/"));
+        assert_eq!(bench.click(reload), aimed(open("http://localhost:3000/")));
         bench.change(|view| {
             view.phase = Phase::Crashed {
                 reason: "crash".into(),
             }
         });
-        assert_eq!(bench.click(reload), open("http://localhost:3000/"));
+        assert_eq!(bench.click(reload), aimed(open("http://localhost:3000/")));
         bench.change(|view| view.url.clear());
         assert_eq!(bench.click(reload), []);
     }
@@ -1103,7 +1158,7 @@ mod tests {
     #[test]
     fn the_shortcuts_reach_the_address_and_the_history() {
         let mut bench = Bench::new();
-        assert_eq!(bench.chord('r'), history(HistoryStep::Reload));
+        assert_eq!(bench.chord('r'), aimed(history(HistoryStep::Reload)));
         assert_eq!(bench.chord('['), history(HistoryStep::Back));
         assert_eq!(bench.chord(']'), history(HistoryStep::Forward));
         assert_eq!(bench.chord('l'), []);
@@ -1792,11 +1847,15 @@ mod tests {
     }
 
     fn hear_of_a_freeze(view: &mut SessionView) {
-        view.frozen = Some(frozen());
+        (view.frozen, view.target) = (Some(frozen()), view.target + 1);
     }
 
     fn hear_that_it_goes_on(view: &mut SessionView) {
-        (view.frozen, view.live) = (None, view.live + 1);
+        (view.frozen, view.live, view.target) = (None, view.live + 1, view.target + 1);
+    }
+
+    fn resume(bench: &mut Bench) -> Action {
+        Action::Request(Request::Unfreeze.at(bench.view().target))
     }
 
     #[test]
@@ -1814,7 +1873,7 @@ mod tests {
             assert_eq!(label(&bench), "再開");
             assert!(bench.tree.is_enabled(button));
             assert!(!bench.tree.get::<Button>(button).unwrap().is_selected());
-            let resumed = [Action::Request(Request::Unfreeze)];
+            let resumed = [resume(&mut bench)];
             assert_eq!(bench.click(button), resumed);
             bench.change(|view| {
                 hear_that_it_goes_on(view);
@@ -1824,6 +1883,7 @@ mod tests {
             assert_eq!(bench.click(button), [Action::SetMode(Mode::Annotate)]);
 
             bench.change(hear_of_a_freeze);
+            let resumed = [resume(&mut bench)];
             let click = accesskit::Action::Click;
             assert_eq!(bench.act_by_technology(click, access_id(button)), resumed);
             bench.tree.set_focus(Some(button));
@@ -1878,7 +1938,7 @@ mod tests {
                 let expected = if begins_frozen {
                     Action::SetMode(Mode::Annotate)
                 } else {
-                    Action::Request(Request::Unfreeze)
+                    resume(&mut bench)
                 };
                 assert_eq!(bench.click_at(pos), [expected]);
             }
@@ -1923,6 +1983,7 @@ mod tests {
 
     fn hear_of_another_freeze(view: &mut SessionView) {
         hear_that_it_goes_on(view);
+        hear_of_a_freeze(view);
         let id = frozen().id + 1;
         view.frozen = Some(FrozenFrame { id, ..frozen() });
     }
@@ -1973,7 +2034,11 @@ mod tests {
                 }
                 let released = bench.send(Event::PointerUp { pos, button });
                 assert_eq!(released, [], "{expected:?}, {is_drawn_in_between}");
-                assert_eq!(bench.click_at(pos), [expected.clone()]);
+                let expected = match expected.asked() {
+                    Some(_) => resume(&mut bench),
+                    None => expected.clone(),
+                };
+                assert_eq!(bench.click_at(pos), [expected]);
             }
         }
     }
@@ -1994,7 +2059,7 @@ mod tests {
                 Mode::Browse,
                 hear_of_a_freeze,
                 new_title,
-                Action::Request(Request::Unfreeze),
+                Action::Request(Request::Unfreeze.at(2)),
             ),
             (Mode::Annotate, hear_of_a_freeze, new_title, ended.clone()),
             (Mode::Annotate, |_| {}, hear_of_a_freeze, ended),
@@ -2025,7 +2090,7 @@ mod tests {
         });
         bench.change(hear_of_a_freeze);
         bench.tree.set_focus(Some(button));
-        let resumed = [Action::Request(Request::Unfreeze)];
+        let resumed = [resume(&mut bench)];
         assert_eq!(bench.press(Key::Space), resumed);
         let released = Event::PointerUp {
             pos,

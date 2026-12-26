@@ -203,33 +203,37 @@ impl Pending {
     }
 
     fn supersede(&mut self, action: &Action) {
-        if *action == Action::Request(Request::FeedbackPrompt) {
+        let asked = action.asked();
+        if asked == Some(&Request::FeedbackPrompt) {
             self.has_an_outdated_prompt_behind_changes = false;
         }
+        let chooses_another_mark = matches!(action, Action::Select(_))
+            || matches!(
+                asked,
+                Some(
+                    Request::FeedbackAdd { .. }
+                        | Request::FeedbackEdit { .. }
+                        | Request::FeedbackClear
+                )
+            );
         self.replies.retain(|_, waiting| {
-            match (waiting, action) {
-                (Waiting::Freeze | Waiting::FreezeStatus, Action::SetMode(_))
-                | (Waiting::Prompt { .. }, Action::Request(Request::FeedbackPrompt))
-                | (Waiting::Element { .. }, Action::Request(Request::Inspect { .. })) => {
-                    return false;
+            match (waiting, asked) {
+                (Waiting::Freeze | Waiting::FreezeStatus, _) => {
+                    return !matches!(action, Action::SetMode(_));
                 }
+                (Waiting::Prompt { .. }, Some(Request::FeedbackPrompt))
+                | (Waiting::Element { .. }, Some(Request::Inspect { .. })) => return false,
                 (
                     Waiting::Annotation {
                         editing: Some(target),
                         select,
                         ..
                     },
-                    Action::Request(Request::FeedbackDelete { id }),
+                    Some(Request::FeedbackDelete { id }),
                 ) if *target == *id => *select = false,
-                (
-                    Waiting::Annotation { select, .. },
-                    Action::Select(_)
-                    | Action::Request(
-                        Request::FeedbackAdd { .. }
-                        | Request::FeedbackEdit { .. }
-                        | Request::FeedbackClear,
-                    ),
-                ) => *select = false,
+                (Waiting::Annotation { select, .. }, _) if chooses_another_mark => {
+                    *select = false;
+                }
                 _ => {}
             }
             true
@@ -925,7 +929,7 @@ impl WebPreview {
         match action {
             Action::Request(request) => {
                 let newest_before = self.pending.newest_feedback(&self.state);
-                let waiting = match request {
+                let waiting = match request.inside() {
                     Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt {
                         newest_before,
@@ -940,7 +944,7 @@ impl WebPreview {
                     },
                     Request::FeedbackEdit { id, .. } => Waiting::Annotation {
                         after: newest_before,
-                        editing: Some(id),
+                        editing: Some(*id),
                         select: true,
                     },
                     Request::FeedbackDelete { .. } => Waiting::Deletion,
@@ -1058,10 +1062,15 @@ impl WebPreview {
                 self.show_tab(FEEDBACK_TAB);
                 self.ask(Request::Freeze, Waiting::Freeze);
             }
-            Mode::Browse => {
-                let is_deliberate = true;
-                self.ask(Request::Unfreeze, Waiting::Other { is_deliberate });
-            }
+            Mode::Browse => self.end_annotating(),
+        }
+    }
+
+    fn end_annotating(&mut self) {
+        if let Some(view) = &self.state.view {
+            let ended = Request::Unfreeze.at(view.target);
+            let is_deliberate = true;
+            self.ask(ended, Waiting::Other { is_deliberate });
         }
     }
 }
@@ -2046,7 +2055,8 @@ mod tests {
         window.receive([version(1, false), version(2, true)]);
         assert_eq!(window.state().mode, Mode::Annotate);
         window.screen.perform(Action::SetMode(Mode::Browse));
-        assert_eq!(window.requests()[1..], [Request::Status, Request::Unfreeze]);
+        let ended = Request::Unfreeze.at(1);
+        assert_eq!(window.requests()[1..], [Request::Status, ended]);
     }
 
     #[test]
@@ -2128,7 +2138,7 @@ mod tests {
                     window.receive([version(2, true)]);
                     window.screen.perform(Action::SetMode(Mode::Browse));
                     window.screen.perform(Action::SetMode(Mode::Annotate));
-                    window.answer(&Request::Unfreeze, Ok(Reply::Done));
+                    window.answer(&Request::Unfreeze.at(1), Ok(Reply::Done));
                     revision = 3;
                 }
                 window.receive([version(revision, false)]);
@@ -2175,7 +2185,7 @@ mod tests {
         window.answer(&Request::Status, status(4, true));
         window.receive([version(4, true)]);
         assert_eq!(window.state().mode, Mode::Browse);
-        assert_eq!(window.requests().last(), Some(&Request::Unfreeze));
+        assert_eq!(window.requests().last(), Some(&Request::Unfreeze.at(1)));
     }
 
     #[test]
@@ -3501,6 +3511,47 @@ mod tests {
     }
 
     #[test]
+    fn an_aimed_request_is_sorted_as_the_one_inside() {
+        let at = |x: f64| Request::Inspect {
+            target: Target::Point { x, y: 1.0 },
+        };
+        let input = |event| Request::Input { live: 1, event };
+        let turn = InputEvent::Wheel {
+            x: 1.0,
+            y: 1.0,
+            dx: 0.0,
+            dy: 1.0,
+            held: Vec::new(),
+            mods: Mods::default(),
+        };
+        let text = "a".into();
+        for (request, is_deliberate, is_about_a_selector) in [
+            (Request::Unfreeze, true, false),
+            (inspect("#a"), false, true),
+            (at(1.0), false, false),
+            (input(turn), false, false),
+            (input(InputEvent::Insert { text }), true, false),
+        ] {
+            let aimed = request.clone().at(3);
+            for request in [request, aimed.clone(), aimed.at(4)] {
+                let story = format!("{request:?}");
+                let action = Action::Request(request);
+                assert_eq!(action.is_deliberate(), is_deliberate, "{story}");
+                assert_eq!(action.is_about_a_selector(), is_about_a_selector, "{story}");
+            }
+        }
+
+        let mut window = Window::open();
+        let (width, height) = (Some(500), None);
+        let asked = send(&mut window, Request::Resize { width, height }.at(1));
+        assert_eq!(window.state().resized, Asked::Open(asked));
+        let asked = send(&mut window, inspect("#a").at(1));
+        assert_eq!(window.state().inspected, Asked::Open(asked));
+        window.reply(asked, Err(refusal(ErrorCode::NotFound)));
+        assert!(window.screen.is_notice_of_a_selector);
+    }
+
+    #[test]
     fn only_the_newest_inspection_is_shown() {
         let late: [Result<Reply>; 2] = [element("#a"), Err(refusal(ErrorCode::NotFound))];
         for late in late {
@@ -3773,6 +3824,7 @@ mod tests {
     #[test]
     fn a_late_refusal_of_an_earlier_freeze_does_not_end_the_newest() {
         let mut window = Window::open();
+        window.receive([version(1, false)]);
         for mode in [Mode::Annotate, Mode::Browse, Mode::Annotate] {
             window.screen.perform(Action::SetMode(mode));
         }
@@ -3892,7 +3944,7 @@ mod tests {
 
     fn stretch(revision: u64, live: u64, picture: Option<u64>) -> LinkEvent {
         view(revision, |view| {
-            view.live = live;
+            (view.live, view.target) = (live, revision);
             view.frozen = picture.map(|id| FrozenFrame { id, ..frozen() });
         })
     }
@@ -3930,7 +3982,8 @@ mod tests {
                     let_go(&mut window, annotate);
                     let ends = |window: &Window| {
                         let requests = window.requests();
-                        requests.iter().filter(|r| **r == Request::Unfreeze).count()
+                        let newest = Request::Unfreeze.at(views.len() as u64 + 1);
+                        requests.iter().filter(|r| **r == newest).count()
                     };
                     let story = format!("{views:?}, {is_drawn}, {is_answered}");
                     assert_eq!(ends(&window), usize::from(counts), "{story}");
@@ -4035,13 +4088,479 @@ mod tests {
                     }
                     let story = format!("{held} -> {then}, {is_drawn}, {is_by_key}");
                     let counts = counts || (is_by_key && is_drawn);
-                    let sent = [expected.clone()];
+                    let sent = [match expected {
+                        Request::History { .. } => expected.clone(),
+                        aimed => aimed.clone().at(1),
+                    }];
                     assert_eq!(window.requests(), sent[..usize::from(counts)], "{story}");
                     if !counts {
                         click(&mut window, way);
                         assert_eq!(window.requests(), sent, "{story}");
                     }
                 }
+            }
+        }
+    }
+
+    type Change = fn(&mut SessionView);
+
+    const ELSEWHERE: &str = "http://localhost:4000/";
+
+    fn fails(view: &mut SessionView) {
+        let reason = "ダウンロードは許可していないため、開けませんでした".into();
+        view.load = Load::Failed { reason };
+    }
+
+    fn goes_on(view: &mut SessionView) {
+        if view.frozen.take().is_some() {
+            view.live += 1;
+            view.target += 1;
+        }
+    }
+
+    fn is_frozen(view: &mut SessionView) {
+        view.target += 1;
+        let id = view.target;
+        view.frozen = Some(FrozenFrame { id, ..frozen() });
+    }
+
+    fn crashes(view: &mut SessionView) {
+        goes_on(view);
+        let reason = "ページがクラッシュしました".into();
+        view.phase = Phase::Crashed { reason };
+    }
+
+    fn misses_the_browser(view: &mut SessionView) {
+        let searched = vec!["/Applications".into()];
+        view.phase = Phase::NoBrowser { searched };
+    }
+
+    fn starts(view: &mut SessionView) {
+        goes_on(view);
+        view.phase = Phase::Starting;
+    }
+
+    fn is_launched(view: &mut SessionView) {
+        (view.phase, view.load) = (Phase::Ready, Load::Loading);
+        view.live += 1;
+        view.target += 2;
+    }
+
+    fn sets_out_for_an_address_that_reads_the_same(view: &mut SessionView) {
+        goes_on(view);
+        (view.phase, view.load) = (Phase::Ready, Load::Loading);
+        view.target += 1;
+    }
+
+    fn sets_out_for_another_address(view: &mut SessionView) {
+        sets_out_for_an_address_that_reads_the_same(view);
+        view.url = ELSEWHERE.into();
+    }
+
+    fn sets_out_again(view: &mut SessionView) {
+        goes_on(view);
+        (view.phase, view.load) = (Phase::Ready, Load::Loading);
+    }
+
+    fn arrives(view: &mut SessionView) {
+        view.live += 1;
+        view.target += 1;
+    }
+
+    fn loads(view: &mut SessionView) {
+        view.load = Load::Loaded;
+    }
+
+    fn is_refused(view: &mut SessionView) {
+        fails(view);
+        view.target += 1;
+    }
+
+    const REPLACEMENTS: [(&str, &[Change]); 9] = [
+        (
+            "another address",
+            &[sets_out_for_another_address, arrives, loads],
+        ),
+        (
+            "an address that reads the same",
+            &[sets_out_for_an_address_that_reads_the_same, arrives, loads],
+        ),
+        (
+            "another address, refused as a download",
+            &[sets_out_for_another_address, is_refused],
+        ),
+        (
+            "one that reads the same, refused as a download",
+            &[sets_out_for_an_address_that_reads_the_same, is_refused],
+        ),
+        ("reload", &[sets_out_again, arrives, loads]),
+        ("freeze", &[goes_on, is_frozen]),
+        ("another freeze", &[goes_on, is_frozen, goes_on, is_frozen]),
+        ("restart", &[starts, is_launched, arrives, loads]),
+        (
+            "crash and new launch",
+            &[crashes, starts, is_launched, arrives, loads],
+        ),
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum On {
+        TheToolbar,
+        TheCard,
+    }
+
+    fn button_on(window: &Window, on: On, label: &str) -> WidgetId {
+        let tree = &window.screen.tree;
+        let reads = |id: WidgetId| {
+            let is_on_the_card = tree
+                .ancestors(id)
+                .any(|within| within == window.screen.page_pane);
+            tree.get::<Button>(id).is_some_and(|b| b.label() == label)
+                && !tree.is_hidden(id)
+                && is_on_the_card == matches!(on, On::TheCard)
+        };
+        find(tree, tree.root().unwrap(), &reads).unwrap_or_else(|| panic!("no button {label}"))
+    }
+
+    fn told(session: &SessionView) -> LinkEvent {
+        LinkEvent::Session(Box::new(session.clone()))
+    }
+
+    fn begin_annotating(window: &mut Window, session: &mut SessionView) {
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.answer(&Request::Freeze, Ok(Reply::Done));
+        is_frozen(session);
+        session.revision += 1;
+        let shown = Ok(Reply::Session(Box::new(session.clone())));
+        window.answer(&Request::Status, shown);
+        window.screen.prepare(WIDE, &mut window.text);
+    }
+
+    fn first_view() -> SessionView {
+        let LinkEvent::Session(first) = view(1, |_| {}) else {
+            unreachable!()
+        };
+        *first
+    }
+
+    type Asks = fn(&SessionView) -> Request;
+
+    fn reload_it(_: &SessionView) -> Request {
+        let step = HistoryStep::Reload;
+        Request::History { step }
+    }
+
+    fn open_it(view: &SessionView) -> Request {
+        Request::Open {
+            url: view.url.clone(),
+            viewport: None,
+        }
+    }
+
+    fn restart_it(_: &SessionView) -> Request {
+        Request::Restart { browser: None }
+    }
+
+    fn unfreeze_it(_: &SessionView) -> Request {
+        Request::Unfreeze
+    }
+
+    struct Aimed {
+        state: Change,
+        annotates: bool,
+        on: On,
+        label: &'static str,
+        asks: Asks,
+    }
+
+    impl Aimed {
+        const fn new(state: Change, on: On, label: &'static str, asks: Asks) -> Self {
+            Self {
+                state,
+                annotates: false,
+                on,
+                label,
+                asks,
+            }
+        }
+    }
+
+    const AIMED: [Aimed; 9] = [
+        Aimed::new(loads, On::TheToolbar, "再読み込み", reload_it),
+        Aimed::new(fails, On::TheToolbar, "再読み込み", open_it),
+        Aimed::new(crashes, On::TheToolbar, "再読み込み", open_it),
+        Aimed::new(fails, On::TheCard, "再試行", open_it),
+        Aimed::new(misses_the_browser, On::TheCard, "再試行", restart_it),
+        Aimed::new(crashes, On::TheCard, "再起動", restart_it),
+        Aimed::new(crashes, On::TheCard, "再読み込み", open_it),
+        Aimed::new(is_frozen, On::TheToolbar, "再開", unfreeze_it),
+        Aimed {
+            state: is_frozen,
+            annotates: true,
+            on: On::TheToolbar,
+            label: "注釈",
+            asks: unfreeze_it,
+        },
+    ];
+
+    fn show(text: TextStore, aimed: &Aimed) -> (Window, SessionView) {
+        let mut window = Window::open_with(text);
+        let mut session = first_view();
+        if aimed.annotates {
+            window.receive([told(&session)]);
+            begin_annotating(&mut window, &mut session);
+        } else {
+            (aimed.state)(&mut session);
+            window.receive([told(&session)]);
+        }
+        window.screen.prepare(WIDE, &mut window.text);
+        (window, session)
+    }
+
+    fn tell(window: &mut Window, session: &mut SessionView, step: Change, is_drawn: bool) {
+        step(session);
+        session.revision += 1;
+        window.receive([told(session)]);
+        if is_drawn {
+            window.screen.prepare(WIDE, &mut window.text);
+        }
+    }
+
+    #[test]
+    fn a_held_click_does_nothing_once_its_target_was_replaced_and_a_new_one_names_the_new_target() {
+        let mut text = TextStore::new(Default::default());
+        for aimed in &AIMED {
+            for (replacement, steps) in REPLACEMENTS {
+                for (hears_every_view, is_drawn) in [(true, true), (false, true), (false, false)] {
+                    let story = format!(
+                        "{} on {:?}: {replacement}, {hears_every_view}, {is_drawn}",
+                        aimed.label, aimed.on
+                    );
+                    let (mut window, mut session) = show(text, aimed);
+                    let button = button_on(&window, aimed.on, aimed.label);
+                    let earlier = window.requests().len();
+                    hold(&mut window, button);
+                    for step in steps.iter().chain(&[goes_on, aimed.state]) {
+                        if hears_every_view {
+                            tell(&mut window, &mut session, *step, is_drawn);
+                        } else {
+                            step(&mut session);
+                        }
+                    }
+                    tell(&mut window, &mut session, |_| {}, is_drawn);
+                    let_go(&mut window, button);
+                    assert_eq!(window.requests()[earlier..], [], "{story}");
+
+                    click(&mut window, button);
+                    let asked = (aimed.asks)(&session).at(session.target);
+                    assert_eq!(window.requests()[earlier..], [asked], "{story}");
+                    text = window.text;
+                }
+            }
+        }
+    }
+
+    fn key(key: Key) -> Event {
+        let modifiers = Default::default();
+        Event::KeyDown { key, modifiers }
+    }
+
+    fn command(key: char) -> Event {
+        let modifiers = noa_gpui_core::Modifiers {
+            meta: true,
+            command: true,
+            ..Default::default()
+        };
+        let key = Key::Char(key);
+        Event::KeyDown { key, modifiers }
+    }
+
+    #[test]
+    fn a_key_acts_on_the_target_that_was_drawn_or_on_none() {
+        let mut text = TextStore::new(Default::default());
+        let mut keys: Vec<(&Aimed, Event)> = Vec::new();
+        for aimed in &AIMED {
+            keys.push((aimed, key(Key::Space)));
+        }
+        for by_shortcut in &AIMED[..3] {
+            keys.push((by_shortcut, command('r')));
+        }
+        let in_the_address = Aimed::new(loads, On::TheToolbar, "再読み込み", open_it);
+        let of_a_failure = Aimed::new(fails, On::TheToolbar, "再読み込み", open_it);
+        let of_a_crash = Aimed::new(crashes, On::TheToolbar, "再読み込み", open_it);
+        for unedited in [&in_the_address, &of_a_failure, &of_a_crash] {
+            keys.push((unedited, key(Key::Enter)));
+        }
+        for (aimed, key_down) in &keys {
+            for (replacement, steps) in REPLACEMENTS {
+                for is_drawn in [false, true] {
+                    let story = format!("{key_down:?}, {}, {replacement}, {is_drawn}", aimed.label);
+                    let (mut window, mut session) = show(text, aimed);
+                    match key_down {
+                        Event::KeyDown {
+                            key: Key::Enter, ..
+                        } => {
+                            take(&mut window, command('l'));
+                        }
+                        _ => {
+                            let button = button_on(&window, aimed.on, aimed.label);
+                            window.screen.tree.set_focus(Some(button));
+                        }
+                    }
+                    let earlier = window.requests().len();
+                    for step in steps.iter().chain(&[goes_on, aimed.state]) {
+                        step(&mut session);
+                    }
+                    tell(&mut window, &mut session, |_| {}, is_drawn);
+                    if !is_drawn {
+                        take(&mut window, key_down.clone());
+                        assert_eq!(window.requests()[earlier..], [], "{story}");
+                    }
+                    take(&mut window, key_down.clone());
+                    let asked = (aimed.asks)(&session).at(session.target);
+                    assert_eq!(window.requests()[earlier..], [asked], "{story}");
+                    text = window.text;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_click_counts_while_the_same_page_only_says_something_else() {
+        let mut text = TextStore::new(Default::default());
+        let other_words: Change = |view| {
+            let reason = "別の理由".to_owned();
+            view.title = "別の題".into();
+            match (&mut view.phase, &mut view.load) {
+                (Phase::Crashed { reason: shown }, _) => *shown = reason,
+                (Phase::NoBrowser { searched }, _) => searched.push(reason),
+                (_, Load::Failed { reason: shown }) => *shown = reason,
+                _ => {}
+            }
+        };
+        let another_size: Change = |view| view.viewport = Viewport::MOBILE;
+        for aimed in &AIMED {
+            for is_drawn in [false, true] {
+                let (mut window, mut session) = show(text, aimed);
+                let button = button_on(&window, aimed.on, aimed.label);
+                let earlier = window.requests().len();
+                hold(&mut window, button);
+                for change in [other_words, another_size] {
+                    tell(&mut window, &mut session, change, is_drawn);
+                }
+                let_go(&mut window, button);
+                let asked = (aimed.asks)(&session).at(session.target);
+                let story = format!("{} on {:?}, {is_drawn}", aimed.label, aimed.on);
+                assert_eq!(window.requests()[earlier..], [asked], "{story}");
+                text = window.text;
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_on_reload_never_stops_and_a_press_on_stop_never_reloads() {
+        let mut text = TextStore::new(Default::default());
+        let (stop, step) = ("中止", HistoryStep::Stop);
+        let stopped = Request::History { step };
+        let redirected: Change = |view| {
+            arrives(view);
+            view.url = ELSEWHERE.into();
+        };
+        let stories: [(&str, Change, &[Change], bool); 7] = [
+            ("再読み込み", loads, &[sets_out_again], false),
+            ("再読み込み", loads, &[sets_out_again, loads], false),
+            ("再読み込み", fails, &[sets_out_for_another_address], false),
+            (stop, sets_out_again, &[loads], false),
+            (stop, sets_out_again, &[fails], false),
+            (stop, sets_out_again, &[loads, sets_out_again], false),
+            (stop, sets_out_again, &[redirected], true),
+        ];
+        for (label, before, meanwhile, counts) in stories {
+            for is_drawn in [false, true] {
+                let aimed = Aimed::new(before, On::TheToolbar, label, reload_it);
+                let (mut window, mut session) = show(text, &aimed);
+                let button = button_on(&window, aimed.on, label);
+                hold(&mut window, button);
+                for step in meanwhile {
+                    tell(&mut window, &mut session, *step, is_drawn);
+                }
+                let_go(&mut window, button);
+                let sent = std::slice::from_ref(&stopped);
+                let story = format!("{label}, {}, {is_drawn}", meanwhile.len());
+                assert_eq!(window.requests(), sent[..usize::from(counts)], "{story}");
+                text = window.text;
+            }
+        }
+    }
+
+    #[test]
+    fn two_quick_clicks_on_back_are_two_steps() {
+        let mut window = Window::open();
+        let mut session = first_view();
+        session.can_go_back = true;
+        window.receive([told(&session)]);
+        window.screen.prepare(WIDE, &mut window.text);
+        let back = button(&window, "戻る");
+        click(&mut window, back);
+        hold(&mut window, back);
+        for step in [sets_out_again, arrives, loads] {
+            tell(&mut window, &mut session, step, true);
+        }
+        let_go(&mut window, back);
+        let step = HistoryStep::Back;
+        assert_eq!(
+            window.requests(),
+            [(); 2].map(|()| Request::History { step })
+        );
+    }
+
+    #[test]
+    fn a_typed_address_is_opened_as_it_is_whatever_the_page_became() {
+        for typed in [
+            "http://localhost:3000/[非表示項目]/index.html",
+            "http://localhost:3000/?q=[非表示項目]",
+            "http://localhost:3000/",
+        ] {
+            let mut window = Window::open();
+            let mut session = first_view();
+            window.receive([told(&session)]);
+            window.screen.prepare(WIDE, &mut window.text);
+            take(&mut window, command('l'));
+            take(&mut window, Event::Text(typed.into()));
+            tell(
+                &mut window,
+                &mut session,
+                sets_out_for_another_address,
+                false,
+            );
+            take(&mut window, key(Key::Enter));
+            let open = Request::Open {
+                url: typed.into(),
+                viewport: None,
+            };
+            assert_eq!(window.requests(), [open]);
+        }
+    }
+
+    #[test]
+    fn a_refused_address_that_stays_in_the_field_is_sent_again_and_not_the_one_of_the_page() {
+        for has_a_page in [false, true] {
+            let mut window = Window::open();
+            if has_a_page {
+                window.receive([view(1, |_| {})]);
+            }
+            window.screen.prepare(WIDE, &mut window.text);
+            take(&mut window, command('l'));
+            take(&mut window, Event::Text("file:///etc/hosts".into()));
+            let open = Request::Open {
+                url: "file:///etc/hosts".into(),
+                viewport: None,
+            };
+            for sent in 1..=2 {
+                take(&mut window, key(Key::Enter));
+                assert_eq!(window.requests(), vec![open.clone(); sent]);
+                let refused = Err(refusal(ErrorCode::NavigationRefused));
+                window.reply(sent as u64, refused);
             }
         }
     }

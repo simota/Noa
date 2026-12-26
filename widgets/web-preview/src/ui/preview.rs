@@ -25,7 +25,7 @@ use web_preview::wire::{
 };
 
 use super::geometry::{Outlines, PageMap};
-use super::panel::{Action, Aim, Asked, Mode, Panel, UiState};
+use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
 use super::surface::Surface;
 use super::toolbar::{full_width_field, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
@@ -1182,6 +1182,33 @@ enum WayOn {
     Reconnect,
 }
 
+#[derive(Clone, PartialEq)]
+struct Way {
+    on: WayOn,
+    target: Option<u64>,
+    action: Action,
+}
+
+impl Way {
+    fn offered(on: WayOn, state: &UiState) -> Option<Self> {
+        let view = state.view.as_ref();
+        let step = HistoryStep::Back;
+        let action = match on {
+            WayOn::Search | WayOn::Restart => {
+                Action::Request(Request::Restart { browser: None }.at(view?.target))
+            }
+            WayOn::Reopen => Action::Request(reopen(view?)?),
+            WayOn::Back => Action::Request(Request::History { step }),
+            WayOn::Reconnect => Action::Reconnect,
+        };
+        Some(Self {
+            on,
+            target: view.map(|view| view.target),
+            action,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Card {
     title: &'static str,
@@ -1288,7 +1315,7 @@ pub(crate) struct Preview {
     editor: Editor,
     card_widgets: CardWidgets,
     card: Option<Card>,
-    ways_to_an_address: [Aim<(WayOn, String)>; 2],
+    ways_offered: [Offered<Way>; 2],
     surface: Surface,
     wake: Arc<dyn Fn() + Send + Sync>,
     decoder: Option<Decoder>,
@@ -1775,9 +1802,8 @@ impl Preview {
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
         let ways = card.as_ref().map_or([None, None], |card| card.ways);
-        let address = state.view.as_ref().map_or("", |view| &view.url);
-        for (aim, way) in self.ways_to_an_address.iter_mut().zip(ways) {
-            aim.follow(way.map(|(_, way)| (way, address.to_owned())));
+        for (offered, way) in self.ways_offered.iter_mut().zip(ways) {
+            offered.follow(way.and_then(|(_, on)| Way::offered(on, state)));
         }
         if self.card == card {
             return;
@@ -1799,24 +1825,15 @@ impl Preview {
         self.card = card;
     }
 
-    fn take_way(&self, place: usize, tree: &UiTree, state: &UiState) -> Option<Action> {
-        let (way, _) = self.ways_to_an_address[place].hit()?;
-        let request = match way {
-            WayOn::Reconnect => return Some(Action::Reconnect),
-            WayOn::Search => {
-                let path = tree.get::<TextField>(self.card_widgets.browser)?.text();
-                let path = path.trim();
-                Request::Restart {
-                    browser: (!path.is_empty()).then(|| path.into()),
-                }
-            }
-            WayOn::Restart => Request::Restart { browser: None },
-            WayOn::Reopen => reopen(state.view.as_ref()?)?,
-            WayOn::Back => Request::History {
-                step: HistoryStep::Back,
-            },
-        };
-        Some(Action::Request(request))
+    fn take_way(&self, place: usize, tree: &UiTree) -> Option<Action> {
+        let Way { on, target, action } = self.ways_offered[place].taken()?;
+        let browser = tree.get::<TextField>(self.card_widgets.browser)?.text();
+        let browser = browser.trim();
+        if *on != WayOn::Search || browser.is_empty() {
+            return Some(action.clone());
+        }
+        let browser = Some(browser.into());
+        Some(Action::Request(Request::Restart { browser }.at((*target)?)))
     }
 }
 
@@ -1991,7 +2008,7 @@ impl Panel for Preview {
             editor,
             card_widgets,
             card: None,
-            ways_to_an_address: [Aim::new(), Aim::new()],
+            ways_offered: [Offered::new(), Offered::new()],
             surface: Surface::new(),
             wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
@@ -2020,8 +2037,8 @@ impl Panel for Preview {
     }
 
     fn before_input(&mut self, event: &Event, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
-        for aim in &mut self.ways_to_an_address {
-            aim.hear(event);
+        for offered in &mut self.ways_offered {
+            offered.hear(event);
         }
         let composes = matches!(event, Event::Composition { text, .. } if !text.is_empty());
         if composes && tree.focused() == Some(self.editor.comment) {
@@ -2061,7 +2078,7 @@ impl Panel for Preview {
             return if source == editor.comment {
                 self.add(tree)
             } else if source == widgets.browser {
-                self.take_way(0, tree, state).into_iter().collect()
+                self.take_way(0, tree).into_iter().collect()
             } else {
                 Vec::new()
             };
@@ -2086,7 +2103,7 @@ impl Panel for Preview {
             return Vec::new();
         }
         let place = widgets.ways.iter().position(|way| *way == source);
-        let action = place.and_then(|place| self.take_way(place, tree, state));
+        let action = place.and_then(|place| self.take_way(place, tree));
         action.into_iter().collect()
     }
 
@@ -2117,8 +2134,8 @@ impl Panel for Preview {
     }
 
     fn placed(&mut self, tree: &UiTree) {
-        for aim in &mut self.ways_to_an_address {
-            aim.is_drawn();
+        for offered in &mut self.ways_offered {
+            offered.is_drawn();
         }
         let map = self.page_map(tree);
         let page = map.map(|map| map.rect());
@@ -4256,7 +4273,7 @@ mod tests {
         let restart = bench.preview.card_widgets.ways[0];
         assert_eq!(
             bench.click_on(restart),
-            [Action::Request(Request::Restart { browser: None })]
+            [Action::Request(Request::Restart { browser: None }.at(1))]
         );
     }
 
@@ -6025,9 +6042,8 @@ mod tests {
         assert!(bench.label(widgets.cause).contains("/opt/browsers"));
         assert!(bench.tree.is_hidden(widgets.ways[1]));
         let restart = |browser: Option<&str>| {
-            Action::Request(Request::Restart {
-                browser: browser.map(Into::into),
-            })
+            let browser = browser.map(Into::into);
+            Action::Request(Request::Restart { browser }.at(1))
         };
         assert_eq!(bench.click_on(retry), [restart(None)]);
         bench.tree.set_focus(Some(browser));
@@ -6049,7 +6065,7 @@ mod tests {
         let ways = widgets.ways;
         assert_eq!(bench.label(widgets.cause), "シグナル 9");
         assert!(bench.tree.is_hidden(widgets.browser));
-        let restart = Action::Request(Request::Restart { browser: None });
+        let restart = Action::Request(Request::Restart { browser: None }.at(1));
         assert_eq!(bench.click_on(ways[0]), [restart]);
         assert_eq!(bench.click_on(ways[1]), [open_again()]);
     }
@@ -6073,10 +6089,11 @@ mod tests {
     }
 
     fn open_again() -> Action {
-        Action::Request(Request::Open {
+        let open = Request::Open {
             url: "http://localhost:3000/".into(),
             viewport: None,
-        })
+        };
+        Action::Request(open.at(1))
     }
 
     #[test]
@@ -6394,7 +6411,10 @@ mod tests {
         }
 
         fn publish(&mut self, change: impl FnOnce(&mut SessionView)) {
+            let shown = |view: &SessionView| (view.live, view.frozen.is_some());
+            let before = shown(&self.view);
             change(&mut self.view);
+            self.view.target += u64::from(shown(&self.view) != before);
             self.view.revision += 1;
             for outbox in &self.outboxes {
                 outbox.put_session(self.view.clone());
@@ -7785,12 +7805,13 @@ mod tests {
                             event: InputEvent::Wheel { .. },
                             ..
                         },
-                        Request::History { step },
-                    ] = sent[..]
+                        asked,
+                    ] = &sent[..]
                     else {
                         panic!("{sent:?}");
                     };
-                    assert_eq!(step, expected);
+                    let step = expected;
+                    assert_eq!(asked.inside(), &Request::History { step });
                     assert_eq!(window.sent_while(|window| window.wait(A_MOMENT)), []);
                 }
             }
@@ -9371,7 +9392,7 @@ mod tests {
             }
 
             fn in_a_word(request: &Request) -> String {
-                match request {
+                match request.inside() {
                     Request::Input { event, .. } => match event {
                         InputEvent::Move { .. } => "move".into(),
                         InputEvent::Wheel { .. } => "turn".into(),
@@ -13063,11 +13084,16 @@ mod tests {
 
                     fn expected(&self, step: Step, done: Option<&What>) -> Vec<Request> {
                         let beside = match step {
-                            Step::Reload => Some(HistoryStep::Reload),
-                            Step::GoBackByTechnology => Some(HistoryStep::Back),
+                            Step::Reload => {
+                                let step = HistoryStep::Reload;
+                                Some(Request::History { step }.at(1))
+                            }
+                            Step::GoBackByTechnology => {
+                                let step = HistoryStep::Back;
+                                Some(Request::History { step })
+                            }
                             _ => None,
                         };
-                        let beside = beside.map(|step| Request::History { step });
                         let size = self.story.asked_by(THIS_WINDOW, done);
                         size.into_iter().chain(beside).collect()
                     }
@@ -13293,7 +13319,7 @@ mod tests {
                         assert_eq!(sent, expected, "{}", self.steps);
                         for (id, request) in (earlier as u64 + 1..).zip(&sent) {
                             self.host.take(Some(id), request);
-                            let is_a_reload = matches!(request, Request::History { .. });
+                            let is_a_reload = matches!(request.inside(), Request::History { .. });
                             self.sizes_asked.extend((!is_a_reload).then_some(id));
                         }
                         if let Some(what) = done {

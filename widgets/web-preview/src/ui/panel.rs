@@ -64,7 +64,7 @@ impl Action {
     pub fn is_deliberate(&self) -> bool {
         match self {
             Action::FrameTaken(_) => false,
-            Action::Request(request) => match request {
+            Action::Request(request) => match request.inside() {
                 Request::Inspect { .. } => false,
                 Request::Input { event, .. } => !matches!(
                     event,
@@ -78,11 +78,18 @@ impl Action {
 
     pub fn is_about_a_selector(&self) -> bool {
         matches!(
-            self,
-            Action::Request(Request::Inspect {
+            self.asked(),
+            Some(Request::Inspect {
                 target: Target::Selector(_),
             })
         )
+    }
+
+    pub fn asked(&self) -> Option<&Request> {
+        match self {
+            Action::Request(request) => Some(request.inside()),
+            _ => None,
+        }
     }
 }
 
@@ -98,14 +105,14 @@ pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {
     )
 }
 
-pub(super) struct Aim<T> {
+pub(super) struct Offered<T> {
     newest: Option<T>,
     on_show: Option<T>,
     at_the_press: Option<Option<T>>,
     of_this_input: Option<Option<T>>,
 }
 
-impl<T: Clone + PartialEq> Aim<T> {
+impl<T: Clone + PartialEq> Offered<T> {
     pub fn new() -> Self {
         Self {
             newest: None,
@@ -133,13 +140,23 @@ impl<T: Clone + PartialEq> Aim<T> {
         };
     }
 
-    pub fn follow(&mut self, target: Option<T>) {
+    pub fn follow(&mut self, offer: Option<T>) {
         if let Some(began) = &mut self.at_the_press
-            && *began != target
+            && *began != offer
         {
             *began = None;
         }
-        self.newest = target;
+        self.newest = offer;
+    }
+
+    pub fn go_on_as(&mut self, offer: Option<T>) {
+        let on_show = [&mut self.on_show].into_iter();
+        for known in on_show.chain(&mut self.at_the_press) {
+            if *known == self.newest {
+                known.clone_from(&offer);
+            }
+        }
+        self.newest = offer;
     }
 
     pub fn is_drawn(&mut self) {
@@ -147,7 +164,7 @@ impl<T: Clone + PartialEq> Aim<T> {
         self.of_this_input = None;
     }
 
-    pub fn hit(&self) -> Option<&T> {
+    pub fn taken(&self) -> Option<&T> {
         let aimed_at = self.of_this_input.as_ref().unwrap_or(&self.newest);
         aimed_at.as_ref().filter(|_| *aimed_at == self.newest)
     }

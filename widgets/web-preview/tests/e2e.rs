@@ -223,8 +223,13 @@ impl World {
         let places = temporary();
         let (state, runtime) = (places.path().join("state"), places.path().join("run"));
         fs::create_dir(&runtime).unwrap();
+        let of_git = std::env::vars_os().map(|(name, _)| name);
+        let of_git = of_git.filter(|name| name.as_encoded_bytes().starts_with(b"GIT_"));
         // SAFETY: no other thread of this process runs yet.
         unsafe {
+            of_git.for_each(|name| std::env::remove_var(name));
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
             std::env::set_var("NOA_WEB_PREVIEW_STATE_DIR", state);
             std::env::set_var("NOA_WEB_PREVIEW_RUNTIME_DIR", runtime);
             std::env::set_var(OVERRIDE_VARIABLE, browser);
@@ -649,21 +654,42 @@ impl Running {
             .collect()
     }
 
-    fn wait_for_the_end_of_the_group(&self, limit: Duration) -> Duration {
-        let started = Instant::now();
-        while has_a_process(self.browser) {
-            assert!(
-                started.elapsed() < limit,
-                "processes of the browser are left after {limit:?}: {:?}",
-                processes()
-                    .iter()
-                    .filter(|process| process.group == self.browser)
-                    .map(|process| &process.command)
-                    .collect::<Vec<_>>()
-            );
+    fn left(&self) -> Vec<String> {
+        if !has_a_process(self.browser) {
+            return Vec::new();
+        }
+        let mut left = vec![format!("the process group {}", self.browser)];
+        let of_the_group = processes()
+            .into_iter()
+            .filter(|process| process.group == self.browser);
+        left.extend(of_the_group.map(|process| process.command));
+        left
+    }
+}
+
+struct Deadline {
+    started: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn from_now(limit: Duration) -> Deadline {
+        Deadline {
+            started: Instant::now(),
+            limit,
+        }
+    }
+
+    fn sees_the_end_of(&self, left: impl Fn() -> Vec<String>) -> Duration {
+        loop {
+            let left = left();
+            let took = self.started.elapsed();
+            assert!(took < self.limit, "after {took:?}, left: {left:?}");
+            if left.is_empty() {
+                return took;
+            }
             thread::sleep(LOOK_AT_PROCESSES);
         }
-        started.elapsed()
     }
 }
 
@@ -839,10 +865,17 @@ fn error_code(said: &Said) -> &str {
 
 fn assert_no_content_of_the_local_file(text: &str) {
     let content = fs::read_to_string(LOCAL_FILE).unwrap();
-    for line in content.lines().filter(|line| line.len() > 8) {
+    for (index, line) in content.lines().enumerate() {
+        if line.len() <= 8 {
+            continue;
+        }
         let escaped = json!(line).to_string();
         let escaped = escaped.trim_matches('"');
-        assert!(!text.contains(line) && !text.contains(escaped), "{line}");
+        assert!(
+            !text.contains(line) && !text.contains(escaped),
+            "line {} of {LOCAL_FILE} is in the output",
+            index + 1
+        );
     }
 }
 
@@ -1110,6 +1143,7 @@ fn refuses_files(world: &World) {
     session.open(&world.site.url("/files"));
     session.ask(&["click", "--selector", "#leave"]);
     let shown = session.evaluate("location.pathname + document.documentElement.innerText");
+    assert_no_content_of_the_local_file(shown.as_str().unwrap());
     assert!(shown.as_str().unwrap().starts_with("/files"), "{shown}");
     let in_the_frame = session.run(&["inspect", "--at", "50,60"]);
     assert_eq!(in_the_frame.code, 0, "{in_the_frame:?}");
@@ -1240,10 +1274,10 @@ fn clicks_and_lookups(world: &World) {
         },
         Request::Inspect { target: target() },
     ];
-    let at_once = Barrier::new(requests.len());
+    let clients = requests.each_ref().map(|_| session.client());
+    let at_once = &Barrier::new(requests.len());
     thread::scope(|scope| {
-        for request in &requests {
-            let (at_once, mut client) = (&at_once, session.client());
+        for (request, mut client) in requests.iter().zip(clients) {
             scope.spawn(move || {
                 let answers: Vec<_> = (0..ROUNDS)
                     .map(|_| {
@@ -1428,12 +1462,6 @@ fn ids_rise(world: &World) {
     assert_ne!(frame, mark);
 }
 
-fn assert_no_profile_within(session: &Session, limit: Duration) {
-    until(limit, "the profile is gone", || {
-        session.profiles().is_empty().then_some(())
-    });
-}
-
 fn opened(world: &World) -> (Session, Running) {
     let session = Session::in_a_worktree();
     session.open(&world.site.url("/"));
@@ -1442,40 +1470,54 @@ fn opened(world: &World) -> (Session, Running) {
     (session, running)
 }
 
+fn close_leaves_nothing(session: &Session, running: &Running) {
+    let deadline = Deadline::from_now(GONE_LIMIT);
+    session.ask(&["close"]);
+    sees_nothing_left(&deadline, session, running);
+}
+
+fn sees_nothing_left(deadline: &Deadline, session: &Session, running: &Running) {
+    let took = deadline.sees_the_end_of(|| {
+        let profiles = session.profiles().into_iter();
+        let mut left = running.left();
+        left.extend(profiles.map(|profile| profile.display().to_string()));
+        left
+    });
+    println!("e2e:   nothing was left after {:.1} s", took.as_secs_f64());
+}
+
 fn ends_by_close(world: &World) {
     let (session, running) = opened(world);
-    session.ask(&["close"]);
-    running.wait_for_the_end_of_the_group(GONE_LIMIT);
-    assert_no_profile_within(&session, GONE_LIMIT);
+    close_leaves_nothing(&session, &running);
     assert_eq!(session.status()["result"]["running"], false);
 }
 
 fn ends_without_host(world: &World) {
     let (session, running) = opened(world);
+    let deadline = Deadline::from_now(GONE_LIMIT);
     kill(running.host);
-    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT);
-    assert_no_profile_within(&session, GONE_LIMIT.saturating_sub(took));
+    sees_nothing_left(&deadline, &session, &running);
 }
 
 fn ends_without_guard(world: &World) {
     let (session, running) = opened(world);
+    let deadline = Deadline::from_now(GONE_LIMIT);
     kill(running.guard);
-    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT);
-    assert_no_profile_within(&session, GONE_LIMIT.saturating_sub(took));
+    sees_nothing_left(&deadline, &session, &running);
 }
 
 fn ends_without_both(world: &World) {
     let (session, running) = opened(world);
     let abandoned = session.profiles();
+    let deadline = Deadline::from_now(GONE_LIMIT_WITHOUT_HOST_AND_GUARD);
     kill(running.guard);
     kill(running.host);
-    let took = running.wait_for_the_end_of_the_group(GONE_LIMIT_WITHOUT_HOST_AND_GUARD);
+    let took = deadline.sees_the_end_of(|| running.left());
     println!(
         "e2e:   the browser was gone after {:.1} s",
         took.as_secs_f64()
     );
     session.open(&world.site.url("/"));
     assert!(abandoned.iter().all(|profile| !profile.exists()));
-    session.ask(&["close"]);
-    assert_no_profile_within(&session, GONE_LIMIT);
+    close_leaves_nothing(&session, &session.running());
 }

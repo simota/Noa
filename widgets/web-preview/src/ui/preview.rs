@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1189,14 +1190,17 @@ struct Way {
     action: Action,
 }
 
+fn restart(browser: Option<PathBuf>, target: u64) -> Action {
+    Action::Request(Request::Restart { browser }.at(target))
+}
+
 impl Way {
-    fn offered(on: WayOn, state: &UiState) -> Option<Self> {
+    fn offered(on: WayOn, browser: Option<PathBuf>, state: &UiState) -> Option<Self> {
         let view = state.view.as_ref();
         let step = HistoryStep::Back;
         let action = match on {
-            WayOn::Search | WayOn::Restart => {
-                Action::Request(Request::Restart { browser: None }.at(view?.target))
-            }
+            WayOn::Search => restart(browser, view?.target),
+            WayOn::Restart => restart(None, view?.target),
             WayOn::Reopen => Action::Request(reopen(view?)?),
             WayOn::Back => Action::Request(Request::History { step }),
             WayOn::Reconnect => Action::Reconnect,
@@ -1298,6 +1302,13 @@ struct CardWidgets {
     cause: WidgetId,
     browser: WidgetId,
     ways: [WidgetId; 2],
+}
+
+impl CardWidgets {
+    fn entered_browser(&self, tree: &UiTree) -> Option<PathBuf> {
+        let entered = tree.get::<TextField>(self.browser)?.text().trim();
+        (!entered.is_empty()).then(|| entered.into())
+    }
 }
 
 struct Editor {
@@ -1803,7 +1814,8 @@ impl Preview {
         tree.set_hidden(self.card_widgets.panel, card.is_none());
         let ways = card.as_ref().map_or([None, None], |card| card.ways);
         for (offered, way) in self.ways_offered.iter_mut().zip(ways) {
-            offered.follow(way.and_then(|(_, on)| Way::offered(on, state)));
+            let browser = self.card_widgets.entered_browser(tree);
+            offered.follow(way.and_then(|(_, on)| Way::offered(on, browser, state)));
         }
         if self.card == card {
             return;
@@ -1825,15 +1837,20 @@ impl Preview {
         self.card = card;
     }
 
-    fn take_way(&self, place: usize, tree: &UiTree) -> Option<Action> {
-        let Way { on, target, action } = self.ways_offered[place].taken()?;
-        let browser = tree.get::<TextField>(self.card_widgets.browser)?.text();
-        let browser = browser.trim();
-        if *on != WayOn::Search || browser.is_empty() {
-            return Some(action.clone());
+    fn search_with_the_browser_entered(&mut self, tree: &UiTree) {
+        let browser = self.card_widgets.entered_browser(tree);
+        for offered in &mut self.ways_offered {
+            offered.is_rewritten(|way| {
+                if let (WayOn::Search, Some(target)) = (way.on, way.target) {
+                    way.action = restart(browser.clone(), target);
+                }
+            });
         }
-        let browser = Some(browser.into());
-        Some(Action::Request(Request::Restart { browser }.at((*target)?)))
+    }
+
+    fn take_way(&self, place: usize) -> Option<Action> {
+        let way = self.ways_offered[place].taken()?;
+        Some(way.action.clone())
     }
 }
 
@@ -2078,12 +2095,16 @@ impl Panel for Preview {
             return if source == editor.comment {
                 self.add(tree)
             } else if source == widgets.browser {
-                self.take_way(0, tree).into_iter().collect()
+                self.take_way(0).into_iter().collect()
             } else {
                 Vec::new()
             };
         }
         if message.downcast_ref::<TextChanged>().is_some() {
+            if source == widgets.browser {
+                self.search_with_the_browser_entered(tree);
+                return Vec::new();
+            }
             if source != editor.comment {
                 return Vec::new();
             }
@@ -2103,7 +2124,7 @@ impl Panel for Preview {
             return Vec::new();
         }
         let place = widgets.ways.iter().position(|way| *way == source);
-        let action = place.and_then(|place| self.take_way(place, tree));
+        let action = place.and_then(|place| self.take_way(place));
         action.into_iter().collect()
     }
 

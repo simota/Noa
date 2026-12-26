@@ -149,6 +149,18 @@ impl<T: Clone + PartialEq> Offered<T> {
         self.newest = offer;
     }
 
+    pub fn is_rewritten(&mut self, rewrite: impl Fn(&mut T)) {
+        let before = self.newest.clone();
+        for known in [&mut self.newest, &mut self.on_show] {
+            known.iter_mut().for_each(&rewrite);
+        }
+        if let Some(began) = &mut self.at_the_press
+            && self.newest != before
+        {
+            *began = None;
+        }
+    }
+
     pub fn go_on_as(&mut self, offer: Option<T>) {
         let on_show = [&mut self.on_show].into_iter();
         for known in on_show.chain(&mut self.at_the_press) {

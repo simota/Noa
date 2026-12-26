@@ -4674,6 +4674,78 @@ mod tests {
         }
     }
 
+    fn restart_with(browser: Option<&str>) -> Request {
+        let browser = browser.map(Into::into);
+        Request::Restart { browser }.at(1)
+    }
+
+    fn without_a_browser() -> (Window, WidgetId, WidgetId) {
+        let mut window = Window::open();
+        window.receive([view(1, misses_the_browser)]);
+        window.screen.prepare(WIDE, &mut window.text);
+        let tree = &window.screen.tree;
+        let is_the_browser = |id| tree.accessible_label(id) == Some("ブラウザの実行ファイル");
+        let field = find(tree, tree.root().unwrap(), &is_the_browser).unwrap();
+        let again = button_on(&window, On::TheCard, "再試行");
+        window.screen.tree.set_focus(Some(field));
+        (window, field, again)
+    }
+
+    #[test]
+    fn a_retry_that_is_held_while_its_browser_is_changed_starts_none() {
+        let text = |text: &str| Event::Text(text.into());
+        let stories: [(&str, Vec<Event>, bool, Option<&str>); 4] = [
+            ("", vec![text("/opt/chrome")], false, Some("/opt/chrome")),
+            ("/opt/a", vec![text("b")], false, Some("/opt/ab")),
+            ("", vec![text("b"), key(Key::Backspace)], false, None),
+            (
+                "/opt/a",
+                vec![key(Key::End), text(" ")],
+                true,
+                Some("/opt/a"),
+            ),
+        ];
+        for (before, meanwhile, counts, then) in stories {
+            let (mut window, field, again) = without_a_browser();
+            take(&mut window, text(before));
+            hold(&mut window, again);
+            window.screen.tree.set_focus(Some(field));
+            for event in meanwhile.clone() {
+                take(&mut window, event);
+            }
+            let_go(&mut window, again);
+            let sent = [restart_with(then)];
+            let story = format!("{before:?}, {meanwhile:?}");
+            assert_eq!(window.requests(), sent[..usize::from(counts)], "{story}");
+            if !counts {
+                click(&mut window, again);
+                assert_eq!(window.requests(), sent, "{story}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_that_was_just_typed_counts_before_it_is_drawn() {
+        for is_by_key in [false, true] {
+            let (mut window, _, again) = without_a_browser();
+            let typed = Event::Text("/opt/chrome".into());
+            window.screen.dispatch(typed, &mut window.text);
+            if is_by_key {
+                window.screen.dispatch(key(Key::Enter), &mut window.text);
+            } else {
+                let (pos, button) = (point_on(&window, again), PointerButton::Primary);
+                for event in [
+                    Event::PointerDown { pos, button },
+                    Event::PointerUp { pos, button },
+                ] {
+                    window.screen.dispatch(event, &mut window.text);
+                }
+            }
+            let sent = [restart_with(Some("/opt/chrome"))];
+            assert_eq!(window.requests(), sent, "{is_by_key}");
+        }
+    }
+
     #[test]
     fn a_click_that_began_before_a_loss_neither_opens_nor_connects() {
         let mut window = Window::open();

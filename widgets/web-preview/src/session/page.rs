@@ -529,6 +529,7 @@ pub(super) struct Page {
     left_for_blank: bool,
     refused_page: Option<String>,
     main_request: Option<String>,
+    documents_under_way: VecDeque<String>,
     refusal: Option<String>,
     failure: Option<String>,
     popup_url: Option<String>,
@@ -670,6 +671,7 @@ impl Page {
                 left_for_blank: false,
                 refused_page: None,
                 main_request: None,
+                documents_under_way: VecDeque::new(),
                 refusal: None,
                 failure: None,
                 popup_url: None,
@@ -2017,16 +2019,19 @@ impl Page {
                 page.finish(job, result);
             }
         };
-        let failed = match answer {
+        let told_failure = match answer {
             Ok(answer) if is_download(&answer) => {
                 Some("ダウンロードは許可していないため、開けませんでした".to_owned())
             }
             Ok(answer) => match text_of(&answer, "errorText") {
-                "" => self.navigation.has_failed().then(|| OVERTAKEN.to_owned()),
+                "" => None,
                 text => Some(explained(text)),
             },
             Err(error) => Some(error.message),
         };
+        let is_told_of_a_failure = told_failure.is_some();
+        let is_overtaken = self.navigation.has_failed();
+        let failed = told_failure.or_else(|| is_overtaken.then(|| OVERTAKEN.to_owned()));
         let Some(failed) = failed else {
             if self.navigation.is_unanswered() {
                 self.stay_in_document(state);
@@ -2042,6 +2047,9 @@ impl Page {
         state.load = Load::Failed {
             reason: reason.clone(),
         };
+        if is_told_of_a_failure {
+            state.replace_the_target();
+        }
         answered(self, Err(Error::new(ErrorCode::LoadFailed, reason)));
         self.navigation.on_failure();
         if let Some(reason) = self.refused_page.clone().filter(|_| !self.left_for_blank) {
@@ -2205,19 +2213,30 @@ impl Page {
             "Page.loadEventFired" => self.on_loaded(state),
             "Page.frameStoppedLoading" if of_main_frame => self.on_loaded(state),
             "Network.requestWillBeSent" if of_main_frame && params["type"] == "Document" => {
-                self.main_request = params["requestId"].as_str().map(str::to_owned);
+                let request = text_of(params, "requestId").to_owned();
+                if !self.documents_under_way.contains(&request) {
+                    keep_newest(&mut self.documents_under_way, &request);
+                }
+                self.main_request = Some(request);
                 self.failure = None;
             }
-            "Network.loadingFailed"
-                if self.main_request.is_some()
-                    && params["requestId"].as_str() == self.main_request.as_deref() =>
-            {
-                self.main_request = None;
-                self.failure = Some(explained(text_of(params, "errorText")));
-                state.replace_the_target();
+            "Network.loadingFailed" => {
+                let request = text_of(params, "requestId");
+                if self.main_request.take_if(|main| main == request).is_some() {
+                    self.failure = Some(explained(text_of(params, "errorText")));
+                }
+                if self.no_longer_awaits(request) {
+                    state.replace_the_target();
+                }
             }
             _ => {}
         }
+    }
+
+    fn no_longer_awaits(&mut self, document: &str) -> bool {
+        let under_way = &mut self.documents_under_way;
+        let place = under_way.iter().position(|known| known == document);
+        place.and_then(|place| under_way.remove(place)).is_some()
     }
 
     fn on_loaded(&mut self, state: &mut State) {
@@ -2234,6 +2253,7 @@ impl Page {
         self.arriving.clear();
         self.main_request
             .take_if(|request| request == loader_in(params));
+        self.no_longer_awaits(loader_in(params));
         if !is_restored(params) {
             let frame = self.main_frame.clone();
             let session = self.session.clone();
@@ -3172,16 +3192,27 @@ mod tests {
         );
     }
 
-    fn set_out(stage: &Stage, url: &str) {
-        let request = json!({"requestId": loader_of(url), "loaderId": loader_of(url),
-            "frameId": "main", "type": "Document", "request": {"url": url}});
+    fn request_for_a_document(frame: &str, loader: &str, url: &str) -> Value {
+        json!({"requestId": loader, "loaderId": loader, "frameId": frame, "type": "Document",
+            "request": {"url": url}})
+    }
+
+    fn failure_of(loader: &str) -> Value {
+        json!({"requestId": loader, "errorText": ABORTED})
+    }
+
+    fn set_out_as(stage: &Stage, loader: &str, url: &str) {
+        let request = request_for_a_document("main", loader, url);
         stage.emit(PAGE, "Network.requestWillBeSent", request);
         stage.emit(PAGE, "Page.frameStartedLoading", json!({"frameId": "main"}));
     }
 
+    fn set_out(stage: &Stage, url: &str) {
+        set_out_as(stage, &loader_of(url), url);
+    }
+
     fn end_the_request(stage: &Stage, url: &str) {
-        let failed = json!({"requestId": loader_of(url), "errorText": ABORTED});
-        stage.emit(PAGE, "Network.loadingFailed", failed);
+        stage.emit(PAGE, "Network.loadingFailed", failure_of(&loader_of(url)));
         stage.emit(PAGE, "Page.frameStoppedLoading", json!({"frameId": "main"}));
     }
 
@@ -3205,6 +3236,34 @@ mod tests {
         };
         let download_of_the_page = |stage: &Stage| {
             set_out(stage, NEXT);
+            end_the_request(stage, NEXT);
+        };
+        let end_of_a_replaced_load = |stage: &Stage| {
+            stage.ask(open(FIRST)).unwrap();
+            set_out(stage, FIRST);
+            stage.ask(open(SECOND)).unwrap();
+            set_out(stage, SECOND);
+            end_the_request(stage, FIRST);
+        };
+        let end_of_each_load_of_the_page = |stage: &Stage| {
+            set_out(stage, FIRST);
+            set_out(stage, SECOND);
+            end_the_request(stage, FIRST);
+            end_the_request(stage, SECOND);
+        };
+        let opened_and_committed_before_the_answer = |stage: &Stage| {
+            stage.browser.cdp.hold("Page.navigate");
+            let opening = stage.later(open(NEXT));
+            set_out(stage, NEXT);
+            stage.commit(NEXT);
+            stage.browser.cdp.release("Page.navigate");
+            wait_for(&opening).unwrap();
+            end_the_request(stage, NEXT);
+        };
+        let redirected = |stage: &Stage| {
+            set_out_as(stage, &loader_of(NEXT), FIRST);
+            set_out(stage, NEXT);
+            stage.commit(NEXT);
             end_the_request(stage, NEXT);
         };
         let document_behind_a_failure = |stage: &Stage| {
@@ -3263,15 +3322,28 @@ mod tests {
             let inner = json!({"id": "inner", "parentId": "main", "loaderId": "new"});
             stage.emit(PAGE, "Page.frameNavigated", json!({"frame": inner}));
         };
+        let failed_frame = |stage: &Stage| {
+            let request = request_for_a_document("inner", "inner loader", NEXT);
+            stage.emit(PAGE, "Network.requestWillBeSent", request);
+            stage.emit(PAGE, "Network.loadingFailed", failure_of("inner loader"));
+        };
 
-        let happens: [(&str, Happens, u64); 21] = [
+        let happens: [(&str, Happens, u64); 26] = [
             ("open", &opened, 1),
-            ("refused as a download", &refused_as_a_download, 1),
+            ("refused as a download", &refused_as_a_download, 2),
+            ("end of a replaced load", &end_of_a_replaced_load, 3),
+            ("each load of the page", &end_of_each_load_of_the_page, 2),
+            (
+                "commit before the answer",
+                &opened_and_committed_before_the_answer,
+                2,
+            ),
+            ("redirected load", &redirected, 1),
             ("open without a browser", &open_without_a_browser, 1),
             ("commit", &document_that_was_on_its_way, 1),
             ("restored page", &restore, 1),
             ("download of the page", &download_of_the_page, 1),
-            ("document behind a failure", &document_behind_a_failure, 2),
+            ("document behind a failure", &document_behind_a_failure, 3),
             ("freeze", &freeze, 1),
             ("freeze and go on", &freeze_and_go_on, 2),
             ("failed freeze", &fail_a_freeze, 1),
@@ -3286,6 +3358,7 @@ mod tests {
             ("refused address", &refused_address, 0),
             ("crash", &crash, 0),
             ("frame", &frame, 0),
+            ("failed frame", &failed_frame, 0),
         ];
         for (name, happens, by) in happens {
             let stage = with_short_limits();
@@ -3388,6 +3461,255 @@ mod tests {
                     assert_eq!(stage.view(), newest, "{story}");
                 }
                 assert_eq!(stage.launcher.asked(), launches, "{name}");
+            }
+        }
+    }
+
+    fn failures_of(loader: &str) -> [Result<Value>; 5] {
+        [
+            Ok(
+                json!({"frameId": "main", "loaderId": loader, "isDownload": true,
+                "errorText": ABORTED}),
+            ),
+            Ok(json!({"frameId": "main", "loaderId": loader, "isDownload": true})),
+            Ok(json!({"frameId": "main", "isDownload": true})),
+            Ok(json!({"frameId": "main", "loaderId": loader,
+                "errorText": "net::ERR_CONNECTION_REFUSED"})),
+            Err(unavailable("Cannot navigate to invalid URL")),
+        ]
+    }
+
+    const OLDER_NAVIGATION: &str = "Page.navigate of the older open";
+
+    struct AnswersTheOlderOpenApart {
+        cdp: FakeCdp,
+        navigations: usize,
+    }
+
+    impl Cdp for AnswersTheOlderOpenApart {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            self.navigations += usize::from(method == "Page.navigate");
+            let is_older = method == "Page.navigate" && self.navigations == 2;
+            let method = if is_older { OLDER_NAVIGATION } else { method };
+            self.cdp.send(session, method, params)
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.cdp.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            self.cdp.next(wait)
+        }
+    }
+
+    struct LaunchedWithAnOlderOpen(FakeBrowser);
+
+    impl Launcher for LaunchedWithAnOlderOpen {
+        fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(AnswersTheOlderOpenApart {
+                    cdp: self.0.cdp.clone(),
+                    navigations: 0,
+                }),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    fn opened_with_an_older_open(url: &str) -> (Stage, Receiver<Result<Answer>>) {
+        let browser = FakeBrowser::default();
+        show_a_page(&browser);
+        let launcher = Box::new(LaunchedWithAnOlderOpen(browser.clone()));
+        let stage = Stage::raise_with(launcher, browser, Setting::default());
+        stage.until(|view| view.phase == Phase::Ready);
+        stage.open(HOME);
+        stage.browser.cdp.hold(OLDER_NAVIGATION);
+        let older = stage.later(open(url));
+        stage.wait_for_calls(OLDER_NAVIGATION, 1);
+        (stage, older)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Report {
+        Answer,
+        Network,
+        OtherLoad,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum OtherLoad {
+        Absent,
+        OfThePage,
+        OfAnOlderOpen,
+    }
+
+    struct Loads<'a> {
+        opened: &'a str,
+        sent: &'a str,
+        other: (OtherLoad, &'a str),
+    }
+
+    fn a_failed_load_voids_what_was_aimed_before_each_report(
+        loads: Loads<'_>,
+        answer: &Result<Value>,
+        reports: &[Report],
+    ) {
+        let (other, other_url) = loads.other;
+        let story = format!(
+            "{}, {other:?} {other_url}, {answer:?}, {reports:?}",
+            loads.opened
+        );
+        let (stage, _older) = if other == OtherLoad::OfAnOlderOpen {
+            let (stage, older) = opened_with_an_older_open(other_url);
+            set_out_as(&stage, "other", other_url);
+            (stage, Some(older))
+        } else {
+            (Stage::opened(), None)
+        };
+        let cdp = &stage.browser.cdp;
+        cdp.answer("Page.navigate", answer.clone());
+        cdp.hold("Page.navigate");
+        let opening = stage.later(open(loads.opened));
+        stage.wait_for_calls("Page.navigate", 2);
+        set_out_as(&stage, "own", loads.sent);
+        if other == OtherLoad::OfThePage {
+            set_out_as(&stage, "other", other_url);
+        }
+
+        let mut newest = stage.view();
+        assert_eq!(newest.load, Load::Loading, "{story}");
+        for report in reports {
+            match report {
+                Report::Answer => cdp.release("Page.navigate"),
+                Report::Network => stage.emit(PAGE, "Network.loadingFailed", failure_of("own")),
+                Report::OtherLoad => {
+                    stage.emit(PAGE, "Network.loadingFailed", failure_of("other"));
+                }
+            }
+            let seen = newest;
+            newest = stage.until(|view| view.target > seen.target);
+            let calls = cdp.calls().len();
+            for request in [RELOAD, open(&seen.url), RESTART, Request::Unfreeze] {
+                let late = stage.ask(request.at(seen.target));
+                let refused = Error::new(ErrorCode::Conflict, REPLACED);
+                assert_eq!(late, Err(refused), "{report:?} of {story}");
+            }
+            assert_eq!(cdp.calls().len(), calls, "{report:?} of {story}");
+        }
+
+        let refused = wait_for(&opening).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::LoadFailed, "{story}");
+        let reason = refused.message;
+        assert_eq!(newest.load, Load::Failed { reason }, "{story}");
+        let calls = stage.calls_during(|| {
+            let reloaded = stage.ask(RELOAD.at(newest.target));
+            assert_eq!(reloaded, Ok(Reply::Done), "{story}");
+            let retried = stage.ask(open(&newest.url).at(newest.target));
+            assert_eq!(code(retried), ErrorCode::LoadFailed, "{story}");
+        });
+        assert_eq!(methods(&calls), ["Page.reload", "Page.navigate"], "{story}");
+        assert_eq!(calls[1].params["url"], loads.opened, "{story}");
+    }
+
+    #[test]
+    fn a_failed_load_voids_what_was_aimed_at_it_in_every_order_of_its_reports() {
+        use Report::{Answer, Network};
+        for answer in failures_of("own") {
+            for reports in [&[Answer][..], &[Answer, Network], &[Network, Answer]] {
+                let loads = Loads {
+                    opened: NEXT,
+                    sent: NEXT,
+                    other: (OtherLoad::Absent, ""),
+                };
+                a_failed_load_voids_what_was_aimed_before_each_report(loads, &answer, reports);
+            }
+        }
+    }
+
+    fn fails_beside(other: OtherLoad) {
+        use Report::{Answer, Network, OtherLoad};
+        for answer in failures_of("own") {
+            for reports in [
+                &[Answer, OtherLoad][..],
+                &[OtherLoad, Answer],
+                &[Answer, Network, OtherLoad],
+                &[Answer, OtherLoad, Network],
+                &[Network, Answer, OtherLoad],
+                &[Network, OtherLoad, Answer],
+                &[OtherLoad, Answer, Network],
+                &[OtherLoad, Network, Answer],
+            ] {
+                let loads = Loads {
+                    opened: FIRST,
+                    sent: FIRST,
+                    other: (other, SECOND),
+                };
+                a_failed_load_voids_what_was_aimed_before_each_report(loads, &answer, reports);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_load_voids_what_was_aimed_at_it_while_the_page_starts_another() {
+        fails_beside(OtherLoad::OfThePage);
+    }
+
+    #[test]
+    fn a_failed_load_voids_what_was_aimed_at_it_while_an_older_open_is_unanswered() {
+        fails_beside(OtherLoad::OfAnOlderOpen);
+    }
+
+    #[test]
+    fn a_failed_load_voids_what_was_aimed_at_it_however_alike_another_address_reads() {
+        let [named, _, unnamed, ..] = failures_of("own");
+        let root = "http://localhost:3000/?q=1";
+        for (opened, sent, other_url) in [
+            (
+                "http://127.1:3000/next",
+                "http://127.0.0.1:3000/next",
+                "http://localhost:3000/next",
+            ),
+            (
+                "http://日本.example/next",
+                "http://xn--wgv71a.example/next",
+                "http://localhost/next",
+            ),
+            (
+                "http://localhost:3000/it's",
+                "http://localhost:3000/it's",
+                "http://localhost:3000/it%27s",
+            ),
+            (
+                "http://localhost:3000/next?q=|",
+                "http://localhost:3000/next?q=|",
+                "http://localhost:3000/next?q=%7C",
+            ),
+            (FIRST, FIRST, "http://localhost:3000/FIRST"),
+            (FIRST, FIRST, "http://localhost:3000/first/"),
+            ("http://localhost:3000?q=1", root, root),
+            (root, root, "http://localhost:3000?q=1"),
+            (FIRST, FIRST, FIRST),
+        ] {
+            for other in [OtherLoad::OfThePage, OtherLoad::OfAnOlderOpen] {
+                for (answer, reports) in [
+                    (&named, &[Report::Network, Report::Answer][..]),
+                    (&unnamed, &[Report::OtherLoad, Report::Answer]),
+                ] {
+                    let loads = Loads {
+                        opened,
+                        sent,
+                        other: (other, other_url),
+                    };
+                    a_failed_load_voids_what_was_aimed_before_each_report(loads, answer, reports);
+                }
             }
         }
     }
@@ -5951,12 +6273,14 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         bench.load();
         bench.settle();
         assert_eq!(bench.shows(), (SECOND, &Load::Loading));
+        let target = bench.state.view().target;
         bench.navigated(1, json!({"loaderId": loader_of(SECOND)}));
         let error = newer.try_recv().unwrap().unwrap_err();
         assert_eq!(error.code, ErrorCode::LoadFailed);
         bench.settle();
         let reason = error.message;
         assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
+        assert_eq!(bench.state.view().target, target);
     }
 
     #[test]
@@ -6050,6 +6374,21 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             let newest = bench.open(SECOND);
             bench.answered(json!({"loaderId": loader_of(SECOND)}));
             assert!(newest.try_recv().unwrap().is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_loads_that_have_not_ended_are_remembered_within_a_bound() {
+        let mut bench = Bench::new();
+        for number in 0..=MAX_LOADERS {
+            let request = request_for_a_document("main", &number.to_string(), FIRST);
+            bench.emit("Network.requestWillBeSent", request);
+        }
+        assert_eq!(bench.page.documents_under_way.len(), MAX_LOADERS);
+        for number in [1, MAX_LOADERS] {
+            let before = bench.state.view().target;
+            bench.emit("Network.loadingFailed", failure_of(&number.to_string()));
+            assert_eq!(bench.state.view().target, before + 1, "{number}");
         }
     }
 

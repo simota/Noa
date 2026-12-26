@@ -2055,7 +2055,7 @@ impl Page {
         answer: Result<Value>,
     ) {
         if self.goes_on_with_the_load_under_way(job, request, &answer) {
-            return;
+            return state.replace_the_target();
         }
         let is_download = |answer: &Value| answer["isDownload"] == true;
         let (loader, is_given_up) = match &answer {
@@ -3624,6 +3624,7 @@ mod tests {
             let (stage, older) = opened_with_an_older_open(NEXT);
             let ignored = Ok(json!({"frameId": "main", "errorText": ABORTED}));
             stage.browser.cdp.answer("Page.navigate", ignored);
+            stage.browser.cdp.hold("Page.navigate");
             let newer = stage.later(open(NEXT));
             assert_eq!(
                 wait_for(&older).unwrap_err(),
@@ -3631,8 +3632,17 @@ mod tests {
                 "{outcome}"
             );
             stage.wait_for_calls("Page.navigate", 2);
-            let opened = stage.view();
+            let accepted = stage.view();
+            stage.browser.cdp.release("Page.navigate");
+            let opened = stage.until(|view| view.target > accepted.target);
             assert_eq!((opened.url.as_str(), &opened.load), (NEXT, &Load::Loading));
+            let calls = stage.calls_during(|| {
+                for request in [RELOAD, open(NEXT), RESTART, Request::Unfreeze] {
+                    let late = stage.ask(request.at(accepted.target));
+                    assert_eq!(late, Err(Error::new(ErrorCode::Conflict, REPLACED)));
+                }
+            });
+            assert_eq!(calls, []);
             assert!(newer.try_recv().is_err());
 
             stage.browser.cdp.answer(OLDER_NAVIGATION, Ok(outcome));

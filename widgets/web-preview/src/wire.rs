@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
     Annotation, ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, FrameMeta,
@@ -171,6 +171,13 @@ impl Request {
     }
 }
 
+pub fn replaced_by_another_open() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "別のアドレスが開かれたため、この読み込みは中止されました",
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkRequest {
@@ -307,7 +314,6 @@ pub fn read_message<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorCode;
     use crate::limits::{MAX_CLIENT_JSON, PROTOCOL_VERSION};
     use crate::model::ImageFormat;
 

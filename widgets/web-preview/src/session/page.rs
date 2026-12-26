@@ -16,7 +16,9 @@ use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
 use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
-use crate::wire::{Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot};
+use crate::wire::{
+    Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, replaced_by_another_open,
+};
 use crate::{policy, redact};
 
 pub(super) type Answers = mpsc::Sender<Result<Answer>>;
@@ -1163,10 +1165,7 @@ impl Page {
     fn answer_replaced_opens(&mut self, state: &State, newest: Option<u64>) {
         let error = match &state.load {
             Load::Failed { reason } => Error::new(ErrorCode::LoadFailed, reason),
-            _ => Error::new(
-                ErrorCode::Conflict,
-                "別のアドレスが開かれたため、この読み込みは中止されました",
-            ),
+            _ => replaced_by_another_open(),
         };
         for (&number, job) in &mut self.jobs {
             if job.when_late == WhenLate::ShowSession

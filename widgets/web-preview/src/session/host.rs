@@ -23,7 +23,7 @@ use crate::model::{
     PromptDraft, SessionView, Viewport,
 };
 use crate::outbox::Outbox;
-use crate::wire::{MarkRequest, Reply, Request};
+use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy};
 
 const QUEUE: usize = 64;
@@ -1063,13 +1063,7 @@ impl Worker {
         match &mut self.launching {
             Some(launching) => {
                 if let Some(earlier) = launching.open.replace(answer) {
-                    reply(
-                        earlier,
-                        Err(Error::new(
-                            ErrorCode::Conflict,
-                            "別のアドレスが開かれたため、この読み込みは中止されました",
-                        )),
-                    );
+                    reply(earlier, Err(replaced_by_another_open()));
                 }
             }
             None => self.launch(Launching {
@@ -2952,6 +2946,40 @@ mod tests {
             assert_eq!(stage.view().viewport, shown);
             assert_eq!(metrics(&stage.browser), [1280, 820]);
         }
+    }
+
+    #[test]
+    fn an_open_that_another_one_replaced_says_so_and_a_refused_one_does_not() {
+        let open = |path: &str| Request::Open {
+            url: format!("http://localhost:3000/{path}"),
+            viewport: None,
+        };
+        for held in ["Target.getTargets", "Page.navigate"] {
+            let launcher = FakeLauncher::new();
+            let browser = launcher.add();
+            show_a_page(&browser);
+            browser.cdp.hold(held);
+            let stage = Stage::raise(launcher, browser, Setting::default());
+            if held == "Page.navigate" {
+                stage.until(|view| view.phase == Phase::Ready);
+            }
+            let before = stage.view().target;
+            let older = stage.later(open("older"));
+            let newer = stage.later(open("newer"));
+            let answer = wait_for(&older).unwrap_err();
+            assert_eq!(answer, replaced_by_another_open(), "{held}");
+            stage.browser.cdp.release(held);
+            wait_for(&newer).unwrap();
+            assert!(stage.view().target >= before + 2, "{held}");
+        }
+
+        let stage = Stage::opened();
+        stage.freeze();
+        let before = stage.view().target;
+        let refused = stage.ask(open("refused")).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert_ne!(refused, replaced_by_another_open());
+        assert_eq!(stage.view().target, before);
     }
 
     #[test]

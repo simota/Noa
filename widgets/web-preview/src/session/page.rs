@@ -3927,6 +3927,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_typed_address_is_opened_as_entered_also_when_it_reads_like_the_one_on_show() {
+        for (typed, of_another_window) in [
+            (
+                "http://localhost:3000/export",
+                "http://dummy:1@localhost:3000/export",
+            ),
+            (
+                "http://localhost:3000/export?token=[非表示]",
+                "http://localhost:3000/export?token=dummy",
+            ),
+        ] {
+            let stage = Stage::opened();
+            let opened = |request: Request| {
+                let before = stage.browser.cdp.calls_of("Page.navigate").len();
+                stage.ask(request).unwrap();
+                let navigations = stage.browser.cdp.calls_of("Page.navigate");
+                assert_eq!(navigations.len(), before + 1);
+                navigations[before].params["url"].clone()
+            };
+            assert_eq!(opened(open(of_another_window)), of_another_window);
+            stage.commit(of_another_window);
+            stage.settle();
+            let seen = stage.view();
+            assert_eq!(seen.url, typed);
+
+            let again = open(&seen.url).at(seen.target);
+            assert_eq!(opened(again), of_another_window);
+            assert_eq!(opened(open(typed)), typed);
+        }
+    }
+
     fn next_frame(outbox: &Outbox) -> Option<crate::model::FrameMeta> {
         let mut waiting = std::iter::from_fn(|| outbox.next(Duration::ZERO));
         waiting.find_map(|outgoing| match outgoing {

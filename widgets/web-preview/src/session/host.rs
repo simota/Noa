@@ -942,14 +942,19 @@ impl Worker {
         target == self.state.target && is_there
     }
 
-    fn on_request(&mut self, request: Request, answer: Answers) {
-        let request = match request {
-            Request::At { target, request } if self.is_on_show(target, &request) => {
-                return self.on_request(*request, answer);
+    fn on_request(&mut self, mut request: Request, answer: Answers) {
+        let mut is_aimed = false;
+        while let Request::At {
+            target,
+            request: inside,
+        } = request
+        {
+            if !self.is_on_show(target, &inside) {
+                return reply(answer, Err(replaced_meanwhile()));
             }
-            Request::At { .. } => return reply(answer, Err(replaced_meanwhile())),
-            request => request,
-        };
+            request = *inside;
+            is_aimed = true;
+        }
         let is_held = self
             .live
             .as_ref()
@@ -980,7 +985,16 @@ impl Worker {
             }
             Request::FeedbackPrompt => return self.order_prompt(answer),
             Request::Restart { browser } => return self.restart(browser, answer),
-            Request::Open { url, viewport } => return self.open(&url, viewport, answer),
+            Request::Open { viewport, .. } if is_aimed => {
+                let on_show = self.state.url.clone();
+                let file_root = self.state.file_root.as_deref();
+                let url = policy::check(&on_show, file_root).map(|()| on_show);
+                return self.open(url, viewport, answer);
+            }
+            Request::Open { url, viewport } => {
+                let url = policy::normalize(&url, self.state.file_root.as_deref());
+                return self.open(url, viewport, answer);
+            }
             Request::SetViewport { viewport } => {
                 return self.resize(checked_viewport(viewport), answer);
             }
@@ -1028,15 +1042,7 @@ impl Worker {
         });
     }
 
-    fn open(&mut self, entered: &str, viewport: Option<Viewport>, answer: Answers) {
-        let file_root = self.state.file_root.as_deref();
-        let last_address = &self.state.url;
-        let is_last_address = !last_address.is_empty() && entered == shown_url(last_address);
-        let url = if is_last_address {
-            policy::check(last_address, file_root).map(|()| last_address.clone())
-        } else {
-            policy::normalize(entered, file_root)
-        };
+    fn open(&mut self, url: Result<String>, viewport: Option<Viewport>, answer: Answers) {
         let checked = url.and_then(|url| Ok((url, viewport.map(checked_viewport).transpose()?)));
         let (url, viewport) = match checked {
             Ok(checked) => checked,
@@ -2983,22 +2989,19 @@ mod tests {
     }
 
     #[test]
-    fn the_address_shown_has_no_secret_and_stands_for_the_real_one() {
+    fn the_address_shown_has_no_secret_and_stands_for_the_real_one_under_its_number() {
         let real = "http://me:pw-dummy@localhost:3000/?token=tok-dummy&page=2";
         let stage = Stage::opened();
         let outbox = Outbox::new();
         stage.host.attach(outbox.clone());
-        let open = |url: &str| {
-            let url = url.to_owned();
-            match stage.ask(Request::Open {
-                url,
-                viewport: None,
-            }) {
-                Ok(Reply::Session(view)) => *view,
-                other => panic!("{other:?}"),
-            }
+        let open = |url: &str| Request::Open {
+            url: url.to_owned(),
+            viewport: None,
         };
-        let replied = open(real);
+        let replied = match stage.ask(open(real)) {
+            Ok(Reply::Session(view)) => *view,
+            other => panic!("{other:?}"),
+        };
         stage.commit(real);
         stage.emit(PAGE, "Page.loadEventFired", json!({}));
         let shown = stage.until(|view| view.load == Load::Loaded);
@@ -3015,7 +3018,7 @@ mod tests {
         }
         assert!(shown.url.contains("page=2"), "{}", shown.url);
 
-        open(&shown.url);
+        stage.ask(open(&shown.url).at(shown.target)).unwrap();
         let navigations = stage.browser.cdp.calls_of("Page.navigate");
         assert_eq!(navigations.last().unwrap().params["url"], real);
 

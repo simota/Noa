@@ -893,8 +893,8 @@ mod tests {
         let (connect, hosts) = hosts();
         let mut watched = Watched::over(connect);
         let mut host = take_a_session(&mut watched, &hosts);
-        drop(watched);
         host.set_read_timeout(Some(LONG)).unwrap();
+        drop(watched);
         let next = wire::read_message::<ClientMessage>(&mut host, MAX_CLIENT_JSON);
         assert_eq!(next.unwrap(), None);
     }

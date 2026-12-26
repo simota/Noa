@@ -322,7 +322,7 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
         "/opener" => named(
             "Opener",
             "<button id=open style='width: 100px; height: 40px'\
-             onclick=\"window.open('/popup')\">open</button>",
+             onclick=\"window.open('/popup')\">open</button><input id=field>",
         ),
         "/animation" => named(
             "Animation",
@@ -1198,7 +1198,9 @@ fn popup(world: &World) {
     window.live_picture("a frame after the popup", |_, picture| {
         shows_at(picture, (200.0, 400.0), BLUE)
     });
-    assert_eq!(session.evaluate("location.pathname"), "/opener");
+    session.ask(&["type", "続き", "--selector", "#field"]);
+    let typed = session.evaluate("location.pathname + field.value");
+    assert_eq!(typed, "/opener続き");
 }
 
 fn animation(world: &World) {

@@ -28,6 +28,7 @@ pub(crate) struct UiState {
     pub resized: Asked,
     pub added: Asked,
     pub inspected: Asked,
+    pub frozen: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -151,6 +152,10 @@ impl<T: Clone + PartialEq> Offered<T> {
 
     pub fn is_rewritten_on_show(&mut self, rewrite: impl FnMut(&mut T)) {
         self.on_show.iter_mut().for_each(rewrite);
+    }
+
+    pub fn newest(&self) -> Option<&T> {
+        self.newest.as_ref()
     }
 
     pub fn go_on_as(&mut self, offer: Option<T>) {

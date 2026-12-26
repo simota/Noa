@@ -55,33 +55,43 @@ fn is_frozen(state: &UiState) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Offer {
-    Annotate,
-    EndAnnotating,
-    Resume,
+    Annotate { target: u64 },
+    GiveUpTheFreeze,
+    EndAnnotating { target: u64 },
+    Resume { target: u64 },
 }
 
 impl Offer {
     fn of(state: &UiState) -> Option<Self> {
+        let is_awaited = matches!(state.frozen, Asked::Open(_));
+        if state.mode == Mode::Annotate && is_awaited {
+            return Some(Offer::GiveUpTheFreeze);
+        }
+        let target = state.view.as_ref()?.target;
         match state.mode {
-            Mode::Annotate => Some(Offer::EndAnnotating),
-            Mode::Browse if is_frozen(state) => Some(Offer::Resume),
-            Mode::Browse => has_a_page(state).then_some(Offer::Annotate),
+            Mode::Annotate => Some(Offer::EndAnnotating { target }),
+            Mode::Browse if is_frozen(state) => Some(Offer::Resume { target }),
+            Mode::Browse => has_a_page(state).then_some(Offer::Annotate { target }),
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Offer::Annotate | Offer::EndAnnotating => ANNOTATE,
-            Offer::Resume => RESUME,
+            Offer::Resume { .. } => RESUME,
+            _ => ANNOTATE,
         }
     }
 
-    fn action(self, target: u64) -> Action {
+    fn action(self) -> Action {
         match self {
-            Offer::Annotate => Action::SetMode(Mode::Annotate),
-            Offer::EndAnnotating => Action::SetMode(Mode::Browse),
-            Offer::Resume => Action::Request(Request::Unfreeze.at(target)),
+            Offer::Annotate { .. } => Action::SetMode(Mode::Annotate),
+            Offer::GiveUpTheFreeze | Offer::EndAnnotating { .. } => Action::SetMode(Mode::Browse),
+            Offer::Resume { target } => Action::Request(Request::Unfreeze.at(target)),
         }
+    }
+
+    fn is_granted_as(self, next: Option<Self>) -> bool {
+        self == Offer::GiveUpTheFreeze && matches!(next, Some(Offer::EndAnnotating { .. }))
     }
 }
 
@@ -213,8 +223,7 @@ pub(crate) struct Toolbar {
     session: Option<Viewport>,
     shown_url: String,
     edited: bool,
-    annotating: Offered<(Offer, u64)>,
-    awaits_its_picture_in: Option<u64>,
+    annotating: Offered<Offer>,
     reload_button: Offered<Action>,
     reload_key: Offered<Action>,
     address_on_show: Offered<Action>,
@@ -237,18 +246,12 @@ impl Toolbar {
             offered.follow(request.map(Action::Request));
         }
 
-        let annotating = Offer::of(state).zip(view.map(|view| view.target));
-        let annotated_stretch = view
-            .filter(|_| state.mode == Mode::Annotate)
-            .map(|view| view.live);
-        let has_its_picture = is_frozen(state);
-        let awaited = self.awaits_its_picture_in.take();
-        if has_its_picture && awaited.is_some() && awaited == annotated_stretch {
-            self.annotating.go_on_as(annotating);
+        let (last, next) = (self.annotating.newest().copied(), Offer::of(state));
+        if last.is_some_and(|last| last.is_granted_as(next)) {
+            self.annotating.go_on_as(next);
         } else {
-            self.annotating.follow(annotating);
+            self.annotating.follow(next);
         }
-        self.awaits_its_picture_in = annotated_stretch.filter(|_| !has_its_picture);
     }
 
     fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
@@ -408,8 +411,7 @@ impl Toolbar {
 
     fn press(&self, source: WidgetId, state: &UiState) -> Option<Action> {
         if source == self.annotate {
-            let taken = self.annotating.taken();
-            return taken.map(|(offer, target)| offer.action(*target));
+            return self.annotating.taken().copied().map(Offer::action);
         }
         if source == self.reload {
             return self.reload_button.taken().cloned();
@@ -540,7 +542,6 @@ impl Panel for Toolbar {
             shown_url: String::new(),
             edited: false,
             annotating: Offered::new(),
-            awaits_its_picture_in: None,
             reload_button: Offered::new(),
             reload_key: Offered::new(),
             address_on_show: Offered::new(),
@@ -818,6 +819,7 @@ mod tests {
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
+                frozen: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);
@@ -2048,7 +2050,7 @@ mod tests {
         type Change = fn(&mut SessionView);
         let new_title: Change = |view| view.title.push('題');
         let ended = Action::SetMode(Mode::Browse);
-        let stories: [(Mode, Change, Change, Action); 4] = [
+        let stories: [(Mode, Change, Change, Action); 3] = [
             (
                 Mode::Browse,
                 |_| {},
@@ -2061,8 +2063,7 @@ mod tests {
                 new_title,
                 Action::Request(Request::Unfreeze.at(2)),
             ),
-            (Mode::Annotate, hear_of_a_freeze, new_title, ended.clone()),
-            (Mode::Annotate, |_| {}, hear_of_a_freeze, ended),
+            (Mode::Annotate, hear_of_a_freeze, new_title, ended),
         ];
         for (mode, before, meanwhile, expected) in stories {
             let mut bench = Bench::new();
@@ -2074,6 +2075,49 @@ mod tests {
             bench.send(Event::PointerDown { pos, button });
             bench.change(meanwhile);
             assert_eq!(bench.send(Event::PointerUp { pos, button }), [expected]);
+        }
+    }
+
+    #[test]
+    fn a_click_that_gives_the_awaited_freeze_up_goes_on_until_that_freeze_has_ended() {
+        type News = fn(&mut Bench);
+        let picture: News = |bench| hear_of_a_freeze(bench.view());
+        let other_picture: News = |bench| hear_of_another_freeze(bench.view());
+        let granted: News = |bench| bench.state.frozen = Asked::Done(1);
+        let refused: News = |bench| {
+            bench.state.frozen = Asked::Refused(1);
+            bench.state.mode = Mode::Browse;
+        };
+        let stories: [(&[News], bool); 6] = [
+            (&[], true),
+            (&[picture], true),
+            (&[picture, granted], true),
+            (&[picture, other_picture], true),
+            (&[picture, granted, other_picture], false),
+            (&[picture, refused], false),
+        ];
+        for (place, (news, counts)) in stories.into_iter().enumerate() {
+            for is_drawn_in_between in [false, true] {
+                let mut bench = Bench::new();
+                bench.state.mode = Mode::Annotate;
+                bench.state.frozen = Asked::Open(1);
+                bench.change(|_| {});
+                let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                let button = PointerButton::Primary;
+                bench.send(Event::PointerDown { pos, button });
+                for hear in news {
+                    hear(&mut bench);
+                    bench.sync();
+                    if is_drawn_in_between {
+                        bench.settle();
+                    }
+                }
+                let ended = [Action::SetMode(Mode::Browse)];
+                let released = bench.send(Event::PointerUp { pos, button });
+                let story = format!("{place}, {is_drawn_in_between}");
+                assert_eq!(released, ended[..usize::from(counts)], "{story}");
+            }
         }
     }
 

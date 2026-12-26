@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -135,7 +134,6 @@ enum Waiting {
         was_outdated_once: bool,
     },
     Freeze,
-    FreezeStatus,
     Element {
         is_of_a_selector: bool,
     },
@@ -157,6 +155,7 @@ impl Waiting {
             Waiting::Resize => Some(&mut state.resized),
             Waiting::Annotation { editing: None, .. } => Some(&mut state.added),
             Waiting::Element { .. } => Some(&mut state.inspected),
+            Waiting::Freeze => Some(&mut state.frozen),
             _ => None,
         }
     }
@@ -218,9 +217,6 @@ impl Pending {
             );
         self.replies.retain(|_, waiting| {
             match (waiting, asked) {
-                (Waiting::Freeze | Waiting::FreezeStatus, _) => {
-                    return *action != Action::SetMode(Mode::Annotate);
-                }
                 (Waiting::Prompt { .. }, Some(Request::FeedbackPrompt))
                 | (Waiting::Element { .. }, Some(Request::Inspect { .. })) => return false,
                 (
@@ -238,13 +234,6 @@ impl Pending {
             }
             true
         });
-    }
-
-    fn gives_a_freeze_up(&mut self) -> bool {
-        let is_a_freeze = |_: &u64, waiting: &mut Waiting| {
-            matches!(waiting, Waiting::Freeze | Waiting::FreezeStatus)
-        };
-        self.replies.extract_if(is_a_freeze).count() > 0
     }
 
     fn annotation_succeeded(
@@ -306,8 +295,7 @@ impl Pending {
         let Some(view) = &state.view else {
             return;
         };
-        let has_no_picture = view.frozen.is_none() && !self.has(Waiting::FreezeStatus);
-        if view.phase != Phase::Ready || has_no_picture {
+        if view.phase != Phase::Ready || view.frozen.is_none() {
             state.mode = Mode::Browse;
         }
     }
@@ -379,7 +367,6 @@ pub(crate) struct WebPreview {
     state: UiState,
     link: Option<Box<dyn HostLink>>,
     pending: Pending,
-    newest_freeze: u64,
     counters: Counters,
     notice: String,
     is_notice_of_a_selector: bool,
@@ -442,6 +429,7 @@ impl WebPreview {
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
+            frozen: Asked::Never,
             wake,
         };
         Self::build(identity, state, Some(link))
@@ -558,7 +546,6 @@ impl WebPreview {
             state,
             link,
             pending: Pending::default(),
-            newest_freeze: a_number_no_other_window_has(),
             counters: Counters::default(),
             notice: String::new(),
             is_notice_of_a_selector: false,
@@ -724,6 +711,7 @@ impl WebPreview {
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
         self.state.inspected = Asked::Never;
+        self.state.frozen = Asked::Never;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -777,13 +765,7 @@ impl WebPreview {
                 },
                 result,
             ) => self.on_prompt(id, newest_before, was_outdated_once, result),
-            (Waiting::Freeze, Ok(Reply::Done)) => {
-                self.ask(Request::Status, Waiting::FreezeStatus);
-            }
-            (Waiting::Freeze, Err(error)) => {
-                self.state.mode = Mode::Browse;
-                self.say(error.message);
-            }
+            (Waiting::Freeze, result) => self.on_freeze(result),
             (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
@@ -826,6 +808,29 @@ impl WebPreview {
                 Err(_),
             ) => {}
             (_, Err(error)) => self.say(error.message),
+        }
+    }
+
+    fn on_freeze(&mut self, result: Result<Reply>) {
+        let is_given_up = self.state.mode == Mode::Browse;
+        match result {
+            Ok(Reply::Session(frozen)) => {
+                let target = frozen.target;
+                self.on_view(*frozen);
+                let is_on_show = |view: &SessionView| view.target == target;
+                if !self.state.view.as_ref().is_some_and(is_on_show) {
+                    self.state.mode = Mode::Browse;
+                } else if is_given_up {
+                    let is_deliberate = false;
+                    let end = Request::Unfreeze.at(target);
+                    self.ask(end, Waiting::Other { is_deliberate });
+                }
+            }
+            Err(error) if !is_given_up => {
+                self.state.mode = Mode::Browse;
+                self.say(error.message);
+            }
+            _ => {}
         }
     }
 
@@ -1048,32 +1053,26 @@ impl WebPreview {
     fn set_mode(&mut self, mode: Mode) {
         self.state.mode = mode;
         match mode {
-            Mode::Annotate => {
-                self.show_tab(FEEDBACK_TAB);
-                self.newest_freeze = self.newest_freeze.wrapping_add(1);
-                let freeze = Request::Freeze.own(self.newest_freeze);
-                self.ask(freeze, Waiting::Freeze);
-            }
+            Mode::Annotate => self.begin_annotating(),
             Mode::Browse => self.end_annotating(),
         }
     }
 
-    fn end_annotating(&mut self) {
-        let may_be_of_another_window = self.pending.gives_a_freeze_up();
-        let end = if may_be_of_another_window {
-            Request::Unfreeze.own(self.newest_freeze)
-        } else if let Some(view) = &self.state.view {
-            Request::Unfreeze.at(view.target)
-        } else {
-            return;
-        };
-        let is_deliberate = !may_be_of_another_window;
-        self.ask(end, Waiting::Other { is_deliberate });
+    fn begin_annotating(&mut self) {
+        self.show_tab(FEEDBACK_TAB);
+        if !self.pending.has(Waiting::Freeze) {
+            self.ask(Request::Freeze, Waiting::Freeze);
+        }
     }
-}
 
-fn a_number_no_other_window_has() -> u64 {
-    RandomState::new().hash_one(())
+    fn end_annotating(&mut self) {
+        let shown = self.state.view.as_ref().map(|view| view.target);
+        if let Some(target) = shown.filter(|_| !self.pending.has(Waiting::Freeze)) {
+            let is_deliberate = true;
+            let end = Request::Unfreeze.at(target);
+            self.ask(end, Waiting::Other { is_deliberate });
+        }
+    }
 }
 
 impl Screen for WebPreview {
@@ -1269,6 +1268,9 @@ fn what_the_page_does(state: &UiState) -> String {
             "注釈モード: ページは止まっています".into()
         }
         (Phase::Ready, _) if state.mode == Mode::Annotate => "ページの停止を待っています".into(),
+        (Phase::Ready, _) if matches!(state.frozen, Asked::Open(_)) => {
+            "注釈の取り消しを待っています".into()
+        }
         (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
         (Phase::Ready, Load::Loaded) => view.title.clone(),
     }
@@ -1332,6 +1334,7 @@ mod canned {
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
+            frozen: Asked::Never,
             wake: Arc::new(|| {}),
         }
     }
@@ -1602,7 +1605,6 @@ mod canned {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashSet;
     use std::rc::Rc;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
@@ -1672,7 +1674,6 @@ mod tests {
                 text,
                 now: 0.0,
             };
-            window.screen.newest_freeze = 0;
             window.receive([LinkEvent::Connected]);
             window
         }
@@ -2047,49 +2048,37 @@ mod tests {
         assert_eq!(window.requests()[1..], [seqs_after(None)]);
     }
 
-    fn freeze(number: u64) -> Request {
-        Request::Freeze.own(number)
-    }
-
-    fn give_up(number: u64) -> Request {
-        Request::Unfreeze.own(number)
-    }
-
     #[test]
     fn annotating_freezes_the_page_and_browsing_releases_it() {
-        for is_settled in [false, true] {
+        for is_given_up in [false, true] {
             let mut window = Window::open();
             window.receive([version(1, false)]);
             window.screen.perform(Action::SetMode(Mode::Annotate));
             window.screen.perform(Action::SetMode(Mode::Annotate));
-            assert_eq!(window.requests(), [freeze(1)]);
-            window.answer(&freeze(1), Ok(Reply::Done));
             window.receive([version(1, false), version(2, true)]);
-            if is_settled {
-                window.answer(&Request::Status, status(2, true));
+            if !is_given_up {
+                window.answer(&Request::Freeze, session(2, true));
             }
             assert_eq!(window.state().mode, Mode::Annotate);
+            assert_eq!(window.requests(), [Request::Freeze]);
             window.screen.perform(Action::SetMode(Mode::Browse));
-            let ended = if is_settled {
-                Request::Unfreeze.at(1)
-            } else {
-                give_up(1)
-            };
-            assert_eq!(window.requests()[1..], [Request::Status, ended]);
+            let is_awaited = what_the_page_does(window.state()).contains("取り消しを待って");
+            assert_eq!(is_awaited, is_given_up);
+            if is_given_up {
+                assert_eq!(window.requests(), [Request::Freeze]);
+                window.answer(&Request::Freeze, session(2, true));
+            }
+            let ended = Request::Unfreeze.at(1);
+            assert_eq!(window.requests(), [Request::Freeze, ended]);
+            assert_eq!(window.state().mode, Mode::Browse);
         }
-    }
-
-    #[test]
-    fn no_two_windows_give_their_freezes_the_same_number() {
-        let numbers = (0..100).map(|_| a_number_no_other_window_has());
-        assert_eq!(numbers.collect::<HashSet<_>>().len(), 100);
     }
 
     #[test]
     fn a_refused_freeze_returns_to_browsing_with_its_cause() {
         let mut window = Window::open();
         window.screen.perform(Action::SetMode(Mode::Annotate));
-        window.answer(&freeze(1), Err(refusal(ErrorCode::Conflict)));
+        window.answer(&Request::Freeze, Err(refusal(ErrorCode::Conflict)));
         assert_eq!(window.state().mode, Mode::Browse);
         assert_eq!(window.screen.notice, "理由");
     }
@@ -2106,13 +2095,12 @@ mod tests {
         ] {
             let mut window = Window::open();
             window.screen.perform(Action::SetMode(Mode::Annotate));
-            window.answer(&freeze(1), Ok(Reply::Done));
+            window.answer(&Request::Freeze, session(1, true));
             window.receive([version(1, true)]);
-            window.answer(&Request::Status, status(1, true));
             assert_eq!(window.state().mode, Mode::Annotate);
             window.receive([ending]);
             assert_eq!(window.state().mode, Mode::Browse);
-            assert_eq!(window.requests(), [freeze(1), Request::Status]);
+            assert_eq!(window.requests(), [Request::Freeze]);
         }
     }
 
@@ -2146,7 +2134,7 @@ mod tests {
         })
     }
 
-    fn status(revision: u64, stopped: bool) -> Result<Reply> {
+    fn session(revision: u64, stopped: bool) -> Result<Reply> {
         let LinkEvent::Session(view) = version(revision, stopped) else {
             unreachable!()
         };
@@ -2162,18 +2150,17 @@ mod tests {
                 window.screen.perform(Action::SetMode(Mode::Annotate));
                 let mut revision = 2;
                 if reenter {
-                    window.answer(&freeze(1), Ok(Reply::Done));
-                    window.receive([version(2, true)]);
+                    window.answer(&Request::Freeze, session(2, true));
                     window.screen.perform(Action::SetMode(Mode::Browse));
                     window.screen.perform(Action::SetMode(Mode::Annotate));
-                    window.answer(&give_up(1), Ok(Reply::Done));
+                    window.answer(&Request::Unfreeze.at(1), Ok(Reply::Done));
                     revision = 3;
                 }
                 window.receive([version(revision, false)]);
                 if view_first {
                     window.receive([version(revision + 1, true)]);
                 }
-                window.answer(&freeze(1 + u64::from(reenter)), Ok(Reply::Done));
+                window.answer(&Request::Freeze, session(revision + 1, true));
                 assert_eq!(window.state().mode, Mode::Annotate);
                 if !view_first {
                     window.receive([version(revision + 1, true)]);
@@ -2185,7 +2172,7 @@ mod tests {
     }
 
     #[test]
-    fn a_freeze_check_obeys_the_newest_view_and_the_last_mode_change() {
+    fn the_answer_to_a_freeze_obeys_the_newest_view_and_the_last_mode_change() {
         for (later, expected) in [
             (None, Mode::Annotate),
             (Some(version(5, false)), Mode::Browse),
@@ -2195,10 +2182,9 @@ mod tests {
             window.receive([version(1, false)]);
             window.screen.perform(Action::SetMode(Mode::Annotate));
             window.receive([version(3, false)]);
-            window.answer(&freeze(1), Ok(Reply::Done));
-            assert_eq!(window.requests(), [freeze(1), Request::Status]);
             window.receive(later);
-            window.answer(&Request::Status, status(4, true));
+            window.answer(&Request::Freeze, session(4, true));
+            assert_eq!(window.requests(), [Request::Freeze]);
             assert_eq!(window.state().mode, expected);
             window.receive([version(6, false)]);
             assert_eq!(window.state().mode, Mode::Browse);
@@ -2208,32 +2194,34 @@ mod tests {
         window.receive([version(1, false)]);
         window.screen.perform(Action::SetMode(Mode::Annotate));
         window.receive([version(3, false)]);
-        window.answer(&freeze(1), Ok(Reply::Done));
         window.screen.perform(Action::SetMode(Mode::Browse));
-        window.answer(&Request::Status, status(4, true));
+        window.answer(&Request::Freeze, session(4, true));
         window.receive([version(4, true)]);
         assert_eq!(window.state().mode, Mode::Browse);
-        assert_eq!(window.requests().last(), Some(&give_up(1)));
+        assert_eq!(window.requests().last(), Some(&Request::Unfreeze.at(1)));
     }
 
     #[test]
-    fn a_freeze_check_can_fail_or_be_superseded() {
-        for cancel in [false, true] {
-            let mut window = Window::open();
-            window.receive([version(1, false)]);
-            window.screen.perform(Action::SetMode(Mode::Annotate));
-            window.answer(&freeze(1), Ok(Reply::Done));
-            if cancel {
-                window.screen.perform(Action::SetMode(Mode::Browse));
+    fn a_freeze_that_is_wanted_again_before_its_answer_is_asked_for_once() {
+        for is_wanted_again in [false, true] {
+            for is_done in [false, true] {
+                let mut window = Window::open();
+                window.receive([version(1, false)]);
                 window.screen.perform(Action::SetMode(Mode::Annotate));
-            }
-            window.answer(&Request::Status, Err(refusal(ErrorCode::Timeout)));
-            if cancel {
-                assert_eq!(window.state().mode, Mode::Annotate);
-                assert!(window.screen.notice.is_empty());
-            } else {
-                assert_eq!(window.state().mode, Mode::Browse);
-                assert_eq!(window.screen.notice, "理由");
+                if is_wanted_again {
+                    window.screen.perform(Action::SetMode(Mode::Browse));
+                    window.screen.perform(Action::SetMode(Mode::Annotate));
+                }
+                if is_done {
+                    window.answer(&Request::Freeze, session(2, true));
+                    assert_eq!(window.state().mode, Mode::Annotate);
+                    assert!(window.screen.notice.is_empty());
+                } else {
+                    window.answer(&Request::Freeze, Err(refusal(ErrorCode::Timeout)));
+                    assert_eq!(window.state().mode, Mode::Browse);
+                    assert_eq!(window.screen.notice, "理由");
+                }
+                assert_eq!(window.requests(), [Request::Freeze]);
             }
         }
     }
@@ -2260,7 +2248,7 @@ mod tests {
             let mut events = [
                 LinkEvent::Reply {
                     id: 1,
-                    result: Ok(Reply::Done),
+                    result: session(2, true),
                 },
                 LinkEvent::Session(latest),
             ];
@@ -2268,11 +2256,10 @@ mod tests {
                 events.reverse();
             }
             window.receive(events);
+            assert_eq!(window.state().mode, Mode::Browse);
             assert!(!what_the_page_does(window.state()).contains("止まっています"));
             window.receive([version(2, true)]);
             assert_eq!(window.state().view.as_ref().unwrap().revision, 3);
-            window.answer(&Request::Status, status(3, false));
-            assert_eq!(window.state().mode, Mode::Browse);
             window.receive([version(4, true)]);
             assert_eq!(window.state().mode, Mode::Browse);
         }
@@ -2286,16 +2273,15 @@ mod tests {
             window.screen.perform(Action::SetMode(Mode::Annotate));
             assert!(!what_the_page_does(window.state()).contains("止まっています"));
             if reply_first {
-                window.reply(1, Ok(Reply::Done));
+                window.reply(1, session(4, true));
             }
             window.receive([version(3, false), version(4, true), version(2, false)]);
             if !reply_first {
-                window.reply(1, Ok(Reply::Done));
+                window.reply(1, session(4, true));
             }
             assert_eq!(window.state().mode, Mode::Annotate);
             assert!(what_the_page_does(window.state()).contains("止まっています"));
             window.receive([version(5, false)]);
-            window.answer(&Request::Status, status(4, true));
             assert_eq!(window.state().mode, Mode::Browse);
         }
     }
@@ -3438,21 +3424,20 @@ mod tests {
             let mut window = Window::open();
             window.receive([feedback_view(1)]);
             window.screen.perform(Action::SetMode(Mode::Annotate));
-            window.answer(&freeze(1), Ok(Reply::Done));
-            let status_id = window.last_id();
+            let freeze_id = window.last_id();
             window.screen.perform(Action::Request(add()));
             window
                 .screen
                 .perform(Action::Request(Request::FeedbackPrompt));
             window.receive([feedback_view(1)]);
-            window.reply(status_id + 1, added(2));
-            window.reply(status_id + 2, Ok(Reply::Prompt(draft(0, "older"))));
+            window.reply(freeze_id + 1, added(2));
+            window.reply(freeze_id + 2, Ok(Reply::Prompt(draft(0, "older"))));
             let refresh_id = window.last_id();
             let pending = window.screen.pending.replies.clone();
             for kind in [
                 Waiting::FeedbackBeforeAdd,
                 Waiting::Feedback,
-                Waiting::FreezeStatus,
+                Waiting::Freeze,
                 Waiting::Prompt {
                     newest_before: 1,
                     was_outdated_once: true,
@@ -3462,7 +3447,7 @@ mod tests {
             }
             let (meta, bytes) = canned::frame(Demo::Preview).unwrap();
             window.receive([LinkEvent::Frame(meta, bytes), feedback_view(1)]);
-            window.reply(100, status(10, false));
+            window.reply(100, session(10, false));
             assert_eq!(window.screen.pending.replies, pending);
             if lost {
                 window.receive([LinkEvent::Lost {
@@ -3471,7 +3456,7 @@ mod tests {
                 assert!(window.screen.pending.replies.is_empty());
             }
             window.receive([LinkEvent::Connected, feedback_view(1)]);
-            window.reply(status_id, status(10, true));
+            window.reply(freeze_id, session(10, true));
             window.reply(1, list(2, &[2]));
             window.reply(refresh_id - 1, list(2, &[2]));
             window.reply(refresh_id, Ok(Reply::Prompt(draft(2, "old"))));
@@ -3506,7 +3491,8 @@ mod tests {
 
     #[test]
     fn returning_to_browse_cancels_a_freeze_even_before_its_reply() {
-        for reply in [Ok(Reply::Done), Err(refusal(ErrorCode::Conflict))] {
+        for reply in [session(1, true), Err(refusal(ErrorCode::Conflict))] {
+            let ends = usize::from(reply.is_ok());
             let mut window = Window::open();
             window.screen.perform(Action::SetMode(Mode::Annotate));
             window.screen.perform(Action::SetMode(Mode::Browse));
@@ -3514,6 +3500,8 @@ mod tests {
             window.reply(1, reply);
             assert_eq!(window.state().mode, Mode::Browse);
             assert!(window.screen.notice.is_empty());
+            let ended = [Request::Unfreeze.at(1)];
+            assert_eq!(window.requests()[1..], ended[..ends]);
         }
     }
 
@@ -3562,8 +3550,7 @@ mod tests {
             (input(InputEvent::Insert { text }), true, false),
         ] {
             let aimed = request.clone().at(3);
-            let own = request.clone().own(3);
-            for request in [request, aimed.clone(), aimed.at(4), own] {
+            for request in [request, aimed.clone(), aimed.at(4)] {
                 let story = format!("{request:?}");
                 let action = Action::Request(request);
                 assert_eq!(action.is_deliberate(), is_deliberate, "{story}");
@@ -3852,13 +3839,18 @@ mod tests {
     }
 
     #[test]
-    fn a_late_refusal_of_an_earlier_freeze_does_not_end_the_newest() {
+    fn a_late_refusal_about_an_earlier_freeze_does_not_end_the_newest() {
         let mut window = Window::open();
         window.receive([version(1, false)]);
-        for mode in [Mode::Annotate, Mode::Browse, Mode::Annotate] {
+        window.screen.perform(Action::SetMode(Mode::Annotate));
+        window.reply(1, session(2, true));
+        for mode in [Mode::Browse, Mode::Annotate] {
             window.screen.perform(Action::SetMode(mode));
         }
-        window.reply(1, Err(refusal(ErrorCode::Conflict)));
+        let ended = Request::Unfreeze.at(1);
+        let asked = [Request::Freeze, ended, Request::Freeze];
+        assert_eq!(window.requests(), asked);
+        window.reply(2, Err(refusal(ErrorCode::Conflict)));
         assert_eq!(window.state().mode, Mode::Annotate);
         window.reply(3, Err(refusal(ErrorCode::Conflict)));
         assert_eq!(window.state().mode, Mode::Browse);
@@ -3970,77 +3962,6 @@ mod tests {
     fn click(window: &mut Window, id: WidgetId) {
         hold(window, id);
         let_go(window, id);
-    }
-
-    fn stretch(revision: u64, live: u64, picture: Option<u64>) -> LinkEvent {
-        view(revision, |view| {
-            (view.live, view.target) = (live, revision);
-            view.frozen = picture.map(|id| FrozenFrame { id, ..frozen() });
-        })
-    }
-
-    #[test]
-    fn a_click_held_while_a_freeze_is_awaited_ends_that_freeze_and_no_other() {
-        type Views = &'static [(u64, Option<u64>)];
-        let own_picture: Views = &[(1, Some(7))];
-        let stories: [(Views, bool); 5] = [
-            (own_picture, true),
-            (&[(2, Some(8))], false),
-            (&[(1, Some(7)), (2, None), (2, Some(8))], false),
-            (&[(1, Some(7)), (2, Some(8))], false),
-            (&[(2, None)], false),
-        ];
-        for (views, counts) in stories {
-            for is_drawn in [false, true] {
-                for answers in 0..=2 {
-                    let is_settled = answers == 2;
-                    let (newest, &(live, picture)) = (1..).zip(views).last().unwrap();
-                    let newest = newest + 1;
-                    if is_settled && picture.is_none() {
-                        continue;
-                    }
-                    let mut window = Window::open();
-                    window.receive([stretch(1, 1, None)]);
-                    window.screen.prepare(WIDE, &mut window.text);
-                    let annotate = button(&window, "注釈");
-                    click(&mut window, annotate);
-                    assert_eq!(window.requests(), [freeze(1)]);
-                    hold(&mut window, annotate);
-                    for (revision, &(live, picture)) in (2..).zip(views) {
-                        window.receive([stretch(revision, live, picture)]);
-                        if is_drawn {
-                            window.screen.prepare(WIDE, &mut window.text);
-                        }
-                    }
-                    if answers > 0 {
-                        window.answer(&freeze(1), Ok(Reply::Done));
-                    }
-                    if is_settled {
-                        let LinkEvent::Session(view) = stretch(newest, live, picture) else {
-                            unreachable!()
-                        };
-                        window.answer(&Request::Status, Ok(Reply::Session(view)));
-                    }
-                    let_go(&mut window, annotate);
-                    let end = if is_settled {
-                        Request::Unfreeze.at(newest)
-                    } else {
-                        give_up(1)
-                    };
-                    let ends = |window: &Window| {
-                        let requests = window.requests();
-                        requests.iter().filter(|r| **r == end).count()
-                    };
-                    let story = format!("{views:?}, {is_drawn}, {answers}");
-                    assert_eq!(ends(&window), usize::from(counts), "{story}");
-                    if !counts {
-                        assert_eq!(window.state().mode, Mode::Annotate, "{story}");
-                        click(&mut window, annotate);
-                        assert_eq!(ends(&window), 1, "{story}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -4272,13 +4193,15 @@ mod tests {
         LinkEvent::Session(Box::new(session.clone()))
     }
 
+    fn froze(session: &SessionView) -> Result<Reply> {
+        Ok(Reply::Session(Box::new(session.clone())))
+    }
+
     fn begin_annotating(window: &mut Window, session: &mut SessionView) {
         window.screen.perform(Action::SetMode(Mode::Annotate));
-        window.answer(&freeze(1), Ok(Reply::Done));
         is_frozen(session);
         session.revision += 1;
-        let shown = Ok(Reply::Session(Box::new(session.clone())));
-        window.answer(&Request::Status, shown);
+        window.answer(&Request::Freeze, froze(session));
         window.screen.prepare(WIDE, &mut window.text);
     }
 
@@ -4637,107 +4560,194 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum News {
+        Seen(Change),
+        Unseen(Change),
+        Answer,
+    }
+
+    struct Annotator {
+        window: Window,
+        button: WidgetId,
+        session: SessionView,
+        is_done: bool,
+        own: Option<SessionView>,
+        is_drawn: bool,
+    }
+
+    impl Annotator {
+        fn asks_for_a_freeze(text: TextStore, is_done: bool, is_drawn: bool) -> Self {
+            let mut window = Window::open_with(text);
+            let session = first_view();
+            window.receive([told(&session)]);
+            window.screen.prepare(WIDE, &mut window.text);
+            let button = button(&window, "注釈");
+            click(&mut window, button);
+            assert_eq!(window.requests(), [Request::Freeze]);
+            Self {
+                window,
+                button,
+                session,
+                is_done,
+                own: None,
+                is_drawn,
+            }
+        }
+
+        fn hear(&mut self, news: News) {
+            if let News::Seen(change) | News::Unseen(change) = news {
+                change(&mut self.session);
+                self.session.revision += 1;
+                let is_the_own = self.is_done && self.session.frozen.is_some();
+                if is_the_own && self.own.is_none() {
+                    self.own = Some(self.session.clone());
+                }
+            }
+            match news {
+                News::Seen(_) => self.window.receive([told(&self.session)]),
+                News::Unseen(_) => {}
+                News::Answer => {
+                    let refused = Err(refusal(ErrorCode::Conflict));
+                    let answer = self.own.as_ref().map_or(refused, froze);
+                    self.window.answer(&Request::Freeze, answer);
+                }
+            }
+            if self.is_drawn {
+                self.window.screen.prepare(WIDE, &mut self.window.text);
+            }
+        }
+
+        fn sent_since_the_freeze(&self) -> Vec<Request> {
+            self.window.requests().split_off(1)
+        }
+    }
+
+    const AWAITED: [(&str, bool, &[News], bool); 11] = {
+        use News::{Answer, Seen, Unseen};
+        [
+            ("answered at once", true, &[Unseen(is_frozen), Answer], true),
+            ("the picture first", true, &[Seen(is_frozen), Answer], true),
+            (
+                "after another document",
+                true,
+                &[Seen(arrives), Seen(loads), Seen(is_frozen), Answer],
+                true,
+            ),
+            (
+                "ended, unseen",
+                true,
+                &[Unseen(is_frozen), Seen(goes_on), Answer],
+                false,
+            ),
+            (
+                "ended and frozen by another window",
+                true,
+                &[Unseen(is_frozen), Answer, Seen(goes_on), Seen(is_frozen)],
+                false,
+            ),
+            (
+                "ended and frozen by another window before the answer",
+                true,
+                &[Unseen(is_frozen), Seen(goes_on), Seen(is_frozen), Answer],
+                false,
+            ),
+            (
+                "the answer between the end and the other freeze",
+                true,
+                &[Unseen(is_frozen), Seen(goes_on), Answer, Seen(is_frozen)],
+                false,
+            ),
+            (
+                "only the other freeze is seen",
+                true,
+                &[Unseen(is_frozen), Unseen(goes_on), Seen(is_frozen), Answer],
+                false,
+            ),
+            (
+                "another window was first",
+                false,
+                &[Seen(is_frozen), Answer],
+                false,
+            ),
+            (
+                "another window was first, unseen",
+                false,
+                &[Answer, Seen(is_frozen)],
+                false,
+            ),
+            (
+                "another window was first and froze again",
+                false,
+                &[Seen(is_frozen), Seen(goes_on), Seen(is_frozen), Answer],
+                false,
+            ),
+        ]
+    };
+
     #[test]
-    fn a_click_that_gives_a_freeze_up_counts_when_the_answer_comes_before_the_picture() {
-        let hears_of_requests: Change = |view| view.network_seq += 1;
-        let while_the_freeze_waits: [&[Change]; 3] = [
-            &[],
-            &[hears_of_requests, hears_of_requests],
-            &[arrives, loads, hears_of_requests],
-        ];
-        for meanwhile in while_the_freeze_waits {
-            for hears_of_the_picture in [false, true] {
-                let mut window = Window::open();
-                let mut session = first_view();
-                window.receive([told(&session)]);
-                window.screen.prepare(WIDE, &mut window.text);
-                let annotate = button(&window, "注釈");
-                click(&mut window, annotate);
-                for change in meanwhile {
-                    tell(&mut window, &mut session, *change, true);
+    fn a_click_that_ends_annotating_ends_the_freeze_of_its_window_and_no_other() {
+        let mut text = TextStore::new(Default::default());
+        for (story, is_done, news, is_own) in AWAITED {
+            for is_drawn in [false, true] {
+                for pressed_after in 0..=news.len() {
+                    for released_after in pressed_after..=news.len() {
+                        let mut a = Annotator::asks_for_a_freeze(text, is_done, is_drawn);
+                        let story =
+                            format!("{story}, {is_drawn}, {pressed_after}..{released_after}");
+                        let mut is_held = false;
+                        for heard in 0..=news.len() {
+                            if heard == pressed_after && a.window.state().mode == Mode::Annotate {
+                                a.window.screen.prepare(WIDE, &mut a.window.text);
+                                hold(&mut a.window, a.button);
+                                is_held = true;
+                            }
+                            if heard == released_after && is_held {
+                                let_go(&mut a.window, a.button);
+                            }
+                            if let Some(news) = news.get(heard) {
+                                a.hear(*news);
+                            }
+                        }
+                        let own = a.own.iter().map(|own| Request::Unfreeze.at(own.target));
+                        let own: Vec<_> = own.collect();
+                        let sent = a.sent_since_the_freeze();
+                        let is_nothing = !is_own && sent.is_empty();
+                        assert!(is_nothing || sent == own, "{story}: {sent:?}");
+                        assert_eq!(a.window.state().mode, Mode::Browse, "{story}");
+
+                        if !is_own && a.session.frozen.is_some() {
+                            a.window.screen.prepare(WIDE, &mut a.window.text);
+                            let resume = button(&a.window, "再開");
+                            click(&mut a.window, resume);
+                            let resumed = Request::Unfreeze.at(a.session.target);
+                            assert_eq!(a.window.requests().last(), Some(&resumed), "{story}");
+                        }
+                        text = a.window.text;
+                    }
                 }
-                hold(&mut window, annotate);
-                window.answer(&freeze(1), Ok(Reply::Done));
-                window.screen.prepare(WIDE, &mut window.text);
-                assert_eq!(window.state().mode, Mode::Annotate);
-                if hears_of_the_picture {
-                    tell(&mut window, &mut session, is_frozen, true);
-                }
-                let_go(&mut window, annotate);
-                let sent = window.requests();
-                let story = format!("{}, {hears_of_the_picture}", meanwhile.len());
-                assert_eq!(sent.last(), Some(&give_up(1)), "{story}");
             }
         }
     }
 
     #[test]
-    fn a_freeze_that_is_given_up_before_it_is_known_whose_picture_is_shown_names_itself_alone() {
-        type News = fn(&mut Window, &mut SessionView);
-        let nothing: News = |_, _| {};
-        let own_picture: News = |window, session| tell(window, session, is_frozen, true);
-        let answer: News = |window, _| window.answer(&freeze(1), Ok(Reply::Done));
-        let another_picture: News = |window, session| {
-            is_frozen(session);
-            goes_on(session);
-            tell(window, session, is_frozen, true);
-        };
-        let conflict = || Err(refusal(ErrorCode::Conflict));
-        let stories: [(&str, &[News], bool, bool); 7] = [
-            ("nothing is heard, refused", &[nothing], true, false),
-            ("nothing is heard, done", &[nothing], true, true),
-            ("another window was first", &[own_picture], true, false),
-            ("the own picture is there", &[own_picture], true, true),
-            ("the answer is there", &[answer], true, true),
-            ("both are there", &[own_picture, answer], true, true),
-            ("replaced since", &[answer, another_picture], false, true),
-        ];
-        for (story, news, counts_over_the_news, is_done) in stories {
-            for is_held_meanwhile in [false, true] {
-                if is_held_meanwhile && !counts_over_the_news {
-                    continue;
-                }
-                let mut window = Window::open();
-                let mut session = first_view();
-                window.receive([told(&session)]);
-                window.screen.prepare(WIDE, &mut window.text);
-                let annotate = button(&window, "注釈");
-                click(&mut window, annotate);
-                if is_held_meanwhile {
-                    hold(&mut window, annotate);
-                }
-                for hear in news {
-                    hear(&mut window, &mut session);
-                }
-                if !is_held_meanwhile {
-                    hold(&mut window, annotate);
-                }
-                let_go(&mut window, annotate);
-                let story = format!("{story}, {is_held_meanwhile}");
-                assert_eq!(window.state().mode, Mode::Browse, "{story}");
-                let sent = window.requests();
-                assert_eq!(sent.last(), Some(&give_up(1)), "{story}");
-                let is_an_end = |request: &&Request| *request.inside() == Request::Unfreeze;
-                assert_eq!(sent.iter().filter(is_an_end).count(), 1, "{story}");
-
-                goes_on(&mut session);
-                tell(&mut window, &mut session, is_frozen, true);
-                let answered = if is_done { Ok(Reply::Done) } else { conflict() };
-                window.answer(&freeze(1), answered);
-                window.answer(&give_up(1), conflict());
-                if sent.contains(&Request::Status) {
-                    let shown = Ok(Reply::Session(Box::new(session.clone())));
-                    window.answer(&Request::Status, shown);
-                }
-                window.screen.prepare(WIDE, &mut window.text);
-                assert_eq!(window.requests(), sent, "{story}");
-                assert_eq!(window.screen.notice, "", "{story}");
-                assert_eq!(window.state().mode, Mode::Browse, "{story}");
-                let resume = button(&window, "再開");
-                click(&mut window, resume);
-                let resumed = Request::Unfreeze.at(session.target);
-                assert_eq!(window.requests().last(), Some(&resumed), "{story}");
-            }
+    fn a_press_after_the_own_freeze_has_ended_leaves_the_next_one_of_another_window_alone() {
+        for is_drawn in [false, true] {
+            let mut window = Window::open();
+            let mut session = first_view();
+            window.receive([told(&session)]);
+            begin_annotating(&mut window, &mut session);
+            tell(&mut window, &mut session, goes_on, true);
+            assert_eq!(window.state().mode, Mode::Browse);
+            let annotate = button(&window, "注釈");
+            hold(&mut window, annotate);
+            tell(&mut window, &mut session, is_frozen, is_drawn);
+            let_go(&mut window, annotate);
+            assert_eq!(window.requests(), [Request::Freeze]);
+            let resume = button(&window, "再開");
+            click(&mut window, resume);
+            let resumed = Request::Unfreeze.at(session.target);
+            assert_eq!(window.requests()[1..], [resumed]);
         }
     }
 

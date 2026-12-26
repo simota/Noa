@@ -111,9 +111,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
         | Request::Freeze => false,
-        Request::At { request, .. } | Request::Own { request, .. } => {
-            is_answered_while_frozen(request)
-        }
+        Request::At { request, .. } => is_answered_while_frozen(request),
     }
 }
 
@@ -537,7 +535,6 @@ pub(super) struct Page {
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
-    newest_freeze: Option<u64>,
     hold: Option<Hold>,
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
@@ -679,7 +676,6 @@ impl Page {
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
-                newest_freeze: None,
                 hold: None,
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
@@ -699,10 +695,6 @@ impl Page {
 
     pub(super) fn is_held(&self, state: &State) -> bool {
         state.frozen.is_some() || self.freezing.is_some()
-    }
-
-    pub(super) fn is_held_by(&self, freeze: u64, state: &State) -> bool {
-        self.is_held(state) && self.newest_freeze == Some(freeze)
     }
 
     pub(super) fn abandon(mut self, state: &mut State, error: &Error) -> Box<dyn Cdp> {
@@ -849,10 +841,7 @@ impl Page {
             }
             Request::History { step } => self.walk(state, place, step, answer),
             Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
-            Request::Freeze => return self.freeze(place, state, None, answer),
-            Request::Own { freeze, request } if *request == Request::Freeze => {
-                return self.freeze(place, state, Some(freeze), answer);
-            }
+            Request::Freeze => return self.freeze(place, state, answer),
             other => {
                 return reply(
                     answer,
@@ -1420,8 +1409,7 @@ impl Page {
         self.send("Page.captureScreenshot", params, job, then);
     }
 
-    fn freeze(&mut self, place: Place, state: &mut State, number: Option<u64>, answer: Answers) {
-        self.newest_freeze = number;
+    fn freeze(&mut self, place: Place, state: &mut State, answer: Answers) {
         self.freezing = Some(Freezing {
             answer,
             until: Instant::now() + self.limits.freeze,
@@ -1681,7 +1669,8 @@ impl Page {
             sessions,
         });
         if let Some(freezing) = self.freezing.take() {
-            reply(freezing.answer, Ok(plain(Reply::Done)));
+            let frozen = Box::new(state.view());
+            reply(freezing.answer, Ok(plain(Reply::Session(frozen))));
         }
     }
 
@@ -3407,7 +3396,7 @@ mod tests {
             (RESTART, true),
             (Request::Unfreeze, true),
         ] {
-            for request in [request.clone(), request.clone().at(3), request.own(3)] {
+            for request in [request.clone(), request.at(3)] {
                 let answered = is_answered_while_frozen(&request);
                 assert_eq!(answered, is_answered, "{request:?}");
             }
@@ -3424,53 +3413,39 @@ mod tests {
         assert_eq!(stage.view(), seen, "{request:?}");
     }
 
-    #[test]
-    fn a_window_that_gives_its_freeze_up_ends_that_one_at_every_stage_and_no_other() {
-        let (waits, is_taken) = ("Runtime.evaluate", "Page.captureScreenshot");
-        for held in [Some(waits), Some(is_taken), None] {
-            for is_its_own in [true, false] {
-                let stage = Stage::opened();
-                if let Some(method) = held {
-                    stage.browser.cdp.hold(method);
-                }
-                if held == Some(waits) {
-                    drop(stage.later(evaluate("slow()")));
-                }
-                let freeze = stage.later(Request::Freeze.own(1));
-                match held {
-                    Some(method) => drop(stage.wait_for_calls(method, 1)),
-                    None => assert_eq!(wait_for(&freeze).unwrap().reply, Reply::Done),
-                }
-                stage.settle();
-                let late = stage.ask(Request::Freeze.own(2));
-                assert_eq!(late, Err(held_for_annotating()));
+    fn frozen_as(answer: Result<Reply>) -> SessionView {
+        match answer {
+            Ok(Reply::Session(view)) => *view,
+            other => panic!("{other:?}"),
+        }
+    }
 
-                let story = format!("{held:?}, {is_its_own}");
-                if is_its_own {
-                    assert_eq!(
-                        stage.ask(Request::Unfreeze.own(1)),
-                        Ok(Reply::Done),
-                        "{story}"
-                    );
-                    if held.is_some() {
-                        assert_eq!(wait_for(&freeze).unwrap_err().code, ErrorCode::Conflict);
-                    }
-                } else {
-                    refuses_as_replaced(&stage, Request::Unfreeze.own(2));
-                    if held.is_some() {
-                        let seen = stage.view().target;
-                        refuses_as_replaced(&stage, Request::Unfreeze.at(seen));
-                    }
-                }
-                if let Some(method) = held {
-                    stage.browser.cdp.release(method);
-                }
-                if held.is_some() && !is_its_own {
-                    assert_eq!(wait_for(&freeze).unwrap().reply, Reply::Done, "{story}");
-                }
-                stage.settle();
-                assert_eq!(stage.view().frozen.is_some(), !is_its_own, "{story}");
+    #[test]
+    fn the_answer_to_a_freeze_names_it_and_only_that_number_ends_it() {
+        let (waits, is_taken) = ("Runtime.evaluate", "Page.captureScreenshot");
+        for held in [waits, is_taken] {
+            let stage = Stage::opened();
+            stage.browser.cdp.hold(held);
+            if held == waits {
+                drop(stage.later(evaluate("slow()")));
             }
+            let freeze = stage.later(Request::Freeze);
+            stage.wait_for_calls(held, 1);
+            stage.settle();
+            let late = stage.ask(Request::Freeze);
+            assert_eq!(late, Err(held_for_annotating()));
+            let before = stage.view();
+            refuses_as_replaced(&stage, Request::Unfreeze.at(before.target));
+
+            stage.browser.cdp.release(held);
+            let own = frozen_as(wait_for(&freeze).map(|answer| answer.reply));
+            stage.settle();
+            assert_eq!(own.target, before.target + 1, "{held}");
+            assert_eq!(own, stage.view(), "{held}");
+            assert!(own.frozen.is_some(), "{held}");
+            refuses_as_replaced(&stage, Request::Unfreeze.at(before.target));
+            assert_eq!(stage.ask(Request::Unfreeze.at(own.target)), Ok(Reply::Done));
+            assert_eq!(stage.view().frozen, None, "{held}");
         }
     }
 
@@ -3483,11 +3458,13 @@ mod tests {
         let resumed = |stage: &Stage| resume(stage);
         let of_another_window = |stage: &Stage| {
             resume(stage);
-            assert_eq!(stage.ask(Request::Freeze.own(2)), Ok(Reply::Done));
-        };
-        let without_a_number = |stage: &Stage| {
-            resume(stage);
             stage.freeze();
+        };
+        let under_way = |stage: &Stage| {
+            resume(stage);
+            stage.browser.cdp.hold("Page.captureScreenshot");
+            drop(stage.later(Request::Freeze));
+            stage.wait_for_calls("Page.captureScreenshot", 2);
         };
         let restarted = |stage: &Stage| {
             show_a_page(&stage.launcher.add());
@@ -3502,16 +3479,16 @@ mod tests {
         let stories: [Happens; 5] = [
             &resumed,
             &of_another_window,
-            &without_a_number,
+            &under_way,
             &restarted,
             &crashed,
         ];
         for happens in stories {
             let stage = Stage::opened();
-            assert_eq!(stage.ask(Request::Freeze.own(1)), Ok(Reply::Done));
+            let own = frozen_as(stage.ask(Request::Freeze));
             happens(&stage);
             stage.settle();
-            refuses_as_replaced(&stage, Request::Unfreeze.own(1));
+            refuses_as_replaced(&stage, Request::Unfreeze.at(own.target));
         }
     }
 

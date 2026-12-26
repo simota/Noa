@@ -942,23 +942,12 @@ impl Worker {
         target == self.state.target && is_there
     }
 
-    fn lasts(&self, freeze: u64) -> bool {
-        let live = self.live.as_ref();
-        live.is_some_and(|live| live.page.is_held_by(freeze, &self.state))
-    }
-
     fn on_request(&mut self, request: Request, answer: Answers) {
         let request = match request {
             Request::At { target, request } if self.is_on_show(target, &request) => {
                 return self.on_request(*request, answer);
             }
-            Request::Own { freeze, request } if self.lasts(freeze) => {
-                return self.on_request(*request, answer);
-            }
             Request::At { .. } => return reply(answer, Err(replaced_meanwhile())),
-            Request::Own { ref request, .. } if **request != Request::Freeze => {
-                return reply(answer, Err(replaced_meanwhile()));
-            }
             request => request,
         };
         let is_held = self
@@ -1532,8 +1521,10 @@ pub(super) mod stage {
         }
 
         pub fn freeze(&self) -> FrozenFrame {
-            assert_eq!(self.ask(Request::Freeze), Ok(Reply::Done));
-            self.view().frozen.unwrap()
+            let Ok(Reply::Session(view)) = self.ask(Request::Freeze) else {
+                panic!("the page was not frozen");
+            };
+            view.frozen.unwrap()
         }
 
         pub fn calls_during(&self, act: impl FnOnce()) -> Vec<Call> {

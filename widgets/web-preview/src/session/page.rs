@@ -335,7 +335,7 @@ enum Arrival {
 
 struct Navigation {
     request: u64,
-    unanswered: usize,
+    unanswered: BTreeMap<u64, String>,
     replaced: HashSet<String>,
     given_up: VecDeque<String>,
     awaited: Option<Awaited>,
@@ -363,7 +363,7 @@ impl Navigation {
     fn of_a_loaded_page() -> Self {
         Self {
             request: 0,
-            unanswered: 0,
+            unanswered: BTreeMap::new(),
             replaced: HashSet::new(),
             given_up: VecDeque::new(),
             awaited: None,
@@ -374,12 +374,12 @@ impl Navigation {
     }
 
     fn can_tell_one_more_apart(&self) -> bool {
-        self.replaced.len() + self.unanswered < MAX_LOADERS
+        self.replaced.len() + self.unanswered.len() < MAX_LOADERS
     }
 
-    fn ask(&mut self) -> u64 {
+    fn ask(&mut self, url: &str) -> u64 {
         self.request += 1;
-        self.unanswered += 1;
+        self.unanswered.insert(self.request, url.to_owned());
         let mut before = self.awaited.take().unwrap_or_default();
         self.replaced.extend(before.loader.take());
         self.awaited = Some(Awaited {
@@ -427,13 +427,19 @@ impl Navigation {
         self.arrived()
     }
 
+    fn same_address_under_way(&self) -> Option<u64> {
+        let url = self.unanswered.get(&self.request)?;
+        let (&older, under_way) = self.unanswered.range(..self.request).next_back()?;
+        (under_way == url).then_some(older)
+    }
+
     fn on_answer(
         &mut self,
         request: u64,
         loader: Option<&str>,
         is_given_up: bool,
     ) -> Option<Arrival> {
-        self.unanswered -= 1;
+        self.unanswered.remove(&request);
         match (loader, &mut self.awaited) {
             (Some(loader), _) if is_given_up => keep_newest(&mut self.given_up, loader),
             (Some(loader), _) if request != self.request => {
@@ -466,7 +472,7 @@ impl Navigation {
             awaited.newest = None;
             return Some(Arrival::Overtaken);
         }
-        let is_of_the_page = is_restored(commit) || self.unanswered == 0;
+        let is_of_the_page = is_restored(commit) || self.unanswered.is_empty();
         let is_ignored = has_failed && is_blank(&committed_url(commit));
         if !is_own && (is_ignored || !is_of_the_page) {
             return None;
@@ -490,7 +496,7 @@ impl Navigation {
         let Some(awaited) = &mut self.awaited else {
             return true;
         };
-        if has_failed && self.unanswered == 0 && self.has_document_loaded {
+        if has_failed && self.unanswered.is_empty() && self.has_document_loaded {
             self.awaited = None;
             return true;
         }
@@ -535,6 +541,7 @@ pub(super) struct Page {
     refusal: Option<String>,
     failure: Option<String>,
     popup_url: Option<String>,
+    closing_popups: HashSet<String>,
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
@@ -677,6 +684,7 @@ impl Page {
                 refusal: None,
                 failure: None,
                 popup_url: None,
+                closing_popups: HashSet::new(),
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
@@ -1153,7 +1161,7 @@ impl Page {
         self.main_request = None;
         self.refusal = None;
         self.failure = None;
-        let request = self.navigation.ask();
+        let request = self.navigation.ask(url);
         self.send(
             "Page.navigate",
             json!({"url": url}),
@@ -1188,6 +1196,16 @@ impl Page {
 
     fn surely_has(&self, viewport: Viewport) -> bool {
         self.unanswered_resizes.is_empty() && self.newest_taken_resize.1 == viewport
+    }
+
+    fn take_the_screen_back(&mut self) {
+        let session = self.session.clone();
+        let metrics = metrics_of(self.asked_viewport());
+        self.tell(
+            Some(&session),
+            "Emulation.setDeviceMetricsOverride",
+            metrics,
+        );
     }
 
     pub(super) fn set_viewport(
@@ -1993,6 +2011,42 @@ impl Page {
         }
     }
 
+    fn goes_on_with_the_load_under_way(
+        &mut self,
+        job: Option<u64>,
+        request: u64,
+        answer: &Result<Value>,
+    ) -> bool {
+        let is_ignored = |answer: &Value| {
+            answer["errorText"] == ABORTED
+                && answer["loaderId"].is_null()
+                && answer["isDownload"] != true
+        };
+        if request != self.navigation.request || !answer.as_ref().is_ok_and(is_ignored) {
+            return false;
+        }
+        let Some(older) = self.navigation.same_address_under_way() else {
+            return false;
+        };
+        let is_older = |step: &&mut Step| matches!(step.then, Then::Navigated(n) if n == older);
+        let Some(step) = self.steps.values_mut().find(is_older) else {
+            return false;
+        };
+        step.then = Then::Navigated(request);
+        let older_job = std::mem::replace(&mut step.job, job);
+        self.navigation.unanswered.remove(&older);
+        if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
+            job.unanswered += 1;
+        }
+        if let Some(older_job) = older_job {
+            if let Some(job) = self.jobs.get_mut(&older_job) {
+                job.unanswered -= 1;
+            }
+            self.settle(older_job);
+        }
+        true
+    }
+
     fn on_navigated(
         &mut self,
         state: &mut State,
@@ -2000,6 +2054,9 @@ impl Page {
         request: u64,
         answer: Result<Value>,
     ) {
+        if self.goes_on_with_the_load_under_way(job, request, &answer) {
+            return state.replace_the_target();
+        }
         let is_download = |answer: &Value| answer["isDownload"] == true;
         let (loader, is_given_up) = match &answer {
             Ok(answer) => (
@@ -2176,6 +2233,11 @@ impl Page {
                         shown_text(text_of(params, "message"))
                     ),
                 );
+            }
+            "Target.targetDestroyed" => {
+                if self.closing_popups.remove(text_of(params, "targetId")) {
+                    self.take_the_screen_back();
+                }
             }
             "Page.windowOpen" => self.popup_url = Some(text_of(params, "url").to_owned()),
             method if from_page => self.on_page_event(state, method, params),
@@ -2485,7 +2547,12 @@ impl Page {
                 }
             }
             "page" => {
+                for (method, params) in guards() {
+                    self.tell(Some(session), method, params);
+                }
+                self.closing_popups.insert(target.to_owned());
                 self.tell(None, "Target.closeTarget", json!({"targetId": target}));
+                self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
                 let opened = self.popup_url.take();
                 if info["subtype"].is_null() {
                     let url = match text_of(info, "url") {
@@ -3546,6 +3613,58 @@ mod tests {
         (stage, older)
     }
 
+    #[test]
+    fn an_address_opened_again_while_it_loads_goes_on_with_that_load() {
+        let refused = json!({"loaderId": loader_of(NEXT),
+            "errorText": "net::ERR_CONNECTION_REFUSED"});
+        for (outcome, is_loaded) in [
+            (json!({"loaderId": loader_of(NEXT)}), true),
+            (refused, false),
+        ] {
+            let (stage, older) = opened_with_an_older_open(NEXT);
+            let ignored = Ok(json!({"frameId": "main", "errorText": ABORTED}));
+            stage.browser.cdp.answer("Page.navigate", ignored);
+            stage.browser.cdp.hold("Page.navigate");
+            let newer = stage.later(open(NEXT));
+            assert_eq!(
+                wait_for(&older).unwrap_err(),
+                replaced_by_another_open(),
+                "{outcome}"
+            );
+            stage.wait_for_calls("Page.navigate", 2);
+            let accepted = stage.view();
+            stage.browser.cdp.release("Page.navigate");
+            let opened = stage.until(|view| view.target > accepted.target);
+            assert_eq!((opened.url.as_str(), &opened.load), (NEXT, &Load::Loading));
+            let calls = stage.calls_during(|| {
+                for request in [RELOAD, open(NEXT), RESTART, Request::Unfreeze] {
+                    let late = stage.ask(request.at(accepted.target));
+                    assert_eq!(late, Err(Error::new(ErrorCode::Conflict, REPLACED)));
+                }
+            });
+            assert_eq!(calls, []);
+            assert!(newer.try_recv().is_err());
+
+            stage.browser.cdp.answer(OLDER_NAVIGATION, Ok(outcome));
+            stage.browser.cdp.release(OLDER_NAVIGATION);
+            let answered = wait_for(&newer);
+            if is_loaded {
+                assert!(matches!(answered.unwrap().reply, Reply::Session(_)));
+                stage.commit(NEXT);
+                stage.emit(PAGE, "Page.loadEventFired", json!({}));
+                stage.until(|view| view.load == Load::Loaded && view.url == NEXT);
+                stage
+                    .ask(Request::Evaluate {
+                        expression: "1".into(),
+                    })
+                    .unwrap();
+            } else {
+                assert_eq!(answered.unwrap_err().code, ErrorCode::LoadFailed);
+                assert!(matches!(stage.view().load, Load::Failed { .. }));
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Report {
         Answer,
@@ -4002,13 +4121,16 @@ mod tests {
     #[test]
     fn a_hidden_change_under_a_frozen_picture_leaves_the_number_of_the_freeze() {
         let stage = Stage::opened();
-        move_within(&stage, HIDES_1);
-        stage.settle();
-        let seen = stage.view();
+        let seen = show_within(&stage, HIDES_1);
         let own = frozen_as(stage.ask(Request::Freeze));
         move_within(&stage, HIDES_2);
-        stage.settle();
-        assert_eq!(stage.view().target, own.target);
+        stage.emit(
+            PAGE,
+            "Page.javascriptDialogOpening",
+            json!({"type": "alert", "message": "after the move"}),
+        );
+        let moved = stage.until(|view| view.console_seq > own.console_seq);
+        assert_eq!(moved.target, own.target);
         assert_eq!(stage.ask(Request::Unfreeze.at(own.target)), Ok(Reply::Done));
         for late in [&seen, &own] {
             refuses_as_replaced(&stage, open(&late.url).at(late.target));
@@ -5835,6 +5957,67 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     }
 
     #[test]
+    fn a_popup_is_guarded_closed_and_only_then_resumed_so_its_opener_goes_on() {
+        let stage = Stage::opened();
+        let calls = stage.calls_during(|| {
+            stage.emit(
+                None,
+                "Target.attachedToTarget",
+                json!({"sessionId": "p", "waitingForDebugger": true,
+                    "targetInfo": {"targetId": "popup", "type": "page", "url": ""}}),
+            );
+        });
+        let sent: Vec<_> = calls
+            .iter()
+            .map(|call| (call.session.as_deref(), call.method.as_str()))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (Some("p"), "Fetch.enable"),
+                (Some("p"), "Target.setAutoAttach"),
+                (None, "Target.closeTarget"),
+                (Some("p"), "Runtime.runIfWaitingForDebugger"),
+            ]
+        );
+        assert_eq!(calls[0].params, guards()[0].1);
+        assert_eq!(calls[2].params["targetId"], "popup");
+    }
+
+    #[test]
+    fn the_page_gets_its_size_again_once_a_popup_is_gone() {
+        const SIZE: &str = "Emulation.setDeviceMetricsOverride";
+        let stage = Stage::opened();
+        let viewport = Viewport::TABLET;
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        let gone = |target: &str| {
+            let calls = stage.calls_during(|| {
+                stage.emit(None, "Target.targetDestroyed", json!({"targetId": target}));
+            });
+            calls
+                .into_iter()
+                .filter(|call| call.method == SIZE)
+                .collect()
+        };
+        let none: Vec<Call> = Vec::new();
+        assert_eq!(gone("popup"), none);
+        let opening = stage.calls_during(|| {
+            stage.emit(
+                None,
+                "Target.attachedToTarget",
+                json!({"sessionId": "p", "waitingForDebugger": true,
+                    "targetInfo": {"targetId": "popup", "type": "page", "url": ""}}),
+            );
+        });
+        assert!(!methods(&opening).contains(&SIZE));
+        let sized: Vec<Call> = gone("popup");
+        assert_eq!(sized.len(), 1);
+        assert_eq!(sized[0].session.as_deref(), PAGE);
+        assert_eq!(sized[0].params, metrics_of(viewport));
+        assert_eq!(gone("popup"), none);
+    }
+
+    #[test]
     fn a_popup_is_closed_and_listed_and_a_worker_is_released() {
         let stage = Stage::opened();
         let calls = stage.calls_during(|| {
@@ -5860,12 +6043,15 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         assert_eq!(
             methods(&calls),
             [
+                "Fetch.enable",
+                "Target.setAutoAttach",
                 "Target.closeTarget",
+                "Runtime.runIfWaitingForDebugger",
                 "Runtime.runIfWaitingForDebugger",
                 "Target.detachFromTarget"
             ]
         );
-        assert_eq!(calls[0].params["targetId"], "popup");
+        assert_eq!(calls[2].params["targetId"], "popup");
         let notices = stage.notices();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("http://localhost:3000/help"));

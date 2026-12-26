@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Preview fixture</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; background: rgb(255, 255, 255); }
+  body > * { position: absolute; left: 40px; margin: 0; padding: 0; }
+  #save { top: 60px; width: 120px; height: 40px; border: 0; background: rgb(200, 30, 30); }
+  #name { top: 120px; width: 200px; height: 30px; }
+  #other { top: 200px; width: 240px; height: 180px; border: 5px solid rgb(0, 0, 0); }
+</style>
+</head>
+<body>
+<button id="save" type="button"></button>
+<input id="name">
+<iframe id="other"></iframe>
+<script>
+  window.presses = [];
+  document.getElementById("save").addEventListener("click", (event) => {
+    window.presses.push([event.clientX, event.clientY]);
+  });
+  document.getElementById("other").src = `http://localhost:${location.port}/inner`;
+  console.error("the fixture reports an error");
+  fetch("/items").then((items) => items.text());
+  fetch("/broken").catch(() => {});
+</script>
+</body>
+</html>

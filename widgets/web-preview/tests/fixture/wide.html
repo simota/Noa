@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wide fixture</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; background: rgb(255, 255, 255); }
+  body { position: relative; width: 1200px; height: 10000px; }
+  #far { position: absolute; left: 1000px; top: 500px; width: 100px; height: 60px; border: 0; background: rgb(200, 30, 30); }
+  #lowest { position: absolute; left: 0; bottom: 0; width: 1200px; height: 200px; background: rgb(20, 90, 200); }
+</style>
+</head>
+<body>
+<button id="far" type="button"></button>
+<div id="lowest"></div>
+<script>
+  window.presses = [];
+  document.getElementById("far").addEventListener("click", (event) => {
+    window.presses.push([event.clientX, event.clientY]);
+  });
+</script>
+</body>
+</html>

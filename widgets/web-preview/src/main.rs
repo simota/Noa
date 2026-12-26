@@ -4,14 +4,11 @@ mod appearance;
 mod keys;
 #[path = "../../shared/chrome"]
 mod chrome {
-    pub mod alert;
     pub mod controls;
     pub mod destructive;
     pub mod emphasis;
     pub mod header;
-    pub mod link;
     pub mod look;
-    pub mod readonly;
     pub mod status;
     pub mod tag;
     pub mod text;

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inline fixture</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="data:text/css,%23styled%7Bcolor%3Argb(1%2C2%2C3)%7D">
+</head>
+<body>
+<p><a id="leave">leave for a page made here</a></p>
+<p id="styled">styled</p>
+<iframe id="sandboxed" sandbox="allow-scripts"></iframe>
+<iframe id="srcdoc"></iframe>
+<iframe id="data"></iframe>
+<iframe id="blob"></iframe>
+<script>
+  window.works = {};
+  const works = (name) => { window.works[name] = true; };
+  const saying = (name) => `<script>parent.postMessage("${name}", "*")<\/script>`;
+  const blob = (type, text) => URL.createObjectURL(new Blob([text], { type }));
+  const show = (name, url) => {
+    const image = new Image();
+    image.onload = () => works(name);
+    image.src = url;
+    document.body.append(image);
+  };
+
+  addEventListener("message", (event) => works(event.data));
+  addEventListener("load", () => {
+    const { color } = getComputedStyle(document.getElementById("styled"));
+    if (color === "rgb(1, 2, 3)") works("data style sheet");
+  });
+
+  const canvas = document.createElement("canvas");
+  canvas.getContext("2d").fillRect(0, 0, 10, 10);
+  show("data image", canvas.toDataURL());
+  canvas.toBlob((picture) => show("blob image", URL.createObjectURL(picture)));
+
+  new Worker(blob("text/javascript", "postMessage('blob worker')")).onmessage = (event) => works(event.data);
+
+  document.getElementById("sandboxed").srcdoc = saying("sandboxed frame");
+  document.getElementById("srcdoc").srcdoc = saying("srcdoc frame");
+  document.getElementById("data").src = `data:text/html,${encodeURIComponent(saying("data frame"))}`;
+  document.getElementById("blob").src = blob("text/html", saying("blob frame"));
+  document.getElementById("leave").href = blob("text/html", "<title>Made by the page</title>");
+</script>
+</body>
+</html>

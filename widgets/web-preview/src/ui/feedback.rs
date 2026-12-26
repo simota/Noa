@@ -23,7 +23,7 @@ use super::panel::{Action, Mode, Panel, UiState};
 use crate::appearance::{font, space};
 use crate::chrome::destructive;
 use crate::chrome::emphasis::{Emphasis, button};
-use crate::chrome::look::Look;
+use crate::chrome::look::{Look, state_mark};
 use crate::chrome::text::Text;
 
 const ROW_HEIGHT: f32 = 28.0;
@@ -539,7 +539,11 @@ impl Delivery {
         tree.set_hidden(self.panes, self.listing == Listing::Closed);
         let note = match &self.listing {
             Listing::Closed => return,
-            Listing::Waiting => "ペインを調べています…",
+            Listing::Waiting => {
+                let look = Look::new(Tone::Neutral, "ペインを調べています…");
+                state_mark(tree, self.panes, look);
+                return;
+            }
             Listing::Failed(reason) => reason,
             Listing::Listed(panes) if panes.is_empty() => {
                 "エージェントが動いているペインはありません。コピーは使えます"

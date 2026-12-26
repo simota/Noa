@@ -10,18 +10,16 @@ it, and the reference files it reads on demand.
 
 ## Installing
 
-The skills are installed from a clone of this repository, so they follow it as
-it updates. A Homebrew or release install of Noa does not include them; clone
-the repository first if you have no checkout:
+The skills are built into the Noa executable. Install them, and run `update`
+after each Noa upgrade:
 
 ```sh
-git clone https://github.com/simota/Noa.git
-cd Noa
-scripts/install-agent-skill.sh
+noa() { /Applications/Noa.app/Contents/MacOS/Noa "$@"; }   # in a Noa pane: "$NOA_BIN" "$@"
+noa +skills install                 # every agent found on this machine
+noa +skills update                  # bring installed copies to this Noa's version
+noa +skills status                  # what is installed, outdated or edited
+noa +skills uninstall
 ```
-
-`scripts/install-agent-skill.sh` links every `skills/*/` directory into each
-agent's skills directory:
 
 | Agent | Skills directory |
 |---|---|
@@ -29,24 +27,22 @@ agent's skills directory:
 | Codex | `~/.codex/skills` |
 | agy | `~/.gemini/antigravity-cli/skills` |
 
-With no options it installs for every agent whose home directory (`~/.claude`,
-`~/.codex`, `~/.gemini/antigravity-cli`) exists and skips the others.
+`--agent NAME` and `--dir DIR` select the targets; `noa +skills --help` lists
+every option and what is left alone. If an agent session that was already
+running does not list a new skill, start a new session.
+
+### From a checkout
+
+To develop the skills, link them to a checkout instead, so edits and `git pull`
+take effect at once:
 
 ```sh
-scripts/install-agent-skill.sh                 # every agent found on this machine
-scripts/install-agent-skill.sh --agent codex   # only that agent (repeatable)
-scripts/install-agent-skill.sh --dir DIR       # another skills directory, e.g. a project's .claude/skills
-scripts/install-agent-skill.sh --uninstall     # remove the links (combine with --agent or --dir)
+scripts/install-agent-skill.sh                 # same --agent and --dir options
+scripts/install-agent-skill.sh --uninstall     # remove the links
 ```
 
-- Each skill is a symbolic link to the checkout: `git pull` updates it, and
-  moving or deleting the checkout breaks it. Run the script again from the new
-  location after a move.
-- Anything already at a destination that is not this link is left alone and
-  reported; the script then exits with status 1.
-- Running it again is safe: installed links are reported as already installed.
-- If an agent session that was already running does not list a new skill,
-  start a new session.
+Each installer leaves the other's skills alone: to switch, uninstall with the
+one that installed them, then install with the other.
 
 ### Setting up Noa for the skills
 

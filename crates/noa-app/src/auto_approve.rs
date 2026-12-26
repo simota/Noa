@@ -1329,11 +1329,11 @@ struct TrustScreen {
     rule_above: bool,
     /// The question is the heading itself, not the first body row.
     question_is_heading: bool,
-    asks: fn(&str) -> bool,
+    asks: fn(&[RowText], usize) -> bool,
     /// The choice the answer expects selected, and the one other choice.
     selected: &'static str,
     other: fn(&str) -> bool,
-    footer: &'static str,
+    footers: &'static [&'static str],
 }
 
 fn trust_screen(id: AutoApproveSignature) -> Option<TrustScreen> {
@@ -1344,38 +1344,47 @@ fn trust_screen(id: AutoApproveSignature) -> Option<TrustScreen> {
         AutoApproveSignature::CodexTrust => TrustScreen {
             rule_above: false,
             question_is_heading: false,
-            asks: |row| row == "Trust this folder?" || row.starts_with("Trust this folder? "),
+            asks: |rows, idx| {
+                let row = rows[idx].trim();
+                row == "Trust this folder?" || row.starts_with("Trust this folder? ")
+            },
             selected: "1. Trust and continue",
             other: |row| {
                 numbered_choice(row).is_some_and(|(number, text)| number == 2 && !text.is_empty())
             },
-            footer: "enter continue · esc back · ⌃c quit",
+            footers: &[
+                "enter continue · esc back · ⌃c quit",
+                "enter continue · esc back",
+            ],
         },
         AutoApproveSignature::AgyTrust => TrustScreen {
             rule_above: false,
             question_is_heading: false,
-            asks: |row| row == "Do you trust the contents of this project?",
+            asks: |rows, idx| {
+                wrapped_footer_end(rows, idx, "Do you trust the contents of this project?")
+                    .is_some()
+            },
             selected: "Yes, I trust this folder",
             other: |row| !row.is_empty(),
-            footer: "↑/↓ Navigate · enter Confirm",
+            footers: &["↑/↓ Navigate · enter Confirm"],
         },
         // Claude Code selects `No, exit` first: one down arrow moves to the
         // trusting choice, and `ClaudeTrust` confirms it once redrawn.
         AutoApproveSignature::ClaudeTrustSelect => TrustScreen {
             rule_above: true,
             question_is_heading: true,
-            asks: |_| true,
+            asks: |_, _| true,
             selected: CLAUDE_NO,
             other: |row| row == CLAUDE_YES,
-            footer: CLAUDE_FOOTER,
+            footers: &[CLAUDE_FOOTER],
         },
         AutoApproveSignature::ClaudeTrust => TrustScreen {
             rule_above: true,
             question_is_heading: true,
-            asks: |_| true,
+            asks: |_, _| true,
             selected: CLAUDE_YES,
             other: |row| row == CLAUDE_NO,
-            footer: CLAUDE_FOOTER,
+            footers: &[CLAUDE_FOOTER],
         },
         _ => return None,
     };
@@ -1385,7 +1394,8 @@ fn trust_screen(id: AutoApproveSignature) -> Option<TrustScreen> {
 /// A folder trust screen: the heading, the folder path, the question (the
 /// heading itself for Claude Code), the body, a block of exactly two
 /// choices with the expected one selected, and the footer. Returns the
-/// heading through the footer's last row.
+/// heading through the last row of the footer, or of a codex or agy screen
+/// the pane cuts off below the selected choice.
 fn trust_prompt_region(
     rows: &[RowText],
     lowercase_rows: &[RowText],
@@ -1402,18 +1412,17 @@ fn trust_prompt_region(
             return None;
         }
     }
-    // The path may wrap over several rows in a narrow pane.
     let path = (heading + 1..rows.len()).find(|&idx| !blank(idx))?;
+    if !screen.question_is_heading {
+        let question = trust_question(rows, path, &screen)?;
+        return flowing_trust_choices_end(rows, question, &screen).map(|end| heading..=end);
+    }
     if !rows[path].trim_start().starts_with('/') {
         return None;
     }
     let path_end = (path..rows.len()).take_while(|&idx| !blank(idx)).last()?;
     let body = (path_end + 1..rows.len()).find(|&idx| !blank(idx))?;
-    if !screen.question_is_heading && !(screen.asks)(rows[body].trim()) {
-        return None;
-    }
-    let (footer, footer_end) = (body + 1..rows.len())
-        .find_map(|start| wrapped_footer_end(rows, start, screen.footer).map(|end| (start, end)))?;
+    let (footer, footer_end) = trust_footer(rows, body + 1, &screen)?;
     let choices_end = (body + 1..footer).rev().find(|&idx| !blank(idx))?;
     let choices_start = (body + 1..=choices_end)
         .rev()
@@ -1433,6 +1442,77 @@ fn trust_prompt_region(
         .trim();
     (label == screen.selected && (screen.other)(rows[*other].trim()))
         .then_some(heading..=footer_end)
+}
+
+fn trust_question(rows: &[RowText], path: usize, screen: &TrustScreen) -> Option<usize> {
+    let question = (path..rows.len()).find(|&idx| (screen.asks)(rows, idx))?;
+    let only_the_path_between = question == path
+        || (rows[path].trim_start().starts_with('/')
+            && rows[path..question]
+                .iter()
+                .skip_while(|row| !row.trim().is_empty())
+                .all(|row| row.trim().is_empty()));
+    only_the_path_between.then_some(question)
+}
+
+fn trust_footer(rows: &[RowText], from: usize, screen: &TrustScreen) -> Option<(usize, usize)> {
+    (from..rows.len()).find_map(|start| {
+        screen
+            .footers
+            .iter()
+            .find_map(|footer| wrapped_footer_end(rows, start, footer))
+            .map(|end| (start, end))
+    })
+}
+
+fn flowing_trust_choices_end(
+    rows: &[RowText],
+    question: usize,
+    screen: &TrustScreen,
+) -> Option<usize> {
+    let blank = |idx: usize| rows[idx].trim().is_empty();
+    let indent = |idx: usize| rows[idx].chars().take_while(|c| c.is_whitespace()).count();
+    let last = rows.len() - 1;
+    let selected = (question + 1..rows.len()).find(|&idx| marked_choice(&rows[idx]))?;
+    let label = rows[selected]
+        .trim_start()
+        .strip_prefix(['❯', '›', '>'])?
+        .trim();
+    if label != screen.selected {
+        return None;
+    }
+    if selected == last {
+        return Some(last);
+    }
+    let other = selected + 1;
+    if marked_choice(&rows[other]) || !(screen.other)(rows[other].trim()) {
+        return None;
+    }
+    let footer = trust_footer(rows, other + 1, screen);
+    let choices_limit = footer.map_or(rows.len(), |(start, _)| start);
+    let other_end = (other + 1..choices_limit)
+        .take_while(|&idx| !blank(idx) && !marked_choice(&rows[idx]) && indent(idx) > indent(other))
+        .last()
+        .unwrap_or(other);
+    if !(other_end + 1..choices_limit).all(blank) {
+        return None;
+    }
+    match footer {
+        Some((_, footer_end)) => Some(footer_end),
+        None => (last - other_end <= 1).then_some(last),
+    }
+}
+
+pub(crate) fn shows_trust_screen(screen: &str) -> bool {
+    let rows: Vec<RowText> = screen.lines().map(str::to_string).collect();
+    let lowercase_rows: Vec<RowText> = rows.iter().map(|row| row.to_ascii_lowercase()).collect();
+    SIGNATURES
+        .iter()
+        .filter(|sig| sig.kind == PromptKind::Trust)
+        .any(|sig| {
+            trust_prompt_region(&rows, &lowercase_rows, sig)
+                .is_some_and(|region| trust_has_live_tail(&rows, *region.end(), sig))
+        })
 }
 
 /// Only blank rows may follow codex's and Claude Code's trust screen. agy paints its status
@@ -2175,6 +2255,154 @@ mod tests {
                 Decision::Hold,
                 "must not approve {prompt:?}"
             );
+        }
+    }
+
+    // Rendered from a real pty: codex 0.179.0 and agy 1.6.4 at the size named.
+    fn small_pane_trust_prompts() -> Vec<(&'static str, AutoApproveSignature, Vec<RowText>)> {
+        use AutoApproveSignature::{AgyTrust, CodexTrust};
+        vec![
+            (
+                "codex 60x12",
+                CodexTrust,
+                rows(&[
+                    "  Folder access",
+                    "  /private/var/folders/tq/2kxd7ywd2wz2k8bt5m3h684c0000gn/T",
+                    "  /noa-trust-dsf409jq",
+                    "  Trust this folder? Codex can read, edit, and run files",
+                    "  here, subject to your permission settings. Folder",
+                    "  settings can run code automatically, even without a",
+                    "  model request. Continue only if you trust these files.",
+                    "  Your trust decision will be saved.",
+                    "› 1. Trust and continue",
+                    "  2. Back to Agent Command Center",
+                    "  enter continue · esc back · ⌃c quit",
+                    "",
+                ]),
+            ),
+            (
+                "codex 30x20",
+                CodexTrust,
+                rows(&[
+                    "  Folder access",
+                    "  /private/var/folders/tq/2k",
+                    "  xd7ywd2wz2k8bt5m3h684c0000",
+                    "  gn/T/noa-trust-uj6bjvw4",
+                    "  Trust this folder? Codex",
+                    "  can read, edit, and run",
+                    "  files here, subject to",
+                    "  your permission settings.",
+                    "  Folder settings can run",
+                    "  code automatically, even",
+                    "  without a model request.",
+                    "  Continue only if you trust",
+                    "  these files. Your trust",
+                    "  decision will be saved.",
+                    "› 1. Trust and continue",
+                    "  2. Back to Agent Command",
+                    "     Center",
+                    "  enter continue · esc back",
+                    "",
+                    "",
+                ]),
+            ),
+            (
+                "codex 80x6",
+                CodexTrust,
+                rows(&[
+                    "  Folder access",
+                    "  Trust this folder? Codex can read, edit, and run files here, subject to your",
+                    "  permission settings. Folder settings can run code automatically, even",
+                    "  without a model request. Continue only if you trust these files. Your trust",
+                    "  decision will be saved.",
+                    "› 1. Trust and continue",
+                ]),
+            ),
+            (
+                "agy 30x20",
+                AgyTrust,
+                rows(&[
+                    "Accessing workspace:",
+                    "",
+                    "/private/var/folders/tq/2kxd7y",
+                    "wd2wz2k8bt5m3h684c0000gn/T/noa",
+                    "-trust-2pmzugia",
+                    "",
+                    "Do you trust the contents of",
+                    "this project?",
+                    "",
+                    "Antigravity CLI requires",
+                    "permission to read, edit, and",
+                    "execute files here.",
+                    "",
+                    "> Yes, I trust this folder",
+                    "  No, exit",
+                    "",
+                    "  ↑/↓ Navigate · enter Confirm",
+                    "⚡  initializing noa-trust-2pmz",
+                    "󰊠 ░░░░░░░░░░ 0% [🛡️  Sandbox]",
+                    "",
+                ]),
+            ),
+            (
+                "agy 80x10",
+                AgyTrust,
+                rows(&[
+                    "Accessing workspace:",
+                    "",
+                    "/private/var/folders/tq/2kxd7ywd2wz2k8bt5m3h684c0000gn/T/noa-trust-mj65ooid",
+                    "",
+                    "Do you trust the contents of this project?",
+                    "",
+                    "Antigravity CLI requires permission to read, edit, and execute files here.",
+                    "",
+                    "> Yes, I trust this folder",
+                    "  No, exit",
+                ]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn trust_screens_squeezed_into_a_small_pane_are_answered() {
+        for (size, signature, prompt) in small_pane_trust_prompts() {
+            let mut state = AutoApproveState::default();
+            assert!(
+                matches!(
+                    fire_settled(&prompt, &mut state, fixed_now()),
+                    Decision::Fire { signature: fired, .. } if fired == signature
+                ),
+                "{size}"
+            );
+            assert!(shows_trust_screen(&prompt.join("\n")), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_squeezed_trust_screen_that_is_not_the_live_trusting_choice_is_left_to_the_user() {
+        for (size, _, prompt) in small_pane_trust_prompts() {
+            let selected = prompt.iter().position(|row| marked_choice(row)).unwrap();
+
+            let mut other_selected = prompt.clone();
+            other_selected[selected] = other_selected[selected].replacen(['›', '>'], " ", 1);
+            if let Some(other) = other_selected.get_mut(selected + 1) {
+                other.replace_range(..1, ">");
+            }
+
+            let mut unpainted_below = prompt[..=selected].to_vec();
+            unpainted_below.extend(rows(&["", "", ""]));
+
+            let mut input_box_below = prompt[..=selected].to_vec();
+            input_box_below.extend(rows(&["  2. Back", "", "› Ask Codex to do anything"]));
+
+            for screen in [other_selected, unpainted_below, input_box_below] {
+                let mut state = AutoApproveState::default();
+                assert_eq!(
+                    fire_settled(&screen, &mut state, fixed_now()),
+                    Decision::Hold,
+                    "{size}: {screen:?}"
+                );
+            }
         }
     }
 

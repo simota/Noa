@@ -104,6 +104,7 @@ pub mod session_overview;
 mod session_persist;
 mod session_store;
 mod sidebar;
+mod skills;
 pub mod split_tree;
 pub mod startup_trace;
 mod tab_switch_trace;

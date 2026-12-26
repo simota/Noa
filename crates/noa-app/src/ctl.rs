@@ -1823,6 +1823,46 @@ pub(crate) fn board_before_spawn(
     }
 }
 
+/// Where a spawn's worker goes when it goes on `own`'s board, found with
+/// `list` or opened with `open`, both under `board_lock`.
+pub(crate) fn host_on_board<S>(
+    session: &mut S,
+    board_lock: Option<std::fs::File>,
+    own: u64,
+    list: impl FnOnce(&mut S) -> Result<Vec<Panel>, Failure>,
+    open: impl FnOnce(&mut S) -> Result<u64, Failure>,
+) -> Host {
+    let panels = list(session);
+    let earlier = panels.as_ref().ok().map(|panels| child_ids(panels, own));
+    let mut opened_board = false;
+    let (pane, warning) = board_before_spawn(
+        || panels,
+        own,
+        || {
+            let opened = open(session);
+            opened_board = opened.is_ok();
+            opened
+        },
+    );
+    if let Some(warning) = warning {
+        eprintln!("Noa +ctl: {warning}");
+    }
+    Host {
+        pane,
+        opened_board,
+        board_lock,
+        earlier,
+    }
+}
+
+fn child_ids(panels: &[Panel], own: u64) -> Vec<u64> {
+    panels
+        .iter()
+        .filter(|panel| panel.parent_pane_id == Some(WireId(own)))
+        .map(|panel| panel.pane_id.0)
+        .collect()
+}
+
 /// `board --of`: whose workers the board shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoardOf {
@@ -2511,6 +2551,7 @@ impl Session {
             return board::run(&mut self.client, of, self.own, view);
         };
         let own = self.require_own()?;
+        let _board_lock = self.journal.lock_board();
         if let Some(board) = board_pane(&self.client.list_panels()?, own) {
             print_json(&serde_json::json!({ "paneId": WireId(board), "existing": true }));
             return Ok(EXIT_OK);
@@ -2555,8 +2596,8 @@ impl Session {
             .into_iter()
             .find(|panel| panel.pane_id.0 == own)
             .map(|panel| panel.window_group_id.0);
-        let pane = match placement {
-            Placement::Tab => self.client.spawn_tab(window, &params)?,
+        let opened = match placement {
+            Placement::Tab => self.client.spawn_tab(window, &params),
             // Without a placement, a pane with no room to split opens the
             // board in a new tab, as `spawn`'s auto placement does.
             Placement::Auto => {
@@ -2564,24 +2605,45 @@ impl Session {
                     .client
                     .spawn_split(own, SplitPlacement::Horizontal, &params)
                 {
-                    Ok(pane) => pane,
                     // Not when the split's outcome is unknown: it may
                     // still open, and a tab would be a second board.
                     Err(ClientError::Rpc { code, .. }) if code != RPC_OUTCOME_UNKNOWN => {
-                        self.client.spawn_tab(window, &params)?
+                        self.client.spawn_tab(window, &params)
                     }
-                    Err(err) => return Err(err.into()),
+                    split => split,
                 }
             }
-            Placement::Right => {
-                self.client
-                    .spawn_split(own, SplitPlacement::Horizontal, &params)?
-            }
+            Placement::Right => self
+                .client
+                .spawn_split(own, SplitPlacement::Horizontal, &params),
             Placement::Down => self
                 .client
-                .spawn_split(own, SplitPlacement::Vertical, &params)?,
+                .spawn_split(own, SplitPlacement::Vertical, &params),
         };
-        Ok(pane)
+        match opened {
+            // Looked for while the caller holds the board's lock, or the
+            // next command would not see it and open a second one.
+            Err(err) if outcome_is_unknown(&err) => self
+                .look_for(|panels| board_pane(panels, own))
+                .ok_or_else(|| err.into()),
+            opened => Ok(opened?),
+        }
+    }
+
+    /// What `find` finds in the listing, looked for a few times: the app may
+    /// still be getting to a request whose answer was lost.
+    fn look_for(&mut self, find: impl Fn(&[Panel]) -> Option<u64>) -> Option<u64> {
+        for look in 0..OWN_WAIT_LOOKS {
+            if look > 0 {
+                std::thread::sleep(OWN_WAIT_PAUSE);
+            }
+            if let Ok(panels) = self.client.list_panels()
+                && let Some(pane) = find(&panels)
+            {
+                return Some(pane);
+            }
+        }
+        None
     }
 
     /// `spawn`; `extra` goes on the spawn line and its journal event
@@ -2629,7 +2691,6 @@ impl Session {
         let worktree_label = args.worktree.then(|| args.label.clone()).flatten();
         let label = args.label;
         let wanted_label = label.clone();
-        let earlier: Vec<u64> = children.iter().map(|panel| panel.pane_id.0).collect();
         let (input, wait_after, focus) = (args.input, args.wait_after, args.focus);
         let argv = command.clone();
         // The worker's cwd and result file, once its worktree is known.
@@ -2652,27 +2713,23 @@ impl Session {
             // worker itself, and the server stows them on the board it is on
             // (D13).
             |session| {
+                let board_lock = session.journal.lock_board();
                 if !opens_board {
+                    let panels = session.client.list_panels().ok();
                     return Host {
                         pane: own,
                         opened_board: false,
+                        board_lock,
+                        earlier: panels.map(|panels| child_ids(&panels, own)),
                     };
                 }
-                let panels = session.client.list_panels().map_err(Failure::from);
-                let mut opened_board = false;
-                let (pane, warning) = board_before_spawn(
-                    || panels,
+                host_on_board(
+                    session,
+                    board_lock,
                     own,
-                    || {
-                        let opened = session.open_board(own, Placement::Auto);
-                        opened_board = opened.is_ok();
-                        opened
-                    },
-                );
-                if let Some(warning) = warning {
-                    eprintln!("Noa +ctl: {warning}");
-                }
-                Host { pane, opened_board }
+                    |session| session.client.list_panels().map_err(Failure::from),
+                    |session| session.open_board(own, Placement::Auto),
+                )
             },
             |session, host, made| {
                 if let Some((_, made)) = made {
@@ -2737,19 +2794,10 @@ impl Session {
             },
             // The worker may have started though its answer was lost: look
             // for it a few times, as the app may still be getting to it.
-            |session| {
-                for look in 0..OWN_WAIT_LOOKS {
-                    if look > 0 {
-                        std::thread::sleep(OWN_WAIT_PAUSE);
-                    }
-                    if let Ok(panels) = session.client.list_panels()
-                        && let Some(pane) =
-                            recovered_child(&earlier, &panels, own, wanted_label.as_deref())
-                    {
-                        return Some(pane);
-                    }
-                }
-                None
+            |session, earlier| {
+                session.look_for(|panels| {
+                    recovered_child(earlier, panels, own, wanted_label.as_deref())
+                })
             },
             |_, (here, made), refused| {
                 if refused {
@@ -3527,10 +3575,15 @@ pub(crate) fn send_steps(
 }
 
 /// Where a spawn's worker goes (`pane`), and whether this spawn opened that
-/// pane as the board.
+/// pane as the board. `board_lock` is held until the spawn is over, so a
+/// refused spawn closes its board before another command can choose it.
 pub(crate) struct Host {
     pub(crate) pane: u64,
     pub(crate) opened_board: bool,
+    pub(crate) board_lock: Option<std::fs::File>,
+    /// The orchestrator's workers listed under `board_lock`; `None` when the
+    /// listing failed, and a lost worker then cannot be told from others.
+    pub(crate) earlier: Option<Vec<u64>>,
 }
 
 /// What [`spawn_steps`] started.
@@ -3560,7 +3613,7 @@ pub(crate) fn spawn_steps<S, W>(
     worktree: impl FnOnce(&mut S) -> Result<Option<W>, Failure>,
     host: impl FnOnce(&mut S) -> Host,
     spawn: impl FnOnce(&mut S, u64, Option<&W>) -> Result<u64, ClientError>,
-    recover: impl FnOnce(&mut S) -> Option<u64>,
+    recover: impl FnOnce(&mut S, &[u64]) -> Option<u64>,
     undo: impl FnOnce(&mut S, &W, bool),
     close_board: impl FnOnce(&mut S, u64),
 ) -> Result<Spawned<W>, Failure> {
@@ -3576,14 +3629,10 @@ pub(crate) fn spawn_steps<S, W>(
         }
         Err(err) => err,
     };
-    let unknown = matches!(
-        err,
-        ClientError::Rpc {
-            code: RPC_OUTCOME_UNKNOWN,
-            ..
-        } | ClientError::Timeout(_)
-    );
-    if unknown && let Some(pane) = recover(session) {
+    if outcome_is_unknown(&err)
+        && let Some(earlier) = &host.earlier
+        && let Some(pane) = recover(session, earlier)
+    {
         return Ok(Spawned {
             pane,
             made,
@@ -3597,7 +3646,19 @@ pub(crate) fn spawn_steps<S, W>(
     if refused && host.opened_board {
         close_board(session, host.pane);
     }
+    drop(host.board_lock);
     Err(err.into())
+}
+
+/// Whether the app may still carry out the request that failed with `err`.
+fn outcome_is_unknown(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Rpc {
+            code: RPC_OUTCOME_UNKNOWN,
+            ..
+        } | ClientError::Timeout(_)
+    )
 }
 
 /// The worker a spawn whose answer was lost started: the one child of `own`
@@ -5188,6 +5249,8 @@ mod tests {
                 Host {
                     pane: 7,
                     opened_board,
+                    board_lock: None,
+                    earlier: Some(Vec::new()),
                 }
             },
             |log, host, made| {
@@ -5197,7 +5260,7 @@ mod tests {
                     None => Ok(9),
                 }
             },
-            |log| {
+            |log, _| {
                 log.push("recover".to_string());
                 recovered
             },
@@ -5738,6 +5801,298 @@ mod tests {
             board_before_spawn(|| Ok(Vec::new()), 1, || Ok(9)),
             (9, None)
         );
+    }
+
+    #[test]
+    fn spawns_run_at_once_share_one_board() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        const SPAWNS: usize = 4;
+        let dir = std::env::temp_dir().join(format!("noa-board-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let listed: Arc<Mutex<Vec<Panel>>> = Arc::default();
+        let start = Arc::new(Barrier::new(SPAWNS));
+        let spawns: Vec<_> = (0..SPAWNS)
+            .map(|_| {
+                let (listed, start) = (listed.clone(), start.clone());
+                let journal = journal::Journal::at(dir.join("ctl").join("x.jsonl"));
+                std::thread::spawn(move || {
+                    start.wait();
+                    let host = host_on_board(
+                        &mut (),
+                        journal.lock_board(),
+                        1,
+                        |()| Ok(listed.lock().unwrap().clone()),
+                        |()| {
+                            std::thread::sleep(Duration::from_millis(100));
+                            let mut listed = listed.lock().unwrap();
+                            let mut board = panel(0, None, false);
+                            board.pane_id = WireId(100 + listed.len() as u64);
+                            board.label = Some(board_label(1));
+                            listed.push(board);
+                            Ok(listed.last().unwrap().pane_id.0)
+                        },
+                    );
+                    (host.pane, host.opened_board)
+                })
+            })
+            .collect();
+        let hosts: Vec<_> = spawns.into_iter().map(|s| s.join().unwrap()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(listed.lock().unwrap().len(), 1, "boards opened");
+        assert!(hosts.iter().all(|(pane, _)| *pane == 100), "{hosts:?}");
+        assert_eq!(hosts.iter().filter(|(_, opened)| *opened).count(), 1);
+    }
+
+    /// A Noa whose app answers some spawns too late: a real server and
+    /// client, over the panes listed here.
+    struct LateApp {
+        panels: std::sync::Arc<std::sync::Mutex<Vec<Panel>>>,
+        /// Told of each worker spawn as it arrives.
+        worker_asked: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        workers_asked: std::sync::atomic::AtomicUsize,
+        boards_asked: std::sync::atomic::AtomicUsize,
+    }
+
+    /// How long the late app takes to list what it was asked for.
+    const LATE: Duration = Duration::from_millis(400);
+
+    impl LateApp {
+        fn add(panels: &std::sync::Mutex<Vec<Panel>>, params: &SpawnParams) -> u64 {
+            let mut panels = panels.lock().unwrap();
+            let mut new = with_pane(panel(0, None, false), 100 + panels.len() as u64);
+            new.label = params.label.clone();
+            new.parent_pane_id = params.parent_pane_id;
+            panels.push(new);
+            panels.last().unwrap().pane_id.0
+        }
+    }
+
+    impl noa_ipc::IpcBackend for LateApp {
+        fn list_panels(&self) -> std::sync::Arc<Vec<Panel>> {
+            std::sync::Arc::new(self.panels.lock().unwrap().clone())
+        }
+
+        /// The first board opens after its answer was given up on. The first
+        /// worker opens late but in time; the second never does.
+        fn spawn(
+            &self,
+            _: noa_ipc::SpawnTarget,
+            params: SpawnParams,
+        ) -> Result<u64, noa_ipc::IpcError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let lost = || noa_ipc::IpcError::OutcomeUnknown("request timed out".to_string());
+            if params.parent_pane_id.is_none() {
+                if self.boards_asked.fetch_add(1, SeqCst) > 0 {
+                    return Ok(Self::add(&self.panels, &params));
+                }
+                let panels = self.panels.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(LATE);
+                    Self::add(&panels, &params);
+                });
+                return Err(lost());
+            }
+            let asked = self.workers_asked.fetch_add(1, SeqCst);
+            self.worker_asked.lock().unwrap().send(()).unwrap();
+            if asked > 0 {
+                return Err(lost());
+            }
+            std::thread::sleep(LATE);
+            Ok(Self::add(&self.panels, &params))
+        }
+
+        fn get_text(
+            &self,
+            _: u64,
+            _: TextSource,
+            _: usize,
+        ) -> Result<noa_ipc::TextResult, noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn get_grid(
+            &self,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> Result<noa_ipc::GridResult, noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn send_text(
+            &self,
+            _: u64,
+            _: &str,
+            _: bool,
+            _: bool,
+            _: bool,
+        ) -> Result<(), noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn focus_pane(&self, _: u64) -> Result<(), noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn new_tab(&self, _: Option<u64>) -> Result<u64, noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn split(&self, _: u64, _: noa_ipc::SplitDirection) -> Result<u64, noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+        fn close_pane(&self, _: u64) -> Result<(), noa_ipc::IpcError> {
+            Err(noa_ipc::IpcError::UnknownPane)
+        }
+    }
+
+    /// A [`LateApp`] with the orchestrator's pane 1 and `others`, and what
+    /// its sessions need.
+    struct LateNoa {
+        server: noa_ipc::ServerHandle,
+        panels: std::sync::Arc<std::sync::Mutex<Vec<Panel>>>,
+        worker_asked: std::sync::mpsc::Receiver<()>,
+        dir: PathBuf,
+    }
+
+    impl LateNoa {
+        fn start(name: &str, others: Vec<Panel>) -> Self {
+            let mut listed = vec![with_pane(panel(0, None, false), 1)];
+            listed.extend(others);
+            for panel in &mut listed {
+                panel.parent_pane_id = None;
+            }
+            let panels = std::sync::Arc::new(std::sync::Mutex::new(listed));
+            let (tell, worker_asked) = std::sync::mpsc::channel();
+            let server = noa_ipc::Server::start(
+                noa_ipc::ServerConfig {
+                    port: 0,
+                    bind_addr: noa_ipc::ServerConfig::DEFAULT_BIND_ADDR,
+                    token: "test-token".to_string(),
+                    allowed_scopes: ScopeSet::from_strings(["read", "control", "input"]),
+                    hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
+                    handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                },
+                std::sync::Arc::new(LateApp {
+                    panels: panels.clone(),
+                    worker_asked: std::sync::Mutex::new(tell),
+                    workers_asked: Default::default(),
+                    boards_asked: Default::default(),
+                }),
+                noa_ipc::Broadcaster::new(),
+            )
+            .unwrap();
+            let dir = std::env::temp_dir().join(format!("noa-late-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self {
+                server,
+                panels,
+                worker_asked,
+                dir,
+            }
+        }
+
+        fn session(&self) -> Session {
+            let port = self.server.port();
+            Session {
+                client: Client::connect(
+                    &format!("ws://127.0.0.1:{port}"),
+                    "test-token",
+                    ScopeSet::from_strings(["read", "control", "input"]),
+                )
+                .unwrap(),
+                own: Some(1),
+                port,
+                waited_for_own: true,
+                lacks_surface_ids: false,
+                surface: Surface::Known("x".to_string()),
+                journal: journal::Journal::at(self.dir.join("ctl").join("x.jsonl")),
+            }
+        }
+
+        fn spawn(&self, session: &mut Session, more: &[&str]) -> Result<i32, Failure> {
+            let mut line = vec!["spawn", "--cwd", self.dir.to_str().unwrap()];
+            line.extend(more);
+            line.extend(["--", "sleep", "1"]);
+            let Ok(Command::Spawn(spawn)) = parse_args(&args(&line)) else {
+                panic!("{line:?} did not parse");
+            };
+            session.spawn(spawn, serde_json::Map::new(), run_attr::NewRun::SpawnTask)
+        }
+
+        fn boards(&self) -> usize {
+            let label = board_label(1);
+            let panels = self.panels.lock().unwrap();
+            panels
+                .iter()
+                .filter(|panel| panel.label.as_deref() == Some(label.as_str()))
+                .count()
+        }
+    }
+
+    impl Drop for LateNoa {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    // Review finding: a spawn that waited for the board's lock compared the
+    // panes with a listing from before the wait, so the worker of the spawn
+    // it waited for was taken for its own, lost one.
+    #[test]
+    fn a_lost_spawn_never_takes_the_worker_of_a_spawn_it_waited_for() {
+        for more in [&[][..], &["--no-board"]] {
+            let mut board = with_pane(panel(0, None, false), 2);
+            board.label = Some(board_label(1));
+            let noa = LateNoa::start("worker", vec![board]);
+            let (mut first, mut second) = (noa.session(), noa.session());
+            std::thread::scope(|scope| {
+                let first = scope.spawn({
+                    let noa = &noa.dir;
+                    let line: Vec<&str> = ["spawn", "--cwd", noa.to_str().unwrap()]
+                        .into_iter()
+                        .chain(more.iter().copied())
+                        .chain(["--", "sleep", "1"])
+                        .collect();
+                    let Ok(Command::Spawn(spawn)) = parse_args(&args(&line)) else {
+                        panic!("{line:?} did not parse");
+                    };
+                    move || first.spawn(spawn, serde_json::Map::new(), run_attr::NewRun::SpawnTask)
+                });
+                if noa.worker_asked.recv_timeout(LATE * 10).is_err() {
+                    let ended = first.join().unwrap().map_err(|failure| failure.message);
+                    panic!("{more:?}: the first spawn asked for no worker: {ended:?}");
+                }
+                let lost = noa.spawn(&mut second, more);
+                assert_eq!(first.join().unwrap().ok(), Some(EXIT_OK));
+                assert_eq!(
+                    lost.map_err(|failure| failure.code),
+                    Err(EXIT_UNAVAILABLE),
+                    "{more:?}"
+                );
+            });
+        }
+    }
+
+    // Review finding: a board whose answer came too late released the lock
+    // before it was listed, so the next command opened a second one.
+    #[test]
+    fn a_board_that_opens_late_is_not_opened_again() {
+        let open = |session: &mut Session| {
+            session.board(None, Some(Placement::Auto), board::Open::default())
+        };
+        let noa = LateNoa::start("board", Vec::new());
+        let first = open(&mut noa.session());
+        let second = open(&mut noa.session());
+        std::thread::sleep(LATE * 2);
+        assert_eq!(noa.boards(), 1);
+        assert_eq!(first.ok(), Some(EXIT_OK));
+        assert_eq!(second.ok(), Some(EXIT_OK));
+
+        let noa = LateNoa::start("board-spawn", Vec::new());
+        let spawned = noa.spawn(&mut noa.session(), &[]);
+        assert_eq!(spawned.ok(), Some(EXIT_OK));
+        let opened = open(&mut noa.session());
+        std::thread::sleep(LATE * 2);
+        assert_eq!(noa.boards(), 1);
+        assert_eq!(opened.ok(), Some(EXIT_OK));
     }
 
     // Reported with a screenshot, reproduced in a Noa started without LANG:

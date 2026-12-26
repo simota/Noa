@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use noa_ipc::Panel;
 
 use super::Failure;
+use crate::auto_approve::shows_trust_screen;
 
 /// How long a non-empty screen must stay the same to count as settled.
 pub(crate) const QUIET_FOR: Duration = Duration::from_millis(1500);
@@ -14,6 +15,8 @@ pub(crate) const QUIET_FOR: Duration = Duration::from_millis(1500);
 pub(crate) const POLL: Duration = Duration::from_millis(250);
 /// `--task` without `--ready`: this long.
 pub(crate) const TASK_READY: Duration = Duration::from_secs(30);
+
+const TRUST_ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 
 /// Why a ready wait ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,21 +62,23 @@ pub(crate) fn wait_ready(
     let started = source.now();
     let mut seen: Option<(String, Instant)> = None;
     let mut screen: Option<String> = None;
+    let mut trust_asked: Option<Instant> = None;
     loop {
         let now = source.now();
         // A `running` report is not ready: Codex reports a turn while it
         // starts up, and `send` refuses a working agent. Its screen does
         // not count as quiet either.
-        let (reported, working) = match source.panel(pane) {
+        let (reported, working, blocked) = match source.panel(pane) {
             Ok(None) => return Ok((Ready::Gone, screen)),
-            Ok(Some(panel)) => panel.agent.as_ref().map_or((false, false), |agent| {
+            Ok(Some(panel)) => panel.agent.as_ref().map_or((false, false, false), |agent| {
                 let reported = agent.seq > 0;
                 (
                     reported,
                     reported && agent.state.as_deref() == Some("running"),
+                    agent.blocked.is_some(),
                 )
             }),
-            Err(failure) if failure.transient => (false, false),
+            Err(failure) if failure.transient => (false, false, false),
             Err(failure) => return Err(failure),
         };
         match source.screen(pane) {
@@ -82,10 +87,18 @@ pub(crate) fn wait_ready(
             Err(failure) if failure.transient => {}
             Err(failure) => return Err(failure),
         }
-        if reported && !working {
+        let trust_shown = screen.as_deref().is_some_and(shows_trust_screen);
+        if trust_shown {
+            trust_asked.get_or_insert(now);
+        }
+        let answer_pending = trust_shown
+            && trust_asked
+                .is_some_and(|asked| now.saturating_duration_since(asked) < TRUST_ANSWERED_WITHIN);
+        let report_is_the_answered_trust = blocked && trust_asked.is_some() && !trust_shown;
+        if reported && !working && !answer_pending && !report_is_the_answered_trust {
             return Ok((Ready::Report, screen));
         }
-        if working {
+        if working || answer_pending {
             seen = None;
         } else if let Some(text) = screen.as_ref().filter(|text| !text.trim().is_empty()) {
             match &seen {
@@ -213,6 +226,45 @@ mod tests {
         assert_eq!(ready, Ready::Report);
         assert_eq!(screen.as_deref(), Some("> "));
         assert_eq!(step, 2);
+    }
+
+    const CODEX_TRUST: &str = "\n  Folder access\n  /tmp/x\n\n  Trust this folder? Codex can read.\n\n\
+                               \u{203a} 1. Trust and continue\n  2. Back to Agent Command Center\n\n\
+                               \u{20}\u{20}enter continue \u{b7} esc back \u{b7} \u{2303}c quit\n";
+
+    fn worker_blocked(seq: u64) -> Panel {
+        let mut panel = worker_in(seq, "permission");
+        panel.agent.as_mut().unwrap().blocked = Some("permission".to_string());
+        panel
+    }
+
+    #[test]
+    fn a_trust_screen_noa_answers_is_not_ready_until_the_agent_starts() {
+        let input = "\u{203a} Ask Codex to do anything";
+        let ((ready, screen), step) = run(
+            vec![
+                Some(worker(0)),
+                Some(worker_blocked(1)),
+                Some(worker_blocked(1)),
+                Some(worker_blocked(1)),
+                Some(worker_in(2, "finished")),
+            ],
+            vec!["", CODEX_TRUST, CODEX_TRUST, "loading", input],
+            Duration::from_secs(30),
+        );
+        assert_eq!((ready, step), (Ready::Report, 4));
+        assert!(takes_task(ready, screen.as_deref()));
+    }
+
+    #[test]
+    fn a_trust_screen_nobody_answers_is_handed_back_after_5_s() {
+        let ((ready, screen), step) = run(
+            vec![Some(worker_blocked(1))],
+            vec![CODEX_TRUST],
+            Duration::from_secs(30),
+        );
+        assert_eq!((ready, step), (Ready::Report, 20));
+        assert!(!takes_task(ready, screen.as_deref()));
     }
 
     #[test]

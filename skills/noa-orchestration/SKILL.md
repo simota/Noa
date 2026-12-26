@@ -132,7 +132,9 @@ noa wait --children --after "$a=$sa" --after "$b=$sb" --settle 10 --stall 300 --
 ```
 
 Key mechanics:
-- **`"sent":false` on `spawn --task-file`**: read `screen` (trust/login prompt).
+- **`"sent":false` on `spawn --task-file`**: read `screen` (login prompt, or a
+  folder trust prompt Noa did not answer: with the trusting choice selected,
+  `noa send PANE --answer --raw $'\r'`, for a worker you spawned in this repo).
   After resolving, deliver with `noa send PANE --new-run --enter --wait --settle 10 --stall 300 --timeout 100 - < "$d/task.txt"`.
 - **`--new-run`**: required on the first task after plain `spawn` and on any
   later new task so board timeline registers a run (omit on follow-ups and
@@ -208,10 +210,10 @@ which pane needs them.
 
 Only when the human explicitly authorized unattended execution, and **only for
 workers in worktrees you created with `spawn --worktree`** (shared-checkout
-prompts always wait for the human):
+prompts other than folder trust always wait for the human):
 - **Approve**: reading/editing inside that worktree, building, testing, linting,
   formatting, committing on `orch/…`, writing `$NOA_RESULT`, and the folder
-  trust prompt for a worktree you created from this repo.
+  trust prompt of a worker you spawned in this repo or a worktree of it.
 - **Refuse** (Esc / "no"): pushing, publishing, deploying, writing/deleting
   outside the worktree, installing/downloading, changing config/credentials, or
   touching other panes.

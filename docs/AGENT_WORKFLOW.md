@@ -505,21 +505,5 @@ If the timeline is empty, distinguish registration from publication:
 how to orchestrate workers, and `reference.md` is the full `+ctl` reference it
 reads on demand. `skills/noa-factory/` runs a goal unattended through Workflow
 runs driven by `workflow-control` ([BOT.md](BOT.md)).
-To make every skill under `skills/` available to Claude Code, Codex and agy,
-link them into their skills directories from a checkout of this repository:
-
-```sh
-scripts/install-agent-skill.sh                 # ~/.claude/skills, ~/.codex/skills, ~/.gemini/antigravity-cli/skills
-scripts/install-agent-skill.sh --agent codex   # only that agent (repeatable)
-scripts/install-agent-skill.sh --dir DIR       # another skills directory, e.g. a project's .claude/skills
-scripts/install-agent-skill.sh --uninstall     # remove the links (combine with --agent or --dir)
-```
-
-With no `--agent` or `--dir`, an agent whose home directory (`~/.claude`,
-`~/.codex`, `~/.gemini/antigravity-cli`) does not exist is skipped. Each skill
-is a symbolic link to the checkout, so it follows `git pull`. The script
-leaves anything else already at the destination alone.
-Repeat `--dir` or `--agent` to select multiple destinations. Quote directory
-paths: each `--dir` value is used literally, including spaces, wildcard
-characters and newlines. An empty directory or invalid argument is rejected
-before any links are changed; `--uninstall` can appear before or after targets.
+`Noa +skills install` installs every skill for Claude Code, Codex and agy; see
+[Installing](SKILLS.md#installing).

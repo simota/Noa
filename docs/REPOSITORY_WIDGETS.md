@@ -567,10 +567,10 @@ The CLI exits nonzero on failure and reports what needs correction. Offline
 
 `skills/noa-widgets` teaches the live control loop. `skills/noa-widget-creator`
 teaches creating a definition, supplying fixtures, validating, previewing
-and sharing it. The existing installer discovers both automatically:
+and sharing it. Install both with the other built-in skills:
 
 ```sh
-scripts/install-agent-skill.sh --dir /path/to/project/.agents/skills
+Noa +skills install --dir /path/to/project/.agents/skills
 ```
 
 The MVP has a fixed component vocabulary and agent-event actions. It does

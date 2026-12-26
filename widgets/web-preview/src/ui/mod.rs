@@ -5231,9 +5231,16 @@ mod tests {
     #[test]
     fn a_retry_that_is_held_while_its_browser_is_changed_starts_none() {
         let text = |text: &str| Event::Text(text.into());
-        let stories: [(&str, Vec<Event>, bool, Option<&str>); 4] = [
+        let stories: [(&str, Vec<Event>, bool, Option<&str>); 6] = [
             ("", vec![text("/opt/chrome")], false, Some("/opt/chrome")),
             ("/opt/a", vec![text("b")], false, Some("/opt/ab")),
+            ("/opt/a", vec![text("/")], false, Some("/opt/a/")),
+            (
+                "/opt/a",
+                vec![text("/"), key(Key::Backspace)],
+                false,
+                Some("/opt/a"),
+            ),
             ("", vec![text("b"), key(Key::Backspace)], false, None),
             (
                 "/opt/a",
@@ -5251,12 +5258,19 @@ mod tests {
                 take(&mut window, event);
             }
             let_go(&mut window, again);
+            let as_written = |sent: &[Request]| serde_json::to_string(sent).unwrap();
             let sent = [restart_with(then)];
             let story = format!("{before:?}, {meanwhile:?}");
-            assert_eq!(window.requests(), sent[..usize::from(counts)], "{story}");
+            let at_the_release = as_written(&window.requests());
+            assert_eq!(
+                at_the_release,
+                as_written(&sent[..usize::from(counts)]),
+                "{story}"
+            );
             if !counts {
                 click(&mut window, again);
-                assert_eq!(window.requests(), sent, "{story}");
+                let by_a_new_click = as_written(&window.requests());
+                assert_eq!(by_a_new_click, as_written(&sent), "{story}");
             }
         }
     }

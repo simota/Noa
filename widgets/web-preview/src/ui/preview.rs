@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1187,15 +1186,17 @@ enum WayOn {
 struct Way {
     on: WayOn,
     target: Option<u64>,
+    browser_as_written: Option<String>,
     action: Action,
 }
 
-fn restart(browser: Option<PathBuf>, target: u64) -> Action {
+fn restart(browser: Option<&str>, target: u64) -> Action {
+    let browser = browser.map(Into::into);
     Action::Request(Request::Restart { browser }.at(target))
 }
 
 impl Way {
-    fn offered(on: WayOn, browser: Option<PathBuf>, state: &UiState) -> Option<Self> {
+    fn offered(on: WayOn, browser: Option<&str>, state: &UiState) -> Option<Self> {
         let view = state.view.as_ref();
         let step = HistoryStep::Back;
         let action = match on {
@@ -1208,6 +1209,7 @@ impl Way {
         Some(Self {
             on,
             target: view.map(|view| view.target),
+            browser_as_written: browser.filter(|_| on == WayOn::Search).map(Into::into),
             action,
         })
     }
@@ -1305,9 +1307,9 @@ struct CardWidgets {
 }
 
 impl CardWidgets {
-    fn entered_browser(&self, tree: &UiTree) -> Option<PathBuf> {
+    fn entered_browser<'a>(&self, tree: &'a UiTree) -> Option<&'a str> {
         let entered = tree.get::<TextField>(self.browser)?.text().trim();
-        (!entered.is_empty()).then(|| entered.into())
+        (!entered.is_empty()).then_some(entered)
     }
 }
 
@@ -1842,7 +1844,8 @@ impl Preview {
         for offered in &mut self.ways_offered {
             offered.is_rewritten_on_show(|way| {
                 if let (WayOn::Search, Some(target)) = (way.on, way.target) {
-                    way.action = restart(browser.clone(), target);
+                    way.browser_as_written = browser.map(Into::into);
+                    way.action = restart(browser, target);
                 }
             });
         }

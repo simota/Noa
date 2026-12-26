@@ -904,6 +904,8 @@ mod tests {
             console_seq: 0,
             network_seq: 0,
             feedback_revision: 1,
+            live: 1,
+            target: 1,
         }
     }
 
@@ -1006,6 +1008,8 @@ mod tests {
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
+                frozen: Asked::Never,
+                opened: Asked::Never,
                 wake: Arc::new(move || *wakes.lock().unwrap() += 1),
             };
             let letters = Rc::new(RefCell::new(Letters::default()));

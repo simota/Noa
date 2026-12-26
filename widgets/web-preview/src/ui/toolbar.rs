@@ -10,7 +10,7 @@ use noa_gpui_text::TextStore;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
-use super::panel::{Action, Asked, Mode, Panel, UiState};
+use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
 use super::preview::take_the_input_that_waits;
 use crate::chrome::controls::control_size;
 use crate::chrome::text::Text;
@@ -30,6 +30,8 @@ const CUSTOM_SEGMENT: usize = PRESETS.len();
 const RELOAD: &str = "再読み込み";
 const STOP: &str = "中止";
 const APPLY: &str = "適用";
+const ANNOTATE: &str = "注釈";
+const RESUME: &str = "再開";
 const FROZEN: &str = "ページは注釈のために止まっています。注釈を終えてから操作してください";
 
 fn is_live(state: &UiState) -> bool {
@@ -46,11 +48,59 @@ fn has_a_page(state: &UiState) -> bool {
     is_live(state) && state.view.as_ref().is_some_and(is_there)
 }
 
+fn is_frozen(state: &UiState) -> bool {
+    let is_there = |view: &SessionView| view.phase == Phase::Ready && view.frozen.is_some();
+    state.lost.is_none() && state.view.as_ref().is_some_and(is_there)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Offer {
+    Annotate { target: u64 },
+    GiveUpTheFreeze,
+    EndAnnotating { target: u64 },
+    Resume { target: u64 },
+}
+
+impl Offer {
+    fn of(state: &UiState) -> Option<Self> {
+        let is_awaited = matches!(state.frozen, Asked::Open(_));
+        if state.mode == Mode::Annotate && is_awaited {
+            return Some(Offer::GiveUpTheFreeze);
+        }
+        let target = state.view.as_ref()?.target;
+        match state.mode {
+            Mode::Annotate => Some(Offer::EndAnnotating { target }),
+            Mode::Browse if is_frozen(state) => Some(Offer::Resume { target }),
+            Mode::Browse => has_a_page(state).then_some(Offer::Annotate { target }),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Offer::Resume { .. } => RESUME,
+            _ => ANNOTATE,
+        }
+    }
+
+    fn action(self) -> Action {
+        match self {
+            Offer::Annotate { .. } => Action::SetMode(Mode::Annotate),
+            Offer::GiveUpTheFreeze | Offer::EndAnnotating { .. } => Action::SetMode(Mode::Browse),
+            Offer::Resume { target } => Action::Request(Request::Unfreeze.at(target)),
+        }
+    }
+
+    fn is_granted_as(self, next: Option<Self>) -> bool {
+        self == Offer::GiveUpTheFreeze && matches!(next, Some(Offer::EndAnnotating { .. }))
+    }
+}
+
 pub(super) fn reopen(view: &SessionView) -> Option<Request> {
-    (!view.url.is_empty()).then(|| Request::Open {
+    let open = || Request::Open {
         url: view.url.clone(),
         viewport: None,
-    })
+    };
+    (!view.url.is_empty()).then(|| open().at(view.target))
 }
 
 fn reload(state: &UiState) -> Option<Request> {
@@ -59,9 +109,10 @@ fn reload(state: &UiState) -> Option<Request> {
         (Phase::Crashed { .. }, _) => reopen(view),
         (Phase::Ready, _) if !is_live(state) => None,
         (Phase::Ready, Load::Failed { .. }) => reopen(view),
-        (Phase::Ready, Load::Loaded | Load::Loading) => Some(Request::History {
-            step: HistoryStep::Reload,
-        }),
+        (Phase::Ready, Load::Loaded | Load::Loading) => {
+            let step = HistoryStep::Reload;
+            Some(Request::History { step }.at(view.target))
+        }
         _ => None,
     }
 }
@@ -90,6 +141,13 @@ enum Shows {
     TheSession,
     WhatIsTyped,
     WhatWasApplied,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Address {
+    OfTheSession,
+    Edited,
+    Sent { target: Option<u64> },
 }
 
 struct Side {
@@ -171,20 +229,56 @@ pub(crate) struct Toolbar {
     apply: WidgetId,
     session: Option<Viewport>,
     shown_url: String,
-    edited: bool,
+    entered: Address,
+    annotating: Offered<Offer>,
+    reload_button: Offered<Action>,
+    reload_key: Offered<Action>,
+    address_on_show: Offered<Action>,
 }
 
 impl Toolbar {
-    fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
-        if self.shown_url == url {
-            return;
+    fn requests_offered(&mut self) -> [&mut Offered<Action>; 3] {
+        [
+            &mut self.reload_button,
+            &mut self.reload_key,
+            &mut self.address_on_show,
+        ]
+    }
+
+    fn follow_the_offers(&mut self, state: &UiState) {
+        let view = state.view.as_ref();
+        let stop_or_reload = step(state, HistoryStep::Stop).or_else(|| reload(state));
+        let offers = [stop_or_reload, reload(state), view.and_then(reopen)];
+        for (offered, request) in self.requests_offered().into_iter().zip(offers) {
+            offered.follow(request.map(Action::Request));
         }
-        self.shown_url = url.to_owned();
-        if self.edited && tree.focused() == Some(self.address) {
-            return;
+
+        let (last, next) = (self.annotating.newest().copied(), Offer::of(state));
+        if last.is_some_and(|last| last.is_granted_as(next)) {
+            self.annotating.go_on_as(next);
+        } else {
+            self.annotating.follow(next);
         }
-        self.edited = false;
-        tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, url));
+    }
+
+    fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+        let is_refused = matches!(opened, Asked::Refused(_));
+        if is_refused && matches!(self.entered, Address::Sent { .. }) {
+            self.entered = Address::Edited;
+        }
+        let is_another_url = self.shown_url != view.url;
+        self.shown_url.clone_from(&view.url);
+        let gives_its_place = match self.entered {
+            Address::OfTheSession => is_another_url,
+            Address::Edited => is_another_url && tree.focused() != Some(self.address),
+            Address::Sent { target } => {
+                is_another_url || target.is_some_and(|target| target != view.target)
+            }
+        };
+        if gives_its_place {
+            self.entered = Address::OfTheSession;
+            tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, &view.url));
+        }
     }
 
     fn both_sides(&mut self) -> [&mut Side; 2] {
@@ -266,7 +360,12 @@ impl Toolbar {
         if state.mode == Mode::Annotate || frozen {
             return vec![Action::Notice(FROZEN.into())];
         }
-        self.edited = false;
+        if self.entered != Address::Edited && address == self.shown_url {
+            return self.address_on_show.taken().cloned().into_iter().collect();
+        }
+        self.entered = Address::Sent {
+            target: state.view.as_ref().map(|view| view.target),
+        };
         vec![Action::Request(Request::Open {
             url: address.to_owned(),
             viewport: None,
@@ -295,7 +394,9 @@ impl Toolbar {
             return self.apply_what_is_typed(tree);
         }
         if message.downcast_ref::<TextChanged>().is_some() {
-            self.edited |= source == self.address;
+            if source == self.address {
+                self.entered = Address::Edited;
+            }
             for side in self.both_sides() {
                 if source == side.field {
                     side.shows = Shows::WhatIsTyped;
@@ -313,12 +414,12 @@ impl Toolbar {
                 self.edit_address(tree);
                 return Vec::new();
             }
-            let request = if source == self.reload {
-                reload(state).map(Action::Request)
+            let action = if source == self.reload {
+                self.reload_key.taken().cloned()
             } else {
                 self.press(source, state)
             };
-            return request.into_iter().collect();
+            return action.into_iter().collect();
         }
         if is_a_click {
             return self.press(source, state).into_iter().collect();
@@ -328,26 +429,20 @@ impl Toolbar {
 
     fn press(&self, source: WidgetId, state: &UiState) -> Option<Action> {
         if source == self.annotate {
-            return can_switch_mode(state).then_some(Action::SetMode(match state.mode {
-                Mode::Browse => Mode::Annotate,
-                Mode::Annotate => Mode::Browse,
-            }));
+            return self.annotating.taken().copied().map(Offer::action);
+        }
+        if source == self.reload {
+            return self.reload_button.taken().cloned();
         }
         let request = if source == self.back {
             step(state, HistoryStep::Back)
         } else if source == self.forward {
             step(state, HistoryStep::Forward)
-        } else if source == self.reload {
-            step(state, HistoryStep::Stop).or_else(|| reload(state))
         } else {
             None
         };
         request.map(Action::Request)
     }
-}
-
-fn can_switch_mode(state: &UiState) -> bool {
-    state.mode == Mode::Annotate || has_a_page(state)
 }
 
 fn group() -> Container {
@@ -414,7 +509,7 @@ impl Panel for Toolbar {
             }),
         );
         let address = full_width_field(tree, address_slot, "http://localhost:3000", "アドレス");
-        let annotate = button(tree, bar, "注釈");
+        let annotate = button(tree, bar, ANNOTATE);
 
         let sizes = tree.insert(Some(bar), group().wrap(true));
         let viewports = tree.insert(
@@ -463,7 +558,11 @@ impl Panel for Toolbar {
             apply,
             session: None,
             shown_url: String::new(),
-            edited: false,
+            entered: Address::OfTheSession,
+            annotating: Offered::new(),
+            reload_button: Offered::new(),
+            reload_key: Offered::new(),
+            address_on_show: Offered::new(),
         }
     }
 
@@ -472,26 +571,40 @@ impl Panel for Toolbar {
         tree.update::<Button, _>(self.reload, |button, cx| {
             button.set_label(cx, if loading { STOP } else { RELOAD });
         });
+        let offer = Offer::of(state);
+        self.follow_the_offers(state);
         for (button, enabled) in [
             (self.back, step(state, HistoryStep::Back).is_some()),
             (self.forward, step(state, HistoryStep::Forward).is_some()),
             (self.reload, loading || reload(state).is_some()),
-            (self.annotate, can_switch_mode(state)),
+            (self.annotate, offer.is_some()),
             (self.viewports, is_live(state)),
             (self.sides, has_a_page(state)),
         ] {
             tree.set_enabled(button, enabled);
         }
         tree.update::<Button, _>(self.annotate, |button, cx| {
+            button.set_label(cx, offer.map_or(ANNOTATE, Offer::label));
             button.set_selected(cx, state.mode == Mode::Annotate);
         });
         if let Some(view) = &state.view {
-            self.follow_url(tree, &view.url);
+            self.follow_url(tree, view, state.opened);
         }
         self.follow_viewport(tree, state);
     }
 
+    fn placed(&mut self, _tree: &UiTree) {
+        self.annotating.is_drawn();
+        for offered in self.requests_offered() {
+            offered.is_drawn();
+        }
+    }
+
     fn before_input(&mut self, event: &Event, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
+        self.annotating.hear(event);
+        for offered in self.requests_offered() {
+            offered.hear(event);
+        }
         let focused = tree.focused();
         let is_focused = |side: &&mut Side| Some(side.field) == focused;
         let Some(side) = self.both_sides().into_iter().find(is_focused) else {
@@ -724,6 +837,8 @@ mod tests {
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
+                frozen: Asked::Never,
+                opened: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);
@@ -758,6 +873,7 @@ mod tests {
             self.tree.prepare(WINDOW, &mut self.text);
             let actions = self.handle_messages();
             self.tree.prepare(WINDOW, &mut self.text);
+            self.toolbar.placed(&self.tree);
             actions
         }
 
@@ -957,6 +1073,8 @@ mod tests {
             console_seq: 0,
             network_seq: 0,
             feedback_revision: 0,
+            live: 1,
+            target: 1,
         }
     }
 
@@ -981,6 +1099,14 @@ mod tests {
             url: url.into(),
             viewport: None,
         })]
+    }
+
+    fn aimed(actions: Vec<Action>) -> Vec<Action> {
+        let aim = |action| match action {
+            Action::Request(request) => Action::Request(request.at(1)),
+            other => other,
+        };
+        actions.into_iter().map(aim).collect()
     }
 
     fn size(width: u32, height: u32) -> Viewport {
@@ -1013,7 +1139,7 @@ mod tests {
         );
         assert_eq!(bench.click(back), history(HistoryStep::Back));
         assert_eq!(bench.click(forward), history(HistoryStep::Forward));
-        assert_eq!(bench.click(reload), history(HistoryStep::Reload));
+        assert_eq!(bench.click(reload), aimed(history(HistoryStep::Reload)));
         bench.change(|view| view.can_go_back = false);
         assert_eq!(bench.click(back), []);
         assert_eq!(bench.chord('['), []);
@@ -1039,13 +1165,13 @@ mod tests {
                 reason: "net::ERR".into(),
             }
         });
-        assert_eq!(bench.click(reload), open("http://localhost:3000/"));
+        assert_eq!(bench.click(reload), aimed(open("http://localhost:3000/")));
         bench.change(|view| {
             view.phase = Phase::Crashed {
                 reason: "crash".into(),
             }
         });
-        assert_eq!(bench.click(reload), open("http://localhost:3000/"));
+        assert_eq!(bench.click(reload), aimed(open("http://localhost:3000/")));
         bench.change(|view| view.url.clear());
         assert_eq!(bench.click(reload), []);
     }
@@ -1053,7 +1179,7 @@ mod tests {
     #[test]
     fn the_shortcuts_reach_the_address_and_the_history() {
         let mut bench = Bench::new();
-        assert_eq!(bench.chord('r'), history(HistoryStep::Reload));
+        assert_eq!(bench.chord('r'), aimed(history(HistoryStep::Reload)));
         assert_eq!(bench.chord('['), history(HistoryStep::Back));
         assert_eq!(bench.chord(']'), history(HistoryStep::Forward));
         assert_eq!(bench.chord('l'), []);
@@ -1739,6 +1865,306 @@ mod tests {
             view.load = Load::Blank;
         });
         assert_eq!(bench.click(annotate), []);
+    }
+
+    fn hear_of_a_freeze(view: &mut SessionView) {
+        (view.frozen, view.target) = (Some(frozen()), view.target + 1);
+    }
+
+    fn hear_that_it_goes_on(view: &mut SessionView) {
+        (view.frozen, view.live, view.target) = (None, view.live + 1, view.target + 1);
+    }
+
+    fn resume(bench: &mut Bench) -> Action {
+        Action::Request(Request::Unfreeze.at(bench.view().target))
+    }
+
+    #[test]
+    fn a_page_that_another_window_froze_is_resumed_by_the_button_that_annotates() {
+        for load in [Load::Loaded, Load::Loading, Load::Blank] {
+            let mut bench = Bench::new();
+            let button = bench.toolbar.annotate;
+            let label = |bench: &Bench| {
+                let button = bench.tree.get::<Button>(button).unwrap();
+                button.label().to_owned()
+            };
+            assert_eq!(label(&bench), "注釈");
+            bench.change(|view| view.load = load);
+            bench.change(hear_of_a_freeze);
+            assert_eq!(label(&bench), "再開");
+            assert!(bench.tree.is_enabled(button));
+            assert!(!bench.tree.get::<Button>(button).unwrap().is_selected());
+            let resumed = [resume(&mut bench)];
+            assert_eq!(bench.click(button), resumed);
+            bench.change(|view| {
+                hear_that_it_goes_on(view);
+                view.load = Load::Loaded;
+            });
+            assert_eq!(label(&bench), "注釈");
+            assert_eq!(bench.click(button), [Action::SetMode(Mode::Annotate)]);
+
+            bench.change(hear_of_a_freeze);
+            let resumed = [resume(&mut bench)];
+            let click = accesskit::Action::Click;
+            assert_eq!(bench.act_by_technology(click, access_id(button)), resumed);
+            bench.tree.set_focus(Some(button));
+            assert_eq!(bench.press(Key::Space), resumed);
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_gone_or_annotated_here_is_not_resumed() {
+        let mut bench = Bench::new();
+        let button = bench.toolbar.annotate;
+        bench.change(hear_of_a_freeze);
+        bench.change(|view| {
+            let reason = "ページがクラッシュしました".into();
+            view.phase = Phase::Crashed { reason };
+        });
+        assert_eq!(bench.click(button), []);
+        bench.change(|view| view.phase = Phase::Ready);
+        bench.state.lost = Some("終了しました".into());
+        bench.sync();
+        bench.settle();
+        assert_eq!(bench.click(button), []);
+        bench.state.lost = None;
+        bench.state.mode = Mode::Annotate;
+        bench.sync();
+        bench.settle();
+        assert_eq!(bench.click(button), [Action::SetMode(Mode::Browse)]);
+    }
+
+    #[test]
+    fn a_click_that_began_on_the_other_word_neither_freezes_nor_resumes() {
+        let hears: [fn(&mut SessionView); 2] = [hear_of_a_freeze, hear_that_it_goes_on];
+        for begins_frozen in [false, true] {
+            for is_drawn_in_between in [false, true] {
+                let mut bench = Bench::new();
+                if begins_frozen {
+                    bench.change(hear_of_a_freeze);
+                }
+                let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                let button = PointerButton::Primary;
+                let hear = hears[usize::from(begins_frozen)];
+                if is_drawn_in_between {
+                    bench.send(Event::PointerDown { pos, button });
+                    bench.change(hear);
+                    assert_eq!(bench.send(Event::PointerUp { pos, button }), []);
+                } else {
+                    hear(bench.view());
+                    bench.sync();
+                    assert_eq!(bench.click_at(pos), []);
+                }
+                let expected = if begins_frozen {
+                    Action::SetMode(Mode::Annotate)
+                } else {
+                    resume(&mut bench)
+                };
+                assert_eq!(bench.click_at(pos), [expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_done_while_the_button_is_held_makes_its_click_count_for_another_word() {
+        type Act = fn(&mut Bench);
+        let key: Act = |bench| drop(bench.press(Key::ArrowLeft));
+        let another_button: Act = |bench| {
+            let (pos, button) = (Point::new(1.0, 1.0), PointerButton::Secondary);
+            bench.send(Event::PointerDown { pos, button });
+        };
+        let text: Act = |bench| drop(bench.send(Event::Text("a".into())));
+        let hears: [fn(&mut SessionView); 2] = [hear_of_a_freeze, hear_that_it_goes_on];
+        for begins_frozen in [false, true] {
+            for (place, act) in [key, another_button, text].into_iter().enumerate() {
+                for acts_before_the_view in [false, true] {
+                    let mut bench = Bench::new();
+                    if begins_frozen {
+                        bench.change(hear_of_a_freeze);
+                    }
+                    let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                    let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                    let button = PointerButton::Primary;
+                    bench.send(Event::PointerDown { pos, button });
+                    if acts_before_the_view {
+                        act(&mut bench);
+                    }
+                    bench.change(hears[usize::from(begins_frozen)]);
+                    if !acts_before_the_view {
+                        act(&mut bench);
+                    }
+                    let sent = bench.send(Event::PointerUp { pos, button });
+                    assert_eq!(sent, [], "{begins_frozen}, {place}, {acts_before_the_view}");
+                    assert_eq!(bench.click_at(pos).len(), 1);
+                }
+            }
+        }
+    }
+
+    fn hear_of_another_freeze(view: &mut SessionView) {
+        hear_that_it_goes_on(view);
+        hear_of_a_freeze(view);
+        let id = frozen().id + 1;
+        view.frozen = Some(FrozenFrame { id, ..frozen() });
+    }
+
+    #[test]
+    fn a_click_does_not_count_once_its_word_was_replaced_even_if_the_word_is_back() {
+        type Views = &'static [fn(&mut SessionView)];
+        let resumed = Action::Request(Request::Unfreeze);
+        let annotated = Action::SetMode(Mode::Annotate);
+        let ended = Action::SetMode(Mode::Browse);
+        let (browse, annotate) = (Mode::Browse, Mode::Annotate);
+        let stories: [(Mode, bool, Views, Action); 6] = [
+            (browse, false, &[hear_that_it_goes_on], annotated.clone()),
+            (annotate, false, &[hear_that_it_goes_on], ended.clone()),
+            (
+                browse,
+                true,
+                &[hear_that_it_goes_on, hear_of_another_freeze],
+                resumed.clone(),
+            ),
+            (browse, true, &[hear_of_another_freeze], resumed),
+            (annotate, true, &[hear_of_another_freeze], ended),
+            (
+                browse,
+                false,
+                &[hear_of_a_freeze, hear_that_it_goes_on],
+                annotated,
+            ),
+        ];
+        for (mode, begins_frozen, views, expected) in stories {
+            for is_drawn_in_between in [false, true] {
+                let mut bench = Bench::new();
+                bench.state.mode = mode;
+                bench.change(|_| {});
+                if begins_frozen {
+                    bench.change(hear_of_a_freeze);
+                }
+                let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                let button = PointerButton::Primary;
+                bench.send(Event::PointerDown { pos, button });
+                for hear in views {
+                    hear(bench.view());
+                    bench.sync();
+                    if is_drawn_in_between {
+                        bench.settle();
+                    }
+                }
+                let released = bench.send(Event::PointerUp { pos, button });
+                assert_eq!(released, [], "{expected:?}, {is_drawn_in_between}");
+                let expected = match expected.asked() {
+                    Some(_) => resume(&mut bench),
+                    None => expected.clone(),
+                };
+                assert_eq!(bench.click_at(pos), [expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_that_leaves_the_word_alone_leaves_its_click_alone() {
+        type Change = fn(&mut SessionView);
+        let new_title: Change = |view| view.title.push('題');
+        let ended = Action::SetMode(Mode::Browse);
+        let stories: [(Mode, Change, Change, Action); 3] = [
+            (
+                Mode::Browse,
+                |_| {},
+                new_title,
+                Action::SetMode(Mode::Annotate),
+            ),
+            (
+                Mode::Browse,
+                hear_of_a_freeze,
+                new_title,
+                Action::Request(Request::Unfreeze.at(2)),
+            ),
+            (Mode::Annotate, hear_of_a_freeze, new_title, ended),
+        ];
+        for (mode, before, meanwhile, expected) in stories {
+            let mut bench = Bench::new();
+            bench.state.mode = mode;
+            bench.change(before);
+            let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+            let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+            let button = PointerButton::Primary;
+            bench.send(Event::PointerDown { pos, button });
+            bench.change(meanwhile);
+            assert_eq!(bench.send(Event::PointerUp { pos, button }), [expected]);
+        }
+    }
+
+    #[test]
+    fn a_click_that_gives_the_awaited_freeze_up_goes_on_until_that_freeze_has_ended() {
+        type News = fn(&mut Bench);
+        let picture: News = |bench| hear_of_a_freeze(bench.view());
+        let other_picture: News = |bench| hear_of_another_freeze(bench.view());
+        let granted: News = |bench| bench.state.frozen = Asked::Done(1);
+        let refused: News = |bench| {
+            bench.state.frozen = Asked::Refused(1);
+            bench.state.mode = Mode::Browse;
+        };
+        let stories: [(&[News], bool); 6] = [
+            (&[], true),
+            (&[picture], true),
+            (&[picture, granted], true),
+            (&[picture, other_picture], true),
+            (&[picture, granted, other_picture], false),
+            (&[picture, refused], false),
+        ];
+        for (place, (news, counts)) in stories.into_iter().enumerate() {
+            for is_drawn_in_between in [false, true] {
+                let mut bench = Bench::new();
+                bench.state.mode = Mode::Annotate;
+                bench.state.frozen = Asked::Open(1);
+                bench.change(|_| {});
+                let rect = bench.tree.window_rect(bench.toolbar.annotate).unwrap();
+                let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+                let button = PointerButton::Primary;
+                bench.send(Event::PointerDown { pos, button });
+                for hear in news {
+                    hear(&mut bench);
+                    bench.sync();
+                    if is_drawn_in_between {
+                        bench.settle();
+                    }
+                }
+                let ended = [Action::SetMode(Mode::Browse)];
+                let released = bench.send(Event::PointerUp { pos, button });
+                let story = format!("{place}, {is_drawn_in_between}");
+                assert_eq!(released, ended[..usize::from(counts)], "{story}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_counts_for_the_word_it_was_pressed_on_also_while_the_button_is_held() {
+        let mut bench = Bench::new();
+        let button = bench.toolbar.annotate;
+        let rect = bench.tree.window_rect(button).unwrap();
+        let pos = Point::new(rect.x + 5.0, rect.y + 5.0);
+        let primary = PointerButton::Primary;
+        bench.send(Event::PointerDown {
+            pos,
+            button: primary,
+        });
+        bench.change(hear_of_a_freeze);
+        bench.tree.set_focus(Some(button));
+        let resumed = [resume(&mut bench)];
+        assert_eq!(bench.press(Key::Space), resumed);
+        let released = Event::PointerUp {
+            pos,
+            button: primary,
+        };
+        assert_eq!(bench.send(released), []);
+
+        hear_that_it_goes_on(bench.view());
+        bench.sync();
+        assert_eq!(bench.press(Key::Space), []);
+        assert_eq!(bench.press(Key::Space), [Action::SetMode(Mode::Annotate)]);
     }
 
     #[test]

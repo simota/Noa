@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use noa_gpui_core::{Event, Message, UiTree, WidgetId};
+use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
@@ -28,6 +28,8 @@ pub(crate) struct UiState {
     pub resized: Asked,
     pub added: Asked,
     pub inspected: Asked,
+    pub frozen: Asked,
+    pub opened: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -64,9 +66,9 @@ impl Action {
     pub fn is_deliberate(&self) -> bool {
         match self {
             Action::FrameTaken(_) => false,
-            Action::Request(request) => match request {
+            Action::Request(request) => match request.inside() {
                 Request::Inspect { .. } => false,
-                Request::Input { event } => !matches!(
+                Request::Input { event, .. } => !matches!(
                     event,
                     InputEvent::Move { .. } | InputEvent::Wheel { .. } | InputEvent::Release { .. }
                 ),
@@ -78,19 +80,104 @@ impl Action {
 
     pub fn is_about_a_selector(&self) -> bool {
         matches!(
-            self,
-            Action::Request(Request::Inspect {
+            self.asked(),
+            Some(Request::Inspect {
                 target: Target::Selector(_),
             })
         )
+    }
+
+    pub fn asked(&self) -> Option<&Request> {
+        match self {
+            Action::Request(request) => Some(request.inside()),
+            _ => None,
+        }
     }
 }
 
 pub(crate) fn reaches_the_panels_first(event: &Event) -> bool {
     matches!(
         event,
-        Event::KeyDown { .. } | Event::Text(_) | Event::Composition { .. }
+        Event::KeyDown { .. }
+            | Event::ModifiersChanged(_)
+            | Event::Text(_)
+            | Event::Composition { .. }
+            | Event::PointerDown { .. }
+            | Event::PointerUp { .. }
     )
+}
+
+pub(super) struct Offered<T> {
+    newest: Option<T>,
+    on_show: Option<T>,
+    at_the_press: Option<Option<T>>,
+    of_this_input: Option<Option<T>>,
+}
+
+impl<T: Clone + PartialEq> Offered<T> {
+    pub fn new() -> Self {
+        Self {
+            newest: None,
+            on_show: None,
+            at_the_press: None,
+            of_this_input: None,
+        }
+    }
+
+    pub fn hear(&mut self, event: &Event) {
+        self.of_this_input = match event {
+            Event::PointerDown {
+                button: PointerButton::Primary,
+                ..
+            } => {
+                self.at_the_press = Some(self.on_show.clone());
+                None
+            }
+            Event::PointerUp {
+                button: PointerButton::Primary,
+                ..
+            } => self.at_the_press.take(),
+            Event::KeyDown { .. } => Some(self.on_show.clone()),
+            _ => None,
+        };
+    }
+
+    pub fn follow(&mut self, offer: Option<T>) {
+        if let Some(began) = &mut self.at_the_press
+            && *began != offer
+        {
+            *began = None;
+        }
+        self.newest = offer;
+    }
+
+    pub fn is_rewritten_on_show(&mut self, rewrite: impl FnMut(&mut T)) {
+        self.on_show.iter_mut().for_each(rewrite);
+    }
+
+    pub fn newest(&self) -> Option<&T> {
+        self.newest.as_ref()
+    }
+
+    pub fn go_on_as(&mut self, offer: Option<T>) {
+        let on_show = [&mut self.on_show].into_iter();
+        for known in on_show.chain(&mut self.at_the_press) {
+            if *known == self.newest {
+                known.clone_from(&offer);
+            }
+        }
+        self.newest = offer;
+    }
+
+    pub fn is_drawn(&mut self) {
+        self.on_show.clone_from(&self.newest);
+        self.of_this_input = None;
+    }
+
+    pub fn taken(&self) -> Option<&T> {
+        let aimed_at = self.of_this_input.as_ref().unwrap_or(&self.newest);
+        aimed_at.as_ref().filter(|_| *aimed_at == self.newest)
+    }
 }
 
 pub(crate) trait Panel {

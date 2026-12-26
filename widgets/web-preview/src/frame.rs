@@ -212,6 +212,7 @@ mod tests {
             css_width: 390.0,
             css_height: 844.0,
             frozen: None,
+            live: 1,
         }
     }
 

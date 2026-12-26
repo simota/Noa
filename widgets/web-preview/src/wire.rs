@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
     Annotation, ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, FrameMeta,
@@ -42,7 +42,7 @@ pub enum InputEvent {
     Move {
         x: f64,
         y: f64,
-        held: Option<Button>,
+        held: Vec<Button>,
         mods: Mods,
     },
     Press {
@@ -50,6 +50,7 @@ pub enum InputEvent {
         y: f64,
         button: Button,
         count: u32,
+        held: Vec<Button>,
         mods: Mods,
     },
     Release {
@@ -57,6 +58,7 @@ pub enum InputEvent {
         y: f64,
         button: Button,
         count: u32,
+        held: Vec<Button>,
         mods: Mods,
     },
     Wheel {
@@ -64,6 +66,7 @@ pub enum InputEvent {
         y: f64,
         dx: f64,
         dy: f64,
+        held: Vec<Button>,
         mods: Mods,
     },
     Key {
@@ -103,6 +106,7 @@ pub enum Request {
     },
     Close,
     Input {
+        live: u64,
         event: InputEvent,
     },
     Click {
@@ -147,6 +151,31 @@ pub enum Request {
     },
     FeedbackClear,
     FeedbackPrompt,
+    At {
+        target: u64,
+        request: Box<Request>,
+    },
+}
+
+impl Request {
+    pub fn at(self, target: u64) -> Request {
+        let request = Box::new(self);
+        Request::At { target, request }
+    }
+
+    pub fn inside(&self) -> &Request {
+        match self {
+            Request::At { request, .. } => request.inside(),
+            request => request,
+        }
+    }
+}
+
+pub fn replaced_by_another_open() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "別のアドレスが開かれたため、この読み込みは中止されました",
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -285,7 +314,6 @@ pub fn read_message<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorCode;
     use crate::limits::{MAX_CLIENT_JSON, PROTOCOL_VERSION};
     use crate::model::ImageFormat;
 
@@ -383,6 +411,7 @@ mod tests {
             css_width: 1200.0,
             css_height: 2596.5,
             frozen: Some(4),
+            live: 6,
         }));
         let refused = ServerMessage::Reply {
             id: 2,
@@ -461,6 +490,79 @@ mod tests {
             assert_eq!(read, resize);
             assert_eq!(round_trip(&resize, b"").0, resize);
         }
+    }
+
+    #[test]
+    fn an_input_names_its_stretch_and_every_other_button_held() {
+        let input = Request::Input {
+            live: 7,
+            event: InputEvent::Press {
+                x: 1.0,
+                y: 2.0,
+                button: Button::Right,
+                count: 1,
+                held: vec![Button::Left, Button::Middle],
+                mods: Mods::default(),
+            },
+        };
+        assert_eq!(round_trip(&input, b"").0, input);
+        let sent = serde_json::to_value(&input).unwrap();
+        assert_eq!(sent["input"]["live"], 7);
+        let held = &sent["input"]["event"]["press"]["held"];
+        assert_eq!(*held, serde_json::json!(["left", "middle"]));
+    }
+
+    #[test]
+    fn an_aimed_request_carries_its_target_and_the_request_in_both_directions() {
+        let url = "http://localhost:3000/?token=[非表示]";
+        let (step, viewport) = (HistoryStep::Reload, None);
+        for (request, on_the_wire) in [
+            (Request::Unfreeze, serde_json::json!("unfreeze")),
+            (
+                Request::History { step },
+                serde_json::json!({"history": {"step": "reload"}}),
+            ),
+            (
+                Request::Restart { browser: None },
+                serde_json::json!({"restart": {"browser": null}}),
+            ),
+            (
+                Request::Open {
+                    url: url.into(),
+                    viewport,
+                },
+                serde_json::json!({"open": {"url": url, "viewport": null}}),
+            ),
+        ] {
+            let aimed = request.clone().at(7);
+            assert_eq!(aimed.inside(), &request);
+            assert_eq!(request.inside(), &request);
+            assert_eq!(serde_json::to_value(&request).unwrap(), on_the_wire);
+            let on_the_wire = serde_json::json!({"at": {"target": 7, "request": on_the_wire}});
+            assert_eq!(serde_json::to_value(&aimed).unwrap(), on_the_wire);
+            assert_eq!(
+                serde_json::from_value::<Request>(on_the_wire).unwrap(),
+                aimed
+            );
+            let message = ClientMessage::Request {
+                id: 9,
+                protocol_version: PROTOCOL_VERSION,
+                request: aimed,
+            };
+            assert_eq!(round_trip(&message, b"").0, message);
+        }
+    }
+
+    #[test]
+    fn a_view_tells_the_number_of_its_target() {
+        let view = SessionView {
+            target: 12,
+            ..crate::testkit::session_view()
+        };
+        let message = ServerMessage::Event(Event::Session(Box::new(view)));
+        assert_eq!(round_trip(&message, b"").0, message);
+        let sent = serde_json::to_value(&message).unwrap();
+        assert_eq!(sent["event"]["data"]["target"], 12);
     }
 
     #[test]

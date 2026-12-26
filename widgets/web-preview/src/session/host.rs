@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,6 +6,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use super::devtools::{Recorder, now_ms, shown_text, shown_url};
 use super::page::{
@@ -23,7 +26,7 @@ use crate::model::{
     PromptDraft, SessionView, Viewport,
 };
 use crate::outbox::Outbox;
-use crate::wire::{MarkRequest, Reply, Request};
+use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy};
 
 const QUEUE: usize = 64;
@@ -37,6 +40,7 @@ const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
 const SHOTS: &str = "shots";
 const LAST_ID: &str = "last-id";
+pub(super) const MOST_ADDRESSES_OF_A_TARGET: usize = 256;
 
 enum Message {
     Request {
@@ -278,6 +282,27 @@ impl Shots {
     }
 }
 
+#[derive(Default)]
+struct AddressesOfATarget {
+    newest: String,
+    behind_what_is_shown: HashMap<String, [u8; 32]>,
+}
+
+impl AddressesOfATarget {
+    fn can_tell_apart(&mut self, url: &str) -> bool {
+        if self.newest == url {
+            return true;
+        }
+        url.clone_into(&mut self.newest);
+        let digest = Sha256::digest(url).into();
+        let known = self
+            .behind_what_is_shown
+            .entry(shown_url(url))
+            .or_insert(digest);
+        *known == digest && self.behind_what_is_shown.len() <= MOST_ADDRESSES_OF_A_TARGET
+    }
+}
+
 pub(super) struct State {
     identity: PathBuf,
     pub(super) file_root: Option<PathBuf>,
@@ -296,11 +321,15 @@ pub(super) struct State {
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     last_frame: u64,
+    pub(super) live: u64,
+    target: u64,
+    addresses: AddressesOfATarget,
+    pub(super) no_picture: Option<String>,
     published: Option<SessionView>,
 }
 
 impl State {
-    fn new(config: &Config, shots: Shots) -> Self {
+    fn new(config: &Config, shots: Shots, now_ms: u64) -> Self {
         Self {
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
@@ -319,11 +348,19 @@ impl State {
             watchers: Vec::new(),
             picture: None,
             last_frame: 0,
+            live: now_ms,
+            target: now_ms,
+            addresses: AddressesOfATarget::default(),
+            no_picture: None,
             published: None,
         }
     }
 
     pub(super) fn view(&mut self) -> SessionView {
+        if self.frozen.is_none() && !self.addresses.can_tell_apart(&self.url) {
+            self.begin_the_next_target();
+            self.addresses.can_tell_apart(&self.url);
+        }
         let (console_seq, network_seq) = self.recorder.seqs();
         let revision = self.published.as_ref().map_or(1, |view| view.revision);
         let mut view = SessionView {
@@ -333,7 +370,7 @@ impl State {
             browser: self.browser.clone(),
             url: shown_url(&self.url),
             title: self.title.clone(),
-            load: self.load.clone(),
+            load: self.shown_load(),
             can_go_back: self.can_go_back,
             can_go_forward: self.can_go_forward,
             viewport: self.viewport,
@@ -341,6 +378,8 @@ impl State {
             console_seq,
             network_seq,
             feedback_revision: self.feedback.revision,
+            live: self.live,
+            target: self.target,
         };
         if self.published.as_ref() != Some(&view) {
             if self.published.is_some() {
@@ -358,6 +397,36 @@ impl State {
         self.view();
     }
 
+    fn shown_load(&self) -> Load {
+        match (&self.no_picture, &self.load) {
+            (Some(reason), Load::Loading | Load::Loaded) => Load::Failed {
+                reason: reason.clone(),
+            },
+            (_, load) => load.clone(),
+        }
+    }
+
+    pub(super) fn has_a_picture_again(&mut self) {
+        if self.no_picture.take().is_some() {
+            self.publish();
+        }
+    }
+
+    pub(super) fn begin_the_next_live_stretch(&mut self) {
+        self.live += 1;
+        self.replace_the_target();
+    }
+
+    pub(super) fn replace_the_target(&mut self) {
+        self.begin_the_next_target();
+        self.publish();
+    }
+
+    fn begin_the_next_target(&mut self) {
+        self.target += 1;
+        self.addresses = AddressesOfATarget::default();
+    }
+
     pub(super) fn show_frame(
         &mut self,
         format: ImageFormat,
@@ -372,6 +441,7 @@ impl State {
             css_width,
             css_height,
             frozen: self.frozen.as_ref().map(|frame| frame.id),
+            live: self.live,
         };
         for (_, outbox) in &self.watchers {
             outbox.put_frame(meta.clone(), bytes.clone());
@@ -382,8 +452,9 @@ impl State {
     pub(super) fn freeze(&mut self, frame: FrozenFrame, png: Arc<Vec<u8>>) {
         let (css_width, css_height) = (frame.css_width, frame.css_height);
         self.frozen = Some(frame);
+        self.no_picture = None;
         self.show_frame(ImageFormat::Png, css_width, css_height, png);
-        self.publish();
+        self.replace_the_target();
     }
 
     pub(super) fn frozen_picture(&self) -> Option<Arc<Vec<u8>>> {
@@ -395,7 +466,7 @@ impl State {
         let was_frozen = self.frozen.take().is_some();
         if was_frozen {
             self.picture = None;
-            self.publish();
+            self.begin_the_next_live_stretch();
         }
         was_frozen
     }
@@ -403,6 +474,7 @@ impl State {
     pub(super) fn forget_page(&mut self, reason: &str) {
         self.thaw();
         self.picture = None;
+        self.no_picture = None;
         self.can_go_back = false;
         self.can_go_forward = false;
         if self.load == Load::Loading {
@@ -593,6 +665,13 @@ fn within(region: CssRect, frame: &FrozenFrame) -> Result<CssRect> {
     }
 }
 
+fn replaced_meanwhile() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "その間にページが別のものに替わったため、この操作は実行しませんでした。今のページでもう一度操作してください",
+    )
+}
+
 fn no_annotation(id: u64) -> Error {
     Error::new(ErrorCode::NotFound, format!("注釈 {id} はありません"))
 }
@@ -761,7 +840,6 @@ impl Worker {
         let Some(live) = &mut self.live else {
             return;
         };
-        self.state.phase = Phase::Ready;
         self.state.browser = Some(live.product.clone());
         live.page.keep_viewport(&mut self.state);
         live.page.follow_watchers(&self.state);
@@ -770,6 +848,8 @@ impl Worker {
             live.page
                 .open(&mut self.state, last_address, None, launching.open);
         }
+        self.state.phase = Phase::Ready;
+        self.state.begin_the_next_live_stretch();
         if let Some(answer) = launching.restart {
             let view = Box::new(self.state.view());
             reply(answer, Ok(plain(Reply::Session(view))));
@@ -889,7 +969,29 @@ impl Worker {
         }
     }
 
-    fn on_request(&mut self, request: Request, answer: Answers) {
+    fn is_on_show(&mut self, target: u64, request: &Request) -> bool {
+        let view = self.state.view();
+        let is_there = match request.inside() {
+            Request::Open { url, .. } => *url == view.url,
+            Request::Unfreeze => view.frozen.is_some(),
+            _ => true,
+        };
+        target == view.target && is_there
+    }
+
+    fn on_request(&mut self, mut request: Request, answer: Answers) {
+        let mut is_aimed = false;
+        while let Request::At {
+            target,
+            request: inside,
+        } = request
+        {
+            if !self.is_on_show(target, &inside) {
+                return reply(answer, Err(replaced_meanwhile()));
+            }
+            request = *inside;
+            is_aimed = true;
+        }
         let is_held = self
             .live
             .as_ref()
@@ -920,7 +1022,16 @@ impl Worker {
             }
             Request::FeedbackPrompt => return self.order_prompt(answer),
             Request::Restart { browser } => return self.restart(browser, answer),
-            Request::Open { url, viewport } => return self.open(&url, viewport, answer),
+            Request::Open { viewport, .. } if is_aimed => {
+                let on_show = self.state.url.clone();
+                let file_root = self.state.file_root.as_deref();
+                let url = policy::check(&on_show, file_root).map(|()| on_show);
+                return self.open(url, viewport, answer);
+            }
+            Request::Open { url, viewport } => {
+                let url = policy::normalize(&url, self.state.file_root.as_deref());
+                return self.open(url, viewport, answer);
+            }
             Request::SetViewport { viewport } => {
                 return self.resize(checked_viewport(viewport), answer);
             }
@@ -968,15 +1079,7 @@ impl Worker {
         });
     }
 
-    fn open(&mut self, entered: &str, viewport: Option<Viewport>, answer: Answers) {
-        let file_root = self.state.file_root.as_deref();
-        let last_address = &self.state.url;
-        let is_last_address = !last_address.is_empty() && entered == shown_url(last_address);
-        let url = if is_last_address {
-            policy::check(last_address, file_root).map(|()| last_address.clone())
-        } else {
-            policy::normalize(entered, file_root)
-        };
+    fn open(&mut self, url: Result<String>, viewport: Option<Viewport>, answer: Answers) {
         let checked = url.and_then(|url| Ok((url, viewport.map(checked_viewport).transpose()?)));
         let (url, viewport) = match checked {
             Ok(checked) => checked,
@@ -984,6 +1087,12 @@ impl Worker {
         };
         if matches!(self.state.phase, Phase::NoBrowser { .. }) {
             return reply(answer, Err(not_ready(&self.state.phase)));
+        }
+        if self.state.no_picture.is_some() {
+            self.retire_page(&Error::new(
+                ErrorCode::Unavailable,
+                "ページが応答しないため、ブラウザを再起動しました",
+            ));
         }
         if let Some(live) = &mut self.live {
             let state = &mut self.state;
@@ -997,13 +1106,7 @@ impl Worker {
         match &mut self.launching {
             Some(launching) => {
                 if let Some(earlier) = launching.open.replace(answer) {
-                    reply(
-                        earlier,
-                        Err(Error::new(
-                            ErrorCode::Conflict,
-                            "別のアドレスが開かれたため、この読み込みは中止されました",
-                        )),
-                    );
+                    reply(earlier, Err(replaced_by_another_open()));
                 }
             }
             None => self.launch(Launching {
@@ -1011,6 +1114,7 @@ impl Worker {
                 open: Some(answer),
             }),
         }
+        self.state.replace_the_target();
     }
 
     fn add_annotation(&mut self, frame: u64, mark: MarkRequest, comment: String, answer: Answers) {
@@ -1143,7 +1247,7 @@ impl Host {
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
         let ended = Arc::new(Mutex::new(None));
-        let state = State::new(&config, shots);
+        let state = State::new(&config, shots, now_ms);
         let host = queue.clone();
         spawn("web-preview-browser", move || {
             Keeper {
@@ -1239,6 +1343,7 @@ pub(super) mod stage {
     use super::super::inspect::tests::show_a_button;
     use super::*;
     use crate::testkit::{Call, FakeBrowser, FakeLauncher, scratch};
+    use crate::wire::InputEvent;
 
     pub const SOON: Duration = Duration::from_secs(20);
     pub const PAGE: Option<&str> = Some("page");
@@ -1284,7 +1389,7 @@ pub(super) mod stage {
             record: identity.into(),
             last_id: 0,
         };
-        State::new(&config, shots)
+        State::new(&config, shots, 1_000)
     }
 
     pub fn loader_of(url: &str) -> String {
@@ -1408,6 +1513,11 @@ pub(super) mod stage {
             wait_for(&self.host.submit(request, Origin::Cli)).map(|answer| answer.reply)
         }
 
+        pub fn input(&self, event: InputEvent) -> Request {
+            let live = self.view().live;
+            Request::Input { live, event }
+        }
+
         pub fn view(&self) -> SessionView {
             match self.ask(Request::Status) {
                 Ok(Reply::Session(view)) => *view,
@@ -1448,8 +1558,10 @@ pub(super) mod stage {
         }
 
         pub fn freeze(&self) -> FrozenFrame {
-            assert_eq!(self.ask(Request::Freeze), Ok(Reply::Done));
-            self.view().frozen.unwrap()
+            let Ok(Reply::Session(view)) = self.ask(Request::Freeze) else {
+                panic!("the page was not frozen");
+            };
+            view.frozen.unwrap()
         }
 
         pub fn calls_during(&self, act: impl FnOnce()) -> Vec<Call> {
@@ -1487,6 +1599,7 @@ pub(super) mod stage {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicBool;
 
     use base64::Engine as _;
@@ -1498,9 +1611,14 @@ mod tests {
     use super::stage::*;
     use super::*;
     use crate::browser::CallId;
+    use crate::limits::{MAX_HOST_JSON, PROTOCOL_VERSION};
     use crate::model::Target;
     use crate::outbox::Outgoing;
-    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch};
+    use crate::service::Server;
+    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch, short_scratch};
+    use crate::wire::{
+        ClientMessage, HistoryStep, InputEvent, ServerMessage, read_message, write_message,
+    };
 
     fn region(x: f64, y: f64, width: f64, height: f64) -> MarkRequest {
         MarkRequest::Region(CssRect {
@@ -1840,6 +1958,94 @@ mod tests {
         let frame = next.freeze().id;
         assert_eq!(frame, 1_005);
         assert_eq!(mark_id(&next, frame), 1_006);
+    }
+
+    struct Connection(UnixStream);
+
+    impl Connection {
+        fn to(socket: &Path) -> Self {
+            let stream = UnixStream::connect(socket).unwrap();
+            stream.set_read_timeout(Some(SOON)).unwrap();
+            Self(stream)
+        }
+
+        fn ask(&self, id: u64, request: Request) -> Result<Reply> {
+            let message = ClientMessage::Request {
+                id,
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            };
+            write_message(&mut &self.0, &message, &[]).unwrap();
+            loop {
+                match read_message(&mut &self.0, MAX_HOST_JSON).unwrap() {
+                    Some((ServerMessage::Reply { id: of, result }, _)) if of == id => {
+                        return result;
+                    }
+                    Some(_) => {}
+                    None => panic!("the host hung up"),
+                }
+            }
+        }
+
+        fn attach(&self) -> SessionView {
+            match self.ask(1, Request::Attach) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_made_for_the_page_of_an_ended_host_does_not_reach_the_next_one() {
+        let run = short_scratch();
+        let socket = run.path().canonicalize().unwrap().join("run/s.sock");
+        paths::private_dir(socket.parent().unwrap()).unwrap();
+        let insert = |view: &SessionView, text: &str| Request::Input {
+            live: view.live,
+            event: InputEvent::Insert { text: text.into() },
+        };
+        let reload = |view: &SessionView| {
+            let step = HistoryStep::Reload;
+            Request::History { step }.at(view.target)
+        };
+        let inserted = |stage: &Stage| {
+            let calls = stage.browser.cdp.calls_of("Input.insertText");
+            let texts = calls.iter().map(|call| call.params["text"].clone());
+            texts.collect::<Vec<_>>()
+        };
+
+        let first = started_at(1_000, scratch());
+        let server = Server::start(first.host.clone(), &socket).unwrap();
+        let connection = Connection::to(&socket);
+        let seen = connection.attach();
+        assert_eq!(
+            connection.ask(2, insert(&seen, "on the first")),
+            Ok(Reply::Done)
+        );
+        assert_eq!(inserted(&first), ["on the first"]);
+        let made_for_the_first = [insert(&seen, "for the first"), reload(&seen)];
+        server.stop().unwrap();
+        first.wait_for_end();
+
+        let next = started_at(2_000, first.files);
+        let _server = Server::start(next.host.clone(), &socket).unwrap();
+        let connection = Connection::to(&socket);
+        let shown = connection.attach();
+        assert_eq!((&shown.identity, &shown.url), (&seen.identity, &seen.url));
+        let calls = next.calls_during(|| {
+            for (id, request) in (2..).zip(made_for_the_first) {
+                assert_eq!(code(connection.ask(id, request)), ErrorCode::Conflict);
+            }
+        });
+        assert_eq!(calls, []);
+
+        assert_eq!(
+            connection.ask(4, insert(&shown, "on the second")),
+            Ok(Reply::Done)
+        );
+        assert_eq!(inserted(&next), ["on the second"]);
+        connection.ask(5, reload(&shown)).unwrap();
+        assert_eq!(next.browser.cdp.calls_of("Page.reload").len(), 1);
     }
 
     #[test]
@@ -2880,22 +3086,53 @@ mod tests {
     }
 
     #[test]
-    fn the_address_shown_has_no_secret_and_stands_for_the_real_one() {
+    fn an_open_that_another_one_replaced_says_so_and_a_refused_one_does_not() {
+        let open = |path: &str| Request::Open {
+            url: format!("http://localhost:3000/{path}"),
+            viewport: None,
+        };
+        for held in ["Target.getTargets", "Page.navigate"] {
+            let launcher = FakeLauncher::new();
+            let browser = launcher.add();
+            show_a_page(&browser);
+            browser.cdp.hold(held);
+            let stage = Stage::raise(launcher, browser, Setting::default());
+            if held == "Page.navigate" {
+                stage.until(|view| view.phase == Phase::Ready);
+            }
+            let before = stage.view().target;
+            let older = stage.later(open("older"));
+            let newer = stage.later(open("newer"));
+            let answer = wait_for(&older).unwrap_err();
+            assert_eq!(answer, replaced_by_another_open(), "{held}");
+            stage.browser.cdp.release(held);
+            wait_for(&newer).unwrap();
+            assert!(stage.view().target >= before + 2, "{held}");
+        }
+
+        let stage = Stage::opened();
+        stage.freeze();
+        let before = stage.view().target;
+        let refused = stage.ask(open("refused")).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert_ne!(refused, replaced_by_another_open());
+        assert_eq!(stage.view().target, before);
+    }
+
+    #[test]
+    fn the_address_shown_has_no_secret_and_stands_for_the_real_one_under_its_number() {
         let real = "http://me:pw-dummy@localhost:3000/?token=tok-dummy&page=2";
         let stage = Stage::opened();
         let outbox = Outbox::new();
         stage.host.attach(outbox.clone());
-        let open = |url: &str| {
-            let url = url.to_owned();
-            match stage.ask(Request::Open {
-                url,
-                viewport: None,
-            }) {
-                Ok(Reply::Session(view)) => *view,
-                other => panic!("{other:?}"),
-            }
+        let open = |url: &str| Request::Open {
+            url: url.to_owned(),
+            viewport: None,
         };
-        let replied = open(real);
+        let replied = match stage.ask(open(real)) {
+            Ok(Reply::Session(view)) => *view,
+            other => panic!("{other:?}"),
+        };
         stage.commit(real);
         stage.emit(PAGE, "Page.loadEventFired", json!({}));
         let shown = stage.until(|view| view.load == Load::Loaded);
@@ -2912,7 +3149,7 @@ mod tests {
         }
         assert!(shown.url.contains("page=2"), "{}", shown.url);
 
-        open(&shown.url);
+        stage.ask(open(&shown.url).at(shown.target)).unwrap();
         let navigations = stage.browser.cdp.calls_of("Page.navigate");
         assert_eq!(navigations.last().unwrap().params["url"], real);
 

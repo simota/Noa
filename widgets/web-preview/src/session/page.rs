@@ -3106,7 +3106,11 @@ mod tests {
 
     #[test]
     fn every_end_of_a_live_stretch_raises_its_number_and_nothing_else_does() {
-        assert_eq!(Stage::new().view().live, 1);
+        let launched = Stage::set(Setting {
+            now_ms: 1_000,
+            ..Default::default()
+        });
+        assert_eq!(launched.view().live, 1_001);
         let freeze_and_go_on = |stage: &Stage| {
             let before = stage.view().live;
             stage.freeze();

@@ -329,7 +329,7 @@ pub(super) struct State {
 }
 
 impl State {
-    fn new(config: &Config, shots: Shots) -> Self {
+    fn new(config: &Config, shots: Shots, now_ms: u64) -> Self {
         Self {
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
@@ -348,8 +348,8 @@ impl State {
             watchers: Vec::new(),
             picture: None,
             last_frame: 0,
-            live: 0,
-            target: 0,
+            live: now_ms,
+            target: now_ms,
             addresses: AddressesOfATarget::default(),
             no_picture: None,
             published: None,
@@ -1247,7 +1247,7 @@ impl Host {
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
         let ended = Arc::new(Mutex::new(None));
-        let state = State::new(&config, shots);
+        let state = State::new(&config, shots, now_ms);
         let host = queue.clone();
         spawn("web-preview-browser", move || {
             Keeper {
@@ -1389,7 +1389,7 @@ pub(super) mod stage {
             record: identity.into(),
             last_id: 0,
         };
-        State::new(&config, shots)
+        State::new(&config, shots, 1_000)
     }
 
     pub fn loader_of(url: &str) -> String {
@@ -1599,6 +1599,7 @@ pub(super) mod stage {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::AtomicBool;
 
     use base64::Engine as _;
@@ -1610,9 +1611,14 @@ mod tests {
     use super::stage::*;
     use super::*;
     use crate::browser::CallId;
+    use crate::limits::{MAX_HOST_JSON, PROTOCOL_VERSION};
     use crate::model::Target;
     use crate::outbox::Outgoing;
-    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch};
+    use crate::service::Server;
+    use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch, short_scratch};
+    use crate::wire::{
+        ClientMessage, HistoryStep, InputEvent, ServerMessage, read_message, write_message,
+    };
 
     fn region(x: f64, y: f64, width: f64, height: f64) -> MarkRequest {
         MarkRequest::Region(CssRect {
@@ -1952,6 +1958,94 @@ mod tests {
         let frame = next.freeze().id;
         assert_eq!(frame, 1_005);
         assert_eq!(mark_id(&next, frame), 1_006);
+    }
+
+    struct Connection(UnixStream);
+
+    impl Connection {
+        fn to(socket: &Path) -> Self {
+            let stream = UnixStream::connect(socket).unwrap();
+            stream.set_read_timeout(Some(SOON)).unwrap();
+            Self(stream)
+        }
+
+        fn ask(&self, id: u64, request: Request) -> Result<Reply> {
+            let message = ClientMessage::Request {
+                id,
+                protocol_version: PROTOCOL_VERSION,
+                request,
+            };
+            write_message(&mut &self.0, &message, &[]).unwrap();
+            loop {
+                match read_message(&mut &self.0, MAX_HOST_JSON).unwrap() {
+                    Some((ServerMessage::Reply { id: of, result }, _)) if of == id => {
+                        return result;
+                    }
+                    Some(_) => {}
+                    None => panic!("the host hung up"),
+                }
+            }
+        }
+
+        fn attach(&self) -> SessionView {
+            match self.ask(1, Request::Attach) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_made_for_the_page_of_an_ended_host_does_not_reach_the_next_one() {
+        let run = short_scratch();
+        let socket = run.path().canonicalize().unwrap().join("run/s.sock");
+        paths::private_dir(socket.parent().unwrap()).unwrap();
+        let insert = |view: &SessionView, text: &str| Request::Input {
+            live: view.live,
+            event: InputEvent::Insert { text: text.into() },
+        };
+        let reload = |view: &SessionView| {
+            let step = HistoryStep::Reload;
+            Request::History { step }.at(view.target)
+        };
+        let inserted = |stage: &Stage| {
+            let calls = stage.browser.cdp.calls_of("Input.insertText");
+            let texts = calls.iter().map(|call| call.params["text"].clone());
+            texts.collect::<Vec<_>>()
+        };
+
+        let first = started_at(1_000, scratch());
+        let server = Server::start(first.host.clone(), &socket).unwrap();
+        let connection = Connection::to(&socket);
+        let seen = connection.attach();
+        assert_eq!(
+            connection.ask(2, insert(&seen, "on the first")),
+            Ok(Reply::Done)
+        );
+        assert_eq!(inserted(&first), ["on the first"]);
+        let made_for_the_first = [insert(&seen, "for the first"), reload(&seen)];
+        server.stop().unwrap();
+        first.wait_for_end();
+
+        let next = started_at(2_000, first.files);
+        let _server = Server::start(next.host.clone(), &socket).unwrap();
+        let connection = Connection::to(&socket);
+        let shown = connection.attach();
+        assert_eq!((&shown.identity, &shown.url), (&seen.identity, &seen.url));
+        let calls = next.calls_during(|| {
+            for (id, request) in (2..).zip(made_for_the_first) {
+                assert_eq!(code(connection.ask(id, request)), ErrorCode::Conflict);
+            }
+        });
+        assert_eq!(calls, []);
+
+        assert_eq!(
+            connection.ask(4, insert(&shown, "on the second")),
+            Ok(Reply::Done)
+        );
+        assert_eq!(inserted(&next), ["on the second"]);
+        connection.ask(5, reload(&shown)).unwrap();
+        assert_eq!(next.browser.cdp.calls_of("Page.reload").len(), 1);
     }
 
     #[test]

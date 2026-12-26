@@ -7977,6 +7977,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         stage.ask(Request::Unfreeze).unwrap();
 
         has_reached(&stage, "inner", "frame-1", "new", "load");
+        stage.settle();
         stage.freeze();
         assert_eq!(picked(&stage).unwrap(), "#f >>> #save");
     }

@@ -4111,13 +4111,16 @@ mod tests {
     #[test]
     fn a_hidden_change_under_a_frozen_picture_leaves_the_number_of_the_freeze() {
         let stage = Stage::opened();
-        move_within(&stage, HIDES_1);
-        stage.settle();
-        let seen = stage.view();
+        let seen = show_within(&stage, HIDES_1);
         let own = frozen_as(stage.ask(Request::Freeze));
         move_within(&stage, HIDES_2);
-        stage.settle();
-        assert_eq!(stage.view().target, own.target);
+        stage.emit(
+            PAGE,
+            "Page.javascriptDialogOpening",
+            json!({"type": "alert", "message": "after the move"}),
+        );
+        let moved = stage.until(|view| view.console_seq > own.console_seq);
+        assert_eq!(moved.target, own.target);
         assert_eq!(stage.ask(Request::Unfreeze.at(own.target)), Ok(Reply::Done));
         for late in [&seen, &own] {
             refuses_as_replaced(&stage, open(&late.url).at(late.target));

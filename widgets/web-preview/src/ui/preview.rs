@@ -1909,7 +1909,7 @@ fn build_editor(tree: &mut UiTree, stage: WidgetId) -> Editor {
     );
     let cancel = tree.insert(
         Some(row),
-        Button::new("取消")
+        emphasis::button("取消", Emphasis::Quiet)
             .cancel_button(true)
             .control_size(ControlSize::Small),
     );
@@ -15630,7 +15630,7 @@ mod tests {
                     ),
                     62 => Step::CoverAPart,
                     63 => Step::Uncover,
-                    64..66 => Step::FocusByAssistiveTechnology,
+                    64..=65 => Step::FocusByAssistiveTechnology,
                     67..70 => Step::Type,
                     70..73 => Step::Add,
                     _ => Step::Wait,
@@ -15671,7 +15671,7 @@ mod tests {
             Settled(u64, Option<CssRect>),
             Comment,
             Adding,
-            Added { is_refused: bool },
+            Added,
             Wait,
         }
 
@@ -15892,7 +15892,7 @@ mod tests {
             }
 
             fn since_the_open_add(&self) -> Option<&[Heard]> {
-                let sent = |heard: &Heard| matches!(heard, Heard::Adding | Heard::Added { .. });
+                let sent = |heard: &Heard| matches!(heard, Heard::Adding | Heard::Added);
                 let latest = self.log.iter().rposition(sent)?;
                 matches!(self.log[latest], Heard::Adding).then_some(&self.log[latest..])
             }
@@ -15919,7 +15919,7 @@ mod tests {
                     |heard: &Heard| matches!(heard, Heard::Comment | Heard::EndOfTheMark);
                 let keeps_the_comment = is_refused || since.iter().any(writes_the_next);
                 let ends_the_mark = !is_refused && !Self::goes_on_with_another_mark(since);
-                self.log.push(Heard::Added { is_refused });
+                self.log.push(Heard::Added);
                 if ends_the_mark {
                     self.log.push(Heard::EndOfTheMark);
                 }
@@ -16098,7 +16098,7 @@ mod tests {
                 state.mode = Mode::Browse;
                 state.inspected = super::Asked::Never;
                 state.added = super::Asked::Never;
-                self.model.log.push(Heard::Added { is_refused: true });
+                self.model.log.push(Heard::Added);
                 assert_eq!(self.bench.wake(), [], "{story}");
                 assert_eq!(self.bench.preview.marks, Marks::default(), "{story}");
                 let state = &mut self.bench.state;

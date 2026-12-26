@@ -1363,32 +1363,27 @@ fn aimed_at_a_replaced_page(world: &World) {
 
 fn opened_twice(world: &World) {
     let session = &world.shared;
-    let url = world.site.url("/slow");
+    session.open(&world.site.url("/"));
+    let mut window = Window::open(session);
     let open = || Request::Open {
-        url: url.clone(),
+        url: world.site.url("/slow"),
         viewport: None,
     };
     for between in [0, 50, 150, 280, 450] {
         session.open(&world.site.url("/"));
-        let (mut first, mut second) = (session.client(), session.client());
-        let answers = thread::scope(|scope| {
-            let first = scope.spawn(|| first.request(&open(), LONG).map(|answer| answer.reply));
-            thread::sleep(Duration::from_millis(between));
-            let second = second.request(&open(), LONG).map(|answer| answer.reply);
-            [first.join().unwrap(), second]
-        });
-        let shown = session.status_when("the end of the load", |status| {
-            status["page"]["title"] == "Slow" || status["result"]["load"]["state"] == "failed"
-        });
-        let state = &shown["result"]["load"]["state"];
-        assert!(state != "failed", "{between} ms: {shown} {answers:?}");
-        session.status_when("the loaded page", |status| {
-            status["result"]["load"]["state"] == "loaded"
-        });
-        let [first, second] = answers;
+        let first = window.link.request(open());
+        thread::sleep(Duration::from_millis(between));
+        let second = window.link.request(open());
+        let [first, second] = [first, second]
+            .map(|id| window.until("the answer to an open", |window| window.replies.remove(&id)));
         let is_replaced = |error: Error| error == replaced_by_another_open();
         assert!(first.err().is_none_or(is_replaced), "{between} ms");
         assert!(second.is_ok(), "{between} ms: {second:?}");
+        let shown = session.status_when("the end of the load", |status| {
+            let state = &status["result"]["load"]["state"];
+            state == "failed" || (state == "loaded" && status["page"]["title"] == "Slow")
+        });
+        assert_eq!(shown["result"]["load"]["state"], "loaded", "{between} ms");
     }
 }
 

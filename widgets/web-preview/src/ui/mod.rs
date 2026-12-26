@@ -22,7 +22,7 @@ use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
     ConsoleFilter, Feedback, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
 };
-use web_preview::wire::{Reply, Request};
+use web_preview::wire::{Reply, Request, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -308,6 +308,11 @@ fn changed_again() -> Error {
         ErrorCode::Conflict,
         "注釈が再び変更されました。プロンプトを作り直してください",
     )
+}
+
+fn ends_an_accepted_open(error: &Error) -> bool {
+    let has_a_code_of_its_own = [ErrorCode::LoadFailed, ErrorCode::BrowserCrashed];
+    has_a_code_of_its_own.contains(&error.code) || *error == replaced_by_another_open()
 }
 
 fn contains_annotation(feedback: &Feedback, id: u64) -> bool {
@@ -743,7 +748,7 @@ impl WebPreview {
         {
             let is_typed = waiting == Waiting::TypedAddress;
             *asked = match &result {
-                Err(error) if is_typed && error.code == ErrorCode::LoadFailed => Asked::Done(id),
+                Err(error) if is_typed && ends_an_accepted_open(error) => Asked::Done(id),
                 Err(_) => Asked::Refused(id),
                 Ok(_) => Asked::Done(id),
             };
@@ -4620,7 +4625,7 @@ mod tests {
         View(Change),
         NoView(Change),
         ItsPage,
-        ItsRefusal(ErrorCode),
+        ItsError(fn() -> Error),
     }
 
     impl Hears {
@@ -4632,14 +4637,17 @@ mod tests {
                     session.revision += 1;
                 }
                 Hears::ItsPage => window.answer(asked, froze(session)),
-                Hears::ItsRefusal(code) => window.answer(asked, Err(refusal(code))),
+                Hears::ItsError(error) => window.answer(asked, Err(error())),
             }
         }
     }
 
-    const ENDS_OF_AN_ACCEPTED_ADDRESS: [(&str, &[Hears]); 7] = {
-        use Hears::{ItsPage, ItsRefusal, NoView, View};
+    const ENDS_OF_AN_ACCEPTED_ADDRESS: [(&str, &[Hears]); 9] = {
+        use Hears::{ItsError, ItsPage, NoView, View};
         const SETS_OUT: Change = sets_out_for_an_address_that_reads_the_same;
+        const FAILED: Hears = ItsError(|| refusal(ErrorCode::LoadFailed));
+        const REPLACED: Hears = ItsError(replaced_by_another_open);
+        const CRASHED: Hears = ItsError(|| refusal(ErrorCode::BrowserCrashed));
         [
             ("still loads", &[View(SETS_OUT)]),
             (
@@ -4650,37 +4658,23 @@ mod tests {
                 "is shown, the answer first",
                 &[NoView(SETS_OUT), NoView(arrives), ItsPage, View(loads)],
             ),
-            (
-                "fails",
-                &[
-                    View(SETS_OUT),
-                    View(is_refused),
-                    ItsRefusal(ErrorCode::LoadFailed),
-                ],
-            ),
+            ("fails", &[View(SETS_OUT), View(is_refused), FAILED]),
             (
                 "fails, the answer first",
-                &[
-                    NoView(SETS_OUT),
-                    ItsRefusal(ErrorCode::LoadFailed),
-                    View(is_refused),
-                ],
+                &[NoView(SETS_OUT), FAILED, View(is_refused)],
+            ),
+            ("is replaced", &[View(SETS_OUT), View(SETS_OUT), REPLACED]),
+            (
+                "is replaced, the answer before that view",
+                &[View(SETS_OUT), REPLACED, View(SETS_OUT)],
             ),
             (
-                "is replaced",
-                &[
-                    View(SETS_OUT),
-                    View(SETS_OUT),
-                    ItsRefusal(ErrorCode::Conflict),
-                ],
+                "is replaced, the answer before every view",
+                &[NoView(SETS_OUT), REPLACED, View(SETS_OUT)],
             ),
             (
-                "is replaced, the answer first",
-                &[
-                    View(SETS_OUT),
-                    ItsRefusal(ErrorCode::Conflict),
-                    View(SETS_OUT),
-                ],
+                "ends with its browser, the answer first",
+                &[NoView(SETS_OUT), CRASHED, View(crashes)],
             ),
         ]
     };
@@ -4735,7 +4729,7 @@ mod tests {
      {
         let mut text = TextStore::new(Default::default());
         let typed = "file:///etc/hosts";
-        let refused = Hears::ItsRefusal(ErrorCode::NavigationRefused);
+        let refused = Hears::ItsError(|| refusal(ErrorCode::NavigationRefused));
         for (replacement, steps) in REPLACEMENTS {
             if replacement.starts_with("another address") {
                 continue;
@@ -4760,8 +4754,8 @@ mod tests {
     fn a_refused_address_stays_in_the_field_when_the_one_of_the_page_is_opened_again() {
         let typed = "file:///etc/hosts";
         let (mut window, mut session) = send_an_address(TextStore::new(Default::default()), typed);
-        let refused = Hears::ItsRefusal(ErrorCode::NavigationRefused);
-        refused.tell(&mut window, &mut session, &open_as_typed(typed));
+        let refused = Err(refusal(ErrorCode::NavigationRefused));
+        window.answer(&open_as_typed(typed), refused);
         tell(&mut window, &mut session, fails, true);
         let retry = button_on(&window, On::TheCard, "再試行");
         click(&mut window, retry);

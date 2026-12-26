@@ -1605,6 +1605,7 @@ mod canned {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
@@ -4749,6 +4750,215 @@ mod tests {
             let resumed = Request::Unfreeze.at(session.target);
             assert_eq!(window.requests()[1..], [resumed]);
         }
+    }
+
+    struct OneOfTwo {
+        window: Window,
+        button: WidgetId,
+        is_held: bool,
+        drawn: Option<u64>,
+        aimed_at: Option<u64>,
+        heard: usize,
+        asked: VecDeque<(u64, Request, Option<u64>)>,
+        replies: VecDeque<LinkEvent>,
+        news: Option<SessionView>,
+    }
+
+    impl OneOfTwo {
+        fn shows(session: &SessionView, text: TextStore) -> Self {
+            let mut window = Window::open_with(text);
+            window.receive([told(session)]);
+            window.screen.prepare(WIDE, &mut window.text);
+            Self {
+                button: button(&window, "注釈"),
+                window,
+                is_held: false,
+                drawn: None,
+                aimed_at: None,
+                heard: 0,
+                asked: VecDeque::new(),
+                replies: VecDeque::new(),
+                news: None,
+            }
+        }
+
+        fn is_drawn(&mut self) {
+            self.window.screen.prepare(WIDE, &mut self.window.text);
+            let view = self.window.state().view.as_ref().unwrap();
+            self.drawn = view.frozen.as_ref().map(|_| view.target);
+        }
+
+        fn presses_or_releases(&mut self) {
+            if self.is_held {
+                let_go(&mut self.window, self.button);
+            } else {
+                self.aimed_at = self.drawn;
+                hold(&mut self.window, self.button);
+            }
+            self.is_held = !self.is_held;
+            self.is_drawn();
+        }
+
+        fn hears(&mut self, is_a_reply: bool) {
+            let reply = is_a_reply.then(|| self.replies.pop_front()).flatten();
+            let news = self.news.take_if(|_| !is_a_reply);
+            let news = news.map(|view| LinkEvent::Session(Box::new(view)));
+            self.window.receive(reply.into_iter().chain(news));
+        }
+
+        fn sends(&mut self) {
+            let requests = self.window.requests();
+            for (place, request) in requests.iter().enumerate().skip(self.heard) {
+                let id = place as u64 + 1;
+                self.asked.push_back((id, request.clone(), self.aimed_at));
+            }
+            self.heard = requests.len();
+            self.aimed_at = self.aimed_at.filter(|_| self.is_held);
+        }
+    }
+
+    struct TwoWindows {
+        windows: [OneOfTwo; 2],
+        session: SessionView,
+        awaited: Option<(usize, u64)>,
+        frozen_by: Option<usize>,
+        ends: [usize; 2],
+        refusals: usize,
+    }
+
+    impl TwoWindows {
+        fn publish(&mut self) {
+            self.session.revision += 1;
+            for of in &mut self.windows {
+                of.news = Some(self.session.clone());
+            }
+        }
+
+        fn reply(&mut self, to: usize, id: u64, result: Result<Reply>) {
+            self.refusals += usize::from(result.is_err());
+            let reply = LinkEvent::Reply { id, result };
+            self.windows[to].replies.push_back(reply);
+        }
+
+        fn handles_a_request_of(&mut self, of: usize) {
+            let Some((id, request, aimed_at)) = self.windows[of].asked.pop_front() else {
+                return;
+            };
+            let is_free = self.awaited.is_none() && self.session.frozen.is_none();
+            let shown = self.session.frozen.as_ref().map(|_| self.session.target);
+            let refused = Err(refusal(ErrorCode::Conflict));
+            match request {
+                Request::Freeze if is_free => self.awaited = Some((of, id)),
+                Request::At { target, request } if *request == Request::Unfreeze => {
+                    if shown != Some(target) {
+                        return self.reply(of, id, refused);
+                    }
+                    let is_its_own = self.frozen_by == Some(of);
+                    let is_meant = aimed_at == shown;
+                    assert!(is_its_own || is_meant, "{of} ends {target}");
+                    self.ends[usize::from(is_its_own)] += 1;
+                    self.frozen_by = None;
+                    goes_on(&mut self.session);
+                    self.publish();
+                    self.reply(of, id, Ok(Reply::Done));
+                }
+                Request::Freeze => self.reply(of, id, refused),
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn settles_the_freeze(&mut self, is_done: bool) {
+            let Some((of, id)) = self.awaited.take() else {
+                return;
+            };
+            if !is_done {
+                arrives(&mut self.session);
+                self.publish();
+                return self.reply(of, id, Err(refusal(ErrorCode::Timeout)));
+            }
+            is_frozen(&mut self.session);
+            self.frozen_by = Some(of);
+            self.publish();
+            self.reply(of, id, froze(&self.session));
+        }
+
+        fn take(&mut self, dice: &mut preview::dice::Dice) {
+            let of = dice.below(2);
+            match dice.below(20) {
+                0..6 => self.windows[of].presses_or_releases(),
+                6..9 => self.windows[of].hears(true),
+                9..12 => self.windows[of].hears(false),
+                12..14 => self.windows[of].is_drawn(),
+                14..17 => self.handles_a_request_of(of),
+                17..19 => self.settles_the_freeze(dice.below(4) > 0),
+                _ if self.session.frozen.is_none() => {
+                    arrives(&mut self.session);
+                    self.publish();
+                }
+                _ => {}
+            }
+            self.windows[of].sends();
+        }
+
+        fn come_to_rest(&mut self) {
+            for _ in 0..6 {
+                for of in 0..2 {
+                    if self.windows[of].is_held {
+                        self.windows[of].presses_or_releases();
+                    }
+                    self.windows[of].sends();
+                    while !self.windows[of].asked.is_empty() {
+                        self.handles_a_request_of(of);
+                    }
+                }
+                self.settles_the_freeze(true);
+                for of in &mut self.windows {
+                    while !of.replies.is_empty() || of.news.is_some() {
+                        of.hears(true);
+                        of.hears(false);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_windows_in_any_order_end_their_own_freezes_and_others_only_on_purpose() {
+        let mut texts = [(); 2].map(|()| TextStore::new(Default::default()));
+        let (mut ends, mut refusals) = ([0; 2], 0);
+        for seed in 0..300 {
+            let session = first_view();
+            let mut two = TwoWindows {
+                windows: texts.map(|text| OneOfTwo::shows(&session, text)),
+                session,
+                awaited: None,
+                frozen_by: None,
+                ends: [0; 2],
+                refusals: 0,
+            };
+            let mut dice = preview::dice::Dice::new(seed);
+            for _ in 0..80 {
+                two.take(&mut dice);
+            }
+            two.come_to_rest();
+            for (place, of) in two.windows.iter().enumerate() {
+                let is_annotating = of.window.state().mode == Mode::Annotate;
+                assert!(
+                    !is_annotating || two.session.frozen.is_some(),
+                    "seed {seed}"
+                );
+                let is_its_own = two.frozen_by == Some(place);
+                assert!(!is_its_own || is_annotating, "seed {seed}");
+            }
+            ends[0] += two.ends[0];
+            ends[1] += two.ends[1];
+            refusals += two.refusals;
+            texts = two.windows.map(|of| of.window.text);
+        }
+        assert!(
+            ends[0] > 30 && ends[1] > 100 && refusals > 100,
+            "{ends:?}, {refusals}"
+        );
     }
 
     fn restart_with(browser: Option<&str>) -> Request {

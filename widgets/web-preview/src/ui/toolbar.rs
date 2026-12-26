@@ -223,6 +223,7 @@ pub(crate) struct Toolbar {
     session: Option<Viewport>,
     shown_url: String,
     edited: bool,
+    target_when_sent: Option<u64>,
     annotating: Offered<Offer>,
     reload_button: Offered<Action>,
     reload_key: Offered<Action>,
@@ -254,16 +255,22 @@ impl Toolbar {
         }
     }
 
-    fn follow_url(&mut self, tree: &mut UiTree, url: &str) {
-        if self.shown_url == url {
-            return;
+    fn is_the_sent_address_replaced(&self, view: &SessionView, opened: Asked) -> bool {
+        let is_another = |target| view.target != target;
+        !self.edited
+            && matches!(opened, Asked::Open(_) | Asked::Done(_))
+            && self.target_when_sent.is_some_and(is_another)
+    }
+
+    fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+        let is_another_url = self.shown_url != view.url;
+        self.shown_url.clone_from(&view.url);
+        let is_being_typed = self.edited && tree.focused() == Some(self.address);
+        let is_replaced = is_another_url && !is_being_typed;
+        if is_replaced || self.is_the_sent_address_replaced(view, opened) {
+            self.edited = false;
+            tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, &view.url));
         }
-        self.shown_url = url.to_owned();
-        if self.edited && tree.focused() == Some(self.address) {
-            return;
-        }
-        self.edited = false;
-        tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, url));
     }
 
     fn both_sides(&mut self) -> [&mut Side; 2] {
@@ -350,6 +357,7 @@ impl Toolbar {
         if is_the_one_on_show {
             return self.address_on_show.taken().cloned().into_iter().collect();
         }
+        self.target_when_sent = state.view.as_ref().map(|view| view.target);
         vec![Action::Request(Request::Open {
             url: address.to_owned(),
             viewport: None,
@@ -541,6 +549,7 @@ impl Panel for Toolbar {
             session: None,
             shown_url: String::new(),
             edited: false,
+            target_when_sent: None,
             annotating: Offered::new(),
             reload_button: Offered::new(),
             reload_key: Offered::new(),
@@ -570,7 +579,7 @@ impl Panel for Toolbar {
             button.set_selected(cx, state.mode == Mode::Annotate);
         });
         if let Some(view) = &state.view {
-            self.follow_url(tree, &view.url);
+            self.follow_url(tree, view, state.opened);
         }
         self.follow_viewport(tree, state);
     }
@@ -820,6 +829,7 @@ mod tests {
                 added: Asked::Never,
                 inspected: Asked::Never,
                 frozen: Asked::Never,
+                opened: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let toolbar = Toolbar::build(&mut tree, root, &state);

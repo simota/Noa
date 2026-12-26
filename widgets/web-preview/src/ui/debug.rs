@@ -672,6 +672,7 @@ mod tests {
                 added: Asked::Never,
                 inspected: Asked::Never,
                 frozen: Asked::Never,
+                opened: Asked::Never,
                 wake: Arc::new(|| {}),
             };
             let panel = DebugPanel::build(&mut tree, window, &state);

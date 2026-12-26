@@ -29,6 +29,7 @@ pub(crate) struct UiState {
     pub added: Asked,
     pub inspected: Asked,
     pub frozen: Asked,
+    pub opened: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 

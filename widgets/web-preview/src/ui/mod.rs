@@ -144,6 +144,7 @@ enum Waiting {
     },
     Deletion,
     Resize,
+    TypedAddress,
     Other {
         is_deliberate: bool,
     },
@@ -156,6 +157,7 @@ impl Waiting {
             Waiting::Annotation { editing: None, .. } => Some(&mut state.added),
             Waiting::Element { .. } => Some(&mut state.inspected),
             Waiting::Freeze => Some(&mut state.frozen),
+            Waiting::TypedAddress => Some(&mut state.opened),
             _ => None,
         }
     }
@@ -430,6 +432,7 @@ impl WebPreview {
             added: Asked::Never,
             inspected: Asked::Never,
             frozen: Asked::Never,
+            opened: Asked::Never,
             wake,
         };
         Self::build(identity, state, Some(link))
@@ -712,6 +715,7 @@ impl WebPreview {
         self.state.added = Asked::Never;
         self.state.inspected = Asked::Never;
         self.state.frozen = Asked::Never;
+        self.state.opened = Asked::Never;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -737,9 +741,11 @@ impl WebPreview {
         if let Some(asked) = waiting.asked_in(&mut self.state)
             && *asked == Asked::Open(id)
         {
-            *asked = match result {
-                Ok(_) => Asked::Done(id),
+            let is_typed = waiting == Waiting::TypedAddress;
+            *asked = match &result {
+                Err(error) if is_typed && error.code == ErrorCode::LoadFailed => Asked::Done(id),
                 Err(_) => Asked::Refused(id),
+                Ok(_) => Asked::Done(id),
             };
         }
         if waiting.is_a_change_of_marks() {
@@ -926,6 +932,7 @@ impl WebPreview {
             Action::Request(request) => {
                 let newest_before = self.pending.newest_feedback(&self.state);
                 let waiting = match request.inside() {
+                    _ if matches!(request, Request::Open { .. }) => Waiting::TypedAddress,
                     Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt {
                         newest_before,
@@ -1337,6 +1344,7 @@ mod canned {
             added: Asked::Never,
             inspected: Asked::Never,
             frozen: Asked::Never,
+            opened: Asked::Never,
             wake: Arc::new(|| {}),
         }
     }
@@ -4582,6 +4590,189 @@ mod tests {
                 window.reply(sent as u64, refused);
             }
         }
+    }
+
+    const READS_THE_SAME: &str = "http://localhost:3000/?token=[非表示項目]";
+    const TYPED: &str = "http://localhost:3000/?token=b";
+
+    fn open_as_typed(url: &str) -> Request {
+        Request::Open {
+            url: url.into(),
+            viewport: None,
+        }
+    }
+
+    fn send_an_address(text: TextStore, typed: &str) -> (Window, SessionView) {
+        let mut window = Window::open_with(text);
+        let mut session = first_view();
+        session.url = READS_THE_SAME.into();
+        window.receive([told(&session)]);
+        window.screen.prepare(WIDE, &mut window.text);
+        take(&mut window, command('l'));
+        take(&mut window, Event::Text(typed.into()));
+        take(&mut window, key(Key::Enter));
+        assert_eq!(window.requests(), [open_as_typed(typed)]);
+        (window, session)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Hears {
+        View(Change),
+        NoView(Change),
+        ItsPage,
+        ItsRefusal(ErrorCode),
+    }
+
+    impl Hears {
+        fn tell(self, window: &mut Window, session: &mut SessionView, asked: &Request) {
+            match self {
+                Hears::View(step) => tell(window, session, step, true),
+                Hears::NoView(step) => {
+                    step(session);
+                    session.revision += 1;
+                }
+                Hears::ItsPage => window.answer(asked, froze(session)),
+                Hears::ItsRefusal(code) => window.answer(asked, Err(refusal(code))),
+            }
+        }
+    }
+
+    const ENDS_OF_AN_ACCEPTED_ADDRESS: [(&str, &[Hears]); 7] = {
+        use Hears::{ItsPage, ItsRefusal, NoView, View};
+        const SETS_OUT: Change = sets_out_for_an_address_that_reads_the_same;
+        [
+            ("still loads", &[View(SETS_OUT)]),
+            (
+                "is shown",
+                &[View(SETS_OUT), View(arrives), ItsPage, View(loads)],
+            ),
+            (
+                "is shown, the answer first",
+                &[NoView(SETS_OUT), NoView(arrives), ItsPage, View(loads)],
+            ),
+            (
+                "fails",
+                &[
+                    View(SETS_OUT),
+                    View(is_refused),
+                    ItsRefusal(ErrorCode::LoadFailed),
+                ],
+            ),
+            (
+                "fails, the answer first",
+                &[
+                    NoView(SETS_OUT),
+                    ItsRefusal(ErrorCode::LoadFailed),
+                    View(is_refused),
+                ],
+            ),
+            (
+                "is replaced",
+                &[
+                    View(SETS_OUT),
+                    View(SETS_OUT),
+                    ItsRefusal(ErrorCode::Conflict),
+                ],
+            ),
+            (
+                "is replaced, the answer first",
+                &[
+                    View(SETS_OUT),
+                    ItsRefusal(ErrorCode::Conflict),
+                    View(SETS_OUT),
+                ],
+            ),
+        ]
+    };
+
+    #[test]
+    fn an_accepted_address_is_the_one_of_the_session_from_then_on_although_both_read_the_same() {
+        let mut text = TextStore::new(Default::default());
+        let by_another_window: [Change; 3] =
+            [sets_out_for_an_address_that_reads_the_same, arrives, loads];
+        for (end, news) in ENDS_OF_AN_ACCEPTED_ADDRESS {
+            for replacement in [&[][..], &by_another_window] {
+                for goes_to_the_address in [false, true] {
+                    let (mut window, mut session) = send_an_address(text, TYPED);
+                    for heard in news {
+                        heard.tell(&mut window, &mut session, &open_as_typed(TYPED));
+                    }
+                    for step in replacement {
+                        tell(&mut window, &mut session, *step, true);
+                    }
+                    window.screen.prepare(WIDE, &mut window.text);
+                    if goes_to_the_address {
+                        take(&mut window, command('l'));
+                    }
+                    take(&mut window, key(Key::Enter));
+                    let on_show = open_it(&session).at(session.target);
+                    let story = format!("{end}, {}, {goes_to_the_address}", replacement.len());
+                    assert_eq!(window.requests()[1..], [on_show], "{story}");
+                    text = window.text;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_typed_after_an_address_was_sent_stays_whatever_becomes_of_that_address() {
+        let mut text = TextStore::new(Default::default());
+        for (end, news) in ENDS_OF_AN_ACCEPTED_ADDRESS {
+            let (mut window, mut session) = send_an_address(text, TYPED);
+            take(&mut window, Event::Text("c".into()));
+            for heard in news {
+                heard.tell(&mut window, &mut session, &open_as_typed(TYPED));
+            }
+            take(&mut window, key(Key::Enter));
+            let typed_since = open_as_typed(&format!("{TYPED}c"));
+            assert_eq!(window.requests()[1..], [typed_since], "{end}");
+            text = window.text;
+        }
+    }
+
+    #[test]
+    fn a_refused_address_stays_in_the_field_while_the_target_is_replaced_by_one_that_reads_the_same()
+     {
+        let mut text = TextStore::new(Default::default());
+        let typed = "file:///etc/hosts";
+        let refused = Hears::ItsRefusal(ErrorCode::NavigationRefused);
+        for (replacement, steps) in REPLACEMENTS {
+            if replacement.starts_with("another address") {
+                continue;
+            }
+            let (mut window, mut session) = send_an_address(text, typed);
+            refused.tell(&mut window, &mut session, &open_as_typed(typed));
+            for step in steps.iter().chain(&[goes_on, loads]) {
+                tell(&mut window, &mut session, *step, true);
+            }
+            take(&mut window, command('l'));
+            take(&mut window, key(Key::Enter));
+            assert_eq!(
+                window.requests()[1..],
+                [open_as_typed(typed)],
+                "{replacement}"
+            );
+            text = window.text;
+        }
+    }
+
+    #[test]
+    fn a_refused_address_stays_in_the_field_when_the_one_of_the_page_is_opened_again() {
+        let typed = "file:///etc/hosts";
+        let (mut window, mut session) = send_an_address(TextStore::new(Default::default()), typed);
+        let refused = Hears::ItsRefusal(ErrorCode::NavigationRefused);
+        refused.tell(&mut window, &mut session, &open_as_typed(typed));
+        tell(&mut window, &mut session, fails, true);
+        let retry = button_on(&window, On::TheCard, "再試行");
+        click(&mut window, retry);
+        let again = open_it(&session).at(session.target);
+        assert_eq!(window.requests()[1..], [again.clone()]);
+        for heard in ENDS_OF_AN_ACCEPTED_ADDRESS[1].1 {
+            heard.tell(&mut window, &mut session, &again);
+        }
+        take(&mut window, command('l'));
+        take(&mut window, key(Key::Enter));
+        assert_eq!(window.requests()[2..], [open_as_typed(typed)]);
     }
 
     #[derive(Clone, Copy)]

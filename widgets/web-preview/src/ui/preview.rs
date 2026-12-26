@@ -2466,6 +2466,7 @@ mod tests {
                 added: Asked::Never,
                 inspected: Asked::Never,
                 frozen: Asked::Never,
+                opened: Asked::Never,
                 wake,
             };
             let page_pane = tree.insert(Some(root), filling_column());

@@ -1009,6 +1009,7 @@ mod tests {
                 added: Asked::Never,
                 inspected: Asked::Never,
                 frozen: Asked::Never,
+                opened: Asked::Never,
                 wake: Arc::new(move || *wakes.lock().unwrap() += 1),
             };
             let letters = Rc::new(RefCell::new(Letters::default()));

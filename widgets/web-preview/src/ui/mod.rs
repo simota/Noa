@@ -4725,28 +4725,70 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_address_stays_in_the_field_while_the_target_is_replaced_by_one_that_reads_the_same()
-     {
+    fn a_refused_address_stays_in_the_field_whatever_replaces_the_target() {
         let mut text = TextStore::new(Default::default());
-        let typed = "file:///etc/hosts";
-        let refused = Hears::ItsError(|| refusal(ErrorCode::NavigationRefused));
-        for (replacement, steps) in REPLACEMENTS {
-            if replacement.starts_with("another address") {
-                continue;
+        for (typed, code) in [
+            ("file:///etc/hosts", ErrorCode::NavigationRefused),
+            (TYPED, ErrorCode::Conflict),
+            (TYPED, ErrorCode::Unavailable),
+            (TYPED, ErrorCode::NoBrowser),
+        ] {
+            for (replacement, steps) in REPLACEMENTS {
+                let (mut window, mut session) = send_an_address(text, typed);
+                window.answer(&open_as_typed(typed), Err(refusal(code)));
+                for step in steps.iter().chain(&[goes_on, loads]) {
+                    tell(&mut window, &mut session, *step, true);
+                }
+                take(&mut window, command('l'));
+                take(&mut window, key(Key::Enter));
+                let again = open_as_typed(typed);
+                let story = format!("{code:?}, {replacement}");
+                assert_eq!(window.requests()[1..], [again], "{story}");
+                text = window.text;
             }
+        }
+    }
+
+    #[test]
+    fn a_sent_address_gives_its_place_also_when_the_connection_was_lost_before_the_answer() {
+        let text = TextStore::new(Default::default());
+        let (mut window, mut session) = send_an_address(text, TYPED);
+        let reason = "切れました".into();
+        window.receive([LinkEvent::Lost { reason }, LinkEvent::Connected]);
+        for step in [sets_out_for_an_address_that_reads_the_same, arrives, loads] {
+            tell(&mut window, &mut session, step, true);
+        }
+        take(&mut window, command('l'));
+        take(&mut window, key(Key::Enter));
+        let on_show = open_it(&session).at(session.target);
+        assert_eq!(window.requests()[1..], [on_show]);
+    }
+
+    #[test]
+    fn a_refused_address_gives_its_place_to_another_one_once_the_person_has_left_the_field() {
+        let typed = "file:///etc/hosts";
+        let same = sets_out_for_an_address_that_reads_the_same;
+        for (step, is_kept) in [
+            (same as Change, true),
+            (sets_out_for_another_address, false),
+        ] {
+            let text = TextStore::new(Default::default());
             let (mut window, mut session) = send_an_address(text, typed);
-            refused.tell(&mut window, &mut session, &open_as_typed(typed));
-            for step in steps.iter().chain(&[goes_on, loads]) {
-                tell(&mut window, &mut session, *step, true);
+            let refused = Err(refusal(ErrorCode::NavigationRefused));
+            window.answer(&open_as_typed(typed), refused);
+            window.screen.tree.set_focus(None);
+            for step in [step, arrives, loads] {
+                tell(&mut window, &mut session, step, true);
             }
             take(&mut window, command('l'));
             take(&mut window, key(Key::Enter));
-            assert_eq!(
-                window.requests()[1..],
-                [open_as_typed(typed)],
-                "{replacement}"
-            );
-            text = window.text;
+            let on_show = open_it(&session).at(session.target);
+            let sent = if is_kept {
+                open_as_typed(typed)
+            } else {
+                on_show
+            };
+            assert_eq!(window.requests()[1..], [sent]);
         }
     }
 

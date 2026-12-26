@@ -143,6 +143,13 @@ enum Shows {
     WhatWasApplied,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Address {
+    OfTheSession,
+    Edited,
+    Sent { target: Option<u64> },
+}
+
 struct Side {
     field: WidgetId,
     of: fn(Viewport) -> u32,
@@ -222,8 +229,7 @@ pub(crate) struct Toolbar {
     apply: WidgetId,
     session: Option<Viewport>,
     shown_url: String,
-    edited: bool,
-    target_when_sent: Option<u64>,
+    entered: Address,
     annotating: Offered<Offer>,
     reload_button: Offered<Action>,
     reload_key: Offered<Action>,
@@ -255,20 +261,22 @@ impl Toolbar {
         }
     }
 
-    fn is_the_sent_address_replaced(&self, view: &SessionView, opened: Asked) -> bool {
-        let is_another = |target| view.target != target;
-        !self.edited
-            && matches!(opened, Asked::Open(_) | Asked::Done(_))
-            && self.target_when_sent.is_some_and(is_another)
-    }
-
     fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+        let is_refused = matches!(opened, Asked::Refused(_));
+        if is_refused && matches!(self.entered, Address::Sent { .. }) {
+            self.entered = Address::Edited;
+        }
         let is_another_url = self.shown_url != view.url;
         self.shown_url.clone_from(&view.url);
-        let is_being_typed = self.edited && tree.focused() == Some(self.address);
-        let is_replaced = is_another_url && !is_being_typed;
-        if is_replaced || self.is_the_sent_address_replaced(view, opened) {
-            self.edited = false;
+        let gives_its_place = match self.entered {
+            Address::OfTheSession => is_another_url,
+            Address::Edited => is_another_url && tree.focused() != Some(self.address),
+            Address::Sent { target } => {
+                is_another_url || target.is_some_and(|target| target != view.target)
+            }
+        };
+        if gives_its_place {
+            self.entered = Address::OfTheSession;
             tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, &view.url));
         }
     }
@@ -352,12 +360,12 @@ impl Toolbar {
         if state.mode == Mode::Annotate || frozen {
             return vec![Action::Notice(FROZEN.into())];
         }
-        let is_the_one_on_show = !self.edited && address == self.shown_url;
-        self.edited = false;
-        if is_the_one_on_show {
+        if self.entered != Address::Edited && address == self.shown_url {
             return self.address_on_show.taken().cloned().into_iter().collect();
         }
-        self.target_when_sent = state.view.as_ref().map(|view| view.target);
+        self.entered = Address::Sent {
+            target: state.view.as_ref().map(|view| view.target),
+        };
         vec![Action::Request(Request::Open {
             url: address.to_owned(),
             viewport: None,
@@ -386,7 +394,9 @@ impl Toolbar {
             return self.apply_what_is_typed(tree);
         }
         if message.downcast_ref::<TextChanged>().is_some() {
-            self.edited |= source == self.address;
+            if source == self.address {
+                self.entered = Address::Edited;
+            }
             for side in self.both_sides() {
                 if source == side.field {
                     side.shows = Shows::WhatIsTyped;
@@ -548,8 +558,7 @@ impl Panel for Toolbar {
             apply,
             session: None,
             shown_url: String::new(),
-            edited: false,
-            target_when_sent: None,
+            entered: Address::OfTheSession,
             annotating: Offered::new(),
             reload_button: Offered::new(),
             reload_key: Offered::new(),

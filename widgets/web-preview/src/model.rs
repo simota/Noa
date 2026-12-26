@@ -1,0 +1,555 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, ErrorCode, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub mobile: bool,
+    pub custom: bool,
+}
+
+const WIDTHS: std::ops::RangeInclusive<u32> = 200..=3840;
+const HEIGHTS: std::ops::RangeInclusive<u32> = 200..=2160;
+
+impl Viewport {
+    pub const SCALE: u32 = 2;
+    pub const MOBILE: Viewport = Viewport {
+        width: 390,
+        height: 844,
+        mobile: true,
+        custom: false,
+    };
+    pub const TABLET: Viewport = Viewport {
+        width: 820,
+        height: 1180,
+        mobile: true,
+        custom: false,
+    };
+    pub const DESKTOP: Viewport = Viewport {
+        width: 1280,
+        height: 800,
+        mobile: false,
+        custom: false,
+    };
+
+    pub fn custom(width: u32, height: u32) -> Result<Viewport> {
+        if !WIDTHS.contains(&width) || !HEIGHTS.contains(&height) {
+            return Err(Error::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "画面サイズは幅 {}〜{}、高さ {}〜{} で指定してください: {width}x{height}",
+                    WIDTHS.start(),
+                    WIDTHS.end(),
+                    HEIGHTS.start(),
+                    HEIGHTS.end()
+                ),
+            ));
+        }
+        Ok(Viewport {
+            width,
+            height,
+            mobile: false,
+            custom: true,
+        })
+    }
+
+    pub fn parse(text: &str) -> Result<Viewport> {
+        match text {
+            "mobile" => return Ok(Viewport::MOBILE),
+            "tablet" => return Ok(Viewport::TABLET),
+            "desktop" => return Ok(Viewport::DESKTOP),
+            _ => {}
+        }
+        let size = text
+            .split_once('x')
+            .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)));
+        match size {
+            Some((width, height)) => Viewport::custom(width, height),
+            None => Err(Error::new(
+                ErrorCode::InvalidRequest,
+                "画面サイズは mobile、tablet、desktop または 幅x高さ で指定してください",
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Phase {
+    Starting,
+    Ready,
+    NoBrowser { searched: Vec<String> },
+    Crashed { reason: String },
+    Closed { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Load {
+    Blank,
+    Loading,
+    Loaded,
+    Failed { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CssRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleSource {
+    Console,
+    Exception,
+    Browser,
+    Preview,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleEntry {
+    pub seq: u64,
+    pub level: Level,
+    pub source: ConsoleSource,
+    pub text: String,
+    pub url: Option<String>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkEntry {
+    pub seq: u64,
+    pub method: String,
+    pub url: String,
+    pub kind: String,
+    pub status: Option<u16>,
+    pub mime: Option<String>,
+    pub started_ms: u64,
+    pub duration_ms: Option<f64>,
+    pub size: Option<u64>,
+    pub failure: Option<String>,
+    pub request_headers: Vec<Header>,
+    pub response_headers: Vec<Header>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleFilter {
+    pub after: Option<u64>,
+    pub min_level: Option<Level>,
+    pub text: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkFilter {
+    pub after: Option<u64>,
+    pub failed_only: bool,
+    pub text: Option<String>,
+    pub limit: Option<usize>,
+}
+
+const FIRST_ERROR_STATUS: u16 = 400;
+
+fn follows(after: Option<u64>, seq: u64) -> bool {
+    after.is_none_or(|after| seq > after)
+}
+
+fn any_holds<'a>(wanted: Option<&str>, fields: impl IntoIterator<Item = &'a str>) -> bool {
+    let Some(wanted) = wanted.map(str::to_lowercase) else {
+        return true;
+    };
+    fields
+        .into_iter()
+        .any(|field| field.to_lowercase().contains(&wanted))
+}
+
+impl ConsoleFilter {
+    pub fn matches(&self, entry: &ConsoleEntry) -> bool {
+        follows(self.after, entry.seq)
+            && self.min_level.is_none_or(|level| entry.level >= level)
+            && any_holds(
+                self.text.as_deref(),
+                [entry.text.as_str()]
+                    .into_iter()
+                    .chain(entry.url.as_deref()),
+            )
+    }
+}
+
+impl NetworkFilter {
+    pub fn matches(&self, entry: &NetworkEntry) -> bool {
+        let failed = entry.failure.is_some()
+            || entry
+                .status
+                .is_some_and(|status| status >= FIRST_ERROR_STATUS);
+        follows(self.after, entry.seq)
+            && (failed || !self.failed_only)
+            && any_holds(
+                self.text.as_deref(),
+                [
+                    entry.url.as_str(),
+                    entry.method.as_str(),
+                    entry.kind.as_str(),
+                ]
+                .into_iter()
+                .chain(entry.mime.as_deref())
+                .chain(entry.failure.as_deref()),
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Selector(String),
+    Point { x: f64, y: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElementInfo {
+    pub selector: String,
+    pub tag: String,
+    pub text: String,
+    pub html: String,
+    pub rect: CssRect,
+    pub styles: Vec<(String, String)>,
+}
+
+pub const STYLE_PROPERTIES: &[&str] = &[
+    "display",
+    "position",
+    "width",
+    "height",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-color",
+    "border-top-style",
+    "border-top-left-radius",
+    "box-shadow",
+    "color",
+    "background-color",
+    "opacity",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "line-height",
+    "letter-spacing",
+    "text-align",
+    "flex-direction",
+    "justify-content",
+    "align-items",
+    "row-gap",
+    "column-gap",
+    "grid-template-columns",
+    "overflow-x",
+    "overflow-y",
+    "z-index",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrozenFrame {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub viewport: Viewport,
+    pub css_width: f64,
+    pub css_height: f64,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mark {
+    Element(Box<ElementInfo>),
+    Region(CssRect),
+}
+
+impl Mark {
+    pub fn rect(&self) -> CssRect {
+        match self {
+            Mark::Element(element) => element.rect,
+            Mark::Region(rect) => *rect,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: u64,
+    pub frame: u64,
+    pub mark: Mark,
+    pub comment: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Feedback {
+    pub revision: u64,
+    pub frames: Vec<FrozenFrame>,
+    pub annotations: Vec<Annotation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PromptDraft {
+    pub revision: u64,
+    pub text: String,
+    pub screenshots: Vec<PathBuf>,
+    pub shortened: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub revision: u64,
+    pub identity: PathBuf,
+    pub phase: Phase,
+    pub browser: Option<String>,
+    pub url: String,
+    pub title: String,
+    pub load: Load,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub viewport: Viewport,
+    pub frozen: Option<FrozenFrame>,
+    pub console_seq: u64,
+    pub network_seq: u64,
+    pub feedback_revision: u64,
+    pub live: u64,
+    pub target: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Jpeg,
+    Png,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameMeta {
+    pub seq: u64,
+    pub format: ImageFormat,
+    pub css_width: f64,
+    pub css_height: f64,
+    pub frozen: Option<u64>,
+    pub live: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn console(seq: u64, level: Level, text: &str) -> ConsoleEntry {
+        ConsoleEntry {
+            seq,
+            level,
+            source: ConsoleSource::Console,
+            text: text.into(),
+            url: Some("http://localhost:3000/App.js".into()),
+            line: Some(1),
+            column: Some(1),
+            at_ms: 0,
+        }
+    }
+
+    fn network(seq: u64, status: Option<u16>, failure: Option<&str>) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            method: "GET".into(),
+            url: "http://localhost:3000/api/items".into(),
+            kind: "Fetch".into(),
+            status,
+            mime: Some("application/json".into()),
+            started_ms: 0,
+            duration_ms: None,
+            size: None,
+            failure: failure.map(Into::into),
+            request_headers: Vec::new(),
+            response_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_viewport_is_read_by_name_or_size() {
+        assert_eq!(Viewport::parse("mobile"), Ok(Viewport::MOBILE));
+        assert_eq!(Viewport::parse("tablet"), Ok(Viewport::TABLET));
+        assert_eq!(Viewport::parse("desktop"), Ok(Viewport::DESKTOP));
+        let custom = Viewport::parse("1024x768").unwrap();
+        assert_eq!((custom.width, custom.height), (1024, 768));
+        assert!(!custom.mobile && custom.custom);
+        for bad in ["", "phone", "1024", "x", "1024x", "-1x600", "1024x768x2"] {
+            assert_eq!(
+                Viewport::parse(bad).unwrap_err().code,
+                ErrorCode::InvalidRequest,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_viewport_stays_within_its_limits() {
+        for (width, height) in [(200, 200), (3840, 2160)] {
+            assert!(Viewport::custom(width, height).is_ok());
+        }
+        for (width, height) in [(199, 200), (200, 199), (3841, 2160), (3840, 2161)] {
+            assert_eq!(
+                Viewport::custom(width, height).unwrap_err().code,
+                ErrorCode::InvalidRequest
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_viewport_with_the_size_of_a_preset_is_still_custom() {
+        for preset in [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP] {
+            let custom = Viewport::custom(preset.width, preset.height).unwrap();
+            assert_ne!(custom, preset);
+            assert_eq!((custom.width, custom.height), (preset.width, preset.height));
+            let sent = serde_json::json!({
+                "width": preset.width, "height": preset.height,
+                "mobile": false, "custom": true,
+            });
+            assert_eq!(serde_json::to_value(custom).unwrap(), sent);
+        }
+    }
+
+    #[test]
+    fn a_scale_sent_with_a_viewport_is_not_read() {
+        let sent = serde_json::json!({
+            "width": 390, "height": 844, "scale": 3.0, "mobile": true, "custom": false,
+        });
+        assert_eq!(
+            serde_json::from_value::<Viewport>(sent).unwrap(),
+            Viewport::MOBILE
+        );
+    }
+
+    #[test]
+    fn a_console_filter_joins_its_conditions() {
+        let entry = console(5, Level::Warning, "Deprecated API");
+        assert!(ConsoleFilter::default().matches(&entry));
+        let filter = ConsoleFilter {
+            after: Some(4),
+            min_level: Some(Level::Warning),
+            text: Some("deprecated".into()),
+            limit: None,
+        };
+        assert!(filter.matches(&entry));
+        assert!(!filter.matches(&console(4, Level::Warning, "Deprecated API")));
+        assert!(!filter.matches(&console(5, Level::Info, "Deprecated API")));
+        assert!(!filter.matches(&console(5, Level::Error, "other")));
+        let by_url = ConsoleFilter {
+            text: Some("app.js".into()),
+            ..Default::default()
+        };
+        assert!(by_url.matches(&entry));
+    }
+
+    #[test]
+    fn a_failed_request_is_one_with_a_cause_or_an_error_status() {
+        let failed = NetworkFilter {
+            failed_only: true,
+            ..Default::default()
+        };
+        assert!(failed.matches(&network(1, Some(404), None)));
+        assert!(failed.matches(&network(1, Some(500), None)));
+        assert!(failed.matches(&network(1, None, Some("net::ERR_CONNECTION_REFUSED"))));
+        assert!(!failed.matches(&network(1, Some(304), None)));
+        assert!(!failed.matches(&network(1, None, None)));
+    }
+
+    #[test]
+    fn a_network_filter_looks_at_the_address_type_and_cause() {
+        let entry = network(3, None, Some("net::ERR_FAILED"));
+        for text in ["API/items", "get", "fetch", "json", "err_failed"] {
+            let filter = NetworkFilter {
+                text: Some(text.into()),
+                ..Default::default()
+            };
+            assert!(filter.matches(&entry), "{text}");
+        }
+        let after = NetworkFilter {
+            after: Some(3),
+            ..Default::default()
+        };
+        assert!(!after.matches(&entry));
+    }
+
+    #[test]
+    fn a_mark_knows_its_rectangle() {
+        let rect = CssRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        };
+        let element = ElementInfo {
+            selector: "#a".into(),
+            tag: "div".into(),
+            text: String::new(),
+            html: String::new(),
+            rect,
+            styles: Vec::new(),
+        };
+        assert_eq!(Mark::Region(rect).rect(), rect);
+        assert_eq!(Mark::Element(Box::new(element)).rect(), rect);
+    }
+
+    #[test]
+    fn a_phase_and_a_load_name_their_state_beside_their_cause() {
+        assert_eq!(
+            serde_json::to_value(Phase::NoBrowser {
+                searched: vec!["/Applications".into()]
+            })
+            .unwrap(),
+            serde_json::json!({"state": "no_browser", "searched": ["/Applications"]})
+        );
+        assert_eq!(
+            serde_json::to_value(Load::Loaded).unwrap(),
+            serde_json::json!({"state": "loaded"})
+        );
+    }
+
+    #[test]
+    fn the_chosen_styles_are_longhands_as_the_browser_reports_them_each_once() {
+        for shorthand in ["margin", "padding", "border", "overflow", "gap", "font"] {
+            assert!(!STYLE_PROPERTIES.contains(&shorthand), "{shorthand}");
+        }
+        let mut names = STYLE_PROPERTIES.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), STYLE_PROPERTIES.len());
+    }
+}

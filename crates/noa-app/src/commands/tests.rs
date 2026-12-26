@@ -1348,6 +1348,26 @@ fn widget_host_is_addressable_by_action_and_menu_id() {
 }
 
 #[test]
+fn web_preview_is_addressable_by_action_and_menu_id() {
+    let command = AppCommand::OpenWebPreview;
+    assert_eq!(command.action_name(), "web-preview.open");
+    assert_eq!(
+        AppCommand::from_action_name("web-preview.open"),
+        Some(command)
+    );
+    assert_eq!(command.menu_id(), "noa.view.open-web-preview");
+    assert_eq!(AppCommand::from_menu_id(command.menu_id()), Some(command));
+    assert_eq!(
+        crate::command_palette::command_palette_title(command),
+        "Open Web Preview"
+    );
+    assert_eq!(
+        crate::command_palette::command_category(command),
+        crate::command_palette::CommandCategory::View
+    );
+}
+
+#[test]
 fn the_verify_widget_is_addressable_by_action_and_menu_id() {
     let command = AppCommand::OpenVerify;
     assert_eq!(command.action_name(), "verify.open");

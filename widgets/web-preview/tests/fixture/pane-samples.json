@@ -1,0 +1,253 @@
+[
+ {
+  "name": "claude_custom_status_line_vim_insert_auto_mode",
+  "agent": "claude",
+  "cols": 176,
+  "rows": [
+   {
+    "row": 0,
+    "spans": [
+     {
+      "text": "                                                                                                                                                                                "
+     }
+    ]
+   },
+   {
+    "row": 1,
+    "spans": [
+     {
+      "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+     }
+    ]
+   },
+   {
+    "row": 2,
+    "spans": [
+     {
+      "text": "❯ "
+     },
+     {
+      "text": "                                                                                                                                                                              "
+     }
+    ]
+   },
+   {
+    "row": 3,
+    "spans": [
+     {
+      "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+     }
+    ]
+   },
+   {
+    "row": 4,
+    "spans": [
+     {
+      "text": "   project   main   "
+     },
+     {
+      "text": "Model 1.0 ",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": "high  "
+     },
+     {
+      "text": "a session title",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": "                                                                                                                             "
+     }
+    ]
+   },
+   {
+    "row": 5,
+    "spans": [
+     {
+      "text": "   ###------- 30% "
+     },
+     {
+      "text": "(~50t left) ",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": "  $1.00"
+     },
+     {
+      "text": "($0.10/m) ",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": " 5h 10% "
+     },
+     {
+      "text": "->12:00 ",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": "                                                                                                                 "
+     }
+    ]
+   },
+   {
+    "row": 6,
+    "spans": [
+     {
+      "text": "  "
+     },
+     {
+      "text": "-- INSERT -- "
+     },
+     {
+      "text": "⏵⏵ auto mode on "
+     },
+     {
+      "text": "(shift+tab to cycle)"
+     },
+     {
+      "text": "                                                                                                                             "
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "name": "codex_named_thread_with_warning",
+  "agent": "codex",
+  "cols": 176,
+  "rows": [
+   {
+    "row": 0,
+    "spans": [
+     {
+      "text": "                                                                                                                                                                                "
+     }
+    ]
+   },
+   {
+    "row": 1,
+    "spans": [
+     {
+      "text": "›",
+      "attrs": [
+       "bold"
+      ]
+     },
+     {
+      "text": " "
+     },
+     {
+      "text": "Ask Codex to do anything",
+      "attrs": [
+       "faint"
+      ]
+     },
+     {
+      "text": "                                                                                                                                                      "
+     }
+    ]
+   },
+   {
+    "row": 2,
+    "spans": [
+     {
+      "text": "                                                                                                                                                                                "
+     }
+    ]
+   },
+   {
+    "row": 3,
+    "spans": [
+     {
+      "text": "  "
+     },
+     {
+      "text": "GPT-6.3-Astra high"
+     },
+     {
+      "text": " · "
+     },
+     {
+      "text": "Standard"
+     },
+     {
+      "text": " · "
+     },
+     {
+      "text": "Context 39% left"
+     },
+     {
+      "text": " · "
+     },
+     {
+      "text": "thread-1"
+     },
+     {
+      "text": "                                                                                                                   "
+     }
+    ]
+   },
+   {
+    "row": 4,
+    "spans": [
+     {
+      "text": "  "
+     },
+     {
+      "text": "←",
+      "attrs": [
+       "bold"
+      ]
+     },
+     {
+      "text": " for agents · "
+     },
+     {
+      "text": "?",
+      "attrs": [
+       "bold"
+      ]
+     },
+     {
+      "text": " for shortcuts"
+     },
+     {
+      "text": "                                                                                                                      "
+     },
+     {
+      "text": "⚠ "
+     },
+     {
+      "text": "2 warnings"
+     },
+     {
+      "text": " · "
+     },
+     {
+      "text": "f2",
+      "attrs": [
+       "bold"
+      ]
+     },
+     {
+      "text": " to view"
+     },
+     {
+      "text": " "
+     }
+    ]
+   }
+  ]
+ }
+]

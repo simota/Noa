@@ -3,8 +3,8 @@
 `skills/` holds agent skills that teach Claude Code, Codex and agy how to use
 Noa: orchestrate worker panes, run a goal unattended, drive Workflow, work with
 repository tasks, open or build repository widgets, and do from the shell what
-the Tasks, Review, Verify, Competition, Discussion, Repo Browser, Agent Usage
-and Scaffold widgets do. Each skill is a
+the Tasks, Review, Verify, Competition, Discussion, Repo Browser, Web Preview,
+Agent Usage and Scaffold widgets do. Each skill is a
 directory with a `SKILL.md`, whose `description` tells the agent when to load
 it, and the reference files it reads on demand.
 
@@ -75,6 +75,7 @@ are listed there too, e.g. 並列で or タスクに積んで).
 | `noa-competition` | Runs a multi-round competition as the Competition widget does: contestants build the same deliverable, 1–3 judges score each round, a panel combines scores, and the winner can be adopted | A Noa pane with the control server; the `competition` helper for snapshot checks |
 | `noa-discussion` | Runs a moderated discussion as the Discussion widget does: panelists answer the moderator round by round, issues, stances, minutes and debates are tracked, and the conclusion can be implemented or saved as tasks | A Noa pane with the control server |
 | `noa-repo-browser` | Shows worktrees, changed files, diffs, commits not in the base, files edited in two worktrees at once and predicted merge conflicts as the Repo Browser does, and quotes lines into a prompt for a worker | `git` (2.38 or later for conflicts); a Noa pane only to send the quote |
+| `noa-web-preview` | Opens a page on the Web Preview's live session, looks at it, clicks and types in it, reads its console, failed requests and elements, and reads the annotations a person left on it, treating everything from the page as untrusted | `web-preview-control` (macOS, in `Noa.app` or a build); Chrome, Chromium, Edge or Brave; no server |
 | `noa-agent-usage` | Reports agent usage (tokens, cost, sessions, turns, tools, skills) per agent, model and project with the change against the previous period, and the last recorded rate-limit windows, as the Agent Usage widget does | The `agent-usage` helper; no server |
 | `noa-scaffold` | Checks a repository's six setup areas, registers assets and records lifecycle decisions in `dev/scaffold/registry.json`, runs the widget-registration checker, and creates a setup task, as the Scaffold widget does | `python3`; no server |
 | `noa-widgets` | Opens, updates and closes [repository widgets](REPOSITORY_WIDGETS.md) and handles their button events through `Noa +ctl widget` | The control server for live widgets; schema, validate and preview work offline |

@@ -68,6 +68,7 @@ pub fn resolve_pane_command_target(
         | AppCommand::ToggleEmber
         | AppCommand::OpenAgentDashboard
         | AppCommand::OpenRepoBrowser
+        | AppCommand::OpenWebPreview
         | AppCommand::OpenDiscussion
         | AppCommand::OpenCompetition
         | AppCommand::OpenReview

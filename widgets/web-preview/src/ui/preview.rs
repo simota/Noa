@@ -1840,7 +1840,7 @@ impl Preview {
     fn search_with_the_browser_entered(&mut self, tree: &UiTree) {
         let browser = self.card_widgets.entered_browser(tree);
         for offered in &mut self.ways_offered {
-            offered.is_rewritten(|way| {
+            offered.is_rewritten_on_show(|way| {
                 if let (WayOn::Search, Some(target)) = (way.on, way.target) {
                     way.action = restart(browser.clone(), target);
                 }

@@ -135,6 +135,7 @@ enum Waiting {
     },
     Freeze,
     FreezeStatus,
+    FreezeGivenUp,
     Element {
         is_of_a_selector: bool,
     },
@@ -219,7 +220,7 @@ impl Pending {
         self.replies.retain(|_, waiting| {
             match (waiting, asked) {
                 (Waiting::Freeze | Waiting::FreezeStatus, _) => {
-                    return !matches!(action, Action::SetMode(_));
+                    return *action != Action::SetMode(Mode::Annotate);
                 }
                 (Waiting::Prompt { .. }, Some(Request::FeedbackPrompt))
                 | (Waiting::Element { .. }, Some(Request::Inspect { .. })) => return false,
@@ -237,6 +238,16 @@ impl Pending {
                 _ => {}
             }
             true
+        });
+    }
+
+    fn give_the_freeze_up(&mut self, awaits_its_end: bool) {
+        self.replies.retain(|_, waiting| {
+            let is_a_freeze = matches!(waiting, Waiting::Freeze | Waiting::FreezeStatus);
+            if is_a_freeze {
+                *waiting = Waiting::FreezeGivenUp;
+            }
+            !is_a_freeze || awaits_its_end
         });
     }
 
@@ -786,6 +797,12 @@ impl WebPreview {
                     self.state.mode = Mode::Annotate;
                 }
             }
+            (Waiting::FreezeGivenUp, Ok(Reply::Done)) => {
+                self.ask(Request::Status, Waiting::FreezeGivenUp);
+            }
+            (Waiting::FreezeGivenUp, Ok(Reply::Session(view))) => {
+                self.end_the_freeze_given_up(*view);
+            }
             (Waiting::Freeze, Err(error)) => {
                 self.state.mode = Mode::Browse;
                 self.say(error.message);
@@ -826,6 +843,7 @@ impl WebPreview {
                 Waiting::Element {
                     is_of_a_selector: false,
                 }
+                | Waiting::FreezeGivenUp
                 | Waiting::Other {
                     is_deliberate: false,
                 },
@@ -1067,10 +1085,28 @@ impl WebPreview {
     }
 
     fn end_annotating(&mut self) {
-        if let Some(view) = &self.state.view {
-            let ended = Request::Unfreeze.at(view.target);
-            let is_deliberate = true;
-            self.ask(ended, Waiting::Other { is_deliberate });
+        let view = self.state.view.as_ref();
+        let target = view.map(|view| view.target);
+        let has_a_picture = view.is_some_and(|view| view.frozen.is_some());
+        let is_awaited =
+            self.pending.has(Waiting::Freeze) || self.pending.has(Waiting::FreezeStatus);
+        let may_be_frozen_unseen = is_awaited && !has_a_picture;
+        self.pending.give_the_freeze_up(may_be_frozen_unseen);
+        if let Some(target) = target {
+            self.unfreeze(target, !may_be_frozen_unseen);
+        }
+    }
+
+    fn unfreeze(&mut self, target: u64, is_deliberate: bool) {
+        let waiting = Waiting::Other { is_deliberate };
+        self.ask(Request::Unfreeze.at(target), waiting);
+    }
+
+    fn end_the_freeze_given_up(&mut self, view: SessionView) {
+        let picture = view.frozen.as_ref().map(|_| view.target);
+        self.on_view(view);
+        if let Some(target) = picture {
+            self.unfreeze(target, false);
         }
     }
 }
@@ -4562,6 +4598,53 @@ mod tests {
                 let refused = Err(refusal(ErrorCode::NavigationRefused));
                 window.reply(sent as u64, refused);
             }
+        }
+    }
+
+    #[test]
+    fn a_freeze_that_is_given_up_ends_also_when_it_was_faster_than_the_click() {
+        enum Then {
+            IsRefused,
+            IsDone,
+            IsDoneBeforeTheClick,
+        }
+        for then in [Then::IsRefused, Then::IsDone, Then::IsDoneBeforeTheClick] {
+            let mut window = Window::open();
+            let mut session = first_view();
+            window.receive([told(&session)]);
+            window.screen.prepare(WIDE, &mut window.text);
+            let annotate = button(&window, "注釈");
+            click(&mut window, annotate);
+            let is_done_first = matches!(then, Then::IsDoneBeforeTheClick);
+            if is_done_first {
+                window.answer(&Request::Freeze, Ok(Reply::Done));
+            }
+            click(&mut window, annotate);
+            assert_eq!(window.state().mode, Mode::Browse);
+            let given_up = Request::Unfreeze.at(session.target);
+            assert_eq!(window.requests().last(), Some(&given_up));
+            if matches!(then, Then::IsRefused) {
+                window.answer(&Request::Freeze, Err(refusal(ErrorCode::Conflict)));
+                window.answer(&given_up, Ok(Reply::Done));
+                assert_eq!(window.requests(), [Request::Freeze, given_up]);
+                assert_eq!(window.screen.notice, "");
+                continue;
+            }
+            if !is_done_first {
+                window.answer(&Request::Freeze, Ok(Reply::Done));
+            }
+            window.answer(&given_up, Err(refusal(ErrorCode::Conflict)));
+            is_frozen(&mut session);
+            session.revision += 1;
+            let shown = Ok(Reply::Session(Box::new(session.clone())));
+            window.answer(&Request::Status, shown);
+            let ended = Request::Unfreeze.at(session.target);
+            assert_eq!(window.requests().last(), Some(&ended));
+            window.answer(&ended, Ok(Reply::Done));
+            tell(&mut window, &mut session, goes_on, true);
+            assert_eq!(window.screen.notice, "");
+            assert_eq!(window.state().mode, Mode::Browse);
+            assert_eq!(window.requests().last(), Some(&ended));
         }
     }
 

@@ -155,6 +155,10 @@ pub enum Request {
         target: u64,
         request: Box<Request>,
     },
+    Own {
+        freeze: u64,
+        request: Box<Request>,
+    },
 }
 
 impl Request {
@@ -163,9 +167,14 @@ impl Request {
         Request::At { target, request }
     }
 
+    pub fn own(self, freeze: u64) -> Request {
+        let request = Box::new(self);
+        Request::Own { freeze, request }
+    }
+
     pub fn inside(&self) -> &Request {
         match self {
-            Request::At { request, .. } => request.inside(),
+            Request::At { request, .. } | Request::Own { request, .. } => request.inside(),
             request => request,
         }
     }
@@ -544,6 +553,21 @@ mod tests {
                 request: aimed,
             };
             assert_eq!(round_trip(&message, b"").0, message);
+        }
+    }
+
+    #[test]
+    fn a_request_about_a_freeze_of_its_own_carries_its_number_in_both_directions() {
+        for freeze in [7, u64::MAX] {
+            for (request, inside) in [(Request::Freeze, "freeze"), (Request::Unfreeze, "unfreeze")]
+            {
+                let own = request.clone().own(freeze);
+                assert_eq!(own.inside(), &request);
+                let on_the_wire = serde_json::json!({"own": {"freeze": freeze, "request": inside}});
+                assert_eq!(serde_json::to_value(&own).unwrap(), on_the_wire);
+                assert_eq!(serde_json::from_value::<Request>(on_the_wire).unwrap(), own);
+                assert_eq!(round_trip(&own, b"").0, own);
+            }
         }
     }
 

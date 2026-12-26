@@ -7877,7 +7877,7 @@ mod tests {
             });
             assert_eq!(sent.len(), 2, "{sent:?}");
             assert_eq!(turned(&sent[0]), Some(FIRST_TURN));
-            assert_eq!(sent[1], Request::Freeze);
+            assert_eq!(*sent[1].inside(), Request::Freeze);
         }
 
         #[test]
@@ -7894,7 +7894,8 @@ mod tests {
                 if goes_first {
                     assert_eq!(turns, [Some(FIRST_TURN), None], "{sent:?}");
                 } else {
-                    assert_eq!(sent, [Request::Freeze]);
+                    let asked: Vec<_> = sent.iter().map(Request::inside).collect();
+                    assert_eq!(asked, [&Request::Freeze]);
                 }
             }
         }
@@ -8020,7 +8021,7 @@ mod tests {
             assert_eq!(sent_at_the_press, 1);
             assert_eq!(sent.len(), 2, "{sent:?}");
             assert_eq!(turned(&sent[0]), Some(FIRST_TURN));
-            assert_eq!(sent[1], Request::Freeze);
+            assert_eq!(*sent[1].inside(), Request::Freeze);
         }
 
         fn begin_the_next_stretch(window: &mut Window) {

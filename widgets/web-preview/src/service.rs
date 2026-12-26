@@ -1110,6 +1110,8 @@ mod tests {
             (Request::Unfreeze, ErrorCode::OutcomeUnknown),
             (Request::Status.at(3), ErrorCode::Unavailable),
             (Request::Unfreeze.at(3), ErrorCode::OutcomeUnknown),
+            (Request::Status.own(3), ErrorCode::Unavailable),
+            (Request::Unfreeze.own(3), ErrorCode::OutcomeUnknown),
         ] {
             caller.ask(1, request);
             drop(session.take(0));

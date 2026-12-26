@@ -3221,6 +3221,11 @@ mod tests {
         stage.emit(PAGE, "Page.navigatedWithinDocument", moved);
     }
 
+    fn show_within(stage: &Stage, url: &str) -> SessionView {
+        move_within(stage, url);
+        stage.until(|view| view.url == shown_url(url))
+    }
+
     type Happens<'a> = &'a dyn Fn(&Stage);
 
     #[test]
@@ -3924,16 +3929,13 @@ mod tests {
         for between in [&[][..], &[NEXT], &[NEXT, FIRST]] {
             for aimed in [None, Some(RELOAD), Some(RESTART)] {
                 let stage = Stage::opened();
-                let show = |url: &str| {
-                    move_within(&stage, url);
-                    stage.settle();
-                    stage.view()
-                };
+                let show = |url: &str| show_within(&stage, url);
                 let seen = show(HIDES_1);
                 for url in between {
                     assert_eq!(show(url).target, seen.target);
                 }
-                let newest = show(HIDES_2);
+                move_within(&stage, HIDES_2);
+                let newest = stage.until(|view| view.target != seen.target);
                 assert_eq!(newest.url, seen.url);
                 assert_eq!(newest.target, seen.target + 1);
 
@@ -3948,11 +3950,7 @@ mod tests {
     #[test]
     fn an_address_that_comes_back_within_the_document_leaves_the_target() {
         let stage = Stage::opened();
-        let show = |url: &str| {
-            move_within(&stage, url);
-            stage.settle();
-            stage.view()
-        };
+        let show = |url: &str| show_within(&stage, url);
         let seen = show(HIDES_1);
         show(NEXT);
         let back = show(HIDES_1);
@@ -3965,9 +3963,7 @@ mod tests {
     fn a_hidden_change_that_no_view_has_told_yet_counts_for_an_aimed_request() {
         for _ in 0..20 {
             let stage = Stage::opened();
-            move_within(&stage, HIDES_1);
-            stage.settle();
-            let seen = stage.view();
+            let seen = show_within(&stage, HIDES_1);
             let before = navigated_to(&stage).len();
             move_within(&stage, HIDES_2);
             drop(stage.ask(open(&seen.url).at(seen.target)));
@@ -4021,11 +4017,7 @@ mod tests {
     #[test]
     fn a_target_names_a_bounded_number_of_addresses() {
         let stage = Stage::opened();
-        let show = |url: &str| {
-            move_within(&stage, url);
-            stage.settle();
-            stage.view()
-        };
+        let show = |url: &str| show_within(&stage, url);
         let seen = show(HIDES_1);
         let most = MOST_ADDRESSES_OF_A_TARGET;
         for number in 0..most {

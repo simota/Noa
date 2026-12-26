@@ -1246,6 +1246,10 @@ fn presence(state: &UiState) -> Presence {
     }
 }
 
+fn gives_a_freeze_up(state: &UiState) -> bool {
+    state.mode == Mode::Browse && matches!(state.frozen, Asked::Open(_))
+}
+
 fn what_the_page_does(state: &UiState) -> String {
     let Some(view) = &state.view else {
         return String::new();
@@ -1263,14 +1267,12 @@ fn what_the_page_does(state: &UiState) -> String {
         (Phase::Ready, Load::Failed { reason }) => {
             format!("ページを読み込めませんでした: {reason}")
         }
+        (Phase::Ready, _) if gives_a_freeze_up(state) => "注釈の取り消しを待っています".into(),
         (Phase::Ready, Load::Loading) => "ページを読み込んでいます".into(),
         (Phase::Ready, _) if state.mode == Mode::Annotate && view.frozen.is_some() => {
             "注釈モード: ページは止まっています".into()
         }
         (Phase::Ready, _) if state.mode == Mode::Annotate => "ページの停止を待っています".into(),
-        (Phase::Ready, _) if matches!(state.frozen, Asked::Open(_)) => {
-            "注釈の取り消しを待っています".into()
-        }
         (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
         (Phase::Ready, Load::Loaded) => view.title.clone(),
     }
@@ -2063,8 +2065,6 @@ mod tests {
             assert_eq!(window.state().mode, Mode::Annotate);
             assert_eq!(window.requests(), [Request::Freeze]);
             window.screen.perform(Action::SetMode(Mode::Browse));
-            let is_awaited = what_the_page_does(window.state()).contains("取り消しを待って");
-            assert_eq!(is_awaited, is_given_up);
             if is_given_up {
                 assert_eq!(window.requests(), [Request::Freeze]);
                 window.answer(&Request::Freeze, session(2, true));
@@ -2072,6 +2072,29 @@ mod tests {
             let ended = Request::Unfreeze.at(1);
             assert_eq!(window.requests(), [Request::Freeze, ended]);
             assert_eq!(window.state().mode, Mode::Browse);
+        }
+    }
+
+    #[test]
+    fn a_freeze_that_was_given_up_is_named_in_the_status_line_until_its_answer() {
+        for load in [Load::Loaded, Load::Loading] {
+            for answer in [session(2, true), Err(refusal(ErrorCode::Timeout))] {
+                let mut window = Window::open();
+                window.receive([view(1, |view| view.load = load.clone())]);
+                let says_so = |window: &Window| {
+                    let line = window.screen.status.notice;
+                    let line = window.screen.tree.accessible_label(line);
+                    line == Some("注釈の取り消しを待っています")
+                };
+                window.screen.perform(Action::SetMode(Mode::Annotate));
+                window.receive([]);
+                assert!(!says_so(&window));
+                window.screen.perform(Action::SetMode(Mode::Browse));
+                window.receive([view(1, |_| {})]);
+                assert!(says_so(&window));
+                window.answer(&Request::Freeze, answer);
+                assert!(!says_so(&window));
+            }
         }
     }
 

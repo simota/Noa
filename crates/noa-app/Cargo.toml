@@ -60,3 +60,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 # XWayland bridge. macOS talks to NSPasteboard directly (see clipboard.rs).
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+# The features noa-render's tests (`noop`) and the `noa` binary (`std`) turn on.
+# With them a test build of this crate alone uses the dependencies the whole
+# workspace's test build made, instead of compiling most of them once more.
+[dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }
+log = { workspace = true, features = ["std"] }

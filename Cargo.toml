@@ -12,6 +12,18 @@ exclude = ["vendor"]
 lto = "thin"
 codegen-units = 1
 
+# The exhaustive tests of the parser and the grid (every scalar value, payloads
+# of tens of MiB) spend their time in these crates. Debug assertions and
+# overflow checks stay on.
+[profile.dev.package.noa-vt]
+opt-level = 1
+[profile.dev.package.noa-grid]
+opt-level = 1
+[profile.dev.package.unicode-segmentation]
+opt-level = 3
+[profile.dev.package.unicode-width]
+opt-level = 3
+
 [workspace.package]
 edition = "2024"
 version = "0.9.49"

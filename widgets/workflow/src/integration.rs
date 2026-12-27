@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,7 +140,8 @@ impl Queue {
         }
         let mut previous = 0;
         let mut checking = 0;
-        for (index, entry) in self.entries.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for entry in &self.entries {
             if entry.seq <= previous {
                 return Err("統合キューの順序番号が増加していません".into());
             }
@@ -150,9 +152,7 @@ impl Queue {
                 || !object_id(&entry.base_sha)
                 || entry.candidate.as_deref().is_some_and(|c| !object_id(c))
                 || entry.dirty_digest.is_empty()
-                || self.entries[..index]
-                    .iter()
-                    .any(|other| other.run_id == entry.run_id)
+                || !seen.insert(entry.run_id.as_str())
             {
                 return Err(format!("統合キューの項目 {} が不正です", entry.seq));
             }
@@ -1196,6 +1196,20 @@ mod tests {
         queue.entries[2].head_before = Some(HEAD.into());
         assert_eq!(queue.next().unwrap().run_id, "run-3");
         assert_eq!(queue.waiting(), 1);
+        queue.validate(Path::new("/repo"), "factory/unit").unwrap();
+    }
+
+    #[test]
+    fn a_queue_that_holds_a_run_twice_is_refused() {
+        let mut queue = queue();
+        for (index, run) in ["run-1", "run-2", "run-1"].into_iter().enumerate() {
+            queue.append(run, &clean_target(), index as u64).unwrap();
+        }
+        let error = queue
+            .validate(Path::new("/repo"), "factory/unit")
+            .unwrap_err();
+        assert!(error.contains("項目 3 "), "{error}");
+        queue.entries.pop();
         queue.validate(Path::new("/repo"), "factory/unit").unwrap();
     }
 

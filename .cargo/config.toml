@@ -1,0 +1,19 @@
+# The widgets are workspaces of their own, each with its own `target`, and all
+# of them build the same dependencies. One build directory for the intermediate
+# artifacts builds each dependency once per checkout. The finished binaries stay
+# in the `target` of the workspace that made them (widgets/<name>/target/debug),
+# where Noa and the skills look for them.
+# The path is relative to the repository: each checkout or worktree has its own.
+[build]
+build-dir = "target"
+
+# Backtraces keep their file names and lines; what is left out is what only a
+# debugger reads, which is most of the size of the test binaries and of the time
+# to link them. To inspect variables in a debugger: CARGO_PROFILE_DEV_DEBUG=full
+[profile.dev]
+debug = "line-tables-only"
+
+# The widgets' UI tests draw with this crate's software renderer. Debug
+# assertions and overflow checks stay on.
+[profile.dev.package.noa-gpui-render-wgpu]
+opt-level = 3

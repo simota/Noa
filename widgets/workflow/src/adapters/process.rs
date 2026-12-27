@@ -98,6 +98,9 @@ enum Waited {
 
 fn wait_group(child: &mut Child, timeout: Duration, interrupt: Option<&AtomicBool>) -> Waited {
     let start = Instant::now();
+    // Most commands are a git call of a few milliseconds: look often at first,
+    // then less, so that they do not wait out a whole interval each.
+    let mut pause = Duration::from_micros(500);
     let waited = loop {
         let stop = match child.try_wait() {
             Ok(Some(status)) => break Waited::Exited(status),
@@ -107,7 +110,8 @@ fn wait_group(child: &mut Child, timeout: Duration, interrupt: Option<&AtomicBoo
             }
             Ok(None) if start.elapsed() >= timeout => Waited::TimedOut,
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
                 continue;
             }
         };

@@ -44,6 +44,11 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     noa_app::startup_trace::init();
     env_logger::init();
+    noa_app::BuildInfo {
+        git_hash: env!("NOA_GIT_HASH"),
+        build_date: env!("NOA_BUILD_DATE"),
+    }
+    .install();
 
     // `Noa +<action>` runs a one-shot query and exits without the GUI, so it
     // must be dispatched before clap sees (and rejects) the `+` argument.

@@ -62,10 +62,15 @@ fn repository(path: &Path) -> Result<PathBuf, String> {
         output.take(4097).read_to_end(&mut bytes).map(|_| bytes)
     });
     let deadline = Instant::now() + Duration::from_secs(5);
+    // Git mostly answers in a few milliseconds: look often at first, then less.
+    let mut pause = Duration::from_micros(500);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(25));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

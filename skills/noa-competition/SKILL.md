@@ -78,6 +78,12 @@ round (they keep their context, as the widget's do).
 3. `"$cs" snapshot "$S" N` copies each entry to `rN/artifacts/<part>/` and,
    when the Competition helper exists, runs its real snapshot check into
    `rN/checks/<part>/` (viewer copy, three viewport screenshots, manifest).
+   For web pages, then run `"$cs" web-check "$S" N` (outside the sandbox): it
+   loads each snapshot in the Web Preview, one at a time, and adds its console
+   errors and failed requests to `rN/checks/<part>/`, which the judges read as
+   measured. Exit 1 with "already runs" means a person or another agent uses
+   the page: leave it and go on without the check; exit 3 means it is not
+   installed.
 4. Judges: `"$cs" brief-judge "$S" N <judge>` → send → wait →
    `"$cs" validate-judge "$S" N <judge>`. Exit 1 prints the correction note:
    send it verbatim (same 2-correction limit). Never edit a judge's file.
@@ -106,6 +112,12 @@ Between rounds you may (as the widget's controls do):
 - `"$cs" report "$S"` prints the result Markdown (winner, final verdict,
   scores per round, last judgment, artifact paths). Give the human the
   report path or text, the winner's entry dir and the snapshot screenshots.
+
+- For a page, offer the human the winner live: `open` its `index.html` with the
+  [noa-web-preview](../noa-web-preview/SKILL.md) skill, unless `status` says
+  `"running": true`. What they mark there (`feedback list --prompt`) goes into
+  the adoption task, or, when a round is still to come, to that contestant
+  alone with `intervene --to <id>`.
 
 ## 5. Adopt the winner (採用して実装) — only when the human asks
 

@@ -51,6 +51,14 @@ this at once.
 S=$("$vf" init --repo . --request "$WHAT_TO_VERIFY" --criteria-file "$d/criteria.txt")
 ```
 
+**Web pages**: when `noa-web-preview` is installed beside this skill with its
+`web-preview-control`, the briefs tell the judge to write page criteria as
+steps and each verifier to check them on its own worktree's live page
+(screenshots, console, failed requests). Put an `e2e` verifier on the panel for
+a change people see. Page commands are not re-run, so a page criterion is
+`verified` only by two verifiers' passes: keep at least two. Shared isolation
+leaves this out, because all would share the person's page.
+
 Tiers (the widget's 自動で割り当て, your choice): judge `deep`; verifiers
 `standard` (`deep` for falsify / concurrency / security). A human's
 model/effort choice overrides. Only use installed agents.

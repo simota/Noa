@@ -105,6 +105,13 @@ strategy_text() {
   esac
 }
 
+web_preview_skill() {
+  local dir
+  dir=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../noa-web-preview" 2>/dev/null && pwd) || return 1
+  "$dir/scripts/web-preview.sh" find-bin >/dev/null 2>&1 || return 1
+  printf '%s/SKILL.md\n' "$dir"
+}
+
 sess() { [ -f "$1/session.json" ] || die "not a noa-verify session: $1"; (cd "$1" && pwd); }
 sget() { jq -r "$2" "$1/session.json"; }
 
@@ -451,7 +458,8 @@ cmd_brief() {
   local s='' part='' r=1
   while [ $# -gt 0 ]; do case $1 in --session) s=$2; shift 2 ;; --part) part=$2; shift 2 ;; --round) r=$2; shift 2 ;; *) die "brief: unknown option $1" ;; esac; done
   s=$(sess "$s"); mkdir -p "$s/briefs"
-  local out notes='' st asg='{}' rp=''
+  local out notes='' st asg='{}' rp='' wp=''
+  if [ "$(sget "$s" .isolation)" = worktree ]; then wp=$(web_preview_skill) || wp=''; fi
   [ -f "$s/briefs/notes-r$r-all.md" ] && notes=$(cat "$s/briefs/notes-r$r-all.md")
   [ -f "$s/briefs/notes-r$r-$part.md" ] && notes="$notes${notes:+$'\n'}$(cat "$s/briefs/notes-r$r-$part.md")"
   case $part in
@@ -462,7 +470,7 @@ cmd_brief() {
        rp=$(cmd_reply_path --session "$s" --round "$r" --verifier "$part") ;;
   esac
   jq -nr --argjson sess "$(cat "$s/session.json")" --argjson m "$(cat "$s/target/manifest.json")" --argjson st "$st" \
-    --argjson asg "$asg" --argjson r "$r" --arg part "$part" --arg s "$s" --arg notes "$notes" --arg rp "$rp" "$COMMON_JQ"'
+    --argjson asg "$asg" --argjson r "$r" --arg part "$part" --arg s "$s" --arg notes "$notes" --arg rp "$rp" --arg wp "$wp" "$COMMON_JQ"'
     def target: "## Target\n\n\($m.label). Snapshot in \($s)/target/ (manifest.json, diff.patch, files/, worktree.patch, untracked/\(if $sess.spec then ", spec.md" else "" end)).\n" + ($m.files | map("- \(.status) \(.path)") | join("\n")) + "\n\n";
     def request: if ($sess.request | length) > 0 then "## Request\n\n\($sess.request)\n\n" else "" end;
     def notes: if ($notes | length) > 0 then "## Notes from the person\n\n\($notes)\n\n" else "" end;
@@ -473,6 +481,7 @@ cmd_brief() {
       "# Criteria brief: verification \($sess.id)\n\nYou are the judge. Write the acceptance criteria this change must meet. Run nothing and edit nothing.\n\n" + request + notes + target
       + "## The person'"'"'s criteria\n\n" + (if ($sess.user_criteria | length) == 0 then "(none)" else ($sess.user_criteria | map("- \(.)") | join("\n")) end)
       + "\n\nEvery line above must appear as exactly one criterion with source \"user\" and the same wording in statement (you may add how).\n\n"
+      + (if $wp == "" then "" else "Verifiers can open web pages in a live browser. For a criterion about a page, let how name the address path, the viewport, what to click or type, and what must then be seen; cover console errors and failed requests too.\n\n" end)
       + "## Reply\n\nWrite one JSON object to:\n\($s)/c/criteria.json\n\n{\"summary\":\"What the change claims and how the criteria cover it.\",\"criteria\":[{\"id\":\"AC-1\",\"statement\":\"one line, ≤300 chars\",\"how\":\"how to verify it\",\"priority\":\"must|should\",\"source\":\"user|request|inferred|spec:<line of target/spec.md>\"}]}\n\n1-30 criteria, ids AC-1, AC-2, … without gaps. Unknown fields are rejected.\nThen write one line to the file named by $NOA_RESULT: \"criteria written\".\nLast, if this message starts with a [noa-timeline …] line, run the command in it with --from-result \"$NOA_RESULT\" and your reply'"'"'s summary as --summary.\n"
     elif $part == "judge" then
       "# Judge brief: verification \($sess.id), round \($r) of \($sess.max_rounds)\n\nRule on each criterion from the recorded evidence only. Run nothing and edit nothing.\n\n" + request + notes + target
@@ -496,6 +505,7 @@ cmd_brief() {
           + "\n\nFor each assignment write one cross_checks entry (reproduced | not_reproduced | disputed) with your own evidence from your worktree. You may also update your own results.\n\n## Results so far\n\n"
           + ($st.results | map("- \(.verifier)/\(.criterion): \(.result) (R\(.round))") | join("\n")) + "\n\n" else "" end)
       + "## Evidence\n\nSave every command'"'"'s combined output yourself, e.g. `cmd > logs/1.log 2>&1; echo $?`, under your reply directory \($rp | sub("/reply.json$"; ""))/ (paths in the reply are relative to it). Files (screenshots, outputs) go there too. Mark a command rerun: true when it is deterministic enough to run again; up to 8 are re-run after your reply.\n\n"
+      + (if $wp == "" then "" else "## Web pages\n\nCheck a criterion about a web page on the live page with web-preview-control: read \($wp) first. Your worktree has a page of its own, but other verifiers serve the same change on this machine, so start its server on a free port and open that address. Save screenshots with --out under shots/ of your reply directory as file evidence, and the output of inspect, evaluate, console --level warning and network --failed as the logs of command evidence. console and network exit 0 whatever they list, so judge by the output. Leave rerun off for all of these commands: the page is gone by then. Before you reply, close the session and stop the server.\n\n" end)
       + "## Reply\n\nWrite one JSON object to:\n\($rp)\n\n{\"summary\":\"What I ran and what I found.\",\"environment\":\"OS, toolchain, build\",\"results\":[{\"criterion\":\"AC-1\",\"result\":\"pass|fail|blocked|not_tested\",\"note\":\"…\",\"evidence\":[\"e1\"]}],\"evidence\":[{\"id\":\"e1\",\"kind\":\"command\",\"cmd\":\"cargo test -p x\",\"cwd\":\".\",\"exit\":0,\"log\":\"logs/1.log\",\"rerun\":true},{\"id\":\"e2\",\"kind\":\"file\",\"path\":\"shots/a.png\",\"caption\":\"…\"},{\"id\":\"o1\",\"kind\":\"observation\",\"text\":\"…\"}],\"defects\":[{\"id\":\"1\",\"claim\":\"…\",\"severity\":\"high\",\"category\":\"\($me.strategy)\",\"confidence\":\"high\",\"location\":{\"path\":\"src/x.rs\",\"line\":40},\"repro\":\"1. … 2. …\",\"evidence\":[\"e1\"]}]"
       + (if $r > 1 then ",\"cross_checks\":[{\"subject\":\"codex/AC-2\",\"outcome\":\"not_reproduced\",\"note\":\"…\",\"evidence\":[\"e3\"]}]" else "" end) + "}\n\n"
       + "Rules: " + (if $r == 1 then "exactly one result per criterion; " else "results optional (updates of your own); one cross_check per assignment; " end)

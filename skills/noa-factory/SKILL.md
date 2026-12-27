@@ -167,7 +167,9 @@ One run per pass `<p>` (`spec-<p>.start.<n>.json`), in lane 1, whose objective
 file says: write and commit `docs/specs/<slug>.md` with independent units
 (disjoint files), each with its files, the steps to implement it, its runnable
 acceptance criteria, and the units it must come after, if any; and its open
-questions (from pass 2 on, only the criteria still open). At the approval
+questions (from pass 2 on, only the criteria still open). A criterion about a
+web page names the address path, the viewport, the action and what must then
+be on the page, so `web-preview-control` can check it. At the approval
 wait, read the spec on `noa-workflow/<run-id>` yourself (every criterion
 covered, no file overlap between units that do not depend on each other, no
 false code claims), approve under step 3's rules, and merge that branch into
@@ -180,7 +182,10 @@ Keep every lane busy until no unit is left:
    all merged, and start its attempt `n` from `<unit>-p<p>.start.<n>.json` with
    an objective holding the unit's goal, its files, its implementation steps
    and acceptance criteria from the spec, the check command, and the
-   prohibitions (no push, no branch switch, no new dependency).
+   prohibitions (no push, no branch switch, no new dependency). A unit that
+   changes a web page is also told to check it with the noa-web-preview skill:
+   dev server on a free port, console errors and failed requests in the
+   report, session closed and server stopped at the end, no file left behind.
 2. Follow every active lane with a background `wait`. On `waiting`, answer the
    question or decide the approval (step 3). On `ended` with the run
    `succeeded`, hand it to the queue (step 4); the lane is free again as soon
@@ -344,7 +349,12 @@ mv "$dir/$key.start.$n.json" "$dir/$key.start.$n.aborted.json"
 After all units merge or defer and the queue has no unfinished entry, run the
 full check command in the check worktree at the branch's tip
 (`git -C "$dir/check" checkout -q --detach "factory/<slug>"`) and verify
-every acceptance criterion against actual code and results. Loop
+every acceptance criterion against actual code and results. Check criteria
+about a web page there with the noa-web-preview skill: serve `$dir/check`, run
+each command with `--repo "$dir/check"`, save screenshots with
+`--out "$dir/<name>.png"`, and read `console` and `network --failed`; then close
+the session and stop the server. Without `web-preview-control` or a browser
+those criteria are `unconfirmed`. Loop
 back to a new spec run, pass `p+1` (`spec-<p+1>.start.1.json`), only for
 remaining open criteria until all hold or the loop limit is reached.
 
@@ -404,7 +414,7 @@ After an interruption:
 - Stay on `factory/<slug>` and `noa-workflow/…`: never merge to main/default, push, open a PR, or release.
 - Never add dependencies, alter Noa/agent configs, or enable auto-approve flags.
 - Ambiguous requirements: take the safer interpretation and log it; for irreversible choices, leave the run waiting and ask the human.
-- Visual/human-only criteria (UI look, animation, physical device): report as `unconfirmed`, never `met`.
+- Human-only criteria (whether a look is good, animation, physical device): report as `unconfirmed`, never `met`, with the screenshot's path for a page. What a page contains, does or logs is not one of them: check it in the Web Preview.
 - Login/plan/quota errors: report to the human; continue unaffected units (other providers' lanes).
 
 ## Finishing

@@ -104,6 +104,22 @@ the work. `page.elements[]` says which element each `annotation` means,
 are the pictures with the marks drawn in. Fix the source, reload with `open`,
 and compare a new screenshot with the picture.
 
+## Beside other agents
+
+A checkout has one page, whoever opens it, so two agents in one checkout move
+each other's page. Give each its own worktree, or let one look at a time.
+
+- **Your own worktree**: your own page and browser. The port is still shared
+  with every other worktree: start the dev server on a free one, and open the
+  address that server printed, not the default one.
+- **A worker's worktree**: `--repo <worktree>` shows its page from where you are.
+- **A person's marks**: when only a person can judge the look, leave the page
+  open, ask them to open View → Web Preview from a pane in that worktree, press
+  注釈, mark what to change and tell you when they are done, then read
+  `feedback list --prompt`.
+
+Stop the dev server you started when you close the session.
+
 ## Results
 
 Each command prints one JSON object: `ok`, `result` and `page`, or `ok: false`

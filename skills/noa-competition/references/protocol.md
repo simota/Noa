@@ -15,6 +15,7 @@ file is for reading a session by hand or explaining a rejection.
 | `rN/report-<part>.md` | contestant | starts `# Summary: …`; has `## Beyond feedback`; reveal rounds add `## Peer review` |
 | `rN/artifacts/<part>/` | `snapshot` | copy of the entry at submission |
 | `rN/checks/<part>/`, `rN/checks/<part>.log` | `snapshot` | `competition --check` output (`manifest.md`, `snapshot/.preview/index.html`, screenshots) |
+| `rN/checks/<part>/web-{open,console,network}.json` | `web-check` | `web-preview-control` output for the snapshot's `index.html`: load result, console warnings and errors, failed requests |
 | `rN/<judge>.json` | judge | scorecard (`judge.json`, `judge-2.json`, `judge-3.json`) |
 | `rN/verdict.json` | panel lead | `{"winner": "<id>", "final_verdict": "…"}` |
 | `closed.json` | `close` | `{winner|null, final_verdict|null, reason, closed:true, by:"human", at}` |

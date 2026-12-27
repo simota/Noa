@@ -110,6 +110,24 @@ noa spawn --worktree --label "$label" --tier standard --task-file "$d/$label.txt
   a preface pointing to prior changes and report (never spawn a new `--worktree`
   label for a retry).
 
+## Workers on web pages
+
+A worker sees a page only if its task says how. For a task that changes one,
+use `--worktree` (a checkout has one Web Preview page, so workers sharing it
+move each other's) and add to the task:
+
+- "Check the result in the browser with the noa-web-preview skill
+  (`<path of its SKILL.md>`)", with the address path, the viewports and what
+  must be seen;
+- "start the dev server on a free port, and stop it and close the session at the end";
+- "put the screenshot paths, console errors and failed requests in the report".
+
+Look yourself before you merge: serve the worker's worktree and run
+`"$wp" open URL --repo <worktree>`, then `screenshot`, `console --level warning`
+and `network --failed` with the same `--repo`. When a person annotated the page,
+split `feedback list --prompt` into tasks by the source each mark concerns, and
+give each worker the comment and the picture's path.
+
 ## Single worker & parallel orchestration
 
 One worker, one round:

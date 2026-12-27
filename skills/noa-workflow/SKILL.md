@@ -60,6 +60,11 @@ rid=$("$wfc_sh" make-start --status-file "$d/status.json" \
 "$wfc_sh" submit --repo "$REPO" --file "$d/req-start.json"
 ```
 
+When the objective changes a web page, name in it the address path, the
+viewports and what must be seen, and ask that Implement and Verify check it with
+the noa-web-preview skill on a free port, report console errors and failed
+requests, and close the session.
+
 Keep `$d/req-start.json` until the outcome is established so any retry
 resends the exact same payload and `request_id`.
 
@@ -126,6 +131,9 @@ you left open is still reported. A `timeout` with a named key still in
     --node "$NODE_ID" --out "$d/req-approve-$NODE_ID.json"
   "$wfc_sh" submit --repo "$REPO" --file "$d/req-approve-$NODE_ID.json"
   ```
+  For a web page, look at it first with the noa-web-preview skill, in a detached
+  worktree of your own at the tip of `noa-workflow/$RUN_ID`: a server started in
+  the run's worktree can leave files there that change the target.
 - **Agent stage with `input_sequence` set** (permission or question): read
   `message`, pick the reply implied by the objective (allow safe in-worktree
   commands/tests), and submit:

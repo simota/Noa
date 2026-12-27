@@ -25,10 +25,13 @@ use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 16] = [
     "open",
     "status",
     "screenshot",
+    "record",
+    "note",
+    "compare",
     "console",
     "network",
     "inspect",
@@ -66,6 +69,7 @@ fn view(load: Load) -> SessionView {
         live: 1,
         target: 1,
         file_chooser: None,
+        recording: None,
     }
 }
 
@@ -883,4 +887,215 @@ fn an_action_whose_answer_is_lost_has_an_unknown_outcome() {
     let line = ["console"].as_slice();
     let error = failed(line, preview.place.run(line), 1);
     assert_eq!(error["code"], "unavailable");
+}
+
+#[test]
+fn a_directory_that_is_not_there_is_refused_before_the_recording_ends() {
+    let preview = Preview::refusing(ErrorCode::NotFound);
+    let line = ["record", "stop", "--out", "missing/a.mov"].as_slice();
+    let error = failed(line, preview.place.run(line), 1);
+    assert_eq!(error["code"], "storage");
+    assert!(preview.page.0.lock().unwrap().requests.is_empty());
+}
+
+#[cfg(feature = "native")]
+mod drawing {
+    use web_preview::frame::{self, Rgba};
+    use web_preview::jpeg;
+    use web_preview::model::{ImageFormat, Note, Recording, RecordingEnd, Scene, Still, Story};
+    use web_preview::movie::Movie;
+
+    use super::*;
+
+    fn flat(width: u32, height: u32) -> Rgba {
+        Rgba {
+            width,
+            height,
+            pixels: vec![255; (width * height * 4) as usize],
+        }
+    }
+
+    #[test]
+    fn a_recording_is_copied_beside_its_annotated_version_and_replaces_neither() {
+        let place = Place::new();
+        let mov = place.repo.join("recording.mov");
+        let mut movie = Movie::create(&mov, (320, 200)).unwrap();
+        movie.add(0, &jpeg::encode(&flat(320, 200))).unwrap();
+        movie.finish(500).unwrap();
+        let still = place.repo.join("still-01.jpg");
+        std::fs::write(&still, jpeg::encode(&flat(320, 200))).unwrap();
+        let story = Story {
+            scenes: vec![Scene {
+                at_ms: 0,
+                css_width: 320.0,
+                notes: vec![Note {
+                    text: "保存を押す".into(),
+                    selector: None,
+                    rect: None,
+                }],
+            }],
+            clicks: Vec::new(),
+        };
+        let told = place.repo.join("annotations.json");
+        std::fs::write(&told, serde_json::to_vec(&story).unwrap()).unwrap();
+        let preview = place.preview({
+            let recording = Recording {
+                path: mov.clone(),
+                width: 320,
+                height: 200,
+                duration_ms: 500,
+                frames: 1,
+                ended: RecordingEnd::Stopped,
+                stills: vec![Still {
+                    path: still,
+                    at_ms: 0,
+                }],
+                story: told,
+            };
+            move |_| Some(Ok(Reply::Recording(recording.clone())))
+        });
+        let line = ["record", "stop", "--annotated", "--out", "a.mov"].as_slice();
+        let (result, _) = preview.succeeds(line);
+        let repo = &preview.place.repo;
+        assert_eq!(result["path"], json!(repo.join("a.mov")));
+        assert_eq!(
+            result["annotated_path"],
+            json!(repo.join("a-annotated.mov"))
+        );
+        let open = |name: &str| Movie::open(&repo.join(name)).unwrap();
+        assert_eq!(open("a.mov").size(), (320, 200));
+        assert!(open("a-annotated.mov").size().1 > 200);
+        let still = &result["stills"][0];
+        assert!(Path::new(still["annotated_path"].as_str().unwrap()).is_file());
+
+        std::fs::remove_file(repo.join("a.mov")).unwrap();
+        let asked = preview.page.0.lock().unwrap().requests.len();
+        let error = failed(line, preview.place.run(line), 1);
+        assert_eq!(error["code"], "storage");
+        assert_eq!(preview.page.0.lock().unwrap().requests.len(), asked);
+    }
+
+    fn a_burst_a_hold_and_one_more() -> Vec<u32> {
+        (0..10).map(|number| 33 * number).chain([1_297]).collect()
+    }
+
+    fn seconds_of_mp4(path: &Path) -> f64 {
+        let bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(4).position(|kind| kind == b"mvhd").unwrap() + 4;
+        let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(bytes[at], 0, "the version of the header");
+        f64::from(number(at + 16)) / f64::from(number(at + 12))
+    }
+
+    #[test]
+    fn an_mp4_lasts_as_long_as_the_recording_however_it_ends() {
+        let place = Place::new();
+        let jpeg = jpeg::encode(&flat(320, 200));
+        let cases = [
+            (vec![0], 40),
+            (vec![0], 3_000),
+            (vec![0, 40, 80], 2_500),
+            (vec![0, 1_500], 1_540),
+            (vec![0, 1_500], 1_590),
+            (vec![0, 40, 1_500], 2_500),
+            (a_burst_a_hold_and_one_more(), 1_302),
+            (a_burst_a_hold_and_one_more(), 1_317),
+        ];
+        let check = &|number: usize, starts: &[u32], end_ms: u32| {
+            let (mov, mp4) = (format!("{number}.mov"), format!("{number}.mp4"));
+            let mut movie = Movie::create(&place.repo.join(&mov), (320, 200)).unwrap();
+            for &at_ms in starts {
+                movie.add(at_ms, &jpeg).unwrap();
+            }
+            movie.finish(end_ms).unwrap();
+            let line = ["compare", &mov, &mov, "--out", &mp4];
+            succeeded(&line, place.run(&line));
+            let written = seconds_of_mp4(&place.repo.join(&mp4));
+            let wanted = f64::from(end_ms) / 1_000.0;
+            assert!(
+                (written - wanted).abs() < 0.1,
+                "{starts:?}: {written} of {wanted}"
+            );
+        };
+        for cases in cases.iter().enumerate().collect::<Vec<_>>().chunks(4) {
+            thread::scope(|scope| {
+                for &(number, (starts, end_ms)) in cases {
+                    scope.spawn(move || check(number, starts, *end_ms));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn compare_puts_two_pictures_beside_each_other_without_a_session() {
+        let place = Place::new();
+        for (name, width) in [("before.png", 200), ("after.png", 300)] {
+            let png = frame::encode_png(&flat(width, 100)).unwrap();
+            std::fs::write(place.repo.join(name), png).unwrap();
+        }
+        let line = ["compare", "before.png", "after.png", "--out", "both.png"].as_slice();
+        let (result, _) = succeeded(line, place.run(line));
+        let png = std::fs::read(place.repo.join("both.png")).unwrap();
+        let both = frame::decode(ImageFormat::Png, &png).unwrap();
+        assert_eq!(result["width"], json!(both.width));
+        assert!(both.width >= 500 && both.height > 100);
+        assert_eq!(failed(line, place.run(line), 1)["code"], "storage");
+    }
+
+    fn shows_a_noted_page(
+        mut inspected: impl FnMut() -> Result<Reply> + Send + 'static,
+    ) -> Preview {
+        let place = Place::new();
+        let shot = place.repo.join("shot.png");
+        std::fs::write(&shot, frame::encode_png(&flat(200, 200)).unwrap()).unwrap();
+        place.preview(move |request| {
+            Some(match request {
+                Request::Notes => Ok(Reply::Notes(vec![Note {
+                    text: "追加".into(),
+                    selector: Some("#add".into()),
+                    rect: None,
+                }])),
+                Request::Screenshot { .. } => Ok(Reply::Shot(Shot {
+                    path: shot.clone(),
+                    width: 200,
+                    height: 200,
+                })),
+                Request::Status => Ok(Reply::Session(Box::new(view(Load::Loaded)))),
+                Request::Evaluate { .. } => Ok(Reply::Value(json!(100.0))),
+                Request::Inspect { .. } => inspected(),
+                other => panic!("{other:?}"),
+            })
+        })
+    }
+
+    fn is_boxed(preview: &Preview) -> bool {
+        let line = ["screenshot", "--annotated"].as_slice();
+        let (result, _) = preview.succeeds(line);
+        let png = std::fs::read(result["annotated_path"].as_str().unwrap()).unwrap();
+        let image = frame::decode(ImageFormat::Png, &png).unwrap();
+        image.pixels[..200 * 200 * 4]
+            .iter()
+            .any(|&value| value != 255)
+    }
+
+    #[test]
+    fn a_note_whose_element_is_gone_keeps_its_text_in_the_picture() {
+        let gone = shows_a_noted_page(|| Err(Error::new(ErrorCode::NotFound, "ありません")));
+        assert!(!is_boxed(&gone));
+    }
+
+    #[test]
+    fn an_element_is_boxed_only_when_it_stood_still_while_the_picture_was_taken() {
+        let mut element = element();
+        element.rect.x = 10.0;
+        element.rect.y = 10.0;
+        let still = element.clone();
+        assert!(is_boxed(&shows_a_noted_page(move || {
+            Ok(Reply::Element(Box::new(still.clone())))
+        })));
+        assert!(!is_boxed(&shows_a_noted_page(move || {
+            element.rect.x += 20.0;
+            Ok(Reply::Element(Box::new(element.clone())))
+        })));
+    }
 }

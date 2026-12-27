@@ -110,6 +110,7 @@ pub fn session_view() -> SessionView {
         live: 1,
         target: 1,
         file_chooser: None,
+        recording: None,
     }
 }
 

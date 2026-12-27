@@ -3257,6 +3257,7 @@ mod tests {
             live: 1,
             target: 1,
             file_chooser: None,
+            recording: None,
         }
     }
 

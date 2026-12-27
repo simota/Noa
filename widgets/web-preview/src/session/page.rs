@@ -10,16 +10,14 @@ use serde_json::{Value, json};
 use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
-    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, OpenInput, Point,
+    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput, Point,
     SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
 };
 use super::{Answer, Origin};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
-use crate::model::{
-    ElementInfo, FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport,
-};
+use crate::model::{FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
@@ -106,6 +104,9 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Network { .. }
         | Request::Inspect { .. }
         | Request::Screenshot { full_page: false }
+        | Request::Notes
+        | Request::NotesClear
+        | Request::RecordStop { .. }
         | Request::Unfreeze
         | Request::DismissChooser { .. }
         | Request::FeedbackList
@@ -124,6 +125,8 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Upload { .. }
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
+        | Request::NoteAdd { .. }
+        | Request::RecordStart
         | Request::Freeze => false,
         Request::At { request, .. } => is_answered_while_frozen(request),
     }
@@ -298,6 +301,7 @@ struct Freezing {
 pub(super) enum Purpose {
     Description,
     Annotation { frame: u64, comment: String },
+    Note { text: String, selector: String },
 }
 
 struct Giving {
@@ -360,7 +364,7 @@ struct Look {
 
 struct Looking {
     job: u64,
-    inquiry: Inquiry<ElementInfo>,
+    inquiry: Inquiry<Looked>,
     purpose: Purpose,
 }
 
@@ -659,6 +663,7 @@ pub(super) struct Page {
     cast: Cast,
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
+    clicked: Vec<Point>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -817,6 +822,7 @@ impl Page {
                 cast: Cast::Off,
                 newest_cast: 0,
                 awaited_picture: None,
+                clicked: Vec::new(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -1239,6 +1245,9 @@ impl Page {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
         });
+        if let (true, InputEvent::Press { x, y, count: 1, .. }) = (is_sent, event) {
+            self.clicked.push((*x, *y));
+        }
         if let Some(act) = act_that_may_open_a_file_chooser(event) {
             self.has_acted(job, act);
         }
@@ -1335,7 +1344,10 @@ impl Page {
                     Some(shown) => (Some(shown.scrolled), shown.sessions.clone()),
                     None => (None, self.running_frames()),
                 };
-                let inquiry = inspect::inquire(target, scrolled, sessions);
+                let inquiry = match purpose {
+                    Purpose::Note { .. } => inspect::inquire_with_the_scroll(target, sessions),
+                    _ => inspect::inquire(target, scrolled, sessions),
+                };
                 self.go_on_looking(
                     state,
                     Looking {
@@ -1357,7 +1369,7 @@ impl Page {
         answer: Option<Result<Value>>,
     ) {
         let job = looking.job;
-        let element = match looking.inquiry.go_on(answer) {
+        let looked = match looking.inquiry.go_on(answer) {
             Turn::Asks(Command {
                 session,
                 method,
@@ -1371,16 +1383,18 @@ impl Page {
                 };
                 return self.send_to(Some(&session), method, params, step);
             }
-            Turn::Ends(element) => element,
+            Turn::Ends(looked) => looked,
         };
-        let done = element
-            .map(Box::new)
-            .and_then(|element| match looking.purpose {
-                Purpose::Description => Ok(Reply::Element(element)),
-                Purpose::Annotation { frame, comment } => {
-                    state.annotate(frame, Mark::Element(element), comment)
-                }
-            });
+        let done = looked.and_then(|Looked { element, scroll }| match looking.purpose {
+            Purpose::Description => Ok(Reply::Element(Box::new(element))),
+            Purpose::Annotation { frame, comment } => {
+                state.annotate(frame, Mark::Element(Box::new(element)), comment)
+            }
+            Purpose::Note { text, selector } => {
+                let place = scroll.map(|scroll| (element.rect, scroll));
+                state.add_note(text, Some(selector), place)
+            }
+        });
         self.finish(job, done.map(plain));
     }
 
@@ -1715,6 +1729,10 @@ impl Page {
             self.go_on_searching(searching, Some(answer));
             self.start_waiting(state);
         }
+    }
+
+    pub(super) fn take_clicks(&mut self) -> Vec<Point> {
+        std::mem::take(&mut self.clicked)
     }
 
     fn click_at(&mut self, job: u64, (x, y): Point, button: Button, count: u32) {
@@ -2490,7 +2508,7 @@ impl Page {
         let shows_the_document = !self.arriving.contains_key(&self.main_frame);
         let is_being_frozen = self.freezing.as_ref().is_some_and(|f| f.has_begun);
         let is_live = state.frozen.is_none() && !is_being_frozen;
-        is_live && !state.watchers.is_empty() && shows_the_document
+        is_live && state.is_watched() && shows_the_document
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
@@ -3257,6 +3275,7 @@ impl Page {
     }
 
     fn show_commit(&mut self, state: &mut State, params: &Value) {
+        state.take_the_boxes_off_the_notes();
         let frame = &params["frame"];
         let url = committed_url(params);
         let unreachable = text_of(frame, "unreachableUrl");
@@ -3556,6 +3575,8 @@ fn show_frame(state: &mut State, params: &Value) {
         && let Ok(bytes) = STANDARD.decode(text_of(params, "data"))
         && bytes.len() <= MAX_BLOB
     {
+        let scrolled = |name: &str| metadata[name].as_f64().unwrap_or(0.0);
+        state.scroll = (scrolled("scrollOffsetX"), scrolled("scrollOffsetY"));
         state.show_frame(
             ImageFormat::Jpeg,
             width / scale,

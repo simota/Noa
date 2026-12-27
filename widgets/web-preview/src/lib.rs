@@ -1,12 +1,16 @@
 pub mod browser;
+pub mod caption;
 pub mod cli;
 pub mod client;
 pub mod error;
 pub mod feedback;
 pub mod frame;
+pub mod jpeg;
 pub mod limits;
 pub mod link;
 pub mod model;
+pub mod movie;
+pub mod narration;
 pub mod outbox;
 pub mod paths;
 pub mod policy;

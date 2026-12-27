@@ -21,6 +21,7 @@ use web_preview::model::{
     Annotation, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView, Target,
     Viewport,
 };
+use web_preview::movie::Movie;
 use web_preview::paths;
 use web_preview::wire::{
     Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, UploadTo,
@@ -136,6 +137,19 @@ const SCENARIOS: &[Scenario] = &[
     (
         "a screenshot outlives a change of the page",
         screenshots_of_a_moving_page,
+    ),
+    (
+        "a recording has a plain and an annotated video",
+        records_with_notes,
+    ),
+    (
+        "a screenshot has a plain and an annotated picture",
+        annotated_screenshot,
+    ),
+    ("before and after stand side by side", compares),
+    (
+        "a box stands only where its element was measured",
+        boxes_and_scrolls,
     ),
     ("live frames follow the viewport", live_frames),
     ("elements are picked where the picture shows them", picks),
@@ -479,6 +493,11 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
                };\
                requestAnimationFrame(next);\
              }</script>",
+        ),
+        "/tall" => named(
+            "Tall",
+            "<div id=mark style='margin-top: 200px; width: 80px; height: 40px;\
+             background: rgb(200, 30, 30)'></div><div style='height: 3000px'></div>",
         ),
         "/old" => named(
             "Old",
@@ -2035,6 +2054,149 @@ fn screenshots_of_a_moving_page(world: &World) {
             assert!(started.elapsed() < Duration::from_secs(5));
         }
     }
+}
+
+fn path_in<'a>(value: &'a Value, name: &str) -> &'a Path {
+    Path::new(value[name].as_str().unwrap())
+}
+
+fn is_h264(path: &Path) -> bool {
+    let bytes = fs::read(path).unwrap();
+    bytes.windows(4).any(|kind| kind == b"avc1")
+}
+
+fn seconds_of_mp4(path: &Path) -> f64 {
+    let bytes = fs::read(path).unwrap();
+    let at = bytes.windows(4).position(|kind| kind == b"mvhd").unwrap() + 4;
+    let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!(bytes[at], 0, "the version of the header");
+    f64::from(number(at + 16)) / f64::from(number(at + 12))
+}
+
+fn record_the_animation(session: &Session) -> Value {
+    session.ask(&["record", "start"]);
+    assert_eq!(session.status()["result"]["recording"], "running");
+    session.ask(&["note", "clear"]);
+    session.ask(&["note", "add", "箱が右へ動く", "--selector", "#box"]);
+    session.ask(&["click", "--at", "200,300"]);
+    session.evaluate("start()");
+    until(LONG, "the end of the animation", || {
+        (session.evaluate("window.isOver === true") == true).then_some(())
+    });
+    thread::sleep(Duration::from_millis(1_000));
+    session.ask(&["note", "clear"]);
+    session.ask(&["record", "stop", "--annotated", "--stills", "3"])["result"].clone()
+}
+
+fn records_with_notes(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/animation"));
+    let result = record_the_animation(session);
+    assert_eq!(
+        (&result["width"], &result["height"]),
+        (&json!(390), &json!(844))
+    );
+    assert_eq!(result["ended"], "stopped");
+    assert!(is_h264(path_in(&result, "path")));
+    assert!(is_h264(path_in(&result, "annotated_path")));
+    let seconds = result["duration_ms"].as_f64().unwrap() / 1_000.0;
+    for video in ["path", "annotated_path"] {
+        let written = seconds_of_mp4(path_in(&result, video));
+        assert!((written - seconds).abs() < 0.1, "{written} of {seconds}");
+    }
+
+    let plain = Movie::open(path_in(&result, "mov_path")).unwrap();
+    let annotated = Movie::open(path_in(&result, "annotated_mov_path")).unwrap();
+    assert!(plain.frames() >= 5, "{}", plain.frames());
+    assert_eq!(plain.end_ms(), annotated.end_ms());
+    assert_eq!(annotated.size().0, 390);
+    assert!(annotated.size().1 > 844);
+    let last = |movie: &Movie| {
+        let (_, jpeg) = movie.frame(movie.frames() - 1).unwrap();
+        decode(ImageFormat::Jpeg, &jpeg).unwrap()
+    };
+    assert!(is_like(colour_at(&last(&plain), 200.0, 400.0), GREEN));
+    assert!(is_like(colour_at(&last(&annotated), 200.0, 400.0), GREEN));
+    let first = plain.frame(0).unwrap().1;
+    let first = decode(ImageFormat::Jpeg, &first).unwrap();
+    assert!(is_like(colour_at(&first, 200.0, 400.0), WHITE));
+    assert_eq!(session.status()["result"]["recording"], Value::Null);
+    session.ask(&["note", "clear"]);
+}
+
+fn annotated_screenshot(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.ask(&["note", "add", "保存ボタン", "--selector", "#save"]);
+    let result = session.ask(&["screenshot", "--annotated"])["result"].clone();
+    let plain = picture_in(path_in(&result, "path"));
+    let annotated = picture_in(path_in(&result, "annotated_path"));
+    assert_eq!((plain.width, plain.height), (780, 1688));
+    assert_eq!(annotated.width, 780);
+    assert!(annotated.height > 1688);
+    let on_the_edge = (2.0 * 100.0, 2.0 * 99.0);
+    let changed = |picture: &Rgba| colour_at(picture, on_the_edge.0, on_the_edge.1);
+    assert_ne!(changed(&plain), changed(&annotated));
+    session.ask(&["note", "clear"]);
+    let refused = session.run(&["screenshot", "--annotated"]);
+    assert_eq!(error_code(&refused), "not_found");
+}
+
+fn boxes_and_scrolls(world: &World) {
+    let session = &world.shared;
+    for viewport in ["mobile", "801x600"] {
+        session.open_at(&world.site.url("/tall"), viewport);
+        session.evaluate("scrollTo(0, 40)");
+        session.ask(&["note", "clear"]);
+        session.ask(&["note", "add", "目印", "--selector", "#mark"]);
+        session.ask(&["record", "start"]);
+        thread::sleep(Duration::from_millis(300));
+        session.evaluate("scrollTo(0, 90)");
+        thread::sleep(Duration::from_millis(300));
+        session.evaluate("scrollTo(0, 40)");
+        thread::sleep(Duration::from_millis(300));
+        let out = session.repo.join(format!("{viewport}.mov"));
+        let line = [
+            "record",
+            "stop",
+            "--annotated",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        let result = session.ask(&line)["result"].clone();
+        let story = path_in(&result, "mov_path").with_file_name("annotations.json");
+        let story: Value = serde_json::from_slice(&fs::read(story).unwrap()).unwrap();
+        let boxed: Vec<bool> = story["scenes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|scene| !scene["notes"][0]["rect"].is_null())
+            .collect();
+        assert_eq!(boxed, [true, false, true], "{viewport}: {story}");
+    }
+    session.ask(&["note", "clear"]);
+}
+
+fn compares(world: &World) {
+    let session = &world.shared;
+    let mut movies = Vec::new();
+    for _ in ["before", "after"] {
+        session.open(&world.site.url("/animation"));
+        let result = record_the_animation(session);
+        movies.push(result["mov_path"].as_str().unwrap().to_owned());
+    }
+    session.ask(&["note", "clear"]);
+    let out = session.repo.join("both.mp4");
+    let arguments = [
+        "compare",
+        &movies[0],
+        &movies[1],
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let result = session.ask(&arguments)["result"].clone();
+    assert!(is_h264(&out));
+    assert_eq!(result["width"], 390 + 16 + 390);
 }
 
 fn live_frames(world: &World) {

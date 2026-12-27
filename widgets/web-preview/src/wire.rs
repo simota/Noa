@@ -8,7 +8,7 @@ use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
     Annotation, ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, FrameMeta,
-    NetworkEntry, NetworkFilter, PromptDraft, SessionView, Target, Viewport,
+    NetworkEntry, NetworkFilter, Note, PromptDraft, Recording, SessionView, Target, Viewport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +154,17 @@ pub enum Request {
     Screenshot {
         full_page: bool,
     },
+    Notes,
+    NoteAdd {
+        text: String,
+        selector: Option<String>,
+    },
+    NotesClear,
+    RecordStart,
+    RecordStop {
+        stills: u32,
+        annotated: bool,
+    },
     Freeze,
     Unfreeze,
     FeedbackList,
@@ -223,6 +234,8 @@ pub enum Reply {
     Value(serde_json::Value),
     Copied(String),
     Shot(Shot),
+    Notes(Vec<Note>),
+    Recording(Recording),
     Feedback(Feedback),
     Annotation(Box<Annotation>),
     Prompt(PromptDraft),

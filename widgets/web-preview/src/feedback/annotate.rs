@@ -19,6 +19,8 @@ const EDGE_PIXELS: (f64, f64) = (2.0, 8.0);
 const DOT_CSS: f64 = 2.5;
 const DOT_PIXELS: (f64, f64) = (3.0, 10.0);
 
+pub const CLICK_RADIUS_CSS: f64 = 16.0;
+
 const DIGIT_WIDTH: u32 = 3;
 const DIGIT_HEIGHT: u32 = 5;
 const DIGITS: [[u8; DIGIT_HEIGHT as usize]; 10] = [
@@ -100,6 +102,30 @@ pub fn draw(image: &mut Rgba, css_width: f64, overlay: &Overlay<'_>) {
         let area = free_place(image, outlined, badge_size(number, dot), &badges);
         badge(image, area, number, dot);
         badges.push(area);
+    }
+}
+
+pub fn draw_click(image: &mut Rgba, css_width: f64, (x, y): (f64, f64)) {
+    let scale = f64::from(image.width) / css_width;
+    let edge = (EDGE_CSS * scale)
+        .round()
+        .clamp(EDGE_PIXELS.0, EDGE_PIXELS.1);
+    let (x, y, radius) = (x * scale, y * scale, CLICK_RADIUS_CSS * scale);
+    let reach = radius + 2.0 * edge;
+    let within = |from: f64, most: u32| from.clamp(0.0, f64::from(most)) as u32;
+    for row in within(y - reach, image.height)..within(y + reach + 1.0, image.height) {
+        for column in within(x - reach, image.width)..within(x + reach + 1.0, image.width) {
+            let away = (f64::from(column) - x).hypot(f64::from(row) - y);
+            let from_the_ring = (away - radius).abs();
+            let color = if from_the_ring <= edge / 2.0 || away <= edge {
+                NOTED
+            } else if from_the_ring <= 1.5 * edge {
+                LIGHT
+            } else {
+                continue;
+            };
+            fill(image, Area::sized(column, row, 1, 1), color);
+        }
     }
 }
 

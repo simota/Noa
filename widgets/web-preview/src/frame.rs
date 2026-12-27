@@ -44,6 +44,15 @@ pub fn decode(format: ImageFormat, bytes: &[u8]) -> Result<Rgba> {
     }
 }
 
+pub fn jpeg_size(bytes: &[u8]) -> Result<(u16, u16)> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
+    decoder.decode_headers().map_err(unreadable)?;
+    decoder
+        .info()
+        .map(|info| (info.width, info.height))
+        .ok_or_else(|| unreadable("JPEG の見出しがありません"))
+}
+
 fn decode_jpeg(bytes: &[u8]) -> Result<Rgba> {
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)

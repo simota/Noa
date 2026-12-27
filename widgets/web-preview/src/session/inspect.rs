@@ -15,6 +15,7 @@ use crate::model::{CssRect, ElementInfo, STYLE_PROPERTIES, Target};
 use crate::redact;
 
 const TIME_FOR_ONE_LOOK: Duration = Duration::from_millis(1_900);
+const LOOKS_AT_A_MOVING_PAGE: usize = 5;
 const WORLD: &str = "noa-web-preview";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_STYLE_CHARS: usize = 512;
@@ -516,6 +517,11 @@ pub(super) struct Taken {
 }
 
 impl Look {
+    async fn scroll(&self) -> Result<Scrolled> {
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        Ok(Scrolled::in_metrics(&metrics))
+    }
+
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1021,12 +1027,47 @@ pub(super) fn place_to_click(node: i64) -> Inquiry<Option<Point>> {
     Inquiry::new(|look| async move { look.place_to_click(node).await })
 }
 
+pub(super) struct Looked {
+    pub element: ElementInfo,
+    pub scroll: Option<(f64, f64)>,
+}
+
+pub(super) fn inquire_with_the_scroll(
+    target: Target,
+    sessions: SessionsOfFrames,
+) -> Inquiry<Looked> {
+    Inquiry::new(|look| async move {
+        let mut before = look.scroll().await?;
+        for _ in 0..LOOKS_AT_A_MOVING_PAGE {
+            let element =
+                describe_element(look.clone(), target.clone(), None, sessions.clone()).await?;
+            let after = look.scroll().await?;
+            if after == before {
+                let scroll = Some((after.x, after.y));
+                return Ok(Looked { element, scroll });
+            }
+            before = after;
+        }
+        let element = describe_element(look, target, None, sessions).await?;
+        Ok(Looked {
+            element,
+            scroll: None,
+        })
+    })
+}
+
 pub(super) fn inquire(
     target: Target,
     scrolled: Option<Scrolled>,
     sessions: SessionsOfFrames,
-) -> Inquiry<ElementInfo> {
-    Inquiry::new(|look| describe_element(look, target, scrolled, sessions))
+) -> Inquiry<Looked> {
+    Inquiry::new(|look| async move {
+        let element = describe_element(look, target, scrolled, sessions).await?;
+        Ok(Looked {
+            element,
+            scroll: None,
+        })
+    })
 }
 
 pub(super) struct Landing {
@@ -1131,7 +1172,9 @@ pub(super) fn hold_and_take_a_picture(held: Held, children: Vec<String>) -> Inqu
 }
 
 pub fn inspect(cdp: &mut dyn Cdp, session: &str, target: &Target) -> Result<ElementInfo> {
-    inquire(target.clone(), None, SessionsOfFrames::new()).end_at_once(cdp, session)
+    inquire(target.clone(), None, SessionsOfFrames::new())
+        .end_at_once(cdp, session)
+        .map(|looked| looked.element)
 }
 
 async fn describe_element(
@@ -1366,6 +1409,7 @@ pub(super) mod tests {
         let sessions = sessions.map(|&(frame, session)| (frame.to_owned(), session.to_owned()));
         inquire(Target::Point { x, y }, None, sessions.collect())
             .end_at_once(&mut cdp.clone(), "page")
+            .map(|looked| looked.element)
     }
 
     fn hits(cdp: &FakeCdp) -> Vec<(String, Value)> {
@@ -1524,6 +1568,7 @@ pub(super) mod tests {
         let sessions = [("frame-1".to_owned(), "inner".to_owned())];
         let element = inquire(Target::Selector("#f".into()), None, sessions.into())
             .end_at_once(&mut cdp.clone(), "page")
+            .map(|looked| looked.element)
             .unwrap();
         assert_eq!(element.selector, "#f");
     }

@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{self, ExitCode, Stdio};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,23 +16,29 @@ use serde_json::{Value, json};
 use crate::browser::chrome::ChromeLauncher;
 use crate::client::Client;
 use crate::error::{Error, ErrorCode, Result};
-use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, PROTOCOL_VERSION};
+use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
-    ConsoleEntry, ConsoleFilter, ElementInfo, Feedback, Level, Load, Mark, NetworkEntry,
-    NetworkFilter, Phase, SessionView, Target, Viewport,
+    ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, ImageFormat, Level, Load, Mark,
+    NetworkEntry, NetworkFilter, Note, Phase, SessionView, Story, Target, Viewport,
 };
-use crate::paths;
+use crate::narration::{self, Narration};
 use crate::service::Claim;
 use crate::session::host::Host;
 use crate::session::{Config, Origin, Session};
 use crate::wire::{Button, Reply, Request, Shot, UploadTo};
+use crate::{frame, jpeg, paths};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
 
 Usage:
   web-preview-control open URL [--viewport mobile|tablet|desktop|WxH] [--timeout-secs N]
   web-preview-control status
-  web-preview-control screenshot [--full-page] [--out FILE.png]
+  web-preview-control screenshot [--full-page | --annotated] [--out FILE.png]
+  web-preview-control record start
+  web-preview-control record stop [--annotated] [--out FILE.mp4|FILE.mov] [--stills N]
+  web-preview-control note add TEXT [--selector S]
+  web-preview-control note (list | clear)
+  web-preview-control compare BEFORE AFTER --out FILE.png|FILE.mp4|FILE.mov
   web-preview-control console [--level debug|info|warning|error] [--text T] [--after SEQ] [--limit N]
   web-preview-control network [--failed] [--text T] [--after SEQ] [--limit N]
   web-preview-control inspect (--selector S | --at X,Y)
@@ -54,7 +60,30 @@ without a session. Every other command but serve needs a session. A session
 without a window ends 15 minutes after the last command.
 
 screenshot prints the absolute path of a PNG; --out copies it to a file that
-must not exist yet. console and network list what follows --after; pass
+must not exist yet. record start answers once the first picture is taken, and
+record stop prints the absolute path of an H.264 .mp4, or of the Motion JPEG
+.mov it is made from when --out ends in .mov. --stills adds up to 20 JPEG
+pictures spread over the recording. The video has the CSS pixels of the
+viewport, no sound and no pointer. It ends by itself after 10 minutes, at 512
+MiB, or when the viewport changes; \"ended\" says which, and record stop still
+gives what was taken. The last 10 recordings are kept.
+
+note add puts a numbered explanation of up to 200 characters on what is shown,
+with a box around the element --selector names; note clear takes all away.
+Notes change nothing on the page. --annotated makes a second picture or video of
+the same take, \"annotated_path\", with the boxes, and with the texts below the
+page. A video follows the notes as they are added and cleared, and marks each
+click. In a video a box is there only while the page is scrolled as it was when
+the note was added; in a screenshot it is measured again, and
+\"notes_without_box\" numbers the notes whose element is gone or moved meanwhile.
+Another document takes all boxes away. The texts stay. With --out
+the second file is FILE-annotated.
+
+compare puts two pictures (.png) or two recordings (the .mov files that record
+stop gives as \"mov_path\" and \"annotated_mov_path\") side by side as Before and
+After. It needs no session.
+
+console and network list what follows --after; pass
 \"last_seq\" of the last call, which stays before a request that has not
 finished, so that it is listed again. --at takes CSS pixels of the viewport. click takes
 --count 1 to 3. type puts TEXT into the focused element, or into the one
@@ -110,7 +139,24 @@ enum Command {
     Status,
     Screenshot {
         full_page: bool,
+        annotated: bool,
         out: Option<PathBuf>,
+    },
+    RecordStart,
+    RecordStop {
+        annotated: bool,
+        out: Option<PathBuf>,
+        stills: u32,
+    },
+    Notes,
+    NoteAdd {
+        text: Text,
+        selector: Option<String>,
+    },
+    NotesClear,
+    Compare {
+        sides: [PathBuf; 2],
+        out: PathBuf,
     },
     Console(ConsoleFilter),
     Network(NetworkFilter),
@@ -137,6 +183,26 @@ enum Command {
     Serve {
         browser: Option<PathBuf>,
     },
+}
+
+fn is_png(file: &Path) -> bool {
+    file.extension().is_some_and(|kind| kind == "png")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Video {
+    Mp4,
+    Mov,
+}
+
+impl Video {
+    fn of(out: &Path) -> Option<Video> {
+        match out.extension()?.to_str()? {
+            "mp4" => Some(Video::Mp4),
+            "mov" => Some(Video::Mov),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -167,7 +233,10 @@ const REPO: &str = "--repo";
 const COMMANDS: &[Accepted] = &[
     accepts("open", &["--viewport", "--timeout-secs"], &[]),
     accepts("status", &[], &[]),
-    accepts("screenshot", &["--out"], &["--full-page"]),
+    accepts("screenshot", &["--out"], &["--full-page", "--annotated"]),
+    accepts("record", &["--out", "--stills"], &["--annotated"]),
+    accepts("note", &["--selector"], &[]),
+    accepts("compare", &["--out"], &[]),
     accepts("console", &["--level", "--text", "--after", "--limit"], &[]),
     accepts("network", &["--text", "--after", "--limit"], &["--failed"]),
     accepts("inspect", &["--selector", "--at"], &[]),
@@ -345,15 +414,82 @@ impl Given {
                 },
             },
             "status" => Command::Status,
+            "screenshot" if self.flag("--full-page") && self.flag("--annotated") => {
+                return Err("--full-page と --annotated は同時に指定できません".into());
+            }
             "screenshot" => Command::Screenshot {
+                annotated: self.flag("--annotated"),
                 full_page: self.flag("--full-page"),
                 out: match self.path("--out") {
-                    Some(out) if out.extension().is_none_or(|kind| kind != "png") => {
+                    Some(out) if !is_png(&out) => {
                         return Err("--out には .png で終わるファイル名が必要です".into());
                     }
                     out => out,
                 },
             },
+            "record" => match self.plain_operand("start か stop")?.as_str() {
+                "start"
+                    if !self.flags.is_empty() || self.values.keys().any(|name| *name != REPO) =>
+                {
+                    return Err(
+                        "--annotated、--out、--stills は record stop で指定してください".into(),
+                    );
+                }
+                "start" => Command::RecordStart,
+                "stop" => Command::RecordStop {
+                    annotated: self.flag("--annotated"),
+                    out: match self.path("--out") {
+                        Some(out) if Video::of(&out).is_none() => {
+                            return Err(
+                                "--out には .mp4 か .mov で終わるファイル名が必要です".into()
+                            );
+                        }
+                        out => out,
+                    },
+                    stills: match self.number("--stills", false)? {
+                        Some(stills) if stills > MAX_STILLS => {
+                            return Err(format!("--stills は {MAX_STILLS} までです"));
+                        }
+                        stills => stills.unwrap_or(0),
+                    },
+                },
+                other => return Err(format!("record {other} はありません")),
+            },
+            "note" => match self.plain_operand("add、list、clear のどれか")?.as_str() {
+                "add" => Command::NoteAdd {
+                    text: self.operand("TEXT")?,
+                    selector: self.values.remove("--selector"),
+                },
+                _ if self.values.contains_key("--selector") => {
+                    return Err("--selector は note add で指定してください".into());
+                }
+                "list" => Command::Notes,
+                "clear" => Command::NotesClear,
+                other => return Err(format!("note {other} はありません")),
+            },
+            "compare" => {
+                let sides = [
+                    self.plain_operand("BEFORE")?.into(),
+                    self.plain_operand("AFTER")?.into(),
+                ];
+                let out = self.path("--out").ok_or("--out が必要です")?;
+                let fits = match Video::of(&out) {
+                    Some(_) => |side: &PathBuf| Video::of(side) == Some(Video::Mov),
+                    None if !is_png(&out) => {
+                        return Err(
+                            "--out には .png、.mp4、.mov で終わるファイル名が必要です".into()
+                        );
+                    }
+                    None => |side: &PathBuf| is_png(side),
+                };
+                if !sides.iter().all(fits) {
+                    return Err(
+                        "画像は .png どうし、動画は record stop の mov_path どうしを指定してください"
+                            .into(),
+                    );
+                }
+                Command::Compare { sides, out }
+            }
             "console" => Command::Console(ConsoleFilter {
                 after: self.number("--after", true)?,
                 min_level: self.choice::<Level>("--level", "debug、info、warning、error")?,
@@ -499,6 +635,7 @@ fn session_output(view: &SessionView) -> Output {
             "file_chooser": view.file_chooser.map(|chooser| json!({
                 "multiple": chooser.multiple,
             })),
+            "recording": view.recording,
         }),
         page: json!({
             "url": view.url,
@@ -712,7 +849,7 @@ fn open(
 fn not_written(out: &Path, reason: impl std::fmt::Display) -> Error {
     Error::new(
         ErrorCode::Storage,
-        format!("画像を保存できません: {}: {reason}", out.display()),
+        format!("ファイルを保存できません: {}: {reason}", out.display()),
     )
 }
 
@@ -725,36 +862,244 @@ fn absolute(file: &Path) -> Result<PathBuf> {
     })
 }
 
-fn copy_to_a_new_file(from: &Path, out: &Path) -> Result<()> {
-    let failed = |error: io::Error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            not_written(out, "すでにあります。上書きしません")
-        } else {
-            not_written(out, error)
-        }
-    };
-    let png = fs::read(from).map_err(failed)?;
-    let mut file = OpenOptions::new()
+fn create_new(out: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)
-        .map_err(failed)?;
-    file.write_all(&png).map_err(|error| {
+}
+
+fn not_created(out: &Path, error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        not_written(out, "すでにあります。上書きしません")
+    } else {
+        not_written(out, error)
+    }
+}
+
+fn copy_to_a_new_file(from: &Path, out: &Path) -> Result<()> {
+    let mut source = fs::File::open(from).map_err(|error| not_written(out, error))?;
+    let mut file = create_new(out).map_err(|error| not_created(out, error))?;
+    io::copy(&mut source, &mut file).map(drop).map_err(|error| {
         let _ = fs::remove_file(out);
-        failed(error)
+        not_written(out, error)
     })
 }
 
-fn screenshot(identity: &Path, full_page: bool, out: Option<PathBuf>) -> Result<Output> {
+fn a_new_file(out: Option<PathBuf>) -> Result<Option<PathBuf>> {
     let out = out
         .map(|out| std::path::absolute(&out).map_err(|error| not_written(&out, error)))
         .transpose()?;
-    if let Some(out) = &out
-        && fs::symlink_metadata(out).is_ok()
-    {
-        return Err(not_written(out, "すでにあります。上書きしません"));
+    if let Some(out) = &out {
+        create_new(out)
+            .and_then(|_| fs::remove_file(out))
+            .map_err(|error| not_created(out, error))?;
     }
+    Ok(out)
+}
+
+fn as_mp4(mov: &Path) -> Result<PathBuf> {
+    let mp4 = mov.with_extension("mp4");
+    let failed = |reason: String| {
+        Error::new(
+            ErrorCode::Unavailable,
+            format!(
+                "MP4 に変換できません: {}。変換前の録画は {} にあります",
+                reason.trim(),
+                mov.display()
+            ),
+        )
+    };
+    let converted = process::Command::new("/usr/bin/avconvert")
+        .args(["--preset", "PresetHighestQuality", "--source"])
+        .arg(mov)
+        .arg("--output")
+        .arg(&mp4)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| failed(error.to_string()))?;
+    if !converted.status.success() {
+        return Err(failed(String::from_utf8_lossy(&converted.stderr).into()));
+    }
+    Ok(mp4)
+}
+
+fn annotated_beside(file: &Path) -> PathBuf {
+    let mut name = file.file_stem().unwrap_or_default().to_owned();
+    name.push("-annotated.");
+    name.push(file.extension().unwrap_or_default());
+    file.with_file_name(name)
+}
+
+fn delivered(made: PathBuf, out: Option<&Path>) -> Result<PathBuf> {
+    match out {
+        Some(out) => {
+            copy_to_a_new_file(&made, out)?;
+            Ok(out.to_owned())
+        }
+        None => Ok(made),
+    }
+}
+
+fn new_files(out: Option<PathBuf>, annotated: bool) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let out = a_new_file(out)?;
+    let beside = out.as_deref().filter(|_| annotated).map(annotated_beside);
+    Ok((out, a_new_file(beside)?))
+}
+
+fn side_in_mp4(pixels: u32) -> u32 {
+    pixels & !1
+}
+
+fn delivered_video(mov: &Path, out: Option<&Path>) -> Result<PathBuf> {
+    let made = match out.and_then(Video::of) {
+        Some(Video::Mov) => mov.to_owned(),
+        Some(Video::Mp4) | None => as_mp4(mov)?,
+    };
+    delivered(made, out)
+}
+
+fn stop_recording(
+    identity: &Path,
+    annotated: bool,
+    out: Option<PathBuf>,
+    stills: u32,
+) -> Result<Output> {
+    let (out, annotated_out) = new_files(out, annotated)?;
+    let Reply::Recording(recording) = ask(identity, &Request::RecordStop { stills, annotated })?
+    else {
+        return Err(unexpected());
+    };
+    let is_mov = out.as_deref().and_then(Video::of) == Some(Video::Mov);
+    let side = |pixels: u32| if is_mov { pixels } else { side_in_mp4(pixels) };
+    let mut result = json!({
+        "path": delivered_video(&recording.path, out.as_deref())?,
+        "mov_path": recording.path,
+        "width": side(recording.width),
+        "height": side(recording.height),
+        "duration_ms": recording.duration_ms,
+        "frames": recording.frames,
+        "ended": recording.ended,
+        "stills": recording.stills,
+    });
+    if annotated {
+        let unreadable = |reason: String| not_written(&recording.story, reason);
+        let told = fs::read(&recording.story).map_err(|error| unreadable(error.to_string()))?;
+        let story: Story =
+            serde_json::from_slice(&told).map_err(|error| unreadable(error.to_string()))?;
+        let narration = Narration::new(&story, recording.width)?;
+        let mov = annotated_beside(&recording.path);
+        narration.write_movie(&recording.path, &mov)?;
+        result["annotated_path"] = json!(delivered_video(&mov, annotated_out.as_deref())?);
+        result["annotated_mov_path"] = json!(mov);
+        for (still, shown) in recording.stills.iter().zip(
+            result["stills"]
+                .as_array_mut()
+                .expect("stills are written as a list"),
+        ) {
+            let jpeg = fs::read(&still.path).map_err(|error| not_written(&still.path, error))?;
+            let path = annotated_beside(&still.path);
+            let picture = narration.at(still.at_ms, &jpeg)?;
+            paths::write_private(&path, &jpeg::encode(&picture))?;
+            shown["annotated_path"] = json!(path);
+        }
+    }
+    Ok(Output {
+        result,
+        page: Value::Null,
+    })
+}
+
+fn notes(identity: &Path, request: &Request) -> Result<Vec<Note>> {
+    match ask(identity, request)? {
+        Reply::Notes(notes) => Ok(notes),
+        _ => Err(unexpected()),
+    }
+}
+
+fn notes_output(notes: &[Note]) -> Output {
+    let numbered = (1..).zip(notes).map(|(number, note)| {
+        json!({
+            "number": number,
+            "text": note.text,
+            "selector": note.selector,
+        })
+    });
+    Output {
+        result: json!({ "notes": numbered.collect::<Vec<_>>() }),
+        page: Value::Null,
+    }
+}
+
+fn width_in_css(identity: &Path) -> Result<f64> {
+    let view = session_before(identity, Instant::now() + REQUEST_LIMIT)?;
+    if let Some(frozen) = view.frozen {
+        return Ok(frozen.css_width);
+    }
+    let expression = "visualViewport.width".to_owned();
+    match ask(identity, &Request::Evaluate { expression })? {
+        Reply::Value(width) => width.as_f64().filter(|width| *width >= 1.0).ok_or_else(|| {
+            Error::new(
+                ErrorCode::EvaluationFailed,
+                "ページの幅が分からないため、注釈を付けられません",
+            )
+        }),
+        _ => Err(unexpected()),
+    }
+}
+
+fn places(identity: &Path, notes: &[Note]) -> Result<Vec<Option<CssRect>>> {
+    let place = |note: &Note| {
+        let Some(selector) = &note.selector else {
+            return Ok(None);
+        };
+        let target = Target::Selector(selector.clone());
+        match ask(identity, &Request::Inspect { target }) {
+            Ok(Reply::Element(element)) => Ok(Some(element.rect)),
+            Ok(_) => Err(unexpected()),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    notes.iter().map(place).collect()
+}
+
+fn box_what_stood_still(notes: &mut [Note], before: &[Option<CssRect>], after: &[Option<CssRect>]) {
+    for (note, (before, after)) in notes.iter_mut().zip(before.iter().zip(after)) {
+        note.rect = before.filter(|_| before == after);
+    }
+}
+
+fn annotated_picture(identity: &Path, shot: &Path, notes: &[Note]) -> Result<PathBuf> {
+    let png = fs::read(shot).map_err(|error| not_written(shot, error))?;
+    let image = frame::decode(ImageFormat::Png, &png)?;
+    let css_width = width_in_css(identity)?;
+    let image = narration::picture(image, css_width, Viewport::SCALE as f32, notes)?;
+    let path = annotated_beside(shot);
+    paths::write_private(&path, &frame::encode_png(&image)?)?;
+    Ok(path)
+}
+
+fn screenshot(
+    identity: &Path,
+    full_page: bool,
+    annotated: bool,
+    out: Option<PathBuf>,
+) -> Result<Output> {
+    let (out, annotated_out) = new_files(out, annotated)?;
+    let mut notes = if annotated {
+        notes(identity, &Request::Notes)?
+    } else {
+        Vec::new()
+    };
+    if annotated && notes.is_empty() {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "説明がありません。note add で付けてから撮影してください",
+        ));
+    }
+    let before = places(identity, &notes)?;
     let Reply::Shot(Shot {
         path,
         width,
@@ -763,15 +1108,52 @@ fn screenshot(identity: &Path, full_page: bool, out: Option<PathBuf>) -> Result<
     else {
         return Err(unexpected());
     };
-    let path = match out {
-        Some(out) => {
-            copy_to_a_new_file(&path, &out)?;
-            out
-        }
-        None => path,
-    };
+    let mut result = json!({ "width": width, "height": height });
+    if annotated {
+        let after = places(identity, &notes)?;
+        box_what_stood_still(&mut notes, &before, &after);
+        let without_a_box = (1..).zip(&notes).filter(|(_, note)| note.rect.is_none());
+        let numbers: Vec<u32> = without_a_box.map(|(number, _)| number).collect();
+        result["notes_without_box"] = json!(numbers);
+        let made = annotated_picture(identity, &path, &notes)?;
+        result["annotated_path"] = json!(delivered(made, annotated_out.as_deref())?);
+    }
+    result["path"] = json!(delivered(path, out.as_deref())?);
     Ok(Output {
-        result: json!({ "path": path, "width": width, "height": height }),
+        result,
+        page: Value::Null,
+    })
+}
+
+fn compare(identity: &Path, sides: &[PathBuf; 2], out: PathBuf) -> Result<Output> {
+    let sides = [sides[0].as_path(), sides[1].as_path()];
+    let out = std::path::absolute(&out).map_err(|error| not_written(&out, error))?;
+    a_new_file(Some(out.clone()))?;
+    let drafts = paths::state_dir(identity)?.join(format!("comparison-{}", process::id()));
+    paths::private_dir(&drafts)?;
+    let made = if is_png(&out) {
+        let draft = drafts.join("both.png");
+        narration::compare_pictures(sides).and_then(|both| {
+            paths::write_private(&draft, &frame::encode_png(&both)?)?;
+            delivered(draft, Some(&out))?;
+            Ok(json!({ "path": out, "width": both.width, "height": both.height }))
+        })
+    } else {
+        let draft = drafts.join("both.mov");
+        narration::compare_movies(sides, &draft).and_then(|(width, height, duration_ms)| {
+            delivered_video(&draft, Some(&out))?;
+            let is_mov = Video::of(&out) == Some(Video::Mov);
+            let side = |pixels: u32| if is_mov { pixels } else { side_in_mp4(pixels) };
+            Ok(json!({
+                "path": out, "width": side(width), "height": side(height), "duration_ms": duration_ms,
+            }))
+        })
+    };
+    let tidied = fs::remove_dir_all(&drafts).map_err(|error| not_written(&drafts, error));
+    let result = made?;
+    tidied?;
+    Ok(Output {
+        result,
         page: Value::Null,
     })
 }
@@ -945,7 +1327,25 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
             limit,
         } => open(identity, url, viewport, limit),
         Command::Status => status(identity),
-        Command::Screenshot { full_page, out } => screenshot(identity, full_page, out),
+        Command::Screenshot {
+            full_page,
+            annotated,
+            out,
+        } => screenshot(identity, full_page, annotated, out),
+        Command::RecordStart => act(identity, &Request::RecordStart),
+        Command::RecordStop {
+            annotated,
+            out,
+            stills,
+        } => stop_recording(identity, annotated, out, stills),
+        Command::Notes => Ok(notes_output(&notes(identity, &Request::Notes)?)),
+        Command::NoteAdd { text, selector } => {
+            let text = text_of(text)?;
+            let request = Request::NoteAdd { text, selector };
+            Ok(notes_output(&notes(identity, &request)?))
+        }
+        Command::NotesClear => act(identity, &Request::NotesClear),
+        Command::Compare { sides, out } => compare(identity, &sides, out),
         Command::Console(filter) => match ask(identity, &Request::Console { filter })? {
             Reply::Console(entries) => Ok(console_output(&entries)),
             _ => Err(unexpected()),
@@ -1036,7 +1436,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Annotation, CssRect, FrozenFrame};
+    use crate::model::{Annotation, FrozenFrame};
     use crate::testkit::{FakeSession, scratch, session_view, short_scratch};
 
     fn parsed(line: &[&str]) -> Parsed<Option<Invocation>> {
@@ -1253,6 +1653,19 @@ mod tests {
             &["status", "--repo=a", "--repo=b"],
             &["screenshot", "--out", "picture.jpg"],
             &["screenshot", "--full-page=yes"],
+            &["screenshot", "--full-page", "--annotated"],
+            &["record"],
+            &["record", "pause"],
+            &["record", "start", "--stills", "2"],
+            &["record", "start", "--annotated"],
+            &["record", "stop", "--out", "a.gif"],
+            &["record", "stop", "--stills", "21"],
+            &["note", "add"],
+            &["note", "clear", "--selector", "a"],
+            &["compare", "a.png", "b.png"],
+            &["compare", "a.png", "b.mov", "--out", "c.png"],
+            &["compare", "a.mp4", "b.mp4", "--out", "c.mp4"],
+            &["compare", "a.mov", "b.mov", "--out", "c.png"],
             &["screenshot", "--full-page", "--full-page"],
             &["console", "--level", "loud"],
             &["console", "--limit", "0"],

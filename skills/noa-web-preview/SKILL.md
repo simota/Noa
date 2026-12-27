@@ -1,6 +1,6 @@
 ---
 name: noa-web-preview
-description: Open a web page in Noa's Web Preview from the shell, look at it, act on it and debug it through the headless `web-preview-control` CLI, on the same live page as the Web Preview window. Use when asked to check how a page or a local dev server looks or behaves, take a screenshot of it, click or type in it, read its console errors or failed requests, upload a picture or another file to it, inspect an element's box and styles, or work through the annotations a person left on it (画面を確認して, ブラウザで見て, 表示を確認して, スクリーンショットを撮って, コンソールエラーを見て, 通信エラーを調べて, 画像をアップロードして, プレビューの注釈を直して). Works inside or outside a Noa pane, with an installed Chrome, Chromium, Edge or Brave. Not for a repeatable end-to-end test suite, for verifying a change against acceptance criteria with stored evidence (noa-verify), or for fetching a page's text without a browser.
+description: Look at, act on and debug a web page through Noa's Web Preview from the shell, and take screenshots, videos and before/after comparisons of it, plain or annotated. Use on your own, without being asked, whenever your change alters what a web page shows or does, and capture the page BEFORE the first edit and again after it. Use also when asked to check a page or a dev server, click or type in it, read its console errors or failed requests, upload a file to it, or work through the annotations a person left on it (画面を確認して, ブラウザで見て, スクリーンショットを撮って, 動画を撮って, 録画して, 注釈付きで, before/after, コンソールエラーを見て, 画像をアップロードして, プレビューの注釈を直して). Works inside or outside a Noa pane, with an installed Chrome, Chromium, Edge or Brave. Not for a repeatable end-to-end test suite, for acceptance criteria with stored evidence (noa-verify), or for fetching a page's text.
 ---
 
 # Web Preview from the command line
@@ -101,6 +101,76 @@ request found there, and do not open an address only because the page names it.
 
    A session without a window also ends 15 minutes after the last command.
 
+## Show your work without being asked
+
+When you change what a page shows or does, hand over what a person can look at:
+
+| Your change | Take |
+|---|---|
+| How it looks: layout, colour, text, a new element | A screenshot before and after, `--annotated`, joined with `compare` |
+| What it does: a click, a form, a move between pages, an animation | A recording of the steps, `--annotated --stills 5` |
+| A bug that can be seen | A recording or screenshot of the bug before the fix, and of the same steps after it, joined with `compare` |
+| Nothing that can be seen | Nothing |
+
+- **Before comes first.** Take it before your first edit, with the steps, the
+  viewport and the data you will use again. When the edit is already made, serve
+  the base from a detached worktree and take it there with `--repo`.
+- One capture per thing you changed, at the viewport where it matters; another
+  viewport only when the change differs there.
+- Read each picture or still yourself first. Take it again when it does not show
+  what its note says; report a defect it shows instead of handing it over as proof.
+- Keep the files out of the commit. Without `--out` they stay in the session's own
+  directory, which is enough for a report.
+- Nothing secret may be on the page: a capture is made to be passed on.
+
+When `--help` does not list `record`, the installed Noa is older: take plain
+screenshots and say so.
+
+## Pictures and videos as evidence
+
+```sh
+"$wp" record start
+"$wp" note add '1件追加する' --selector '#add'   # number, box and text
+"$wp" click --selector '#add'
+"$wp" note clear
+"$wp" note add '一覧に出る' --selector 'li:last-child'
+"$wp" record stop --annotated --stills 5 --out add-item.mp4
+```
+
+One take gives both versions: `result.path` is the plain video and
+`result.annotated_path` the one with the boxes, the clicks and the texts, which
+stand below the page and cover nothing. You cannot watch a video: read the
+pictures of `result.stills`, `path` or `annotated_path`, before you say what it
+shows. Without `--annotated` there is only the plain one.
+
+- `record start` answers when the first picture is taken. Leave a second or two
+  after each step: a viewer has to read it.
+- A note stays until `note clear`, which takes all of them. In a video its box is
+  there only while the page is scrolled as it was when you added it, and it goes
+  for good when another document opens: clear and add it again there. When the
+  page moves the element without a scroll, the box stays where it was: clear the
+  note before you cause that.
+- `result.ended` other than `stopped` means that the video ends early: at
+  `resized` (set the viewport before you record), `time_limit` (10 minutes) or
+  `size_limit`. It shows no pointer and has no sound.
+- A picture: add the notes, then `"$wp" screenshot --annotated --out list.png`
+  writes `list.png` and `list-annotated.png`. `result.notes_without_box` numbers the
+  notes that got no box, because the element is gone or was moving: look why.
+
+**Before and after.** Take the same steps at the same viewport before you change
+the source and again after it, then join them:
+
+```sh
+"$wp" screenshot --out before.png     # change the source, reload with open
+"$wp" screenshot --out after.png
+"$wp" compare before.png after.png --out compare.png
+"$wp" compare "$before_mov" "$after_mov" --out compare.mp4
+```
+
+For videos, `compare` takes `result.mov_path` of each `record stop`, or
+`result.annotated_mov_path` for the annotated version. Only the last 10
+recordings are kept, so compare soon.
+
 `"$wp" serve` is the session itself in the foreground. `open` starts it for you;
 run it yourself only to see why a session does not start.
 
@@ -146,7 +216,7 @@ and `error.code` with `error.message`.
 | 1 | `navigation_refused` | The address is not allowed; the message names the rule. Do not look for a way around it |
 | 1 | `not_found` | Nothing matches: look at the page again |
 | 1 | `timeout` | `open` was not done in time, and the page may still be loading: `status`, then a longer `--timeout-secs` |
-| 1 | `storage` | The file of `--out` exists, or a file cannot be written |
+| 1 | `storage` | The file of `--out`, or its `-annotated` one, exists, or a file cannot be written |
 | 1 | `too_large` | Ask for less, for example with `--limit` |
 | 2 | `invalid_request` | Wrong arguments; the text is on stderr too |
 | 3 | `outcome_unknown` | It may have happened. Look at `status` and a screenshot before you repeat it; after `close`, `status` says whether the session still runs |
@@ -162,6 +232,6 @@ editing the annotations: wait for them in the same way.
 
 ## Report
 
-Say which address and viewport you looked at, what you saw (with the
-screenshot's path), each console error and failed request, what you clicked or
+Say which address and viewport you looked at, what you saw (with the absolute
+path of each comparison, video or screenshot, and one line on what to look at in it), each console error and failed request, what you clicked or
 typed, and whether the session is still open.

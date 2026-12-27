@@ -42,6 +42,7 @@ pub(crate) fn may_change_the_session(request: &Request) -> bool {
             | Request::Network { .. }
             | Request::Inspect { .. }
             | Request::Screenshot { .. }
+            | Request::Notes
             | Request::FeedbackList
             | Request::FeedbackPrompt
     )

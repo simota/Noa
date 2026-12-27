@@ -25,7 +25,7 @@ use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 17] = [
     "open",
     "status",
     "screenshot",
@@ -40,6 +40,7 @@ const COMMANDS: [&str; 16] = [
     "upload",
     "evaluate",
     "feedback",
+    "tab",
     "close",
     "serve",
 ];
@@ -70,6 +71,9 @@ fn view(load: Load) -> SessionView {
         target: 1,
         file_chooser: None,
         recording: None,
+        tab: 0,
+        turn: 0,
+        tabs: Vec::new(),
     }
 }
 
@@ -467,6 +471,27 @@ fn open_does_not_wait_past_its_time_limit_for_an_answer() {
         drop(command_ended);
         assert_eq!(failed(line, output, 1)["code"], "timeout");
         assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
+    }
+}
+
+#[test]
+fn an_address_whose_tab_is_closed_while_it_loads_may_have_been_opened() {
+    for line in [
+        ["open", "http://h/"].as_slice(),
+        &["tab", "new", "http://h/"],
+    ] {
+        let preview = Place::new().preview(|request| {
+            Some(match request.inside() {
+                Request::Status => Err(Error::new(ErrorCode::NotFound, "タブ 4 はありません")),
+                _ => {
+                    let mut opened = view(Load::Loading);
+                    opened.tab = 4;
+                    Ok(Reply::Session(Box::new(opened)))
+                }
+            })
+        });
+        let error = failed(line, preview.place.run(line), 3);
+        assert_eq!(error["code"], "outcome_unknown");
     }
 }
 
@@ -925,6 +950,7 @@ mod drawing {
         let still = place.repo.join("still-01.jpg");
         std::fs::write(&still, jpeg::encode(&flat(320, 200))).unwrap();
         let story = Story {
+            tab: 1,
             scenes: vec![Scene {
                 at_ms: 0,
                 css_width: 320.0,
@@ -1073,6 +1099,7 @@ mod drawing {
         std::fs::write(&shot, frame::encode_png(&flat(200, 200)).unwrap()).unwrap();
         place.preview(move |request| {
             Some(match request {
+                Request::Status => Ok(Reply::Session(Box::new(view(Load::Loaded)))),
                 Request::Notes => Ok(Reply::Notes(notes())),
                 Request::Screenshot { .. } => Ok(Reply::Shot(Shot {
                     path: shot.clone(),
@@ -1429,6 +1456,47 @@ mod drawing {
         assert!(message.contains(movie.to_str().unwrap()), "{message}");
     }
 
+    fn recordings_of_tabs(place: &Place, tabs: &[u64]) -> Vec<PathBuf> {
+        let identity = paths::identity_of(&place.repo).unwrap();
+        let state = place.directory.path().join("state");
+        let of_this_worktree = state.join(paths::key_of(&identity));
+        let finish = |(id, tab): (u64, &u64)| {
+            let recording = web_preview::recordings::directory_of(&of_this_worktree, id);
+            std::fs::create_dir_all(&recording).unwrap();
+            let story = json!({"tab": tab, "scenes": [], "clicks": []});
+            std::fs::write(recording.join("annotations.json"), story.to_string()).unwrap();
+            let movie = recording.join("recording.mov");
+            std::fs::write(&movie, b"whole").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            movie
+        };
+        let movies = (1..).zip(tabs).map(finish).collect();
+        for directory in [&state, &of_this_worktree] {
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(directory, private).unwrap();
+        }
+        movies
+    }
+
+    #[test]
+    fn a_stop_in_a_tab_that_is_gone_names_the_recording_of_that_tab_alone() {
+        for code in [ErrorCode::NotFound, ErrorCode::Unavailable] {
+            let place = Place::new();
+            let movies = recordings_of_tabs(&place, &[4, 9]);
+            let named: Vec<String> = movies.iter().map(|m| m.display().to_string()).collect();
+            let preview = place.preview(move |_| Some(Err(Error::new(code, "理由"))));
+            for (tab, expected) in [("4", Some(0)), ("9", Some(1)), ("7", None)] {
+                let line = ["record", "stop", "--tab", tab];
+                let error = failed(&line, preview.place.run(&line), 1);
+                let message = error["message"].as_str().unwrap();
+                for (place, movie) in named.iter().enumerate() {
+                    let is_named = message.contains(movie);
+                    assert_eq!(is_named, expected == Some(place), "{tab}: {message}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_huge_picture_file_is_refused_without_its_size_in_memory() {
         let place = Place::new();
@@ -1453,5 +1521,96 @@ mod drawing {
         let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
         let error = failed(line, place.run(line), 1);
         assert_eq!(error["code"], "too_large", "{error}");
+    }
+
+    #[test]
+    fn a_blank_tab_waits_no_longer_than_its_time_limit() {
+        let line = ["tab", "new", "--timeout-secs=1"].as_slice();
+        let (command_ended, until_the_command_ends) = mpsc::channel::<()>();
+        let preview = Place::new().preview(move |_| {
+            let _ = until_the_command_ends.recv();
+            Some(Ok(Reply::Done))
+        });
+        let asked = Instant::now();
+        let output = preview.place.run(line);
+        let took = asked.elapsed();
+        drop(command_ended);
+        assert_eq!(failed(line, output, 1)["code"], "timeout");
+        assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
+    }
+
+    #[test]
+    fn an_annotated_screenshot_stays_in_the_tab_it_began_in() {
+        let mut asked = 0;
+        let preview = Place::new().preview(move |request| {
+            asked += 1;
+            let mut view = view(Load::Loaded);
+            view.tab = if asked == 1 { 4 } else { 9 };
+            Some(match request.inside() {
+                Request::Status => Ok(Reply::Session(Box::new(view))),
+                Request::Notes => Ok(Reply::Notes(vec![web_preview::model::Note {
+                    text: "説明".into(),
+                    selector: None,
+                    wants_a_box: false,
+                    rect: None,
+                }])),
+                Request::PageWidth => Ok(Reply::Value(json!(100.0))),
+                _ => Err(Error::new(ErrorCode::NotFound, "ありません")),
+            })
+        });
+        let line = ["screenshot", "--annotated"].as_slice();
+        failed(line, preview.place.run(line), 1);
+        let requests = preview.page.0.lock().unwrap().requests.clone();
+        assert_eq!(requests[0], Request::Status);
+        assert!(requests.len() > 3, "{requests:?}");
+        for request in &requests[1..] {
+            assert!(
+                matches!(request, Request::InTab { tab: 4, .. }),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_tab_is_there_only_once_its_browser_is() {
+        use web_preview::model::Phase;
+
+        let line = ["tab", "new"].as_slice();
+        for (phase, exit) in [
+            (
+                Phase::NoBrowser {
+                    searched: vec!["/Applications".into()],
+                },
+                4,
+            ),
+            (
+                Phase::Crashed {
+                    reason: "終了しました".into(),
+                },
+                5,
+            ),
+        ] {
+            let preview = Place::new().preview(move |request| {
+                let mut view = view(Load::Blank);
+                view.phase = match request.inside() {
+                    Request::Status => phase.clone(),
+                    _ => Phase::Starting,
+                };
+                Some(Ok(Reply::Session(Box::new(view))))
+            });
+            failed(line, preview.place.run(line), exit);
+        }
+    }
+
+    #[test]
+    fn a_blank_tab_that_goes_on_starting_is_a_timeout() {
+        use web_preview::model::Phase;
+
+        let line = ["tab", "new", "--timeout-secs=1"].as_slice();
+        let mut starting = view(Load::Blank);
+        starting.phase = Phase::Starting;
+        let preview = Preview::replying(Reply::Session(Box::new(starting)));
+        let error = failed(line, preview.place.run(line), 1);
+        assert_eq!(error["code"], "timeout");
     }
 }

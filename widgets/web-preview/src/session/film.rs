@@ -10,11 +10,10 @@ use crate::model::{
     Click, Note, Recording, RecordingEnd, RecordingState, Scene, Still, Story, Viewport,
 };
 use crate::movie::Movie;
-use crate::recordings::{self, FINISHED, UNFINISHED};
+use crate::recordings::{self, FINISHED, STORY, UNFINISHED};
 use crate::wire::Reply;
 use crate::{frame, narration, paths};
 
-const STORY: &str = "annotations.json";
 const TIME_FOR_THE_FIRST_PICTURE: Duration = Duration::from_secs(10);
 const LEAST_SCROLL: f64 = 1.0;
 const LAST_ANNOTATION_IS_SHOWN_FOR_MS: u32 = 100;
@@ -103,7 +102,13 @@ impl PlacedNote {
 }
 
 impl Film {
-    pub(super) fn begin(state: &Path, id: u64, answer: Answers, now: Instant) -> Result<Film> {
+    pub(super) fn begin(
+        state: &Path,
+        id: u64,
+        tab: u64,
+        answer: Answers,
+        now: Instant,
+    ) -> Result<Film> {
         let recordings = recordings::directory(state);
         paths::private_dir(&recordings)?;
         let directory = recordings::directory_of(state, id);
@@ -123,7 +128,10 @@ impl Film {
             is_annotated_since_the_picture: false,
             began: None,
             notes: Vec::new(),
-            story: Story::default(),
+            story: Story {
+                tab,
+                ..Story::default()
+            },
         })
     }
 
@@ -531,7 +539,7 @@ mod tests {
 
     fn begun(state: &Path, now: Instant) -> Film {
         let (answer, _) = mpsc::channel();
-        Film::begin(state, 1, answer, now).unwrap()
+        Film::begin(state, 1, 1, answer, now).unwrap()
     }
 
     #[test]

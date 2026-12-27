@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{CallId, Cdp, CdpEvent, CdpSignal};
+use super::{CallId, Cdp, CdpEvent, CdpSignal, Order};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::MAX_TEXT_CHARS;
 use crate::redact;
@@ -21,6 +21,8 @@ const MAX_UNREAD: usize = 2 * MAX_MESSAGE;
 const CHUNK: usize = 64 * 1024;
 
 pub struct PipeCdp(Arc<Connection>);
+
+struct SharedPipe(Arc<Connection>);
 
 impl PipeCdp {
     pub fn new(input: OwnedFd, output: OwnedFd) -> Result<PipeCdp> {
@@ -41,6 +43,7 @@ impl PipeCdp {
         let connection = Arc::new(Connection {
             state: Mutex::new(State {
                 last_id: 0,
+                heard: 0,
                 open: Some(Open {
                     outgoing,
                     _interrupt: interrupt,
@@ -80,8 +83,12 @@ impl PipeCdp {
 
 impl Cdp for PipeCdp {
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.0.send(session, method, params)
+    }
+
+    fn send_both(&mut self, first: Order<'_>, second: Order<'_>) -> Result<[CallId; 2]> {
         self.0
-            .post(session, method, params, Some(AnswerTo::Signals))
+            .post_together([first, second], Some(AnswerTo::Signals))
     }
 
     fn call(
@@ -91,25 +98,70 @@ impl Cdp for PipeCdp {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let id = self
-            .0
-            .post(session, method, params, Some(AnswerTo::Caller))?;
-        self.0
-            .wait_until(timeout, |state| state.answers.remove(&id))
-            .unwrap_or_else(|| {
-                let mut state = self.0.state();
-                state.waiting.remove(&id);
-                state.answers.remove(&id).unwrap_or_else(|| {
-                    Err(Error::new(
-                        ErrorCode::Timeout,
-                        format!("{method}: ブラウザが {timeout:?} 以内に応答しませんでした"),
-                    ))
-                })
-            })
+        self.0.call(session, method, params, timeout)
+    }
+
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.call_all(session, calls, timeout)
     }
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
-        self.0.wait_until(wait, |state| state.unread.pop())
+        self.0.next(wait)
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(SharedPipe(self.0.clone()))
+    }
+
+    fn heard(&self) -> u64 {
+        self.0.state().heard
+    }
+}
+
+impl Cdp for SharedPipe {
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.0.send(session, method, params)
+    }
+
+    fn send_both(&mut self, first: Order<'_>, second: Order<'_>) -> Result<[CallId; 2]> {
+        self.0
+            .post_together([first, second], Some(AnswerTo::Signals))
+    }
+
+    fn call(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.0.call(session, method, params, timeout)
+    }
+
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.call_all(session, calls, timeout)
+    }
+
+    fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+        self.0.next(wait)
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(SharedPipe(self.0.clone()))
+    }
+
+    fn heard(&self) -> u64 {
+        self.0.state().heard
     }
 }
 
@@ -173,6 +225,7 @@ impl Unread {
 
 struct State {
     last_id: CallId,
+    heard: u64,
     open: Option<Open>,
     waiting: BTreeMap<CallId, Waiting>,
     answers: BTreeMap<CallId, Result<Value>>,
@@ -242,17 +295,41 @@ impl Connection {
         params: Value,
         answer: Option<AnswerTo>,
     ) -> Result<CallId> {
+        let order = Order {
+            session,
+            method,
+            params,
+        };
+        let [id] = self.post_together([order], answer)?;
+        Ok(id)
+    }
+
+    fn post_together<const ORDERS: usize>(
+        &self,
+        orders: [Order<'_>; ORDERS],
+        answer: Option<AnswerTo>,
+    ) -> Result<[CallId; ORDERS]> {
         let mut state = self.state();
         if let Some(closed) = &state.closed {
             return Err(Error::new(ErrorCode::BrowserCrashed, &closed.reason));
         }
-        let id = state.last_id + 1;
-        let mut message = json!({ "id": id, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = session.into();
-        }
-        let mut bytes = message.to_string().into_bytes();
-        bytes.push(0);
+        let mut last_id = state.last_id;
+        let mut bytes = Vec::new();
+        let posted = orders.map(|order| {
+            last_id += 1;
+            let Order {
+                session,
+                method,
+                params,
+            } = order;
+            let mut message = json!({ "id": last_id, "method": method, "params": params });
+            if let Some(session) = session {
+                message["sessionId"] = session.into();
+            }
+            bytes.extend(message.to_string().into_bytes());
+            bytes.push(0);
+            (last_id, method)
+        });
         let queued = state
             .open
             .as_ref()
@@ -260,15 +337,74 @@ impl Connection {
         if !queued {
             return Err(Error::new(
                 ErrorCode::Unavailable,
-                format!("{method}: ブラウザが要求を受け取りません"),
+                format!(
+                    "{}: ブラウザが要求を受け取りません",
+                    posted.map(|(_, method)| method).join("、")
+                ),
             ));
         }
-        state.last_id = id;
+        state.last_id = last_id;
         if let Some(to) = answer {
-            let method = method.to_owned();
-            state.waiting.insert(id, Waiting { method, to });
+            for (id, method) in posted {
+                let method = method.to_owned();
+                state.waiting.insert(id, Waiting { method, to });
+            }
         }
-        Ok(id)
+        Ok(posted.map(|(id, _)| id))
+    }
+
+    fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.post(session, method, params, Some(AnswerTo::Signals))
+    }
+
+    fn call(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let id = self.post(session, method, params, Some(AnswerTo::Caller))?;
+        self.answer_to(id, method, timeout)
+    }
+
+    fn call_all(
+        &self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let until = Instant::now() + timeout;
+        let asked: Vec<(&str, Result<CallId>)> = calls
+            .into_iter()
+            .map(|(method, params)| {
+                let caller = Some(AnswerTo::Caller);
+                (method, self.post(session, method, params, caller))
+            })
+            .collect();
+        let answers = asked.into_iter().map(|(method, asked)| {
+            let left = until.saturating_duration_since(Instant::now());
+            self.answer_to(asked?, method, left).map(drop)
+        });
+        answers.fold(Ok(()), Result::and)
+    }
+
+    fn answer_to(&self, id: CallId, method: &str, timeout: Duration) -> Result<Value> {
+        self.wait_until(timeout, |state| state.answers.remove(&id))
+            .unwrap_or_else(|| {
+                let mut state = self.state();
+                state.waiting.remove(&id);
+                state.answers.remove(&id).unwrap_or_else(|| {
+                    Err(Error::new(
+                        ErrorCode::Timeout,
+                        format!("{method}: ブラウザが {timeout:?} 以内に応答しませんでした"),
+                    ))
+                })
+            })
+    }
+
+    fn next(&self, wait: Duration) -> Option<CdpSignal> {
+        self.wait_until(wait, |state| state.unread.pop())
     }
 
     pub(super) fn ask_to_quit(&self) -> Result<()> {
@@ -313,6 +449,7 @@ impl Connection {
         if state.closed.is_some() {
             return Ok(());
         }
+        state.heard += 1;
         if state.becomes_unread(incoming.id) && !state.unread.has_room_for(size) {
             return Err(format!(
                 "ブラウザからの未処理の通知が上限の {} MiB を超えました",
@@ -670,6 +807,50 @@ mod tests {
             browser.asked(),
             json!({"id": second, "method": "Page.enable", "params": {"a": 1}, "sessionId": "s"})
         );
+    }
+
+    #[test]
+    fn two_orders_are_taken_together_or_not_at_all() {
+        let order = |session, method| Order {
+            session,
+            method,
+            params: json!({}),
+        };
+        let close = || order(None, "Target.closeTarget");
+        let run = || order(Some("s"), "Runtime.runIfWaitingForDebugger");
+        let (mut cdp, mut browser) = Browser::connect();
+        let [closed, ran] = cdp.send_both(close(), run()).unwrap();
+        assert_eq!(browser.asked()["id"], closed);
+        let asked = browser.asked();
+        assert_eq!(
+            (&asked["id"], &asked["sessionId"]),
+            (&json!(ran), &json!("s"))
+        );
+
+        while cdp.send(None, "Page.enable", json!({})).is_ok() {}
+        let last_id = cdp.0.state().last_id;
+        assert_eq!(
+            code(cdp.send_both(close(), run())),
+            Some(ErrorCode::Unavailable)
+        );
+        assert_eq!(cdp.0.state().last_id, last_id);
+    }
+
+    #[test]
+    fn calls_that_belong_together_are_all_sent_before_the_first_answer() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let calling = thread::spawn(move || {
+            let calls = vec![("Page.enable", json!({})), ("Runtime.enable", json!({}))];
+            cdp.call_all(Some("s"), calls, Duration::from_secs(20))
+        });
+        let asked = [browser.asked(), browser.asked()];
+        let methods = asked.each_ref().map(|call| call["method"].clone());
+        assert_eq!(methods, ["Page.enable", "Runtime.enable"]);
+        for call in asked {
+            let answer = json!({"id": call["id"], "result": {}});
+            browser.say(format!("{answer}\0").as_bytes());
+        }
+        assert_eq!(calling.join().unwrap(), Ok(()));
     }
 
     #[test]

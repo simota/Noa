@@ -355,6 +355,31 @@ pub struct SessionView {
     pub file_chooser: Option<FileChooser>,
     #[serde(default)]
     pub recording: Option<RecordingState>,
+    #[serde(default)]
+    pub tab: u64,
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default)]
+    pub tabs: Vec<TabView>,
+}
+
+impl SessionView {
+    pub fn order(&self) -> (u64, u64) {
+        (self.turn, self.revision)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabView {
+    pub id: u64,
+    pub opener: Option<u64>,
+    pub is_active: bool,
+    pub is_frozen: bool,
+    pub is_down: bool,
+    pub url: String,
+    pub title: String,
+    pub load: Load,
+    pub viewport: Viewport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +441,8 @@ pub struct Recording {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Story {
+    #[serde(default)]
+    pub tab: u64,
     pub scenes: Vec<Scene>,
     pub clicks: Vec<Click>,
 }

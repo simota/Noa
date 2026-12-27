@@ -269,6 +269,8 @@ pub struct Link {
     orders: Sender<Order>,
     events: Arc<Events>,
     last_id: Arc<AtomicU64>,
+    shown_tab: AtomicU64,
+    shown_order: Mutex<Option<(u64, u64)>>,
 }
 
 impl Link {
@@ -297,6 +299,8 @@ impl Link {
             orders,
             events,
             last_id,
+            shown_tab: AtomicU64::new(0),
+            shown_order: Mutex::default(),
         }
     }
 
@@ -308,6 +312,11 @@ impl Link {
 impl HostLink for Link {
     fn request(&self, request: Request) -> u64 {
         let id = next_id(&self.last_id);
+        let request = match self.shown_tab.load(Ordering::Relaxed) {
+            0 => request,
+            _ if request.is_about_the_tabs() => request,
+            tab => request.in_tab(tab),
+        };
         self.order(Order::Request { id, request });
         id
     }
@@ -317,7 +326,23 @@ impl HostLink for Link {
     }
 
     fn poll(&self) -> Vec<LinkEvent> {
-        std::mem::take(&mut *self.events.waiting())
+        let events = std::mem::take(&mut *self.events.waiting());
+        for event in &events {
+            let (tab, order) = match event {
+                LinkEvent::Session(view) => (view.tab, Some(view.order())),
+                LinkEvent::Connected | LinkEvent::Lost { .. } => (0, None),
+                LinkEvent::Frame(..) | LinkEvent::Reply { .. } => continue,
+            };
+            let mut shown = self
+                .shown_order
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if order.is_none() || order > *shown {
+                *shown = order;
+                self.shown_tab.store(tab, Ordering::Relaxed);
+            }
+        }
+        events
     }
 
     fn reconnect(&self) {
@@ -569,6 +594,38 @@ mod tests {
         drop(UnixListener::bind(&place.socket).unwrap());
         eventually(|| place.look().unwrap().is_none());
         assert!(place.socket.exists());
+    }
+
+    #[test]
+    fn a_window_names_the_tab_it_shows_except_for_what_is_about_the_tabs() {
+        let place = Place::new();
+        let mut shown = session_view();
+        shown.tab = 7;
+        let session = FakeSession::replying(Reply::Session(Box::new(shown)));
+        let _server = place.serve(&session);
+        let link = Link::over(place.connect(), Arc::new(|| {}));
+        let deadline = Instant::now() + LONG;
+        while !link
+            .poll()
+            .iter()
+            .any(|event| matches!(event, LinkEvent::Session(_)))
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        link.request(Request::Freeze);
+        link.request(Request::TabSelect { tab: 2 });
+        while session.requests().len() < 3 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let asked = session.requests().into_iter().map(|(request, _)| request);
+        let expected = [
+            Request::Attach,
+            Request::Freeze.in_tab(7),
+            Request::TabSelect { tab: 2 },
+        ];
+        assert_eq!(asked.collect::<Vec<_>>(), expected);
     }
 
     #[test]
@@ -897,5 +954,53 @@ mod tests {
         drop(watched);
         let next = wire::read_message::<ClientMessage>(&mut host, MAX_CLIENT_JSON);
         assert_eq!(next.unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_connection_forgets_the_tab_of_the_one_before() {
+        let place = Place::new();
+        let mut shown = session_view();
+        shown.tab = 7;
+        let session = FakeSession::replying(Reply::Session(Box::new(shown)));
+        let _server = place.serve(&session);
+        let link = Link::over(place.connect(), Arc::new(|| {}));
+        link.shown_tab.store(7, Ordering::Relaxed);
+        link.events.waiting().clear();
+        link.events.put(LinkEvent::Connected);
+        link.poll();
+        assert_eq!(link.shown_tab.load(Ordering::Relaxed), 0);
+        let reason = LOST.to_owned();
+        link.shown_tab.store(7, Ordering::Relaxed);
+        link.events.waiting().clear();
+        link.events.put(LinkEvent::Lost { reason });
+        link.poll();
+        assert_eq!(link.shown_tab.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_older_view_does_not_change_the_tab_that_is_named() {
+        let place = Place::new();
+        let session = FakeSession::replying(Reply::Session(Box::new(session_view())));
+        let _server = place.serve(&session);
+        let link = Link::over(place.connect(), Arc::new(|| {}));
+        let deadline = Instant::now() + LONG;
+        let mut heard = 0;
+        while heard < 2 {
+            heard += link.poll().len();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let shown = |revision, tab| {
+            let mut view = session_view();
+            (view.revision, view.tab) = (revision, tab);
+            link.events.put(LinkEvent::Session(Box::new(view)));
+            link.poll();
+            link.shown_tab.load(Ordering::Relaxed)
+        };
+        assert_eq!(shown(9, 2), 2);
+        assert_eq!(shown(8, 1), 2);
+        assert_eq!(shown(10, 1), 1);
+        link.events.put(LinkEvent::Connected);
+        assert_eq!(shown(1, 3), 3);
     }
 }

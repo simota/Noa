@@ -28,7 +28,7 @@ use web_preview::wire::{
 use super::geometry::{Outlines, PageMap};
 use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
 use super::surface::Surface;
-use super::toolbar::{full_width_field, reopen};
+use super::toolbar::{full_width_field, has_an_address, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::text::Text;
 
@@ -1325,7 +1325,7 @@ impl Card {
         let Some(view) = &state.view else {
             return Some(Card::waiting("接続しています"));
         };
-        let has_address = !view.url.is_empty();
+        let has_address = has_an_address(view);
         match (&view.phase, &view.load) {
             (Phase::Starting, _) => Some(Card::waiting("ブラウザを起動しています")),
             (Phase::NoBrowser { searched }, _) => Some(Card::stopped(
@@ -1498,6 +1498,18 @@ impl Preview {
             return None;
         }
         self.drop_undecoded(state)
+    }
+
+    pub(super) fn leave_the_tab(&mut self) -> Option<Action> {
+        self.display.drop_the_picture();
+        self.trouble = None;
+        let composed = std::mem::take(&mut self.display.pointer.borrow_mut().composition);
+        if !composed.is_empty() {
+            self.end_the_session_of_the_input_method();
+        }
+        let undecoded = self.display.undecoded.take()?;
+        self.forget_what_is_being_decoded();
+        Some(Action::FrameTaken(undecoded.seq))
     }
 
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
@@ -3258,6 +3270,9 @@ mod tests {
             target: 1,
             file_chooser: None,
             recording: None,
+            tab: 0,
+            turn: 0,
+            tabs: Vec::new(),
         }
     }
 
@@ -3900,6 +3915,29 @@ mod tests {
             assert_eq!(bench.send(event), []);
             assert_eq!(bench.wait(0.02), []);
         }
+    }
+
+    #[test]
+    fn a_tab_that_is_left_takes_its_composition_and_its_trouble_along() {
+        let mut bench = Bench::browsing();
+        bench.focus_page();
+        bench.compose("にほ");
+        bench.preview.trouble = Some("壊れた画像".into());
+        let before = bench.preview.surface.sessions_ended();
+        bench.preview.leave_the_tab();
+        assert_eq!(bench.preview.surface.sessions_ended(), before + 1);
+        assert_eq!(bench.preview.trouble, None);
+        assert!(
+            bench
+                .preview
+                .display
+                .pointer
+                .borrow()
+                .composition
+                .is_empty()
+        );
+        bench.preview.leave_the_tab();
+        assert_eq!(bench.preview.surface.sessions_ended(), before + 1);
     }
 
     #[test]
@@ -6334,6 +6372,19 @@ mod tests {
         let restart = Action::Request(Request::Restart { browser: None }.at(1));
         assert_eq!(bench.click_on(ways[0]), [restart]);
         assert_eq!(bench.click_on(ways[1]), [open_again()]);
+    }
+
+    #[test]
+    fn a_blank_popup_without_a_picture_offers_no_retry_that_would_be_refused() {
+        let mut bench = Bench::browsing();
+        bench.view().url = "about:blank".into();
+        bench.view().load = Load::Failed {
+            reason: "no picture".into(),
+        };
+        bench.settle();
+        let widgets = &bench.preview.card_widgets;
+        assert_eq!(bench.label(widgets.cause), "no picture");
+        assert!(bench.tree.is_hidden(widgets.ways[0]));
     }
 
     #[test]

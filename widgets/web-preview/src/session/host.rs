@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -9,12 +8,13 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::devtools::{Recorder, now_ms, shown_text, shown_url};
+use super::board::{Board, Count, Restart};
+use super::devtools::{Recorder, shown_text, shown_url};
 use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recording};
 use super::inspect::Place;
 use super::page::{
-    Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
-    plain, reply,
+    Abandoned, Answers, Limits, Page, Purpose, Unprepared, held_for_annotating,
+    held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
 };
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
@@ -28,7 +28,7 @@ use crate::limits::{
 };
 use crate::model::{
     Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level, Load,
-    Mark, Note, Phase, PromptDraft, Recording, SessionView, Target, Viewport,
+    Mark, Note, Phase, PromptDraft, Recording, SessionView, TabView, Target, Viewport,
 };
 use crate::outbox::Outbox;
 use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
@@ -61,11 +61,15 @@ enum Message {
         watcher: u64,
         outbox: Arc<Outbox>,
     },
+    BeginATurn,
     Detach {
         watcher: u64,
     },
     Launched(Result<Box<Live>>),
     Retired(Result<()>),
+    LeaveTheTab {
+        answer: Answers,
+    },
     Dropped,
 }
 
@@ -227,14 +231,15 @@ fn recorded_id(record: &Path) -> Result<Option<u64>> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Shots {
     directory: PathBuf,
     record: PathBuf,
-    last_id: u64,
+    last_id: Arc<Mutex<u64>>,
 }
 
 impl Shots {
-    fn open(state: &Path, now: u64) -> Result<Self> {
+    pub(super) fn open(state: &Path, now: u64) -> Result<Self> {
         let directory = state.join(SHOTS);
         paths::private_dir(&directory)?;
         let record = state.join(LAST_ID);
@@ -242,12 +247,13 @@ impl Shots {
         Ok(Self {
             directory,
             record,
-            last_id,
+            last_id: Arc::new(Mutex::new(last_id)),
         })
     }
 
-    pub(super) fn next_id(&mut self) -> Result<u64> {
-        let id = self.last_id.checked_add(1).ok_or_else(|| {
+    pub(super) fn next_id(&self) -> Result<u64> {
+        let mut last_id = lock(&self.last_id);
+        let id = last_id.checked_add(1).ok_or_else(|| {
             let full = "これ以上 ID を作れません";
             Error::new(
                 ErrorCode::Storage,
@@ -255,7 +261,7 @@ impl Shots {
             )
         })?;
         paths::write_private(&self.record, id.to_string().as_bytes())?;
-        self.last_id = id;
+        *last_id = id;
         Ok(id)
     }
 
@@ -263,7 +269,8 @@ impl Shots {
         self.directory.join(format!("{id:020}-{kind}.{PNG}"))
     }
 
-    fn keep_newest(&self, needed: &[&PathBuf]) -> Result<()> {
+    fn keep_newest(&self, needed: &[PathBuf]) -> Result<()> {
+        let _one_tab_at_a_time = lock(&self.last_id);
         let failed = |error: std::io::Error| {
             Error::new(
                 ErrorCode::Storage,
@@ -283,7 +290,7 @@ impl Shots {
         pictures.sort_unstable();
         let surplus = pictures.len().saturating_sub(MAX_SHOTS);
         for path in &pictures[..surplus] {
-            if !needed.contains(&path) {
+            if !needed.contains(path) {
                 std::fs::remove_file(path).map_err(failed)?;
             }
         }
@@ -313,6 +320,10 @@ impl AddressesOfATarget {
 }
 
 pub(super) struct State {
+    tab: u64,
+    opener: Option<u64>,
+    board: Arc<Board>,
+    is_a_blank_popup: bool,
     identity: PathBuf,
     pub(super) file_root: Option<PathBuf>,
     phase: Phase,
@@ -324,7 +335,7 @@ pub(super) struct State {
     pub(super) can_go_forward: bool,
     pub(super) viewport: Viewport,
     pub(super) frozen: Option<FrozenFrame>,
-    feedback: Feedback,
+    is_held: bool,
     pub(super) recorder: Recorder,
     pub(super) shots: Shots,
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
@@ -333,14 +344,12 @@ pub(super) struct State {
     picture_not_seen: Option<u32>,
     box_looks: BTreeMap<u64, BoxLook>,
     cleared_unseen: Vec<PlacedNote>,
-    last_frame: u64,
     pub(super) live: u64,
     target: u64,
     addresses: AddressesOfATarget,
     pub(super) no_picture: Option<String>,
     pub(super) file_chooser: Option<FileChooser>,
     chooser_window: Option<u64>,
-    last_chooser: u64,
     film: Option<Film>,
     notes: Vec<PlacedNote>,
     pub(super) scroll: (f64, f64),
@@ -362,8 +371,32 @@ struct Stopping {
 }
 
 impl State {
-    fn new(config: &Config, shots: Shots, now_ms: u64) -> Self {
+    fn new(config: &Config, shots: Shots, place: TabPlace) -> Self {
+        let TabPlace {
+            family,
+            is_a_blank_popup,
+            board,
+            opener,
+            viewport,
+        } = place;
+        let tab = board.add_a_tab(
+            family,
+            TabView {
+                id: 0,
+                opener,
+                is_active: false,
+                is_frozen: false,
+                is_down: false,
+                url: String::new(),
+                title: String::new(),
+                load: Load::Blank,
+                viewport,
+            },
+        );
         Self {
+            tab,
+            is_a_blank_popup,
+            opener,
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
             phase: Phase::Starting,
@@ -373,9 +406,9 @@ impl State {
             load: Load::Blank,
             can_go_back: false,
             can_go_forward: false,
-            viewport: Viewport::DESKTOP,
+            viewport,
             frozen: None,
-            feedback: Feedback::default(),
+            is_held: false,
             recorder: Recorder::new(),
             shots,
             watchers: Vec::new(),
@@ -384,18 +417,17 @@ impl State {
             picture_not_seen: None,
             box_looks: BTreeMap::new(),
             cleared_unseen: Vec::new(),
-            last_frame: 0,
-            live: now_ms,
-            target: now_ms,
+            live: board.count(Count::Live),
+            target: board.count(Count::Target),
             addresses: AddressesOfATarget::default(),
             no_picture: None,
             file_chooser: None,
             chooser_window: None,
-            last_chooser: now_ms,
             film: None,
             notes: Vec::new(),
             scroll: (0.0, 0.0),
             published: None,
+            board,
         }
     }
 
@@ -411,7 +443,7 @@ impl State {
             identity: self.identity.clone(),
             phase: self.phase.clone(),
             browser: self.browser.clone(),
-            url: shown_url(&self.url),
+            url: self.shown_address(),
             title: self.title.clone(),
             load: self.shown_load(),
             can_go_back: self.can_go_back,
@@ -420,26 +452,62 @@ impl State {
             frozen: self.frozen.clone(),
             console_seq,
             network_seq,
-            feedback_revision: self.feedback.revision,
+            feedback_revision: self.board.feedback_revision(),
             live: self.live,
             target: self.target,
             file_chooser: self.file_chooser,
             recording: self.film.as_ref().map(Film::state),
+            tab: self.tab,
+            turn: self.board.turn_of(self.tab),
+            tabs: self.tabs(),
         };
         if self.published.as_ref() != Some(&view) {
-            if self.published.is_some() {
-                view.revision += 1;
-            }
+            view.revision = self.board.count(Count::Revision);
             for (watcher, outbox) in &self.watchers {
-                let mut view = view.clone();
-                if let Some(chooser) = &mut view.file_chooser {
-                    chooser.is_for_the_window = self.chooser_window == Some(*watcher);
-                }
-                outbox.put_session(view);
+                outbox.put_session(self.view_for(*watcher, &view));
             }
             self.published = Some(view.clone());
         }
         view
+    }
+
+    fn is_down(&self) -> bool {
+        matches!(self.phase, Phase::NoBrowser { .. } | Phase::Crashed { .. })
+    }
+
+    fn view_for(&self, window: u64, view: &SessionView) -> SessionView {
+        let mut view = view.clone();
+        if let Some(chooser) = &mut view.file_chooser {
+            chooser.is_for_the_window = self.chooser_window == Some(window);
+        }
+        view
+    }
+
+    fn show_the_picture_anew(&mut self) {
+        if self.is_picture_outdated {
+            self.picture = None;
+        }
+        if let Some((meta, _)) = &mut self.picture {
+            meta.seq = self.board.count(Count::Frame);
+            meta.live = self.live;
+        }
+    }
+
+    fn tabs(&self) -> Vec<TabView> {
+        let frozen = self.frozen.as_ref().map(|frame| frame.path.clone());
+        let view = TabView {
+            id: self.tab,
+            opener: self.opener,
+            is_active: false,
+            is_frozen: self.is_held,
+            is_down: self.is_down(),
+            url: self.shown_address(),
+            title: self.title.clone(),
+            load: self.shown_load(),
+            viewport: self.viewport,
+        };
+        self.board.show(view, frozen);
+        self.board.tabs()
     }
 
     pub(super) fn is_filmed(&self) -> bool {
@@ -676,12 +744,32 @@ impl State {
         self.film_the_notes();
     }
 
+    pub(super) fn stands_still_with_a_relative(&self) -> bool {
+        self.board.stands_still_with_a_relative(self.tab)
+    }
+
     fn publish(&mut self) {
         self.view();
     }
 
-    fn shown_load(&self) -> Load {
-        match (&self.no_picture, &self.load) {
+    pub(super) fn shows_a_blank_popup(&self) -> bool {
+        self.is_a_blank_popup && self.url.is_empty() && self.phase == Phase::Ready
+    }
+
+    pub(super) fn shown_address(&self) -> String {
+        if self.shows_a_blank_popup() {
+            "about:blank".into()
+        } else {
+            shown_url(&self.url)
+        }
+    }
+
+    pub(super) fn shown_load(&self) -> Load {
+        let load = match &self.load {
+            Load::Blank if self.shows_a_blank_popup() => &Load::Loaded,
+            load => load,
+        };
+        match (&self.no_picture, load) {
             (Some(reason), Load::Loading | Load::Loaded) => Load::Failed {
                 reason: reason.clone(),
             },
@@ -691,9 +779,8 @@ impl State {
 
     pub(super) fn open_file_chooser(&mut self, multiple: bool, window: Option<u64>) {
         self.chooser_window = window;
-        self.last_chooser += 1;
         self.file_chooser = Some(FileChooser {
-            id: self.last_chooser,
+            id: self.board.count(Count::Chooser),
             multiple,
             is_for_the_window: false,
         });
@@ -706,7 +793,7 @@ impl State {
     }
 
     pub(super) fn begin_the_next_live_stretch(&mut self) {
-        self.live += 1;
+        self.live = self.board.count(Count::Live);
         self.replace_the_target();
     }
 
@@ -716,7 +803,7 @@ impl State {
     }
 
     fn begin_the_next_target(&mut self) {
-        self.target += 1;
+        self.target = self.board.count(Count::Target);
         self.addresses = AddressesOfATarget::default();
     }
 
@@ -727,9 +814,8 @@ impl State {
         css_height: f64,
         bytes: Arc<Vec<u8>>,
     ) {
-        self.last_frame += 1;
         let meta = FrameMeta {
-            seq: self.last_frame,
+            seq: self.board.count(Count::Frame),
             format,
             css_width,
             css_height,
@@ -789,13 +875,14 @@ impl State {
     }
 
     fn tidy_shots(&self) -> Result<()> {
-        let needed: Vec<&PathBuf> = self
-            .feedback
-            .frames
-            .iter()
-            .chain(&self.frozen)
-            .map(|frame| &frame.path)
-            .collect();
+        let mut needed = self.board.frozen_pictures();
+        let marked = self.board.feedback().frames;
+        needed.extend(
+            marked
+                .into_iter()
+                .chain(self.frozen.clone())
+                .map(|f| f.path),
+        );
         self.shots.keep_newest(&needed)
     }
 
@@ -807,7 +894,7 @@ impl State {
                 "画面が変わりました。今の画面でもう一度選んでください",
             )
         })?;
-        if self.feedback.annotations.len() >= MAX_ANNOTATIONS {
+        if self.board.feedback().annotations.len() >= MAX_ANNOTATIONS {
             return Err(Error::new(
                 ErrorCode::TooLarge,
                 format!("注釈は {MAX_ANNOTATIONS} 件までです。不要な注釈を削除してください"),
@@ -825,24 +912,13 @@ impl State {
             comment,
         };
         let added = annotation.clone();
-        self.change_feedback(move |feedback| {
+        self.board.change_feedback(move |feedback| {
             if feedback.frames.iter().all(|known| known.id != shown.id) {
                 feedback.frames.push(shown);
             }
             feedback.annotations.push(added);
         });
         Ok(Reply::Annotation(Box::new(annotation)))
-    }
-
-    fn change_feedback(&mut self, change: impl FnOnce(&mut Feedback)) {
-        change(&mut self.feedback);
-        self.feedback.revision += 1;
-        let Feedback {
-            frames,
-            annotations,
-            ..
-        } = &mut self.feedback;
-        frames.retain(|frame| annotations.iter().any(|a| a.frame == frame.id));
     }
 }
 
@@ -865,8 +941,14 @@ struct PromptBehindMarks {
     answer: Answers,
 }
 
-struct Ending {
+#[derive(Clone)]
+struct Ended {
     reason: String,
+    error: Error,
+}
+
+struct Ending {
+    how: Ended,
     answers: Vec<Answers>,
     failure: Option<Error>,
 }
@@ -882,18 +964,18 @@ struct Worker {
     live: Option<Box<Live>>,
     lost: Option<Lost>,
     launching: Option<Launching>,
+    has_launched: bool,
     retiring: usize,
     ending: Option<Ending>,
-    override_browser: Option<PathBuf>,
+    restarts_followed: u64,
+    own_restart: Option<u64>,
     keeper: Sender<Errand>,
     prompts: Sender<PromptOrder>,
     behind_marks: Vec<PromptBehindMarks>,
     stopping: Option<Stopping>,
     lease: Duration,
-    started: Instant,
-    last_cli: Option<Instant>,
     last_message: Instant,
-    ended: Arc<Mutex<Option<String>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
 }
 
 fn is_near(one: CssRect, other: CssRect) -> bool {
@@ -917,14 +999,14 @@ fn not_ready(phase: &Phase) -> Error {
     }
 }
 
-fn ended_error(reason: &str) -> Error {
+pub(super) fn ended_error(reason: &str) -> Error {
     Error::new(
         ErrorCode::Unavailable,
         format!("プレビューは終了しました: {reason}"),
     )
 }
 
-fn checked_viewport(viewport: Viewport) -> Result<Viewport> {
+pub(super) fn checked_viewport(viewport: Viewport) -> Result<Viewport> {
     let presets = [Viewport::MOBILE, Viewport::TABLET, Viewport::DESKTOP];
     if presets.contains(&viewport) || Viewport::custom(viewport.width, viewport.height)? == viewport
     {
@@ -968,7 +1050,7 @@ fn within(region: CssRect, frame: &FrozenFrame) -> Result<CssRect> {
     }
 }
 
-fn replaced_meanwhile() -> Error {
+pub(super) fn replaced_meanwhile() -> Error {
     Error::new(
         ErrorCode::Conflict,
         "その間にページが別のものに替わったため、この操作は実行しませんでした。今のページでもう一度操作してください",
@@ -995,12 +1077,18 @@ impl Worker {
             }
             self.tick(now);
             self.compose_what_waited_for_marks();
-            self.state.publish();
+            self.publish();
             if self.has_ended() {
                 break;
             }
         }
         self.say_goodbye(&queue);
+    }
+
+    fn publish(&mut self) {
+        let live = self.live.as_ref();
+        self.state.is_held = live.is_some_and(|live| live.page.is_held(&self.state));
+        self.state.publish();
     }
 
     fn hear_the_browser(&mut self, queue: &Receiver<Message>) {
@@ -1041,6 +1129,7 @@ impl Worker {
                 }
             }
             CdpSignal::Answer { id, result } => {
+                live.page.stand_still_with_a_relative(&mut self.state);
                 live.page.on_answer(&mut self.state, id, result);
             }
             CdpSignal::Closed { reason } => {
@@ -1053,6 +1142,7 @@ impl Worker {
     }
 
     fn tick(&mut self, now: Instant) {
+        let restart = self.state.board.restart_after(self.restarts_followed);
         self.tend_the_film(now);
         if let Some(live) = &mut self.live {
             live.page.tick(&mut self.state, now);
@@ -1071,11 +1161,31 @@ impl Worker {
             .is_some_and(|live| live.page.cannot_be_left(now))
         {
             self.state.recorder.note(Level::Warning, STUCK);
-            self.launch(Launching::default());
+            self.start_the_browser_anew(None, Launching::default());
         }
-        let used = self.last_cli.unwrap_or(self.started);
-        if self.state.watchers.is_empty() && now.duration_since(used) >= self.lease {
+        self.follow(restart);
+        if self.state.board.is_unused_at(now, self.lease) {
             self.end("使われていないため終了しました", None);
+        }
+        if self.ending.is_none()
+            && let Some(reason) = self.state.board.over()
+        {
+            self.end(&reason, None);
+        }
+    }
+
+    fn follow(&mut self, restart: Option<Restart>) {
+        if self.ending.is_some() || self.launching.is_some() || self.lost.is_some() {
+            return;
+        }
+        let Some(restart) = restart else {
+            return;
+        };
+        if restart.changes_the_browser || self.state.is_down() {
+            self.restarts_followed = restart.number;
+            self.launch(Launching::default());
+        } else if !restart.is_under_way {
+            self.restarts_followed = restart.number;
         }
     }
 
@@ -1093,10 +1203,21 @@ impl Worker {
             return;
         }
         if film.never_began() {
-            self.discard_the_film("録画を始められませんでした");
+            self.discard_the_film(&Error::new(
+                ErrorCode::Unavailable,
+                "録画を始められませんでした",
+            ));
         }
         self.stop_filming();
         self.finish_once_the_boxes_are_seen(now);
+    }
+
+    fn stop_the_film(&mut self) {
+        let now = Instant::now();
+        self.tend_the_film(now);
+        if let Some(film) = &mut self.state.film {
+            film.stop(now);
+        }
     }
 
     fn stop_filming(&mut self) {
@@ -1106,10 +1227,9 @@ impl Worker {
         }
     }
 
-    fn discard_the_film(&mut self, reason: &str) {
-        let error = Error::new(ErrorCode::Unavailable, reason);
+    fn discard_the_film(&mut self, error: &Error) {
         if let Some(film) = self.state.film.take()
-            && let Err(left) = film.discard(&error)
+            && let Err(left) = film.discard(error)
         {
             let left = format!("使わない録画を削除できません: {left}");
             self.state.recorder.note(Level::Warning, &left);
@@ -1123,15 +1243,15 @@ impl Worker {
         let Some(live) = &mut self.live else {
             return reply(answer, Err(not_ready(&self.state.phase)));
         };
-        let shots = &mut self.state.shots;
-        let mut unused_id = || loop {
+        let (shots, tab) = (&self.state.shots, self.state.tab);
+        let unused_id = || loop {
             let id = shots.next_id()?;
             if std::fs::symlink_metadata(recordings::directory_of(&self.directory, id)).is_err() {
                 return Ok(id);
             }
         };
         let begun = unused_id()
-            .and_then(|id| Film::begin(&self.directory, id, answer.clone(), Instant::now()));
+            .and_then(|id| Film::begin(&self.directory, id, tab, answer.clone(), Instant::now()));
         match begun {
             Ok(film) => {
                 self.state.film = Some(film);
@@ -1189,24 +1309,28 @@ impl Worker {
         film.finish(stills, annotated, Instant::now())
     }
 
-    fn keep_what_was_filmed(&mut self, reason: &str) {
+    fn keep_what_was_filmed(&mut self, error: &Error) {
         if let Some(stopping) = &mut self.stopping {
             stopping.until = Instant::now();
             return self.finish_once_the_boxes_are_seen(Instant::now());
         }
         if !self.state.film.as_ref().is_some_and(Film::has_ended) {
-            return self.discard_the_film(reason);
+            return self.discard_the_film(error);
         }
         if let Err(error) = self.finished_film(0, true) {
             self.state.recorder.note(Level::Warning, &error.message);
         }
+        if let Err(left) = recordings::keep_the_newest(&self.directory) {
+            let left = format!("古い録画を整理できません: {left}");
+            self.state.recorder.note(Level::Warning, &left);
+        }
     }
 
-    fn retire_page(&mut self, error: &Error) {
+    fn retire_page(&mut self, abandoned: impl Into<Abandoned>) {
         self.lost = None;
         if let Some(live) = self.live.take() {
             let Live { page, process, .. } = *live;
-            let cdp = page.abandon(&mut self.state, error);
+            let cdp = page.abandon(&mut self.state, &abandoned.into());
             for prompt in &mut self.behind_marks {
                 prompt.lookups.clear();
             }
@@ -1223,37 +1347,47 @@ impl Worker {
 
     fn crash(&mut self, reason: &str) {
         let reason = shown_text(reason);
-        self.retire_page(&Error::new(ErrorCode::BrowserCrashed, reason.clone()));
+        self.retire_page(Error::new(ErrorCode::BrowserCrashed, reason.clone()));
         self.state.recorder.note(Level::Error, &reason);
         self.state.phase = Phase::Crashed { reason };
     }
 
     fn launch(&mut self, launching: Launching) {
-        self.retire_page(&Error::new(
+        self.retire_page(Error::new(
             ErrorCode::Unavailable,
             "ブラウザを再起動したため、操作を中止しました",
         ));
+        if std::mem::replace(&mut self.has_launched, true) {
+            self.state.is_a_blank_popup = false;
+            self.state.opener = None;
+            self.state.board.leave_the_family(self.state.tab);
+        }
         self.state.phase = Phase::Starting;
         self.launching = Some(launching);
         self.send_errand(Errand::Launch {
-            browser: self.override_browser.clone(),
+            browser: self.state.board.browser(),
             viewport: self.state.viewport,
         });
     }
 
     fn on_launched(&mut self, launched: Result<Box<Live>>) {
         let launching = self.launching.take().unwrap_or_default();
+        if let Some(restart) = self.own_restart.take() {
+            self.state.board.a_restart_is_over(restart);
+        }
         match launched {
             Ok(live) => {
                 self.live = Some(live);
                 if let Some(ending) = &self.ending {
-                    let error = ended_error(&ending.reason);
+                    let error = ending.how.error.clone();
                     launching.answer(|| Err(error.clone()));
-                    return self.retire_page(&error);
+                    return self.retire_page(error);
                 }
                 self.on_ready(launching);
             }
             Err(error) => {
+                let ending = self.ending.as_ref();
+                let error = ending.map_or(error, |ending| ending.how.error.clone());
                 if self.ending.is_none() {
                     self.state.forget_page(&error.message);
                     self.state.phase = if error.code == ErrorCode::NoBrowser {
@@ -1304,11 +1438,24 @@ impl Worker {
             } => {
                 self.last_message = Instant::now();
                 if origin == Origin::Cli {
-                    self.last_cli = Some(self.last_message);
+                    self.state.board.used_from_the_shell(self.last_message);
                 }
+                let is_a_freeze = matches!(request.inside(), Request::Freeze);
                 self.on_request(request, origin, answer);
+                if is_a_freeze {
+                    self.publish();
+                    let State { board, tab, .. } = &self.state;
+                    board.a_freeze_is_begun_or_refused(*tab);
+                }
             }
             Message::Attach { watcher, outbox } => self.on_attach(watcher, outbox),
+            Message::BeginATurn => {
+                self.state.begin_the_next_live_stretch();
+                self.state.show_the_picture_anew();
+                if let Some(live) = &mut self.live {
+                    live.page.take_the_screen_back();
+                }
+            }
             Message::Detach { watcher } => self.on_detach(watcher),
             Message::Launched(launched) => self.on_launched(launched),
             Message::Retired(result) => {
@@ -1317,12 +1464,27 @@ impl Worker {
                     ending.failure.get_or_insert(error);
                 }
             }
+            Message::LeaveTheTab { answer } => {
+                self.stop_the_film();
+                let tab = self.state.tab;
+                let abandoned = Abandoned {
+                    begun: Error::new(
+                        ErrorCode::OutcomeUnknown,
+                        format!(
+                            "操作の途中でタブ {tab} が閉じました。操作は実行された可能性があります"
+                        ),
+                    ),
+                    other: Error::new(ErrorCode::NotFound, format!("タブ {tab} は閉じられました")),
+                };
+                self.end_the_tab("タブを閉じました", abandoned, Some(answer));
+            }
             Message::Dropped => self.end("サービスが終了しました", None),
         }
     }
 
     fn on_attach(&mut self, watcher: u64, outbox: Arc<Outbox>) {
-        outbox.put_session(self.state.view());
+        let view = self.state.view();
+        outbox.put_session(self.state.view_for(watcher, &view));
         if let Some((meta, bytes)) = &self.state.picture {
             outbox.put_frame(meta.clone(), bytes.clone());
         }
@@ -1338,28 +1500,44 @@ impl Worker {
         if self.state.watchers.len() == before || !self.state.watchers.is_empty() {
             return;
         }
+        let has_turned = self.state.board.has_a_window();
+        let reason = if has_turned {
+            "別のタブに切り替えました"
+        } else {
+            "ウィジェットが閉じられました"
+        };
         if let Some(live) = &mut self.live {
-            live.page
-                .release(&mut self.state, "ウィジェットが閉じられました");
+            live.page.release(&mut self.state, reason);
+            if has_turned {
+                live.page.give_the_place_to_another_tab(&mut self.state);
+            }
             live.page.follow_watchers(&self.state);
         }
         self.state.drop_a_picture_nobody_watches();
-        if self
-            .last_cli
-            .is_none_or(|used| used.elapsed() >= self.lease)
-        {
-            self.end("ウィジェットが閉じられました", None);
+        let board = &self.state.board;
+        if !has_turned && !board.was_used_from_the_shell_within(self.lease) {
+            self.end(reason, None);
         }
     }
 
     fn end(&mut self, reason: &str, answer: Option<Answers>) {
+        if self.ending.is_none() {
+            self.state.board.end(reason);
+        }
+        self.end_the_tab(reason, ended_error(reason).into(), answer);
+    }
+
+    fn end_the_tab(&mut self, reason: &str, abandoned: Abandoned, answer: Option<Answers>) {
         if let Some(ending) = &mut self.ending {
             ending.answers.extend(answer);
             return;
         }
-        self.keep_what_was_filmed(reason);
-        let error = ended_error(reason);
-        self.retire_page(&error);
+        if !self.state.board.has(self.state.tab) {
+            self.stop_the_film();
+        }
+        self.keep_what_was_filmed(&abandoned.other);
+        let error = abandoned.other.clone();
+        self.retire_page(abandoned);
         for prompt in std::mem::take(&mut self.behind_marks) {
             reply(prompt.answer, Err(error.clone()));
         }
@@ -1367,10 +1545,21 @@ impl Worker {
             reason: reason.to_owned(),
         };
         self.ending = Some(Ending {
-            reason: reason.to_owned(),
+            how: Ended {
+                reason: reason.to_owned(),
+                error,
+            },
             answers: answer.into_iter().collect(),
             failure: None,
         });
+    }
+
+    fn end_error(&self) -> Error {
+        let ending = self.ending.as_ref();
+        ending.map_or_else(
+            || not_ready(&self.state.phase),
+            |ending| ending.how.error.clone(),
+        )
     }
 
     fn has_ended(&self) -> bool {
@@ -1391,20 +1580,23 @@ impl Worker {
             };
             reply(answer, result);
         }
-        *lock(&self.ended) = Some(ending.reason.clone());
+        let Ended { reason, error } = ending.how.clone();
+        *lock(&self.ended) = Some(ending.how);
         for (_, outbox) in &self.state.watchers {
-            outbox.end(&ending.reason);
+            outbox.end(&reason);
         }
         for message in queue.try_iter() {
             match message {
                 Message::Request { answer, .. } => {
-                    reply(answer, Err(ended_error(&ending.reason)));
+                    reply(answer, Err(error.clone()));
                 }
-                Message::Attach { outbox, .. } => outbox.end(&ending.reason),
+                Message::Attach { outbox, .. } => outbox.end(&reason),
                 Message::Detach { .. }
+                | Message::BeginATurn
                 | Message::Launched(_)
                 | Message::Retired(_)
                 | Message::Dropped => {}
+                Message::LeaveTheTab { answer } => reply(answer, Ok(plain(Reply::Done))),
             }
         }
     }
@@ -1444,8 +1636,17 @@ impl Worker {
             Request::Console { filter } => Ok(Reply::Console(self.state.recorder.console(&filter))),
             Request::Network { filter } => Ok(Reply::Network(self.state.recorder.network(&filter))),
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
-            Request::FeedbackList => Ok(Reply::Feedback(self.state.feedback.clone())),
-            _ if self.ending.is_some() => Err(not_ready(&self.state.phase)),
+            Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
+            _ if self.ending.is_some() => Err(self.end_error()),
+            request
+                if needs_a_running_page(&request)
+                    && self
+                        .state
+                        .board
+                        .stands_still_with_a_relative(self.state.tab) =>
+            {
+                Err(held_with_a_relative())
+            }
             Request::FeedbackAdd {
                 frame,
                 mark,
@@ -1454,8 +1655,9 @@ impl Worker {
             Request::FeedbackEdit { id, comment } => self.edit_annotation(id, comment),
             Request::FeedbackDelete { id } => self.delete_annotation(id),
             Request::FeedbackClear => {
-                if !self.state.feedback.annotations.is_empty() {
+                if !self.state.board.feedback().annotations.is_empty() {
                     self.state
+                        .board
                         .change_feedback(|feedback| feedback.annotations.clear());
                 }
                 Ok(Reply::Done)
@@ -1522,13 +1724,17 @@ impl Worker {
         if self.launching.is_some() {
             return reply(answer, Err(not_ready(&Phase::Starting)));
         }
-        if browser.is_some() {
-            self.override_browser = browser;
-        }
-        self.launch(Launching {
+        let launching = Launching {
             restart: Some(answer),
             open: None,
-        });
+        };
+        self.start_the_browser_anew(browser, launching);
+    }
+
+    fn start_the_browser_anew(&mut self, browser: Option<PathBuf>, launching: Launching) {
+        self.restarts_followed = self.state.board.restart(browser);
+        self.own_restart = Some(self.restarts_followed);
+        self.launch(launching);
     }
 
     fn open(&mut self, url: Result<String>, viewport: Option<Viewport>, answer: Answers) {
@@ -1540,8 +1746,9 @@ impl Worker {
         if matches!(self.state.phase, Phase::NoBrowser { .. }) {
             return reply(answer, Err(not_ready(&self.state.phase)));
         }
-        if self.state.no_picture.is_some() {
-            self.retire_page(&Error::new(
+        let has_no_picture = self.state.no_picture.is_some();
+        if has_no_picture {
+            self.retire_page(Error::new(
                 ErrorCode::Unavailable,
                 "ページが応答しないため、ブラウザを再起動しました",
             ));
@@ -1561,10 +1768,17 @@ impl Worker {
                     reply(earlier, Err(replaced_by_another_open()));
                 }
             }
-            None => self.launch(Launching {
-                restart: None,
-                open: Some(answer),
-            }),
+            None => {
+                let launching = Launching {
+                    restart: None,
+                    open: Some(answer),
+                };
+                if has_no_picture {
+                    self.start_the_browser_anew(None, launching);
+                } else {
+                    self.launch(launching);
+                }
+            }
         }
         self.state.replace_the_target();
     }
@@ -1612,24 +1826,28 @@ impl Worker {
 
     fn edit_annotation(&mut self, id: u64, comment: String) -> Result<Reply> {
         let comment = checked_comment(comment)?;
-        let annotations = &self.state.feedback.annotations;
-        let at = annotations
-            .iter()
-            .position(|annotation| annotation.id == id)
-            .ok_or_else(|| no_annotation(id))?;
-        self.state
-            .change_feedback(|feedback| feedback.annotations[at].comment = comment);
-        let edited = self.state.feedback.annotations[at].clone();
+        let board = &self.state.board;
+        let is_there = |a: &Annotation| a.id == id;
+        if !board.feedback().annotations.iter().any(is_there) {
+            return Err(no_annotation(id));
+        }
+        let edited = board.change_feedback(|feedback| {
+            let annotation = feedback.annotations.iter_mut().find(|a| a.id == id);
+            annotation.map(|annotation| {
+                annotation.comment = comment;
+                annotation.clone()
+            })
+        });
+        let edited = edited.ok_or_else(|| no_annotation(id))?;
         Ok(Reply::Annotation(Box::new(edited)))
     }
 
     fn delete_annotation(&mut self, id: u64) -> Result<Reply> {
-        let annotations = &self.state.feedback.annotations;
-        if annotations.iter().all(|annotation| annotation.id != id) {
+        let board = &self.state.board;
+        if board.feedback().annotations.iter().all(|a| a.id != id) {
             return Err(no_annotation(id));
         }
-        self.state
-            .change_feedback(|feedback| feedback.annotations.retain(|a| a.id != id));
+        board.change_feedback(|feedback| feedback.annotations.retain(|a| a.id != id));
         Ok(Reply::Done)
     }
 
@@ -1656,14 +1874,14 @@ impl Worker {
     }
 
     fn compose_prompt(&mut self, answer: Answers) {
-        if self.state.feedback.annotations.is_empty() {
+        let feedback = self.state.board.feedback();
+        if feedback.annotations.is_empty() {
             let error = Error::new(ErrorCode::NotFound, "注釈がありません");
             return reply(answer, Err(error));
         }
         if let Err(error) = self.state.tidy_shots() {
             return reply(answer, Err(error));
         }
-        let feedback = self.state.feedback.clone();
         let named = feedback.frames.iter().map(|frame| {
             let id = self.state.shots.next_id()?;
             Ok((frame.clone(), self.state.shots.path(id, "annotated")))
@@ -1686,10 +1904,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub struct Host {
+pub(super) struct TabPlace {
+    pub family: Option<u64>,
+    pub is_a_blank_popup: bool,
+    pub board: Arc<Board>,
+    pub opener: Option<u64>,
+    pub viewport: Viewport,
+}
+
+pub(super) struct Host {
+    tab: u64,
+    pub(super) board: Arc<Board>,
     queue: SyncSender<Message>,
-    ended: Arc<Mutex<Option<String>>>,
-    last_watcher: AtomicU64,
+    ended: Arc<Mutex<Option<Ended>>>,
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -1706,10 +1933,7 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
 }
 
 impl Host {
-    pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
-        Self::start_within(config, launcher, Limits::OF_A_SESSION, now_ms())
-    }
-
+    #[cfg(test)]
     fn start_within(
         config: Config,
         launcher: Box<dyn Launcher>,
@@ -1717,16 +1941,40 @@ impl Host {
         now_ms: u64,
     ) -> Result<Arc<Host>> {
         let shots = Shots::open(&config.state, now_ms)?;
+        let place = TabPlace {
+            family: None,
+            is_a_blank_popup: false,
+            board: Board::new(now_ms, config.browser.clone()),
+            opener: None,
+            viewport: Viewport::DESKTOP,
+        };
+        Self::start_in(place, &config, shots, |_| launcher, limits)
+    }
+
+    pub fn start_in(
+        place: TabPlace,
+        config: &Config,
+        shots: Shots,
+        launcher: impl FnOnce(u64) -> Box<dyn Launcher>,
+        limits: Limits,
+    ) -> Result<Arc<Host>> {
+        let board = place.board.clone();
         let (queue, messages) = mpsc::sync_channel(QUEUE);
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
         let ended = Arc::new(Mutex::new(None));
-        let mut state = State::new(&config, shots, now_ms);
-        if let Err(left) = recordings::remove_what_was_never_finished(&config.state) {
+        let is_the_first_tab = board.tabs().is_empty();
+        let mut state = State::new(config, shots, place);
+        if is_the_first_tab
+            && let Err(left) = recordings::remove_what_was_never_finished(&config.state)
+        {
             let left = format!("未完の録画を削除できません: {left}");
             state.recorder.note(Level::Warning, &left);
         }
+        let tab = state.tab;
+        let launcher = launcher(tab);
         let host = queue.clone();
+        let without_threads = |_: &Error| board.remove(tab);
         spawn("web-preview-browser", move || {
             Keeper {
                 launcher,
@@ -1734,41 +1982,79 @@ impl Host {
                 host,
             }
             .run(errands);
-        })?;
-        spawn("web-preview-prompts", move || write_prompts(orders))?;
-        let now = Instant::now();
+        })
+        .inspect_err(without_threads)?;
+        spawn("web-preview-prompts", move || write_prompts(orders)).inspect_err(without_threads)?;
         let mut worker = Worker {
             state,
-            directory: config.state,
+            directory: config.state.clone(),
             live: None,
             lost: None,
             launching: None,
+            has_launched: false,
             retiring: 0,
             ending: None,
-            override_browser: config.browser,
+            restarts_followed: board.restarts(),
+            own_restart: None,
             keeper,
             prompts,
             behind_marks: Vec::new(),
             stopping: None,
             lease: config.lease,
-            started: now,
-            last_cli: None,
-            last_message: now,
+            last_message: Instant::now(),
             ended: ended.clone(),
         };
         spawn("web-preview-session", move || {
             worker.launch(Launching::default());
             worker.run(messages);
-        })?;
+        })
+        .inspect_err(without_threads)?;
         Ok(Arc::new(Host {
+            tab,
+            board,
             queue,
             ended,
-            last_watcher: AtomicU64::new(0),
         }))
     }
 
+    pub fn tab(&self) -> u64 {
+        self.tab
+    }
+
+    pub fn watch(&self, window: u64, outbox: Arc<Outbox>) {
+        let message = Message::Attach {
+            watcher: window,
+            outbox: outbox.clone(),
+        };
+        if self.queue.send(message).is_err() {
+            outbox.end(&self.ended().unwrap_or_default());
+        }
+    }
+
+    pub fn begin_a_turn(&self) {
+        let _ = self.queue.send(Message::BeginATurn);
+    }
+
+    pub fn unwatch(&self, window: u64) {
+        let _ = self.queue.send(Message::Detach { watcher: window });
+    }
+
+    pub fn leave(&self) -> Receiver<Result<Answer>> {
+        let (answer, answered) = mpsc::channel();
+        let message = Message::LeaveTheTab {
+            answer: answer.clone(),
+        };
+        if self.queue.send(message).is_err() {
+            reply(answer, Ok(plain(Reply::Done)));
+        }
+        answered
+    }
+
     fn end_error(&self) -> Error {
-        ended_error(&self.ended().unwrap_or_default())
+        let ended = lock(&self.ended);
+        ended
+            .as_ref()
+            .map_or_else(|| ended_error(""), |ended| ended.error.clone())
     }
 }
 
@@ -1793,23 +2079,19 @@ impl Session for Host {
     }
 
     fn attach(&self, outbox: Arc<Outbox>) -> u64 {
-        let watcher = self.last_watcher.fetch_add(1, Ordering::Relaxed) + 1;
-        let message = Message::Attach {
-            watcher,
-            outbox: outbox.clone(),
-        };
-        if self.queue.send(message).is_err() {
-            outbox.end(&self.ended().unwrap_or_default());
-        }
-        watcher
+        let window = self.board.admit_a_window();
+        self.watch(window, outbox);
+        window
     }
 
-    fn detach(&self, watcher: u64) {
-        let _ = self.queue.send(Message::Detach { watcher });
+    fn detach(&self, window: u64) {
+        self.board.dismiss(window);
+        self.unwatch(window);
     }
 
     fn ended(&self) -> Option<String> {
-        lock(&self.ended).clone()
+        let ended = lock(&self.ended);
+        ended.as_ref().map(|ended| ended.reason.clone())
     }
 }
 
@@ -1820,6 +2102,7 @@ pub(super) mod stage {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
+    use super::super::devtools::now_ms;
     use super::super::inspect::tests::show_a_button;
     use super::*;
     use crate::testkit::{Call, FakeBrowser, FakeLauncher, scratch};
@@ -1867,9 +2150,16 @@ pub(super) mod stage {
         let shots = Shots {
             directory: identity.into(),
             record: identity.into(),
-            last_id: 0,
+            last_id: Arc::default(),
         };
-        State::new(&config, shots, 1_000)
+        let place = TabPlace {
+            family: None,
+            is_a_blank_popup: false,
+            board: Board::new(1_000, None),
+            opener: None,
+            viewport: Viewport::DESKTOP,
+        };
+        State::new(&config, shots, place)
     }
 
     pub fn loader_of(url: &str) -> String {
@@ -2080,7 +2370,7 @@ pub(super) mod stage {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
@@ -2088,6 +2378,7 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::super::devtools::now_ms;
     use super::stage::*;
     use super::*;
     use crate::browser::CallId;
@@ -2531,20 +2822,20 @@ mod tests {
     #[test]
     fn the_ids_of_a_host_that_was_killed_are_not_used_again() {
         let files = scratch();
-        let mut killed = Shots::open(files.path(), 1_000).unwrap();
+        let killed = Shots::open(files.path(), 1_000).unwrap();
         for id in 1_001..=1_004 {
             assert_eq!(killed.next_id(), Ok(id));
         }
         drop(killed);
-        let mut next = Shots::open(files.path(), 900).unwrap();
+        let next = Shots::open(files.path(), 900).unwrap();
         assert_eq!(next.next_id(), Ok(1_005));
         assert_eq!(next.next_id(), Ok(1_006));
         drop(next);
-        let mut later = Shots::open(files.path(), 5_000).unwrap();
+        let later = Shots::open(files.path(), 5_000).unwrap();
         assert_eq!(later.next_id(), Ok(5_001));
         drop(later);
         std::fs::write(files.path().join(LAST_ID), u64::MAX.to_string()).unwrap();
-        let mut last = Shots::open(files.path(), 900).unwrap();
+        let last = Shots::open(files.path(), 900).unwrap();
         assert_eq!(last.next_id().unwrap_err().code, ErrorCode::Storage);
     }
 
@@ -2589,7 +2880,8 @@ mod tests {
                 lease: SOON,
             };
             let launcher = FakeLauncher::new();
-            let started = Host::start(config, Box::new(launcher.clone()));
+            let handed = Box::new(launcher.clone());
+            let started = Host::start_within(config, handed, Limits::OF_A_SESSION, now_ms());
             let refused = started.err().unwrap();
             assert_eq!(refused.code, ErrorCode::Storage);
             assert!(refused.message.contains(record.to_str().unwrap()));
@@ -3191,6 +3483,10 @@ mod tests {
     }
 
     impl Cdp for NewestSizeAnsweredFirst {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.cdp.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             let id = self.cdp.send(session, method, params)?;
             if method == RESIZES {
@@ -3219,6 +3515,10 @@ mod tests {
                 }
             }
             self.ready.pop()
+        }
+
+        fn heard(&self) -> u64 {
+            self.cdp.heard()
         }
     }
 
@@ -3318,6 +3618,10 @@ mod tests {
     }
 
     impl Cdp for FirstSizeUnanswered {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.cdp.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             let id = self.cdp.send(session, method, params)?;
             if method == RESIZES && self.is_kept_back.load(Ordering::Relaxed) {
@@ -3346,6 +3650,10 @@ mod tests {
                 return None;
             }
             Some(signal)
+        }
+
+        fn heard(&self) -> u64 {
+            self.cdp.heard()
         }
     }
 
@@ -4391,5 +4699,166 @@ mod tests {
         assert_eq!(notes[0].text, "一行目 二行目");
         let blank = stage.ask_from_shell(note("\n\n", None));
         assert_eq!(code(blank), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn a_still_page_that_is_filmed_takes_input_again_when_a_window_turns_back_to_it() {
+        let stage = Stage::opened();
+        film(&stage);
+        let window = Outbox::new();
+        let id = stage.host.board.admit_a_window();
+        stage.host.begin_a_turn();
+        stage.host.watch(id, window.clone());
+        stage.settle();
+        let live = stage.view().live;
+        let shown = std::iter::from_fn(|| window.next(Duration::ZERO));
+        let frames = shown.filter_map(|news| match news {
+            Outgoing::Frame(meta, _) => Some(meta.live),
+            _ => None,
+        });
+        assert_eq!(frames.collect::<Vec<_>>(), [live]);
+    }
+
+    #[test]
+    fn a_window_that_turns_back_learns_that_the_file_chooser_is_its_own() {
+        let stage = Stage::opened();
+        let window = stage.host.board.admit_a_window();
+        stage.host.watch(window, Outbox::new());
+        let press = InputEvent::Press {
+            x: 1.0,
+            y: 1.0,
+            button: crate::wire::Button::Left,
+            count: 1,
+            held: Vec::new(),
+            mods: Default::default(),
+        };
+        let pressed = stage
+            .host
+            .submit(stage.input(press), Origin::Widget(window));
+        wait_for(&pressed).unwrap();
+        stage.host.unwatch(window);
+        let opened = json!({"frameId": "main", "mode": "selectSingle", "backendNodeId": 42});
+        stage.emit(PAGE, "Page.fileChooserOpened", opened);
+        stage.until(|view| view.file_chooser.is_some());
+        let outbox = Outbox::new();
+        stage.host.begin_a_turn();
+        stage.host.watch(window, outbox.clone());
+        stage.settle();
+        let Some(Outgoing::Session(view)) = outbox.next(Duration::ZERO) else {
+            panic!("no view");
+        };
+        assert!(view.file_chooser.unwrap().is_for_the_window);
+    }
+
+    #[test]
+    fn pictures_of_several_tabs_are_tidied_side_by_side() {
+        let files = scratch();
+        let shots = Shots::open(files.path(), 1_000).unwrap();
+        for _ in 0..MAX_SHOTS + 200 {
+            let path = shots.path(shots.next_id().unwrap(), "shot");
+            std::fs::write(path, b"old").unwrap();
+        }
+        let tidied = thread::scope(|scope| {
+            let tabs = [(); 8].map(|()| scope.spawn(|| shots.keep_newest(&[])));
+            tabs.map(|tab| tab.join().unwrap())
+        });
+        assert_eq!(tidied, [(); 8].map(Ok));
+    }
+
+    #[test]
+    fn a_picture_of_the_document_before_takes_no_input_when_a_window_turns_back() {
+        let stage = Stage::opened();
+        film(&stage);
+        let casts = stage.browser.cdp.calls_of("Page.startScreencast").len();
+        stage.commit("http://localhost:3000/next");
+        stage.settle();
+        let window = Outbox::new();
+        let id = stage.host.board.admit_a_window();
+        stage.host.begin_a_turn();
+        stage.host.watch(id, window.clone());
+        stage.settle();
+        let live = stage.view().live;
+        while let Some(news) = window.next(Duration::ZERO) {
+            assert!(!matches!(news, Outgoing::Frame(meta, _) if meta.live == live));
+        }
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.wait_for_calls("Page.startScreencast", casts + 1);
+        stage.settle();
+        stage.emit(PAGE, "Page.screencastFrame", picture_of(320, 200));
+        let until = Instant::now() + SOON;
+        loop {
+            match window.next(Duration::from_millis(5)) {
+                Some(Outgoing::Frame(meta, _)) if meta.live == live => break,
+                _ => assert!(Instant::now() < until),
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_is_kept_when_its_tab_goes() {
+        let stage = Stage::opened();
+        film(&stage);
+        thread::sleep(Duration::from_millis(60));
+        wait_for(&stage.host.leave()).unwrap();
+        let kept = recordings::newest(stage.files.path()).unwrap();
+        let movie = crate::movie::Movie::open(&kept.expect("the recording")).unwrap();
+        assert_eq!(movie.frames(), 1);
+    }
+
+    #[test]
+    fn recordings_of_tabs_that_go_are_kept_up_to_the_same_number() {
+        let stage = Stage::opened();
+        film(&stage);
+        for id in 1..=crate::limits::MAX_RECORDINGS as u64 {
+            let earlier = recordings::directory_of(stage.files.path(), id);
+            std::fs::create_dir_all(&earlier).unwrap();
+            std::fs::write(earlier.join(recordings::FINISHED), b"earlier").unwrap();
+        }
+        wait_for(&stage.host.leave()).unwrap();
+        let left = std::fs::read_dir(recordings::directory(stage.files.path())).unwrap();
+        assert_eq!(left.count(), crate::limits::MAX_RECORDINGS);
+    }
+
+    #[test]
+    fn a_blank_popup_without_a_picture_says_so() {
+        let mut state = state_of("/repo");
+        (state.is_a_blank_popup, state.phase) = (true, Phase::Ready);
+        assert_eq!(state.shown_load(), Load::Loaded);
+        let reason = "no picture".to_owned();
+        state.no_picture = Some(reason.clone());
+        assert_eq!(state.shown_load(), Load::Failed { reason });
+    }
+
+    #[test]
+    fn a_recording_is_kept_when_the_session_ends_while_its_tab_goes() {
+        let stage = Stage::opened();
+        film(&stage);
+        stage.host.board.remove(stage.host.tab());
+        stage.host.board.end("the end");
+        stage.wait_for_end();
+        let kept = recordings::newest(stage.files.path()).unwrap();
+        assert!(kept.is_some());
+    }
+
+    #[test]
+    fn the_click_that_closes_a_tab_is_recorded() {
+        for _ in 0..10 {
+            let stage = Stage::opened();
+            film(&stage);
+            let press = stage.input(InputEvent::Press {
+                x: 12.0,
+                y: 34.0,
+                button: crate::wire::Button::Left,
+                count: 1,
+                held: Vec::new(),
+                mods: Default::default(),
+            });
+            let _pressed = stage.later(press);
+            wait_for(&stage.host.leave()).unwrap();
+            let kept = recordings::newest(stage.files.path()).unwrap().unwrap();
+            let told = std::fs::read(kept.with_file_name(recordings::STORY)).unwrap();
+            let story: crate::model::Story = serde_json::from_slice(&told).unwrap();
+            assert_eq!(story.clicks.len(), 1);
+        }
     }
 }

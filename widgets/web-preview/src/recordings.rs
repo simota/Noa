@@ -3,8 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_RECORDINGS;
+use crate::model::Story;
 
 pub const FINISHED: &str = "recording.mov";
+pub const STORY: &str = "annotations.json";
 pub const UNFINISHED: &str = "unfinished.mov";
 const ID_DIGITS: usize = 20;
 
@@ -50,18 +52,56 @@ fn was_never_finished(recording: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
-    let movies = all(state)?
+fn finished(state: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut finished = Vec::new();
+    for recording in all(state)? {
+        match fs::metadata(recording.join(FINISHED)) {
+            Ok(movie) if movie.is_file() => finished.push((movie.modified()?, recording)),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    finished.sort_unstable();
+    Ok(finished
         .into_iter()
-        .map(|recording| recording.join(FINISHED));
-    Ok(movies.filter(|movie| movie.is_file()).next_back())
+        .map(|(_, recording)| recording)
+        .collect())
+}
+
+pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
+    let newest = finished(state)?.pop();
+    Ok(newest.map(|recording| recording.join(FINISHED)))
+}
+
+fn tab_of(recording: &Path) -> Option<u64> {
+    let told = fs::read(recording.join(STORY)).ok()?;
+    let story: Story = serde_json::from_slice(&told).ok()?;
+    Some(story.tab)
+}
+
+pub fn newest_of(state: &Path, tab: u64) -> io::Result<Option<PathBuf>> {
+    let mut newest_first = finished(state)?.into_iter().rev();
+    let newest = newest_first.find(|recording| tab_of(recording) == Some(tab));
+    Ok(newest.map(|recording| recording.join(FINISHED)))
 }
 
 pub fn keep_the_newest(state: &Path) -> io::Result<()> {
-    let mut finished = all(state)?;
-    finished.retain(|recording| recording.join(FINISHED).is_file());
+    let finished = finished(state)?;
     let surplus = finished.len().saturating_sub(MAX_RECORDINGS);
-    finished[..surplus].iter().try_for_each(fs::remove_dir_all)
+    finished[..surplus].iter().try_for_each(|r| remove(r))
+}
+
+fn remove(recording: &Path) -> io::Result<()> {
+    loop {
+        match fs::remove_dir_all(recording) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !recording.exists() {
+                    return Ok(());
+                }
+            }
+            removed => return removed,
+        }
+    }
 }
 
 pub fn remove_what_was_never_finished(state: &Path) -> io::Result<()> {
@@ -134,5 +174,38 @@ mod tests {
         put(&nested, Some("notes.txt"));
         remove_what_was_never_finished(state.path()).unwrap();
         assert!(nested.join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn a_recording_that_was_finished_last_is_the_newest_however_early_it_began() {
+        let state = scratch();
+        let finish = |id: u64| {
+            put(&directory_of(state.path(), id), Some(FINISHED));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        (2..12).for_each(finish);
+        finish(1);
+        keep_the_newest(state.path()).unwrap();
+        let first = directory_of(state.path(), 1).join(FINISHED);
+        assert!(first.is_file());
+        assert_eq!(newest(state.path()).unwrap(), Some(first));
+        assert!(!directory_of(state.path(), 2).exists());
+    }
+
+    #[test]
+    fn recordings_that_several_tabs_tidy_at_once_are_all_tidied() {
+        for _ in 0..30 {
+            let state = scratch();
+            for id in 0..40 {
+                put(&directory_of(state.path(), id), Some(FINISHED));
+            }
+            let tidied = std::thread::scope(|scope| {
+                let tidy = || keep_the_newest(state.path()).map_err(|error| error.kind());
+                let tabs = [(); 6].map(|()| scope.spawn(tidy));
+                tabs.map(|tab| tab.join().unwrap())
+            });
+            assert_eq!(tidied, [Ok(()); 6]);
+            assert_eq!(all(state.path()).unwrap().len(), MAX_RECORDINGS);
+        }
     }
 }

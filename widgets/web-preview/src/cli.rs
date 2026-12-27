@@ -24,7 +24,7 @@ use crate::model::{
 };
 use crate::narration::{self, Narration};
 use crate::service::Claim;
-use crate::session::host::Host;
+use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
 use crate::wire::{Button, Reply, Request, Shot, UploadTo};
 use crate::{frame, jpeg, movie, paths, recordings};
@@ -48,11 +48,24 @@ Usage:
   web-preview-control upload FILE... [--selector S]
   web-preview-control evaluate EXPRESSION
   web-preview-control feedback list [--prompt]
+  web-preview-control tab list
+  web-preview-control tab new [URL] [--viewport ...] [--background] [--timeout-secs N]
+  web-preview-control tab (select | close) ID
   web-preview-control close
   web-preview-control serve [--browser PATH]
 
 Every command takes --repo PATH, which defaults to the current directory. One
 worktree has one session, shared with the Web Preview window.
+
+A session has up to 10 tabs in one browser: they share cookies and storage, and
+a page reaches the ones it opened. A page that opens a window gets a new tab,
+which becomes the active one when its opener was. Every command that looks at
+or acts on a page goes to the active tab, the one the window shows, or to the
+one --tab ID names, without making it active. tab list and status print the
+tabs; \"opener\" is the tab whose page opened it. Each tab has its own viewport,
+console, network, notes and recording; annotations are listed for all of them.
+tab new opens URL like open does, and --background leaves the active tab as it
+is. The last tab cannot be closed: close ends the session.
 
 open starts the session if there is none, opens URL and waits for the load, 30
 seconds unless --timeout-secs says otherwise. URL is http, https or, inside a
@@ -183,6 +196,15 @@ enum Command {
     FeedbackList {
         prompt: bool,
     },
+    Tabs,
+    TabNew {
+        url: Option<String>,
+        viewport: Option<Viewport>,
+        background: bool,
+        limit: Duration,
+    },
+    TabSelect(u64),
+    TabClose(u64),
     Close,
     Serve {
         browser: Option<PathBuf>,
@@ -217,6 +239,7 @@ impl Video {
 struct Invocation {
     command: Command,
     repo: PathBuf,
+    tab: Option<u64>,
 }
 
 struct Accepted {
@@ -238,6 +261,8 @@ const fn accepts(
 }
 
 const REPO: &str = "--repo";
+const TAB: &str = "--tab";
+const WITHOUT_A_TAB: [&str; 5] = ["compare", "feedback", "tab", "close", "serve"];
 const COMMANDS: &[Accepted] = &[
     accepts("open", &["--viewport", "--timeout-secs"], &[]),
     accepts("status", &[], &[]),
@@ -253,6 +278,7 @@ const COMMANDS: &[Accepted] = &[
     accepts("upload", &["--selector"], &[]),
     accepts("evaluate", &[], &[]),
     accepts("feedback", &[], &["--prompt"]),
+    accepts("tab", &["--viewport", "--timeout-secs"], &["--background"]),
     accepts("close", &[], &[]),
     accepts("serve", &["--browser"], &[]),
 ];
@@ -304,8 +330,9 @@ impl Given {
                 return Err(format!("{flag} に値は指定できません"));
             }
             self.flags.insert(flag)
-        } else if let Some(option) = [REPO]
+        } else if let Some(option) = [REPO, TAB]
             .iter()
+            .filter(|option| **option != TAB || !WITHOUT_A_TAB.contains(&accepted.name))
             .chain(accepted.values)
             .find(|option| **option == name)
         {
@@ -405,21 +432,59 @@ impl Given {
         }
     }
 
+    fn viewport(&mut self) -> Parsed<Option<Viewport>> {
+        let given = self.values.remove("--viewport");
+        given
+            .map(|text| Viewport::parse(&text).map_err(|error| error.message))
+            .transpose()
+    }
+
+    fn time_limit(&mut self) -> Parsed<Duration> {
+        match self.number("--timeout-secs", false)? {
+            Some(seconds) => Some(Duration::from_secs(seconds))
+                .filter(|limit| Instant::now().checked_add(*limit).is_some())
+                .ok_or_else(|| "--timeout-secs が大きすぎます".into()),
+            None => Ok(DEFAULT_LOAD_LIMIT),
+        }
+    }
+
+    fn tab_command(&mut self) -> Parsed<Command> {
+        let verb = self.plain_operand("list、new、select、close のどれか")?;
+        let has_an_option = !self.flags.is_empty() || self.values.keys().any(|name| *name != REPO);
+        if verb != "new" && has_an_option {
+            return Err(
+                "--viewport、--timeout-secs、--background は tab new で指定してください".into(),
+            );
+        }
+        Ok(match verb.as_str() {
+            "list" => Command::Tabs,
+            "new" => Command::TabNew {
+                url: match self.operands.is_empty() {
+                    true => None,
+                    false => Some(self.plain_operand("URL")?),
+                },
+                viewport: self.viewport()?,
+                background: self.flag("--background"),
+                limit: self.time_limit()?,
+            },
+            "select" => Command::TabSelect(self.tab_operand()?),
+            "close" => Command::TabClose(self.tab_operand()?),
+            other => return Err(format!("tab {other} はありません")),
+        })
+    }
+
+    fn tab_operand(&mut self) -> Parsed<u64> {
+        let id = self.plain_operand("タブの番号")?;
+        id.parse()
+            .map_err(|_| format!("タブの番号には整数が必要です: {id}"))
+    }
+
     fn command(&mut self, name: &str) -> Parsed<Command> {
         Ok(match name {
             "open" => Command::Open {
                 url: self.plain_operand("URL")?,
-                viewport: self
-                    .values
-                    .remove("--viewport")
-                    .map(|text| Viewport::parse(&text).map_err(|error| error.message))
-                    .transpose()?,
-                limit: match self.number("--timeout-secs", false)? {
-                    Some(seconds) => Some(Duration::from_secs(seconds))
-                        .filter(|limit| Instant::now().checked_add(*limit).is_some())
-                        .ok_or("--timeout-secs が大きすぎます")?,
-                    None => DEFAULT_LOAD_LIMIT,
-                },
+                viewport: self.viewport()?,
+                limit: self.time_limit()?,
             },
             "status" => Command::Status,
             "screenshot" if self.flag("--full-page") && self.flag("--annotated") => {
@@ -437,7 +502,8 @@ impl Given {
             },
             "record" => match self.plain_operand("start か stop")?.as_str() {
                 "start"
-                    if !self.flags.is_empty() || self.values.keys().any(|name| *name != REPO) =>
+                    if !self.flags.is_empty()
+                        || self.values.keys().any(|name| ![REPO, TAB].contains(name)) =>
                 {
                     return Err(
                         "--annotated、--out、--stills は record stop で指定してください".into(),
@@ -546,6 +612,7 @@ impl Given {
                 },
                 other => return Err(format!("feedback {other} はありません")),
             },
+            "tab" => self.tab_command()?,
             "close" => Command::Close,
             "serve" => Command::Serve {
                 browser: self.path("--browser"),
@@ -571,6 +638,7 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
     if given.asks_for_help {
         return Ok(None);
     }
+    let tab = given.number(TAB, false)?;
     let command = given.command(&name)?;
     if let Some(extra) = given.operands.pop_front() {
         return Err(match extra {
@@ -582,7 +650,7 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
         Some(repo) => repo,
         None => std::env::current_dir().map_err(|error| error.to_string())?,
     };
-    Ok(Some(Invocation { command, repo }))
+    Ok(Some(Invocation { command, repo, tab }))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -644,8 +712,23 @@ fn session_output(view: &SessionView) -> Output {
                 "multiple": chooser.multiple,
             })),
             "recording": view.recording,
+            "tab": view.tab,
+            "tabs": view.tabs.iter().map(|tab| json!({
+                "id": tab.id,
+                "active": tab.is_active,
+                "opener": tab.opener,
+                "load": state_only(&tab.load),
+                "viewport": tab.viewport,
+                "frozen": tab.is_frozen,
+                "crashed": tab.is_down,
+            })).collect::<Vec<_>>(),
         }),
         page: json!({
+            "tabs": view.tabs.iter().map(|tab| json!({
+                "id": tab.id,
+                "url": tab.url,
+                "title": tab.title,
+            })).collect::<Vec<_>>(),
             "url": view.url,
             "title": view.title,
             "load_reason": load_reason,
@@ -765,39 +848,56 @@ fn time_left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-fn ask(identity: &Path, request: &Request) -> Result<Reply> {
-    ask_before(identity, request, Instant::now() + REQUEST_LIMIT)
+struct Place {
+    identity: PathBuf,
+    tab: Option<u64>,
 }
 
-fn ask_before(identity: &Path, request: &Request, deadline: Instant) -> Result<Reply> {
-    Client::connect_before(identity, deadline)?
+impl Place {
+    fn request(&self, request: &Request) -> Request {
+        match self.tab {
+            Some(tab) => request.clone().in_tab(tab),
+            None => request.clone(),
+        }
+    }
+}
+
+fn ask(place: &Place, request: &Request) -> Result<Reply> {
+    ask_before(place, request, Instant::now() + REQUEST_LIMIT)
+}
+
+fn ask_before(place: &Place, request: &Request, deadline: Instant) -> Result<Reply> {
+    Client::connect_before(&place.identity, deadline)?
         .ok_or_else(no_session)?
-        .request(request, time_left(deadline))
+        .request(&place.request(request), time_left(deadline))
         .map(|answer| answer.reply)
 }
 
-fn act(identity: &Path, request: &Request) -> Result<Output> {
-    match ask(identity, request)? {
+fn act(place: &Place, request: &Request) -> Result<Output> {
+    match ask(place, request)? {
         Reply::Done => Ok(Output::default()),
         _ => Err(unexpected()),
     }
 }
 
-fn session_before(identity: &Path, deadline: Instant) -> Result<SessionView> {
-    match ask_before(identity, &Request::Status, deadline)? {
+fn session_before(place: &Place, deadline: Instant) -> Result<SessionView> {
+    match ask_before(place, &Request::Status, deadline)? {
         Reply::Session(view) => Ok(*view),
         _ => Err(unexpected()),
     }
 }
 
-fn status(identity: &Path) -> Result<Output> {
-    let Some(mut client) = Client::connect(identity)? else {
+fn status(place: &Place) -> Result<Output> {
+    let Some(mut client) = Client::connect(&place.identity)? else {
         return Ok(Output {
             result: json!({ "running": false }),
             page: Value::Null,
         });
     };
-    match client.request(&Request::Status, REQUEST_LIMIT)?.reply {
+    match client
+        .request(&place.request(&Request::Status), REQUEST_LIMIT)?
+        .reply
+    {
         Reply::Session(view) => Ok(session_output(&view)),
         _ => Err(unexpected()),
     }
@@ -821,37 +921,99 @@ fn outcome_of_the_load(view: &SessionView) -> Option<Result<Output>> {
     }
 }
 
-fn open(
-    identity: &Path,
-    url: String,
-    viewport: Option<Viewport>,
-    limit: Duration,
-) -> Result<Output> {
+fn in_time(deadline: Instant, limit: Duration, what: &str) -> Result<()> {
+    if Instant::now() < deadline {
+        return Ok(());
+    }
+    let seconds = limit.as_secs();
+    Err(Error::new(
+        ErrorCode::Timeout,
+        format!("{seconds} 秒以内に{what}"),
+    ))
+}
+
+fn open(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
     let deadline = Instant::now() + limit;
-    let in_time = |what: &str| {
-        if Instant::now() < deadline {
-            return Ok(());
-        }
-        let seconds = limit.as_secs();
-        Err(Error::new(
-            ErrorCode::Timeout,
-            format!("{seconds} 秒以内に{what}"),
-        ))
-    };
+    let in_time = |what: &str| in_time(deadline, limit, what);
     let loaded_in_time = || in_time("読み込みが終わりませんでした。status で状態を確認できます");
-    let connected = Client::connect_or_start_before(identity, deadline);
+    let connected = Client::connect_or_start_before(&place.identity, deadline);
     in_time("プレビューのサービスに接続できませんでした。ページは開いていません")?;
-    let answered = connected?.request(&Request::Open { url, viewport }, time_left(deadline));
+    let answered = connected?.request(&place.request(request), time_left(deadline));
     loaded_in_time()?;
-    answered?;
+    let tab = match answered?.reply {
+        Reply::Session(opened) if opened.tab != 0 => Some(opened.tab),
+        _ => place.tab,
+    };
+    let opened = Place {
+        identity: place.identity.clone(),
+        tab,
+    };
     loop {
-        let view = session_before(identity, deadline);
+        let view = session_before(&opened, deadline);
         loaded_in_time()?;
+        let view = view.map_err(|error| match error.code {
+            ErrorCode::NotFound => Error::new(
+                ErrorCode::OutcomeUnknown,
+                format!(
+                    "読み込みの途中でタブが閉じました。ページは開かれた可能性があります: {error}"
+                ),
+            ),
+            _ => error,
+        });
         if let Some(outcome) = outcome_of_the_load(&view?) {
             return outcome;
         }
         thread::sleep(LOAD_POLL.min(time_left(deadline)));
     }
+}
+
+fn the_tab_on_show(place: &Place) -> Result<Place> {
+    let Reply::Session(view) = ask(place, &Request::Status)? else {
+        return Err(unexpected());
+    };
+    Ok(Place {
+        identity: place.identity.clone(),
+        tab: Some(view.tab).filter(|tab| *tab != 0),
+    })
+}
+
+fn blank_tab(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
+    let deadline = Instant::now() + limit;
+    let in_time = |what: &str| in_time(deadline, limit, what);
+    let connected = Client::connect_or_start_before(&place.identity, deadline);
+    in_time("プレビューのサービスに接続できませんでした。タブは開いていません")?;
+    let answered = connected?.request(request, time_left(deadline));
+    in_time("タブを開いたことを確認できませんでした。tab list で確認できます")?;
+    let Reply::Session(mut view) = answered?.reply else {
+        return Err(unexpected());
+    };
+    let opened = Place {
+        identity: place.identity.clone(),
+        tab: Some(view.tab).filter(|tab| *tab != 0),
+    };
+    while view.phase == Phase::Starting {
+        in_time("タブの準備が終わりませんでした。status で状態を確認できます")?;
+        thread::sleep(LOAD_POLL.min(time_left(deadline)));
+        let latest = session_before(&opened, deadline);
+        if Instant::now() < deadline {
+            *view = latest?;
+        }
+    }
+    match (view.phase == Phase::Ready, outcome_of_the_load(&view)) {
+        (false, Some(outcome)) => outcome,
+        _ => Ok(session_output(&view)),
+    }
+}
+
+fn list_of_tabs(place: &Place) -> Result<Output> {
+    let Reply::Session(view) = ask(place, &Request::Status)? else {
+        return Err(unexpected());
+    };
+    let Output { result, page } = session_output(&view);
+    Ok(Output {
+        result: json!({ "tabs": result["tabs"] }),
+        page: json!({ "tabs": page["tabs"] }),
+    })
 }
 
 fn not_written(out: &Path, reason: impl std::fmt::Display) -> Error {
@@ -983,15 +1145,15 @@ fn size_of_video(video: &Path, size_of_the_mov: (u32, u32)) -> Result<(u32, u32)
 }
 
 fn stop_recording(
-    identity: &Path,
+    place: &Place,
     annotated: bool,
     out: Option<PathBuf>,
     stills: u32,
 ) -> Result<Output> {
     let outs = new_files(out, annotated)?;
-    let stopped = ask(identity, &Request::RecordStop { stills, annotated });
+    let stopped = ask(place, &Request::RecordStop { stills, annotated });
     let Reply::Recording(recording) =
-        stopped.map_err(|error| beside_the_last_recording(identity, error))?
+        stopped.map_err(|error| beside_the_last_recording(place, error))?
     else {
         return Err(unexpected());
     };
@@ -999,7 +1161,7 @@ fn stop_recording(
         let is_there = format!("{error}。録画は {} にあります", recording.path.display());
         Error::new(error.code, is_there)
     })?;
-    if let Err(left) = recordings::keep_the_newest(&paths::state_dir(identity)?) {
+    if let Err(left) = recordings::keep_the_newest(&paths::state_dir(&place.identity)?) {
         eprintln!("古い録画を整理できません: {left}");
     }
     Ok(Output {
@@ -1008,12 +1170,20 @@ fn stop_recording(
     })
 }
 
-fn beside_the_last_recording(identity: &Path, error: Error) -> Error {
-    let state = paths::state_dir(identity).ok();
-    let newest = state.and_then(|state| recordings::newest(&state).ok()?);
+fn beside_the_last_recording(place: &Place, error: Error) -> Error {
+    let state = paths::state_dir(&place.identity).ok();
+    let newest = state.and_then(|state| match place.tab {
+        Some(tab) => recordings::newest_of(&state, tab).ok()?,
+        None => recordings::newest(&state).ok()?,
+    });
+    let of_the_tab = place.tab.map(|tab| format!("タブ {tab} で"));
     match (error.code, newest) {
         (ErrorCode::NotFound | ErrorCode::Unavailable, Some(movie)) => {
-            let is_there = format!("{error}。最後に完成した録画は {} です", movie.display());
+            let is_there = format!(
+                "{error}。{}最後に完成した録画は {} です",
+                of_the_tab.unwrap_or_default(),
+                movie.display()
+            );
             Error::new(error.code, is_there)
         }
         _ => error,
@@ -1072,8 +1242,8 @@ fn handed_over(
     Ok(result)
 }
 
-fn notes(identity: &Path, request: &Request) -> Result<Vec<Note>> {
-    match ask(identity, request)? {
+fn notes(place: &Place, request: &Request) -> Result<Vec<Note>> {
+    match ask(place, request)? {
         Reply::Notes(notes) => Ok(notes),
         _ => Err(unexpected()),
     }
@@ -1106,26 +1276,26 @@ fn unless_the_page_changed<T>(measured: Result<T>) -> Result<Option<T>> {
     }
 }
 
-fn measured(identity: &Path, notes: &[Note]) -> Result<Measured> {
-    let place = |note: &Note| {
+fn measured(place: &Place, notes: &[Note]) -> Result<Measured> {
+    let rect_of = |note: &Note| {
         let Some(selector) = &note.selector else {
             return Ok(None);
         };
         let target = Target::Selector(selector.clone());
-        match unless_the_page_changed(ask(identity, &Request::Inspect { target }))? {
+        match unless_the_page_changed(ask(place, &Request::Inspect { target }))? {
             Some(Reply::Element(element)) => Ok(Some(element.rect)),
             Some(_) => Err(unexpected()),
             None => Ok(None),
         }
     };
-    let css_width = match unless_the_page_changed(ask(identity, &Request::PageWidth))? {
+    let css_width = match unless_the_page_changed(ask(place, &Request::PageWidth))? {
         Some(Reply::Value(width)) => width.as_f64().filter(|width| *width >= 1.0),
         Some(_) => return Err(unexpected()),
         None => None,
     };
     Ok(Measured {
         css_width,
-        places: notes.iter().map(place).collect::<Result<_>>()?,
+        places: notes.iter().map(rect_of).collect::<Result<_>>()?,
     })
 }
 
@@ -1135,13 +1305,13 @@ struct Annotated {
 }
 
 fn annotated_picture(
-    identity: &Path,
+    place: &Place,
     shot: &Path,
     noted: &[Note],
     before: &Measured,
 ) -> Result<Annotated> {
-    let after = measured(identity, noted)?;
-    let latest = notes(identity, &Request::Notes)?;
+    let after = measured(place, noted)?;
+    let latest = notes(place, &Request::Notes)?;
     let png = fs::read(shot).map_err(|error| not_written(shot, error))?;
     let image = frame::decode(ImageFormat::Png, &png)?;
     let css_width = after
@@ -1173,14 +1343,22 @@ fn annotated_picture(
 }
 
 fn screenshot(
-    identity: &Path,
+    place: &Place,
     full_page: bool,
     annotated: bool,
     out: Option<PathBuf>,
 ) -> Result<Output> {
     let (out, annotated_out) = new_files(out, annotated)?;
+    let place = &if annotated {
+        the_tab_on_show(place)?
+    } else {
+        Place {
+            identity: place.identity.clone(),
+            tab: place.tab,
+        }
+    };
     let notes = if annotated {
-        notes(identity, &Request::Notes)?
+        notes(place, &Request::Notes)?
     } else {
         Vec::new()
     };
@@ -1191,7 +1369,7 @@ fn screenshot(
         ));
     }
     let before = if annotated {
-        Some(measured(identity, &notes)?)
+        Some(measured(place, &notes)?)
     } else {
         None
     };
@@ -1199,14 +1377,14 @@ fn screenshot(
         path,
         width,
         height,
-    }) = ask(identity, &Request::Screenshot { full_page })?
+    }) = ask(place, &Request::Screenshot { full_page })?
     else {
         return Err(unexpected());
     };
     let mut result = json!({ "width": width, "height": height });
     let mut annotated_made = None;
     if let Some(before) = before {
-        let made = annotated_picture(identity, &path, &notes, &before)?;
+        let made = annotated_picture(place, &path, &notes, &before)?;
         result["notes_without_box"] = json!(made.without_a_box);
         annotated_made = Some(made.path);
     }
@@ -1271,21 +1449,21 @@ fn compare(identity: &Path, sides: &[PathBuf; 2], out: PathBuf) -> Result<Output
     })
 }
 
-fn feedback(identity: &Path) -> Result<Feedback> {
-    match ask(identity, &Request::FeedbackList)? {
+fn feedback(place: &Place) -> Result<Feedback> {
+    match ask(place, &Request::FeedbackList)? {
         Reply::Feedback(feedback) => Ok(feedback),
         _ => Err(unexpected()),
     }
 }
 
-fn feedback_with_prompt(identity: &Path) -> Result<Output> {
-    let mut listed = feedback(identity)?;
+fn feedback_with_prompt(place: &Place) -> Result<Output> {
+    let mut listed = feedback(place)?;
     for _ in 0..PROMPT_ATTEMPTS {
         if listed.annotations.is_empty() {
             return Ok(feedback_output(&listed));
         }
-        let drafted = ask(identity, &Request::FeedbackPrompt);
-        let latest = feedback(identity)?;
+        let drafted = ask(place, &Request::FeedbackPrompt);
+        let latest = feedback(place)?;
         if latest == listed {
             let Reply::Prompt(draft) = drafted? else {
                 return Err(unexpected());
@@ -1390,7 +1568,7 @@ fn serve(repo: &Path, browser: Option<PathBuf>) -> Result<()> {
         browser,
         lease: CLI_LEASE,
     };
-    let host = Host::start(config, Box::new(launcher))?;
+    let host = Tabs::start(config, Box::new(launcher))?;
     serve_until_the_end(claim, host, &STOP, || started(true))
 }
 
@@ -1430,44 +1608,47 @@ fn print(output: Value) -> Result<()> {
         .map_err(|error| Error::new(ErrorCode::Storage, format!("出力できません: {error}")))
 }
 
-fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
-    let identity = &paths::identity_of(&repo)?;
+fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
+    let place = &Place {
+        identity: paths::identity_of(&repo)?,
+        tab,
+    };
     let output = match command {
         Command::Serve { browser } => return serve(&repo, browser),
         Command::Open {
             url,
             viewport,
             limit,
-        } => open(identity, url, viewport, limit),
-        Command::Status => status(identity),
+        } => open(place, &Request::Open { url, viewport }, limit),
+        Command::Status => status(place),
         Command::Screenshot {
             full_page,
             annotated,
             out,
-        } => screenshot(identity, full_page, annotated, out),
-        Command::RecordStart => act(identity, &Request::RecordStart),
+        } => screenshot(place, full_page, annotated, out),
+        Command::RecordStart => act(place, &Request::RecordStart),
         Command::RecordStop {
             annotated,
             out,
             stills,
-        } => stop_recording(identity, annotated, out, stills),
-        Command::Notes => Ok(notes_output(&notes(identity, &Request::Notes)?)),
+        } => stop_recording(place, annotated, out, stills),
+        Command::Notes => Ok(notes_output(&notes(place, &Request::Notes)?)),
         Command::NoteAdd { text, selector } => {
             let text = text_of(text)?;
             let request = Request::NoteAdd { text, selector };
-            Ok(notes_output(&notes(identity, &request)?))
+            Ok(notes_output(&notes(place, &request)?))
         }
-        Command::NotesClear => act(identity, &Request::NotesClear),
-        Command::Compare { sides, out } => compare(identity, &sides, out),
-        Command::Console(filter) => match ask(identity, &Request::Console { filter })? {
+        Command::NotesClear => act(place, &Request::NotesClear),
+        Command::Compare { sides, out } => compare(&place.identity, &sides, out),
+        Command::Console(filter) => match ask(place, &Request::Console { filter })? {
             Reply::Console(entries) => Ok(console_output(&entries)),
             _ => Err(unexpected()),
         },
-        Command::Network(filter) => match ask(identity, &Request::Network { filter })? {
+        Command::Network(filter) => match ask(place, &Request::Network { filter })? {
             Reply::Network(entries) => Ok(network_output(&entries)),
             _ => Err(unexpected()),
         },
-        Command::Inspect(target) => match ask(identity, &Request::Inspect { target })? {
+        Command::Inspect(target) => match ask(place, &Request::Inspect { target })? {
             Reply::Element(element) => Ok(element_output(&element)),
             _ => Err(unexpected()),
         },
@@ -1476,7 +1657,7 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
             button,
             count,
         } => act(
-            identity,
+            place,
             &Request::Click {
                 target,
                 button,
@@ -1488,7 +1669,7 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
             target,
             submit,
         } => act(
-            identity,
+            place,
             &Request::Type {
                 text: text_of(text)?,
                 target,
@@ -1500,11 +1681,11 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
                 .iter()
                 .map(|file| absolute(file))
                 .collect::<Result<_>>()?;
-            act(identity, &Request::Upload { to, files })
+            act(place, &Request::Upload { to, files })
         }
         Command::Evaluate(expression) => {
             let expression = text_of(expression)?;
-            match ask(identity, &Request::Evaluate { expression })? {
+            match ask(place, &Request::Evaluate { expression })? {
                 Reply::Value(value) => Ok(Output {
                     result: Value::Null,
                     page: json!({ "value": value }),
@@ -1512,9 +1693,33 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
                 _ => Err(unexpected()),
             }
         }
-        Command::FeedbackList { prompt: true } => feedback_with_prompt(identity),
-        Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(identity)?)),
-        Command::Close => close(identity),
+        Command::FeedbackList { prompt: true } => feedback_with_prompt(place),
+        Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(place)?)),
+        Command::Tabs => list_of_tabs(place),
+        Command::TabNew {
+            url,
+            viewport,
+            background,
+            limit,
+        } => {
+            let has_an_address = url.is_some();
+            let request = Request::TabNew {
+                url,
+                viewport,
+                background,
+            };
+            if has_an_address {
+                open(place, &request, limit)
+            } else {
+                blank_tab(place, &request, limit)
+            }
+        }
+        Command::TabSelect(tab) => match ask(place, &Request::TabSelect { tab })? {
+            Reply::Session(view) => Ok(session_output(&view)),
+            _ => Err(unexpected()),
+        },
+        Command::TabClose(tab) => act(place, &Request::TabClose { tab }),
+        Command::Close => close(&place.identity),
     }?;
     print(output.json())
 }
@@ -1594,6 +1799,55 @@ mod tests {
             failure: failure.map(str::to_owned),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_command_names_its_tab_and_the_others_refuse_one() {
+        let tab = |line: &[&str]| parsed(line).unwrap().unwrap().tab;
+        assert_eq!(tab(&["status", "--tab", "3"]), Some(3));
+        assert_eq!(tab(&["record", "start", "--tab=3"]), Some(3));
+        assert_eq!(tab(&["status"]), None);
+        for line in [
+            &["close", "--tab", "3"][..],
+            &["tab", "list", "--tab", "3"],
+            &["feedback", "list", "--tab", "3"],
+            &["status", "--tab", "0"],
+            &["status", "--tab", "first"],
+        ] {
+            assert!(parsed(line).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn tabs_are_listed_opened_chosen_and_closed() {
+        assert_eq!(command(&["tab", "list"]), Command::Tabs);
+        assert_eq!(command(&["tab", "select", "3"]), Command::TabSelect(3));
+        assert_eq!(command(&["tab", "close", "3"]), Command::TabClose(3));
+        let new = |url: Option<&str>, viewport, background| Command::TabNew {
+            url: url.map(str::to_owned),
+            viewport,
+            background,
+            limit: DEFAULT_LOAD_LIMIT,
+        };
+        assert_eq!(command(&["tab", "new"]), new(None, None, false));
+        let line = [
+            "tab",
+            "new",
+            "localhost:1",
+            "--viewport=mobile",
+            "--background",
+        ];
+        let mobile = Some(Viewport::MOBILE);
+        assert_eq!(command(&line), new(Some("localhost:1"), mobile, true));
+        for line in [
+            &["tab"][..],
+            &["tab", "move"],
+            &["tab", "select"],
+            &["tab", "close", "last"],
+            &["tab", "select", "3", "--background"],
+        ] {
+            assert!(parsed(line).is_err(), "{line:?}");
         }
     }
 

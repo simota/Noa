@@ -931,6 +931,9 @@ mod tests {
             target: 1,
             file_chooser: None,
             recording: None,
+            tab: 0,
+            turn: 0,
+            tabs: Vec::new(),
         }
     }
 

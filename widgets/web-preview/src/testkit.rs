@@ -111,6 +111,9 @@ pub fn session_view() -> SessionView {
         target: 1,
         file_chooser: None,
         recording: None,
+        tab: 0,
+        turn: 0,
+        tabs: Vec::new(),
     }
 }
 
@@ -127,6 +130,7 @@ type Script = Box<dyn FnMut(&Call) -> Result<Value> + Send>;
 #[derive(Default)]
 struct CdpState {
     calls: Vec<Call>,
+    heard: u64,
     once: HashMap<String, VecDeque<Result<Value>>>,
     scripts: HashMap<String, Script>,
     held: HashSet<String>,
@@ -137,6 +141,7 @@ struct CdpState {
 
 impl CdpState {
     fn answer_to(&mut self, call: &Call) -> Result<Value> {
+        self.heard += 1;
         if let Some(result) = self
             .once
             .get_mut(&call.method)
@@ -256,6 +261,7 @@ impl FakeCdp {
 
     pub fn emit(&self, session: Option<&str>, method: &str, params: Value) {
         self.change(|state| {
+            state.heard += 1;
             state.signals.push_back(CdpSignal::Event(CdpEvent {
                 session: session.map(str::to_owned),
                 method: method.to_owned(),
@@ -338,6 +344,14 @@ impl Cdp for FakeCdp {
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
         self.wait_until(wait, |state| state.signals.pop_front())
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(self.clone())
+    }
+
+    fn heard(&self) -> u64 {
+        self.state().heard
     }
 }
 

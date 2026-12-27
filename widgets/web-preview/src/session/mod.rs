@@ -6,11 +6,13 @@ use crate::error::Result;
 use crate::outbox::Outbox;
 use crate::wire::{Reply, Request};
 
+mod board;
 pub mod devtools;
 mod film;
 pub mod host;
 pub mod inspect;
 mod page;
+pub mod tabs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {

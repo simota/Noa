@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview opens up to 10 pages in tabs (⌘T, ⌘W, ⌘1–⌘9) that share cookies
+  and storage. `web-preview-control tab` lists, opens, selects and closes them,
+  and `--tab` sends a command to a tab without showing it.
+
+### Changed
+
+- Web Preview: a window that a page opens becomes a tab, which can talk to its
+  opener, instead of being closed.
+
 ## [0.9.49] - 2026-12-27
 
 Agents can show what they changed on a web page, in videos, annotated pictures

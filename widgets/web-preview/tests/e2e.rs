@@ -168,7 +168,46 @@ const SCENARIOS: &[Scenario] = &[
     ),
     ("content that a page makes works", page_made_content),
     ("a frame inside a frame of other sites logs", nested_sites),
-    ("a popup does not stop the frames", popup),
+    ("a popup is a tab and its opener goes on", popup),
+    ("pages in two tabs work together", works_across_tabs),
+    (
+        "a frozen page stops the input of its popup until it goes on",
+        acts_beside_a_frozen_opener,
+    ),
+    (
+        "a frozen page does not hold up a popup that cannot reach it",
+        acts_beside_a_frozen_page_it_cannot_reach,
+    ),
+    (
+        "a tab that closes itself gives way to its opener",
+        closes_itself,
+    ),
+    ("tabs are opened, chosen and closed", manages_tabs),
+    ("a window follows the tab that is chosen", follows_the_tab),
+    ("a recording goes on behind a popup", records_beside_a_popup),
+    (
+        "a link and a frame of another site open popups as tabs",
+        popups_of_links_and_frames,
+    ),
+    (
+        "a popup that its opener writes is shown",
+        shows_a_written_popup,
+    ),
+    (
+        "tabs outlast a browser that is asked to end",
+        tabs_after_an_end,
+    ),
+    ("a popup opens no local file", popup_of_a_local_file),
+    ("a popup too many is closed and named", too_many_popups),
+    (
+        "another browser takes every tab over",
+        tabs_in_another_browser,
+    ),
+    ("every tab comes back after a crash", tabs_after_a_crash),
+    (
+        "close with several tabs leaves nothing behind",
+        ends_with_tabs,
+    ),
     ("an animation is shown to its end", animation),
     (
         "clicks and lookups by selector do not disturb each other",
@@ -484,6 +523,45 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             "<button id=open style='width: 100px; height: 40px'\
              onclick=\"window.open('/popup')\">open</button><input id=field>",
         ),
+        "/shop" => named(
+            "Shop",
+            "<button id=pay onclick=\"window.open('/pay')\">pay</button><p id=state>waiting</p>\
+             <script>localStorage.cart = 'tea'; document.cookie = 'login=mika';\
+             addEventListener('message', (event) => { state.textContent = event.data })</script>",
+        ),
+        "/writes" | "/writes-marked" => named(
+            "Writes",
+            "<button id=open onclick=\"const marked = location.pathname != '/writes';\
+             const w = window.open(marked ? 'about:blank#pay' : ''); w.document.title = 'Written';\
+             w.document.body.innerHTML = '<button id=ok style=&quot;width: 390px; height: 800px;\
+             background: rgb(20, 90, 200)&quot;>ok</button>';\
+             w.document.querySelector('button').onclick = () => { window.heard = 'ok' }\">open</button>",
+        ),
+        "/pay" => named(
+            "Pay",
+            "<button id=done onclick=\"opener.postMessage('paid', '*'); window.close()\">done</button>\
+             <button id=tell onclick=\"opener.postMessage('asked', '*')\">tell</button>\
+             <p id=cart></p><script>cart.textContent = localStorage.cart + ' ' + document.cookie</script>",
+        ),
+        "/links" => named(
+            "Links",
+            &format!(
+                "<a id=link href='/popup' target=_blank style='position: absolute; top: 0'>link</a>\
+                 <iframe src='http://localhost:{port}/framed-opener' style='position: absolute;\
+                 left: 0; top: 100px; width: 200px; height: 100px; border: 0'></iframe>"
+            ),
+        ),
+        "/framed-opener" => named(
+            "Framed opener",
+            "<style>* { margin: 0 }</style><button style='width: 200px; height: 100px'\
+             onclick=\"window.open('/second')\">open</button>",
+        ),
+        "/file-popup" => named(
+            "File popup",
+            &format!(
+                "<button id=open onclick=\"window.open('file://{LOCAL_FILE}')\">open</button>"
+            ),
+        ),
         "/animation" => named(
             "Animation",
             "<div id=box style='width: 50px; height: 50px; background: rgb(200, 30, 30)'></div>\
@@ -700,7 +778,7 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
              </script>",
         ),
         "/chooser" => named("Chooser", "<input type=file>"),
-        "/popup" | "/one" | "/two" => named(path, path),
+        "/popup" | "/one" | "/two" | "/second" => named(path, path),
         "/items" | "/pressed-old" | "/pressed-new" => html("[]"),
         _ => None,
     }
@@ -2485,27 +2563,393 @@ fn nested_sites(world: &World) {
     assert_eq!(entry["url"], *url);
 }
 
+fn tabs_in(status: &Value) -> Vec<(u64, bool)> {
+    let tabs = status["result"]["tabs"].as_array().unwrap().iter();
+    tabs.map(|tab| (tab["id"].as_u64().unwrap(), tab["active"] == true))
+        .collect()
+}
+
+fn active_in(status: &Value) -> u64 {
+    status["result"]["tab"].as_u64().unwrap()
+}
+
+fn opened_by_a_click(session: &Session, selector: &str) -> (String, String) {
+    let opener = active_in(&session.status());
+    session.ask(&["click", "--selector", selector]);
+    let status = session.status_when("the tab of the popup", |status| {
+        active_in(status) != opener && status["result"]["load"]["state"] == "loaded"
+    });
+    (opener.to_string(), active_in(&status).to_string())
+}
+
 fn popup(world: &World) {
-    let session = &world.shared;
+    let session = &Session::in_a_worktree();
     session.open(&world.site.url("/opener"));
     let mut window = Window::open(session);
     window.live_picture("the page", |_, _| true);
-    session.ask(&["click", "--selector", "#open"]);
-    let popup = world.site.url("/popup");
-    session.message(&format!("ポップアップを閉じました: {popup}"));
-    until(LONG, "the page in its own size", || {
-        thread::sleep(Duration::from_millis(300));
-        window.listen();
-        let (_, picture) = window.frames.last()?;
-        ((picture.width, picture.height) == (390, 844)).then_some(())
+    let (opener, opened) = opened_by_a_click(session, "#open");
+    let status = session.status();
+    assert_eq!(status["page"]["url"], world.site.url("/popup"));
+    assert_eq!(status["result"]["viewport"]["width"], 390);
+    let tabs = status["result"]["tabs"].as_array().unwrap();
+    assert_eq!(tabs[1]["opener"].to_string(), opener);
+
+    let blue = "document.body.style.background = 'rgb(20, 90, 200)'";
+    session.ask(&["evaluate", blue, "--tab", &opener]);
+    session.ask(&["type", "続き", "--selector", "#field", "--tab", &opener]);
+    let typed = session.ask(&[
+        "evaluate",
+        "location.pathname + field.value",
+        "--tab",
+        &opener,
+    ]);
+    assert_eq!(typed["page"]["value"], "/opener続き");
+    let shot = session.ask(&["screenshot", "--tab", &opener]);
+    let picture = picture_in(path_in(&shot["result"], "path"));
+    assert_eq!((picture.width, picture.height), (780, 1688));
+    assert!(shows_at(&picture, (400.0, 800.0), BLUE));
+    assert_eq!(active_in(&session.status()).to_string(), opened);
+
+    let is_the_opener = |_: &FrameMeta, picture: &Rgba| {
+        (picture.width, picture.height) == (390, 844) && shows_at(picture, (200.0, 400.0), BLUE)
+    };
+    session.ask(&["tab", "select", &opener]);
+    window.live_picture("the opener beside its popup", is_the_opener);
+    session.ask(&["tab", "select", &opened]);
+    window.live_picture("the popup", |_, picture| {
+        (picture.width, picture.height) == (390, 844) && shows_at(picture, (200.0, 400.0), WHITE)
     });
+    session.ask(&["tab", "close", &opened]);
+    window.live_picture("the opener after its popup", is_the_opener);
+}
+
+fn works_across_tabs(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/shop"));
+    let (shop, pay) = opened_by_a_click(session, "#pay");
+    assert_eq!(session.evaluate("cart.textContent"), "tea login=mika");
+    session.ask(&["click", "--selector", "#tell"]);
+    until(LONG, "the message in the other tab", || {
+        let said = session.ask(&["evaluate", "state.textContent", "--tab", &shop]);
+        (said["page"]["value"] == "asked").then_some(())
+    });
+    session.ask(&["evaluate", "console.log('from the shop')", "--tab", &shop]);
+    let texts = |tab: &str| {
+        let listed = session.ask(&["console", "--tab", tab])["page"]["console"].to_string();
+        listed.contains("from the shop")
+    };
+    assert_eq!((texts(&shop), texts(&pay)), (true, false));
+    let seen = "document.visibilityState + ' ' + document.hasFocus()";
+    for tab in [&shop, &pay] {
+        let said = session.ask(&["evaluate", seen, "--tab", tab]);
+        assert_eq!(said["page"]["value"], "visible true");
+    }
+}
+
+fn records_beside_a_popup(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/opener"));
+    session.ask(&["record", "start"]);
+    let (opener, _) = opened_by_a_click(session, "#open");
+    let blue = "document.body.style.background = 'rgb(20, 90, 200)'";
+    session.ask(&["evaluate", blue, "--tab", &opener]);
+    thread::sleep(Duration::from_secs(1));
+    let stopped = session.ask(&["record", "stop", "--tab", &opener]);
+    assert_eq!(stopped["result"]["ended"], "stopped");
+    assert_eq!(stopped["result"]["width"], 390);
+    let movie = Movie::open(path_in(&stopped["result"], "mov_path")).unwrap();
+    let (_, last) = movie.frame(movie.frames() - 1).unwrap();
+    let last = decode(ImageFormat::Jpeg, &last).unwrap();
+    assert_eq!((last.width, last.height), (390, 844));
+    assert!(is_like(colour_at(&last, 200.0, 400.0), BLUE));
+}
+
+fn acts_beside_a_frozen_opener(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/shop"));
+    let mut window = Window::open(session);
+    let (shop, pay) = opened_by_a_click(session, "#pay");
+    let tab = shop.parse().unwrap();
+    window.ask(Request::TabSelect { tab }).unwrap();
+    window.live_picture("the opener", |_, _| true);
+    window.freeze();
+    let beside = session.run(&["evaluate", "cart.textContent", "--tab", &pay]);
+    let shot = session.run(&["screenshot", "--tab", &pay]);
+    assert_eq!(beside.json["page"]["value"], "tea login=mika");
+    assert_eq!(shot.code, 0, "{}", shot.json);
+    let heard = "tell.onclick = () => { cart.textContent = 'clicked' }";
+    session.ask(&["evaluate", heard, "--tab", &pay]);
+    let click = ["click", "--selector", "#tell", "--tab", &pay];
+    assert_eq!(error_code(&session.run(&click)), "conflict");
+    window.ask(Request::Unfreeze).unwrap();
+    session.ask(&click);
+    until(LONG, "the click after the freeze", || {
+        let said = session.ask(&["evaluate", "cart.textContent", "--tab", &pay]);
+        (said["page"]["value"] == "clicked").then_some(())
+    });
+}
+
+fn acts_beside_a_frozen_page_it_cannot_reach(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/links"));
+    let mut window = Window::open(session);
+    let (links, popup) = opened_by_a_click(session, "#link");
+    let tab = links.parse().unwrap();
+    window.ask(Request::TabSelect { tab }).unwrap();
+    window.live_picture("the opener", |_, _| true);
+    window.freeze();
+    let heard = "onclick = () => { document.title = 'clicked' }";
+    session.ask(&["evaluate", heard, "--tab", &popup]);
+    session.ask(&["click", "--selector", "body", "--tab", &popup]);
+    until(LONG, "the click beside the frozen page", || {
+        let said = session.ask(&["evaluate", "document.title", "--tab", &popup]);
+        (said["page"]["value"] == "clicked").then_some(())
+    });
+}
+
+fn shows_a_written_popup(world: &World) {
+    for page in ["/writes", "/writes-marked"] {
+        shows_the_popup_that_is_written_by(world, page);
+    }
+}
+
+fn shows_the_popup_that_is_written_by(world: &World, page: &str) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url(page));
+    let mut window = Window::open(session);
+    let (opener, _) = opened_by_a_click(session, "#open");
+    window.until("the written popup", |window| {
+        let view = window.view();
+        (view.url == "about:blank" && view.title == "Written").then_some(())
+    });
+    window.live_picture("the written page", |_, picture| {
+        shows_at(picture, (20.0, 400.0), BLUE)
+    });
+    let live = window.view().live;
+    for answer in window.press(live, (200.0, 300.0)) {
+        answer.unwrap();
+    }
+    until(LONG, "the click", || {
+        let said = session.ask(&["evaluate", "window.heard", "--tab", &opener]);
+        (said["page"]["value"] == "ok").then_some(())
+    });
+}
+
+fn tabs_after_an_end(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
+    for _ in 0..3 {
+        session.ask(&["tab", "new", &world.site.url("/second"), "--background"]);
+    }
+    let browser = session.running().browser;
+    // SAFETY: kill accesses no memory of this process; the browser is one this test started.
+    assert_eq!(unsafe { libc::kill(browser, libc::SIGTERM) }, 0);
+    let status = session.status_when("crashed tabs", |status| {
+        let tabs = status["result"]["tabs"].as_array().unwrap();
+        tabs.iter().all(|tab| tab["crashed"] == true)
+    });
+    assert_eq!(tabs_in(&status).len(), 4);
+}
+
+fn closes_itself(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/shop"));
+    let mut window = Window::open(session);
+    let (shop, _) = opened_by_a_click(session, "#pay");
+    session.ask(&["click", "--selector", "#done"]);
+    let status = session.status_when("one tab", |status| tabs_in(status).len() == 1);
+    assert_eq!(active_in(&status).to_string(), shop);
+    assert_eq!(status["result"]["phase"]["state"], "ready");
+    until(LONG, "the message", || {
+        (session.evaluate("state.textContent") == "paid").then_some(())
+    });
+    window.until("the view of the opener", |window| {
+        (window.view().title == "Shop").then_some(())
+    });
+}
+
+fn manages_tabs(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
+    let first = active_in(&session.status());
+    let second_page = world.site.url("/second");
+    let opened = session.ask(&[
+        "tab",
+        "new",
+        &second_page,
+        "--viewport",
+        "desktop",
+        "--background",
+    ]);
+    assert_eq!(opened["page"]["url"], *second_page);
+    let second = active_in(&opened);
+    assert_eq!(opened["result"]["viewport"]["width"], 1280);
+    let status = session.status();
+    assert_eq!(tabs_in(&status), [(first, true), (second, false)]);
+    assert_eq!(status["result"]["viewport"]["width"], 390);
+
+    let chosen = session.ask(&["tab", "select", &second.to_string()]);
+    assert_eq!(chosen["page"]["title"], "/second");
+    assert_eq!(session.evaluate("innerWidth"), 1280);
+    session.ask(&["tab", "close", &second.to_string()]);
+    assert_eq!(tabs_in(&session.ask(&["tab", "list"])), [(first, true)]);
+    let gone = session.run(&["status", "--tab", &second.to_string()]);
+    assert_eq!(error_code(&gone), "not_found");
+    let last = session.run(&["tab", "close", &first.to_string()]);
+    assert_eq!(error_code(&last), "conflict");
+    let blank = session.ask(&["tab", "new"]);
+    assert_eq!(blank["page"]["url"], "");
+    session.open(&second_page);
+    assert_eq!(session.evaluate("location.pathname"), "/second");
+}
+
+fn follows_the_tab(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
     session.evaluate("document.body.style.background = 'rgb(20, 90, 200)'");
-    window.live_picture("a frame after the popup", |_, picture| {
+    let mut window = Window::open(session);
+    window.live_picture("the first tab", |_, picture| {
         shows_at(picture, (200.0, 400.0), BLUE)
     });
-    session.ask(&["type", "続き", "--selector", "#field"]);
-    let typed = session.evaluate("location.pathname + field.value");
-    assert_eq!(typed, "/opener続き");
+    let first = window.view().tab;
+    let left_behind = window.view().live;
+    let opened = window.ask(Request::TabNew {
+        url: Some(world.site.url("/second")),
+        viewport: None,
+        background: false,
+    });
+    assert!(matches!(opened, Ok(Reply::Session(_))), "{opened:?}");
+    window.until("the second tab", |window| {
+        (window.view().title == "/second").then_some(())
+    });
+    window.live_picture("the second tab", |_, picture| {
+        shows_at(picture, (200.0, 400.0), WHITE)
+    });
+    let [late, _] = window.press(left_behind, (10.0, 10.0));
+    assert!(late.is_err());
+
+    window.ask(Request::TabSelect { tab: first }).unwrap();
+    window.live_picture("the first tab again", |_, picture| {
+        shows_at(picture, (200.0, 400.0), BLUE)
+    });
+    let frozen = window.freeze();
+    window.mark(
+        frozen.id,
+        MarkRequest::Region(CssRect {
+            x: 1.0,
+            y: 1.0,
+            width: 50.0,
+            height: 50.0,
+        }),
+    );
+    let other = window.view().tabs.iter().find(|tab| tab.id != first);
+    let other = other.unwrap().id.to_string();
+    let refused = session.run(&["tab", "select", &other]);
+    assert_eq!(error_code(&refused), "conflict");
+    session.ask(&["evaluate", "1", "--tab", &other]);
+    let tab = other.parse().unwrap();
+    window.ask(Request::TabSelect { tab }).unwrap();
+    window.live_picture("the second tab again", |_, picture| {
+        shows_at(picture, (200.0, 400.0), WHITE)
+    });
+    let marks = session.ask(&["feedback", "list", "--prompt"]);
+    assert_eq!(marks["result"]["annotations"].as_array().unwrap().len(), 1);
+}
+
+fn popups_of_links_and_frames(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/links"));
+    let first = active_in(&session.status()).to_string();
+    session.ask(&["click", "--selector", "#link"]);
+    session.status_when("the loaded tab of the link", |status| {
+        let is_loaded = status["result"]["load"]["state"] == "loaded";
+        tabs_in(status).len() == 2 && is_loaded
+    });
+    assert_eq!(session.evaluate("location.pathname"), "/popup");
+    session.ask(&["click", "--at", "100,150", "--tab", &first]);
+    let status = session.status_when("the tab of the frame", |status| tabs_in(status).len() == 3);
+    let tabs = status["result"]["tabs"].as_array().unwrap();
+    for tab in &tabs[1..] {
+        assert_eq!(tab["opener"].to_string(), first);
+    }
+}
+
+fn popup_of_a_local_file(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/file-popup"));
+    session.ask(&["click", "--selector", "#open"]);
+    thread::sleep(Duration::from_secs(1));
+    for (tab, _) in tabs_in(&session.status()) {
+        let text = "document.documentElement.outerHTML";
+        let said = session.run(&["evaluate", text, "--tab", &tab.to_string()]);
+        assert_no_content_of_the_local_file(&said.json.to_string());
+    }
+}
+
+fn too_many_popups(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/opener"));
+    let opener = active_in(&session.status()).to_string();
+    let click = ["click", "--selector", "#open", "--tab", &opener];
+    for expected in 2..=10 {
+        session.ask(&click);
+        session.status_when("one more tab", |status| tabs_in(status).len() == expected);
+    }
+    session.ask(&click);
+    let closed = format!("ポップアップを閉じました: {}", world.site.url("/popup"));
+    until(LONG, "the notice of the popup", || {
+        let listed = session.ask(&["console", "--tab", &opener]);
+        listed.to_string().contains(&closed).then_some(())
+    });
+    assert_eq!(tabs_in(&session.status()).len(), 10);
+    assert_eq!(error_code(&session.run(&["tab", "new"])), "too_large");
+}
+
+fn tabs_after_a_crash(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
+    session.ask(&["tab", "new", &world.site.url("/second")]);
+    let mut window = Window::open(session);
+    kill(session.running().browser);
+    session.status_when("two crashed tabs", |status| {
+        let tabs = status["result"]["tabs"].as_array().unwrap();
+        tabs.iter().all(|tab| tab["crashed"] == true)
+    });
+    window.ask(Request::Restart { browser: None }).unwrap();
+    let status = session.status_when("two loaded tabs", |status| {
+        let tabs = status["result"]["tabs"].as_array().unwrap();
+        let is_back = |tab: &Value| tab["crashed"] == false && tab["load"]["state"] == "loaded";
+        tabs.iter().all(is_back)
+    });
+    assert_eq!(status["page"]["tabs"][0]["title"], "/one");
+    assert_eq!(status["page"]["tabs"][1]["title"], "/second");
+}
+
+fn tabs_in_another_browser(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
+    for _ in 0..4 {
+        session.ask(&["tab", "new", &world.site.url("/second"), "--background"]);
+    }
+    let before = tabs_in(&session.status());
+    let first = session.running().browser;
+    let mut window = Window::open(session);
+    let browser = Some(PathBuf::from(std::env::var_os(OVERRIDE_VARIABLE).unwrap()));
+    window.ask(Request::Restart { browser }).unwrap();
+    let status = session.status_when("five loaded tabs", |status| {
+        let tabs = status["result"]["tabs"].as_array().unwrap();
+        let is_loaded = |tab: &Value| tab["load"]["state"] == "loaded" && tab["crashed"] == false;
+        session.running().browser != first && tabs.iter().all(is_loaded)
+    });
+    assert_eq!(tabs_in(&status), before);
+}
+
+fn ends_with_tabs(world: &World) {
+    let (session, running) = opened(world);
+    for _ in 0..3 {
+        session.ask(&["tab", "new", &world.site.url("/second")]);
+    }
+    close_leaves_nothing(&session, &running);
 }
 
 fn animation(world: &World) {

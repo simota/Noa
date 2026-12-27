@@ -80,6 +80,19 @@ pub enum InputEvent {
     Insert {
         text: String,
     },
+    Drop {
+        x: f64,
+        y: f64,
+        files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadTo {
+    Chooser(u64),
+    OpenChooser,
+    Element(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +140,13 @@ pub enum Request {
     },
     Inspect {
         target: Target,
+    },
+    Upload {
+        to: UploadTo,
+        files: Vec<PathBuf>,
+    },
+    DismissChooser {
+        id: u64,
     },
     Evaluate {
         expression: String,

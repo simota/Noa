@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -6,18 +7,21 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::Answer;
 use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
-    self, Command, Held, Inquiry, Scrolled, SessionsOfFrames, Taken, Turn, keeping_cause,
+    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, OpenInput, Scrolled,
+    SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
 };
+use super::{Answer, Origin};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
-use crate::model::{ElementInfo, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
+use crate::model::{
+    ElementInfo, FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport,
+};
 use crate::wire::{
-    Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, replaced_by_another_open,
+    Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
 use crate::{policy, redact};
 
@@ -34,6 +38,8 @@ const OVERTAKEN: &str =
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
+const CHOOSER_OBJECTS: &str = "noa-file-chooser";
+const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const ABORTED: &str = "net::ERR_ABORTED";
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +103,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Inspect { .. }
         | Request::Screenshot { full_page: false }
         | Request::Unfreeze
+        | Request::DismissChooser { .. }
         | Request::FeedbackList
         | Request::FeedbackAdd { .. }
         | Request::FeedbackEdit { .. }
@@ -110,6 +117,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Input { .. }
         | Request::Click { .. }
         | Request::Type { .. }
+        | Request::Upload { .. }
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
         | Request::Freeze => false,
@@ -164,6 +172,7 @@ struct Place;
 
 struct Job {
     answer: Option<Answers>,
+    window: Option<u64>,
     outcome: Reply,
     changes_page: bool,
     may_move_focus: bool,
@@ -193,6 +202,16 @@ enum Then {
         submit: bool,
     },
     Submit,
+    Uploaded {
+        chooser: Option<u64>,
+    },
+    UploadPlace(Giving),
+    DropPlace,
+    Dropped {
+        landed_in: String,
+        taker: Option<Taker>,
+    },
+    Taken(Taker),
     CaptureAll,
     Captured,
     Stopped {
@@ -210,6 +229,11 @@ enum Then {
 struct Step {
     job: Option<u64>,
     then: Then,
+}
+
+struct Sent {
+    session: Option<String>,
+    step: Step,
 }
 
 struct AwaitedPicture {
@@ -255,6 +279,42 @@ struct Freezing {
 pub(super) enum Purpose {
     Description,
     Annotation { frame: u64, comment: String },
+}
+
+struct Giving {
+    session: String,
+    node: Value,
+    chooser: Option<u64>,
+    files: Vec<PathBuf>,
+}
+
+struct Taker {
+    chooser: u64,
+    session: String,
+    names: Vec<String>,
+    watch: Value,
+}
+
+struct Dropping {
+    job: u64,
+    live: u64,
+    event: InputEvent,
+    changed_frames: HashSet<String>,
+    watches: Option<(String, i64)>,
+    inquiry: Inquiry<Landing>,
+}
+
+enum Act {
+    Press(u32),
+    Release(u32),
+    Other,
+}
+
+struct ChooserInput {
+    gesture: u64,
+    frame: String,
+    session: String,
+    node: i64,
 }
 
 struct Look {
@@ -524,11 +584,16 @@ pub(super) struct Page {
     target: String,
     main_frame: String,
     children: HashMap<String, Child>,
-    steps: HashMap<CallId, Step>,
+    steps: HashMap<CallId, Sent>,
     unsent: Vec<(Step, Error)>,
     jobs: HashMap<u64, Job>,
     waiting: VecDeque<(u64, Request)>,
     typing: Option<u64>,
+    acts_for_window: Option<u64>,
+    presses: u32,
+    gesture: u64,
+    chooser_input: Option<ChooserInput>,
+    dropping: Option<Dropping>,
     last_number: u64,
     looks: VecDeque<Look>,
     looking: Option<Looking>,
@@ -572,10 +637,14 @@ fn auto_attach() -> Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 }
 
-fn events() -> [(&'static str, Value); 7] {
+fn events() -> [(&'static str, Value); 8] {
     [
         ("Page.enable", json!({})),
         ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
+        (
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled": true}),
+        ),
         ("Runtime.enable", json!({})),
         ("Network.enable", json!({})),
         ("DOM.enable", json!({})),
@@ -672,6 +741,11 @@ impl Page {
                 jobs: HashMap::new(),
                 waiting: VecDeque::new(),
                 typing: None,
+                acts_for_window: None,
+                presses: 0,
+                gesture: 0,
+                chooser_input: None,
+                dropping: None,
                 last_number: 0,
                 looks: VecDeque::new(),
                 looking: None,
@@ -733,7 +807,8 @@ impl Page {
         }
         match self.cdp.send(session, method, params) {
             Ok(id) => {
-                self.steps.insert(id, step);
+                let session = session.map(str::to_owned);
+                self.steps.insert(id, Sent { session, step });
             }
             Err(error) => {
                 if let Some(job) = step.job {
@@ -780,6 +855,7 @@ impl Page {
             job,
             Job {
                 answer,
+                window: None,
                 outcome: Reply::Done,
                 changes_page,
                 may_move_focus: false,
@@ -810,7 +886,13 @@ impl Page {
         }
     }
 
-    pub(super) fn request(&mut self, state: &mut State, request: Request, answer: Answers) {
+    pub(super) fn request(
+        &mut self,
+        state: &mut State,
+        request: Request,
+        origin: Origin,
+        answer: Answers,
+    ) {
         match request {
             Request::Unfreeze => {
                 self.release(state, "注釈モードを終了しました");
@@ -824,6 +906,10 @@ impl Page {
             }
             Request::Inspect { target } => {
                 return self.look(state, target, Purpose::Description, answer);
+            }
+            Request::DismissChooser { id } => {
+                self.close_file_chooser_numbered(state, id);
+                return reply(answer, Ok(plain(Reply::Done)));
             }
             _ => {}
         }
@@ -846,8 +932,16 @@ impl Page {
             Request::Input { .. }
             | Request::Click { .. }
             | Request::Type { .. }
+            | Request::Upload { .. }
             | Request::Evaluate { .. } => {
+                let request = match for_the_chooser_open_now(request, state.file_chooser) {
+                    Ok(request) => request,
+                    Err(error) => return reply(answer, Err(error)),
+                };
                 let job = self.begin(place, Some(answer), true, WhenLate::NotStarted);
+                if let (Origin::Widget(window), Some(job)) = (origin, self.jobs.get_mut(&job)) {
+                    job.window = Some(window);
+                }
                 self.waiting.push_back((job, request));
                 return self.start_waiting(state);
             }
@@ -882,19 +976,49 @@ impl Page {
             } | Request::Type {
                 target: Some(_),
                 ..
+            } | Request::Upload {
+                to: UploadTo::Element(_),
+                ..
             }
         );
+        let is_giving_files = || {
+            let gives = |sent: &Sent| {
+                matches!(
+                    sent.step.then,
+                    Then::UploadPlace(_)
+                        | Then::Uploaded { .. }
+                        | Then::Dropped { .. }
+                        | Then::Taken(_)
+                )
+            };
+            self.steps.values().any(gives)
+        };
+        let drops = matches!(
+            request,
+            Request::Input {
+                event: InputEvent::Drop { .. },
+                ..
+            }
+        );
+        let gives_files = drops || matches!(request, Request::Upload { .. });
         is_typing
+            || self.dropping.is_some()
+            || drops && self.is_using_nodes()
+            || gives_files && is_giving_files()
             || matches!(request, Request::Type { .. }) && may_lose_focus()
             || looks_up_an_element && self.is_using_nodes()
     }
 
     fn is_using_nodes(&self) -> bool {
-        let is_clicking = |step: &Step| {
-            matches!(step.then, Then::Click { .. }) && step.job.is_some_and(|j| self.is_wanted(j))
+        let is_clicking = |Sent { step, .. }: &Sent| {
+            matches!(step.then, Then::Click { .. } | Then::UploadPlace(_))
+                && step.job.is_some_and(|j| self.is_wanted(j))
         };
         let is_holding = self.freezing.as_ref().is_some_and(|f| f.is_taking);
-        self.looking.is_some() || is_holding || self.steps.values().any(is_clicking)
+        self.looking.is_some()
+            || self.dropping.is_some()
+            || is_holding
+            || self.steps.values().any(is_clicking)
     }
 
     fn start_waiting(&mut self, state: &mut State) {
@@ -923,13 +1047,29 @@ impl Page {
     fn start(&mut self, state: &mut State, job: u64, request: Request) {
         match request {
             Request::Input { live, .. } if live != state.live => {
-                let error = Error::new(
-                    ErrorCode::Conflict,
-                    "画面が変わったため、この操作は実行しませんでした。今の画面でもう一度操作してください",
-                );
-                self.finish(job, Err(error));
+                self.finish(job, Err(screen_changed()));
             }
-            Request::Input { event, .. } => {
+            Request::Input { live, event } => {
+                if let InputEvent::Drop { x, y, files } = &event {
+                    if let Err(error) = check_files(files) {
+                        return self.finish(job, Err(error));
+                    }
+                    if let Some(job) = self.jobs.get_mut(&job) {
+                        job.when_late = WhenLate::Timeout;
+                    }
+                    let open = self.chooser_input.as_ref();
+                    let watches = open.map(|open| (open.session.clone(), open.node));
+                    let inquiry = inspect::landing_at((*x, *y), self.surroundings());
+                    let dropping = Dropping {
+                        job,
+                        live,
+                        event,
+                        changed_frames: HashSet::new(),
+                        watches,
+                        inquiry,
+                    };
+                    return self.go_on_dropping(state, dropping, None);
+                }
                 if !self.hand_over(job, &event) {
                     self.begin_the_next_live_stretch(state);
                 }
@@ -947,16 +1087,37 @@ impl Page {
                 self.typing = Some(job);
                 self.type_text(job, text, target, submit);
             }
+            Request::Upload { to, files } => {
+                if let Err(error) = self.upload(state, job, to, files) {
+                    self.finish(job, Err(error));
+                }
+            }
             Request::Evaluate { expression } => self.evaluate(job, &expression),
             _ => {}
         }
     }
 
+    fn has_acted(&mut self, job: u64, act: Act) {
+        if self.is_wanted(job) {
+            let presses = match act {
+                Act::Press(count) | Act::Release(count) => count,
+                Act::Other => 1,
+            };
+            self.gesture += u64::from(matches!(act, Act::Press(1) | Act::Other));
+            self.acts_for_window = self.jobs.get(&job).and_then(|job| job.window);
+            self.presses = presses;
+        }
+    }
+
     fn hand_over(&mut self, job: u64, event: &InputEvent) -> bool {
-        input_calls(event).into_iter().all(|(method, params)| {
+        let is_sent = input_calls(event).into_iter().all(|(method, params)| {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
-        })
+        });
+        if let Some(act) = act_that_may_open_a_file_chooser(event) {
+            self.has_acted(job, act);
+        }
+        is_sent
     }
 
     fn begin_the_next_live_stretch(&mut self, state: &mut State) {
@@ -984,7 +1145,7 @@ impl Page {
         let Some(typing) = self.typing else {
             return;
         };
-        let next = self.steps.values().find_map(|step| match step.then {
+        let next = self.steps.values().find_map(|Sent { step, .. }| match step.then {
             _ if step.job != Some(typing) => None,
             Then::Insert { .. } => Some(Error::new(
                 ErrorCode::Conflict,
@@ -1360,12 +1521,15 @@ impl Page {
             return self.insert(job, text, submit);
         };
         match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
-            Ok(node) => self.send(
-                "DOM.focus",
-                json!({"nodeId": node}),
-                Some(job),
-                Then::Insert { text, submit },
-            ),
+            Ok(node) => {
+                self.send(
+                    "DOM.focus",
+                    json!({"nodeId": node}),
+                    Some(job),
+                    Then::Insert { text, submit },
+                );
+                self.has_acted(job, Act::Other);
+            }
             Err(error) => self.finish(job, Err(error)),
         }
     }
@@ -1381,6 +1545,7 @@ impl Page {
             let then = if submit { Then::Submit } else { Then::Nothing };
             self.send(method, params, Some(job), then);
         }
+        self.has_acted(job, Act::Other);
     }
 
     fn press_enter(&mut self, job: u64) {
@@ -1395,6 +1560,339 @@ impl Page {
         self.hand_over(job, &enter);
     }
 
+    fn upload(&mut self, state: &State, job: u64, to: UploadTo, files: Vec<PathBuf>) -> Result<()> {
+        check_files(&files)?;
+        let session = self.session.clone();
+        let (session, node, chooser) = match to {
+            UploadTo::Element(selector) => {
+                let target = Target::Selector(selector);
+                let node = inspect::node_of(self.cdp.as_mut(), &session, target)?;
+                (session, json!({"nodeId": node}), None)
+            }
+            UploadTo::OpenChooser => return Err(no_open_chooser()),
+            UploadTo::Chooser(id) => {
+                let chooser = state.file_chooser.filter(|chooser| chooser.id == id);
+                let (Some(chooser), Some(input)) = (chooser, &self.chooser_input) else {
+                    return Err(no_open_chooser());
+                };
+                let node = json!({"backendNodeId": input.node});
+                (input.session.clone(), node, Some(chooser.id))
+            }
+        };
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Timeout;
+        }
+        let giving = Giving {
+            session: session.clone(),
+            node: node.clone(),
+            chooser,
+            files,
+        };
+        let step = Step {
+            job: Some(job),
+            then: Then::UploadPlace(giving),
+        };
+        self.send_to(Some(&session), "DOM.describeNode", node, step);
+        Ok(())
+    }
+
+    fn give(
+        &mut self,
+        state: &State,
+        job: u64,
+        Giving {
+            session,
+            node: mut params,
+            chooser,
+            files,
+        }: Giving,
+        node: &Value,
+    ) -> Result<()> {
+        let is_replaced = |id| state.file_chooser.is_none_or(|chooser| chooser.id != id);
+        if chooser.is_some_and(is_replaced) {
+            return Err(no_open_chooser());
+        }
+        check_count(&files, has_attribute(&node["attributes"], "multiple"))?;
+        let backend = node["backendNodeId"].as_i64();
+        let chooser = chooser.or(self.open_chooser_at(state, &session, backend));
+        params["files"] = json!(files);
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Unknown;
+        }
+        let step = Step {
+            job: Some(job),
+            then: Then::Uploaded { chooser },
+        };
+        self.send_to(Some(&session), "DOM.setFileInputFiles", params, step);
+        self.has_acted(job, Act::Other);
+        Ok(())
+    }
+
+    fn open_chooser_at(&self, state: &State, session: &str, backend: Option<i64>) -> Option<u64> {
+        let input = self.chooser_input.as_ref()?;
+        let is_there = input.session == session && Some(input.node) == backend;
+        state
+            .file_chooser
+            .filter(|_| is_there)
+            .map(|chooser| chooser.id)
+    }
+
+    fn go_on_dropping(
+        &mut self,
+        state: &mut State,
+        mut dropping: Dropping,
+        answer: Option<Result<Value>>,
+    ) {
+        let job = dropping.job;
+        if dropping.live != state.live {
+            return self.give_the_drop_up(dropping);
+        }
+        match dropping.inquiry.go_on(answer) {
+            Turn::Asks(Command {
+                session,
+                method,
+                params,
+            }) => {
+                self.dropping = Some(dropping);
+                let session = session.unwrap_or_else(|| self.session.clone());
+                let step = Step {
+                    job: Some(job),
+                    then: Then::DropPlace,
+                };
+                self.send_to(Some(&session), method, params, step);
+            }
+            Turn::Ends(landing) => {
+                let watches_in = dropping
+                    .watches
+                    .as_ref()
+                    .map(|(session, _)| session.clone());
+                let watch = landing
+                    .as_ref()
+                    .ok()
+                    .and_then(|landing| landing.watch.clone());
+                let goes_on_watching = self.drop_on(state, dropping, landing);
+                if !matches!(goes_on_watching, Ok(true)) {
+                    self.end_watch(watches_in, watch);
+                }
+                if let Err(error) = goes_on_watching {
+                    self.finish(job, Err(error));
+                }
+            }
+        }
+    }
+
+    fn give_the_drop_up(&mut self, dropping: Dropping) {
+        self.end_watch(dropping.watches.map(|(session, _)| session), None);
+        self.finish(dropping.job, Err(screen_changed()));
+    }
+
+    fn end_watch(&mut self, session: Option<String>, watch: Option<Value>) {
+        if let Some(session) = session {
+            if let Some(watch) = watch {
+                let unheard = json!({
+                    "objectId": watch,
+                    "functionDeclaration": HAS_TAKEN_FILES,
+                    "arguments": [{"value": []}],
+                });
+                self.tell(Some(&session), "Runtime.callFunctionOn", unheard);
+            }
+            let kept = json!({"objectGroup": DROP_OBJECTS});
+            self.tell(Some(&session), "Runtime.releaseObjectGroup", kept);
+        }
+    }
+
+    fn drop_on(
+        &mut self,
+        state: &mut State,
+        Dropping {
+            job,
+            event,
+            changed_frames,
+            watches,
+            ..
+        }: Dropping,
+        landing: Result<Landing>,
+    ) -> Result<bool> {
+        let Landing {
+            session,
+            node,
+            frames,
+            watch,
+        } = match landing {
+            Err(_) if !changed_frames.is_empty() => return Err(screen_changed()),
+            landing => landing.map_err(|error| {
+                let unknown = "落とした場所を調べられないため、ファイルを渡しませんでした";
+                keeping_cause(error, ErrorCode::Unavailable, unknown)
+            })?,
+        };
+        if frames.iter().any(|frame| changed_frames.contains(frame)) {
+            return Err(screen_changed());
+        }
+        if let InputEvent::Drop { files, .. } = &event
+            && is_a_file_input(&node)
+        {
+            check_count(files, has_attribute(&node["attributes"], "multiple"))?;
+        }
+        let session = session.unwrap_or_else(|| self.session.clone());
+        let watched =
+            watches.and_then(|(session, node)| self.open_chooser_at(state, &session, Some(node)));
+        let files = match &event {
+            InputEvent::Drop { files, .. } => files.as_slice(),
+            _ => &[],
+        };
+        let name_of = |file: &PathBuf| Some(file.file_name()?.to_string_lossy().into_owned());
+        let names = files.iter().filter_map(name_of).collect();
+        let mut taker = watched.zip(watch).map(|(chooser, watch)| Taker {
+            chooser,
+            session: session.clone(),
+            names,
+            watch,
+        });
+        let is_watching = taker.is_some();
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Unknown;
+        }
+        for (method, params) in input_calls(&event) {
+            let then = match text_of(&params, "type") {
+                "drop" => Then::Dropped {
+                    landed_in: session.clone(),
+                    taker: taker.take(),
+                },
+                _ => Then::Nothing,
+            };
+            self.send(method, params, Some(job), then);
+            if !self.is_wanted(job) {
+                self.begin_the_next_live_stretch(state);
+                break;
+            }
+        }
+        Ok(is_watching && taker.is_none())
+    }
+
+    fn ask_what_was_taken(&mut self, job: u64, taker: Taker) {
+        let session = taker.session.clone();
+        let params = json!({
+            "objectId": taker.watch,
+            "functionDeclaration": HAS_TAKEN_FILES,
+            "arguments": [{"value": taker.names}],
+            "returnByValue": true,
+        });
+        let step = Step {
+            job: Some(job),
+            then: Then::Taken(taker),
+        };
+        self.send_to(Some(&session), "Runtime.callFunctionOn", params, step);
+    }
+
+    fn give_up_what_gone_documents_owe(&mut self, state: &mut State, moved: Option<&str>) {
+        let is_gone =
+            |session: &String| *session != self.session && !self.children.contains_key(session);
+        let owed_by_the_gone = |_: &CallId, sent: &mut Sent| match &sent.step.then {
+            Then::Dropped { landed_in, .. } => {
+                is_gone(landed_in) || Some(landed_in.as_str()) == moved
+            }
+            Then::UploadPlace(_) | Then::Uploaded { .. } | Then::DropPlace | Then::Taken(_) => {
+                sent.session.as_ref().is_some_and(is_gone)
+            }
+            _ => false,
+        };
+        let owed: Vec<Step> = self
+            .steps
+            .extract_if(owed_by_the_gone)
+            .map(|(_, sent)| sent.step)
+            .collect();
+        for step in owed {
+            let error = match step.then {
+                Then::Uploaded { .. } | Then::Dropped { .. } => Error::new(
+                    ErrorCode::OutcomeUnknown,
+                    "ファイルを渡している間にフレームが消えたか移動したため、結果を確認できません",
+                ),
+                _ => screen_changed(),
+            };
+            if let Some(job) = step.job
+                && !matches!(step.then, Then::Taken(_))
+            {
+                self.finish(job, Err(error.clone()));
+            }
+            self.on_step(state, step, Err(error));
+        }
+    }
+
+    fn on_file_chooser(&mut self, state: &mut State, session: Option<&str>, params: &Value) {
+        let open = self.chooser_input.as_ref();
+        if self.presses > 1 && open.is_some_and(|open| open.gesture == self.gesture) {
+            return;
+        }
+        self.close_file_chooser(state);
+        let (Some(session), Some(node)) = (session, params["backendNodeId"].as_i64()) else {
+            return state.recorder.note(
+                Level::Warning,
+                "ページが showOpenFilePicker で開いたファイル選択には対応していません",
+            );
+        };
+        let keep = json!({"backendNodeId": node, "objectGroup": CHOOSER_OBJECTS});
+        self.tell(Some(session), "DOM.resolveNode", keep);
+        self.chooser_input = Some(ChooserInput {
+            gesture: self.gesture,
+            frame: text_of(params, "frameId").to_owned(),
+            session: session.to_owned(),
+            node,
+        });
+        let is_multiple = text_of(params, "mode") == "selectMultiple";
+        state.open_file_chooser(is_multiple, self.acts_for_window);
+        if self.acts_for_window.is_none() {
+            state.recorder.note(
+                Level::Info,
+                "ページがファイル選択を開きました。web-preview-control upload でファイルを渡せます",
+            );
+        }
+    }
+
+    fn close_file_chooser(&mut self, state: &mut State) {
+        state.file_chooser = None;
+        if let Some(ChooserInput { session, .. }) = self.chooser_input.take() {
+            let kept = json!({"objectGroup": CHOOSER_OBJECTS});
+            self.tell(Some(&session), "Runtime.releaseObjectGroup", kept);
+        }
+    }
+
+    fn close_file_chooser_numbered(&mut self, state: &mut State, id: u64) {
+        if state.file_chooser.is_some_and(|chooser| chooser.id == id) {
+            self.close_file_chooser(state);
+        }
+    }
+
+    fn on_lost_frame(&mut self, state: &mut State, frame: &str) {
+        if let Some(dropping) = self.dropping.take() {
+            self.give_the_drop_up(dropping);
+        }
+        self.on_lost_document(state, frame);
+    }
+
+    fn on_lost_document(&mut self, state: &mut State, frame: &str) {
+        if let Some(dropping) = &mut self.dropping {
+            dropping.changed_frames.insert(frame.to_owned());
+        }
+        let is_there = |input: &ChooserInput| input.frame == frame;
+        if self.chooser_input.as_ref().is_some_and(is_there) {
+            self.close_file_chooser(state);
+        }
+    }
+
+    fn forget_file_chooser_of_a_gone_frame(&mut self, state: &mut State) {
+        let is_there = |input: &ChooserInput| {
+            input.session == self.session || self.children.contains_key(&input.session)
+        };
+        if self
+            .chooser_input
+            .as_ref()
+            .is_some_and(|input| !is_there(input))
+        {
+            self.chooser_input = None;
+            state.file_chooser = None;
+        }
+    }
+
     fn evaluate(&mut self, job: u64, expression: &str) {
         self.send(
             "Runtime.evaluate",
@@ -1407,6 +1905,7 @@ impl Page {
             Some(job),
             Then::Evaluated,
         );
+        self.has_acted(job, Act::Other);
     }
 
     fn screenshot(&mut self, place: Place, full_page: bool, answer: Answers) -> u64 {
@@ -1458,6 +1957,21 @@ impl Page {
         freezing.is_taking = true;
         self.follow_watchers(state);
         self.hold_still(state);
+    }
+
+    fn surroundings(&self) -> Surroundings {
+        let open_input = self.chooser_input.as_ref().map(|input| {
+            let session = Some(&input.session).filter(|session| **session != self.session);
+            OpenInput {
+                session: session.cloned(),
+                frame: input.frame.clone(),
+                node: input.node,
+            }
+        });
+        Surroundings {
+            sessions: self.running_frames(),
+            open_input,
+        }
     }
 
     fn running_frames(&self) -> SessionsOfFrames {
@@ -1865,6 +2379,11 @@ impl Page {
             self.fail_freeze(state, error);
         }
         self.stop_waiting_for_a_frame(state, now);
+        let is_wanted = |job| self.is_wanted(job);
+        let is_late = self.dropping.as_ref().is_some_and(|d| !is_wanted(d.job));
+        if let Some(late) = self.dropping.take_if(|_| is_late) {
+            self.end_watch(late.watches.map(|(session, _)| session), None);
+        }
         self.start_waiting(state);
         self.drop_late_look();
         self.start_looking(state);
@@ -1872,7 +2391,7 @@ impl Page {
     }
 
     pub(super) fn on_answer(&mut self, state: &mut State, id: CallId, answer: Result<Value>) {
-        if let Some(step) = self.steps.remove(&id) {
+        if let Some(Sent { step, .. }) = self.steps.remove(&id) {
             self.on_step(state, step, answer);
         }
     }
@@ -1880,6 +2399,11 @@ impl Page {
     fn on_step(&mut self, state: &mut State, Step { job, then }: Step, answer: Result<Value>) {
         if let Some(job) = job.and_then(|job| self.jobs.get_mut(&job)) {
             job.unanswered -= 1;
+        }
+        if let Then::Uploaded { chooser: Some(id) } = then
+            && answer.is_ok()
+        {
+            self.close_file_chooser_numbered(state, id);
         }
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
@@ -1904,6 +2428,36 @@ impl Page {
                 }
             }
             (Then::Look, Some(job)) => self.on_look(state, job, answer),
+            (
+                Then::Dropped {
+                    taker: Some(taker), ..
+                },
+                Some(job),
+            ) => match answer {
+                Ok(_) => self.ask_what_was_taken(job, taker),
+                Err(error) => {
+                    self.end_watch(Some(taker.session), Some(taker.watch));
+                    self.finish(job, Err(refusal(&Then::Nothing, error)));
+                }
+            },
+            (
+                Then::Taken(Taker {
+                    chooser, session, ..
+                }),
+                _,
+            ) => {
+                if answer.is_ok_and(|answer| answer["result"]["value"] == true) {
+                    self.close_file_chooser_numbered(state, chooser);
+                }
+                self.end_watch(Some(session), None);
+            }
+            (Then::DropPlace, Some(job)) => {
+                if let Some(dropping) = self.dropping.take_if(|dropping| dropping.job == job)
+                    && self.is_wanted(job)
+                {
+                    self.go_on_dropping(state, dropping, Some(answer));
+                }
+            }
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
             (then, Some(job)) => match answer {
@@ -1940,6 +2494,11 @@ impl Page {
                 Err(error) => self.finish(job, Err(error)),
             },
             Then::Insert { text, submit } => self.insert(job, text, submit),
+            Then::UploadPlace(giving) => {
+                if let Err(error) = self.give(state, job, giving, &answer["node"]) {
+                    self.finish(job, Err(error));
+                }
+            }
             Then::Submit => self.press_enter(job),
             Then::CaptureAll => {
                 let size = &answer["cssContentSize"];
@@ -1964,6 +2523,10 @@ impl Page {
                 self.finish(job, shot);
             }
             Then::Nothing
+            | Then::Uploaded { .. }
+            | Then::DropPlace
+            | Then::Dropped { .. }
+            | Then::Taken(_)
             | Then::Guarded(_)
             | Then::Released { .. }
             | Then::ShowHistory(_)
@@ -2029,7 +2592,12 @@ impl Page {
             return false;
         };
         let is_older = |step: &&mut Step| matches!(step.then, Then::Navigated(n) if n == older);
-        let Some(step) = self.steps.values_mut().find(is_older) else {
+        let Some(step) = self
+            .steps
+            .values_mut()
+            .map(|sent| &mut sent.step)
+            .find(is_older)
+        else {
             return false;
         };
         step.then = Then::Navigated(request);
@@ -2188,18 +2756,39 @@ impl Page {
                 }
                 let is_held = |hold: &Hold| hold.children.iter().any(|child| child == gone);
                 let was_held = self.hold.as_ref().is_some_and(is_held);
+                if let Some(frame) = self.children.get(gone).map(|child| child.target.clone()) {
+                    self.on_lost_document(state, &frame);
+                }
                 self.forget_child(gone);
+                self.forget_file_chooser_of_a_gone_frame(state);
+                self.give_up_what_gone_documents_owe(state, None);
                 if was_held {
                     self.on_frame_change(state);
                 }
             }
             "Page.frameNavigated" if !from_page || !params["frame"]["parentId"].is_null() => {
                 let frame = &params["frame"];
+                self.on_lost_document(state, text_of(frame, "id"));
+                let is_its_root = |session: &&str| {
+                    let child = self.children.get(*session);
+                    child.is_some_and(|child| frame["id"] == child.target.as_str())
+                };
+                if let Some(moved) = from.filter(is_its_root) {
+                    self.give_up_what_gone_documents_owe(state, Some(moved));
+                }
                 self.expect_arrival(text_of(frame, "id"), from, frame["loaderId"].as_str());
                 self.on_frame_change(state);
             }
             "Page.lifecycleEvent" => self.on_lifecycle(state, from, params),
             "Page.frameStoppedLoading" | "Page.frameDetached" => {
+                if event.method == "Page.frameDetached" {
+                    let frame = text_of(params, "frameId");
+                    if params["reason"] == "swap" {
+                        self.on_lost_document(state, frame);
+                    } else {
+                        self.on_lost_frame(state, frame);
+                    }
+                }
                 self.on_arrival(state, text_of(params, "frameId"), from);
                 if from_page {
                     self.on_page_event(state, &event.method, params);
@@ -2239,6 +2828,7 @@ impl Page {
                     self.take_the_screen_back();
                 }
             }
+            "Page.fileChooserOpened" => self.on_file_chooser(state, from, params),
             "Page.windowOpen" => self.popup_url = Some(text_of(params, "url").to_owned()),
             method if from_page => self.on_page_event(state, method, params),
             _ => {}
@@ -2322,6 +2912,10 @@ impl Page {
         }
         self.await_a_picture_anew(state);
         self.stop_acting(state);
+        self.close_file_chooser(state);
+        if let Some(dropping) = self.dropping.take() {
+            self.give_the_drop_up(dropping);
+        }
         self.typing = None;
         self.release(state, "ページが別のアドレスへ移動しました");
         self.stop_looking("ページが別のアドレスへ移動したため、要素を調べられませんでした");
@@ -2699,6 +3293,88 @@ fn not_shown() -> Error {
     )
 }
 
+fn screen_changed() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "画面が変わったため、この操作は実行しませんでした。今の画面でもう一度操作してください",
+    )
+}
+
+fn check_files(files: &[PathBuf]) -> Result<()> {
+    let refused = |reason: String| Err(Error::new(ErrorCode::InvalidRequest, reason));
+    if files.is_empty() {
+        return refused("渡すファイルを指定してください".into());
+    }
+    match files
+        .iter()
+        .find(|file| !file.is_absolute() || !file.is_file())
+    {
+        Some(file) => refused(format!(
+            "ファイルではないか、見つかりません: {}",
+            file.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+fn act_that_may_open_a_file_chooser(event: &InputEvent) -> Option<Act> {
+    match event {
+        InputEvent::Press { count, .. } => Some(Act::Press(*count)),
+        InputEvent::Release { count, .. } => Some(Act::Release(*count)),
+        InputEvent::Key { .. } => Some(Act::Other),
+        _ => None,
+    }
+}
+
+fn check_count(files: &[PathBuf], takes_several: bool) -> Result<()> {
+    if files.len() > 1 && !takes_several {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            format!(
+                "このファイル選択が受け取るのは 1 件だけです（{} 件が指定されました）",
+                files.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn has_attribute(names_and_values: &Value, wanted: &str) -> bool {
+    let all = names_and_values.as_array();
+    all.is_some_and(|all| all.iter().step_by(2).any(|name| name == wanted))
+}
+
+fn is_a_file_input(node: &Value) -> bool {
+    let attributes = node["attributes"].as_array().map_or(&[][..], Vec::as_slice);
+    let is_file = |pair: &[Value]| {
+        pair[0] == "type"
+            && pair[1]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("file"))
+    };
+    text_of(node, "nodeName").eq_ignore_ascii_case("input")
+        && attributes.chunks_exact(2).any(is_file)
+}
+
+fn no_open_chooser() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "ページのファイル選択は開いていません。もう一度開いてください",
+    )
+}
+
+fn for_the_chooser_open_now(request: Request, chooser: Option<FileChooser>) -> Result<Request> {
+    let Request::Upload {
+        to: UploadTo::OpenChooser,
+        files,
+    } = request
+    else {
+        return Ok(request);
+    };
+    let to = UploadTo::Chooser(chooser.ok_or_else(no_open_chooser)?.id);
+    Ok(Request::Upload { to, files })
+}
+
 fn refusal(then: &Then, error: Error) -> Error {
     let (code, message) = match then {
         Then::Evaluated => (ErrorCode::EvaluationFailed, "式を評価できませんでした"),
@@ -2710,6 +3386,10 @@ fn refusal(then: &Then, error: Error) -> Error {
         Then::Submit => (
             ErrorCode::Unavailable,
             "文字を入力できませんでした。Enter は送っていません",
+        ),
+        Then::UploadPlace(_) | Then::Uploaded { .. } => (
+            ErrorCode::InvalidRequest,
+            "ファイルを渡せませんでした。ファイル選択の input 要素を指定してください",
         ),
         Then::CaptureAll | Then::Captured => (ErrorCode::Unavailable, "画面を撮影できませんでした"),
         _ => (
@@ -2922,6 +3602,13 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
             vec![(KEY, down), (KEY, up)]
         }
         InputEvent::Insert { text } => vec![("Input.insertText", json!({"text": text}))],
+        InputEvent::Drop { x, y, files } => ["dragEnter", "dragOver", "drop"]
+            .map(|kind| {
+                let data = json!({"items": [], "files": files, "dragOperationsMask": DRAG_COPY_LINK_OR_MOVE});
+                let params = json!({"type": kind, "x": x, "y": y, "data": data});
+                ("Input.dispatchDragEvent", params)
+            })
+            .into(),
     }
 }
 
@@ -4893,7 +5580,8 @@ mod tests {
 
         fn ask(&mut self, request: Request) {
             let (answer, _) = mpsc::channel();
-            self.page.request(&mut self.state, request, answer);
+            self.page
+                .request(&mut self.state, request, Origin::Widget(1), answer);
             while let Some(CdpSignal::Answer { id, result }) = self.page.next(Duration::ZERO) {
                 self.page.on_answer(&mut self.state, id, result);
             }
@@ -5613,6 +6301,748 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         });
         assert_eq!(methods(&calls), CAST_AND_SIZE);
         assert_eq!(bounds(&calls[2]), (1280, 800));
+    }
+
+    fn open_a_chooser(stage: &Stage, session: &str, mode: &str) -> FileChooser {
+        let before = stage.view().file_chooser.map(|chooser| chooser.id);
+        let opened = json!({"frameId": "main", "mode": mode, "backendNodeId": 42});
+        stage.emit(Some(session), "Page.fileChooserOpened", opened);
+        let is_new = |view: &SessionView| {
+            let chooser = view.file_chooser.map(|chooser| chooser.id);
+            chooser.is_some() && chooser != before
+        };
+        stage.until(is_new).file_chooser.unwrap()
+    }
+
+    fn shown_to(window: &Outbox) -> FileChooser {
+        newest_view(window).file_chooser.unwrap()
+    }
+
+    fn upload(to: UploadTo, files: &[&std::path::Path]) -> Request {
+        let files = files.iter().map(|file| file.to_path_buf()).collect();
+        Request::Upload { to, files }
+    }
+
+    #[test]
+    fn a_file_chooser_belongs_to_whoever_acted_last_and_takes_files_once() {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+
+        stage.ask_from_shell(click(selector("#pick"), 1)).unwrap();
+        let windows = [(); 2].map(|()| {
+            let window = Outbox::new();
+            stage.host.attach(window.clone());
+            window
+        });
+        let shown = |mode: &str| {
+            let chooser = open_a_chooser(&stage, "page", mode);
+            let for_whom = windows.each_ref().map(|w| shown_to(w).is_for_the_window);
+            (chooser, for_whom)
+        };
+        assert_eq!(shown("selectMultiple").1, [false, false]);
+        assert!(stage.notices().iter().any(|n| n.contains("upload")));
+
+        let pressed = stage.input(mouse_press(Button::Left));
+        stage.ask(pressed).unwrap();
+        let (chooser, for_whom) = shown("selectSingle");
+        assert_eq!((chooser.multiple, for_whom), (false, [true, false]));
+
+        let to = || UploadTo::Chooser(chooser.id);
+        for (request, refused) in [
+            (upload(to(), &[&file, &file]), ErrorCode::InvalidRequest),
+            (upload(to(), &[]), ErrorCode::InvalidRequest),
+            (
+                upload(to(), &[&stage.files.path().join("absent")]),
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                upload(to(), &[stage.files.path()]),
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                upload(UploadTo::Chooser(chooser.id - 1), &[&file]),
+                ErrorCode::NotFound,
+            ),
+        ] {
+            assert_eq!(code(stage.ask(request)), refused);
+        }
+        assert_eq!(stage.view().file_chooser, Some(chooser));
+        assert_eq!(stage.ask(upload(to(), &[&file])), Ok(Reply::Done));
+        let given = stage.browser.cdp.calls_of("DOM.setFileInputFiles");
+        assert_eq!(given.len(), 1);
+        assert_eq!(given[0].params["files"], json!([file]));
+        assert_eq!(given[0].params["backendNodeId"], 42);
+        assert_eq!(stage.view().file_chooser, None);
+        assert_eq!(
+            code(stage.ask(upload(UploadTo::OpenChooser, &[&file]))),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn a_drop_of_anything_but_files_is_refused_and_ends_no_stretch() {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let drop = |files: Vec<PathBuf>| {
+            let (x, y) = (1.0, 2.0);
+            stage.ask(stage.input(InputEvent::Drop { x, y, files }))
+        };
+        let live = stage.view().live;
+        for refused in [
+            vec![],
+            vec!["a.png".into()],
+            vec![file.clone(), stage.files.path().join("absent")],
+            vec![stage.files.path().to_owned()],
+        ] {
+            assert_eq!(code(drop(refused)), ErrorCode::InvalidRequest);
+        }
+        let drags = || stage.browser.cdp.calls_of("Input.dispatchDragEvent").len();
+        assert_eq!((drags(), stage.view().live), (0, live));
+        assert_eq!(drop(vec![file]), Ok(Reply::Done));
+        assert_eq!(drags(), 3);
+    }
+
+    #[test]
+    fn only_a_press_or_a_key_makes_a_file_chooser_one_of_the_window() {
+        let stage = Stage::opened();
+        let window = Outbox::new();
+        stage.host.attach(window.clone());
+        let opens_for_the_window = || {
+            open_a_chooser(&stage, "page", "selectSingle");
+            shown_to(&window).is_for_the_window
+        };
+        let mods = Mods::default();
+        let (x, y, held) = (1.0, 2.0, Vec::new());
+        let passing = [
+            InputEvent::Move {
+                x,
+                y,
+                held: held.clone(),
+                mods,
+            },
+            InputEvent::Wheel {
+                x,
+                y,
+                dx: 0.0,
+                dy: 9.0,
+                held,
+                mods,
+            },
+        ];
+        for event in passing {
+            stage.ask_from_shell(click(selector("#pick"), 1)).unwrap();
+            stage.ask(stage.input(event.clone())).unwrap();
+            assert!(!opens_for_the_window(), "{event:?}");
+
+            let pressed = stage.input(mouse_press(Button::Left));
+            stage.ask(pressed).unwrap();
+            stage.ask(stage.input(event.clone())).unwrap();
+            assert!(opens_for_the_window(), "{event:?}");
+        }
+
+        stage.ask_from_shell(click(selector("#pick"), 1)).unwrap();
+        let event = mouse_press(Button::Left);
+        let live = stage.view().live - 1;
+        assert_eq!(
+            code(stage.ask(Request::Input { live, event })),
+            ErrorCode::Conflict
+        );
+        assert!(!opens_for_the_window());
+
+        let scrolls = "DOM.scrollIntoViewIfNeeded";
+        let before = stage.browser.cdp.calls_of(scrolls).len();
+        stage.browser.cdp.hold(scrolls);
+        let picks = click(selector("#pick"), 1);
+        let clicked = stage.host.submit(picks, Origin::Cli);
+        stage.wait_for_calls(scrolls, before + 1);
+        let pressed = stage.input(mouse_press(Button::Left));
+        stage.ask(pressed).unwrap();
+        stage.browser.cdp.release(scrolls);
+        wait_for(&clicked).unwrap();
+        assert!(!opens_for_the_window());
+    }
+
+    #[test]
+    fn a_file_chooser_ends_with_the_frame_or_the_document_of_its_input() {
+        let stage = Stage::opened();
+        let ends = [
+            ("Page.frameDetached", json!({"frameId": "inside"})),
+            (
+                "Page.frameNavigated",
+                json!({"frame": {
+                    "id": "inside", "parentId": "main", "loaderId": "l", "url": "http://h/next"
+                }}),
+            ),
+        ];
+        for (method, params) in ends {
+            let opened = json!({"frameId": "inside", "mode": "selectSingle", "backendNodeId": 42});
+            stage.emit(PAGE, "Page.fileChooserOpened", opened);
+            stage.until(|view| view.file_chooser.is_some());
+            let mut of_another = params.clone();
+            match method {
+                "Page.frameDetached" => of_another["frameId"] = json!("other"),
+                _ => of_another["frame"]["id"] = json!("other"),
+            }
+            stage.emit(PAGE, method, of_another);
+            stage.settle();
+            assert!(stage.view().file_chooser.is_some(), "{method}");
+            stage.emit(PAGE, method, params);
+            stage.settle();
+            assert_eq!(stage.view().file_chooser, None, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_stays_open_until_the_browser_has_taken_the_files() {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let gives = "DOM.setFileInputFiles";
+        let chooser = open_a_chooser(&stage, "page", "selectSingle");
+        let request = || upload(UploadTo::Chooser(chooser.id), &[&file]);
+        let refused = Error::new(ErrorCode::Unavailable, "Node is not a file input element");
+        stage.browser.cdp.answer_once(gives, Err(refused));
+        assert_eq!(code(stage.ask(request())), ErrorCode::InvalidRequest);
+        assert_eq!(stage.view().file_chooser, Some(chooser));
+
+        stage.browser.cdp.hold(gives);
+        let (first, second) = (stage.later(request()), stage.later(request()));
+        stage.wait_for_calls(gives, 2);
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of(gives).len(), 2);
+        stage.browser.cdp.release(gives);
+        assert_eq!(wait_for(&first).map(|answer| answer.reply), Ok(Reply::Done));
+        let second = wait_for(&second).map(|answer| answer.reply);
+        assert_eq!(code(second), ErrorCode::NotFound);
+        assert_eq!(stage.view().file_chooser, None);
+    }
+
+    #[test]
+    fn files_for_the_open_chooser_reach_none_that_opened_while_they_waited() {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let gives = "DOM.setFileInputFiles";
+        open_a_chooser(&stage, "page", "selectSingle");
+        stage.browser.cdp.hold(gives);
+        let first = stage.later(upload(UploadTo::Element("#one".into()), &[&file]));
+        stage.wait_for_calls(gives, 1);
+        let waiting = stage.later(upload(UploadTo::OpenChooser, &[&file]));
+        stage.settle();
+        let newer = open_a_chooser(&stage, "page", "selectSingle");
+        stage.browser.cdp.release(gives);
+        wait_for(&first).unwrap();
+        let waited = wait_for(&waiting).map(|answer| answer.reply);
+        assert_eq!(code(waited), ErrorCode::NotFound);
+        assert_eq!(stage.browser.cdp.calls_of(gives).len(), 1);
+        assert_eq!(
+            stage.view().file_chooser.map(|chooser| chooser.id),
+            Some(newer.id)
+        );
+    }
+
+    #[test]
+    fn a_chooser_takes_no_files_again_while_the_browser_owes_an_answer() {
+        let limits = Limits {
+            answer: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let stage = Stage::set(Setting {
+            limits,
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let gives = "DOM.setFileInputFiles";
+        let chooser = open_a_chooser(&stage, "page", "selectSingle");
+        let request = || upload(UploadTo::Chooser(chooser.id), &[&file]);
+        stage.browser.cdp.hold(gives);
+        assert_eq!(code(stage.ask(request())), ErrorCode::OutcomeUnknown);
+        assert_eq!(code(stage.ask(request())), ErrorCode::Conflict);
+        assert_eq!(stage.browser.cdp.calls_of(gives).len(), 1);
+        stage.browser.cdp.release(gives);
+        stage.until(|view| view.file_chooser.is_none());
+    }
+
+    #[test]
+    fn what_the_command_line_types_or_uploads_opens_no_chooser_of_the_window() {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let window = Outbox::new();
+        stage.host.attach(window.clone());
+        let typed = |target: Option<Target>| Request::Type {
+            text: "a".into(),
+            target,
+            submit: false,
+        };
+        for request in [
+            typed(None),
+            typed(Some(selector("#one"))),
+            upload(UploadTo::Element("#one".into()), &[&file]),
+        ] {
+            let pressed = stage.input(mouse_press(Button::Left));
+            stage.ask(pressed).unwrap();
+            stage.ask_from_shell(request.clone()).unwrap();
+            open_a_chooser(&stage, "page", "selectSingle");
+            assert!(!shown_to(&window).is_for_the_window, "{request:?}");
+        }
+    }
+
+    fn opened_with_a_picture() -> (Stage, PathBuf) {
+        let stage = Stage::opened();
+        let file = stage.files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        (stage, file)
+    }
+
+    fn drop_of(stage: &Stage, file: &std::path::Path, count: usize) -> Request {
+        let files = vec![file.to_owned(); count];
+        let (x, y) = (1.0, 2.0);
+        stage.input(InputEvent::Drop { x, y, files })
+    }
+
+    const DRAGS: &str = "Input.dispatchDragEvent";
+    const GIVES: &str = "DOM.setFileInputFiles";
+
+    #[test]
+    fn files_without_an_open_chooser_wait_for_none() {
+        let (stage, file) = opened_with_a_picture();
+        stage.browser.cdp.hold(GIVES);
+        let first = stage.later(upload(UploadTo::Element("#one".into()), &[&file]));
+        stage.wait_for_calls(GIVES, 1);
+        let waiting = stage.later(upload(UploadTo::OpenChooser, &[&file]));
+        stage.settle();
+        let opened = open_a_chooser(&stage, "page", "selectSingle");
+        stage.browser.cdp.release(GIVES);
+        wait_for(&first).unwrap();
+        let waited = wait_for(&waiting).map(|answer| answer.reply);
+        assert_eq!(code(waited), ErrorCode::NotFound);
+        assert_eq!(stage.browser.cdp.calls_of(GIVES).len(), 1);
+        assert_eq!(stage.view().file_chooser, Some(opened));
+    }
+
+    #[test]
+    fn a_drop_reaches_no_page_that_came_while_its_place_was_looked_up() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "DOM.getNodeForLocation";
+        stage.browser.cdp.hold(looks);
+        let dropped = stage.later(drop_of(&stage, &file, 2));
+        stage.wait_for_calls(looks, 1);
+        stage.commit("http://localhost:3000/next");
+        stage.browser.cdp.release(looks);
+        let dropped = wait_for(&dropped).map(|answer| answer.reply);
+        assert_eq!(code(dropped), ErrorCode::Conflict);
+        assert!(stage.browser.cdp.calls_of(DRAGS).is_empty());
+    }
+
+    #[test]
+    fn a_drop_on_a_place_that_cannot_be_looked_up_is_refused() {
+        for method in ["DOM.getNodeForLocation", "DOM.describeNode"] {
+            for cause in [ErrorCode::Unavailable, ErrorCode::Timeout] {
+                let (stage, file) = opened_with_a_picture();
+                stage
+                    .browser
+                    .cdp
+                    .answer(method, Err(Error::new(cause, "no answer")));
+                assert!(stage.ask(drop_of(&stage, &file, 2)).is_err(), "{method}");
+                assert!(stage.browser.cdp.calls_of(DRAGS).is_empty(), "{method}");
+            }
+        }
+    }
+
+    fn drop_inside_a_frame(stage: &Stage, file: &std::path::Path) -> Request {
+        let files = vec![file.to_owned(); 2];
+        let (x, y) = (50.0, 45.0);
+        stage.input(InputEvent::Drop { x, y, files })
+    }
+
+    #[test]
+    fn a_drop_into_a_frame_that_cannot_be_looked_into_is_refused() {
+        let (stage, file) = opened_with_a_picture();
+        let cdp = &stage.browser.cdp;
+        show_a_frame_of_another_process(cdp);
+        cdp.hold("Fetch.enable");
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Fetch.enable", 2);
+        assert!(stage.ask(drop_inside_a_frame(&stage, &file)).is_err());
+        cdp.release("Fetch.enable");
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.settle();
+        assert_eq!(
+            stage.ask(drop_inside_a_frame(&stage, &file)),
+            Ok(Reply::Done)
+        );
+        assert_eq!(cdp.calls_of(DRAGS).len(), 3);
+        for method in [
+            "DOM.getNodeForLocation",
+            "Page.createIsolatedWorld",
+            "DOM.getBoxModel",
+        ] {
+            let (stage, file) = opened_with_a_picture();
+            let cdp = &stage.browser.cdp;
+            show_a_frame_of_another_process(cdp);
+            attach_a_frame(&stage);
+            stage.settle();
+            let failing = if method == "DOM.getBoxModel" {
+                "page"
+            } else {
+                "inner"
+            };
+            cdp.answer_with(method, move |call| {
+                if call.session.as_deref() == Some(failing) {
+                    return Err(Error::new(ErrorCode::Unavailable, "no answer"));
+                }
+                Ok(json!({"backendNodeId": 70, "nodeId": 7, "frameId": "main",
+                    "executionContextId": 3}))
+            });
+            let dropped = stage.ask(drop_inside_a_frame(&stage, &file));
+            assert!(dropped.is_err(), "{method}");
+            assert!(cdp.calls_of(DRAGS).is_empty(), "{method}");
+        }
+    }
+
+    #[test]
+    fn a_drop_reaches_no_document_that_came_into_its_frame_meanwhile() {
+        for inside in [true, false] {
+            let (stage, file) = opened_with_a_picture();
+            let cdp = &stage.browser.cdp;
+            show_a_frame_of_another_process(cdp);
+            attach_a_frame(&stage);
+            stage.settle();
+            cdp.hold("DOM.getBoxModel");
+            let dropped = stage.later(drop_inside_a_frame(&stage, &file));
+            stage.wait_for_calls("DOM.getBoxModel", 1);
+            let changed = if inside { "frame-1" } else { "frame-9" };
+            shows_another_document(&stage, "inner", changed);
+            stage.settle();
+            cdp.release("DOM.getBoxModel");
+            let dropped = wait_for(&dropped).map(|answer| answer.reply);
+            if inside {
+                assert_eq!(code(dropped), ErrorCode::Conflict);
+                assert!(cdp.calls_of(DRAGS).is_empty());
+            } else {
+                assert_eq!(dropped, Ok(Reply::Done));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drop_reaches_nothing_that_a_removed_frame_covered() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "Page.getLayoutMetrics";
+        stage.browser.cdp.hold(looks);
+        let dropped = stage.later(drop_of(&stage, &file, 1));
+        stage.wait_for_calls(looks, 1);
+        let gone = json!({"frameId": "frame-9"});
+        stage.emit(PAGE, "Page.frameDetached", gone);
+        stage.browser.cdp.release(looks);
+        let dropped = wait_for(&dropped).map(|answer| answer.reply);
+        assert_eq!(code(dropped), ErrorCode::Conflict);
+        assert!(stage.browser.cdp.calls_of(DRAGS).is_empty());
+    }
+
+    #[test]
+    fn a_drop_into_a_frame_that_nobody_told_of_is_refused_and_one_on_its_edge_is_not() {
+        let (stage, file) = opened_with_a_picture();
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        assert!(stage.ask(drop_inside_a_frame(&stage, &file)).is_err());
+        assert!(stage.browser.cdp.calls_of(DRAGS).is_empty());
+        let (x, y, files) = (12.0, 45.0, vec![file]);
+        let on_the_edge = stage.input(InputEvent::Drop { x, y, files });
+        assert_eq!(stage.ask(on_the_edge), Ok(Reply::Done));
+    }
+
+    fn show_a_file_input(stage: &Stage) {
+        let node =
+            json!({"nodeName": "INPUT", "backendNodeId": 42, "attributes": ["type", "file"]});
+        let node = Ok(json!({"node": node}));
+        stage.browser.cdp.answer("DOM.describeNode", node);
+        let element = json!({"selector": "#one", "tag": "input", "text": ""});
+        let result = json!({"result": {"value": element, "objectId": "o2"}});
+        stage
+            .browser
+            .cdp
+            .answer("Runtime.callFunctionOn", Ok(result));
+    }
+
+    fn releases_of_a_drop(stage: &Stage) -> usize {
+        let releases = stage.browser.cdp.calls_of("Runtime.releaseObjectGroup");
+        let is_of_a_drop = |call: &&Call| call.params["objectGroup"] == DROP_OBJECTS;
+        releases.iter().filter(is_of_a_drop).count()
+    }
+
+    #[test]
+    fn whatever_ends_a_drop_on_an_open_chooser_lets_go_of_its_input() {
+        type End = fn(&Stage, &std::path::Path);
+        let refused: End = |stage, file| {
+            let refused = stage.ask(drop_of(stage, file, 2));
+            assert_eq!(code(refused), ErrorCode::InvalidRequest);
+        };
+        let failed: End = |stage, file| {
+            let cause = Error::new(ErrorCode::Unavailable, "no answer");
+            stage.browser.cdp.answer(DRAGS, Err(cause));
+            assert!(stage.ask(drop_of(stage, file, 1)).is_err());
+        };
+        let left: End = |stage, file| {
+            let method = "Runtime.callFunctionOn";
+            let before = stage.browser.cdp.calls_of(method).len();
+            stage.ask(drop_of(stage, file, 1)).unwrap();
+            let calls = stage.browser.cdp.calls_of(method).len() - before;
+            assert_eq!((calls, releases_of_a_drop(stage)), (3, 1));
+            open_a_chooser(stage, "page", "selectSingle");
+            stage.browser.cdp.hold(method);
+            let dropped = stage.later(drop_of(stage, file, 1));
+            stage.wait_for_calls(method, before + 4);
+            stage.commit("http://localhost:3000/next");
+            let dropped = wait_for(&dropped).map(|answer| answer.reply);
+            assert_eq!(code(dropped), ErrorCode::Conflict);
+        };
+        for (end, releases) in [(refused, 1), (failed, 1), (left, 2)] {
+            let (stage, file) = opened_with_a_picture();
+            show_a_file_input(&stage);
+            open_a_chooser(&stage, "page", "selectSingle");
+            end(&stage, &file);
+            stage.settle();
+            assert_eq!(releases_of_a_drop(&stage), releases);
+        }
+    }
+
+    #[test]
+    fn a_drop_on_an_open_chooser_needs_no_name_of_its_frame() {
+        let (stage, file) = opened_with_a_picture();
+        show_a_file_input(&stage);
+        let nameless = Ok(json!({"backendNodeId": 42, "nodeId": 7}));
+        stage.browser.cdp.answer("DOM.getNodeForLocation", nameless);
+        open_a_chooser(&stage, "page", "selectSingle");
+        stage.ask(drop_of(&stage, &file, 1)).unwrap();
+        let worlds = stage.browser.cdp.calls_of("Page.createIsolatedWorld");
+        assert!(worlds.len() > 1);
+        assert!(worlds.iter().all(|call| call.params["frameId"] == "main"));
+    }
+
+    #[test]
+    fn a_click_that_could_not_press_leaves_the_chooser_to_the_window() {
+        for sends_the_move in [false, true] {
+            let (stage, queue) = opened_behind_a_queue(Limits::default());
+            let window = Outbox::new();
+            stage.host.attach(window.clone());
+            let pressed = stage.input(mouse_press(Button::Left));
+            stage.ask(pressed).unwrap();
+            if sends_the_move {
+                queue.takes_one_and_is_full_for(MOUSE);
+            } else {
+                queue.is_full_for(&[MOUSE]);
+            }
+            let refused = stage.ask_from_shell(click(Target::Point { x: 1.0, y: 2.0 }, 1));
+            assert_eq!(code(refused), ErrorCode::Unavailable);
+            open_a_chooser(&stage, "page", "selectSingle");
+            assert!(shown_to(&window).is_for_the_window, "{sends_the_move}");
+        }
+    }
+
+    #[test]
+    fn a_drop_waits_for_no_answer_once_a_frame_was_removed() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "DOM.getNodeForLocation";
+        stage.browser.cdp.hold(looks);
+        let dropped = stage.later(drop_of(&stage, &file, 1));
+        stage.wait_for_calls(looks, 1);
+        let gone = json!({"frameId": "frame-9", "reason": "remove"});
+        stage.emit(PAGE, "Page.frameDetached", gone);
+        let dropped = wait_for(&dropped).map(|answer| answer.reply);
+        assert_eq!(code(dropped), ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn a_drop_goes_on_when_another_frame_moves_to_another_process() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "DOM.getNodeForLocation";
+        stage.browser.cdp.hold(looks);
+        let dropped = stage.later(drop_of(&stage, &file, 1));
+        stage.wait_for_calls(looks, 1);
+        let moved = json!({"frameId": "frame-9", "reason": "swap"});
+        stage.emit(PAGE, "Page.frameDetached", moved);
+        stage.settle();
+        stage.browser.cdp.release(looks);
+        wait_for(&dropped).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of(DRAGS).len(), 3);
+    }
+
+    #[test]
+    fn a_refused_drop_leaves_no_listener_on_the_open_input() {
+        let (stage, file) = opened_with_a_picture();
+        show_a_file_input(&stage);
+        open_a_chooser(&stage, "page", "selectSingle");
+        let refused = stage.ask(drop_of(&stage, &file, 2));
+        assert_eq!(code(refused), ErrorCode::InvalidRequest);
+        stage.settle();
+        let called = stage.browser.cdp.calls_of("Runtime.callFunctionOn");
+        let count_of = |text: &str| {
+            let has = |call: &&Call| text_of(&call.params, "functionDeclaration").contains(text);
+            called.iter().filter(has).count()
+        };
+        let (added, removed) = (".addEventListener(", ".removeEventListener(");
+        assert_eq!(count_of(added), count_of(removed));
+    }
+
+    #[test]
+    fn a_double_click_of_the_command_line_opens_one_chooser() {
+        let stage = Stage::opened();
+        let older = open_a_chooser(&stage, "page", "selectSingle");
+        stage.ask_from_shell(click(selector("#pick"), 2)).unwrap();
+        let first = open_a_chooser(&stage, "page", "selectSingle");
+        assert_ne!(first.id, older.id);
+        let again = json!({"frameId": "main", "mode": "selectSingle", "backendNodeId": 43});
+        stage.emit(PAGE, "Page.fileChooserOpened", again);
+        stage.settle();
+        assert_eq!(stage.view().file_chooser, Some(first));
+        stage.ask_from_shell(click(selector("#pick"), 2)).unwrap();
+        assert_ne!(open_a_chooser(&stage, "page", "selectSingle").id, first.id);
+    }
+
+    #[test]
+    fn a_drop_is_given_up_as_soon_as_its_page_is_gone() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "DOM.getNodeForLocation";
+        stage.browser.cdp.hold(looks);
+        let dropped = stage.later(drop_of(&stage, &file, 2));
+        stage.wait_for_calls(looks, 1);
+        stage.commit("http://localhost:3000/next");
+        let dropped = wait_for(&dropped).map(|answer| answer.reply);
+        assert_eq!(code(dropped), ErrorCode::Conflict);
+        let pressed = stage.input(mouse_press(Button::Left));
+        assert_eq!(stage.ask(pressed), Ok(Reply::Done));
+        let looked = stage.browser.cdp.calls().len();
+        stage.browser.cdp.release(looks);
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls().len(), looked);
+    }
+
+    #[test]
+    fn files_given_to_a_frame_that_is_gone_hold_nothing_back() {
+        let (stage, file) = opened_with_a_picture();
+        attach_a_frame(&stage);
+        open_a_chooser(&stage, "inner", "selectSingle");
+        stage.browser.cdp.hold(GIVES);
+        let given = stage.later(upload(UploadTo::OpenChooser, &[&file]));
+        stage.wait_for_calls(GIVES, 1);
+        let gone = json!({"sessionId": "inner"});
+        stage.emit(PAGE, "Target.detachedFromTarget", gone);
+        let given = wait_for(&given).map(|answer| answer.reply);
+        assert_eq!(code(given), ErrorCode::OutcomeUnknown);
+        let next = stage.later(upload(UploadTo::Element("#one".into()), &[&file]));
+        stage.wait_for_calls(GIVES, 2);
+        stage.browser.cdp.release(GIVES);
+        wait_for(&next).unwrap();
+    }
+
+    #[test]
+    fn a_drop_into_a_frame_that_is_gone_holds_nothing_back() {
+        let (stage, file) = opened_with_a_picture();
+        show_a_frame_of_another_process(&stage.browser.cdp);
+        attach_a_frame(&stage);
+        stage.settle();
+        stage.browser.cdp.hold(DRAGS);
+        let dropped = stage.later(drop_inside_a_frame(&stage, &file));
+        stage.wait_for_calls(DRAGS, 3);
+        let gone = json!({"sessionId": "inner"});
+        stage.emit(PAGE, "Target.detachedFromTarget", gone);
+        let dropped = wait_for(&dropped).map(|answer| answer.reply);
+        assert_eq!(code(dropped), ErrorCode::OutcomeUnknown);
+        let next = upload(UploadTo::Element("#one".into()), &[&file]);
+        assert_eq!(stage.ask(next), Ok(Reply::Done));
+    }
+
+    #[test]
+    fn files_reach_no_chooser_that_was_replaced_while_its_input_was_looked_up() {
+        let (stage, file) = opened_with_a_picture();
+        let looks = "DOM.describeNode";
+        open_a_chooser(&stage, "page", "selectSingle");
+        stage.browser.cdp.hold(looks);
+        let given = stage.later(upload(UploadTo::OpenChooser, &[&file]));
+        stage.wait_for_calls(looks, 1);
+        let opened = json!({"frameId": "main", "mode": "selectSingle", "backendNodeId": 43});
+        stage.emit(PAGE, "Page.fileChooserOpened", opened);
+        stage.browser.cdp.release(looks);
+        let given = wait_for(&given).map(|answer| answer.reply);
+        assert_eq!(code(given), ErrorCode::NotFound);
+        assert!(stage.browser.cdp.calls_of(GIVES).is_empty());
+        assert!(stage.view().file_chooser.is_some());
+    }
+
+    #[test]
+    fn a_drop_waits_for_the_files_that_are_being_given() {
+        let (stage, file) = opened_with_a_picture();
+        stage.browser.cdp.hold(GIVES);
+        let given = stage.later(upload(UploadTo::Element("#one".into()), &[&file]));
+        stage.wait_for_calls(GIVES, 1);
+        let dropped = stage.later(drop_of(&stage, &file, 1));
+        stage.settle();
+        assert!(stage.browser.cdp.calls_of(DRAGS).is_empty());
+        stage.browser.cdp.release(GIVES);
+        wait_for(&given).unwrap();
+        wait_for(&dropped).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of(DRAGS).len(), 3);
+    }
+
+    #[test]
+    fn what_the_command_line_could_not_send_leaves_the_chooser_to_the_window() {
+        let (stage, file) = opened_with_a_picture();
+        let window = Outbox::new();
+        stage.host.attach(window.clone());
+        let absent = Request::Type {
+            text: "a".into(),
+            target: Some(selector("#absent")),
+            submit: false,
+        };
+        let nothing = Request::Type {
+            text: String::new(),
+            target: None,
+            submit: false,
+        };
+        let nowhere = upload(UploadTo::Element("#absent".into()), &[&file]);
+        let several = upload(UploadTo::Element("#one".into()), &[&file, &file]);
+        let unopened = upload(UploadTo::OpenChooser, &[&file]);
+        for request in [absent, nothing, nowhere, several, unopened] {
+            let names_an_absent_one = format!("{request:?}").contains("#absent");
+            if names_an_absent_one {
+                let none = Ok(json!({"nodeId": 0}));
+                stage.browser.cdp.answer_once("DOM.querySelector", none);
+            }
+            let pressed = stage.input(mouse_press(Button::Left));
+            stage.ask(pressed).unwrap();
+            let _ = stage.ask_from_shell(request.clone());
+            let chooser = open_a_chooser(&stage, "page", "selectSingle");
+            assert!(shown_to(&window).is_for_the_window, "{request:?}");
+            let id = chooser.id;
+            stage.ask(Request::DismissChooser { id }).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_ends_with_its_dismissal_its_page_and_its_frame() {
+        let stage = Stage::opened();
+        let first = open_a_chooser(&stage, "page", "selectSingle");
+        let second = open_a_chooser(&stage, "page", "selectSingle");
+        let dismiss = |id| stage.ask(Request::DismissChooser { id }).unwrap();
+        dismiss(first.id);
+        assert_eq!(stage.view().file_chooser, Some(second));
+        dismiss(second.id);
+        assert_eq!(stage.view().file_chooser, None);
+
+        open_a_chooser(&stage, "page", "selectSingle");
+        stage.commit("http://localhost:3000/next");
+        stage.until(|view| view.file_chooser.is_none());
+
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame"));
+        open_a_chooser(&stage, "inner", "selectSingle");
+        let gone = json!({"sessionId": "inner"});
+        stage.emit(PAGE, "Target.detachedFromTarget", gone);
+        stage.until(|view| view.file_chooser.is_none());
     }
 
     #[test]
@@ -6406,7 +7836,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             let newest = self.page.navigation.request;
             let asked = |step: &Step| matches!(step.then, Then::Navigated(n) if n == newest);
             let steps = &self.page.steps;
-            let (&id, _) = steps.iter().find(|(_, step)| asked(step)).unwrap();
+            let (&id, _) = steps.iter().find(|(_, sent)| asked(&sent.step)).unwrap();
             self.page.on_answer(&mut self.state, id, Ok(answer));
         }
 

@@ -1075,6 +1075,7 @@ mod tests {
             feedback_revision: 0,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 

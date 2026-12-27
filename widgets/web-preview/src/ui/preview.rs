@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,8 +11,8 @@ use noa_gpui_core::widgets::{
     Truncation,
 };
 use noa_gpui_core::{
-    Cursor, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role, Style, UiTree,
-    Widget, WidgetId, accesskit,
+    Cursor, DragData, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role, Style,
+    UiTree, Widget, WidgetId, accesskit,
 };
 use noa_gpui_scene::{Border, Color, ImageId, Point, Rect, Size};
 use noa_gpui_text::TextStore;
@@ -623,6 +624,18 @@ impl Pointer {
         }
     }
 
+    fn dropped(&mut self, at: Point, files: &[PathBuf]) -> Vec<Told> {
+        let mut told = self.flush();
+        if let Some((x, y)) = self.map.and_then(|map| map.to_css(at)) {
+            told.extend(self.for_the_page(InputEvent::Drop {
+                x,
+                y,
+                files: files.to_vec(),
+            }));
+        }
+        told
+    }
+
     fn starts_to_hover(&mut self) -> bool {
         matches!(self.period, Period::Marks(_)) && !std::mem::replace(&mut self.hover_is_due, true)
     }
@@ -832,6 +845,19 @@ impl Widget for PageArea {
                 let told = pointer.flush();
                 tell(cx, &mut pointer, told);
                 cx.emit(AreaNews::Rested);
+            }
+            Event::DragOver {
+                data: DragData::Files(_),
+                ..
+            } if !self.annotating => cx.accept_drop(),
+            Event::Drop {
+                pos,
+                data: DragData::Files(files),
+            } => {
+                let mut pointer = self.pointer.borrow_mut();
+                let told = pointer.dropped(*pos, files);
+                tell(cx, &mut pointer, told);
+                cx.set_handled();
             }
             Event::KeyDown { key, modifiers } if !self.annotating => self.key(cx, *key, *modifiers),
             Event::Text(text) if !self.annotating => {
@@ -1394,6 +1420,10 @@ impl Preview {
             area.uploaded = Some((picture, page));
             cx.request_paint();
         });
+    }
+
+    pub fn pointer_in_the_window(&self) -> Option<Point> {
+        self.surface.pointer_in_the_window()
     }
 
     fn forget_what_is_being_decoded(&mut self) {
@@ -3159,6 +3189,7 @@ mod tests {
             feedback_revision: 0,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 
@@ -3361,6 +3392,32 @@ mod tests {
             assert_eq!(button, MouseButton::Left);
             assert_eq!((pressed, released), (count, count));
         }
+    }
+
+    #[test]
+    fn files_dropped_on_the_page_reach_its_css_point_and_no_other_place_takes_them() {
+        let drop = |bench: &mut Bench, pos: Point| {
+            let data = DragData::Files(vec!["/a.png".into(), "/b.png".into()]);
+            bench.send(Event::DragOver {
+                pos,
+                data: data.clone(),
+            });
+            inputs(&bench.send(Event::Drop { pos, data }))
+        };
+        let mut bench = Bench::browsing();
+        let pos = bench.at(600.0, 100.0);
+        let events = drop(&mut bench, pos);
+        let [InputEvent::Drop { x, y, files }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        near((*x, *y), (600.0, 100.0));
+        assert_eq!(files[..], [PathBuf::from("/a.png"), "/b.png".into()]);
+        let page = bench.page();
+        let outside = Point::new(page.x - 20.0, page.y + 10.0);
+        assert_eq!(drop(&mut bench, outside), []);
+        let mut frozen = Bench::annotating(1);
+        let pos = frozen.at(600.0, 100.0);
+        assert_eq!(drop(&mut frozen, pos), []);
     }
 
     #[test]
@@ -7120,6 +7177,32 @@ mod tests {
         }
 
         #[test]
+        fn files_go_to_the_place_of_the_drop_and_not_to_that_of_the_entry() {
+            let mut window = Window::browsing(TWO_PANES);
+            let data = DragData::Files(vec!["/a.png".into()]);
+            let pos = window.at(150.0, 60.0);
+            let sent = window.sent_while(|window| {
+                let entry = Point::default();
+                window.send(Event::DragOver {
+                    pos: entry,
+                    data: data.clone(),
+                });
+                window.send(Event::Drop { pos, data });
+            });
+            let [
+                Request::Input {
+                    event: InputEvent::Drop { x, y, files },
+                    ..
+                },
+            ] = &sent[..]
+            else {
+                panic!("{sent:?}");
+            };
+            near((*x, *y), (150.0, 60.0));
+            assert_eq!(files[..], [PathBuf::from("/a.png")]);
+        }
+
+        #[test]
         fn a_page_is_placed_and_taken_away_under_a_pointer_that_stays() {
             let on_a_page_at = |x: f32| {
                 let area = Rect::new(x, 20.0, 390.0, 200.0);
@@ -9460,6 +9543,7 @@ mod tests {
                         InputEvent::Release { .. } => "release".into(),
                         InputEvent::Key { key, .. } => key.clone(),
                         InputEvent::Insert { text } => text.clone(),
+                        InputEvent::Drop { .. } => "drop".into(),
                     },
                     Request::Resize { width, height } => match (width, height) {
                         (Some(width), None) => format!("w{width}"),

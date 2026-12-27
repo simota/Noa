@@ -25,7 +25,7 @@ use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 12] = [
+const COMMANDS: [&str; 13] = [
     "open",
     "status",
     "screenshot",
@@ -34,6 +34,7 @@ const COMMANDS: [&str; 12] = [
     "inspect",
     "click",
     "type",
+    "upload",
     "evaluate",
     "feedback",
     "close",
@@ -64,6 +65,7 @@ fn view(load: Load) -> SessionView {
         feedback_revision: 1,
         live: 1,
         target: 1,
+        file_chooser: None,
     }
 }
 

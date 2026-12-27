@@ -184,6 +184,22 @@ const SCROLLED_ELEMENTS: &str = function!(
 "#
 );
 
+pub(super) const DROP_OBJECTS: &str = "noa-file-drop";
+const WATCH_FILES: &str = "function () {
+  const watch = { input: this, before: this.files, taken: false };
+  watch.hear = (event) => {
+    watch.taken = event.isTrusted && this.files.length > 0;
+  };
+  this.addEventListener('input', watch.hear, { capture: true, once: true });
+  return watch;
+}";
+pub(super) const HAS_TAKEN_FILES: &str = "function (names) {
+  this.input.removeEventListener('input', this.hear, { capture: true });
+  const now = [...this.input.files].map((file) => file.name.normalize());
+  const isFilled = this.input.files !== this.before && now.length === names.length;
+  return this.taken || (isFilled && names.every((name, at) => name.normalize() === now[at]));
+}";
+
 pub(super) fn keeping_cause(error: Error, otherwise: ErrorCode, message: &str) -> Error {
     match error.code {
         ErrorCode::Timeout | ErrorCode::BrowserCrashed => error,
@@ -578,12 +594,7 @@ impl Look {
     }
 
     async fn describe(&self, found: &Found) -> Result<Value> {
-        let frame = match &found.frame {
-            Some(frame) => json!(frame),
-            None => {
-                self.call("Page.getFrameTree", json!({})).await?["frameTree"]["frame"]["id"].clone()
-            }
-        };
+        let frame = self.frame_of(found).await?;
         let world = self.world_in(&frame).await?;
         let element = self
             .object_in(&world, json!({"nodeId": found.node}))
@@ -632,6 +643,32 @@ impl Look {
         node["executionContextId"] = world.clone();
         node["objectGroup"] = json!(WORLD);
         Ok(self.call("DOM.resolveNode", node).await?["object"]["objectId"].clone())
+    }
+
+    async fn frame_of(&self, found: &Found) -> Result<Value> {
+        match &found.frame {
+            Some(frame) => Ok(json!(frame)),
+            None => {
+                let tree = self.call("Page.getFrameTree", json!({})).await?;
+                Ok(tree["frameTree"]["frame"]["id"].clone())
+            }
+        }
+    }
+
+    async fn watch_files_of(&self, input: &OpenInput) -> Result<Value> {
+        let world = self.world_in(&json!(input.frame)).await?;
+        let input = json!({
+            "backendNodeId": input.node,
+            "executionContextId": world,
+            "objectGroup": DROP_OBJECTS,
+        });
+        let input = self.call("DOM.resolveNode", input).await?["object"]["objectId"].clone();
+        let watch = json!({
+            "objectId": input,
+            "functionDeclaration": WATCH_FILES,
+            "objectGroup": DROP_OBJECTS,
+        });
+        Ok(self.call("Runtime.callFunctionOn", watch).await?["result"]["objectId"].clone())
     }
 
     async fn hold_frame(&self, frame: &str, held: &Held) -> Result<(HeldFrame, u64)> {
@@ -748,15 +785,21 @@ impl Spot {
         }
     }
 
+    async fn shows_its_frame_at(&self, point: Point) -> Result<bool> {
+        let content = self.look.quad(self.found.node, "content").await?;
+        let placement = content
+            .and_then(|content| Placement::of_frame(content, &self.described, 1.0))
+            .ok_or_else(unknown_place_of_a_frame)?;
+        Ok(placement.inwards(point).is_some())
+    }
+
     async fn enter(&self, look: Look, point: Point) -> Result<Option<(Self, Point)>> {
         let metrics = look.call("Page.getLayoutMetrics", json!({})).await?;
         let zoom = metrics["cssVisualViewport"]["zoom"].as_f64().unwrap_or(1.0);
         let content = self.look.quad(self.found.node, "content").await?;
-        let Some(placement) = content
+        let placement = content
             .and_then(|content| Placement::of_frame(content, &self.described, zoom / self.zoom))
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(unknown_place_of_a_frame)?;
         let Some((x, y)) = placement.inwards(point) else {
             return Ok(None);
         };
@@ -802,6 +845,14 @@ async fn scrolled_elements(frames: &[HeldFrame]) -> Result<Vec<Value>> {
         scrolled.push(look.run(SCROLLED_ELEMENTS, On::World(world)).await?);
     }
     Ok(scrolled)
+}
+
+fn is_an_end(error: &Error) -> bool {
+    matches!(error.code, ErrorCode::Timeout | ErrorCode::BrowserCrashed)
+}
+
+fn unknown_place_of_a_frame() -> Error {
+    Error::new(ErrorCode::Unavailable, "フレームの位置を特定できません")
 }
 
 pub(super) fn too_slow() -> Error {
@@ -894,6 +945,74 @@ pub(super) fn inquire(
     sessions: SessionsOfFrames,
 ) -> Inquiry<ElementInfo> {
     Inquiry::new(|look| describe_element(look, target, scrolled, sessions))
+}
+
+pub(super) struct Landing {
+    pub session: Option<String>,
+    pub node: Value,
+    pub frames: Vec<String>,
+    pub watch: Option<Value>,
+}
+
+pub(super) struct OpenInput {
+    pub session: Option<String>,
+    pub frame: String,
+    pub node: i64,
+}
+
+pub(super) struct Surroundings {
+    pub sessions: SessionsOfFrames,
+    pub open_input: Option<OpenInput>,
+}
+
+pub(super) fn landing_at((x, y): Point, around: Surroundings) -> Inquiry<Landing> {
+    Inquiry::new(|look| async move {
+        let mut spot = Spot::on_page(look, &Target::Point { x, y }, None).await?;
+        let mut point = (x, y);
+        let mut frames = Vec::new();
+        loop {
+            frames.extend(spot.found.frame.clone());
+            let Some(shown) = spot.found.shown_frame.clone() else {
+                break;
+            };
+            if spot.found.frame.as_ref() == Some(&shown) {
+                break;
+            }
+            let session = around.sessions.get(&shown);
+            frames.push(shown);
+            let Some(session) = session else {
+                if spot.shows_its_frame_at(point).await? {
+                    return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "フレームの中をまだ調べられません",
+                    ));
+                }
+                break;
+            };
+            let Some(deeper) = spot.enter(spot.look.within(session), point).await? else {
+                break;
+            };
+            (spot, point) = deeper;
+        }
+        let Spot { look, found, .. } = spot;
+        let node = json!({"nodeId": found.node});
+        let node = look.call("DOM.describeNode", node).await?["node"].take();
+        let watch = match around.open_input {
+            Some(input) if input.session == look.session => {
+                match look.watch_files_of(&input).await {
+                    Err(error) if !is_an_end(&error) => None,
+                    watch => Some(watch?),
+                }
+            }
+            _ => None,
+        };
+        Ok(Landing {
+            session: look.session,
+            node,
+            frames,
+            watch,
+        })
+    })
 }
 
 pub(super) fn hold_and_take_a_picture(held: Held, children: Vec<String>) -> Inquiry<Taken> {

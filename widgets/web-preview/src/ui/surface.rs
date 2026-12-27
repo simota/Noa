@@ -1,4 +1,4 @@
-use noa_gpui_scene::Rect;
+use noa_gpui_scene::{Point, Rect};
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
 
@@ -28,6 +28,10 @@ impl Surface {
         }
     }
 
+    pub fn pointer_in_the_window(&self) -> Option<Point> {
+        self.native.pointer_in_the_window()
+    }
+
     #[cfg(test)]
     pub fn placed(&self) -> Option<Rect> {
         self.placed
@@ -38,10 +42,10 @@ impl Surface {
 mod native {
     use std::ptr;
 
-    use noa_gpui_scene::Rect;
+    use noa_gpui_scene::{Point, Rect};
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, runtime::AnyObject};
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSWindow};
     use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
@@ -57,6 +61,7 @@ mod native {
     #[derive(Default)]
     pub struct Layer {
         layer: Option<Retained<CALayer>>,
+        window: Option<Retained<NSWindow>>,
     }
 
     impl Layer {
@@ -67,9 +72,10 @@ mod native {
             let layer = match &self.layer {
                 Some(layer) => layer,
                 None => {
-                    let layer = layer_in_the_window(main)
+                    let (layer, window) = layer_in_the_window(main)
                         .ok_or("ページを表示するウィンドウがありません")?;
                     arrange(&layer, placed);
+                    self.window = Some(window);
                     self.layer.insert(layer)
                 }
             };
@@ -79,6 +85,13 @@ mod native {
                 unsafe { layer.setContents(Some(contents)) }
             });
             Ok(())
+        }
+
+        pub fn pointer_in_the_window(&self) -> Option<Point> {
+            let window = self.window.as_ref()?;
+            let at = window.mouseLocationOutsideOfEventStream();
+            let at = window.contentView()?.convertPoint_fromView(at, None);
+            Some(Point::new(at.x as f32, at.y as f32))
         }
 
         pub fn place(&self, rect: Option<Rect>) {
@@ -107,15 +120,17 @@ mod native {
         });
     }
 
-    fn layer_in_the_window(main: MainThreadMarker) -> Option<Retained<CALayer>> {
-        let below = NSApplication::sharedApplication(main)
+    fn layer_in_the_window(
+        main: MainThreadMarker,
+    ) -> Option<(Retained<CALayer>, Retained<NSWindow>)> {
+        let (below, window) = NSApplication::sharedApplication(main)
             .windows()
             .iter()
-            .find_map(|window| window.contentView()?.layer())?;
+            .find_map(|window| Some((window.contentView()?.layer()?, window)))?;
         let layer = CALayer::new();
         layer.setZPosition(ABOVE_THE_WINDOW_CONTENT);
         below.addSublayer(&layer);
-        Some(layer)
+        Some((layer, window))
     }
 
     fn picture_of(image: &Rgba) -> Option<CFRetained<CGImage>> {
@@ -167,13 +182,17 @@ mod native {
 
 #[cfg(not(target_os = "macos"))]
 mod native {
-    use noa_gpui_scene::Rect;
+    use noa_gpui_scene::{Point, Rect};
     use web_preview::frame::Rgba;
 
     #[derive(Default)]
     pub struct Layer;
 
     impl Layer {
+        pub fn pointer_in_the_window(&self) -> Option<Point> {
+            None
+        }
+
         pub fn show(&mut self, _image: &Rgba, _placed: Option<Rect>) -> Result<(), &'static str> {
             Err("ページの表示は macOS だけで利用できます")
         }

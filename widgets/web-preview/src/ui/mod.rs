@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,9 +8,9 @@ use noa_gpui_core::widgets::{
     TabView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, DragData, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
 };
-use noa_gpui_platform::Screen;
+use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
@@ -18,9 +18,9 @@ use web_preview::frame::Rgba;
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    ConsoleFilter, Feedback, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
+    ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
 };
-use web_preview::wire::{Reply, Request, replaced_by_another_open};
+use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -380,6 +380,9 @@ pub(crate) struct WebPreview {
     side_width: f32,
     synced: bool,
     awaits_a_layout: bool,
+    last_chooser: u64,
+    chooser_to_show: Option<FileChooser>,
+    choosers_on_show: VecDeque<u64>,
 }
 
 impl WebPreview {
@@ -528,6 +531,9 @@ impl WebPreview {
             side_width: SIDE_WIDTH,
             synced: false,
             awaits_a_layout: true,
+            last_chooser: 0,
+            chooser_to_show: None,
+            choosers_on_show: VecDeque::new(),
         }
     }
 
@@ -666,7 +672,10 @@ impl WebPreview {
                 self.state.lost = Some(reason);
             }
             _ if self.state.lost.is_some() => return,
-            LinkEvent::Session(view) => self.on_view(*view),
+            LinkEvent::Session(view) => {
+                self.follow_the_file_chooser(view.file_chooser);
+                self.on_view(*view);
+            }
             LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
             LinkEvent::Reply { id, result } => self.on_reply(id, result),
         }
@@ -680,6 +689,8 @@ impl WebPreview {
         self.pending = Pending::default();
         self.counters = Counters::default();
         self.state.view = None;
+        self.chooser_to_show = None;
+        self.last_chooser = 0;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
@@ -696,6 +707,19 @@ impl WebPreview {
             .is_none_or(|last| view.revision > last.revision)
         {
             self.state.view = Some(view);
+        }
+    }
+
+    fn follow_the_file_chooser(&mut self, chooser: Option<FileChooser>) {
+        self.chooser_to_show
+            .take_if(|shown| Some(*shown) != chooser);
+        let Some(chooser) = chooser.filter(|chooser| chooser.id > self.last_chooser) else {
+            return;
+        };
+        self.last_chooser = chooser.id;
+        let was_open_before_this_window = self.state.view.is_none();
+        if chooser.is_for_the_window && !was_open_before_this_window {
+            self.chooser_to_show = Some(chooser);
         }
     }
 
@@ -1045,7 +1069,65 @@ impl Screen for WebPreview {
         self.sync(text);
     }
 
+    fn take_file_dialogs(&mut self) -> Vec<FileDialogRequest> {
+        let view = self.state.view.as_ref();
+        let open = view.and_then(|view| view.file_chooser).map(|open| open.id);
+        let is_open = |chooser: &FileChooser| Some(chooser.id) == open;
+        let to_show = self.chooser_to_show.take().filter(is_open);
+        let dialogs = to_show.into_iter().map(|chooser| {
+            self.choosers_on_show.push_back(chooser.id);
+            let title = if chooser.multiple {
+                "ページに渡すファイルを選択"
+            } else {
+                "ページに渡すファイルを 1 件選択"
+            };
+            FileDialogRequest {
+                save: false,
+                title: title.into(),
+                file_name: String::new(),
+                filters: Vec::new(),
+            }
+        });
+        dialogs.collect()
+    }
+
+    fn file_dialog_finished(&mut self, result: FileDialogResult, text: &mut TextStore) {
+        let Some(id) = self.choosers_on_show.pop_front() else {
+            return;
+        };
+        let request = match result {
+            FileDialogResult::Opened(files) => Request::Upload {
+                to: UploadTo::Chooser(id),
+                files,
+            },
+            FileDialogResult::Saved(_) | FileDialogResult::Cancelled => {
+                Request::DismissChooser { id }
+            }
+        };
+        self.carry_out(vec![Action::Request(request)]);
+        self.sync(text);
+    }
+
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        let event = match event {
+            Event::Drop {
+                pos,
+                data: data @ DragData::Files(_),
+            } => {
+                // winit 0.30 on macOS reports no pointer moves while files are dragged.
+                let pos = self.panels.preview.pointer_in_the_window().unwrap_or(pos);
+                let data_over = data.clone();
+                self.tree.dispatch(
+                    Event::DragOver {
+                        pos,
+                        data: data_over,
+                    },
+                    text,
+                );
+                Event::Drop { pos, data }
+            }
+            event => event,
+        };
         let toolbar = &self.panels.toolbar;
         if let Some(composed) = toolbar.composition_that_a_press_ends(&event, &self.tree) {
             self.dispatch(Event::Text(composed), text);
@@ -1314,6 +1396,7 @@ mod canned {
             feedback_revision: 2,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 
@@ -1672,6 +1755,7 @@ mod tests {
             feedback_revision: 0,
             live: 1,
             target: 1,
+            file_chooser: None,
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))
@@ -1776,6 +1860,121 @@ mod tests {
             LinkEvent::Session(session) => Ok(Reply::Session(session)),
             _ => unreachable!(),
         }
+    }
+
+    fn chooser(id: u64, is_for_the_window: bool) -> Option<FileChooser> {
+        Some(FileChooser {
+            id,
+            multiple: true,
+            is_for_the_window,
+        })
+    }
+
+    #[test]
+    fn a_file_chooser_that_a_person_opened_is_shown_once_and_its_files_are_sent() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        for revision in 2..=3 {
+            window.receive([view(revision, |view| view.file_chooser = chooser(7, true))]);
+        }
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        let files = vec!["/a.png".into()];
+        let opened = FileDialogResult::Opened(files.clone());
+        window.screen.file_dialog_finished(opened, &mut window.text);
+        let to = UploadTo::Chooser(7);
+        let upload = Request::Upload { to, files };
+        assert_eq!(window.requests().last(), Some(&upload));
+
+        window.receive([view(4, |view| view.file_chooser = chooser(8, true))]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        let cancelled = FileDialogResult::Cancelled;
+        window
+            .screen
+            .file_dialog_finished(cancelled, &mut window.text);
+        let dismissed = Request::DismissChooser { id: 8 };
+        assert_eq!(window.requests().last(), Some(&dismissed));
+    }
+
+    #[test]
+    fn an_answer_that_tells_of_a_file_chooser_neither_hides_nor_shows_it() {
+        let told = |revision| view(revision, |view| view.file_chooser = chooser(7, true));
+        let answered = |revision| {
+            let view = view(revision, |view| view.file_chooser = chooser(7, false));
+            let LinkEvent::Session(view) = view else {
+                panic!("{view:?}");
+            };
+            LinkEvent::Reply {
+                id: 1,
+                result: Ok(Reply::Session(view)),
+            }
+        };
+        for (events, dialogs) in [
+            (vec![answered(2), told(2)], 1),
+            (vec![told(2), answered(3)], 1),
+            (vec![answered(2)], 0),
+        ] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            let viewport = Viewport::MOBILE;
+            let asked = send(&mut window, Request::SetViewport { viewport });
+            assert_eq!(asked, 1);
+            window.receive(events);
+            assert_eq!(window.screen.take_file_dialogs().len(), dialogs);
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_that_a_newer_answer_does_not_tell_of_is_not_shown() {
+        let told = || view(2, |view| view.file_chooser = chooser(7, true));
+        let answered = || LinkEvent::Reply {
+            id: 1,
+            result: session_with(3, Viewport::MOBILE),
+        };
+        for events in [[told(), answered()], [answered(), told()]] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            let viewport = Viewport::MOBILE;
+            send(&mut window, Request::SetViewport { viewport });
+            window.receive(events);
+            assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_new_session_may_count_its_file_choosers_from_a_lower_number() {
+        let mut window = Window::open();
+        for (id, start) in [(7, None), (5, Some(LinkEvent::Connected))] {
+            window.receive(start);
+            window.receive([view(1, |_| {})]);
+            window.receive([view(2, |view| view.file_chooser = chooser(id, true))]);
+            assert_eq!(window.screen.take_file_dialogs().len(), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_that_ended_before_it_was_shown_is_not_shown() {
+        let ended = [
+            LinkEvent::Lost {
+                reason: "gone".into(),
+            },
+            view(3, |_| {}),
+            view(3, |view| view.file_chooser = chooser(8, false)),
+        ];
+        for ended in ended {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            window.receive([view(2, |view| view.file_chooser = chooser(7, true)), ended]);
+            assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_of_the_command_line_or_from_before_the_window_is_not_shown() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.file_chooser = chooser(7, true))]);
+        window.receive([view(2, |view| view.file_chooser = chooser(8, false))]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
     }
 
     #[test]

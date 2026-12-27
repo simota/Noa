@@ -43,6 +43,7 @@ impl PipeCdp {
         let connection = Arc::new(Connection {
             state: Mutex::new(State {
                 last_id: 0,
+                heard: 0,
                 open: Some(Open {
                     outgoing,
                     _interrupt: interrupt,
@@ -111,6 +112,10 @@ impl Cdp for PipeCdp {
     fn share(&self) -> Box<dyn Cdp> {
         Box::new(SharedPipe(self.0.clone()))
     }
+
+    fn heard(&self) -> u64 {
+        self.0.state().heard
+    }
 }
 
 impl Cdp for SharedPipe {
@@ -143,6 +148,10 @@ impl Cdp for SharedPipe {
 
     fn share(&self) -> Box<dyn Cdp> {
         Box::new(SharedPipe(self.0.clone()))
+    }
+
+    fn heard(&self) -> u64 {
+        self.0.state().heard
     }
 }
 
@@ -206,6 +215,7 @@ impl Unread {
 
 struct State {
     last_id: CallId,
+    heard: u64,
     open: Option<Open>,
     waiting: BTreeMap<CallId, Waiting>,
     answers: BTreeMap<CallId, Result<Value>>,
@@ -400,6 +410,7 @@ impl Connection {
         if state.closed.is_some() {
             return Ok(());
         }
+        state.heard += 1;
         if state.becomes_unread(incoming.id) && !state.unread.has_room_for(size) {
             return Err(format!(
                 "ブラウザからの未処理の通知が上限の {} MiB を超えました",

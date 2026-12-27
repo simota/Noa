@@ -453,6 +453,7 @@ mod tests {
             y: 60.0,
         }];
         let story = Story {
+            tab: 1,
             scenes: scenes.into(),
             clicks: clicks.into(),
         };
@@ -555,6 +556,7 @@ mod tests {
             height: 5.0,
         };
         let story = Story {
+            tab: 1,
             scenes: (0..40)
                 .map(|number| Scene {
                     at_ms: number,
@@ -585,6 +587,7 @@ mod tests {
     #[test]
     fn many_different_notes_take_little_memory() {
         let story = Story {
+            tab: 1,
             scenes: (0..60)
                 .map(|number| Scene {
                     at_ms: number,
@@ -614,6 +617,7 @@ mod tests {
         };
         let drawn = |clicks: Vec<Click>| {
             let story = Story {
+                tab: 1,
                 scenes: Vec::new(),
                 clicks,
             };

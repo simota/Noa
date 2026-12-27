@@ -23,6 +23,7 @@ type Answered = Receiver<Result<Answer>>;
 
 struct Desk {
     hosts: BTreeMap<u64, Arc<Host>>,
+    leaving: BTreeMap<u64, Arc<Host>>,
     windows: BTreeMap<u64, Arc<Outbox>>,
 }
 
@@ -111,6 +112,7 @@ impl Tabs {
             browser: SharedBrowser::new(launcher, board.over_flag(), tabs.clone()),
             desk: Mutex::new(Desk {
                 hosts: BTreeMap::new(),
+                leaving: BTreeMap::new(),
                 windows: BTreeMap::new(),
             }),
             config,
@@ -236,6 +238,8 @@ impl Tabs {
         }
         self.board.remove(tab);
         let host = desk.hosts.remove(&tab).ok_or_else(|| no_tab(tab))?;
+        desk.leaving.retain(|_, host| host.ended().is_none());
+        desk.leaving.insert(tab, host.clone());
         Ok(host.leave())
     }
 
@@ -267,7 +271,13 @@ impl Tabs {
                 let desk = self.desk();
                 let named = tab.filter(|_| !is_about_the_marks_of_every_tab(&request));
                 let tab = named.unwrap_or_else(|| self.board.active());
-                let host = desk.hosts.get(&tab).ok_or_else(|| no_tab(tab))?;
+                let host = desk.hosts.get(&tab).or_else(|| {
+                    let asks_for_its_recording =
+                        matches!(request.inside(), Request::RecordStop { .. });
+                    let leaving = desk.leaving.get(&tab);
+                    leaving.filter(|_| asks_for_its_recording)
+                });
+                let host = host.ok_or_else(|| no_tab(tab))?;
                 let is_left = origin != Origin::Cli && tab != self.board.active();
                 if is_left && acts_on_the_page(&request) {
                     return Err(replaced_meanwhile());
@@ -480,6 +490,32 @@ mod tests {
                 assert!(Instant::now() < until, "{what}");
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        fn film(&self, tab: u64, session: &str) {
+            let start = Request::RecordStart.in_tab(tab);
+            let started = self.tabs.submit(start, Origin::Cli);
+            let cdp = &self.browser.cdp;
+            let is_cast = || {
+                let casts = cdp.calls_of("Page.startScreencast");
+                casts.iter().any(|c| c.session.as_deref() == Some(session))
+            };
+            self.until("a screencast", is_cast);
+            let Viewport { width, height, .. } = self.view(tab).viewport;
+            let picture = crate::frame::Rgba {
+                width,
+                height,
+                pixels: vec![200; (width * height * 4) as usize],
+            };
+            let data = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                crate::jpeg::encode(&picture),
+            );
+            let metadata =
+                json!({"deviceWidth": width, "deviceHeight": height, "pageScaleFactor": 1.0});
+            let frame = json!({"data": data, "sessionId": 1, "metadata": metadata});
+            cdp.emit(Some(session), "Page.screencastFrame", frame);
+            assert!(started.recv_timeout(SOON).unwrap().is_ok());
         }
 
         fn ids(&self) -> Vec<u64> {
@@ -807,24 +843,7 @@ mod tests {
         let stage = Stage::new();
         stage.until_ready(1);
         let second = stage.new_tab(true);
-        let started = stage.tabs.submit(Request::RecordStart, Origin::Cli);
-        let cdp = &stage.browser.cdp;
-        cdp.wait_for_calls("Page.startScreencast", 1, SOON);
-        let Viewport { width, height, .. } = stage.view(1).viewport;
-        let picture = crate::frame::Rgba {
-            width,
-            height,
-            pixels: vec![200; (width * height * 4) as usize],
-        };
-        let data = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            crate::jpeg::encode(&picture),
-        );
-        let metadata =
-            json!({"deviceWidth": width, "deviceHeight": height, "pageScaleFactor": 1.0});
-        let frame = json!({"data": data, "sessionId": 1, "metadata": metadata});
-        cdp.emit(Some("of first"), "Page.screencastFrame", frame);
-        assert!(started.recv_timeout(SOON).unwrap().is_ok());
+        stage.film(1, "of first");
 
         let select = |tab| stage.ask(Request::TabSelect { tab }, Origin::Widget(1));
         select(second).unwrap();
@@ -1156,5 +1175,85 @@ mod tests {
             asking.join().unwrap()
         });
         assert_eq!(answered, Ok(()));
+    }
+
+    #[test]
+    fn a_tab_that_goes_says_what_became_of_each_command_and_not_that_the_session_ended() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let cdp = &stage.browser.cdp;
+        for method in ["Input.insertText", "Page.getLayoutMetrics"] {
+            cdp.hold(method);
+        }
+        let typing = || Request::Type {
+            text: "a".into(),
+            target: None,
+            submit: false,
+        };
+        let expected = [
+            (typing(), ErrorCode::OutcomeUnknown),
+            (Request::PageWidth, ErrorCode::NotFound),
+            (typing(), ErrorCode::NotFound),
+        ];
+        let asked = expected.map(|(request, code)| {
+            let answered = stage.tabs.submit(request.in_tab(second), Origin::Cli);
+            (answered, code)
+        });
+        cdp.wait_for_calls("Input.insertText", 1, SOON);
+        cdp.wait_for_calls("Page.getLayoutMetrics", 1, SOON);
+        stage.view(second);
+        let gone = json!({"sessionId": "of created 1"});
+        cdp.emit(None, "Target.detachedFromTarget", gone);
+        for (answered, code) in asked {
+            let error = answered.recv_timeout(SOON).unwrap().unwrap_err();
+            assert_eq!(error.code, code, "{error}");
+            assert!(!error.message.contains("プレビューは終了"), "{error}");
+        }
+        assert_eq!(stage.tabs.ended(), None);
+    }
+
+    #[test]
+    fn a_stop_that_comes_while_its_tab_goes_is_answered_once_the_recording_is_there() {
+        for _ in 0..5 {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let second = stage.new_tab(true);
+            stage.film(second, "of created 1");
+            drop(stage.tabs.close(&mut stage.tabs.desk(), second).unwrap());
+            let (stills, annotated) = (0, false);
+            let stop = Request::RecordStop { stills, annotated };
+            let error = stage.ask(stop.in_tab(second), Origin::Cli).unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound, "{error}");
+            let kept = crate::recordings::newest_of(stage._files.path(), second).unwrap();
+            assert!(kept.is_some());
+        }
+    }
+
+    #[test]
+    fn a_blank_popup_is_marked_under_the_address_that_it_shows() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let cdp = &stage.browser.cdp;
+        let data = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            crate::session::host::stage::png(2560, 1600),
+        );
+        cdp.answer("Page.captureScreenshot", Ok(json!({"data": data})));
+        cdp.emit(
+            Some("of first"),
+            "Page.windowOpen",
+            json!({"url": "about:blank"}),
+        );
+        announce(cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 2);
+        let popup = stage.ids()[1];
+        stage.until_ready(popup);
+        assert_eq!(stage.view(popup).url, "about:blank");
+        let frozen = stage.ask(Request::Freeze.in_tab(popup), Origin::Widget(1));
+        let Ok(Reply::Session(view)) = frozen else {
+            panic!("{frozen:?}");
+        };
+        assert_eq!(view.frozen.unwrap().url, "about:blank");
     }
 }

@@ -239,8 +239,8 @@ and `error.code` with `error.message`.
 | 1 | `unavailable` | No session, or it has ended: `open` first |
 | 1 | `conflict` | See below |
 | 1 | `navigation_refused` | The address is not allowed; the message names the rule. Do not look for a way around it |
-| 1 | `not_found` | Nothing matches: look at the page again |
-| 1 | `timeout` | `open` was not done in time, and the page may still be loading: `status`, then a longer `--timeout-secs` |
+| 1 | `not_found` | Nothing matches, or the tab is closed: look at `tab list` and the page again |
+| 1 | `timeout` | `open` or `tab new` was not done in time, and the page may still be loading or the tab may be there: `status` and `tab list`, then a longer `--timeout-secs` |
 | 1 | `storage` | The file of `--out`, or its `-annotated` one, exists, or a file cannot be written |
 | 1 | `too_large` | Ask for less, for example with `--limit` |
 | 2 | `invalid_request` | Wrong arguments; the text is on stderr too |

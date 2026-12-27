@@ -441,6 +441,8 @@ pub struct Recording {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Story {
+    #[serde(default)]
+    pub tab: u64,
     pub scenes: Vec<Scene>,
     pub clicks: Vec<Click>,
 }

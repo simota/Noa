@@ -3,8 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_RECORDINGS;
+use crate::model::Story;
 
 pub const FINISHED: &str = "recording.mov";
+pub const STORY: &str = "annotations.json";
 pub const UNFINISHED: &str = "unfinished.mov";
 const ID_DIGITS: usize = 20;
 
@@ -67,6 +69,18 @@ fn finished(state: &Path) -> io::Result<Vec<PathBuf>> {
 
 pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
     let newest = finished(state)?.pop();
+    Ok(newest.map(|recording| recording.join(FINISHED)))
+}
+
+fn tab_of(recording: &Path) -> Option<u64> {
+    let told = fs::read(recording.join(STORY)).ok()?;
+    let story: Story = serde_json::from_slice(&told).ok()?;
+    Some(story.tab)
+}
+
+pub fn newest_of(state: &Path, tab: u64) -> io::Result<Option<PathBuf>> {
+    let mut newest_first = finished(state)?.into_iter().rev();
+    let newest = newest_first.find(|recording| tab_of(recording) == Some(tab));
     Ok(newest.map(|recording| recording.join(FINISHED)))
 }
 

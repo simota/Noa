@@ -47,6 +47,7 @@ pub trait Cdp: Send {
             .try_for_each(|(method, params)| self.call(session, method, params, timeout).map(drop))
     }
     fn next(&mut self, wait: Duration) -> Option<CdpSignal>;
+    fn heard(&self) -> u64;
     fn share(&self) -> Box<dyn Cdp>;
 }
 

@@ -13,8 +13,8 @@ use super::devtools::{Recorder, shown_text, shown_url};
 use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recording};
 use super::inspect::Place;
 use super::page::{
-    Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
-    plain, reply,
+    Abandoned, Answers, Limits, Page, Purpose, Unprepared, held_for_annotating,
+    is_answered_while_frozen, plain, reply,
 };
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
@@ -752,7 +752,7 @@ impl State {
         self.is_a_blank_popup && self.url.is_empty() && self.phase == Phase::Ready
     }
 
-    fn shown_address(&self) -> String {
+    pub(super) fn shown_address(&self) -> String {
         if self.shows_a_blank_popup() {
             "about:blank".into()
         } else {
@@ -761,11 +761,14 @@ impl State {
     }
 
     fn shown_load(&self) -> Load {
-        match (&self.no_picture, &self.load) {
+        let load = match &self.load {
+            Load::Blank if self.shows_a_blank_popup() => &Load::Loaded,
+            load => load,
+        };
+        match (&self.no_picture, load) {
             (Some(reason), Load::Loading | Load::Loaded) => Load::Failed {
                 reason: reason.clone(),
             },
-            (_, Load::Blank) if self.shows_a_blank_popup() => Load::Loaded,
             (_, load) => load.clone(),
         }
     }
@@ -934,8 +937,14 @@ struct PromptBehindMarks {
     answer: Answers,
 }
 
-struct Ending {
+#[derive(Clone)]
+struct Ended {
     reason: String,
+    error: Error,
+}
+
+struct Ending {
+    how: Ended,
     answers: Vec<Answers>,
     failure: Option<Error>,
 }
@@ -961,7 +970,7 @@ struct Worker {
     stopping: Option<Stopping>,
     lease: Duration,
     last_message: Instant,
-    ended: Arc<Mutex<Option<String>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
 }
 
 fn is_near(one: CssRect, other: CssRect) -> bool {
@@ -1215,7 +1224,7 @@ impl Worker {
         let Some(live) = &mut self.live else {
             return reply(answer, Err(not_ready(&self.state.phase)));
         };
-        let shots = &self.state.shots;
+        let (shots, tab) = (&self.state.shots, self.state.tab);
         let unused_id = || loop {
             let id = shots.next_id()?;
             if std::fs::symlink_metadata(recordings::directory_of(&self.directory, id)).is_err() {
@@ -1223,7 +1232,7 @@ impl Worker {
             }
         };
         let begun = unused_id()
-            .and_then(|id| Film::begin(&self.directory, id, answer.clone(), Instant::now()));
+            .and_then(|id| Film::begin(&self.directory, id, tab, answer.clone(), Instant::now()));
         match begun {
             Ok(film) => {
                 self.state.film = Some(film);
@@ -1292,13 +1301,17 @@ impl Worker {
         if let Err(error) = self.finished_film(0, true) {
             self.state.recorder.note(Level::Warning, &error.message);
         }
+        if let Err(left) = recordings::keep_the_newest(&self.directory) {
+            let left = format!("古い録画を整理できません: {left}");
+            self.state.recorder.note(Level::Warning, &left);
+        }
     }
 
-    fn retire_page(&mut self, error: &Error) {
+    fn retire_page(&mut self, abandoned: impl Into<Abandoned>) {
         self.lost = None;
         if let Some(live) = self.live.take() {
             let Live { page, process, .. } = *live;
-            let cdp = page.abandon(&mut self.state, error);
+            let cdp = page.abandon(&mut self.state, &abandoned.into());
             for prompt in &mut self.behind_marks {
                 prompt.lookups.clear();
             }
@@ -1315,13 +1328,13 @@ impl Worker {
 
     fn crash(&mut self, reason: &str) {
         let reason = shown_text(reason);
-        self.retire_page(&Error::new(ErrorCode::BrowserCrashed, reason.clone()));
+        self.retire_page(Error::new(ErrorCode::BrowserCrashed, reason.clone()));
         self.state.recorder.note(Level::Error, &reason);
         self.state.phase = Phase::Crashed { reason };
     }
 
     fn launch(&mut self, launching: Launching) {
-        self.retire_page(&Error::new(
+        self.retire_page(Error::new(
             ErrorCode::Unavailable,
             "ブラウザを再起動したため、操作を中止しました",
         ));
@@ -1343,9 +1356,9 @@ impl Worker {
             Ok(live) => {
                 self.live = Some(live);
                 if let Some(ending) = &self.ending {
-                    let error = ended_error(&ending.reason);
+                    let error = ending.how.error.clone();
                     launching.answer(|| Err(error.clone()));
-                    return self.retire_page(&error);
+                    return self.retire_page(error);
                 }
                 self.on_ready(launching);
             }
@@ -1430,7 +1443,17 @@ impl Worker {
                 if let Some(film) = &mut self.state.film {
                     film.stop(Instant::now());
                 }
-                self.end_the_tab("タブを閉じました", Some(answer));
+                let tab = self.state.tab;
+                let abandoned = Abandoned {
+                    begun: Error::new(
+                        ErrorCode::OutcomeUnknown,
+                        format!(
+                            "操作の途中でタブ {tab} が閉じました。操作は実行された可能性があります"
+                        ),
+                    ),
+                    other: Error::new(ErrorCode::NotFound, format!("タブ {tab} は閉じられました")),
+                };
+                self.end_the_tab("タブを閉じました", abandoned, Some(answer));
             }
             Message::Dropped => self.end("サービスが終了しました", None),
         }
@@ -1478,17 +1501,17 @@ impl Worker {
         if self.ending.is_none() {
             self.state.board.end(reason);
         }
-        self.end_the_tab(reason, answer);
+        self.end_the_tab(reason, ended_error(reason).into(), answer);
     }
 
-    fn end_the_tab(&mut self, reason: &str, answer: Option<Answers>) {
+    fn end_the_tab(&mut self, reason: &str, abandoned: Abandoned, answer: Option<Answers>) {
         if let Some(ending) = &mut self.ending {
             ending.answers.extend(answer);
             return;
         }
         self.keep_what_was_filmed(reason);
-        let error = ended_error(reason);
-        self.retire_page(&error);
+        let error = abandoned.other.clone();
+        self.retire_page(abandoned);
         for prompt in std::mem::take(&mut self.behind_marks) {
             reply(prompt.answer, Err(error.clone()));
         }
@@ -1496,10 +1519,21 @@ impl Worker {
             reason: reason.to_owned(),
         };
         self.ending = Some(Ending {
-            reason: reason.to_owned(),
+            how: Ended {
+                reason: reason.to_owned(),
+                error,
+            },
             answers: answer.into_iter().collect(),
             failure: None,
         });
+    }
+
+    fn end_error(&self) -> Error {
+        let ending = self.ending.as_ref();
+        ending.map_or_else(
+            || not_ready(&self.state.phase),
+            |ending| ending.how.error.clone(),
+        )
     }
 
     fn has_ended(&self) -> bool {
@@ -1520,16 +1554,17 @@ impl Worker {
             };
             reply(answer, result);
         }
-        *lock(&self.ended) = Some(ending.reason.clone());
+        let Ended { reason, error } = ending.how.clone();
+        *lock(&self.ended) = Some(ending.how);
         for (_, outbox) in &self.state.watchers {
-            outbox.end(&ending.reason);
+            outbox.end(&reason);
         }
         for message in queue.try_iter() {
             match message {
                 Message::Request { answer, .. } => {
-                    reply(answer, Err(ended_error(&ending.reason)));
+                    reply(answer, Err(error.clone()));
                 }
-                Message::Attach { outbox, .. } => outbox.end(&ending.reason),
+                Message::Attach { outbox, .. } => outbox.end(&reason),
                 Message::Detach { .. }
                 | Message::BeginATurn
                 | Message::Launched(_)
@@ -1576,7 +1611,7 @@ impl Worker {
             Request::Network { filter } => Ok(Reply::Network(self.state.recorder.network(&filter))),
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
             Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
-            _ if self.ending.is_some() => Err(not_ready(&self.state.phase)),
+            _ if self.ending.is_some() => Err(self.end_error()),
             Request::FeedbackAdd {
                 frame,
                 mark,
@@ -1671,7 +1706,7 @@ impl Worker {
             return reply(answer, Err(not_ready(&self.state.phase)));
         }
         if self.state.no_picture.is_some() {
-            self.retire_page(&Error::new(
+            self.retire_page(Error::new(
                 ErrorCode::Unavailable,
                 "ページが応答しないため、ブラウザを再起動しました",
             ));
@@ -1832,7 +1867,7 @@ pub(super) struct Host {
     tab: u64,
     pub(super) board: Arc<Board>,
     queue: SyncSender<Message>,
-    ended: Arc<Mutex<Option<String>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -1966,7 +2001,10 @@ impl Host {
     }
 
     fn end_error(&self) -> Error {
-        ended_error(&self.ended().unwrap_or_default())
+        let ended = lock(&self.ended);
+        ended
+            .as_ref()
+            .map_or_else(|| ended_error(""), |ended| ended.error.clone())
     }
 }
 
@@ -2002,7 +2040,8 @@ impl Session for Host {
     }
 
     fn ended(&self) -> Option<String> {
-        lock(&self.ended).clone()
+        let ended = lock(&self.ended);
+        ended.as_ref().map(|ended| ended.reason.clone())
     }
 }
 
@@ -3427,6 +3466,10 @@ mod tests {
             }
             self.ready.pop()
         }
+
+        fn heard(&self) -> u64 {
+            self.cdp.heard()
+        }
     }
 
     struct LaunchesNewestSizeFirst(FakeBrowser);
@@ -3557,6 +3600,10 @@ mod tests {
                 return None;
             }
             Some(signal)
+        }
+
+        fn heard(&self) -> u64 {
+            self.cdp.heard()
         }
     }
 
@@ -4706,5 +4753,29 @@ mod tests {
         let kept = recordings::newest(stage.files.path()).unwrap();
         let movie = crate::movie::Movie::open(&kept.expect("the recording")).unwrap();
         assert_eq!(movie.frames(), 1);
+    }
+
+    #[test]
+    fn recordings_of_tabs_that_go_are_kept_up_to_the_same_number() {
+        let stage = Stage::opened();
+        film(&stage);
+        for id in 1..=crate::limits::MAX_RECORDINGS as u64 {
+            let earlier = recordings::directory_of(stage.files.path(), id);
+            std::fs::create_dir_all(&earlier).unwrap();
+            std::fs::write(earlier.join(recordings::FINISHED), b"earlier").unwrap();
+        }
+        wait_for(&stage.host.leave()).unwrap();
+        let left = std::fs::read_dir(recordings::directory(stage.files.path())).unwrap();
+        assert_eq!(left.count(), crate::limits::MAX_RECORDINGS);
+    }
+
+    #[test]
+    fn a_blank_popup_without_a_picture_says_so() {
+        let mut state = state_of("/repo");
+        (state.is_a_blank_popup, state.phase) = (true, Phase::Ready);
+        assert_eq!(state.shown_load(), Load::Loaded);
+        let reason = "no picture".to_owned();
+        state.no_picture = Some(reason.clone());
+        assert_eq!(state.shown_load(), Load::Failed { reason });
     }
 }

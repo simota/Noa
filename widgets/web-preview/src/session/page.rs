@@ -192,6 +192,20 @@ enum WhenLate {
 
 struct Place;
 
+pub(super) struct Abandoned {
+    pub begun: Error,
+    pub other: Error,
+}
+
+impl From<Error> for Abandoned {
+    fn from(error: Error) -> Self {
+        Self {
+            begun: error.clone(),
+            other: error,
+        }
+    }
+}
+
 struct Job {
     answer: Option<Answers>,
     window: Option<u64>,
@@ -889,9 +903,15 @@ impl Page {
         state.frozen.is_some() || self.freezing.is_some()
     }
 
-    pub(super) fn abandon(mut self, state: &mut State, error: &Error) -> Box<dyn Cdp> {
+    pub(super) fn abandon(mut self, state: &mut State, abandoned: &Abandoned) -> Box<dyn Cdp> {
+        let Abandoned {
+            begun,
+            other: error,
+        } = abandoned;
         for (_, job) in self.jobs.drain() {
             if let Some(answer) = job.answer {
+                let may_have_happened = job.when_late == WhenLate::Unknown;
+                let error = if may_have_happened { begun } else { error };
                 reply(answer, Err(error.clone()));
             }
         }
@@ -3793,7 +3813,7 @@ fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<(
     let path = state.store_shot(id, "frozen", &picture.png)?;
     let frame = FrozenFrame {
         id,
-        url: shown_url(&state.url),
+        url: state.shown_address(),
         title: state.title.clone(),
         viewport: state.viewport,
         css_width: f64::from(picture.width) / css_scale,
@@ -4882,6 +4902,10 @@ mod tests {
         fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
             self.cdp.next(wait)
         }
+
+        fn heard(&self) -> u64 {
+            self.cdp.heard()
+        }
     }
 
     struct LaunchedWithAnOlderOpen(FakeBrowser);
@@ -5783,6 +5807,10 @@ mod tests {
 
         fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
             self.0.next(wait)
+        }
+
+        fn heard(&self) -> u64 {
+            self.0.heard()
         }
     }
 
@@ -6841,6 +6869,10 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
 
         fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
             self.0.next(wait)
+        }
+
+        fn heard(&self) -> u64 {
+            self.0.heard()
         }
     }
 
@@ -8001,6 +8033,10 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
 
         fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
             self.0.next(wait)
+        }
+
+        fn heard(&self) -> u64 {
+            self.0.heard()
         }
     }
 

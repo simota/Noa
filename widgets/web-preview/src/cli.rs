@@ -921,18 +921,20 @@ fn outcome_of_the_load(view: &SessionView) -> Option<Result<Output>> {
     }
 }
 
+fn in_time(deadline: Instant, limit: Duration, what: &str) -> Result<()> {
+    if Instant::now() < deadline {
+        return Ok(());
+    }
+    let seconds = limit.as_secs();
+    Err(Error::new(
+        ErrorCode::Timeout,
+        format!("{seconds} 秒以内に{what}"),
+    ))
+}
+
 fn open(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
     let deadline = Instant::now() + limit;
-    let in_time = |what: &str| {
-        if Instant::now() < deadline {
-            return Ok(());
-        }
-        let seconds = limit.as_secs();
-        Err(Error::new(
-            ErrorCode::Timeout,
-            format!("{seconds} 秒以内に{what}"),
-        ))
-    };
+    let in_time = |what: &str| in_time(deadline, limit, what);
     let loaded_in_time = || in_time("読み込みが終わりませんでした。status で状態を確認できます");
     let connected = Client::connect_or_start_before(&place.identity, deadline);
     in_time("プレビューのサービスに接続できませんでした。ページは開いていません")?;
@@ -968,8 +970,12 @@ fn the_tab_on_show(place: &Place) -> Result<Place> {
 
 fn blank_tab(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
     let deadline = Instant::now() + limit;
-    let mut client = Client::connect_or_start_before(&place.identity, deadline)?;
-    let Reply::Session(mut view) = client.request(request, time_left(deadline))?.reply else {
+    let in_time = |what: &str| in_time(deadline, limit, what);
+    let connected = Client::connect_or_start_before(&place.identity, deadline);
+    in_time("プレビューのサービスに接続できませんでした。タブは開いていません")?;
+    let answered = connected?.request(request, time_left(deadline));
+    in_time("タブを開いたことを確認できませんでした。tab list で確認できます")?;
+    let Reply::Session(mut view) = answered?.reply else {
         return Err(unexpected());
     };
     let opened = Place {
@@ -977,15 +983,7 @@ fn blank_tab(place: &Place, request: &Request, limit: Duration) -> Result<Output
         tab: Some(view.tab).filter(|tab| *tab != 0),
     };
     while view.phase == Phase::Starting {
-        if Instant::now() >= deadline {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                format!(
-                    "{} 秒以内にタブの準備が終わりませんでした。status で状態を確認できます",
-                    limit.as_secs()
-                ),
-            ));
-        }
+        in_time("タブの準備が終わりませんでした。status で状態を確認できます")?;
         thread::sleep(LOAD_POLL.min(time_left(deadline)));
         let latest = session_before(&opened, deadline);
         if Instant::now() < deadline {
@@ -1146,7 +1144,7 @@ fn stop_recording(
     let outs = new_files(out, annotated)?;
     let stopped = ask(place, &Request::RecordStop { stills, annotated });
     let Reply::Recording(recording) =
-        stopped.map_err(|error| beside_the_last_recording(&place.identity, error))?
+        stopped.map_err(|error| beside_the_last_recording(place, error))?
     else {
         return Err(unexpected());
     };
@@ -1163,12 +1161,20 @@ fn stop_recording(
     })
 }
 
-fn beside_the_last_recording(identity: &Path, error: Error) -> Error {
-    let state = paths::state_dir(identity).ok();
-    let newest = state.and_then(|state| recordings::newest(&state).ok()?);
+fn beside_the_last_recording(place: &Place, error: Error) -> Error {
+    let state = paths::state_dir(&place.identity).ok();
+    let newest = state.and_then(|state| match place.tab {
+        Some(tab) => recordings::newest_of(&state, tab).ok()?,
+        None => recordings::newest(&state).ok()?,
+    });
+    let of_the_tab = place.tab.map(|tab| format!("タブ {tab} で"));
     match (error.code, newest) {
         (ErrorCode::NotFound | ErrorCode::Unavailable, Some(movie)) => {
-            let is_there = format!("{error}。最後に完成した録画は {} です", movie.display());
+            let is_there = format!(
+                "{error}。{}最後に完成した録画は {} です",
+                of_the_tab.unwrap_or_default(),
+                movie.display()
+            );
             Error::new(error.code, is_there)
         }
         _ => error,

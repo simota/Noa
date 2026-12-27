@@ -929,6 +929,7 @@ mod drawing {
         let still = place.repo.join("still-01.jpg");
         std::fs::write(&still, jpeg::encode(&flat(320, 200))).unwrap();
         let story = Story {
+            tab: 1,
             scenes: vec![Scene {
                 at_ms: 0,
                 css_width: 320.0,
@@ -1434,6 +1435,47 @@ mod drawing {
         assert!(message.contains(movie.to_str().unwrap()), "{message}");
     }
 
+    fn recordings_of_tabs(place: &Place, tabs: &[u64]) -> Vec<PathBuf> {
+        let identity = paths::identity_of(&place.repo).unwrap();
+        let state = place.directory.path().join("state");
+        let of_this_worktree = state.join(paths::key_of(&identity));
+        let finish = |(id, tab): (u64, &u64)| {
+            let recording = web_preview::recordings::directory_of(&of_this_worktree, id);
+            std::fs::create_dir_all(&recording).unwrap();
+            let story = json!({"tab": tab, "scenes": [], "clicks": []});
+            std::fs::write(recording.join("annotations.json"), story.to_string()).unwrap();
+            let movie = recording.join("recording.mov");
+            std::fs::write(&movie, b"whole").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            movie
+        };
+        let movies = (1..).zip(tabs).map(finish).collect();
+        for directory in [&state, &of_this_worktree] {
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(directory, private).unwrap();
+        }
+        movies
+    }
+
+    #[test]
+    fn a_stop_in_a_tab_that_is_gone_names_the_recording_of_that_tab_alone() {
+        for code in [ErrorCode::NotFound, ErrorCode::Unavailable] {
+            let place = Place::new();
+            let movies = recordings_of_tabs(&place, &[4, 9]);
+            let named: Vec<String> = movies.iter().map(|m| m.display().to_string()).collect();
+            let preview = place.preview(move |_| Some(Err(Error::new(code, "理由"))));
+            for (tab, expected) in [("4", Some(0)), ("9", Some(1)), ("7", None)] {
+                let line = ["record", "stop", "--tab", tab];
+                let error = failed(&line, preview.place.run(&line), 1);
+                let message = error["message"].as_str().unwrap();
+                for (place, movie) in named.iter().enumerate() {
+                    let is_named = message.contains(movie);
+                    assert_eq!(is_named, expected == Some(place), "{tab}: {message}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_huge_picture_file_is_refused_without_its_size_in_memory() {
         let place = Place::new();
@@ -1472,7 +1514,7 @@ mod drawing {
         let output = preview.place.run(line);
         let took = asked.elapsed();
         drop(command_ended);
-        failed(line, output, 3);
+        assert_eq!(failed(line, output, 1)["code"], "timeout");
         assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
     }
 

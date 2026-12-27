@@ -142,6 +142,7 @@ enum Waiting {
         after: u64,
         editing: Option<u64>,
         select: bool,
+        was_left: bool,
     },
     Deletion,
     Resize,
@@ -190,6 +191,16 @@ impl Pending {
     }
 
     fn forget_the_tab_that_was_left(&mut self) {
+        for waiting in self.replies.values_mut() {
+            if let Waiting::Annotation {
+                editing: None,
+                was_left,
+                ..
+            } = waiting
+            {
+                *was_left = true;
+            }
+        }
         self.replies.retain(|_, waiting| {
             !matches!(
                 waiting,
@@ -881,6 +892,7 @@ impl WebPreview {
                     after,
                     editing,
                     select,
+                    ..
                 },
                 Ok(Reply::Annotation(annotation)),
             ) => {
@@ -918,6 +930,9 @@ impl WebPreview {
                 },
                 Err(_),
             ) => {}
+            (Waiting::Annotation { was_left: true, .. }, Err(error)) => self.say(format!(
+                "前のタブに付けていた注釈は追加されませんでした: {error}"
+            )),
             (_, Err(error)) => {
                 self.say(error.message);
                 self.is_notice_of_a_failed_load = error.code == ErrorCode::LoadFailed;
@@ -1060,11 +1075,13 @@ impl WebPreview {
                         after: newest_before,
                         editing: None,
                         select: true,
+                        was_left: false,
                     },
                     Request::FeedbackEdit { id, .. } => Waiting::Annotation {
                         after: newest_before,
                         editing: Some(*id),
                         select: true,
+                        was_left: false,
                     },
                     Request::FeedbackDelete { .. } => Waiting::Deletion,
                     Request::FeedbackClear
@@ -2053,6 +2070,25 @@ mod tests {
         assert_eq!(window.screen.notice, "");
         window.reply(about_the_tabs, Err(refusal(ErrorCode::Conflict)));
         assert_ne!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn a_mark_that_a_tab_refused_after_it_was_left_is_not_told_as_an_error_of_the_next() {
+        for is_left in [false, true] {
+            let mut window = Window::open();
+            window.receive([in_tab(1, 4, &[4, 9])]);
+            let asked = send(&mut window, add());
+            if is_left {
+                window.receive([in_tab(2, 9, &[4, 9])]);
+            }
+            window.reply(asked, Err(refusal(ErrorCode::Conflict)));
+            let expected = if is_left {
+                "前のタブに付けていた注釈は追加されませんでした: 理由"
+            } else {
+                "理由"
+            };
+            assert_eq!(window.screen.notice, expected);
+        }
     }
 
     #[test]

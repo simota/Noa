@@ -39,12 +39,13 @@ S=$("$cs" init --request-file "$d/request.md" \
 
 - Contestants 2–6 (`claude`, `claude-2`, … per kind), judges 1–3 (`judge`,
   `judge-2`, `judge-3`; the first is the lead). Rounds default 10 (max 50);
-  for an agent-run competition pick 2–4 unless the human set it. Reveal
+  for an agent-run competition pick 2 (one attempt, one improvement) unless the
+  human set it, and one judge unless the stakes need a panel. Reveal
   interval default 5 (0 = never): round N is a peer-reveal round when
   `(N-1) % interval == 0` and N > 1. Use the human's agents, models and
   efforts when given; otherwise contestants `--tier standard`, judges
-  `--tier deep` (the widget's 自動で割り当て is your own choice here).
-- Brief the human on the contestants, judges and round count before spawning.
+  `--tier standard` (`deep` when the criteria are hard to check).
+- Tell the human the contestants, judges and round count, and go on.
 
 ## 2. Spawn the panes once
 

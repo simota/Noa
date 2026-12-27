@@ -64,17 +64,41 @@ error-code edge cases (or run `"$NOA_BIN" +ctl --help` for live flags).
    `noa board`, which takes over your pane); closing it at the end is yours
    (Safety rules).
 
+## Keep going
+
+- **Do not end your turn while a worker runs or a finished report is unread.**
+  Wait in the background when your shell tool can (Claude Code
+  `run_in_background: true` with a long `--timeout`: you are called when it
+  returns, at no cost meanwhile); otherwise repeat `wait`.
+- **Decide yourself** what the request, the code or a safer reading settles, and
+  name it in the report. Ask the human only for a login, for something on the
+  Refuse list below, or when two readings lead to different results; meanwhile
+  go on with the work the answer does not touch.
+- **Answer workers' questions** the same way, at once: a waiting worker costs
+  its whole remaining time.
+- **Delegate only what pays**: a part you would finish in a few tool calls is
+  faster and cheaper done by you. Start all independent workers together.
+
+A line per worker, when the human asks how it goes and after a context
+compaction:
+
+```sh
+noa status | jq -r '[.label // .paneId, .tier // "-", (if .gone then "closed" else .state // "-" end),
+  .lastOutcome.reason // "-", (.exit.code // "-" | tostring), "+\(.ahead // 0)", (if .dirty then "dirty" else "clean" end)] | @tsv'
+```
+
 ## Matching the worker to the task
 
 | Tier | Fit | Worker |
 |---|---|---|
 | none | Build, test, lint, benchmark, output-only command | No agent: `spawn -- cargo test …`, then `wait --for exit` |
 | `light` | Mechanical edits, renames, boilerplate tests, find/summarise, docs from facts | `spawn --tier light -- claude\|codex\|agy` (for read-only Claude Code, use `-- claude --model haiku --effort low`) |
-| `standard` | Ordinary implementation or known-cause fix with clear done check | `spawn --tier standard -- …` |
-| `deep` | Design choices, unknown-cause bugs, cross-cutting refactors, concurrency, security, reviews | `spawn --tier deep -- …` |
+| `standard` | Ordinary implementation, known-cause fix, review of an ordinary diff | `spawn --tier standard -- …` |
+| `deep` | Open design choices, bugs of unknown cause, concurrency, security | `spawn --tier deep -- …` |
 
 - Any model/effort specified by the human overrides the table. Pass flags on the
-  CLI only; never edit agent configs. When borderline, pick the higher tier.
+  CLI only; never edit agent configs. When borderline, pick the lower tier if a
+  command can tell whether the result is right, else the higher one.
 - On a failed check, escalate with `noa retry PANE --tier <next>` (one effort or
   tier up); never repeat the same tier blindly. Split independent mechanical and
   hard parts across `light` and `deep`.
@@ -109,6 +133,23 @@ noa spawn --worktree --label "$label" --tier standard --task-file "$d/$label.txt
   closes `PANE` without pruning and restarts in place under the same label with
   a preface pointing to prior changes and report (never spawn a new `--worktree`
   label for a retry).
+
+## Tasks that do not stop for permission
+
+Most approvals come from sandboxed workers (codex, agy) that commit, run a
+repository check or post outside their sandbox. Each costs you a turn, so take
+these steps out of their task and do them yourself in one command afterwards.
+Add to every codex or agy task:
+
+> Stay inside your sandbox and ask for no permission. Do not commit: leave the
+> changes in the working tree. Run the checks that work in the sandbox; list the
+> others in your report as commands for me. Post the timeline summary inside the
+> sandbox: it is queued. Settle an open point with the safer reading and name it
+> in the report.
+
+Then review the diff, run the listed commands in the worker's worktree and
+commit there. Give a claude worker the first and the last sentence, and let it
+commit. For all: "Put a chain of checks in one script and run that."
 
 ## Workers on web pages
 
@@ -148,6 +189,12 @@ sa=$(noa send "$a" --new-run --enter - < "$d/api.txt" | jq -r .seq)
 sb=$(noa send "$b" --new-run --enter - < "$d/ui.txt"  | jq -r .seq)
 noa wait --children --after "$a=$sa" --after "$b=$sb" --settle 10 --stall 300 --timeout 100
 ```
+
+**Check every start.** Before you wait for a worker or start the next step, see
+that it works: `"ready":"timeout"`, `"sent":false`, or a `screen` that asks about
+trust means that it stands at a prompt and will never finish. The first start of
+codex or agy in a folder asks for it. Answer it at once (below), send the task,
+and see `agent.state` turn `running` in `noa ls --children`.
 
 Key mechanics:
 - **`"sent":false` on `spawn --task-file`**: read `screen` (login prompt, or a
@@ -196,8 +243,8 @@ retry/dedup rules, see [reference.md](reference.md#board-timeline).
 | `reason` | Action |
 |---|---|
 | `finished` | Read `noa result P` when `result` is present, else `noa read P`; verify the work yourself |
-| `permission` | Shown in `prompt`. Approve only if authorized or under unattended rules (`send P --answer --enter ""`, or `--answer --raw 2` / `$'\e'`), then `read` |
-| `input` (`"blocked":"question"`) | Question dialog in `prompt`; answer with choice key (`--answer --raw 2`) under approval rules |
+| `permission` | Shown in `prompt`. Decide by the prompt rules below (`send P --answer --enter ""`, or `--answer --raw 2` / `$'\e'`), then `read` |
+| `input` (`"blocked":"question"`) | Question dialog in `prompt`; answer with choice key (`--answer --raw 2`) by the prompt rules |
 | `input` (no `blocked`) | Idle prompt: `read` before sending |
 | `error` | `read` it. Login/plan/quota/unavailable-model goes to the human; otherwise `retry` or re-scope |
 | `attention` | Desktop notification; not proof of completion — `read` and decide |
@@ -224,11 +271,14 @@ Workers you did not spawn need `--any-pane`, only for panes the human names.
 Focusing a pane or opening the approval screen is GUI-only: tell the human
 which pane needs them.
 
-## Unattended mode ("Running without the human")
+## Prompt rules
 
-Only when the human explicitly authorized unattended execution, and **only for
-workers in worktrees you created with `spawn --worktree`** (shared-checkout
-prompts other than folder trust always wait for the human):
+Being asked to delegate authorizes you to answer the prompts of **your own
+workers in worktrees you created with `spawn --worktree`**. Read the whole
+prompt, and `read` the pane when it is cut; answer it once, never with the
+"don't ask again" choice. In the shared checkout approve only the folder trust
+prompt, reads, builds and tests; the rest waits for the human, unless they asked
+for an unattended run, where such workers belong in worktrees.
 - **Approve**: reading/editing inside that worktree, building, testing, linting,
   formatting, committing on `orch/…`, writing `$NOA_RESULT`, and the folder
   trust prompt of a worker you spawned in this repo or a worktree of it.
@@ -244,7 +294,8 @@ prompts other than folder trust always wait for the human):
   `serve --browser`, which runs the program it names.
 - **Refuse** (Esc / "no"): pushing, publishing, deploying, writing/deleting
   outside the worktree, installing/downloading, changing config/credentials, or
-  touching other panes.
+  touching other panes. Tell the worker to go on without it; when the task needs
+  it and the human is there, ask them.
 - **Leave waiting for human**: login/plan/quota prompts, other trust prompts, or
   anything ambiguous. Include `noa status --answers` in your final report.
 

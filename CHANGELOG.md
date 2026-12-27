@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.48] - 2026-12-27
+
+Noa previews web pages next to your agents, and the agent skills finish runs
+faster and stop less for a person.
+
+### Added
+
+- Web Preview (View → Web Preview, macOS) shows a live page from an installed
+  Chrome, Chromium, Edge or Brave for the focused pane's worktree: click, scroll
+  and type in it, switch between mobile, tablet and desktop sizes, read its
+  console and failed requests, and inspect an element. Freeze the page to mark
+  what to change, and send the marks to claude, codex or agy as one prompt. (#390)
+- `web-preview-control` and the `noa-web-preview` skill let agents open, check
+  and screenshot the same page from the shell. (#390)
+- The verify, competition, orchestration, workflow and factory skills check web
+  pages in the Web Preview when it is installed.
+- The factory skill has a helper, `factory.sh`, that sets up a factory, starts,
+  follows and lands its runs, and shows one status line per unit.
+
+### Changed
+
+- Reviews of factory and Workflow runs started by the skills send a change back
+  only for a missed criterion, a wrong result in ordinary use, data loss, a
+  crash, a security hole or a regression. Other findings become follow-up tasks.
+- Being asked to delegate, an orchestrator answers the permission prompts of its
+  own workers in their worktrees, within the approve and refuse lists of the
+  orchestration skill. Pushing, deleting outside the worktree and installing
+  stay refused.
+- The verify skill no longer waits for you to confirm the criteria, and the
+  discussion skill decides proposed debates itself, unless you ask to do so.
+- The skills choose the number of workers, the rounds and the model tier by the
+  size of the change.
+
+### Fixed
+
+- The factory and workflow skills notice an agent that never started, for
+  example at a folder trust prompt. Workflow showed such a stage as working for
+  as long as nobody answered.
+
+After upgrading, run `"$NOA_BIN" +skills update` to get the new skills.
+
 ## [0.9.47] - 2026-12-25
 
 agy and codex workers no longer stall on their folder trust screen in a small

@@ -2,9 +2,10 @@
 # One command for a person, an agent and CI.
 #   scripts/verify.sh          the checks that reach what changed since main
 #   scripts/verify.sh --full   every check, as CI runs it
-#   scripts/verify.sh --full --part core|widgets
-#                              one of two halves of --full, which CI's macOS
-#                              jobs run side by side; together they are --full
+#   scripts/verify.sh --full --part core|widgets|preview[,...]
+#                              one or more of the three parts of --full, which
+#                              CI's jobs run side by side; together they are
+#                              --full
 # Each check's output is in .verify/<check>.log, its time in .verify/timings.
 # Exits 1 and names every check that failed.
 #
@@ -112,16 +113,14 @@ widget_uses() {
 full=0 part= changed=(); [ "${1:-}" = "--full" ] && full=1
 if [ "$full" = 1 ] && [ "${2:-}" = --part ]; then
   part=${3:-}
-  case $part in
-    core | widgets) ;;
-    *) echo "verify: --part takes core or widgets" >&2; exit 2 ;;
-  esac
+  [[ $part =~ ^(core|widgets|preview)(,(core|widgets|preview))*$ ]] ||
+    { echo "verify: --part takes core, widgets and preview, separated by commas" >&2; exit 2; }
 fi
 # A check of --full belongs to one part; without --part every part runs.
 # Registration is the cheap exception: it runs on every invocation.
-# The parts are balanced on CI's macOS times, which is why the dashboard,
-# the slowest widget, sits in core.
-in_part() { [ -z "$part" ] || [ "$part" = "$1" ]; }
+# The parts are balanced on CI's times, not by topic: that is why some widgets
+# sit in core and preview.
+in_part() { [ -z "$part" ] || [[ ,$part, = *",$1,"* ]]; }
 [ "$full" = 0 ] && while IFS= read -r path; do
   if [ ! -e "$path" ] || [[ $path =~ $widens ]]; then echo "verify: $path widens the change"; full=1; break; fi
   changed+=("$path")
@@ -144,17 +143,17 @@ if [ "$full" = 1 ]; then
   in_part core && run test cargo test --workspace --locked
   in_part core && run dashboard widget_check "$dashboard"
   in_part widgets && run browser widget_check "$browser"
-  in_part widgets && run web-preview widget_check "$web_preview"
+  in_part preview && run web-preview widget_check "$web_preview"
   in_part widgets && run discussion widget_check "$discussion"
   in_part widgets && run competition widget_check "$competition"
   in_part widgets && run review widget_check "$review"
   in_part widgets && run verify widget_check "$verify"
   in_part widgets && run tasks usage_check "$tasks"
   in_part widgets && run scaffold usage_check "$scaffold"
-  in_part widgets && run workflow usage_check "$workflow"
+  in_part preview && run workflow usage_check "$workflow"
   in_part widgets && run ember usage_check "$ember"
-  in_part widgets && run usage usage_check "$usage"
-  in_part widgets && run widget-host usage_check "$widget_host"
+  in_part core && run usage usage_check "$usage"
+  in_part core && run widget-host usage_check "$widget_host"
   in_part core && run hook-test python3 -I -B scripts/test_noa_agent_hook.py
   in_part core && run skill-install-test python3 -I -B scripts/test_install_agent_skill.py
   in_part core && run registration-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_widget_registration.py'

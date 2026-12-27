@@ -153,12 +153,26 @@ fn start(browser: &OsStr, args: impl Iterator<Item = OsString>) -> Result<Child>
             }
         });
     }
-    let started = command.spawn();
+    let started = keep_inherited_descriptors_from_children().and_then(|()| command.spawn());
     for fd in [BROWSER_INPUT, BROWSER_OUTPUT] {
         // SAFETY: `supervise` put a pipe here, and nothing else in this process owns it.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
     }
     started.map_err(failed)
+}
+
+fn keep_inherited_descriptors_from_children() -> io::Result<()> {
+    for entry in fs::read_dir("/dev/fd")? {
+        let name = entry?.file_name();
+        let Some(fd) = handed_number(&name) else {
+            continue;
+        };
+        // SAFETY: fcntl with F_SETFD accesses no memory of this process and closes nothing.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn hand_over(mut reports: &File, guard: u32) -> io::Result<()> {

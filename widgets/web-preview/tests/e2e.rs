@@ -529,9 +529,10 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
              <script>localStorage.cart = 'tea'; document.cookie = 'login=mika';\
              addEventListener('message', (event) => { state.textContent = event.data })</script>",
         ),
-        "/writes" => named(
+        "/writes" | "/writes-marked" => named(
             "Writes",
-            "<button id=open onclick=\"const w = window.open('');\
+            "<button id=open onclick=\"const marked = location.pathname != '/writes';\
+             const w = window.open(marked ? 'about:blank#pay' : '');\
              w.document.body.innerHTML = '<button id=ok style=&quot;width: 390px; height: 800px;\
              background: rgb(20, 90, 200)&quot;>ok</button>';\
              w.document.querySelector('button').onclick = () => { window.heard = 'ok' }\">open</button>",
@@ -2707,8 +2708,14 @@ fn acts_beside_a_frozen_page_it_cannot_reach(world: &World) {
 }
 
 fn shows_a_written_popup(world: &World) {
+    for page in ["/writes", "/writes-marked"] {
+        shows_the_popup_that_is_written_by(world, page);
+    }
+}
+
+fn shows_the_popup_that_is_written_by(world: &World, page: &str) {
     let session = &Session::in_a_worktree();
-    session.open(&world.site.url("/writes"));
+    session.open(&world.site.url(page));
     let mut window = Window::open(session);
     let (opener, _) = opened_by_a_click(session, "#open");
     window.until("the written popup", |window| {

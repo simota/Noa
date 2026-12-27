@@ -7,6 +7,7 @@ use noa_gpui_core::{
     Event, Key, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
 };
 use noa_gpui_text::TextStore;
+use web_preview::browser::is_blank;
 use web_preview::model::{Load, Phase, SessionView, Viewport};
 use web_preview::wire::{HistoryStep, Request};
 
@@ -100,7 +101,11 @@ pub(super) fn reopen(view: &SessionView) -> Option<Request> {
         url: view.url.clone(),
         viewport: None,
     };
-    (!view.url.is_empty()).then(|| open().at(view.target))
+    has_an_address(view).then(|| open().at(view.target))
+}
+
+pub(super) fn has_an_address(view: &SessionView) -> bool {
+    !view.url.is_empty() && !is_blank(&view.url)
 }
 
 fn reload(state: &UiState) -> Option<Request> {
@@ -1219,6 +1224,19 @@ mod tests {
         });
         assert_eq!(bench.click(reload), aimed(open("http://localhost:3000/")));
         bench.change(|view| view.url.clear());
+        assert_eq!(bench.click(reload), []);
+    }
+
+    #[test]
+    fn a_blank_popup_without_a_picture_has_no_address_to_open_again() {
+        let mut bench = Bench::new();
+        let reload = bench.toolbar.reload;
+        bench.change(|view| {
+            view.url = "about:blank".into();
+            view.load = Load::Failed {
+                reason: "no picture".into(),
+            };
+        });
         assert_eq!(bench.click(reload), []);
     }
 

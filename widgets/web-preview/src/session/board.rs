@@ -37,11 +37,13 @@ struct Entries {
     browser: Option<PathBuf>,
     restarts: u64,
     last_change_of_browser: u64,
+    restarts_under_way: BTreeSet<u64>,
 }
 
 pub(super) struct Restart {
     pub number: u64,
     pub changes_the_browser: bool,
+    pub is_under_way: bool,
 }
 
 pub(super) struct Board {
@@ -68,6 +70,7 @@ impl Board {
                 browser,
                 restarts: 0,
                 last_change_of_browser: 0,
+                restarts_under_way: BTreeSet::new(),
             }),
             started: Instant::now(),
             is_over: Arc::default(),
@@ -219,7 +222,13 @@ impl Board {
             entries.browser = browser;
             entries.last_change_of_browser = entries.restarts;
         }
-        entries.restarts
+        let restart = entries.restarts;
+        entries.restarts_under_way.insert(restart);
+        restart
+    }
+
+    pub fn a_restart_is_over(&self, restart: u64) {
+        self.entries().restarts_under_way.remove(&restart);
     }
 
     pub fn restarts(&self) -> u64 {
@@ -231,6 +240,10 @@ impl Board {
         (entries.restarts > followed).then_some(Restart {
             number: entries.restarts,
             changes_the_browser: entries.last_change_of_browser > followed,
+            is_under_way: entries
+                .restarts_under_way
+                .last()
+                .is_some_and(|last| *last > followed),
         })
     }
 

@@ -28,7 +28,7 @@ use web_preview::wire::{
 use super::geometry::{Outlines, PageMap};
 use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
 use super::surface::Surface;
-use super::toolbar::{full_width_field, reopen};
+use super::toolbar::{full_width_field, has_an_address, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
 use crate::chrome::text::Text;
 
@@ -1325,7 +1325,7 @@ impl Card {
         let Some(view) = &state.view else {
             return Some(Card::waiting("接続しています"));
         };
-        let has_address = !view.url.is_empty();
+        let has_address = has_an_address(view);
         match (&view.phase, &view.load) {
             (Phase::Starting, _) => Some(Card::waiting("ブラウザを起動しています")),
             (Phase::NoBrowser { searched }, _) => Some(Card::stopped(
@@ -6372,6 +6372,19 @@ mod tests {
         let restart = Action::Request(Request::Restart { browser: None }.at(1));
         assert_eq!(bench.click_on(ways[0]), [restart]);
         assert_eq!(bench.click_on(ways[1]), [open_again()]);
+    }
+
+    #[test]
+    fn a_blank_popup_without_a_picture_offers_no_retry_that_would_be_refused() {
+        let mut bench = Bench::browsing();
+        bench.view().url = "about:blank".into();
+        bench.view().load = Load::Failed {
+            reason: "no picture".into(),
+        };
+        bench.settle();
+        let widgets = &bench.preview.card_widgets;
+        assert_eq!(bench.label(widgets.cause), "no picture");
+        assert!(bench.tree.is_hidden(widgets.ways[0]));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::inspect::{
     SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
 };
 use super::{Answer, Origin};
-use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
+use crate::browser::{BLANK, CallId, Cdp, CdpEvent, CdpSignal, Order, is_blank};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
 use crate::model::{FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
@@ -36,7 +36,6 @@ const OVERTAKEN: &str =
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
-const BLANK: &str = "about:blank";
 const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const SELECT_MENUS: &str = include_str!("select.js");
@@ -910,7 +909,8 @@ impl Page {
         } = abandoned;
         for (_, job) in self.jobs.drain() {
             if let Some(answer) = job.answer {
-                let may_have_happened = job.when_late == WhenLate::Unknown;
+                let may_have_happened =
+                    matches!(job.when_late, WhenLate::Unknown | WhenLate::ShowSession);
                 let error = if may_have_happened { begun } else { error };
                 reply(answer, Err(error.clone()));
             }
@@ -1264,6 +1264,7 @@ impl Page {
         live: u64,
         elsewhere: Vec<String>,
     ) {
+        self.only_asks(job);
         let session = session.unwrap_or_else(|| self.session.clone());
         let step = Step {
             job: Some(job),
@@ -1303,6 +1304,7 @@ impl Page {
         if let (Some(text), Some(job)) = (selected, self.jobs.get_mut(&job)) {
             job.outcome = Reply::Copied(text);
         }
+        self.may_act(job);
         if !self.hand_over(job, &copying) {
             self.begin_the_next_live_stretch(state);
         }
@@ -1698,7 +1700,11 @@ impl Page {
         } else {
             self.stop_acting(state);
         }
-        let job = self.begin(place, Some(answer), true, WhenLate::Unknown);
+        let when_late = match step {
+            HistoryStep::Back | HistoryStep::Forward => WhenLate::Timeout,
+            HistoryStep::Reload | HistoryStep::Stop => WhenLate::Unknown,
+        };
+        let job = self.begin(place, Some(answer), true, when_late);
         match step {
             HistoryStep::Back | HistoryStep::Forward => self.send(
                 "Page.getNavigationHistory",
@@ -1725,16 +1731,19 @@ impl Page {
             );
         }
         match target {
-            Target::Point { x, y } => self.send(
-                "Page.getLayoutMetrics",
-                json!({}),
-                Some(job),
-                Then::ClickAt {
-                    point: (x, y),
-                    button,
-                    count,
-                },
-            ),
+            Target::Point { x, y } => {
+                self.only_asks(job);
+                self.send(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Some(job),
+                    Then::ClickAt {
+                        point: (x, y),
+                        button,
+                        count,
+                    },
+                );
+            }
             Target::Selector(_) => self.search(
                 job,
                 Search::Node(inspect::node_of(target), NodeFor::Click { button, count }),
@@ -1743,9 +1752,7 @@ impl Page {
     }
 
     fn search(&mut self, job: u64, search: Search) {
-        if let Some(job) = self.jobs.get_mut(&job) {
-            job.when_late = WhenLate::Timeout;
-        }
+        self.only_asks(job);
         self.go_on_searching(Searching { job, search }, None);
     }
 
@@ -1775,6 +1782,12 @@ impl Page {
         self.searching = Some(Searching { job, search });
         let Command { method, params, .. } = command;
         self.send(method, params, Some(job), Then::Search);
+    }
+
+    fn only_asks(&mut self, job: u64) {
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Timeout;
+        }
     }
 
     fn may_act(&mut self, job: u64) {
@@ -2925,6 +2938,7 @@ impl Page {
             } => {
                 let screen = Screen::in_metrics(answer);
                 if screen.shows(point) {
+                    self.may_act(job);
                     self.click_at(job, point, button, count);
                 } else {
                     self.finish(job, Err(outside(screen)));
@@ -3002,6 +3016,7 @@ impl Page {
         match entry {
             Some(entry) => {
                 self.left_for_blank = false;
+                self.may_act(job);
                 self.send(
                     "Page.navigateToHistoryEntry",
                     json!({"entryId": entry["id"]}),
@@ -3567,14 +3582,47 @@ impl Page {
         };
         popup.close_at = None;
         let close = json!({"targetId": popup.target});
+        if popup.run == Run::WithTheEnd {
+            return self.close_and_run_the_popup(session, close);
+        }
         let step = Step {
             job: None,
             then: Then::PopupClosed(session.to_owned()),
         };
-        let runs = popup.run == Run::WithTheEnd;
         self.send_to(None, "Target.closeTarget", close, step);
-        if runs {
-            self.run_the_popup(session);
+    }
+
+    fn close_and_run_the_popup(&mut self, session: &str, close: Value) {
+        let close = Order {
+            session: None,
+            method: "Target.closeTarget",
+            params: close,
+        };
+        let run = Order {
+            session: Some(session),
+            method: "Runtime.runIfWaitingForDebugger",
+            params: json!({}),
+        };
+        let sent = self.cdp.send_both(close, run);
+        let Some(popup) = self.closing_popups.get_mut(session) else {
+            return;
+        };
+        let Ok([closed, ran]) = sent else {
+            popup.close_at = Some(Instant::now() + CLOSE_AGAIN_AFTER);
+            return;
+        };
+        popup.run = Run::Asked;
+        for (id, session_of_the_order, then) in [
+            (closed, None, Then::PopupClosed(session.to_owned())),
+            (
+                ran,
+                Some(session.to_owned()),
+                Then::PopupRan(session.to_owned()),
+            ),
+        ] {
+            let step = Step { job: None, then };
+            let session = session_of_the_order;
+            self.steps.insert(id, Sent { session, step });
         }
     }
 
@@ -3776,11 +3824,6 @@ impl Page {
             }
         }
     }
-}
-
-fn is_blank(url: &str) -> bool {
-    url.strip_prefix(BLANK)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['#', '?']))
 }
 
 fn is_refused(state: &State, commit: &Value) -> bool {
@@ -5793,6 +5836,13 @@ mod tests {
                 return Err(unavailable("not sent"));
             }
             self.0.send(session, method, params)
+        }
+
+        fn send_both(&mut self, first: Order<'_>, second: Order<'_>) -> Result<[CallId; 2]> {
+            if !self.1.takes(first.method) || !self.1.takes(second.method) {
+                return Err(unavailable("not sent"));
+            }
+            self.0.send_both(first, second)
         }
 
         fn call(
@@ -8185,6 +8235,21 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         assert_eq!(ran[0].session.as_deref(), Some("p"));
         stage.settle();
         assert_eq!(stage.browser.cdp.calls_of(runs).len(), 1);
+    }
+
+    #[test]
+    fn a_popup_is_not_closed_while_the_order_to_run_is_not_taken() {
+        let (stage, queue) = opened_behind_a_queue(Limits::default());
+        let (runs, closes) = ("Runtime.runIfWaitingForDebugger", "Target.closeTarget");
+        queue.is_full_for(&[runs; 20]);
+        stage.emit(None, "Target.attachedToTarget", a_popup());
+        let cdp = &stage.browser.cdp;
+        cdp.wait_for_calls(closes, 1, SOON);
+        let gone = json!({"targetId": "popup"});
+        stage.emit(None, "Target.targetDestroyed", gone);
+        stage.settle();
+        let ran = cdp.wait_for_calls(runs, 1, Duration::from_secs(3));
+        assert_eq!(ran[0].session.as_deref(), Some("p"));
     }
 
     #[test]

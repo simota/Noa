@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{BrowserProcess, CallId, Cdp, CdpEvent, CdpSignal, Launched, Launcher};
+use super::{
+    BLANK, BrowserProcess, CallId, Cdp, CdpEvent, CdpSignal, Launched, Launcher, Order, is_blank,
+};
 use crate::error::{Error, ErrorCode, Result};
 
 const TIME_FOR_A_PAGE: Duration = Duration::from_secs(10);
@@ -19,7 +21,6 @@ const START_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CLOSE_A_KEPT_PAGE_AFTER: Duration = Duration::from_secs(1);
 const MOST_GONE_FRAMES: usize = 256;
 const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
-const FIRST_PAGE: &str = "about:blank";
 
 pub struct Popup {
     pub opener: u64,
@@ -359,7 +360,7 @@ impl Running {
             let page = pages.find(|page| page.tab == Some(opener));
             page.and_then(|page| page.opens.take())
         };
-        let is_blank = opens.is_some_and(|url| url.is_empty() || url == FIRST_PAGE);
+        let is_blank = opens.is_some_and(|url| url.is_empty() || is_blank(&url));
         let keeper = keeper.upgrade();
         let taken = keeper.and_then(|keeper| {
             keeper.popup(Popup {
@@ -583,7 +584,7 @@ impl Running {
     }
 
     fn another_page(self: &Arc<Self>) -> Result<Seat> {
-        let created = self.call("Target.createTarget", json!({"url": FIRST_PAGE}));
+        let created = self.call("Target.createTarget", json!({"url": BLANK}));
         self.seat_when_it_arrives(
             created.map(|created| Some(text_of(&created, "targetId").to_owned())),
         )
@@ -781,7 +782,11 @@ impl Launcher for TabLauncher {
                 target: target.clone(),
                 session,
                 inbox,
-                start: Start::Due(Instant::now()),
+                start: if is_a_popup {
+                    Start::Unprepared
+                } else {
+                    Start::Due(Instant::now())
+                },
                 is_a_popup,
                 unsent: VecDeque::new(),
                 unanswered: HashSet::new(),
@@ -793,6 +798,7 @@ impl Launcher for TabLauncher {
 
 #[derive(Clone, Copy)]
 enum Start {
+    Unprepared,
     Due(Instant),
     Asked(CallId),
     Done,
@@ -882,6 +888,16 @@ impl Cdp for TabCdp {
         Ok(id)
     }
 
+    fn send_both(&mut self, first: Order<'_>, second: Order<'_>) -> Result<[CallId; 2]> {
+        self.start_the_prepared_page();
+        let mut routes = lock(&self.running.routes);
+        let ids = self.cdp.send_both(first, second)?;
+        for id in ids {
+            routes.pages_by_call.insert(id, self.target.clone());
+        }
+        Ok(ids)
+    }
+
     fn call(
         &mut self,
         session: Option<&str>,
@@ -908,6 +924,7 @@ impl Cdp for TabCdp {
         if self.is_a_popup {
             let session = session.map(str::to_owned);
             let calls = calls.into_iter();
+            self.start = Start::Due(Instant::now());
             self.unsent
                 .extend(calls.map(|(method, params)| (session.clone(), method, params)));
             self.start_the_prepared_page();

@@ -325,7 +325,8 @@ impl Session for Tabs {
     fn ended(&self) -> Option<String> {
         let reason = self.board.over()?;
         let desk = self.desk();
-        let have_all_ended = desk.hosts.values().all(|host| host.ended().is_some());
+        let mut hosts = desk.hosts.values().chain(desk.leaving.values());
+        let have_all_ended = hosts.all(|host| host.ended().is_some());
         have_all_ended.then_some(reason)
     }
 }
@@ -1090,13 +1091,8 @@ mod tests {
         assert!(restart().is_ok());
         stage.until_ready(1);
         assert_eq!(stage.browser.process.stops(), 1);
-        stage.until("the end of the other tab", || {
-            matches!(stage.view(second).phase, Phase::Crashed { .. })
-        });
-        a_browser(&stage.launcher);
-        assert!(restart().is_ok());
-        stage.until_ready(1);
         stage.until_ready(second);
+        assert_eq!(stage.launcher.asked().len(), 2);
     }
 
     #[test]
@@ -1255,5 +1251,191 @@ mod tests {
             panic!("{frozen:?}");
         };
         assert_eq!(view.frozen.unwrap().url, "about:blank");
+    }
+
+    #[test]
+    fn a_tab_that_crashes_long_after_a_restart_stays_down() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let restart = Request::Restart { browser: None };
+        assert!(stage.ask(restart, Origin::Widget(1)).is_ok());
+        stage.until_ready(1);
+        std::thread::sleep(Duration::from_millis(200));
+        let crashed = json!({"targetId": "created 1"});
+        let cdp = &stage.browser.cdp;
+        cdp.emit(Some("of created 1"), "Inspector.targetCrashed", crashed);
+        let is_down = || matches!(stage.view(second).phase, Phase::Crashed { .. });
+        stage.until("a crash", is_down);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(is_down());
+    }
+
+    #[test]
+    fn the_session_has_ended_only_once_a_tab_that_goes_has_too() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        for method in ["Target.closeTarget", "Target.getTargets"] {
+            stage.browser.cdp.hold(method);
+        }
+        drop(stage.tabs.close(&mut stage.tabs.desk(), second).unwrap());
+        stage
+            .browser
+            .cdp
+            .wait_for_calls("Target.closeTarget", 1, SOON);
+        stage.ask(Request::Close, Origin::Cli).unwrap();
+        stage.until("the end", || stage.tabs.ended().is_some());
+        let desk = stage.tabs.desk();
+        assert!(desk.leaving.values().all(|host| host.ended().is_some()));
+    }
+
+    #[test]
+    fn a_popup_whose_files_could_not_be_guarded_is_closed_and_never_runs() {
+        for guard in ["Fetch.enable", "Target.setAutoAttach"] {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let cdp = &stage.browser.cdp;
+            cdp.answer_once(guard, Err(no_tab(2)));
+            announce(cdp, page("popup", Some("first")));
+            cdp.wait_for_calls("Target.closeTarget", 1, SOON);
+            let runs = cdp.calls_of("Runtime.runIfWaitingForDebugger");
+            let of_it = |call: &crate::testkit::Call| call.session.as_deref() == Some("of popup");
+            assert!(!runs.iter().any(of_it), "{guard}");
+        }
+    }
+
+    #[test]
+    fn a_tab_that_goes_knows_what_it_has_only_asked_about_from_what_it_has_done() {
+        use crate::model::Target;
+        use crate::wire::{HistoryStep, InputEvent};
+
+        let click = Request::Click {
+            target: Target::Point { x: 1.0, y: 2.0 },
+            button: crate::wire::Button::Left,
+            count: 1,
+        };
+        let (url, viewport) = ("http://localhost:3000/pay".into(), None);
+        let copy = InputEvent::Key {
+            key: "c".into(),
+            code: "KeyC".into(),
+            key_code: 67,
+            text: None,
+            command: Some("copy".into()),
+            mods: Default::default(),
+        };
+        let step = HistoryStep::Back;
+        let expected = [
+            (click, "Page.getLayoutMetrics", ErrorCode::NotFound),
+            (
+                Request::History { step },
+                "Page.getNavigationHistory",
+                ErrorCode::NotFound,
+            ),
+            (
+                Request::Input {
+                    live: 0,
+                    event: copy,
+                },
+                "Runtime.evaluate",
+                ErrorCode::NotFound,
+            ),
+            (
+                Request::Open { url, viewport },
+                "Page.navigate",
+                ErrorCode::OutcomeUnknown,
+            ),
+        ];
+        let answers = expected.map(|(request, asks, code)| {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let second = stage.new_tab(true);
+            let cdp = &stage.browser.cdp;
+            let request = match request {
+                Request::Input { event, .. } => Request::Input {
+                    live: stage.view(second).live,
+                    event,
+                },
+                request => request,
+            };
+            cdp.hold(asks);
+            let before = cdp.calls_of(asks).len();
+            let answered = stage.tabs.submit(request.in_tab(second), Origin::Cli);
+            cdp.wait_for_calls(asks, before + 1, SOON);
+            drop(stage.tabs.close(&mut stage.tabs.desk(), second).unwrap());
+            let error = answered.recv_timeout(SOON).unwrap().unwrap_err();
+            (asks, error.code, code)
+        });
+        let wrong = answers
+            .iter()
+            .filter(|(_, code, expected)| code != expected);
+        assert_eq!(wrong.collect::<Vec<_>>(), Vec::<&(&str, _, _)>::new());
+    }
+
+    #[test]
+    fn a_recording_that_waits_for_its_first_picture_is_not_found_once_its_tab_is_gone() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let start = Request::RecordStart.in_tab(second);
+        let started = stage.tabs.submit(start, Origin::Cli);
+        let cdp = &stage.browser.cdp;
+        cdp.wait_for_calls("Page.startScreencast", 1, SOON);
+        drop(stage.tabs.close(&mut stage.tabs.desk(), second).unwrap());
+        let error = started.recv_timeout(SOON).unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound, "{error}");
+    }
+
+    #[test]
+    fn an_address_for_a_tab_that_was_closed_before_its_page_failed_to_open_is_not_found() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let cdp = &stage.browser.cdp;
+        cdp.hold("Target.createTarget");
+        let new = Request::TabNew {
+            url: Some("http://localhost:3000/".into()),
+            viewport: None,
+            background: true,
+        };
+        let opened = stage.tabs.submit(new, Origin::Cli);
+        cdp.wait_for_calls("Target.createTarget", 1, SOON);
+        let second = stage.ids()[1];
+        drop(stage.tabs.close(&mut stage.tabs.desk(), second).unwrap());
+        let failed = Error::new(ErrorCode::Unavailable, "no page");
+        cdp.answer("Target.createTarget", Err(failed));
+        cdp.release("Target.createTarget");
+        let error = opened.recv_timeout(SOON).unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound, "{error}");
+    }
+
+    #[test]
+    fn a_popup_that_started_anew_has_no_opener() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        stage.new_tab(true);
+        announce(&stage.browser.cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 3);
+        let popup = stage.ids()[1];
+        stage.until_ready(popup);
+        let opener = || stage.tabs.view_of(popup).unwrap().opener;
+        assert_eq!(opener(), Some(1));
+        let restart = Request::Restart { browser: None }.in_tab(popup);
+        assert!(stage.ask(restart, Origin::Cli).is_ok());
+        assert_eq!(opener(), None);
+    }
+
+    #[test]
+    fn a_popup_of_a_blank_address_with_a_mark_is_blank_too() {
+        for url in ["about:blank#pay", "about:blank?pay"] {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let cdp = &stage.browser.cdp;
+            cdp.emit(Some("of first"), "Page.windowOpen", json!({"url": url}));
+            announce(cdp, page("popup", Some("first")));
+            stage.until("the tab of the popup", || stage.ids().len() == 2);
+            let popup = stage.ids()[1];
+            stage.until_ready(popup);
+            assert_eq!(stage.view(popup).url, "about:blank", "{url}");
+        }
     }
 }

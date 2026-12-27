@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::board::{Board, Count};
+use super::board::{Board, Count, Restart};
 use super::devtools::{Recorder, shown_text, shown_url};
 use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recording};
 use super::inspect::Place;
@@ -964,6 +964,7 @@ struct Worker {
     retiring: usize,
     ending: Option<Ending>,
     restarts_followed: u64,
+    own_restart: Option<u64>,
     keeper: Sender<Errand>,
     prompts: Sender<PromptOrder>,
     behind_marks: Vec<PromptBehindMarks>,
@@ -1136,6 +1137,7 @@ impl Worker {
     }
 
     fn tick(&mut self, now: Instant) {
+        let restart = self.state.board.restart_after(self.restarts_followed);
         self.tend_the_film(now);
         if let Some(live) = &mut self.live {
             live.page.tick(&mut self.state, now);
@@ -1156,7 +1158,7 @@ impl Worker {
             self.state.recorder.note(Level::Warning, STUCK);
             self.launch(Launching::default());
         }
-        self.follow_a_restart();
+        self.follow(restart);
         if self.state.board.is_unused_at(now, self.lease) {
             self.end("使われていないため終了しました", None);
         }
@@ -1167,16 +1169,18 @@ impl Worker {
         }
     }
 
-    fn follow_a_restart(&mut self) {
+    fn follow(&mut self, restart: Option<Restart>) {
         if self.ending.is_some() || self.launching.is_some() || self.lost.is_some() {
             return;
         }
-        let Some(restart) = self.state.board.restart_after(self.restarts_followed) else {
+        let Some(restart) = restart else {
             return;
         };
-        self.restarts_followed = restart.number;
         if restart.changes_the_browser || self.state.is_down() {
+            self.restarts_followed = restart.number;
             self.launch(Launching::default());
+        } else if !restart.is_under_way {
+            self.restarts_followed = restart.number;
         }
     }
 
@@ -1194,7 +1198,10 @@ impl Worker {
             return;
         }
         if film.never_began() {
-            self.discard_the_film("録画を始められませんでした");
+            self.discard_the_film(&Error::new(
+                ErrorCode::Unavailable,
+                "録画を始められませんでした",
+            ));
         }
         self.stop_filming();
         self.finish_once_the_boxes_are_seen(now);
@@ -1207,10 +1214,9 @@ impl Worker {
         }
     }
 
-    fn discard_the_film(&mut self, reason: &str) {
-        let error = Error::new(ErrorCode::Unavailable, reason);
+    fn discard_the_film(&mut self, error: &Error) {
         if let Some(film) = self.state.film.take()
-            && let Err(left) = film.discard(&error)
+            && let Err(left) = film.discard(error)
         {
             let left = format!("使わない録画を削除できません: {left}");
             self.state.recorder.note(Level::Warning, &left);
@@ -1290,13 +1296,13 @@ impl Worker {
         film.finish(stills, annotated, Instant::now())
     }
 
-    fn keep_what_was_filmed(&mut self, reason: &str) {
+    fn keep_what_was_filmed(&mut self, error: &Error) {
         if let Some(stopping) = &mut self.stopping {
             stopping.until = Instant::now();
             return self.finish_once_the_boxes_are_seen(Instant::now());
         }
         if !self.state.film.as_ref().is_some_and(Film::has_ended) {
-            return self.discard_the_film(reason);
+            return self.discard_the_film(error);
         }
         if let Err(error) = self.finished_film(0, true) {
             self.state.recorder.note(Level::Warning, &error.message);
@@ -1340,6 +1346,7 @@ impl Worker {
         ));
         if std::mem::replace(&mut self.has_launched, true) {
             self.state.is_a_blank_popup = false;
+            self.state.opener = None;
             self.state.board.leave_the_family(self.state.tab);
         }
         self.state.phase = Phase::Starting;
@@ -1352,6 +1359,9 @@ impl Worker {
 
     fn on_launched(&mut self, launched: Result<Box<Live>>) {
         let launching = self.launching.take().unwrap_or_default();
+        if let Some(restart) = self.own_restart.take() {
+            self.state.board.a_restart_is_over(restart);
+        }
         match launched {
             Ok(live) => {
                 self.live = Some(live);
@@ -1363,6 +1373,8 @@ impl Worker {
                 self.on_ready(launching);
             }
             Err(error) => {
+                let ending = self.ending.as_ref();
+                let error = ending.map_or(error, |ending| ending.how.error.clone());
                 if self.ending.is_none() {
                     self.state.forget_page(&error.message);
                     self.state.phase = if error.code == ErrorCode::NoBrowser {
@@ -1509,7 +1521,7 @@ impl Worker {
             ending.answers.extend(answer);
             return;
         }
-        self.keep_what_was_filmed(reason);
+        self.keep_what_was_filmed(&abandoned.other);
         let error = abandoned.other.clone();
         self.retire_page(abandoned);
         for prompt in std::mem::take(&mut self.behind_marks) {
@@ -1690,6 +1702,7 @@ impl Worker {
             return reply(answer, Err(not_ready(&Phase::Starting)));
         }
         self.restarts_followed = self.state.board.restart(browser);
+        self.own_restart = Some(self.restarts_followed);
         self.launch(Launching {
             restart: Some(answer),
             open: None,
@@ -1946,6 +1959,7 @@ impl Host {
             retiring: 0,
             ending: None,
             restarts_followed: board.restarts(),
+            own_restart: None,
             keeper,
             prompts,
             behind_marks: Vec::new(),

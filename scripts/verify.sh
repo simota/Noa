@@ -13,7 +13,8 @@
 # reached: they need openpty and a loopback bind.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p .verify && : >.verify/timings
+# .verify/manifests: what was built, for scripts/ci-trim-target.sh.
+mkdir -p .verify && : >.verify/timings && : >.verify/manifests
 
 # CI installs 1.92.0 and makes it the default. Pin the same toolchain here so a
 # newer local `stable` (with newer lints) does not disagree with CI.
@@ -92,11 +93,13 @@ ember=widgets/ember/Cargo.toml
 usage=widgets/agent-usage/Cargo.toml
 widget_host=widgets/widget-host/Cargo.toml
 widget_check() {
+  echo "$1" >>.verify/manifests
   cargo build --manifest-path "$1" --locked --all-targets || return
   [ "$os" = Darwin ] || return 0
   cargo test --manifest-path "$1" --locked
 }
 usage_check() {
+  echo "$1" >>.verify/manifests
   cargo build --manifest-path "$1" --locked --all-targets || return
   cargo test --manifest-path "$1" --locked
 }
@@ -136,6 +139,7 @@ if [ "$full" = 1 ]; then
   # `-D warnings` fails on it.
   # #TODO(agent): OUT-OF-SCOPE — macOS clippy -D warnings is red on main (8 dead_code errors in noa-app linux_tabs.rs, quick_terminal.rs, text_panel.rs); gate it here once fixed.
   [ "$os" = Linux ] && in_part core && run clippy cargo clippy --workspace --all-targets --locked -- -D warnings
+  in_part core && echo Cargo.toml >>.verify/manifests
   in_part core && run build cargo build --workspace --locked
   in_part core && run test cargo test --workspace --locked
   in_part core && run dashboard widget_check "$dashboard"

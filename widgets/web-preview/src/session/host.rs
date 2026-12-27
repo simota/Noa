@@ -40,6 +40,7 @@ const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
 const SHOTS: &str = "shots";
 const LAST_ID: &str = "last-id";
+const STUCK: &str = "前のページが応答せず移動できないため、ブラウザを再起動して開き直しました";
 pub(super) const MOST_ADDRESSES_OF_A_TARGET: usize = 256;
 
 enum Message {
@@ -778,6 +779,14 @@ impl Worker {
                 let reason = lost.reason.clone();
                 self.crash(&reason);
             }
+        }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.page.cannot_be_left(now))
+        {
+            self.state.recorder.note(Level::Warning, STUCK);
+            self.launch(Launching::default());
         }
         let used = self.last_cli.unwrap_or(self.started);
         if self.state.watchers.is_empty() && now.duration_since(used) >= self.lease {

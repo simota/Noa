@@ -221,6 +221,7 @@ pub enum Reply {
     Network(Vec<NetworkEntry>),
     Element(Box<ElementInfo>),
     Value(serde_json::Value),
+    Copied(String),
     Shot(Shot),
     Feedback(Feedback),
     Annotation(Box<Annotation>),

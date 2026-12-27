@@ -184,6 +184,24 @@ const SCROLLED_ELEMENTS: &str = function!(
 "#
 );
 
+pub(super) const SELECTED_TEXT: &str = "(() => {
+  if (window !== top && !document.hasFocus()) return null;
+  let within = document;
+  let at = document.activeElement;
+  for (;;) {
+    const deeper = at?.shadowRoot?.activeElement;
+    const framed = at?.contentDocument;
+    if (deeper) at = deeper;
+    else if (framed) [within, at] = [framed, framed.activeElement];
+    else break;
+  }
+  if (/^i?frame$/i.test(at?.tagName ?? '')) return null;
+  if (typeof at?.selectionStart === 'number' && at.selectionStart < at.selectionEnd) {
+    return at.type === 'password' ? '' : at.value.slice(at.selectionStart, at.selectionEnd);
+  }
+  return String(within.getSelection() ?? '');
+})()";
+
 pub(super) const DROP_OBJECTS: &str = "noa-file-drop";
 const WATCH_FILES: &str = "function () {
   const watch = { input: this, before: this.files, taken: false };
@@ -227,6 +245,54 @@ impl Scrolled {
             x: by("pageX"),
             y: by("pageY"),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Screen {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Screen {
+    pub(super) fn in_metrics(metrics: &Value) -> Self {
+        let side = |name: &str| {
+            metrics["cssVisualViewport"][name]
+                .as_f64()
+                .unwrap_or_default()
+        };
+        Self {
+            width: side("clientWidth"),
+            height: side("clientHeight"),
+        }
+    }
+
+    pub(super) fn shows(self, (x, y): Point) -> bool {
+        (0.0..self.width).contains(&x) && (0.0..self.height).contains(&y)
+    }
+
+    fn shown_part_of(self, whole: CssRect) -> Option<CssRect> {
+        let along = |start: f64, length: f64, screen: f64| {
+            let (from, to) = (start.max(0.0), (start + length).min(screen));
+            (to > from || length == 0.0).then_some((from, to - from))
+        };
+        let (x, width) = along(whole.x, whole.width, self.width)?;
+        let (y, height) = along(whole.y, whole.height, self.height)?;
+        Some(CssRect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn middle_of_the_largest(self, boxes: impl Iterator<Item = CssRect>) -> Option<Point> {
+        let size = |part: &CssRect| part.width * part.height;
+        boxes
+            .filter_map(|whole| self.shown_part_of(whole))
+            .max_by(|a, b| size(a).total_cmp(&size(b)))
+            .map(|part| (part.x + part.width / 2.0, part.y + part.height / 2.0))
+            .filter(|&middle| self.shows(middle))
     }
 }
 
@@ -321,7 +387,7 @@ struct Found {
     shown_frame: Option<String>,
 }
 
-type Point = (f64, f64);
+pub(super) type Point = (f64, f64);
 
 type Projection = [[f64; 3]; 3];
 
@@ -591,6 +657,24 @@ impl Look {
             }
             Err(_) => Ok(None),
         }
+    }
+
+    async fn screen(&self) -> Result<Screen> {
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        Ok(Screen::in_metrics(&metrics))
+    }
+
+    async fn place_to_click(&self, node: i64) -> Result<Option<Point>> {
+        let answer = match self
+            .call("DOM.getContentQuads", json!({"nodeId": node}))
+            .await
+        {
+            Err(error) if !is_an_end(&error) => return Ok(None),
+            answer => answer?,
+        };
+        let quads = answer["quads"].as_array().map_or(&[][..], Vec::as_slice);
+        let boxes = quads.iter().filter_map(corners).map(bounds);
+        Ok(self.screen().await?.middle_of_the_largest(boxes))
     }
 
     async fn describe(&self, found: &Found) -> Result<Value> {
@@ -929,14 +1013,12 @@ fn bounds(corners: [Point; 4]) -> CssRect {
     }
 }
 
-pub(super) fn node_of(cdp: &mut dyn Cdp, session: &str, target: Target) -> Result<i64> {
+pub(super) fn node_of(target: Target) -> Inquiry<i64> {
     Inquiry::new(|look| async move { Ok(look.find(&target, None).await?.node) })
-        .end_at_once(cdp, session)
 }
 
-pub(super) fn rect_of(cdp: &mut dyn Cdp, session: &str, node: i64) -> Result<Option<CssRect>> {
-    Inquiry::new(|look| async move { Ok(look.quad(node, "border").await?.map(bounds)) })
-        .end_at_once(cdp, session)
+pub(super) fn place_to_click(node: i64) -> Inquiry<Option<Point>> {
+    Inquiry::new(|look| async move { look.place_to_click(node).await })
 }
 
 pub(super) fn inquire(
@@ -1126,6 +1208,14 @@ pub(super) mod tests {
             Ok(json!({"model": {"border": [10, 20, 110, 20, 110, 60, 10, 60]}})),
         );
         cdp.answer(
+            "DOM.getContentQuads",
+            Ok(json!({"quads": [[10, 20, 110, 20, 110, 60, 10, 60]]})),
+        );
+        cdp.answer(
+            "Page.getLayoutMetrics",
+            Ok(json!({"cssVisualViewport": {"clientWidth": 1280, "clientHeight": 800}})),
+        );
+        cdp.answer(
             "CSS.getComputedStyleForNode",
             Ok(json!({"computedStyle": [
                 {"name": "zoom", "value": "1"},
@@ -1179,6 +1269,40 @@ pub(super) mod tests {
                 .iter()
                 .all(|c| c.session.as_deref() == Some("page"))
         );
+    }
+
+    #[test]
+    fn a_click_goes_to_the_middle_of_the_largest_part_on_the_screen() {
+        let whole = |x, y, width, height| CssRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let screen = Screen {
+            width: 400.0,
+            height: 800.0,
+        };
+        for (boxes, middle) in [
+            (vec![whole(10.0, 20.0, 100.0, 40.0)], Some((60.0, 40.0))),
+            (
+                vec![whole(0.0, -100.0, 400.0, 4000.0)],
+                Some((200.0, 400.0)),
+            ),
+            (vec![whole(300.0, 0.0, 3000.0, 20.0)], Some((350.0, 10.0))),
+            (
+                vec![whole(260.0, 0.0, 40.0, 16.0), whole(0.0, 40.0, 8.0, 16.0)],
+                Some((280.0, 8.0)),
+            ),
+            (vec![whole(5.0, 6.0, 0.0, 0.0)], Some((5.0, 6.0))),
+            (vec![whole(-50.0, 0.0, 50.0, 20.0)], None),
+            (vec![whole(400.0, 0.0, 50.0, 20.0)], None),
+            (vec![whole(-9.0, -9.0, 0.0, 0.0)], None),
+            (vec![], None),
+        ] {
+            let found = screen.middle_of_the_largest(boxes.clone().into_iter());
+            assert_eq!(found, middle, "{boxes:?}");
+        }
     }
 
     #[test]

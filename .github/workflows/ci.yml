@@ -85,10 +85,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ steps.dependencies.outputs.hash }}
+          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ steps.dependencies.outputs.hash }}
           restore-keys: |
-            measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
-            measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
       # macOS delays the timers of background processes, the runner's included,
       # to fire them together: on this runner a sleep of 5 ms took 20-27 ms.
@@ -192,10 +192,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-${{ steps.dependencies.outputs.hash }}
+          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-${{ steps.dependencies.outputs.hash }}
           restore-keys: |
-            measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-
-            measure-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
       - name: Verify
         env:

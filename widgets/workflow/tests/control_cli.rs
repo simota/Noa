@@ -24,7 +24,11 @@ fn subcommand_help_does_not_need_a_repository_or_controller() {
             .unwrap();
         assert!(output.status.success(), "{operation}: {output:?}");
         assert!(output.stderr.is_empty());
-        assert!(String::from_utf8(output.stdout).unwrap().contains("--run-id ID"));
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("--run-id ID")
+        );
     }
 }
 
@@ -324,7 +328,10 @@ mod saved_runs {
         }
 
         fn lookup(&self, id: &str) -> Output {
-            self.command().args(["run", "--run-id", id]).output().unwrap()
+            self.command()
+                .args(["run", "--run-id", id])
+                .output()
+                .unwrap()
         }
     }
 
@@ -332,7 +339,10 @@ mod saved_runs {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["protocol_version"], workflow::service::PROTOCOL_VERSION);
+        assert_eq!(
+            response["protocol_version"],
+            workflow::service::PROTOCOL_VERSION
+        );
         assert_eq!(response["error"]["code"], code);
         assert!(response.get("run").is_none());
     }
@@ -355,7 +365,10 @@ mod saved_runs {
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty());
         let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["protocol_version"], workflow::service::PROTOCOL_VERSION);
+        assert_eq!(
+            response["protocol_version"],
+            workflow::service::PROTOCOL_VERSION
+        );
         assert_eq!(response["run"], serde_json::to_value(&old).unwrap());
         assert_eq!(std::fs::read(snapshot).unwrap(), before);
         assert_eq!(std::fs::read(fixture.path(&old.id)).unwrap(), saved_before);
@@ -377,7 +390,10 @@ mod saved_runs {
         let path = fixture.path(&run.id);
         for (field, value) in [
             ("id", serde_json::json!("another-run")),
-            ("repository", serde_json::json!(fixture.repository.join("other"))),
+            (
+                "repository",
+                serde_json::json!(fixture.repository.join("other")),
+            ),
             ("definition_digest", serde_json::json!("invalid")),
         ] {
             let mut invalid = serde_json::to_value(&run).unwrap();
@@ -730,7 +746,10 @@ mod lanes {
                     assert_eq!(status["view"]["can_control"], true, "{status}");
                     return serving;
                 }
-                assert!(Instant::now() < deadline, "{lane} did not serve: {output:?}");
+                assert!(
+                    Instant::now() < deadline,
+                    "{lane} did not serve: {output:?}"
+                );
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -809,17 +828,26 @@ mod lanes {
             format!("{}\n{}\n", other.0.id(), lane_a.display()),
         ] {
             std::fs::write(&pid_file, record).unwrap();
-            let output = helper(&fixture, &["stop-serve", "--repo", lane_a.to_str().unwrap()]);
+            let output = helper(
+                &fixture,
+                &["stop-serve", "--repo", lane_a.to_str().unwrap()],
+            );
             assert!(output.status.success(), "{output:?}");
             std::thread::sleep(Duration::from_millis(300));
             assert!(serving(&fixture, "lane-b"), "{output:?}");
             assert!(!pid_file.exists());
         }
 
-        let output = helper(&fixture, &["ensure-serve", "--repo", lane_a.to_str().unwrap()]);
+        let output = helper(
+            &fixture,
+            &["ensure-serve", "--repo", lane_a.to_str().unwrap()],
+        );
         assert!(output.status.success(), "{output:?}");
         assert!(serving(&fixture, "lane-a"));
-        let output = helper(&fixture, &["stop-serve", "--repo", lane_a.to_str().unwrap()]);
+        let output = helper(
+            &fixture,
+            &["stop-serve", "--repo", lane_a.to_str().unwrap()],
+        );
         assert!(output.status.success(), "{output:?}");
         let deadline = Instant::now() + Duration::from_secs(20);
         while serving(&fixture, "lane-a") {
@@ -873,7 +901,10 @@ mod lanes {
         assert!(compared.status.success(), "{compared:?}");
         assert!(compared.stderr.is_empty());
         let suffix = std::str::from_utf8(
-            compared.stdout.strip_prefix(plain.stdout.as_slice()).unwrap(),
+            compared
+                .stdout
+                .strip_prefix(plain.stdout.as_slice())
+                .unwrap(),
         )
         .unwrap();
         let mut rows = suffix.trim().lines();
@@ -904,7 +935,11 @@ mod lanes {
     fn an_untracked_file_in_a_lane_makes_the_target_of_its_run_dirty() {
         let fixture = Fixture::new();
         let _serving = fixture.serve("lane-a");
-        std::fs::write(fixture.path("lane-a").join("check.log"), "left by a check\n").unwrap();
+        std::fs::write(
+            fixture.path("lane-a").join("check.log"),
+            "left by a check\n",
+        )
+        .unwrap();
         fixture.start("lane-a");
         let (_, status) = fixture.json("lane-a", &["status"]);
         assert_ne!(
@@ -930,10 +965,7 @@ mod lanes {
         let first = fixture.start("lane-a");
         let second = fixture.start("lane-b");
 
-        for (lane, run_id, other) in [
-            ("lane-a", &first, &second),
-            ("lane-b", &second, &first),
-        ] {
+        for (lane, run_id, other) in [("lane-a", &first, &second), ("lane-b", &second, &first)] {
             let (output, called) =
                 fixture.json(lane, &["wait", "--run-id", run_id, "--timeout-secs", "20"]);
             assert!(output.status.success(), "{output:?}");

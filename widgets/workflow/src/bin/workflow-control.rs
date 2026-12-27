@@ -254,7 +254,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .next()
                     .ok_or_else(|| format!("{argument}の値が必要です"))?;
                 if value.starts_with('-') && !(argument == "--file" && value == "-") {
-                    return Err(format!("{argument}の値が必要です。-で始まる値は=で指定してください"));
+                    return Err(format!(
+                        "{argument}の値が必要です。-で始まる値は=で指定してください"
+                    ));
                 }
                 (argument, value)
             }
@@ -949,7 +951,10 @@ mod tests {
         for operation in [
             "serve", "status", "submit", "start", "receipt", "run", "paths", "evidence", "metrics",
         ] {
-            assert_eq!(args(&[operation, "--help"]).unwrap().operation, Operation::Help);
+            assert_eq!(
+                args(&[operation, "--help"]).unwrap().operation,
+                Operation::Help
+            );
         }
         for operation in ["enqueue", "integrate", "queue", "close-boards"] {
             assert_eq!(
@@ -1136,16 +1141,7 @@ mod tests {
                 run_repository: Some(PathBuf::from("/lane")),
             })
         );
-        assert!(
-            args(&[
-                "queue",
-                "--branch",
-                "factory/x",
-                "--run-repo",
-                "/lane"
-            ])
-            .is_err()
-        );
+        assert!(args(&["queue", "--branch", "factory/x", "--run-repo", "/lane"]).is_err());
     }
 
     #[test]
@@ -1412,7 +1408,10 @@ mod tests {
             assert!(args(&values).is_err(), "{values:?}");
         }
         let parsed = args(&["submit", "--file=-request.json"]).unwrap();
-        assert_eq!(parsed.operation, Operation::Submit(PathBuf::from("-request.json")));
+        assert_eq!(
+            parsed.operation,
+            Operation::Submit(PathBuf::from("-request.json"))
+        );
     }
 
     #[test]

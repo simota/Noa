@@ -1736,63 +1736,88 @@ fn a_refused_action_and_a_save_conflict_are_told_whole_in_the_alert_band() {
     assert!(band_text(&screen).unwrap().contains("保存済みの内容に戻す"));
 }
 
-#[test]
-fn prepare_settles_when_nothing_changes() {
+/// Every screen settles in every tab, size and opened part. One test per screen,
+/// so that they share the CPUs.
+mod prepare_settles_when_nothing_changes {
+    use super::settles;
+
+    #[test]
+    fn planning() {
+        settles("planning");
+    }
+
+    #[test]
+    fn editor() {
+        settles("editor");
+    }
+
+    #[test]
+    fn approval() {
+        settles("approval");
+    }
+
+    #[test]
+    fn failed() {
+        settles("failed");
+    }
+
+    #[test]
+    fn saved() {
+        settles("saved");
+    }
+
+    #[test]
+    fn saved_run() {
+        settles("saved run");
+    }
+}
+
+fn settles(kind: &str) {
     let sizes = [Size::new(1280.0, 860.0), Size::new(720.0, 640.0)];
     let tabs = [Tab::Plan, Tab::Build, Tab::Run, Tab::History];
     let opened = ["none", "selected", "details", "preview"];
-    let screens = [
-        "planning",
-        "editor",
-        "approval",
-        "failed",
-        "saved",
-        "saved run",
-    ];
-    for kind in screens {
-        for tab in tabs {
-            for size in sizes {
-                for open in opened {
-                    let mut screen = if kind == "saved run" {
-                        WorkflowScreen::saved(workflow::model::Run::demo())
-                    } else {
-                        WorkflowScreen::demo(kind)
-                    };
-                    let mut text = TextStore::new(Default::default());
-                    screen.prepare(size, &mut text);
-                    if screen.is_saved_run() && matches!(tab, Tab::Plan | Tab::Build) {
-                        continue;
-                    }
-                    screen.act(Action::Tab(tab), &mut text).unwrap();
-                    let node = screen.editor.definition.nodes[0].id.clone();
-                    match open {
-                        "selected" => screen.act(Action::Select(node), &mut text).unwrap(),
-                        "details" => {
-                            screen.act(Action::Select(node), &mut text).unwrap();
-                            screen.act(Action::Details, &mut text).unwrap();
-                        }
-                        "preview" => screen
-                            .act(
-                                Action::PreviewText("PR本文".into(), "本文".repeat(400)),
-                                &mut text,
-                            )
-                            .unwrap(),
-                        _ => {}
-                    }
-                    let mut changed = 0;
-                    while screen.prepare(size, &mut text) {
-                        changed += 1;
-                        assert!(changed < 5, "{kind} {tab:?} {open} {size:?} never settles");
-                    }
-                    assert!(
-                        !screen.tree.wants_animation_frame(),
-                        "{kind} {tab:?} {open} {size:?} keeps animating"
-                    );
-                    assert!(
-                        !screen.prepare(size, &mut text),
-                        "{kind} {tab:?} {open} {size:?}"
-                    );
+    for tab in tabs {
+        for size in sizes {
+            for open in opened {
+                let mut screen = if kind == "saved run" {
+                    WorkflowScreen::saved(workflow::model::Run::demo())
+                } else {
+                    WorkflowScreen::demo(kind)
+                };
+                let mut text = TextStore::new(Default::default());
+                screen.prepare(size, &mut text);
+                if screen.is_saved_run() && matches!(tab, Tab::Plan | Tab::Build) {
+                    continue;
                 }
+                screen.act(Action::Tab(tab), &mut text).unwrap();
+                let node = screen.editor.definition.nodes[0].id.clone();
+                match open {
+                    "selected" => screen.act(Action::Select(node), &mut text).unwrap(),
+                    "details" => {
+                        screen.act(Action::Select(node), &mut text).unwrap();
+                        screen.act(Action::Details, &mut text).unwrap();
+                    }
+                    "preview" => screen
+                        .act(
+                            Action::PreviewText("PR本文".into(), "本文".repeat(400)),
+                            &mut text,
+                        )
+                        .unwrap(),
+                    _ => {}
+                }
+                let mut changed = 0;
+                while screen.prepare(size, &mut text) {
+                    changed += 1;
+                    assert!(changed < 5, "{kind} {tab:?} {open} {size:?} never settles");
+                }
+                assert!(
+                    !screen.tree.wants_animation_frame(),
+                    "{kind} {tab:?} {open} {size:?} keeps animating"
+                );
+                assert!(
+                    !screen.prepare(size, &mut text),
+                    "{kind} {tab:?} {open} {size:?}"
+                );
             }
         }
     }

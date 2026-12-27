@@ -1816,11 +1816,8 @@ mod tests {
     }
 
     fn quality_failure(engine: &Engine, id: &str, summary: &str, now: Millis) -> Input {
-        let mut findings = Artifact::new(
-            ArtifactKind::Evidence,
-            engine.run.target.digest(),
-            summary,
-        );
+        let mut findings =
+            Artifact::new(ArtifactKind::Evidence, engine.run.target.digest(), summary);
         findings.data = serde_json::json!({"passed": false});
         Input::Failed {
             node_id: id.into(),
@@ -2040,7 +2037,10 @@ mod tests {
         assert_eq!(engine.run.nodes["implement"].state, NodeState::Running);
         assert!(engine.run.nodes["review"].retry_at.is_none());
         assert_eq!(engine.run.nodes["review"].history.len(), 1);
-        assert_eq!(engine.run.nodes["review"].history[0].state, NodeState::Failed);
+        assert_eq!(
+            engine.run.nodes["review"].history[0].state,
+            NodeState::Failed
+        );
 
         // A repair starts a new round immediately, even when a sibling check
         // was waiting to retry its failed attempt against the previous change.

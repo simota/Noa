@@ -769,7 +769,10 @@ mod tests {
             ("tracked.txt", "unstaged final edit\n"),
             ("untracked.txt", "keep untracked\n"),
         ] {
-            assert_eq!(std::fs::read_to_string(isolated.join(name)).unwrap(), content);
+            assert_eq!(
+                std::fs::read_to_string(isolated.join(name)).unwrap(),
+                content
+            );
             assert_eq!(std::fs::read_to_string(source.join(name)).unwrap(), content);
         }
         for name in ["original.txt", "removed.txt"] {
@@ -777,10 +780,17 @@ mod tests {
             assert!(!source.join(name).exists());
         }
         assert_eq!(
-            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            command(
+                &isolated,
+                &["ls-files", "--others", "--exclude-standard", "-z"]
+            )
+            .unwrap(),
             b"untracked.txt\0"
         );
-        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
+            staged
+        );
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status
@@ -816,7 +826,11 @@ mod tests {
 
         assert_eq!(snapshot(&isolated, &base).unwrap(), target);
         assert_eq!(
-            command(&isolated, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap(),
+            command(
+                &isolated,
+                &["ls-files", "--others", "--exclude-standard", "-z"]
+            )
+            .unwrap(),
             b"replaced.txt\0"
         );
         for repository in [&source, &isolated] {
@@ -825,7 +839,10 @@ mod tests {
                 "untracked replacement\n"
             );
         }
-        assert_eq!(command(&source, &["ls-files", "--stage", "-z"]).unwrap(), staged);
+        assert_eq!(
+            command(&source, &["ls-files", "--stage", "-z"]).unwrap(),
+            staged
+        );
         assert_eq!(
             command(&source, &["status", "--porcelain=v1", "-z"]).unwrap(),
             status

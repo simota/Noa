@@ -26,7 +26,8 @@ use web_preview::wire::{
 };
 
 use super::geometry::{Outlines, PageMap};
-use super::panel::{Action, Asked, Mode, Offered, Panel, UiState};
+use super::panel::{Action, Asked, Mode, Offered, Panel, Side, UiState};
+use super::still::{Still, place_in_the_report};
 use super::surface::Surface;
 use super::toolbar::{full_width_field, has_an_address, reopen};
 use crate::chrome::emphasis::{self, Emphasis};
@@ -1088,6 +1089,7 @@ struct Display {
     live: u64,
     takes_the_focus: bool,
     annotating: bool,
+    is_behind_a_still: bool,
     undecoded: Option<Undecoded>,
     picture: Option<Picture>,
     pointer: Rc<RefCell<Pointer>>,
@@ -1100,6 +1102,7 @@ impl Display {
         let is_another_page = std::mem::replace(&mut self.page, page) != page;
         let annotating = state.mode == Mode::Annotate;
         let has_switched = std::mem::replace(&mut self.annotating, annotating) != annotating;
+        self.is_behind_a_still = state.still.is_some();
         self.live = state.view.as_ref().map_or(0, |view| view.live);
         let is_gone = self.page == Page::Gone && self.drop_the_picture();
         self.decide(is_another_page || has_switched || is_gone);
@@ -1171,6 +1174,7 @@ impl Display {
         let shown = self.picture.as_ref();
         let shows = shown.map(|picture| (picture.shows, picture.meta.live));
         let period = match (shows, self.page) {
+            _ if self.is_behind_a_still => Period::Nothing,
             (Some((Shows::Live, live)), Page::Live) if !self.annotating && live == self.live => {
                 Period::Input(live)
             }
@@ -1408,6 +1412,9 @@ pub(crate) struct Preview {
     card: Option<Card>,
     ways_offered: [Offered<Way>; 2],
     surface: Surface,
+    still: Still,
+    surface_of_stills: Surface,
+    still_on_show: Option<(u64, Marks)>,
     wake: Arc<dyn Fn() + Send + Sync>,
     decoder: Option<Decoder>,
     is_demo: bool,
@@ -1456,6 +1463,11 @@ fn say(tree: &mut UiTree, label: WidgetId, text: &str) {
 
 impl Preview {
     pub fn picture(&self) -> Option<Rgba> {
+        if self.still.is_wanted() {
+            let still = self.still.loaded()?;
+            let marked = self.marks.drawn_on(&still.image, &still.meta);
+            return Some(marked.unwrap_or_else(|| still.image.clone()));
+        }
         let picture = self.display.picture.as_ref()?;
         let image = picture.image.as_ref()?;
         let marked = self.marks.drawn_on(image, &picture.meta);
@@ -1463,7 +1475,8 @@ impl Preview {
     }
 
     pub fn show_uploaded(&mut self, tree: &mut UiTree, picture: ImageId) {
-        let map = self.display.pointer.borrow().map;
+        let map = self.map_of_the_still(tree);
+        let map = map.or(self.display.pointer.borrow().map);
         let (Some(map), Some(origin)) = (map, tree.window_origin(self.area)) else {
             return;
         };
@@ -1553,7 +1566,21 @@ impl Preview {
 
     fn update_marks(&mut self, state: &UiState) {
         self.follow_the_question(state);
-        let shown = self.display.frozen_frame();
+        let still = state.still.map(|(_, side)| side);
+        if still == Some(Side::After) {
+            self.marks = Marks {
+                hover: place_in_the_report(state),
+                ..Marks::default()
+            };
+            return;
+        }
+        if still.is_some() {
+            (self.marks.hover, self.marks.drag) = (None, None);
+        }
+        let shown = match still {
+            Some(_) => state.frame_of(Side::Before).map(|frame| frame.id),
+            None => self.display.frozen_frame(),
+        };
         self.marks.annotations = state
             .feedback
             .annotations
@@ -1565,6 +1592,9 @@ impl Preview {
     }
 
     fn update_the_outline(&mut self) {
+        if self.still.is_wanted() {
+            return;
+        }
         let Outline { element, region } = self.display.outline();
         (self.marks.hover, self.marks.drag) = (element, region);
     }
@@ -1574,7 +1604,27 @@ impl Preview {
         self.draw_the_marks();
     }
 
+    fn draw_the_still(&mut self) {
+        let Some(still) = self.still.loaded() else {
+            return;
+        };
+        if self.still_on_show.as_ref() == Some(&(still.meta.seq, self.marks.clone())) {
+            return;
+        }
+        let marked = self.marks.drawn_on(&still.image, &still.meta);
+        let now = (still.meta.seq, self.marks.clone());
+        let image = marked.as_ref().unwrap_or(&still.image);
+        match self.surface_of_stills.show(image) {
+            Ok(()) => self.still_on_show = Some(now),
+            Err(error) if !self.is_demo => self.still.fail(error.message),
+            Err(_) => {}
+        }
+    }
+
     fn draw_the_marks(&mut self) {
+        if self.still.is_wanted() {
+            return self.draw_the_still();
+        }
         let Some(picture) = &mut self.display.picture else {
             return;
         };
@@ -1599,6 +1649,22 @@ impl Preview {
 
     fn page_map(&self, tree: &UiTree) -> Option<PageMap> {
         let picture = self.display.picture.as_ref()?;
+        self.map_in_the_area(tree, picture.natural, &picture.meta, picture.size)
+    }
+
+    fn map_of_the_still(&self, tree: &UiTree) -> Option<PageMap> {
+        let still = self.still.loaded()?;
+        let size = (still.image.width, still.image.height);
+        self.map_in_the_area(tree, still.natural, &still.meta, size)
+    }
+
+    fn map_in_the_area(
+        &self,
+        tree: &UiTree,
+        natural: (f64, f64),
+        meta: &FrameMeta,
+        size: (u32, u32),
+    ) -> Option<PageMap> {
         if tree.is_hidden(self.area) {
             return None;
         }
@@ -1612,10 +1678,9 @@ impl Preview {
         if inner.is_empty() {
             return None;
         }
-        let meta = &picture.meta;
-        let page = centred(inner, picture.natural);
+        let page = centred(inner, natural);
         let map = PageMap::fit(page, meta.css_width, meta.css_height)?;
-        Some(map.drawn_with(picture.size))
+        Some(map.drawn_with(size))
     }
 
     fn pointer_over_the_area(&self, tree: &UiTree) -> Option<Point> {
@@ -1830,6 +1895,9 @@ impl Preview {
         if !composition.is_empty() && tree.focused() == Some(self.area) {
             return format!("変換中: {composition}");
         }
+        if let Some(hint) = self.still.hint() {
+            return hint;
+        }
         self.trouble
             .clone()
             .unwrap_or_else(|| self.guidance(tree, state))
@@ -1905,7 +1973,8 @@ impl Preview {
     }
 
     fn sync_card(&mut self, tree: &mut UiTree, state: &UiState) {
-        let card = Card::of(state, self.display.picture.is_some());
+        let card =
+            Card::of(state, self.display.picture.is_some()).filter(|_| !self.still.is_wanted());
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
         let ways = card.as_ref().map_or([None, None], |card| card.ways);
@@ -2135,6 +2204,9 @@ impl Panel for Preview {
             card: None,
             ways_offered: [Offered::new(), Offered::new()],
             surface: Surface::new(),
+            still: Still::new(state.wake.clone(), state.demo),
+            surface_of_stills: Surface::new(),
+            still_on_show: None,
             wake: state.wake.clone(),
             decoder: (!state.demo).then(|| Decoder::start(state.wake.clone())),
             is_demo: state.demo,
@@ -2147,6 +2219,9 @@ impl Panel for Preview {
     }
 
     fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
+        if self.still.follow(state) {
+            self.still_on_show = None;
+        }
         self.display.look(state);
         self.sync_area(tree);
         self.let_the_toolkit_hover_the_area(tree, text);
@@ -2237,6 +2312,7 @@ impl Panel for Preview {
     }
 
     fn woken(&mut self, _tree: &mut UiTree, state: &UiState) -> Vec<Action> {
+        self.still.take_what_was_decoded();
         let dropped = self.drop_the_frame_of_a_page_that_is_gone(state);
         if self.display.page == Page::Gone {
             return dropped.into_iter().collect();
@@ -2271,7 +2347,9 @@ impl Panel for Preview {
             offered.is_drawn();
         }
         let map = self.page_map(tree);
-        let page = map.map(|map| map.rect());
+        let still = self.map_of_the_still(tree);
+        let map = map.filter(|_| !self.still.is_wanted());
+        let page = still.or(map).map(|map| map.rect());
         let is_covered = page.is_some_and(|page| is_something_in_front_of(page, tree));
         let over = self.pointer_over_the_area(tree);
         {
@@ -2289,7 +2367,10 @@ impl Panel for Preview {
         if is_over_another_point && self.display.draft.is_none() {
             (self.wake)();
         }
-        self.surface.place(page.filter(|_| !is_covered));
+        let page = page.filter(|_| !is_covered);
+        self.surface.place(page.filter(|_| still.is_none()));
+        self.surface_of_stills
+            .place(page.filter(|_| still.is_some()));
     }
 }
 
@@ -2574,6 +2655,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
+                still: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
@@ -3121,6 +3203,7 @@ mod tests {
                 frame,
                 mark,
                 comment: comment.into(),
+                review: Default::default(),
             });
             self.settle();
         }
@@ -3275,6 +3358,7 @@ mod tests {
             tab: 0,
             turn: 0,
             tabs: Vec::new(),
+            agent_waits: None,
         }
     }
 
@@ -3297,6 +3381,7 @@ mod tests {
             css_width: CSS.0,
             css_height: CSS.1,
             path: "/shots/1.png".into(),
+            scroll: None,
         }
     }
 
@@ -3458,6 +3543,96 @@ mod tests {
 
     fn inspections(actions: &[Action]) -> usize {
         questions(actions).len()
+    }
+
+    fn reviewed_annotation(before: &std::path::Path, after: &std::path::Path) -> Feedback {
+        use web_preview::review::{After, Progress, Review};
+        let frame = |id, path: &std::path::Path, scroll| FrozenFrame {
+            path: path.to_owned(),
+            scroll: Some(scroll),
+            ..frozen(id)
+        };
+        Feedback {
+            revision: 1,
+            frames: vec![frame(3, before, (0.0, 100.0))],
+            annotations: vec![Annotation {
+                id: 1,
+                frame: 3,
+                mark: web_preview::model::Mark::Region(CssRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 30.0,
+                    height: 40.0,
+                }),
+                comment: "直す".into(),
+                review: Review {
+                    progress: Progress::Reported,
+                    after: Some(After {
+                        frame: frame(4, after, (0.0, 90.0)),
+                        errors: 0,
+                        failed_requests: 0,
+                    }),
+                    ..Review::default()
+                },
+            }],
+        }
+    }
+
+    fn wait_for_the_still(bench: &mut Bench) {
+        let started = std::time::Instant::now();
+        while bench.preview.still.loaded().is_none() {
+            assert!(started.elapsed().as_secs() < 20, "the still never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            bench.preview.woken(&mut bench.tree, &bench.state);
+        }
+        bench.settle();
+    }
+
+    #[test]
+    fn a_still_takes_the_place_of_the_page_and_lets_no_input_through() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        std::fs::write(&path, super::super::canned::still(Side::After)).unwrap();
+        let mut bench = Bench::browsing();
+        assert!(matches!(bench.preview.display.period(), Period::Input(_)));
+        bench.state.feedback = reviewed_annotation(&path, &path);
+        bench.state.selected = Some(1);
+        for (side, y) in [(Side::After, 30.0), (Side::Before, 20.0)] {
+            bench.state.still = Some((1, side));
+            bench.settle();
+            wait_for_the_still(&mut bench);
+            assert_eq!(bench.preview.display.period(), Period::Nothing);
+            assert!(bench.preview.display.pointer.borrow().map.is_none());
+            let marks = &bench.preview.marks;
+            let drawn = marks
+                .hover
+                .or_else(|| Some(marks.annotations.first()?.mark.rect()));
+            assert_eq!(drawn.unwrap().y, y, "{side:?}");
+        }
+        bench.state.still = None;
+        bench.settle();
+        assert!(matches!(bench.preview.display.period(), Period::Input(_)));
+        assert!(bench.preview.display.pointer.borrow().map.is_some());
+    }
+
+    #[test]
+    fn a_still_whose_file_is_gone_says_so_and_the_page_comes_back() {
+        let mut bench = Bench::browsing();
+        let gone = std::path::Path::new("/nowhere/shot.png");
+        bench.state.feedback = reviewed_annotation(gone, gone);
+        bench.state.selected = Some(1);
+        bench.state.still = Some((1, Side::After));
+        bench.settle();
+        let hint = bench.preview.hint(&bench.tree, &bench.state);
+        assert!(
+            hint.contains("修正後") && hint.contains("表示できません"),
+            "{hint}"
+        );
+        assert!(bench.preview.picture().is_none());
+        bench.state.still = None;
+        bench.settle();
+        let hint = bench.preview.hint(&bench.tree, &bench.state);
+        assert!(!hint.contains("表示できません"), "{hint}");
     }
 
     #[test]
@@ -7137,6 +7312,7 @@ mod tests {
                     frame: 1,
                     mark: Mark::Region(BOX),
                     comment: "余白".into(),
+                    review: Default::default(),
                 });
                 state.prompt = Some(Ok(PromptDraft {
                     revision: 0,
@@ -7575,6 +7751,7 @@ mod tests {
                 frame: 1,
                 mark: marked_element(ICON),
                 comment: "2件目".into(),
+                review: Default::default(),
             });
             let result = Ok(Reply::Annotation(annotation));
             window.receive(vec![LinkEvent::Reply { id, result }]);
@@ -7602,6 +7779,7 @@ mod tests {
                         frame: 1,
                         mark: Mark::Region(BOX),
                         comment: format!("版 {revision}"),
+                        review: Default::default(),
                     }],
                 })
             };
@@ -7652,6 +7830,7 @@ mod tests {
                 frame: 1,
                 mark: marked_element(ICON),
                 comment: "Aの追加".into(),
+                review: Default::default(),
             });
             reply(&mut window, add, Reply::Annotation(annotation));
             assert_eq!(window.comment(), "");
@@ -7693,6 +7872,7 @@ mod tests {
                 frame: 1,
                 mark: marked_element(ICON),
                 comment: "余白".into(),
+                review: Default::default(),
             });
             let result = Ok(Reply::Annotation(annotation));
             window.receive(vec![LinkEvent::Reply { id, result }]);
@@ -13951,6 +14131,7 @@ mod tests {
                     frame: 1,
                     mark: marked_element(ICON),
                     comment: "余白".into(),
+                    review: Default::default(),
                 };
                 let feedback = Feedback {
                     revision: 1,
@@ -13975,6 +14156,7 @@ mod tests {
                         frame: 1,
                         mark: Mark::Region(BOX),
                         comment: "余白".into(),
+                        review: Default::default(),
                     };
                     Ok(Reply::Feedback(Feedback {
                         revision,

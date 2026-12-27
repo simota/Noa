@@ -295,6 +295,7 @@ mod tests {
             frame: 1,
             mark: Mark::Region(area),
             comment: String::new(),
+            review: Default::default(),
         }
     }
 

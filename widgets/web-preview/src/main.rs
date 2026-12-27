@@ -209,6 +209,7 @@ mod tests {
             ("preview", Demo::Preview),
             ("debug", Demo::Debug),
             ("feedback", Demo::Feedback),
+            ("review", Demo::Review),
             ("missing", Demo::Missing),
             ("crashed", Demo::Crashed),
             ("failed", Demo::Failed),

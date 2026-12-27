@@ -9,6 +9,7 @@ pub const MAX_OUTLINED: usize = 300;
 pub const MAX_NAME_CHARS: usize = 120;
 pub const MAX_ANNOTATIONS: usize = 20;
 pub const MAX_COMMENT_CHARS: usize = 2_000;
+pub const MAX_TALK: usize = 10;
 pub const MAX_NOTES: usize = 10;
 pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TEXT_CHARS: usize = 4_096;

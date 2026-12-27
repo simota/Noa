@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::review::Review;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Viewport {
@@ -59,6 +60,15 @@ impl Viewport {
 
     pub fn is_filled_by(self, (width, height): (u16, u16)) -> bool {
         (self.width, self.height) == (width.into(), height.into())
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Viewport::MOBILE => "mobile".into(),
+            Viewport::TABLET => "tablet".into(),
+            Viewport::DESKTOP => "desktop".into(),
+            Viewport { width, height, .. } => format!("{width}x{height}"),
+        }
     }
 
     pub fn parse(text: &str) -> Result<Viewport> {
@@ -391,6 +401,8 @@ pub struct FrozenFrame {
     pub css_width: f64,
     pub css_height: f64,
     pub path: PathBuf,
+    #[serde(default)]
+    pub scroll: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -415,6 +427,8 @@ pub struct Annotation {
     pub frame: u64,
     pub mark: Mark,
     pub comment: String,
+    #[serde(default)]
+    pub review: Review,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -422,6 +436,15 @@ pub struct Feedback {
     pub revision: u64,
     pub frames: Vec<FrozenFrame>,
     pub annotations: Vec<Annotation>,
+}
+
+impl Feedback {
+    pub fn frame_of(&self, id: u64) -> Option<&FrozenFrame> {
+        let annotation = self.annotations.iter().find(|a| a.id == id)?;
+        self.frames
+            .iter()
+            .find(|frame| frame.id == annotation.frame)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -463,6 +486,8 @@ pub struct SessionView {
     pub now: Option<Moment>,
     #[serde(default)]
     pub load_since: Option<Moment>,
+    #[serde(default)]
+    pub agent_waits: Option<bool>,
 }
 
 impl SessionView {

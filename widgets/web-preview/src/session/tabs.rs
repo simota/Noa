@@ -55,6 +55,13 @@ fn is_about_the_marks_of_every_tab(request: &Request) -> bool {
             | Request::FeedbackDelete { .. }
             | Request::FeedbackClear
             | Request::FeedbackPrompt
+            | Request::FeedbackAwait
+            | Request::FeedbackStart { .. }
+            | Request::FeedbackAsk { .. }
+            | Request::FeedbackHand { .. }
+            | Request::FeedbackReply { .. }
+            | Request::FeedbackAccept { .. }
+            | Request::FeedbackPutAway { .. }
     )
 }
 

@@ -19,11 +19,12 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate;
 use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_OUTLINED, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
-    Acted, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback, ImageFormat, Level,
-    Load, Mark, Moment, NetworkEntry, NetworkFilter, Note, Outline, Phase, Recording, SessionView,
-    Sought, Story, Target, Viewport,
+    Acted, Annotation, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback,
+    FrozenFrame, ImageFormat, Level, Load, Mark, Moment, NetworkEntry, NetworkFilter, Note,
+    Outline, Phase, Recording, SessionView, Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
+use crate::review::{Progress, Review};
 use crate::service::Claim;
 use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
@@ -57,6 +58,10 @@ Usage:
                            [--timeout-secs N] [--report]
   web-preview-control evaluate EXPRESSION
   web-preview-control feedback list [--prompt]
+  web-preview-control feedback wait [--timeout-secs N]
+  web-preview-control feedback start ID
+  web-preview-control feedback ask ID TEXT
+  web-preview-control feedback done ID TEXT [--no-picture]
   web-preview-control tab list
   web-preview-control tab new [URL] [--viewport ...] [--background] [--timeout-secs N] [--report]
   web-preview-control tab (select | close) ID
@@ -134,10 +139,26 @@ PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, F1 to F12, a letter or a di
 any of Shift+, Control+, Alt+ and Meta+. viewport changes the size without a
 reload; it ends a recording. upload gives files to the file
 input --selector names, or without it to the file chooser that a click has
-opened; status shows an open one as \"file_chooser\". feedback list prints what a
-person annotated in the window; --prompt adds the prompt made from it. close
+opened; status shows an open one as \"file_chooser\". close
 ends the session and waits until the browser is gone. serve is the session
 itself in the foreground; Ctrl-C ends it.
+
+feedback list prints what a person annotated in the window; --prompt adds the
+prompt made from what is left for you to do. Each annotation has a \"state\":
+\"written\" (the person has not handed it over, or has rewritten it), \"handed\",
+\"working\", \"asked\", \"reported\" or \"accepted\", and a \"talk\". start takes an
+annotation up and prints it; ask and done are refused until then, and again
+after the person has said something new. ask puts a question to the person. done reports what was changed
+and shows the person a picture of the tab, scrolled to where the annotation was
+made, beside the one it was made on; the tab must show the same path at the
+same viewport, or nothing is reported. --no-picture reports the words alone.
+Only the person accepts an annotation, or sends it back with an answer. wait
+answers with the list and the prompt as soon as the person has handed something
+over (\"why\": \"handed\"), has accepted everything (\"accepted\") or has taken
+everything away (\"cleared\"); it answers at once when that is so already. It
+gives up after 110 seconds unless --timeout-secs says otherwise, with the error
+\"timeout\" and nothing lost: run it again to go on waiting. The window shows
+the person that you wait. Of these, only done takes --tab.
 
 click, type, press and upload answer once the browser has taken the input. With
 UNTIL they then wait, 10 seconds unless --timeout-secs says otherwise, in the
@@ -169,6 +190,8 @@ Exit codes:
   6  the input was given, and what UNTIL names did not come: do not repeat it
 ";
 
+const DEFAULT_FEEDBACK_LIMIT: Duration = Duration::from_secs(110);
+const FEEDBACK_POLL: Duration = Duration::from_millis(500);
 const DEFAULT_WAIT_LIMIT: Duration = Duration::from_secs(10);
 const DEFAULT_OUTLINE: usize = 80;
 const DEFAULT_LOAD_LIMIT: Duration = Duration::from_secs(30);
@@ -269,6 +292,17 @@ enum Command {
     FeedbackList {
         prompt: bool,
     },
+    FeedbackWait(Duration),
+    FeedbackStart(u64),
+    FeedbackAsk {
+        id: u64,
+        text: Text,
+    },
+    FeedbackDone {
+        id: u64,
+        text: Text,
+        picture: bool,
+    },
     Tabs,
     TabNew {
         url: Option<String>,
@@ -338,7 +372,7 @@ const REPO: &str = "--repo";
 const TAB: &str = "--tab";
 const UNTIL_SELECTOR: &str = "--until-selector";
 const UNTIL_URL_PATH: &str = "--until-url-path";
-const WITHOUT_A_TAB: [&str; 5] = ["compare", "feedback", "tab", "close", "serve"];
+const WITHOUT_A_TAB: [&str; 4] = ["compare", "tab", "close", "serve"];
 const COMMANDS: &[Accepted] = &[
     accepts("open", &["--viewport", "--timeout-secs"], &["--report"]),
     accepts("reload", &["--timeout-secs"], &["--report"]),
@@ -408,7 +442,11 @@ const COMMANDS: &[Accepted] = &[
         &["--report"],
     ),
     accepts("evaluate", &[], &[]),
-    accepts("feedback", &[], &["--prompt"]),
+    accepts(
+        "feedback",
+        &["--timeout-secs"],
+        &["--prompt", "--no-picture"],
+    ),
     accepts(
         "tab",
         &["--viewport", "--timeout-secs"],
@@ -656,6 +694,46 @@ impl Given {
         })
     }
 
+    fn feedback_command(&mut self) -> Parsed<Command> {
+        let verb = self.plain_operand("list、wait、start、ask、done のどれか")?;
+        let belongs_to = |option: &str| match option {
+            "--prompt" => "list",
+            "--timeout-secs" => "wait",
+            _ => "done",
+        };
+        let given = self.flags.iter().chain(self.values.keys());
+        let mut given = given.filter(|option| **option != REPO);
+        if let Some(option) = given.find(|given| belongs_to(given) != verb) {
+            return Err(format!(
+                "{option} は feedback {} で指定してください",
+                belongs_to(option)
+            ));
+        }
+        Ok(match verb.as_str() {
+            "list" => Command::FeedbackList {
+                prompt: self.flag("--prompt"),
+            },
+            "wait" => Command::FeedbackWait(self.time_limit_or(DEFAULT_FEEDBACK_LIMIT)?),
+            "start" => Command::FeedbackStart(self.annotation_operand()?),
+            "ask" => Command::FeedbackAsk {
+                id: self.annotation_operand()?,
+                text: self.operand("TEXT")?,
+            },
+            "done" => Command::FeedbackDone {
+                id: self.annotation_operand()?,
+                text: self.operand("TEXT")?,
+                picture: !self.flag("--no-picture"),
+            },
+            other => return Err(format!("feedback {other} はありません")),
+        })
+    }
+
+    fn annotation_operand(&mut self) -> Parsed<u64> {
+        let id = self.plain_operand("注釈の ID")?;
+        id.parse()
+            .map_err(|_| format!("注釈の ID には整数が必要です: {id}"))
+    }
+
     fn tab_operand(&mut self) -> Parsed<u64> {
         let id = self.plain_operand("タブの番号")?;
         id.parse()
@@ -832,12 +910,7 @@ impl Given {
                 self.act(Act::Upload { files, to })?
             }
             "evaluate" => Command::Evaluate(self.operand("EXPRESSION")?),
-            "feedback" => match self.plain_operand("list")?.as_str() {
-                "list" => Command::FeedbackList {
-                    prompt: self.flag("--prompt"),
-                },
-                other => return Err(format!("feedback {other} はありません")),
-            },
+            "feedback" => self.feedback_command()?,
             "tab" => self.tab_command()?,
             "close" => Command::Close,
             "serve" => Command::Serve {
@@ -866,6 +939,16 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
     }
     let tab = given.number(TAB, false)?;
     let command = given.command(&name)?;
+    let is_about_every_tab = matches!(
+        command,
+        Command::FeedbackList { .. }
+            | Command::FeedbackWait(_)
+            | Command::FeedbackStart(_)
+            | Command::FeedbackAsk { .. }
+    );
+    if tab.is_some() && is_about_every_tab {
+        return Err("--tab は feedback done で指定してください".into());
+    }
     if let Some(extra) = given.operands.pop_front() {
         return Err(match extra {
             Text::Given(text) => format!("余分な引数があります: {text}"),
@@ -1108,7 +1191,23 @@ fn element_output(element: &ElementInfo) -> Output {
 }
 
 fn feedback_output(feedback: &Feedback) -> Output {
+    let picture = |frame: &FrozenFrame| {
+        json!({
+            "id": frame.id,
+            "viewport": frame.viewport,
+            "css_width": frame.css_width,
+            "css_height": frame.css_height,
+            "path": frame.path,
+        })
+    };
     let annotations = feedback.annotations.iter().map(|annotation| {
+        let Review {
+            progress,
+            talk,
+            earlier,
+            after,
+            ..
+        } = &annotation.review;
         let (kind, region) = match &annotation.mark {
             Mark::Element(_) => ("element", None),
             Mark::Region(region) => ("region", Some(region)),
@@ -1119,6 +1218,14 @@ fn feedback_output(feedback: &Feedback) -> Output {
             "comment": annotation.comment,
             "mark": kind,
             "region": region,
+            "state": progress,
+            "talk": talk,
+            "talk_left_out": earlier,
+            "after": after.as_ref().map(|after| json!({
+                "picture": picture(&after.frame),
+                "errors": after.errors,
+                "failed_requests": after.failed_requests,
+            })),
         })
     });
     let elements = feedback
@@ -1131,18 +1238,16 @@ fn feedback_output(feedback: &Feedback) -> Output {
             })),
             Mark::Region(_) => None,
         });
-    let frames = feedback.frames.iter().map(|frame| {
-        json!({
-            "id": frame.id,
-            "viewport": frame.viewport,
-            "css_width": frame.css_width,
-            "css_height": frame.css_height,
-            "path": frame.path,
-        })
-    });
+    let frames = feedback.frames.iter().map(picture);
+    let after = feedback
+        .annotations
+        .iter()
+        .filter_map(|a| a.review.after.as_ref());
+    let reported = after.map(|after| &after.frame);
     let addresses = feedback
         .frames
         .iter()
+        .chain(reported)
         .map(|frame| json!({ "frame": frame.id, "url": frame.url, "title": frame.title }));
     Output {
         result: json!({
@@ -1960,7 +2065,8 @@ fn feedback(place: &Place) -> Result<Feedback> {
 fn feedback_with_prompt(place: &Place) -> Result<Output> {
     let mut listed = feedback(place)?;
     for _ in 0..PROMPT_ATTEMPTS {
-        if listed.annotations.is_empty() {
+        let is_open = |a: &Annotation| a.review.progress.waits_for_the_agent();
+        if !listed.annotations.iter().any(is_open) {
             return Ok(feedback_output(&listed));
         }
         let drafted = ask(place, &Request::FeedbackPrompt);
@@ -1983,6 +2089,76 @@ fn feedback_with_prompt(place: &Place) -> Result<Output> {
         ErrorCode::Conflict,
         "注釈が編集されているため、一覧とプロンプトがそろいません。編集が終わってから実行してください",
     ))
+}
+
+fn unless_too_old(error: Error) -> Error {
+    if error.code == ErrorCode::InvalidRequest && error.message.contains("unknown variant") {
+        an_older_service()
+    } else {
+        error
+    }
+}
+
+fn why_the_wait_is_over(feedback: &Feedback, had_some: bool) -> Option<&'static str> {
+    let mut states = feedback.annotations.iter().map(|a| a.review.progress);
+    if states.clone().any(|state| state == Progress::Handed) {
+        Some("handed")
+    } else if feedback.annotations.is_empty() {
+        had_some.then_some("cleared")
+    } else {
+        states
+            .all(|state| state == Progress::Accepted)
+            .then_some("accepted")
+    }
+}
+
+fn wait_for_feedback(place: &Place, limit: Duration) -> Result<Output> {
+    let deadline = Instant::now() + limit;
+    let mut had_some = false;
+    loop {
+        let looked = ask_before(place, &Request::FeedbackAwait, deadline);
+        let is_over = Instant::now() >= deadline;
+        match looked {
+            Ok(Reply::Feedback(feedback)) => {
+                if let Some(why) = why_the_wait_is_over(&feedback, had_some) {
+                    let mut output = feedback_with_prompt(place)?;
+                    output.result["why"] = json!(why);
+                    return Ok(output);
+                }
+                had_some = !feedback.annotations.is_empty();
+            }
+            Ok(_) => return Err(unexpected()),
+            Err(error) if !is_over && error.code != ErrorCode::Timeout => {
+                return Err(unless_too_old(error));
+            }
+            Err(_) => {}
+        }
+        if is_over {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                format!(
+                    "{} 秒待ちましたが、人はまだ何も渡していません。続けて待つには、もう一度実行してください",
+                    limit.as_secs()
+                ),
+            ));
+        }
+        thread::sleep(FEEDBACK_POLL.min(time_left(deadline)));
+    }
+}
+
+fn step(place: &Place, request: &Request) -> Result<Output> {
+    let Reply::Annotation(annotation) = ask(place, request).map_err(unless_too_old)? else {
+        return Err(unexpected());
+    };
+    let of_this_one = Feedback {
+        annotations: vec![*annotation],
+        ..Feedback::default()
+    };
+    let Output { result, page } = feedback_output(&of_this_one);
+    Ok(Output {
+        result: json!({ "annotation": result["annotations"][0] }),
+        page: json!({ "frames": page["frames"], "elements": page["elements"] }),
+    })
 }
 
 fn close(identity: &Path) -> Result<Output> {
@@ -2197,6 +2373,16 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
         }
         Command::FeedbackList { prompt: true } => feedback_with_prompt(place),
         Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(place)?)),
+        Command::FeedbackWait(limit) => wait_for_feedback(place, limit),
+        Command::FeedbackStart(id) => step(place, &Request::FeedbackStart { id }),
+        Command::FeedbackAsk { id, text } => {
+            let text = text_of(text)?;
+            step(place, &Request::FeedbackAsk { id, text })
+        }
+        Command::FeedbackDone { id, text, picture } => {
+            let text = text_of(text)?;
+            step(place, &Request::FeedbackReport { id, text, picture })
+        }
         Command::Tabs => list_of_tabs(place),
         Command::TabNew {
             url,
@@ -2447,6 +2633,92 @@ mod tests {
                 is_brief: true
             }
         );
+    }
+
+    #[test]
+    fn an_annotation_is_listed_awaited_taken_up_asked_about_and_reported() {
+        let id = 7;
+        let text = || given("直しました");
+        let done = |picture| Command::FeedbackDone {
+            id,
+            text: text(),
+            picture,
+        };
+        let seconds = |seconds| Command::FeedbackWait(Duration::from_secs(seconds));
+        for (line, expected) in [
+            (
+                &["feedback", "list", "--prompt"][..],
+                Command::FeedbackList { prompt: true },
+            ),
+            (&["feedback", "wait"], seconds(110)),
+            (&["feedback", "wait", "--timeout-secs", "5"], seconds(5)),
+            (&["feedback", "start", "7"], Command::FeedbackStart(id)),
+            (
+                &["feedback", "ask", "7", "-"],
+                Command::FeedbackAsk {
+                    id,
+                    text: Text::Stdin,
+                },
+            ),
+            (&["feedback", "done", "7", "直しました"], done(true)),
+            (
+                &["feedback", "done", "7", "直しました", "--no-picture"],
+                done(false),
+            ),
+        ] {
+            assert_eq!(command(line), expected, "{line:?}");
+        }
+        let invocation = parsed(&["feedback", "done", "7", "直しました", "--tab", "3"]);
+        assert_eq!(invocation.unwrap().unwrap().tab, Some(3));
+        for (line, told) in [
+            (&["feedback", "wait", "--tab", "3"][..], "feedback done"),
+            (&["feedback", "start", "7", "--tab", "3"], "feedback done"),
+            (&["feedback", "wait", "--prompt"], "feedback list"),
+            (
+                &["feedback", "list", "--timeout-secs", "3"],
+                "feedback wait",
+            ),
+            (
+                &["feedback", "ask", "7", "何色", "--no-picture"],
+                "feedback done",
+            ),
+            (&["feedback", "start"], "ID"),
+            (&["feedback", "start", "一つ目"], "整数"),
+            (&["feedback", "done", "7"], "TEXT"),
+            (&["feedback", "accept", "7"], "accept はありません"),
+        ] {
+            let refused = parsed(line).unwrap_err();
+            assert!(refused.contains(told), "{line:?}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_with_what_was_handed_over_and_not_with_what_waits_for_the_person() {
+        let feedback = |states: &[Progress]| Feedback {
+            annotations: (1..)
+                .zip(states)
+                .map(|(id, state)| {
+                    let mark = Mark::Element(Box::new(element()));
+                    let mut annotation = annotation(id, mark);
+                    annotation.review.progress = *state;
+                    annotation
+                })
+                .collect(),
+            ..Feedback::default()
+        };
+        use Progress::{Accepted, Asked, Handed, Reported, Working, Written};
+        for (states, had_some, expected) in [
+            (&[][..], false, None),
+            (&[], true, Some("cleared")),
+            (&[Written], true, None),
+            (&[Working, Asked, Reported, Accepted], true, None),
+            (&[Reported, Handed], false, Some("handed")),
+            (&[Accepted, Accepted], false, Some("accepted")),
+            (&[Accepted, Written], false, None),
+        ] {
+            let why = why_the_wait_is_over(&feedback(states), had_some);
+            assert_eq!(why, expected, "{states:?}");
+        }
     }
 
     #[test]
@@ -2734,6 +3006,7 @@ mod tests {
             css_width: 1280.0,
             css_height: 800.0,
             path: "/shots/5.png".into(),
+            scroll: None,
         }
     }
 
@@ -2743,6 +3016,7 @@ mod tests {
             frame: 5,
             mark,
             comment: "余白を広げる".into(),
+            review: Default::default(),
         }
     }
 

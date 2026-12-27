@@ -18,9 +18,10 @@ use web_preview::frame::Rgba;
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase, PromptDraft,
-    SessionView,
+    Annotation, ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase,
+    PromptDraft, SessionView,
 };
+use web_preview::review::Progress;
 use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
@@ -32,6 +33,8 @@ mod feedback;
 mod geometry;
 pub(crate) mod panel;
 mod preview;
+mod review;
+mod still;
 mod surface;
 mod tabs;
 mod toolbar;
@@ -49,6 +52,7 @@ const SCREEN_NAME: &str = "Web Preview";
 const TWO_PANES_MIN_WINDOW: f32 = 900.0;
 const PAGE_MIN: f32 = 320.0;
 const SIDE_MIN: f32 = 280.0;
+const FEEDBACK: &str = "フィードバック";
 const SIDE_WIDTH: f32 = 380.0;
 const HEADER_FIT_PASSES: usize = 4;
 const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
@@ -60,16 +64,18 @@ pub(crate) enum Demo {
     Preview,
     Debug,
     Feedback,
+    Review,
     Missing,
     Crashed,
     Failed,
 }
 
 impl Demo {
-    pub(crate) const ALL: [Demo; 6] = [
+    pub(crate) const ALL: [Demo; 7] = [
         Demo::Preview,
         Demo::Debug,
         Demo::Feedback,
+        Demo::Review,
         Demo::Missing,
         Demo::Crashed,
         Demo::Failed,
@@ -80,6 +86,7 @@ impl Demo {
             Demo::Preview => "preview",
             Demo::Debug => "debug",
             Demo::Feedback => "feedback",
+            Demo::Review => "review",
             Demo::Missing => "missing",
             Demo::Crashed => "crashed",
             Demo::Failed => "failed",
@@ -149,6 +156,7 @@ enum Waiting {
     Resize,
     TypedAddress,
     OfTheSession,
+    Review,
     Other {
         is_deliberate: bool,
     },
@@ -437,6 +445,7 @@ pub(crate) struct WebPreview {
     choosers_on_show: VecDeque<(u64, u64)>,
     before_the_loss: Option<(Feedback, PromptDraft)>,
     awaits_a_new_tab: bool,
+    feedback_title: String,
 }
 
 impl WebPreview {
@@ -456,6 +465,7 @@ impl WebPreview {
             feedback: Feedback::default(),
             prompt: None,
             selected: None,
+            still: None,
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
@@ -472,7 +482,7 @@ impl WebPreview {
         if let Some((meta, picture)) = canned::frame(demo) {
             screen.panels.preview.frame(meta, picture);
         }
-        if screen.state.mode == Mode::Annotate {
+        if demo == Demo::Review || screen.state.mode == Mode::Annotate {
             screen.show_tab(FEEDBACK_TAB);
         }
         screen
@@ -547,10 +557,7 @@ impl WebPreview {
         let page_pane = tree.insert(Some(split), column());
         let preview = Preview::build(&mut tree, page_pane, &state);
         let side_pane = tree.insert(Some(split), column());
-        let tabs = tree.insert(
-            Some(side_pane),
-            TabView::new(["デバッグ", "フィードバック"]),
-        );
+        let tabs = tree.insert(Some(side_pane), TabView::new(["デバッグ", FEEDBACK]));
         let mut full_height = StylePatch::default();
         full_height.height = Some(Length::Percent(1.0));
         tree.set_inline_style(tabs, full_height);
@@ -593,10 +600,13 @@ impl WebPreview {
             choosers_on_show: VecDeque::new(),
             before_the_loss: None,
             awaits_a_new_tab: false,
+            feedback_title: FEEDBACK.into(),
         }
     }
 
     fn sync(&mut self, text: &mut TextStore) {
+        self.state.forget_a_still_that_is_gone();
+        self.show_how_many_wait_for_the_person();
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
         }
@@ -670,6 +680,47 @@ impl WebPreview {
     fn show_tab(&mut self, tab: usize) {
         self.tree
             .update::<TabView, _>(self.tabs, |tabs, cx| tabs.set_selected(cx, tab));
+    }
+
+    fn show_how_many_wait_for_the_person(&mut self) {
+        let waits = |a: &&Annotation| a.review.progress.waits_for_the_person();
+        let count = self.state.feedback.annotations.iter().filter(waits);
+        let title = match count.count() {
+            0 => FEEDBACK.to_owned(),
+            count => format!("{FEEDBACK}（{count}）"),
+        };
+        if self.feedback_title != title {
+            self.tree.update::<TabView, _>(self.tabs, |tabs, cx| {
+                tabs.set_title(cx, FEEDBACK_TAB, title.clone());
+            });
+            self.feedback_title = title;
+        }
+    }
+
+    fn tell_what_the_agent_said(&mut self, before: &Feedback) {
+        let listed = &self.state.feedback;
+        let news = listed.annotations.iter().filter(|new| {
+            let known = before.annotations.iter().find(|a| a.id == new.id);
+            known.is_some_and(|old| old.review.changed < new.review.changed)
+                && new.review.progress.waits_for_the_person()
+        });
+        let news: Vec<_> = news.collect();
+        let notice = match news.as_slice() {
+            [] => return,
+            [annotation] => {
+                let what = match annotation.review.progress {
+                    Progress::Asked => "質問",
+                    _ => "報告",
+                };
+                let number = feedback::number_of(listed, annotation.id).unwrap_or_default();
+                format!("エージェントから、注釈 {number} の{what}が届きました")
+            }
+            several => format!(
+                "エージェントから {} 件の注釈に返事が届きました",
+                several.len()
+            ),
+        };
+        self.say(notice);
     }
 
     fn ask(&mut self, request: Request, waiting: Waiting) -> bool {
@@ -871,7 +922,9 @@ impl WebPreview {
             (Waiting::Feedback | Waiting::FeedbackBeforeAdd, Ok(Reply::Feedback(feedback))) => {
                 if feedback.revision >= self.pending.newest_feedback(&self.state) {
                     self.counters.feedback = feedback.revision;
+                    let before = self.state.feedback.clone();
                     Pending::reconcile_list(&mut self.state, waiting, feedback);
+                    self.tell_what_the_agent_said(&before);
                     if let Some((listed, draft)) = self.before_the_loss.take()
                         && listed == self.state.feedback
                         && self.state.prompt.is_none()
@@ -1091,6 +1144,10 @@ impl WebPreview {
                         was_left: false,
                     },
                     Request::FeedbackDelete { .. } => Waiting::Deletion,
+                    Request::FeedbackHand { .. }
+                    | Request::FeedbackReply { .. }
+                    | Request::FeedbackAccept { .. }
+                    | Request::FeedbackPutAway { .. } => Waiting::Review,
                     Request::FeedbackClear
                     | Request::TabNew { .. }
                     | Request::TabSelect { .. }
@@ -1108,6 +1165,12 @@ impl WebPreview {
             }
             Action::SetMode(mode) => self.set_mode(mode),
             Action::Select(annotation) => self.state.selected = annotation,
+            Action::Show(side) => {
+                self.state.still = self.state.selected.zip(side);
+                if side.is_some() {
+                    self.pane = Pane::Page;
+                }
+            }
             Action::Copy(copied) => {
                 self.tree.clipboard().write_text(&copied);
                 self.say("コピーしました".into());
@@ -1467,9 +1530,10 @@ mod canned {
         FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
         SessionView, TabView, Viewport,
     };
+    use web_preview::review::{After, Progress, Review, Said, Speaker};
 
     use super::Demo;
-    use super::panel::{Asked, Mode, UiState};
+    use super::panel::{Asked, Mode, Side, UiState};
 
     pub(super) const IDENTITY: &str = "/Users/demo/src/shop";
     const URL: &str = "http://localhost:3000/items";
@@ -1489,8 +1553,12 @@ mod canned {
     };
 
     pub(super) fn state(demo: Demo) -> UiState {
-        let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+        let shows_a_page = matches!(
+            demo,
+            Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review
+        );
         let annotates = demo == Demo::Feedback;
+        let is_annotated = annotates || demo == Demo::Review;
         UiState {
             view: Some(view(demo)),
             lost: None,
@@ -1507,13 +1575,14 @@ mod canned {
                 _ => Vec::new(),
             },
             element: (demo == Demo::Debug).then(button),
-            feedback: if annotates {
-                feedback()
-            } else {
-                Feedback::default()
+            feedback: match demo {
+                Demo::Feedback => feedback(),
+                Demo::Review => reviewed(),
+                _ => Feedback::default(),
             },
-            prompt: annotates.then(|| Ok(prompt())),
-            selected: annotates.then_some(1),
+            prompt: is_annotated.then(|| Ok(prompt())),
+            selected: is_annotated.then_some(1),
+            still: (demo == Demo::Review).then_some((1, Side::After)),
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
@@ -1544,6 +1613,7 @@ mod canned {
         SessionView {
             now: None,
             load_since: None,
+            agent_waits: Some(demo == Demo::Review),
             revision: 1,
             identity: IDENTITY.into(),
             phase,
@@ -1598,7 +1668,7 @@ mod canned {
                     "http://localhost:3001/",
                 ),
             ],
-            Demo::Debug | Demo::Feedback => vec![tab(1, TITLE, URL)],
+            Demo::Debug | Demo::Feedback | Demo::Review => vec![tab(1, TITLE, URL)],
             Demo::Missing | Demo::Crashed | Demo::Failed => Vec::new(),
         }
     }
@@ -1720,6 +1790,7 @@ mod canned {
             css_width: f64::from(Viewport::DESKTOP.width),
             css_height: f64::from(Viewport::DESKTOP.height),
             path: "/Users/demo/shots/1.png".into(),
+            scroll: None,
         }
     }
 
@@ -1733,15 +1804,63 @@ mod canned {
                     frame: FROZEN,
                     mark: Mark::Element(Box::new(button())),
                     comment: "ボタンの高さを 48px にそろえてください".into(),
+                    review: Default::default(),
                 },
                 Annotation {
                     id: 2,
                     frame: FROZEN,
                     mark: Mark::Region(CARDS),
                     comment: "カードの間隔を広げてください".into(),
+                    review: Default::default(),
                 },
             ],
         }
+    }
+
+    fn reviewed() -> Feedback {
+        let said = |by, text: &str| Said {
+            by,
+            text: text.into(),
+        };
+        let mut feedback = feedback();
+        let [button, cards] = &mut feedback.annotations[..] else {
+            return feedback;
+        };
+        button.review = Review {
+            progress: Progress::Reported,
+            talk: vec![
+                said(Speaker::Agent, "高さを 48px にしました"),
+                said(Speaker::Person, "色も緑にしてください"),
+                said(Speaker::Agent, "高さ 48px、背景を緑（#16a34a）にしました"),
+            ],
+            after: Some(After {
+                frame: FrozenFrame { id: 9, ..frozen() },
+                errors: 0,
+                failed_requests: 1,
+            }),
+            ..Review::default()
+        };
+        cards.review = Review {
+            progress: Progress::Asked,
+            talk: vec![said(
+                Speaker::Agent,
+                "間隔は 24px と 32px のどちらにしますか",
+            )],
+            ..Review::default()
+        };
+        feedback.annotations.push(Annotation {
+            id: 3,
+            comment: "見出しを大きくしてください".into(),
+            mark: Mark::Region(CssRect {
+                x: 80.0,
+                y: 140.0,
+                width: 620.0,
+                height: 44.0,
+            }),
+            ..feedback.annotations[1].clone()
+        });
+        feedback.annotations[2].review = Review::default();
+        feedback
     }
 
     fn prompt() -> PromptDraft {
@@ -1755,7 +1874,7 @@ mod canned {
 
     pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
         let frozen = match demo {
-            Demo::Preview | Demo::Debug => None,
+            Demo::Preview | Demo::Debug | Demo::Review => None,
             Demo::Feedback => Some(FROZEN),
             Demo::Missing | Demo::Crashed | Demo::Failed => return None,
         };
@@ -1770,7 +1889,15 @@ mod canned {
         Some((meta, picture()))
     }
 
+    pub(super) fn still(side: Side) -> Vec<u8> {
+        drawn(side == Side::After)
+    }
+
     fn picture() -> Vec<u8> {
+        drawn(false)
+    }
+
+    fn drawn(is_after_the_change: bool) -> Vec<u8> {
         const WHITE: [u8; 3] = [255, 255, 255];
         let area = |x: f64, y: f64, width: f64, height: f64| CssRect {
             x,
@@ -1785,7 +1912,13 @@ mod canned {
             (area(80.0, 212.0, 520.0, 18.0), [148, 163, 184]),
             (area(80.0, 246.0, 460.0, 18.0), [148, 163, 184]),
             (area(760.0, 120.0, 440.0, 360.0), [191, 219, 254]),
-            (BUTTON, [37, 99, 235]),
+            (
+                BUTTON,
+                match is_after_the_change {
+                    true => [22, 163, 74],
+                    false => [37, 99, 235],
+                },
+            ),
             (area(120.0, 440.0, 160.0, 16.0), WHITE),
         ];
         for column in 0..4 {
@@ -1822,6 +1955,7 @@ mod canned {
 
 #[cfg(test)]
 mod tests {
+    use super::panel::Side;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -1944,6 +2078,7 @@ mod tests {
         let mut view = SessionView {
             now: None,
             load_since: None,
+            agent_waits: Some(false),
             revision,
             identity: "/repo".into(),
             phase: Phase::Ready,
@@ -2323,6 +2458,7 @@ mod tests {
             css_width: 1280.0,
             css_height: 800.0,
             path: "/shots/7.png".into(),
+            scroll: None,
         }
     }
 
@@ -2692,6 +2828,7 @@ mod tests {
                     height: 1.0,
                 }),
                 comment: "広げる".into(),
+                review: Default::default(),
             }],
         };
         window.answer(
@@ -3005,6 +3142,7 @@ mod tests {
                 height: 2.0,
             }),
             comment: "広げる".into(),
+            review: Default::default(),
         }
     }
 
@@ -4528,6 +4666,7 @@ mod tests {
                     height: 1.0,
                 }),
                 comment: String::new(),
+                review: Default::default(),
             })))
         };
         let mut window = Window::open();
@@ -6083,12 +6222,69 @@ mod tests {
     }
 
     #[test]
+    fn a_still_is_chosen_for_the_selected_annotation_and_ends_with_it() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.prepare(NARROW, &mut text);
+        screen.pane = Pane::Side;
+        screen.perform(Action::Show(Some(Side::Before)));
+        assert_eq!(screen.state.still, Some((1, Side::Before)));
+        assert_eq!(screen.pane, Pane::Page);
+        screen.synced = false;
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(screen.state.still, Some((1, Side::Before)));
+
+        screen.perform(Action::Select(Some(2)));
+        screen.sync(&mut text);
+        assert_eq!(screen.state.still, None);
+        screen.perform(Action::Show(Some(Side::After)));
+        screen.sync(&mut text);
+        assert_eq!(screen.state.still, None, "no picture was reported for it");
+        screen.perform(Action::Show(Some(Side::Before)));
+        screen.state.mode = Mode::Annotate;
+        screen.sync(&mut text);
+        assert_eq!(screen.state.still, None);
+    }
+
+    #[test]
+    fn what_the_agent_answers_is_told_once_and_counted_on_the_tab() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.sync(&mut text);
+        assert_eq!(screen.feedback_title, "フィードバック（2）");
+        let before = screen.state.feedback.clone();
+        screen.tell_what_the_agent_said(&before);
+        assert_eq!(screen.notice, "");
+
+        let asked = &mut screen.state.feedback.annotations[1].review;
+        asked.changed += 5;
+        screen.tell_what_the_agent_said(&before);
+        assert_eq!(
+            screen.notice,
+            "エージェントから、注釈 1-2 の質問が届きました"
+        );
+        screen.state.feedback.annotations[0].review.changed += 6;
+        screen.tell_what_the_agent_said(&before);
+        assert_eq!(
+            screen.notice,
+            "エージェントから 2 件の注釈に返事が届きました"
+        );
+
+        for annotation in &mut screen.state.feedback.annotations {
+            annotation.review.progress = Progress::Accepted;
+        }
+        screen.sync(&mut text);
+        assert_eq!(screen.feedback_title, "フィードバック");
+    }
+
+    #[test]
     fn every_demo_shows_its_own_state_without_a_link() {
         let mut text = TextStore::new(Default::default());
         for (demo, words) in [
             (Demo::Preview, "サンプルストア"),
             (Demo::Debug, "サンプルストア"),
             (Demo::Feedback, "注釈モード"),
+            (Demo::Review, "サンプルストア"),
             (Demo::Missing, "ブラウザが見つかりません"),
             (Demo::Crashed, "ブラウザが終了しました（シグナル 9）"),
             (Demo::Failed, "読み込めませんでした"),
@@ -6108,7 +6304,10 @@ mod tests {
     #[test]
     fn a_demo_that_shows_a_page_has_its_picture() {
         for demo in Demo::ALL {
-            let shows_a_page = matches!(demo, Demo::Preview | Demo::Debug | Demo::Feedback);
+            let shows_a_page = matches!(
+                demo,
+                Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review
+            );
             let frame = canned::frame(demo);
             assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");
             let Some((meta, bytes)) = frame else {

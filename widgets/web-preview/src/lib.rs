@@ -17,6 +17,7 @@ pub mod paths;
 pub mod policy;
 pub mod recordings;
 pub mod redact;
+pub mod review;
 pub mod service;
 pub mod session;
 #[cfg(test)]

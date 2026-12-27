@@ -20,6 +20,7 @@ use web_preview::model::{
 };
 use web_preview::outbox::Outbox;
 use web_preview::paths;
+use web_preview::review::{After, Progress, Said, Speaker};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
@@ -86,6 +87,7 @@ fn view(load: Load) -> SessionView {
         tab: 0,
         turn: 0,
         tabs: Vec::new(),
+        agent_waits: None,
     }
 }
 
@@ -116,12 +118,14 @@ fn feedback() -> Feedback {
             css_width: 1280.0,
             css_height: 800.0,
             path: "/shots/5.png".into(),
+            scroll: None,
         }],
         annotations: vec![Annotation {
             id: 7,
             frame: 5,
             mark: Mark::Element(Box::new(element())),
             comment: "余白を広げる".into(),
+            review: Default::default(),
         }],
     }
 }
@@ -1048,6 +1052,96 @@ fn edited(revision: u64) -> Feedback {
     edited.revision = revision;
     edited.annotations[0].comment = format!("版 {revision}");
     edited
+}
+
+fn feedback_in(progress: Progress) -> Feedback {
+    let mut feedback = feedback();
+    feedback.annotations[0].review.progress = progress;
+    feedback
+}
+
+#[test]
+fn feedback_wait_answers_once_the_person_hands_an_annotation_over() {
+    let mut looks = 0;
+    let preview = Place::new().preview(move |request| {
+        Some(Ok(match request {
+            Request::FeedbackAwait => {
+                looks += 1;
+                Reply::Feedback(match looks {
+                    1 => Feedback::default(),
+                    2 => feedback_in(Progress::Written),
+                    _ => feedback_in(Progress::Handed),
+                })
+            }
+            Request::FeedbackPrompt => Reply::Prompt(PromptDraft {
+                revision: 1,
+                text: "本文".into(),
+                screenshots: Vec::new(),
+                shortened: false,
+            }),
+            _ => Reply::Feedback(feedback_in(Progress::Handed)),
+        }))
+    });
+    let (result, page) = preview.succeeds(&["feedback", "wait"]);
+    assert_eq!(result["why"], "handed");
+    assert_eq!(result["annotations"][0]["state"], "handed");
+    assert_eq!(page["prompt"], "本文");
+    let asked = &preview.page.0.lock().unwrap().requests;
+    let looks = asked.iter().filter(|r| **r == Request::FeedbackAwait);
+    assert_eq!(looks.count(), 3);
+}
+
+#[test]
+fn feedback_wait_that_brings_nothing_is_a_timeout_and_can_be_repeated() {
+    let preview = Preview::replying(Reply::Feedback(feedback_in(Progress::Reported)));
+    let line = ["feedback", "wait", "--timeout-secs", "1"].as_slice();
+    let error = failed(line, preview.place.run(line), 1);
+    assert_eq!(error["code"], "timeout");
+}
+
+#[test]
+fn a_report_names_its_tab_and_gives_back_the_annotation_with_its_picture() {
+    let mut reported = feedback_in(Progress::Reported);
+    let mut annotation = reported.annotations.remove(0);
+    annotation.review.talk = vec![Said {
+        by: Speaker::Agent,
+        text: "広げました".into(),
+    }];
+    annotation.review.after = Some(After {
+        frame: reported.frames.remove(0),
+        errors: 2,
+        failed_requests: 1,
+    });
+    let preview = Preview::replying(Reply::Annotation(Box::new(annotation)));
+    let line = ["feedback", "done", "8", "広げました", "--tab", "2"].as_slice();
+    let (result, page) = preview.succeeds(line);
+    let told = &result["annotation"];
+    assert_eq!(told["state"], "reported");
+    assert_eq!(told["talk"], json!([{"by": "agent", "text": "広げました"}]));
+    assert_eq!(told["after"]["errors"], 2);
+    assert_eq!(told["after"]["failed_requests"], 1);
+    assert!(told["after"]["picture"]["path"].is_string());
+    assert!(told["after"]["picture"]["url"].is_null());
+    assert!(page["frames"][0]["url"].is_string());
+    let report = Request::FeedbackReport {
+        id: 8,
+        text: "広げました".into(),
+        picture: true,
+    };
+    assert_eq!(preview.last_request(), report.in_tab(2));
+}
+
+#[test]
+fn a_review_that_an_older_service_does_not_know_says_so() {
+    let preview = Place::new().preview(|_| {
+        let refused = "要求の形式が正しくありません: unknown variant `feedback_await`";
+        Some(Err(Error::new(ErrorCode::InvalidRequest, refused)))
+    });
+    for line in [&["feedback", "wait"][..], &["feedback", "start", "8"]] {
+        let error = failed(line, preview.place.run(line), 1);
+        assert_eq!(error["code"], "unavailable");
+        assert!(error["message"].as_str().unwrap().contains("古い版"));
+    }
 }
 
 fn feedback_edited_by_the_first(edits: u64) -> Preview {

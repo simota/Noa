@@ -1201,9 +1201,12 @@ fn ignored(root: &Path) -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    /// Without Git's automatic maintenance: a commit starts it in the
+    /// background, where it prunes the worktree entries a test made by hand.
     fn git_in(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .arg("-C")
             .arg(dir)
             .args(args)

@@ -982,6 +982,10 @@ fn no_annotation(id: u64) -> Error {
 impl Worker {
     fn run(mut self, queue: Receiver<Message>) {
         loop {
+            // Taken before listening: an answer that came in time is heard
+            // before anything is called late, however long this thread stood
+            // still in between.
+            let now = Instant::now();
             self.hear_the_browser(&queue);
             let started = Instant::now();
             while started.elapsed() < MESSAGES_TAKE_AT_MOST
@@ -989,7 +993,7 @@ impl Worker {
             {
                 self.on_message(message);
             }
-            self.tick(Instant::now());
+            self.tick(now);
             self.compose_what_waited_for_marks();
             self.state.publish();
             if self.has_ended() {

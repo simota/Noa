@@ -348,6 +348,14 @@ pub struct SessionView {
     pub feedback_revision: u64,
     pub live: u64,
     pub target: u64,
+    pub file_chooser: Option<FileChooser>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooser {
+    pub id: u64,
+    pub multiple: bool,
+    pub is_for_the_window: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

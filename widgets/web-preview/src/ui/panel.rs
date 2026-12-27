@@ -67,7 +67,7 @@ impl Action {
         match self {
             Action::FrameTaken(_) => false,
             Action::Request(request) => match request.inside() {
-                Request::Inspect { .. } => false,
+                Request::Inspect { .. } | Request::DismissChooser { .. } => false,
                 Request::Input { event, .. } => !matches!(
                     event,
                     InputEvent::Move { .. } | InputEvent::Wheel { .. } | InputEvent::Release { .. }

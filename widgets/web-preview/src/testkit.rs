@@ -109,6 +109,7 @@ pub fn session_view() -> SessionView {
         feedback_revision: 0,
         live: 1,
         target: 1,
+        file_chooser: None,
     }
 }
 

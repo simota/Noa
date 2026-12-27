@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview uploads files: a page's file input opens the macOS file dialog,
+  files can be dropped on the page, and `web-preview-control upload` gives files
+  to a file input or to the file chooser a click has opened.
+
 ## [0.9.48] - 2026-12-27
 
 Noa previews web pages next to your agents, and the agent skills finish runs

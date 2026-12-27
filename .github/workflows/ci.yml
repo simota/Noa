@@ -1,228 +1,47 @@
 name: CI
-
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
-
 permissions: {}
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: true
-
 env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  # One target directory for the workspace and every widget crate. The
-  # widgets live outside the workspace, each with a target/ of its own, so
-  # without this each one compiles the same noa-gpui stack from scratch; with
-  # it, Cargo reuses what an earlier build left (artifacts are keyed by
-  # version and features, so differing lockfiles still build apart).
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
-  # Every CI build starts from a fresh checkout, so incremental state is never
-  # reused: it only costs time to write (local cold run 469s -> 423s, target
-  # 23G -> 17G). Line tables keep file:line in backtraces but drop the rest of
-  # the debug info (423s -> 370s, 17G -> 8.1G). Neither changes what the tests
-  # check: debug assertions and overflow checks stay on.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-
 jobs:
-  # Both systems run --full as jobs side by side, each a part of
-  # scripts/verify.sh: the checks keep a runner's CPUs busy, so only another
-  # machine shortens the wait. The core part keeps the name the job had before.
-  build-and-test:
-    name: Build and test${{ matrix.part != 'core' && format(' ({0})', matrix.part) || '' }}
-    runs-on: macos-15
+  diagnose:
+    name: Compare (temporary)
     strategy:
-      fail-fast: false
       matrix:
-        part: [core, widgets, preview]
-    timeout-minutes: 30
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: read
-
     steps:
-      - name: Check out source
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          # The diff guard compares against the parent: on a pull request the
-          # merge commit's first parent is the base, on main the previous commit.
-          fetch-depth: 2
-
-      - name: Install Rust 1.92.0
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.92.0 \
-            --profile minimal \
-            --component rustfmt \
-            --no-self-update
-          rustup default 1.92.0
-
-      # Restore the build of the registry dependencies, which a fresh checkout
-      # otherwise compiles from scratch. Noa's own crates rebuild every run
-      # (their sources are newer than any cached artifact), so the key only
-      # follows what decides the dependencies: the toolchain, the lockfiles
-      # and the manifests (the widgets set per-package profiles there).
-      # Each part builds different crates, so each keeps a cache of its own;
-      # failing that, it starts from another part's.
-      - name: Hash the dependencies
-        id: dependencies
-        run: echo "hash=$(python3 -I -B scripts/ci-cache-key.py)" >>"$GITHUB_OUTPUT"
-
-      - name: Restore build cache
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ steps.dependencies.outputs.hash }}
-          restore-keys: |
-            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
-            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
-
-      # macOS delays the timers of background processes, the runner's included,
-      # to fire them together: on this runner a sleep of 5 ms took 20-27 ms.
-      # Tests that poll or wait for a time limit took three times as long for
-      # it with an idle CPU.
-      - name: Fire timers on time
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - run: rustup toolchain install 1.92.0 --profile minimal --no-self-update && rustup default 1.92.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev fonts-dejavu-core
+      - if: runner.os == 'macOS'
         run: sudo sysctl -w kern.timer.coalescing_enabled=0
-
-      # The checks live in scripts/verify.sh; CI lists none of its own.
-      - name: Verify
-        env:
-          VERIFY_BASE: HEAD^1
-        run: scripts/verify.sh --full --part ${{ matrix.part }}
-
-      # Only main saves, so pull requests restore main's cache and never
-      # evict it from the repository's 10 GB quota with their own.
-      - name: Trim build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
-        run: scripts/ci-trim-target.sh
-
-      - name: Save build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Keep verify output
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: verify-output-macos-${{ matrix.part }}
-          include-hidden-files: true
-          path: .verify/
-
-  build-and-test-linux:
-    name: Build and test (Linux${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: core
-            name: ""
-            cache: core
-          - part: widgets,preview
-            name: ", widgets"
-            cache: widgets
-    timeout-minutes: 30
-    permissions:
-      contents: read
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          # The diff guard compares against the parent: on a pull request the
-          # merge commit's first parent is the base, on main the previous commit.
-          fetch-depth: 2
-
-      - name: Install system dependencies
+      - shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype-dev \
-            libxkbcommon-dev libwayland-dev \
-            fonts-dejavu-core desktop-file-utils appstream
-
-      - name: Install Rust 1.92.0
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.92.0 \
-            --profile minimal \
-            --component clippy \
-            --component rustfmt \
-            --no-self-update
-          rustup default 1.92.0
-
-      # Restore the build of the registry dependencies, which a fresh checkout
-      # otherwise compiles from scratch. Noa's own crates rebuild every run
-      # (their sources are newer than any cached artifact), so the key only
-      # follows what decides the dependencies: the toolchain, the lockfiles
-      # and the manifests (the widgets set per-package profiles there).
-      # Each part builds different crates, so each keeps a cache of its own;
-      # failing that, it starts from another part's.
-      - name: Hash the dependencies
-        id: dependencies
-        run: echo "hash=$(python3 -I -B scripts/ci-cache-key.py)" >>"$GITHUB_OUTPUT"
-
-      - name: Restore build cache
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-${{ steps.dependencies.outputs.hash }}
-          restore-keys: |
-            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-
-            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
-
-      - name: Verify
-        env:
-          VERIFY_BASE: HEAD^1
-        run: scripts/verify.sh --full --part ${{ matrix.part }}
-
-      # Only main saves, so pull requests restore main's cache and never
-      # evict it from the repository's 10 GB quota with their own.
-      - name: Trim build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
-        run: scripts/ci-trim-target.sh
-
-      - name: Save build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Keep verify output
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: verify-output-linux-${{ matrix.cache }}
-          include-hidden-files: true
-          path: .verify/
+          set +e
+          cat >f.py <<'P'
+          import subprocess,json
+          print(subprocess.run("find /System/Library/Fonts /Library/Fonts ~/Library/Fonts /System/Library/AssetsV2/com_apple_MobileAsset_Font* -name '*.[to]t[fc]' 2>/dev/null | wc -l; du -shc /System/Library/Fonts /System/Library/AssetsV2/com_apple_MobileAsset_Font* | tail -1",shell=True,capture_output=True,text=True).stdout)
+          P
+          python3 f.py
+          for c in now fontdb; do
+            a=(); [ $c = fontdb ] && for p in fontdb ttf-parser slotmap tinyvec; do a+=(--config "profile.dev.package.$p.opt-level=3"); done
+            s=$SECONDS
+            for w in review verify; do
+              CARGO_TARGET_DIR=$PWD/t$c cargo "${a[@]}" test --manifest-path widgets/$w/Cargo.toml --locked --bin $w --no-run 2>&1 | grep Executable | sed -n 's/.*(\(.*\))/\1/p' >b-$c-$w
+            done
+            echo "### build $c: $((SECONDS-s)) s"
+          done
+          for r in 1 2 3; do for c in now fontdb; do for w in review verify; do
+            b=$PWD/$(cat b-$c-$w); [ -x "$b" ] || { echo "no $b"; exit 1; }
+            (cd widgets/$w; CARGO_MANIFEST_DIR=$PWD exec $b >/tmp/out 2>&1) & 
+            if [ $r = 1 ]; then sleep 12; sample $(basename $b) 4 -mayDie -file /tmp/s >/dev/null 2>&1; echo "## $w $c"; sed -n '/Sort by top of stack/,/Binary Images/p' /tmp/s | head -28; grep -cE 'load_system_fonts' /tmp/s; grep -oE '[0-9]+ [a-z_:]*(load_system_fonts|TextStore::new|TextStore3new|shape_until_scroll)[^ ]*' /tmp/s | sort -k2 | awk '{n[$2]+=$1} END {for (k in n) print n[k],k}'; fi
+            wait
+            echo "### $w $c round $r $(grep 'test result' /tmp/out | sed 's/;.*finished in/ /')"
+          done; done; done

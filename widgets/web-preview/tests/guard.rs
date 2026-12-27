@@ -110,6 +110,8 @@ fn child_of(parent: u32) -> Option<i32> {
     String::from_utf8(found.stdout).unwrap().trim().parse().ok()
 }
 
+const INHERITED_BY_THE_GUARD: i32 = 200;
+
 struct Guarded {
     directory: TempDir,
     profile: PathBuf,
@@ -138,6 +140,7 @@ impl Guarded {
         let browser_input = above_low_numbers(browser_input);
         let browser_output = above_low_numbers(browser_output);
         let ends = [browser_input.as_raw_fd(), browser_output.as_raw_fd()];
+        let unrelated = fs::File::open("/dev/null").unwrap();
         let mut command = Command::new(CONTROL);
         command
             .arg("guard")
@@ -147,9 +150,13 @@ impl Guarded {
             .env("NOA_SECRET", "secret")
             .stdin(guard_lifetime)
             .stdout(guard_reports);
-        // SAFETY: fcntl is async-signal-safe and the pipes stay open until the spawn returns.
+        // SAFETY: fcntl and dup2 are async-signal-safe, and the pipes and the file stay open
+        // until the spawn returns.
         unsafe {
             command.pre_exec(move || {
+                if libc::dup2(unrelated.as_raw_fd(), INHERITED_BY_THE_GUARD) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
                 for end in ends {
                     if libc::fcntl(end, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());

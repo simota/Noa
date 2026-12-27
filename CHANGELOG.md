@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web Preview uploads files: a page's file input opens the macOS file dialog,
   files can be dropped on the page, and `web-preview-control upload` gives files
   to a file input or to the file chooser a click has opened.
+- `web-preview-control record` takes a video of the page. `note` puts numbered
+  explanations and boxes on it, `--annotated` gives a video or a screenshot both
+  plain and with them, and `compare` puts two of them side by side as before and
+  after.
 
 ### Fixed
 

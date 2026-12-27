@@ -1455,6 +1455,7 @@ mod canned {
             live: 1,
             target: 1,
             file_chooser: None,
+            recording: None,
         }
     }
 
@@ -1814,6 +1815,7 @@ mod tests {
             live: 1,
             target: 1,
             file_chooser: None,
+            recording: None,
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))

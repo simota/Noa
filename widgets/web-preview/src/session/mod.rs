@@ -7,6 +7,7 @@ use crate::outbox::Outbox;
 use crate::wire::{Reply, Request};
 
 pub mod devtools;
+mod film;
 pub mod host;
 pub mod inspect;
 mod page;

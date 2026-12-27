@@ -10,16 +10,14 @@ use serde_json::{Value, json};
 use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
-    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, OpenInput, Point,
+    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput, Point,
     SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
 };
 use super::{Answer, Origin};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
-use crate::model::{
-    ElementInfo, FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport,
-};
+use crate::model::{FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
@@ -106,6 +104,10 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Network { .. }
         | Request::Inspect { .. }
         | Request::Screenshot { full_page: false }
+        | Request::Notes
+        | Request::PageWidth
+        | Request::NotesClear
+        | Request::RecordStop { .. }
         | Request::Unfreeze
         | Request::DismissChooser { .. }
         | Request::FeedbackList
@@ -124,6 +126,8 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Upload { .. }
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
+        | Request::NoteAdd { .. }
+        | Request::RecordStart
         | Request::Freeze => false,
         Request::At { request, .. } => is_answered_while_frozen(request),
     }
@@ -228,6 +232,11 @@ enum Then {
         taker: Option<Taker>,
     },
     Taken(Taker),
+    BoxSeen {
+        look: u64,
+        node: i64,
+    },
+    Width,
     CaptureAll,
     Captured {
         full_page: bool,
@@ -298,6 +307,7 @@ struct Freezing {
 pub(super) enum Purpose {
     Description,
     Annotation { frame: u64, comment: String },
+    Note { text: String, selector: String },
 }
 
 struct Giving {
@@ -360,7 +370,7 @@ struct Look {
 
 struct Looking {
     job: u64,
-    inquiry: Inquiry<ElementInfo>,
+    inquiry: Inquiry<Looked>,
     purpose: Purpose,
 }
 
@@ -657,8 +667,10 @@ pub(super) struct Page {
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
     cast: Cast,
+    cast_bounds: (u32, u32),
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
+    clicked: Vec<Point>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -815,8 +827,10 @@ impl Page {
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
                 cast: Cast::Off,
+                cast_bounds: (0, 0),
                 newest_cast: 0,
                 awaited_picture: None,
+                clicked: Vec::new(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -967,6 +981,10 @@ impl Page {
             Request::Inspect { target } => {
                 return self.look(state, target, Purpose::Description, answer);
             }
+            Request::PageWidth if state.frozen.is_some() => {
+                let width = state.frozen.as_ref().map(|frame| frame.css_width);
+                return reply(answer, Ok(plain(Reply::Value(json!(width)))));
+            }
             Request::DismissChooser { id } => {
                 self.close_file_chooser_numbered(state, id);
                 return reply(answer, Ok(plain(Reply::Done)));
@@ -1007,6 +1025,11 @@ impl Page {
             }
             Request::History { step } => self.walk(state, place, step, answer),
             Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
+            Request::PageWidth => {
+                let job = self.begin(place, Some(answer), false, WhenLate::Timeout);
+                self.send("Page.getLayoutMetrics", json!({}), Some(job), Then::Width);
+                job
+            }
             Request::Freeze => return self.freeze(place, state, answer),
             other => {
                 return reply(
@@ -1239,6 +1262,9 @@ impl Page {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
         });
+        if let (true, InputEvent::Press { x, y, .. }) = (is_sent, event) {
+            self.clicked.push((*x, *y));
+        }
         if let Some(act) = act_that_may_open_a_file_chooser(event) {
             self.has_acted(job, act);
         }
@@ -1247,7 +1273,7 @@ impl Page {
 
     fn begin_the_next_live_stretch(&mut self, state: &mut State) {
         state.begin_the_next_live_stretch();
-        self.cast(false, state.viewport);
+        self.cast(false, self.cast_bounds);
         self.follow_watchers(state);
     }
 
@@ -1335,7 +1361,10 @@ impl Page {
                     Some(shown) => (Some(shown.scrolled), shown.sessions.clone()),
                     None => (None, self.running_frames()),
                 };
-                let inquiry = inspect::inquire(target, scrolled, sessions);
+                let inquiry = match purpose {
+                    Purpose::Note { .. } => inspect::inquire_with_the_scroll(target, sessions),
+                    _ => inspect::inquire(target, scrolled, sessions),
+                };
                 self.go_on_looking(
                     state,
                     Looking {
@@ -1357,7 +1386,7 @@ impl Page {
         answer: Option<Result<Value>>,
     ) {
         let job = looking.job;
-        let element = match looking.inquiry.go_on(answer) {
+        let looked = match looking.inquiry.go_on(answer) {
             Turn::Asks(Command {
                 session,
                 method,
@@ -1371,16 +1400,15 @@ impl Page {
                 };
                 return self.send_to(Some(&session), method, params, step);
             }
-            Turn::Ends(element) => element,
+            Turn::Ends(looked) => looked,
         };
-        let done = element
-            .map(Box::new)
-            .and_then(|element| match looking.purpose {
-                Purpose::Description => Ok(Reply::Element(element)),
-                Purpose::Annotation { frame, comment } => {
-                    state.annotate(frame, Mark::Element(element), comment)
-                }
-            });
+        let done = looked.and_then(|Looked { element, place }| match looking.purpose {
+            Purpose::Description => Ok(Reply::Element(Box::new(element))),
+            Purpose::Annotation { frame, comment } => {
+                state.annotate(frame, Mark::Element(Box::new(element)), comment)
+            }
+            Purpose::Note { text, selector } => state.add_note(text, Some(selector), place),
+        });
         self.finish(job, done.map(plain));
     }
 
@@ -1569,7 +1597,7 @@ impl Page {
         self.unanswered_resizes.remove(&job);
         if answer.is_ok() && job > self.newest_taken_resize.0 {
             self.newest_taken_resize = (job, viewport);
-            state.viewport = viewport;
+            state.show_at(viewport);
         }
         self.follow_watchers(state);
         let Err(error) = answer else {
@@ -1715,6 +1743,10 @@ impl Page {
             self.go_on_searching(searching, Some(answer));
             self.start_waiting(state);
         }
+    }
+
+    pub(super) fn take_clicks(&mut self) -> Vec<Point> {
+        std::mem::take(&mut self.clicked)
     }
 
     fn click_at(&mut self, job: u64, (x, y): Point, button: Button, count: u32) {
@@ -2471,7 +2503,7 @@ impl Page {
             return;
         };
         state.begin_the_next_live_stretch();
-        self.cast(false, state.viewport);
+        self.cast(false, self.cast_bounds);
         self.let_go(state);
         self.settle(freezing.job);
         reply(freezing.answer, Err(error));
@@ -2490,7 +2522,7 @@ impl Page {
         let shows_the_document = !self.arriving.contains_key(&self.main_frame);
         let is_being_frozen = self.freezing.as_ref().is_some_and(|f| f.has_begun);
         let is_live = state.frozen.is_none() && !is_being_frozen;
-        is_live && !state.watchers.is_empty() && shows_the_document
+        is_live && state.is_watched() && shows_the_document
     }
 
     pub(super) fn follow_watchers(&mut self, state: &State) {
@@ -2499,18 +2531,30 @@ impl Page {
             self.awaited_picture = None;
         }
         let is_wanted = is_watched_live && self.unanswered_resizes.is_empty();
-        self.cast(is_wanted, state.viewport);
+        let most = if state.is_filmed() {
+            MAX_IMAGE_SIDE
+        } else {
+            MAX_FRAME_SIDE
+        };
+        let Viewport { width, height, .. } = state.viewport;
+        let bounds = (width.min(most), height.min(most));
+        if self.cast.is_on() && bounds != self.cast_bounds {
+            self.stop_the_cast();
+        } else {
+            self.cast(is_wanted, bounds);
+        }
     }
 
-    fn cast(&mut self, wanted: bool, viewport: Viewport) {
+    fn cast(&mut self, wanted: bool, bounds: (u32, u32)) {
         if wanted && self.cast == Cast::Off {
             self.cast = Cast::Starting;
+            self.cast_bounds = bounds;
             self.newest_cast = self.number();
             let params = json!({
                 "format": "jpeg",
                 "quality": JPEG_QUALITY,
-                "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
-                "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
+                "maxWidth": bounds.0,
+                "maxHeight": bounds.1,
             });
             let started = Then::CastStarted(self.newest_cast);
             self.send("Page.startScreencast", params, None, started);
@@ -2579,7 +2623,22 @@ impl Page {
         state.no_picture = (now >= awaited.due).then(|| awaited.reason());
     }
 
+    fn look_at_the_boxes(&mut self, state: &mut State, now: Instant) {
+        let number = self.last_number + 1;
+        let nodes = state.begin_a_look_at_the_boxes(number, now, now + self.limits.answer);
+        if nodes.is_empty() {
+            return;
+        }
+        self.last_number = number;
+        for node in nodes {
+            let then = Then::BoxSeen { look: number, node };
+            let params = json!({"backendNodeId": node});
+            self.send("DOM.getBoxModel", params, None, then);
+        }
+    }
+
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
+        self.look_at_the_boxes(state, now);
         for (step, error) in std::mem::take(&mut self.unsent) {
             self.on_step(state, step, Err(error));
         }
@@ -2684,6 +2743,10 @@ impl Page {
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::CastStarted(cast), _) => self.on_cast_started(state, cast, answer),
             (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
+            (Then::BoxSeen { look, node }, _) => {
+                let rect = answer.ok().and_then(|model| inspect::border_in(&model));
+                state.see_the_box(look, node, rect);
+            }
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
                     self.on_not_stopped(state, begun, child, error);
@@ -2793,6 +2856,10 @@ impl Page {
                 }
             }
             Then::Submit => self.press_enter(job),
+            Then::Width => {
+                let width = Screen::in_metrics(answer).width;
+                self.finish(job, Ok(plain(Reply::Value(json!(width)))));
+            }
             Then::CaptureAll => {
                 let size = &answer["cssContentSize"];
                 let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
@@ -2834,6 +2901,7 @@ impl Page {
             | Then::Search
             | Then::Resized(_)
             | Then::CastStarted(_)
+            | Then::BoxSeen { .. }
             | Then::CastStopped => {}
         }
     }
@@ -3044,6 +3112,7 @@ impl Page {
                 if from_page && self.cast.is_on() {
                     self.on_running_cast(state);
                     show_frame(state, params);
+                    self.look_at_the_boxes(state, Instant::now());
                 }
                 return None;
             }
@@ -3207,6 +3276,7 @@ impl Page {
     }
 
     fn on_commit(&mut self, state: &mut State, params: &Value) {
+        state.begin_another_document();
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.arriving.clear();
         self.leaving = None;
@@ -3556,6 +3626,8 @@ fn show_frame(state: &mut State, params: &Value) {
         && let Ok(bytes) = STANDARD.decode(text_of(params, "data"))
         && bytes.len() <= MAX_BLOB
     {
+        let scrolled = |name: &str| metadata[name].as_f64().unwrap_or(0.0);
+        state.scroll = (scrolled("scrollOffsetX"), scrolled("scrollOffsetY"));
         state.show_frame(
             ImageFormat::Jpeg,
             width / scale,
@@ -8382,6 +8454,32 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let reason = error.message;
         assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
         assert_eq!(bench.state.view().target, target);
+    }
+
+    #[test]
+    fn a_document_that_comes_out_of_turn_takes_the_boxes_away_too() {
+        let mut bench = Bench::new();
+        let place = crate::model::CssRect {
+            x: 1.0,
+            y: 1.0,
+            width: 5.0,
+            height: 5.0,
+        };
+        let selector = Some("#save".to_owned());
+        let placed = Some(inspect::Place {
+            rect: place,
+            scroll: (0.0, 0.0),
+            node: None,
+        });
+        bench.state.add_note("A".into(), selector, placed).unwrap();
+        let (_older, _newer) = (bench.open(FIRST), bench.open(SECOND));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(FIRST);
+        bench.settle();
+        let Reply::Notes(notes) = bench.state.listed_notes() else {
+            panic!("no notes");
+        };
+        assert_eq!((&notes[0].selector, &notes[0].rect), (&None, &None));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::model::{CssRect, ElementInfo, STYLE_PROPERTIES, Target};
 use crate::redact;
 
 const TIME_FOR_ONE_LOOK: Duration = Duration::from_millis(1_900);
+const LOOKS_AT_A_MOVING_PAGE: usize = 5;
 const WORLD: &str = "noa-web-preview";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_STYLE_CHARS: usize = 512;
@@ -516,6 +517,11 @@ pub(super) struct Taken {
 }
 
 impl Look {
+    async fn scroll(&self) -> Result<Scrolled> {
+        let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+        Ok(Scrolled::in_metrics(&metrics))
+    }
+
     fn exchange(&self) -> MutexGuard<'_, Exchange> {
         self.exchange.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1021,12 +1027,64 @@ pub(super) fn place_to_click(node: i64) -> Inquiry<Option<Point>> {
     Inquiry::new(|look| async move { look.place_to_click(node).await })
 }
 
+pub(super) struct Looked {
+    pub element: ElementInfo,
+    pub place: Option<Place>,
+}
+
+pub(super) struct Place {
+    pub rect: CssRect,
+    pub scroll: (f64, f64),
+    pub node: Option<i64>,
+}
+
+pub(super) fn border_in(model: &Value) -> Option<CssRect> {
+    corners(&model["model"]["border"]).map(bounds)
+}
+
+pub(super) fn inquire_with_the_scroll(
+    target: Target,
+    sessions: SessionsOfFrames,
+) -> Inquiry<Looked> {
+    Inquiry::new(|look| async move {
+        let mut before = look.scroll().await?;
+        for _ in 0..LOOKS_AT_A_MOVING_PAGE {
+            let (element, node) =
+                describe_element(look.clone(), target.clone(), None, sessions.clone()).await?;
+            let after = look.scroll().await?;
+            if after == before {
+                let described = look
+                    .call("DOM.describeNode", json!({"nodeId": node}))
+                    .await?;
+                let place = Some(Place {
+                    rect: element.rect,
+                    scroll: (after.x, after.y),
+                    node: described["node"]["backendNodeId"].as_i64(),
+                });
+                return Ok(Looked { element, place });
+            }
+            before = after;
+        }
+        let (element, _) = describe_element(look, target, None, sessions).await?;
+        Ok(Looked {
+            element,
+            place: None,
+        })
+    })
+}
+
 pub(super) fn inquire(
     target: Target,
     scrolled: Option<Scrolled>,
     sessions: SessionsOfFrames,
-) -> Inquiry<ElementInfo> {
-    Inquiry::new(|look| describe_element(look, target, scrolled, sessions))
+) -> Inquiry<Looked> {
+    Inquiry::new(|look| async move {
+        let (element, _) = describe_element(look, target, scrolled, sessions).await?;
+        Ok(Looked {
+            element,
+            place: None,
+        })
+    })
 }
 
 pub(super) struct Landing {
@@ -1131,7 +1189,9 @@ pub(super) fn hold_and_take_a_picture(held: Held, children: Vec<String>) -> Inqu
 }
 
 pub fn inspect(cdp: &mut dyn Cdp, session: &str, target: &Target) -> Result<ElementInfo> {
-    inquire(target.clone(), None, SessionsOfFrames::new()).end_at_once(cdp, session)
+    inquire(target.clone(), None, SessionsOfFrames::new())
+        .end_at_once(cdp, session)
+        .map(|looked| looked.element)
 }
 
 async fn describe_element(
@@ -1139,7 +1199,24 @@ async fn describe_element(
     target: Target,
     scrolled: Option<Scrolled>,
     sessions: SessionsOfFrames,
-) -> Result<ElementInfo> {
+) -> Result<(ElementInfo, i64)> {
+    let described =
+        describe_what_is_there(look.clone(), target.clone(), scrolled, sessions.clone()).await;
+    match (described, &target) {
+        (Err(error), Target::Selector(_)) if error.code == ErrorCode::Unavailable => {
+            look.find(&target, scrolled).await?;
+            describe_what_is_there(look, target, scrolled, sessions).await
+        }
+        (described, _) => described,
+    }
+}
+
+async fn describe_what_is_there(
+    look: Look,
+    target: Target,
+    scrolled: Option<Scrolled>,
+    sessions: SessionsOfFrames,
+) -> Result<(ElementInfo, i64)> {
     let mut spot = Spot::on_page(look, &target, scrolled).await?;
     if let Target::Point { x, y } = target {
         let mut point = (x, y);
@@ -1164,14 +1241,15 @@ async fn describe_element(
     let html = look
         .call("DOM.getOuterHTML", json!({"nodeId": found.node}))
         .await?;
-    Ok(ElementInfo {
+    let element = ElementInfo {
         selector: short(&selector, MAX_TEXT_CHARS),
         tag: short(text_of(&described, "tag"), MAX_TAG_CHARS),
         text: short(text_of(&described, "text"), MAX_TEXT_CHARS),
         html: short(&redact::html(text_of(&html, "outerHTML")), MAX_HTML_CHARS),
         rect,
         styles,
-    })
+    };
+    Ok((element, found.node))
 }
 
 #[cfg(test)]
@@ -1366,6 +1444,7 @@ pub(super) mod tests {
         let sessions = sessions.map(|&(frame, session)| (frame.to_owned(), session.to_owned()));
         inquire(Target::Point { x, y }, None, sessions.collect())
             .end_at_once(&mut cdp.clone(), "page")
+            .map(|looked| looked.element)
     }
 
     fn hits(cdp: &FakeCdp) -> Vec<(String, Value)> {
@@ -1518,12 +1597,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_element_that_goes_while_it_is_described_is_not_found() {
+        for method in [
+            "DOM.resolveNode",
+            "DOM.getOuterHTML",
+            "CSS.getComputedStyleForNode",
+        ] {
+            let cdp = FakeCdp::new();
+            show_a_button(&cdp);
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_gone = gone.clone();
+            cdp.answer_with(method, move |_| {
+                is_gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Could not find node with given id",
+                ))
+            });
+            cdp.answer_with("DOM.querySelector", move |_| {
+                let is_gone = gone.load(std::sync::atomic::Ordering::Relaxed);
+                Ok(json!({"nodeId": if is_gone { 0 } else { 7 }}))
+            });
+            let target = Target::Selector("#save".into());
+            let error = look_at(&cdp, target).unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound, "{method}: {error}");
+        }
+    }
+
+    #[test]
     fn a_selector_that_names_a_frame_describes_the_frame() {
         let cdp = FakeCdp::new();
         show_a_frame_of_another_process(&cdp);
         let sessions = [("frame-1".to_owned(), "inner".to_owned())];
         let element = inquire(Target::Selector("#f".into()), None, sessions.into())
             .end_at_once(&mut cdp.clone(), "page")
+            .map(|looked| looked.element)
             .unwrap();
         assert_eq!(element.selector, "#f");
     }

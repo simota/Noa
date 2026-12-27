@@ -161,7 +161,10 @@ move each other's) and add to the task:
   (`<path of its SKILL.md>`)", with the address path, the viewports and what
   must be seen;
 - "start the dev server on a free port, and stop it and close the session at the end";
-- "put the screenshot paths, console errors and failed requests in the report".
+- "capture the page before your first edit and after the last, with the same steps
+  and viewport, join the two with `compare`, and do not commit the files";
+- "put the paths of the comparison, videos and screenshots, console errors and
+  failed requests in the report".
 
 Look yourself before you merge: serve the worker's worktree and run
 `"$wp" open URL --repo <worktree>`, then `screenshot`, `console --level warning`
@@ -287,8 +290,8 @@ for an unattended run, where such workers belong in worktrees.
   nothing else but its `web-preview.sh find-bin` lookup, `printf` text piped
   into it, `jq` on its output or a redirect into the worktree. It must act on
   the worker's own worktree (`--repo` absent or naming it) and be `status`,
-  `screenshot`, `console`, `network`, `inspect`, `click`, `type`, `evaluate`,
-  `feedback list`, `close`, or `open` of a `localhost`, `127.0.0.1` or `[::1]` address or a `file:` URL in that worktree.
+  `screenshot`, `record`, `note`, `compare`, `console`, `network`, `inspect`,
+  `click`, `type`, `evaluate`, `feedback list`, `close`, or `open` of a `localhost`, `127.0.0.1` or `[::1]` address or a `file:` URL in that worktree.
   `--out` must stay in the worktree, `evaluate` must only read, and `type` must
   carry no credential. Refuse `open` of any other address and
   `serve --browser`, which runs the program it names.

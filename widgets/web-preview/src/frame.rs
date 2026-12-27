@@ -7,7 +7,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::error::{Error, ErrorCode, Result};
-use crate::limits::MAX_IMAGE_SIDE;
+use crate::limits::{MAX_ANNOTATED_SIDE, MAX_IMAGE_SIDE};
 use crate::model::{FrameMeta, ImageFormat};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,14 +24,14 @@ fn unreadable(reason: impl std::fmt::Display) -> Error {
     )
 }
 
-fn check_size(width: u32, height: u32) -> Result<()> {
+fn check_size(width: u32, height: u32, most: u32) -> Result<()> {
     if width == 0 || height == 0 {
         return Err(unreadable(format!("大きさが {width}x{height} です")));
     }
-    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+    if width > most || height > most {
         return Err(Error::new(
             ErrorCode::TooLarge,
-            format!("画像が大きすぎます: {width}x{height}（一辺 {MAX_IMAGE_SIDE} まで）"),
+            format!("画像が大きすぎます: {width}x{height}（一辺 {most} まで）"),
         ));
     }
     Ok(())
@@ -40,8 +40,17 @@ fn check_size(width: u32, height: u32) -> Result<()> {
 pub fn decode(format: ImageFormat, bytes: &[u8]) -> Result<Rgba> {
     match format {
         ImageFormat::Jpeg => decode_jpeg(bytes),
-        ImageFormat::Png => decode_png(bytes),
+        ImageFormat::Png => decode_png(bytes, MAX_IMAGE_SIDE),
     }
+}
+
+pub fn jpeg_size(bytes: &[u8]) -> Result<(u16, u16)> {
+    let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(bytes));
+    decoder.decode_headers().map_err(unreadable)?;
+    decoder
+        .info()
+        .map(|info| (info.width, info.height))
+        .ok_or_else(|| unreadable("JPEG の見出しがありません"))
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Rgba> {
@@ -55,7 +64,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Rgba> {
         .dimensions()
         .and_then(|(width, height)| Some((width.try_into().ok()?, height.try_into().ok()?)))
         .ok_or_else(|| unreadable("JPEG の見出しがありません"))?;
-    check_size(width, height)?;
+    check_size(width, height, MAX_IMAGE_SIDE)?;
     let pixels = decoder.decode().map_err(unreadable)?;
     Ok(Rgba {
         width,
@@ -64,12 +73,22 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Rgba> {
     })
 }
 
-fn decode_png(bytes: &[u8]) -> Result<Rgba> {
+pub fn decode_annotated_png(bytes: &[u8]) -> Result<Rgba> {
+    decode_png(bytes, MAX_ANNOTATED_SIDE)
+}
+
+pub fn png_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let header = decoder.read_header_info().map_err(unreadable)?;
+    Ok((header.width, header.height))
+}
+
+fn decode_png(bytes: &[u8], most: u32) -> Result<Rgba> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let header = decoder.read_header_info().map_err(unreadable)?;
     let (width, height) = (header.width, header.height);
-    check_size(width, height)?;
+    check_size(width, height, most)?;
     let mut reader = decoder.read_info().map_err(unreadable)?;
     let size = reader
         .output_buffer_size()

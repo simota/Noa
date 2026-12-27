@@ -57,6 +57,10 @@ impl Viewport {
         })
     }
 
+    pub fn is_filled_by(self, (width, height): (u16, u16)) -> bool {
+        (self.width, self.height) == (width.into(), height.into())
+    }
+
     pub fn parse(text: &str) -> Result<Viewport> {
         match text {
             "mobile" => return Ok(Viewport::MOBILE),
@@ -349,6 +353,71 @@ pub struct SessionView {
     pub live: u64,
     pub target: u64,
     pub file_chooser: Option<FileChooser>,
+    #[serde(default)]
+    pub recording: Option<RecordingState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingState {
+    Running,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingEnd {
+    Stopped,
+    Resized,
+    TimeLimit,
+    SizeLimit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Still {
+    pub path: PathBuf,
+    pub at_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub text: String,
+    pub selector: Option<String>,
+    pub wants_a_box: bool,
+    pub rect: Option<CssRect>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scene {
+    pub at_ms: u32,
+    pub css_width: f64,
+    pub notes: Vec<Note>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Click {
+    pub at_ms: u32,
+    pub css_width: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recording {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u32,
+    pub frames: usize,
+    pub ended: RecordingEnd,
+    pub stills: Vec<Still>,
+    pub story: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Story {
+    pub scenes: Vec<Scene>,
+    pub clicks: Vec<Click>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

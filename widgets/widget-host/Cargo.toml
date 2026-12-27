@@ -25,6 +25,11 @@ image-webp = "0.2"
 [dev-dependencies]
 tempfile = "3"
 
+# The tests lay out and shape text through cosmic-text, and unoptimized this
+# dominates them. Only the crates of that path are optimized, and they are built
+# once per lockfile: a cold build takes a few seconds longer, while the tasks
+# widget's UI tests go from 65s to 34s on CI's Linux runner. Debug assertions
+# and overflow checks stay on.
 [profile.dev.package.font-types]
 opt-level = 3
 [profile.dev.package.read-fonts]
@@ -33,9 +38,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.harfrust]
 opt-level = 3
-
-# Shaping and laying out text takes most of the time of the UI tests, and these
-# are built once per lockfile. Debug assertions stay on.
 [profile.dev.package.noa-gpui-core]
 opt-level = 3
 [profile.dev.package.noa-gpui-layout]

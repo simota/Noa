@@ -717,6 +717,7 @@ fn wheel(screen: &mut AgentUsage, text: &mut TextStore, at: WidgetId, dx: f32, d
         Event::Wheel {
             pos,
             delta: noa_gpui_scene::Point::new(dx, dy),
+            glide: false,
         },
         text,
     );

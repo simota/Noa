@@ -479,7 +479,7 @@ pub(super) fn wheel(
     accum: &mut f32,
     event: &Event,
 ) -> bool {
-    let Event::Wheel { pos, delta } = event else {
+    let Event::Wheel { pos, delta, .. } = event else {
         return false;
     };
     let Some(parts) = list else {

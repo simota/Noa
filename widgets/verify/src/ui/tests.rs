@@ -1134,7 +1134,7 @@ fn the_header_band_names_the_screen_and_what_it_verifies() {
     assert!(band.contains(&"総合判定: 不合格".to_owned()), "{band:?}");
 }
 
-/// `is_default` has no accessor in noa-gpui 0.4.0; its `Debug` output is
+/// `is_default` has no accessor in noa-gpui 0.5.1; its `Debug` output is
 /// where it shows.
 fn filled(button: &Button) -> bool {
     format!("{button:?}").contains("is_default: true")

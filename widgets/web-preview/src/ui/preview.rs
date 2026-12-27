@@ -811,7 +811,7 @@ impl Widget for PageArea {
                 let told = pointer.left();
                 tell(cx, &mut pointer, told);
             }
-            Event::Wheel { pos, delta } => {
+            Event::Wheel { pos, delta, .. } => {
                 let turn = WheelTurn {
                     pos: *pos,
                     delta: *delta,
@@ -1527,7 +1527,7 @@ impl Preview {
     fn pointer_over_the_area(&self, tree: &UiTree) -> Option<Point> {
         let asked_at = &tree.get::<PageArea>(self.area)?.cursor_asked_at;
         asked_at.set(None);
-        // noa-gpui-core 0.4.0 tells where a still pointer is to `Widget::cursor` alone.
+        // noa-gpui-core 0.5.1 tells where a still pointer is to `Widget::cursor` alone.
         tree.cursor();
         let local = asked_at.take()?;
         let origin = tree.window_origin(self.area)?;
@@ -1543,7 +1543,7 @@ impl Preview {
             return;
         }
         if let Some(pos) = self.pointer_over_the_area(tree) {
-            // noa-gpui-core 0.4.0 hovers nothing once the hovered widget was hidden, and
+            // noa-gpui-core 0.5.1 hovers nothing once the hovered widget was hidden, and
             // then tells no widget that the pointer left the window.
             tree.dispatch(Event::PointerMove { pos }, text);
         }
@@ -2923,7 +2923,11 @@ mod tests {
 
         fn wheel(&mut self, pos: Point) -> Vec<Action> {
             let delta = Point::new(0.0, 10.0);
-            self.send(Event::Wheel { pos, delta })
+            self.send(Event::Wheel {
+                pos,
+                delta,
+                glide: false,
+            })
         }
 
         fn click_counts(&mut self, pos: Point) -> Vec<u32> {
@@ -3375,6 +3379,7 @@ mod tests {
         let wheel = Event::Wheel {
             pos: outside,
             delta: Point::new(0.0, 10.0),
+            glide: false,
         };
         assert_eq!(bench.send(wheel), []);
         assert_eq!(bench.wait(0.02), []);
@@ -3544,7 +3549,14 @@ mod tests {
         }
         for delta in [Point::new(1.0, 10.0), Point::new(2.0, 20.0)] {
             let pos = bench.at(50.0, 60.0);
-            assert_eq!(bench.send(Event::Wheel { pos, delta }), []);
+            assert_eq!(
+                bench.send(Event::Wheel {
+                    pos,
+                    delta,
+                    glide: false
+                }),
+                []
+            );
         }
         let events = inputs(&bench.wait(0.02));
         let [
@@ -3613,7 +3625,14 @@ mod tests {
         ] {
             for (pos, down) in turns {
                 let (pos, delta) = (*pos, Point::new(0.0, *down));
-                assert_eq!(bench.send(Event::Wheel { pos, delta }), []);
+                assert_eq!(
+                    bench.send(Event::Wheel {
+                        pos,
+                        delta,
+                        glide: false
+                    }),
+                    []
+                );
             }
             let events = inputs(&bench.wait(0.02));
             let [InputEvent::Wheel { x, y, dx, dy, .. }] = events[..] else {
@@ -3789,6 +3808,7 @@ mod tests {
         let wheel = Event::Wheel {
             pos: bench.at(50.0, 60.0),
             delta: Point::new(0.0, 10.0),
+            glide: false,
         };
         bench.send(wheel);
         assert_eq!(bench.wait(0.02), []);
@@ -3855,6 +3875,7 @@ mod tests {
             let wheel = Event::Wheel {
                 pos,
                 delta: Point::new(0.0, 10.0),
+                glide: false,
             };
             bench.press(pos);
             bench.move_to(bench.at(300.0, 200.0));
@@ -4020,7 +4041,11 @@ mod tests {
             let pos = bench.at(150.0, 60.0);
             bench.move_to(pos);
             let delta = Point::new(0.0, 10.0);
-            bench.send(Event::Wheel { pos, delta });
+            bench.send(Event::Wheel {
+                pos,
+                delta,
+                glide: false,
+            });
             let next = FrameMeta {
                 css_width,
                 css_height,
@@ -4451,6 +4476,7 @@ mod tests {
         let wheel = Event::Wheel {
             pos: bench.at(50.0, 60.0),
             delta: Point::new(0.0, 10.0),
+            glide: false,
         };
         for mode in [Mode::Annotate, Mode::Browse] {
             bench.state.mode = mode;
@@ -6155,7 +6181,11 @@ mod tests {
                 let mut actions = bench.click(pos);
                 actions.extend(bench.write("a"));
                 let delta = Point::new(0.0, 10.0);
-                bench.send(Event::Wheel { pos, delta });
+                bench.send(Event::Wheel {
+                    pos,
+                    delta,
+                    glide: false,
+                });
                 actions.extend(bench.wait(0.02));
                 inputs(&actions).len()
             };
@@ -6792,7 +6822,11 @@ mod tests {
 
             fn turn_the_wheel(&mut self, pos: Point) {
                 let delta = Point::new(0.0, 10.0);
-                self.send(Event::Wheel { pos, delta });
+                self.send(Event::Wheel {
+                    pos,
+                    delta,
+                    glide: false,
+                });
             }
 
             fn press_command(&mut self, key: char) {
@@ -9602,7 +9636,11 @@ mod tests {
                         "a turn",
                         |window| {
                             let (pos, delta) = (point(window), Point::new(0.0, 10.0));
-                            window.take_without_a_frame(&Event::Wheel { pos, delta });
+                            window.take_without_a_frame(&Event::Wheel {
+                                pos,
+                                delta,
+                                glide: false,
+                            });
                         },
                         nothing,
                     ),
@@ -11275,7 +11313,11 @@ mod tests {
                 let turn: Act = |window| {
                     let delta = Point::new(0.0, 10.0);
                     let pos = window.at(150.0, 60.0);
-                    window.take_without_a_frame(&Event::Wheel { pos, delta });
+                    window.take_without_a_frame(&Event::Wheel {
+                        pos,
+                        delta,
+                        glide: false,
+                    });
                 };
                 let move_over_the_page: Act = |window| {
                     let pos = window.at(170.0, 60.0);
@@ -12156,6 +12198,64 @@ mod tests {
                     assert_eq!(quiet, drawn, "{label}");
                     assert_eq!(quiet[..3], late, "{label}");
                 }
+            }
+
+            fn after_a_third_click_near_the_end_of_the_width(
+                is_heard: bool,
+                goes_on: impl FnOnce(&mut Window, Point),
+            ) -> Vec<Request> {
+                let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                window.show(None);
+                write_over(&mut window, (WIDTH.0, "700"));
+                window.wait(1.0);
+                let edge = right_edge_of(&window, WIDTH.0);
+                let pos = Point::new(edge.x - 30.0, edge.y);
+                for _ in 0..2 {
+                    window.click(pos);
+                    window.wait(0.1);
+                }
+                if is_heard {
+                    let title = news(&window, |session| session.title.push('題'));
+                    window.receive_without_a_frame(vec![title]);
+                    assert!(window.screen.tree.needs_update(window.size));
+                }
+                let button = PRIMARY;
+                window.sent_while(|window| {
+                    window.take_without_a_frame(&Event::PointerDown { pos, button });
+                    goes_on(window, pos);
+                })
+            }
+
+            #[test]
+            fn a_length_typed_after_a_third_click_is_the_same_whatever_was_heard_before_it() {
+                let [quiet, heard] = [false, true].map(|is_heard| {
+                    after_a_third_click_near_the_end_of_the_width(is_heard, |window, pos| {
+                        let (pos, button) = (Point::new(pos.x + 1.0, pos.y), PRIMARY);
+                        window.take_without_a_frame(&Event::PointerMove { pos });
+                        window.take_without_a_frame(&Event::PointerUp { pos, button });
+                        window.draw();
+                        window.take_without_a_frame(&Event::Text("99".into()));
+                        window.take_without_a_frame(&key(Key::Enter));
+                    })
+                });
+                assert!(matches!(quiet[..], [Request::Resize { .. }]), "{quiet:?}");
+                assert_eq!(heard, quiet);
+            }
+
+            #[test]
+            fn a_drag_over_the_page_after_a_third_click_elsewhere_reaches_the_page_whole() {
+                let [quiet, heard] = [false, true].map(|is_heard| {
+                    after_a_third_click_near_the_end_of_the_width(is_heard, |window, pos| {
+                        let (from, to) = (window.at(150.0, 60.0), window.at(170.0, 70.0));
+                        let button = PRIMARY;
+                        window.take_without_a_frame(&Event::PointerUp { pos, button });
+                        window.take_without_a_frame(&Event::PointerDown { pos: from, button });
+                        window.take_without_a_frame(&Event::PointerMove { pos: to });
+                        window.take_without_a_frame(&Event::PointerUp { pos: to, button });
+                    })
+                });
+                assert!(quiet.len() >= 3, "{quiet:?}");
+                assert_eq!(heard, quiet);
             }
 
             #[test]
@@ -15244,6 +15344,7 @@ mod tests {
                     Step::Wheel(spot) => window.send(Event::Wheel {
                         pos: spot.on(page),
                         delta: Point::new(0.0, TURN),
+                        glide: false,
                     }),
                     Step::KeyWithoutAMessage(focus) => {
                         self.focus(focus);

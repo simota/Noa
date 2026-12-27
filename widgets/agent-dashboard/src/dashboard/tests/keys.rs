@@ -124,6 +124,7 @@ fn a_wheel_page_change_reaches_the_next_frame() {
         Event::Wheel {
             pos: over_list,
             delta,
+            glide: false,
         },
         &mut text,
     );

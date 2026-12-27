@@ -36,18 +36,3 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.harfrust]
 opt-level = 1
-
-# Layout, text and scene building take most of the time of the UI tests, and
-# these are built once per lockfile. Debug assertions stay on.
-[profile.dev.package.noa-gpui-core]
-opt-level = 1
-[profile.dev.package.noa-gpui-layout]
-opt-level = 1
-[profile.dev.package.noa-gpui-scene]
-opt-level = 1
-[profile.dev.package.noa-gpui-text]
-opt-level = 1
-[profile.dev.package.cosmic-text]
-opt-level = 1
-[profile.dev.package.taffy]
-opt-level = 1

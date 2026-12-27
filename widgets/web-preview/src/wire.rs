@@ -154,6 +154,7 @@ pub enum Request {
     Screenshot {
         full_page: bool,
     },
+    PageWidth,
     Notes,
     NoteAdd {
         text: String,

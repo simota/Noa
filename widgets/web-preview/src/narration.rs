@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 
 use crate::error::{Error, ErrorCode, Result};
@@ -81,25 +82,30 @@ pub fn drawn_at(story: &Story, at_ms: u32) -> (Option<usize>, Vec<usize>) {
 
 pub struct Narration<'a> {
     story: &'a Story,
-    strips: Vec<Option<Rgba>>,
+    strips: Vec<Option<Arc<Rgba>>>,
     strip_height: u32,
 }
 
 impl<'a> Narration<'a> {
     pub fn new(story: &'a Story, width: u32) -> Result<Narration<'a>> {
-        let scenes: &[Scene] = &story.scenes;
-        let mut strips: Vec<Option<Rgba>> = Vec::new();
-        for (number, scene) in scenes.iter().enumerate() {
+        let mut drawn: HashMap<Vec<String>, Arc<Rgba>> = HashMap::new();
+        let mut strip_of = |scene: &Scene| {
             let texts = lines(&scene.notes);
-            let same = scenes[..number]
-                .iter()
-                .position(|earlier| lines(&earlier.notes) == texts);
-            strips.push(match same {
-                Some(earlier) => strips[earlier].clone(),
-                None if texts.is_empty() => None,
-                None => Some(caption::strip(&texts, width, 1.0)?),
-            });
-        }
+            if texts.is_empty() {
+                return Ok(None);
+            }
+            if let Some(strip) = drawn.get(&texts) {
+                return Ok(Some(strip.clone()));
+            }
+            let strip = Arc::new(caption::strip(&texts, width, 1.0)?);
+            drawn.insert(texts, strip.clone());
+            Ok(Some(strip))
+        };
+        let strips = story
+            .scenes
+            .iter()
+            .map(&mut strip_of)
+            .collect::<Result<Vec<_>>>()?;
         let highest = strips.iter().flatten().map(|strip| strip.height).max();
         Ok(Narration {
             story,
@@ -120,7 +126,7 @@ impl<'a> Narration<'a> {
         for click in clicks.into_iter().map(|number| self.story.clicks[number]) {
             annotate::draw_click(&mut image, click.css_width, (click.x, click.y));
         }
-        let strip = number.and_then(|number| self.strips[number].as_ref());
+        let strip = number.and_then(|number| self.strips[number].as_deref());
         put_below(&mut image, strip, self.strip_height);
         Ok(image)
     }
@@ -430,5 +436,34 @@ mod tests {
         let narration = Narration::new(&story, 100).unwrap();
         let annotated = files.path().join("annotated.mov");
         assert!(narration.write_movie(&wrong, &annotated).is_err());
+    }
+
+    #[test]
+    fn scenes_with_the_same_texts_share_one_strip() {
+        let note = |rect| Note {
+            text: "保存を押す".into(),
+            selector: Some("#save".into()),
+            rect,
+        };
+        let boxed = CssRect {
+            x: 1.0,
+            y: 1.0,
+            width: 5.0,
+            height: 5.0,
+        };
+        let story = Story {
+            scenes: (0..40)
+                .map(|number| Scene {
+                    at_ms: number,
+                    css_width: 200.0,
+                    notes: vec![note((number % 2 == 0).then_some(boxed))],
+                })
+                .collect(),
+            clicks: Vec::new(),
+        };
+        let narration = Narration::new(&story, 200).unwrap();
+        let strips = narration.strips.iter().flatten();
+        let places: BTreeSet<_> = strips.map(|strip| strip.pixels.as_ptr()).collect();
+        assert_eq!(places.len(), 1);
     }
 }

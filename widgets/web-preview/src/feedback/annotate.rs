@@ -129,6 +129,10 @@ pub fn draw_click(image: &mut Rgba, css_width: f64, (x, y): (f64, f64)) {
     }
 }
 
+pub fn shows(image: &Rgba, css_width: f64, rect: CssRect) -> bool {
+    on_image(image, f64::from(image.width) / css_width, rect).is_some()
+}
+
 fn on_image(image: &Rgba, scale: f64, rect: CssRect) -> Option<Area> {
     let pixel = |css: f64, most: u32| (css * scale).round().clamp(0.0, f64::from(most)) as u32;
     let area = Area {

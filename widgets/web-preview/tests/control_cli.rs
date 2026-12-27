@@ -1042,7 +1042,20 @@ mod drawing {
         assert_eq!(failed(line, place.run(line), 1)["code"], "storage");
     }
 
-    fn shows_a_noted_page(
+    fn noted(selector: Option<&str>) -> Vec<Note> {
+        vec![Note {
+            text: "追加".into(),
+            selector: selector.map(str::to_owned),
+            rect: None,
+        }]
+    }
+
+    fn shows_a_noted_page(inspected: impl FnMut() -> Result<Reply> + Send + 'static) -> Preview {
+        shows_a_page_with(|| noted(Some("#add")), inspected)
+    }
+
+    fn shows_a_page_with(
+        mut notes: impl FnMut() -> Vec<Note> + Send + 'static,
         mut inspected: impl FnMut() -> Result<Reply> + Send + 'static,
     ) -> Preview {
         let place = Place::new();
@@ -1050,18 +1063,13 @@ mod drawing {
         std::fs::write(&shot, frame::encode_png(&flat(200, 200)).unwrap()).unwrap();
         place.preview(move |request| {
             Some(match request {
-                Request::Notes => Ok(Reply::Notes(vec![Note {
-                    text: "追加".into(),
-                    selector: Some("#add".into()),
-                    rect: None,
-                }])),
+                Request::Notes => Ok(Reply::Notes(notes())),
                 Request::Screenshot { .. } => Ok(Reply::Shot(Shot {
                     path: shot.clone(),
                     width: 200,
                     height: 200,
                 })),
-                Request::Status => Ok(Reply::Session(Box::new(view(Load::Loaded)))),
-                Request::Evaluate { .. } => Ok(Reply::Value(json!(100.0))),
+                Request::PageWidth => Ok(Reply::Value(json!(100.0))),
                 Request::Inspect { .. } => inspected(),
                 other => panic!("{other:?}"),
             })
@@ -1097,5 +1105,162 @@ mod drawing {
             element.rect.x += 20.0;
             Ok(Reply::Element(Box::new(element.clone())))
         })));
+    }
+
+    fn at(x: f64, y: f64) -> Result<Reply> {
+        let mut element = element();
+        (element.rect.x, element.rect.y) = (x, y);
+        Ok(Reply::Element(Box::new(element)))
+    }
+
+    fn without_a_box(preview: &Preview) -> Value {
+        let line = ["screenshot", "--annotated"].as_slice();
+        preview.succeeds(line).0["notes_without_box"].clone()
+    }
+
+    #[test]
+    fn a_note_is_without_a_box_when_it_wanted_one_and_none_is_drawn() {
+        let below = shows_a_noted_page(|| at(10.0, 5_000.0));
+        assert_eq!(without_a_box(&below), json!([1]));
+        let shown = shows_a_noted_page(|| at(10.0, 10.0));
+        assert_eq!(without_a_box(&shown), json!([]));
+        let text_only = shows_a_page_with(|| noted(None), || panic!("nothing to look for"));
+        assert_eq!(without_a_box(&text_only), json!([]));
+    }
+
+    #[test]
+    fn a_page_that_opens_meanwhile_gets_no_box_of_the_one_before() {
+        let mut selectors = [Some("#add"), None].into_iter();
+        let preview =
+            shows_a_page_with(move || noted(selectors.next().flatten()), || at(10.0, 10.0));
+        assert_eq!(without_a_box(&preview), json!([1]));
+    }
+
+    const WITHOUT_THE_CONVERTER: &str =
+        r#"(version 1)(allow default)(deny process-exec (literal "/usr/bin/avconvert"))"#;
+
+    fn run_without_the_converter(place: &Place, line: &[&str]) -> Output {
+        Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", WITHOUT_THE_CONVERTER, CONTROL])
+            .args(line)
+            .current_dir(&place.repo)
+            .envs(place.variables())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn write_movie(path: &Path, size: (u16, u16)) {
+        let mut movie = Movie::create(path, size).unwrap();
+        let picture = flat(size.0.into(), size.1.into());
+        movie.add(0, &jpeg::encode(&picture)).unwrap();
+        movie.finish(500).unwrap();
+    }
+
+    #[test]
+    fn an_error_names_no_file_that_is_gone() {
+        let place = Place::new();
+        write_movie(&place.repo.join("a.mov"), (320, 200));
+        let line = ["compare", "a.mov", "a.mov", "--out", "both.mp4"].as_slice();
+        let error = failed(line, run_without_the_converter(&place, line), 1);
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains("both.mov"), "{message}");
+    }
+
+    #[test]
+    fn a_video_that_was_made_smaller_is_reported_as_it_is() {
+        let place = Place::new();
+        write_movie(&place.repo.join("a.mov"), (2_600, 400));
+        let line = ["compare", "a.mov", "a.mov", "--out", "both.mp4"].as_slice();
+        let (result, _) = succeeded(line, place.run(line));
+        let bytes = std::fs::read(place.repo.join("both.mp4")).unwrap();
+        let track = bytes.windows(4).position(|kind| kind == b"tkhd").unwrap() + 4;
+        let side = |at: usize| u16::from_be_bytes(bytes[track + at..][..2].try_into().unwrap());
+        assert_eq!(result["width"], json!(side(76)));
+        assert_eq!(result["height"], json!(side(80)));
+    }
+
+    #[test]
+    fn a_damaged_movie_is_refused_without_its_size_in_memory() {
+        const LARGE: u64 = 2 << 30;
+        const MOST_MEMORY: u64 = 300 << 20;
+
+        let place = Place::new();
+        let path = place.repo.join("a.mov");
+        write_movie(&path, (320, 200));
+        let movie = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        movie.set_len(LARGE).unwrap();
+        let line = ["compare", "a.mov", "a.mov", "--out", "both.mov"].as_slice();
+        let output = Command::new("/usr/bin/time")
+            .args(["-l", CONTROL])
+            .args(line)
+            .current_dir(&place.repo)
+            .envs(place.variables())
+            .output()
+            .unwrap();
+        let told = String::from_utf8(output.stderr).unwrap();
+        let most = told
+            .lines()
+            .find_map(|line| line.trim().strip_suffix("maximum resident set size"))
+            .and_then(|bytes| bytes.trim().parse::<u64>().ok())
+            .unwrap();
+        assert!(most < MOST_MEMORY, "{most} bytes");
+        assert!(!output.status.success());
+    }
+
+    fn stops_a_recording(told: &[u8]) -> Preview {
+        let place = Place::new();
+        let mov = place.repo.join("recording.mov");
+        write_movie(&mov, (320, 200));
+        let story = place.repo.join("annotations.json");
+        std::fs::write(&story, told).unwrap();
+        let recording = Recording {
+            path: mov,
+            width: 320,
+            height: 200,
+            duration_ms: 500,
+            frames: 1,
+            ended: RecordingEnd::Stopped,
+            stills: Vec::new(),
+            story,
+        };
+        place.preview(move |_| Some(Ok(Reply::Recording(recording.clone()))))
+    }
+
+    #[test]
+    fn a_stop_that_fails_leaves_no_file_behind() {
+        let preview = stops_a_recording(b"not a story");
+        let line = ["record", "stop", "--annotated", "--out", "a.mov"].as_slice();
+        failed(line, preview.place.run(line), 1);
+        assert!(!preview.place.repo.join("a.mov").exists());
+    }
+
+    #[test]
+    fn an_old_recording_goes_once_the_new_one_is_handed_over_and_not_before() {
+        const KEPT: usize = web_preview::limits::MAX_RECORDINGS;
+
+        let preview = stops_a_recording(br#"{"scenes":[],"clicks":[]}"#);
+        let identity = paths::identity_of(&preview.place.repo).unwrap();
+        let state = preview.place.directory.path().join("state");
+        let recordings = state.join(paths::key_of(&identity)).join("recordings");
+        for directory in [&state, recordings.parent().unwrap(), &recordings] {
+            paths::private_dir(directory).unwrap();
+        }
+        let earlier: Vec<PathBuf> = (0..=KEPT)
+            .map(|number| recordings.join(format!("{number:020}")))
+            .collect();
+        for directory in &earlier {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("recording.mov"), b"whole").unwrap();
+        }
+        let unfinished = recordings.join(format!("{:020}", KEPT + 1));
+        std::fs::create_dir(&unfinished).unwrap();
+        let line = ["record", "stop", "--annotated"].as_slice();
+        failed(line, run_without_the_converter(&preview.place, line), 1);
+        assert!(earlier.iter().all(|directory| directory.is_dir()));
+        preview.succeeds(line);
+        assert!(!earlier[0].exists());
+        assert!(earlier[1..].iter().all(|directory| directory.is_dir()));
+        assert!(unfinished.is_dir());
     }
 }

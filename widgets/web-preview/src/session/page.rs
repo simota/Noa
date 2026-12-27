@@ -105,6 +105,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Inspect { .. }
         | Request::Screenshot { full_page: false }
         | Request::Notes
+        | Request::PageWidth
         | Request::NotesClear
         | Request::RecordStop { .. }
         | Request::Unfreeze
@@ -231,6 +232,7 @@ enum Then {
         taker: Option<Taker>,
     },
     Taken(Taker),
+    Width,
     CaptureAll,
     Captured {
         full_page: bool,
@@ -661,6 +663,7 @@ pub(super) struct Page {
     withheld: Vec<Withheld>,
     arriving: HashMap<String, Arriving>,
     cast: Cast,
+    cast_bounds: (u32, u32),
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
@@ -820,6 +823,7 @@ impl Page {
                 withheld: Vec::new(),
                 arriving: HashMap::new(),
                 cast: Cast::Off,
+                cast_bounds: (0, 0),
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
@@ -973,6 +977,10 @@ impl Page {
             Request::Inspect { target } => {
                 return self.look(state, target, Purpose::Description, answer);
             }
+            Request::PageWidth if state.frozen.is_some() => {
+                let width = state.frozen.as_ref().map(|frame| frame.css_width);
+                return reply(answer, Ok(plain(Reply::Value(json!(width)))));
+            }
             Request::DismissChooser { id } => {
                 self.close_file_chooser_numbered(state, id);
                 return reply(answer, Ok(plain(Reply::Done)));
@@ -1013,6 +1021,11 @@ impl Page {
             }
             Request::History { step } => self.walk(state, place, step, answer),
             Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
+            Request::PageWidth => {
+                let job = self.begin(place, Some(answer), false, WhenLate::Timeout);
+                self.send("Page.getLayoutMetrics", json!({}), Some(job), Then::Width);
+                job
+            }
             Request::Freeze => return self.freeze(place, state, answer),
             other => {
                 return reply(
@@ -1256,7 +1269,7 @@ impl Page {
 
     fn begin_the_next_live_stretch(&mut self, state: &mut State) {
         state.begin_the_next_live_stretch();
-        self.cast(false, state.viewport);
+        self.cast(false, self.cast_bounds);
         self.follow_watchers(state);
     }
 
@@ -1583,7 +1596,7 @@ impl Page {
         self.unanswered_resizes.remove(&job);
         if answer.is_ok() && job > self.newest_taken_resize.0 {
             self.newest_taken_resize = (job, viewport);
-            state.viewport = viewport;
+            state.show_at(viewport);
         }
         self.follow_watchers(state);
         let Err(error) = answer else {
@@ -2489,7 +2502,7 @@ impl Page {
             return;
         };
         state.begin_the_next_live_stretch();
-        self.cast(false, state.viewport);
+        self.cast(false, self.cast_bounds);
         self.let_go(state);
         self.settle(freezing.job);
         reply(freezing.answer, Err(error));
@@ -2517,18 +2530,30 @@ impl Page {
             self.awaited_picture = None;
         }
         let is_wanted = is_watched_live && self.unanswered_resizes.is_empty();
-        self.cast(is_wanted, state.viewport);
+        let most = if state.is_filmed() {
+            MAX_IMAGE_SIDE
+        } else {
+            MAX_FRAME_SIDE
+        };
+        let Viewport { width, height, .. } = state.viewport;
+        let bounds = (width.min(most), height.min(most));
+        if self.cast.is_on() && bounds != self.cast_bounds {
+            self.stop_the_cast();
+        } else {
+            self.cast(is_wanted, bounds);
+        }
     }
 
-    fn cast(&mut self, wanted: bool, viewport: Viewport) {
+    fn cast(&mut self, wanted: bool, bounds: (u32, u32)) {
         if wanted && self.cast == Cast::Off {
             self.cast = Cast::Starting;
+            self.cast_bounds = bounds;
             self.newest_cast = self.number();
             let params = json!({
                 "format": "jpeg",
                 "quality": JPEG_QUALITY,
-                "maxWidth": viewport.width.min(MAX_FRAME_SIDE),
-                "maxHeight": viewport.height.min(MAX_FRAME_SIDE),
+                "maxWidth": bounds.0,
+                "maxHeight": bounds.1,
             });
             let started = Then::CastStarted(self.newest_cast);
             self.send("Page.startScreencast", params, None, started);
@@ -2811,6 +2836,10 @@ impl Page {
                 }
             }
             Then::Submit => self.press_enter(job),
+            Then::Width => {
+                let width = Screen::in_metrics(answer).width;
+                self.finish(job, Ok(plain(Reply::Value(json!(width)))));
+            }
             Then::CaptureAll => {
                 let size = &answer["cssContentSize"];
                 let width = positive(&size["width"]).unwrap_or(state.viewport.width.into());
@@ -3275,7 +3304,7 @@ impl Page {
     }
 
     fn show_commit(&mut self, state: &mut State, params: &Value) {
-        state.take_the_boxes_off_the_notes();
+        state.begin_another_document();
         let frame = &params["frame"];
         let url = committed_url(params);
         let unreachable = text_of(frame, "unreachableUrl");

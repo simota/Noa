@@ -57,9 +57,8 @@ impl Viewport {
         })
     }
 
-    pub fn has_the_shape_of(self, (width, height): (u16, u16)) -> bool {
-        let fitting_height = u32::from(width) * self.height / self.width;
-        fitting_height.abs_diff(height.into()) <= 1
+    pub fn is_filled_by(self, (width, height): (u16, u16)) -> bool {
+        self.width.abs_diff(width.into()) <= 1 && self.height.abs_diff(height.into()) <= 1
     }
 
     pub fn parse(text: &str) -> Result<Viewport> {

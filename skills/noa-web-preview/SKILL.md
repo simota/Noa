@@ -155,7 +155,8 @@ shows. Without `--annotated` there is only the plain one.
   `size_limit`. It shows no pointer and has no sound.
 - A picture: add the notes, then `"$wp" screenshot --annotated --out list.png`
   writes `list.png` and `list-annotated.png`. `result.notes_without_box` numbers the
-  notes that got no box, because the element is gone or was moving: look why.
+  notes that got no box, because the element is gone, off the screen or
+  was moving: scroll to it or look why.
 
 **Before and after.** Take the same steps at the same viewport before you change
 the source and again after it, then join them:

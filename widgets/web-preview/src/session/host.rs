@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::devtools::{Recorder, now_ms, shown_text, shown_url};
-use super::film::{Film, PlacedNote, Shown, already_recording, keep_the_newest, no_recording};
+use super::film::{Film, PlacedNote, Shown, already_recording, no_recording};
 use super::page::{
     Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
     plain, reply,
@@ -31,7 +31,7 @@ use crate::model::{
 };
 use crate::outbox::Outbox;
 use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
-use crate::{frame, paths, policy};
+use crate::{frame, paths, policy, recordings};
 
 const QUEUE: usize = 64;
 const SIGNALS_AT_ONCE: usize = 64;
@@ -325,6 +325,7 @@ pub(super) struct State {
     pub(super) shots: Shots,
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
+    is_picture_outdated: bool,
     last_frame: u64,
     pub(super) live: u64,
     target: u64,
@@ -358,6 +359,7 @@ impl State {
             shots,
             watchers: Vec::new(),
             picture: None,
+            is_picture_outdated: false,
             last_frame: 0,
             live: now_ms,
             target: now_ms,
@@ -416,8 +418,12 @@ impl State {
         view
     }
 
+    pub(super) fn is_filmed(&self) -> bool {
+        self.film.as_ref().is_some_and(Film::wants_pictures)
+    }
+
     pub(super) fn is_watched(&self) -> bool {
-        !self.watchers.is_empty() || self.film.as_ref().is_some_and(Film::wants_pictures)
+        !self.watchers.is_empty() || self.is_filmed()
     }
 
     fn drop_a_picture_nobody_watches(&mut self) {
@@ -430,7 +436,9 @@ impl State {
         let Some((_, bytes)) = &self.picture else {
             return;
         };
-        if frame::jpeg_size(bytes).is_ok_and(|size| self.viewport.has_the_shape_of(size)) {
+        if frame::jpeg_size(bytes).is_ok_and(|size| self.viewport.is_filled_by(size))
+            && !self.is_picture_outdated
+        {
             self.film_the_picture();
         }
     }
@@ -493,7 +501,18 @@ impl State {
         self.film_the_notes();
     }
 
-    pub(super) fn take_the_boxes_off_the_notes(&mut self) {
+    pub(super) fn show_at(&mut self, viewport: Viewport) {
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.is_picture_outdated = true;
+            if let Some(film) = &mut self.film {
+                film.on_resize(viewport, Instant::now());
+            }
+        }
+    }
+
+    pub(super) fn begin_another_document(&mut self) {
+        self.is_picture_outdated = true;
         for PlacedNote { note, .. } in &mut self.notes {
             (note.selector, note.rect) = (None, None);
         }
@@ -564,6 +583,7 @@ impl State {
             outbox.put_frame(meta.clone(), bytes.clone());
         }
         self.picture = Some((meta, bytes));
+        self.is_picture_outdated = false;
         self.film_the_picture();
     }
 
@@ -961,12 +981,6 @@ impl Worker {
         self.tend_the_film(Instant::now());
         let film = self.state.film.take().ok_or_else(no_recording)?;
         let finished = film.finish(stills, annotated, Instant::now());
-        if finished.is_ok()
-            && let Err(left) = keep_the_newest(&self.directory)
-        {
-            let left = format!("古い録画を整理できません: {left}");
-            self.state.recorder.note(Level::Warning, &left);
-        }
         self.stop_filming();
         finished.map(Reply::Recording)
     }
@@ -1487,7 +1501,11 @@ impl Host {
         let (keeper, errands) = mpsc::channel();
         let (prompts, orders) = mpsc::channel();
         let ended = Arc::new(Mutex::new(None));
-        let state = State::new(&config, shots, now_ms);
+        let mut state = State::new(&config, shots, now_ms);
+        if let Err(left) = recordings::remove_what_was_never_finished(&config.state) {
+            let left = format!("未完の録画を削除できません: {left}");
+            state.recorder.note(Level::Warning, &left);
+        }
         let host = queue.clone();
         spawn("web-preview-browser", move || {
             Keeper {
@@ -3726,7 +3744,7 @@ mod tests {
     }
 
     #[test]
-    fn earlier_recordings_go_only_when_a_new_one_is_finished() {
+    fn the_host_leaves_every_finished_recording_to_who_asked_for_the_last() {
         use crate::limits::MAX_RECORDINGS;
 
         let stage = Stage::opened();
@@ -3734,7 +3752,7 @@ mod tests {
             film(&stage);
             recorded(&stage, 0).path
         };
-        let paths: Vec<PathBuf> = (0..MAX_RECORDINGS).map(finished).collect();
+        let paths: Vec<PathBuf> = (0..=MAX_RECORDINGS).map(finished).collect();
         let _started = stage.host.submit(Request::RecordStart, Origin::Cli);
         stage.settle();
         stage
@@ -3744,10 +3762,92 @@ mod tests {
             })
             .unwrap_err();
         assert!(paths.iter().all(|path| path.is_file()));
-        assert!(finished(0).is_file());
-        let kept: Vec<bool> = paths.iter().map(|path| path.is_file()).collect();
-        assert_eq!(kept.iter().filter(|kept| !**kept).count(), 1);
-        assert!(!kept[0]);
+    }
+
+    #[test]
+    fn a_host_that_starts_removes_what_a_killed_one_left_unfinished() {
+        let files = scratch();
+        let recordings = files.path().join("recordings");
+        let [unfinished, finished] = ["1", "2"].map(|name| recordings.join(name));
+        for directory in [&recordings, &unfinished, &finished] {
+            paths::private_dir(directory).unwrap();
+        }
+        std::fs::write(unfinished.join("unfinished.mov"), b"part").unwrap();
+        std::fs::write(finished.join("recording.mov"), b"whole").unwrap();
+        let _stage = Stage::set(Setting {
+            files,
+            ..Default::default()
+        });
+        assert!(!unfinished.exists());
+        assert!(finished.exists());
+    }
+
+    fn shown_in_a_window(picture: Value) -> Stage {
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        picture_arrives(&stage, picture);
+        stage
+    }
+
+    fn begins_only_with(stage: &Stage, picture: Value) {
+        let started = stage.host.submit(Request::RecordStart, Origin::Cli);
+        stage.settle();
+        assert!(started.try_recv().is_err(), "it began with an old picture");
+        picture_arrives(stage, picture);
+        wait_for(&started).unwrap();
+    }
+
+    #[test]
+    fn a_recording_does_not_begin_with_the_picture_of_an_earlier_size() {
+        let stage = shown_in_a_window(picture_of(1280, 800));
+        let viewport = Viewport::custom(1600, 1000).unwrap();
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        begins_only_with(&stage, picture_of(1600, 1000));
+        assert_eq!(recorded(&stage, 0).width, 1600);
+    }
+
+    #[test]
+    fn a_recording_does_not_begin_with_the_picture_of_an_earlier_page() {
+        let stage = shown_in_a_window(picture_of(1280, 800));
+        stage.commit("http://localhost:3000/next");
+        let casts = stage.browser.cdp.calls_of("Page.startScreencast").len();
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.wait_for_calls("Page.startScreencast", casts + 1);
+        begins_only_with(&stage, picture_of(1280, 800));
+    }
+
+    #[test]
+    fn a_resize_ends_a_recording_before_the_next_picture_comes() {
+        let stage = Stage::opened();
+        film(&stage);
+        let viewport = Viewport::MOBILE;
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        let ended = recorded(&stage, 0).ended;
+        assert_eq!(ended, crate::model::RecordingEnd::Resized);
+    }
+
+    #[test]
+    fn a_large_viewport_is_recorded_in_full_also_beside_a_window() {
+        let viewport = Viewport::custom(2600, 200).unwrap();
+        let width_of_the_cast = |stage: &Stage| {
+            let casts = stage.browser.cdp.calls_of("Page.startScreencast");
+            casts.last().unwrap().params["maxWidth"].as_u64().unwrap()
+        };
+        let stage = Stage::opened();
+        stage.host.attach(Outbox::new());
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        stage.settle();
+        assert_eq!(width_of_the_cast(&stage), 2560);
+        picture_arrives(&stage, picture_of(2560, 197));
+        let started = stage.host.submit(Request::RecordStart, Origin::Cli);
+        stage.settle();
+        assert_eq!(width_of_the_cast(&stage), 2600);
+        picture_arrives(&stage, picture_of(2600, 200));
+        wait_for(&started).unwrap();
+        assert_eq!(recorded(&stage, 0).width, 2600);
+        stage.settle();
+        assert_eq!(width_of_the_cast(&stage), 2560);
     }
 
     #[test]
@@ -3760,6 +3860,7 @@ mod tests {
         };
         stage.ask(of(2560, 1440)).unwrap();
         film(&stage);
+        stage.host.attach(Outbox::new());
         let casts = stage.browser.cdp.calls_of("Page.startScreencast").len();
         stage.ask(of(3840, 2160)).unwrap();
         stage.wait_for_calls("Page.startScreencast", casts + 1);

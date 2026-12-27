@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -20,6 +20,8 @@ const INDEX_WITHOUT_ROWS: u64 = 1_024;
 const INDEX_OF_A_SAMPLE: u64 = 20;
 pub const INDEX_OF_REPEATS: u64 =
     MAX_RECORDING.as_millis() as u64 / LONGEST_SAMPLE_MS as u64 * INDEX_OF_A_SAMPLE;
+const MAX_INDEX: u64 = 64 * 1024 * 1024;
+const LONGEST_MOVIE_MS: u32 = MAX_RECORDING.as_millis() as u32 + 1_000;
 const DOTS_PER_INCH: u32 = 72 << 16;
 const NAME_OF_THE_COMPRESSOR: usize = 32;
 const COLOUR_DEPTH: u16 = 24;
@@ -64,6 +66,38 @@ fn handler(of: &[u8; 4], kind: &[u8; 4]) -> Vec<u8> {
     atom(b"hdlr", &[&[0; 4], of, kind, &[0; 13]])
 }
 
+pub fn size_of_mp4(path: &Path) -> io::Result<(u32, u32)> {
+    let mut file = File::open(path)?;
+    let unreadable = || io::Error::new(io::ErrorKind::InvalidData, "動画の大きさが読めません");
+    loop {
+        let mut head = [0; 8];
+        file.read_exact(&mut head)?;
+        let mut length = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let mut head_length = 8;
+        if length == 1 {
+            let mut long = [0; 8];
+            file.read_exact(&mut long)?;
+            (length, head_length) = (u64::from_be_bytes(long), 16);
+        }
+        let left = length.checked_sub(head_length).ok_or_else(unreadable)?;
+        if &head[4..] != b"moov" {
+            let ahead = i64::try_from(left).map_err(|_| unreadable())?;
+            file.seek(SeekFrom::Current(ahead))?;
+            continue;
+        }
+        let mut movie = Vec::new();
+        file.take(left.min(MAX_INDEX)).read_to_end(&mut movie)?;
+        let track = inside(&movie, b"trak").and_then(|track| inside(track, b"tkhd"));
+        let side = |at: usize| {
+            let track = track?;
+            let wider_times = if track.first()? == &1 { 12 } else { 0 };
+            let side = track.get(at + wider_times..)?.first_chunk()?;
+            Some(u32::from(u16::from_be_bytes(*side)))
+        };
+        return side(76).zip(side(80)).ok_or_else(unreadable);
+    }
+}
+
 fn inside<'a>(mut atoms: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
     loop {
         let length = u32::from_be_bytes(*atoms.first_chunk()?) as usize;
@@ -75,7 +109,7 @@ fn inside<'a>(mut atoms: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
     }
 }
 
-fn pairs(bytes: &[u8]) -> impl Iterator<Item = (u32, u32)> {
+fn pairs(bytes: &[u8]) -> impl ExactSizeIterator<Item = (u32, u32)> {
     let numbers = bytes.as_chunks::<4>().0;
     let numbers = numbers.as_chunks::<2>().0.iter();
     numbers.map(|pair| (u32::from_be_bytes(pair[0]), u32::from_be_bytes(pair[1])))
@@ -155,7 +189,11 @@ impl Movie {
         let end = u64::from_be_bytes(length)
             .checked_add(DATA_AT)
             .ok_or_else(unreadable)?;
-        let mut index = vec![0; file.metadata()?.len().saturating_sub(end) as usize];
+        let index_length = file.metadata()?.len().saturating_sub(end);
+        if index_length > MAX_INDEX {
+            return Err(unreadable());
+        }
+        let mut index = vec![0; index_length as usize];
         file.read_exact_at(&mut index, end)?;
         Self::of_index(file, end, &index).ok_or_else(unreadable)
     }
@@ -164,12 +202,20 @@ impl Movie {
         let samples = [b"moov", b"trak", b"mdia", b"minf", b"stbl"]
             .iter()
             .try_fold(index, |atoms, kind| inside(atoms, kind))?;
-        let rows = |kind, before| inside(samples, kind)?.get(before..);
-        let picture = rows(b"stsd", 8)?;
+        let rows = |kind, before: usize, length: usize| {
+            let table = inside(samples, kind)?;
+            let count = u32::from_be_bytes(*table.get(before - 4..)?.first_chunk()?);
+            let rows = table.get(before..)?;
+            (rows.len() == length.checked_mul(count as usize)?).then_some(rows)
+        };
+        let picture = inside(samples, b"stsd")?.get(8..)?;
         let side = |at| Some(u16::from_be_bytes(*picture.get(at..)?.first_chunk()?));
         let offsets =
-            pairs(rows(b"co64", 8)?).map(|(high, low)| u64::from(high) << 32 | u64::from(low));
-        let lengths = rows(b"stsz", 12)?.as_chunks().0.iter();
+            pairs(rows(b"co64", 8, 8)?).map(|(high, low)| u64::from(high) << 32 | u64::from(low));
+        let lengths = rows(b"stsz", 12, 4)?.as_chunks().0.iter();
+        if offsets.len() != lengths.len() {
+            return None;
+        }
         let lengths = lengths.map(|length| u32::from_be_bytes(*length));
         let places: Vec<(u64, u32)> = offsets.zip(lengths).collect();
         let is_in_the_file = |&(offset, length): &(u64, u32)| {
@@ -181,7 +227,7 @@ impl Movie {
         }
         let mut end_ms: u32 = 0;
         let mut samples = Vec::with_capacity(places.len());
-        for (count, duration) in pairs(rows(b"stts", 8)?) {
+        for (count, duration) in pairs(rows(b"stts", 8, 8)?) {
             let these = places.get(samples.len()..)?.get(..count as usize)?;
             for &(offset, length) in these {
                 samples.push(Sample {
@@ -192,7 +238,7 @@ impl Movie {
                 end_ms = end_ms.checked_add(duration)?;
             }
         }
-        if samples.len() < places.len() {
+        if samples.len() < places.len() || end_ms > LONGEST_MOVIE_MS {
             return None;
         }
         samples.dedup_by_key(|sample| sample.offset);
@@ -378,5 +424,53 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert!(Movie::open(&path).is_err(), "{table:?} {at}");
         }
+    }
+
+    fn finished(path: &Path, end_ms: u32) -> Vec<u8> {
+        let mut movie = Movie::create(path, (390, 844)).unwrap();
+        movie.add(0, b"first").unwrap();
+        movie.finish(end_ms).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    fn at(bytes: &[u8], kind: &[u8; 4]) -> usize {
+        bytes.windows(4).position(|found| found == kind).unwrap()
+    }
+
+    #[test]
+    fn a_movie_longer_than_any_recording_does_not_open() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let mut bytes = finished(&path, 40);
+        assert!(Movie::open(&path).is_ok());
+        let duration = at(&bytes, b"stts") + 16;
+        bytes[duration..duration + 4].copy_from_slice(&3_600_000u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(Movie::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_movie_whose_tables_have_other_rows_than_they_say_does_not_open() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let whole = finished(&path, 40);
+        for (table, count) in [(b"co64", 8), (b"stsz", 12), (b"stts", 8)] {
+            let mut bytes = whole.clone();
+            let count = at(&bytes, table) + count;
+            bytes[count + 3] += 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Movie::open(&path).is_err(), "{table:?}");
+        }
+        let mut bytes = whole;
+        let row = at(&bytes, b"co64") + 12;
+        bytes.splice(row..row, bytes[row..row + 8].to_vec());
+        for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"co64"] {
+            let length = at(&bytes, kind) - 4;
+            let longer = u32::from_be_bytes(bytes[length..length + 4].try_into().unwrap()) + 8;
+            bytes[length..length + 4].copy_from_slice(&longer.to_be_bytes());
+        }
+        bytes[row - 1] += 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(Movie::open(&path).is_err(), "one more place than lengths");
     }
 }

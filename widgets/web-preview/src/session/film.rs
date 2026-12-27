@@ -4,19 +4,19 @@ use std::time::{Duration, Instant};
 
 use super::page::{Answers, plain, reply};
 use crate::error::{Error, ErrorCode, Result};
-use crate::limits::{MAX_RECORDING, MAX_RECORDING_BYTES, MAX_RECORDINGS};
+use crate::limits::{MAX_RECORDING, MAX_RECORDING_BYTES};
 use crate::model::{
     Click, Note, Recording, RecordingEnd, RecordingState, Scene, Still, Story, Viewport,
 };
 use crate::movie::Movie;
+use crate::recordings::{self, FINISHED, UNFINISHED};
 use crate::wire::Reply;
 use crate::{frame, narration, paths};
 
-const RECORDINGS: &str = "recordings";
-const MOVIE: &str = "recording.mov";
 const STORY: &str = "annotations.json";
 const TIME_FOR_THE_FIRST_PICTURE: Duration = Duration::from_secs(10);
 const LEAST_SCROLL: f64 = 1.0;
+const LAST_ANNOTATION_IS_SHOWN_FOR_MS: u32 = 100;
 const LEAST_BETWEEN_FRAMES: u32 = 33;
 
 fn unwritable(path: &Path, error: impl std::fmt::Display) -> Error {
@@ -24,6 +24,10 @@ fn unwritable(path: &Path, error: impl std::fmt::Display) -> Error {
         ErrorCode::Storage,
         format!("録画を保存できません: {}: {error}", path.display()),
     )
+}
+
+fn is_as_large(one: Viewport, other: Viewport) -> bool {
+    (one.width, one.height, one.mobile) == (other.width, other.height, other.mobile)
 }
 
 fn millis(time: Duration) -> u32 {
@@ -81,7 +85,7 @@ impl PlacedNote {
 
 impl Film {
     pub(super) fn begin(state: &Path, id: u64, answer: Answers, now: Instant) -> Result<Film> {
-        let recordings = state.join(RECORDINGS);
+        let recordings = recordings::directory(state);
         paths::private_dir(&recordings)?;
         let directory = recordings.join(format!("{id:020}"));
         paths::private_dir(&directory)?;
@@ -159,6 +163,20 @@ impl Film {
         }
     }
 
+    pub(super) fn on_resize(&mut self, viewport: Viewport, now: Instant) {
+        if self
+            .shown
+            .is_none_or(|shown| is_as_large(shown.viewport, viewport))
+        {
+            return;
+        }
+        let at_ms = self.at_ms(now);
+        self.progress = match std::mem::replace(&mut self.progress, Progress::NeverBegan) {
+            Progress::Running(reel) => Progress::Ended(reel, at_ms, RecordingEnd::Resized),
+            progress => progress,
+        };
+    }
+
     pub(super) fn on_picture(&mut self, jpeg: &Arc<Vec<u8>>, shown: Shown, now: Instant) {
         self.tick(now);
         if !self.wants_pictures() {
@@ -167,10 +185,9 @@ impl Film {
         let Ok(size) = frame::jpeg_size(jpeg) else {
             return;
         };
-        let is_resized = self.shown.is_some_and(|before| {
-            let of = |viewport: Viewport| (viewport.width, viewport.height, viewport.mobile);
-            of(before.viewport) != of(shown.viewport)
-        });
+        let is_resized = self
+            .shown
+            .is_some_and(|before| !is_as_large(before.viewport, shown.viewport));
         self.progress = match std::mem::replace(&mut self.progress, Progress::NeverBegan) {
             Progress::Awaiting { answer, .. } => self.first_picture(answer, size, jpeg, now),
             Progress::Running(reel) if is_resized || size != reel.movie.size() => {
@@ -196,7 +213,7 @@ impl Film {
         jpeg: &Arc<Vec<u8>>,
         now: Instant,
     ) -> Progress {
-        let path = self.directory.join(MOVIE);
+        let path = self.directory.join(UNFINISHED);
         match Movie::create(&path, size) {
             Ok(movie) => {
                 reply(answer, Ok(plain(Reply::Done)));
@@ -249,13 +266,21 @@ impl Film {
                         ),
                     ),
                 })?;
+        let path = self.directory.join(FINISHED);
+        let beside_the_movie = |error: Error| {
+            let is_there = format!("{error}。録画は {} にあります", path.display());
+            Error::new(error.code, is_there)
+        };
         let story = self.directory.join(STORY);
         let told = serde_json::to_vec(&self.story).map_err(|error| unwritable(&story, error))?;
-        paths::write_private(&story, &told)?;
+        paths::write_private(&story, &told).map_err(beside_the_movie)?;
+        let stills = self
+            .write_stills(&movie, stills, annotated)
+            .map_err(beside_the_movie)?;
         let (width, height) = movie.size();
         Ok(Recording {
-            stills: self.write_stills(&movie, stills, annotated)?,
-            path: self.directory.join(MOVIE),
+            stills,
+            path,
             width: width.into(),
             height: height.into(),
             duration_ms: movie.end_ms(),
@@ -282,10 +307,20 @@ impl Film {
                 }
                 Progress::NeverBegan => return Err(no_picture_yet()),
             };
-        let end_ms = end_ms.max(reel.held_at_ms + 1);
+        let click = self.story.clicks.last().map(|click| click.at_ms);
+        let scene = self.story.scenes.last().map(|scene| scene.at_ms);
+        let annotated_at = click.max(scene).unwrap_or(0);
+        let end_ms = end_ms
+            .max(reel.held_at_ms + 1)
+            .max(annotated_at + LAST_ANNOTATION_IS_SHOWN_FOR_MS);
+        let (unfinished, finished) = (
+            self.directory.join(UNFINISHED),
+            self.directory.join(FINISHED),
+        );
         reel.keep_what_is_held()
             .and_then(|()| reel.movie.finish(end_ms))
-            .map_err(|error| unwritable(&self.directory.join(MOVIE), error))?;
+            .and_then(|()| std::fs::rename(&unfinished, &finished))
+            .map_err(|error| unwritable(&finished, error))?;
         Ok((reel.movie, ended))
     }
 
@@ -341,7 +376,7 @@ impl Reel {
         }
         if !replaces_the_held_one {
             if let Err(error) = self.keep_what_is_held() {
-                return Progress::Failed(unwritable(&directory.join(MOVIE), error));
+                return Progress::Failed(unwritable(&directory.join(UNFINISHED), error));
             }
             self.held_at_ms = at_ms;
         }
@@ -373,15 +408,6 @@ fn no_picture_yet() -> Error {
         ErrorCode::Unavailable,
         "ページの画像が届く前に終えたため、録画はありません",
     )
-}
-
-pub(super) fn keep_the_newest(state: &Path) -> std::io::Result<()> {
-    let mut kept = std::fs::read_dir(state.join(RECORDINGS))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    kept.sort_unstable();
-    let surplus = kept.len().saturating_sub(MAX_RECORDINGS);
-    kept[..surplus].iter().try_for_each(std::fs::remove_dir_all)
 }
 
 #[cfg(test)]
@@ -461,5 +487,34 @@ mod tests {
         let late = start + MAX_RECORDING + Duration::from_millis(1);
         film.on_picture(&picture(), scrolled_by(90.0), late);
         assert!(film.story.scenes.is_sorted_by_key(|scene| scene.at_ms));
+    }
+
+    #[test]
+    fn a_click_and_a_note_right_before_the_stop_can_be_seen_in_the_video() {
+        let files = scratch();
+        let start = Instant::now();
+        let mut film = begun(files.path(), start);
+        film.on_picture(&picture(), scrolled_by(0.0), start);
+        let stop = start + Duration::from_secs(1);
+        film.on_click((5.0, 5.0), stop);
+        let recording = film.finish(0, false, stop).unwrap();
+        assert!(recording.duration_ms >= 1_100, "{recording:?}");
+    }
+
+    #[test]
+    fn a_finished_movie_is_named_when_what_goes_with_it_cannot_be_written() {
+        for obstacle in ["annotations.json", "still-01.jpg"] {
+            let files = scratch();
+            let start = Instant::now();
+            let mut film = begun(files.path(), start);
+            film.on_picture(&picture(), scrolled_by(0.0), start);
+            std::fs::create_dir(film.directory.join(obstacle)).unwrap();
+            let movie = film.directory.join(FINISHED);
+            let error = film
+                .finish(1, false, start + Duration::from_secs(1))
+                .unwrap_err();
+            assert!(Movie::open(&movie).is_ok());
+            assert!(error.message.contains(movie.to_str().unwrap()), "{error}");
+        }
     }
 }

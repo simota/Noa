@@ -14,6 +14,7 @@ pub mod narration;
 pub mod outbox;
 pub mod paths;
 pub mod policy;
+pub mod recordings;
 pub mod redact;
 pub mod service;
 pub mod session;

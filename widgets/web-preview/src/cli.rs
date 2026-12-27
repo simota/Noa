@@ -16,17 +16,18 @@ use serde_json::{Value, json};
 use crate::browser::chrome::ChromeLauncher;
 use crate::client::Client;
 use crate::error::{Error, ErrorCode, Result};
+use crate::feedback::annotate;
 use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
     ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, ImageFormat, Level, Load, Mark,
-    NetworkEntry, NetworkFilter, Note, Phase, SessionView, Story, Target, Viewport,
+    NetworkEntry, NetworkFilter, Note, Phase, Recording, SessionView, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
 use crate::service::Claim;
 use crate::session::host::Host;
 use crate::session::{Config, Origin, Session};
 use crate::wire::{Button, Reply, Request, Shot, UploadTo};
-use crate::{frame, jpeg, paths};
+use crate::{frame, jpeg, movie, paths, recordings};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
 
@@ -62,7 +63,8 @@ without a window ends 15 minutes after the last command.
 screenshot prints the absolute path of a PNG; --out copies it to a file that
 must not exist yet. record start answers once the first picture is taken, and
 record stop prints the absolute path of an H.264 .mp4, or of the Motion JPEG
-.mov it is made from when --out ends in .mov. --stills adds up to 20 JPEG
+.mov it is made from when --out ends in .mov. An .mp4 is made smaller when a side
+is longer than 3840 pixels; \"width\" and \"height\" are those of the file. --stills adds up to 20 JPEG
 pictures spread over the recording. The video has the CSS pixels of the
 viewport, no sound and no pointer. It ends by itself after 10 minutes, at 512
 MiB, or when the viewport changes; \"ended\" says which, and record stop still
@@ -75,7 +77,8 @@ the same take, \"annotated_path\", with the boxes, and with the texts below the
 page. A video follows the notes as they are added and cleared, and marks each
 click. In a video a box is there only while the page is scrolled as it was when
 the note was added; in a screenshot it is measured again, and
-\"notes_without_box\" numbers the notes whose element is gone or moved meanwhile.
+\"notes_without_box\" numbers the notes whose element is gone, off the screen or
+moved meanwhile.
 Another document takes all boxes away. The texts stay. With --out
 the second file is FILE-annotated.
 
@@ -904,11 +907,7 @@ fn as_mp4(mov: &Path) -> Result<PathBuf> {
     let failed = |reason: String| {
         Error::new(
             ErrorCode::Unavailable,
-            format!(
-                "MP4 に変換できません: {}。変換前の録画は {} にあります",
-                reason.trim(),
-                mov.display()
-            ),
+            format!("MP4 に変換できません: {}", reason.trim()),
         )
     };
     let converted = process::Command::new("/usr/bin/avconvert")
@@ -942,22 +941,40 @@ fn delivered(made: PathBuf, out: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+fn both_delivered(
+    made: PathBuf,
+    annotated: Option<PathBuf>,
+    out: Option<&Path>,
+    annotated_out: Option<&Path>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    let plain = delivered(made, out)?;
+    let annotated = annotated.map(|made| delivered(made, annotated_out));
+    let annotated = annotated.transpose().inspect_err(|_| {
+        if let Some(out) = out {
+            let _ = fs::remove_file(out);
+        }
+    })?;
+    Ok((plain, annotated))
+}
+
 fn new_files(out: Option<PathBuf>, annotated: bool) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     let out = a_new_file(out)?;
     let beside = out.as_deref().filter(|_| annotated).map(annotated_beside);
     Ok((out, a_new_file(beside)?))
 }
 
-fn side_in_mp4(pixels: u32) -> u32 {
-    pixels & !1
+fn made_as_asked(mov: &Path, out: Option<&Path>) -> Result<PathBuf> {
+    match out.and_then(Video::of) {
+        Some(Video::Mov) => Ok(mov.to_owned()),
+        Some(Video::Mp4) | None => as_mp4(mov),
+    }
 }
 
-fn delivered_video(mov: &Path, out: Option<&Path>) -> Result<PathBuf> {
-    let made = match out.and_then(Video::of) {
-        Some(Video::Mov) => mov.to_owned(),
-        Some(Video::Mp4) | None => as_mp4(mov)?,
-    };
-    delivered(made, out)
+fn size_of_video(video: &Path, size_of_the_mov: (u32, u32)) -> Result<(u32, u32)> {
+    match Video::of(video) {
+        Some(Video::Mp4) => movie::size_of_mp4(video).map_err(|error| not_written(video, error)),
+        _ => Ok(size_of_the_mov),
+    }
 }
 
 fn stop_recording(
@@ -966,23 +983,41 @@ fn stop_recording(
     out: Option<PathBuf>,
     stills: u32,
 ) -> Result<Output> {
-    let (out, annotated_out) = new_files(out, annotated)?;
+    let outs = new_files(out, annotated)?;
     let Reply::Recording(recording) = ask(identity, &Request::RecordStop { stills, annotated })?
     else {
         return Err(unexpected());
     };
-    let is_mov = out.as_deref().and_then(Video::of) == Some(Video::Mov);
-    let side = |pixels: u32| if is_mov { pixels } else { side_in_mp4(pixels) };
+    let result = handed_over(&recording, annotated, outs).map_err(|error| {
+        let is_there = format!("{error}。録画は {} にあります", recording.path.display());
+        Error::new(error.code, is_there)
+    })?;
+    if let Err(left) = recordings::keep_the_newest(&paths::state_dir(identity)?) {
+        eprintln!("古い録画を整理できません: {left}");
+    }
+    Ok(Output {
+        result,
+        page: Value::Null,
+    })
+}
+
+fn handed_over(
+    recording: &Recording,
+    annotated: bool,
+    (out, annotated_out): (Option<PathBuf>, Option<PathBuf>),
+) -> Result<Value> {
+    let made = made_as_asked(&recording.path, out.as_deref())?;
+    let (width, height) = size_of_video(&made, (recording.width, recording.height))?;
     let mut result = json!({
-        "path": delivered_video(&recording.path, out.as_deref())?,
         "mov_path": recording.path,
-        "width": side(recording.width),
-        "height": side(recording.height),
+        "width": width,
+        "height": height,
         "duration_ms": recording.duration_ms,
         "frames": recording.frames,
         "ended": recording.ended,
         "stills": recording.stills,
     });
+    let mut annotated_made = None;
     if annotated {
         let unreadable = |reason: String| not_written(&recording.story, reason);
         let told = fs::read(&recording.story).map_err(|error| unreadable(error.to_string()))?;
@@ -991,7 +1026,7 @@ fn stop_recording(
         let narration = Narration::new(&story, recording.width)?;
         let mov = annotated_beside(&recording.path);
         narration.write_movie(&recording.path, &mov)?;
-        result["annotated_path"] = json!(delivered_video(&mov, annotated_out.as_deref())?);
+        annotated_made = Some(made_as_asked(&mov, annotated_out.as_deref())?);
         result["annotated_mov_path"] = json!(mov);
         for (still, shown) in recording.stills.iter().zip(
             result["stills"]
@@ -1005,10 +1040,17 @@ fn stop_recording(
             shown["annotated_path"] = json!(path);
         }
     }
-    Ok(Output {
-        result,
-        page: Value::Null,
-    })
+    let (plain, annotated) = both_delivered(
+        made,
+        annotated_made,
+        out.as_deref(),
+        annotated_out.as_deref(),
+    )?;
+    result["path"] = json!(plain);
+    if let Some(annotated) = annotated {
+        result["annotated_path"] = json!(annotated);
+    }
+    Ok(result)
 }
 
 fn notes(identity: &Path, request: &Request) -> Result<Vec<Note>> {
@@ -1033,15 +1075,10 @@ fn notes_output(notes: &[Note]) -> Output {
 }
 
 fn width_in_css(identity: &Path) -> Result<f64> {
-    let view = session_before(identity, Instant::now() + REQUEST_LIMIT)?;
-    if let Some(frozen) = view.frozen {
-        return Ok(frozen.css_width);
-    }
-    let expression = "visualViewport.width".to_owned();
-    match ask(identity, &Request::Evaluate { expression })? {
+    match ask(identity, &Request::PageWidth)? {
         Reply::Value(width) => width.as_f64().filter(|width| *width >= 1.0).ok_or_else(|| {
             Error::new(
-                ErrorCode::EvaluationFailed,
+                ErrorCode::Unavailable,
                 "ページの幅が分からないため、注釈を付けられません",
             )
         }),
@@ -1065,20 +1102,44 @@ fn places(identity: &Path, notes: &[Note]) -> Result<Vec<Option<CssRect>>> {
     notes.iter().map(place).collect()
 }
 
-fn box_what_stood_still(notes: &mut [Note], before: &[Option<CssRect>], after: &[Option<CssRect>]) {
-    for (note, (before, after)) in notes.iter_mut().zip(before.iter().zip(after)) {
-        note.rect = before.filter(|_| before == after);
-    }
+struct Annotated {
+    path: PathBuf,
+    without_a_box: Vec<u32>,
 }
 
-fn annotated_picture(identity: &Path, shot: &Path, notes: &[Note]) -> Result<PathBuf> {
+fn annotated_picture(
+    identity: &Path,
+    shot: &Path,
+    noted: &[Note],
+    before: &[Option<CssRect>],
+) -> Result<Annotated> {
+    let after = places(identity, noted)?;
+    let latest = notes(identity, &Request::Notes)?;
     let png = fs::read(shot).map_err(|error| not_written(shot, error))?;
     let image = frame::decode(ImageFormat::Png, &png)?;
     let css_width = width_in_css(identity)?;
-    let image = narration::picture(image, css_width, Viewport::SCALE as f32, notes)?;
+    let mut boxed = noted.to_vec();
+    for (number, note) in boxed.iter_mut().enumerate() {
+        let is_of_this_page = latest
+            .get(number)
+            .is_some_and(|latest| latest.selector == note.selector);
+        let stood_still = before[number] == after[number];
+        note.rect = after[number]
+            .filter(|_| is_of_this_page && stood_still)
+            .filter(|rect| annotate::shows(&image, css_width, *rect));
+    }
+    let image = narration::picture(image, css_width, Viewport::SCALE as f32, &boxed)?;
     let path = annotated_beside(shot);
     paths::write_private(&path, &frame::encode_png(&image)?)?;
-    Ok(path)
+    let lacks_its_box = |note: &Note| note.selector.is_some() && note.rect.is_none();
+    Ok(Annotated {
+        path,
+        without_a_box: (1..)
+            .zip(&boxed)
+            .filter(|(_, note)| lacks_its_box(note))
+            .map(|(number, _)| number)
+            .collect(),
+    })
 }
 
 fn screenshot(
@@ -1088,7 +1149,7 @@ fn screenshot(
     out: Option<PathBuf>,
 ) -> Result<Output> {
     let (out, annotated_out) = new_files(out, annotated)?;
-    let mut notes = if annotated {
+    let notes = if annotated {
         notes(identity, &Request::Notes)?
     } else {
         Vec::new()
@@ -1109,16 +1170,22 @@ fn screenshot(
         return Err(unexpected());
     };
     let mut result = json!({ "width": width, "height": height });
+    let mut annotated_made = None;
     if annotated {
-        let after = places(identity, &notes)?;
-        box_what_stood_still(&mut notes, &before, &after);
-        let without_a_box = (1..).zip(&notes).filter(|(_, note)| note.rect.is_none());
-        let numbers: Vec<u32> = without_a_box.map(|(number, _)| number).collect();
-        result["notes_without_box"] = json!(numbers);
-        let made = annotated_picture(identity, &path, &notes)?;
-        result["annotated_path"] = json!(delivered(made, annotated_out.as_deref())?);
+        let made = annotated_picture(identity, &path, &notes, &before)?;
+        result["notes_without_box"] = json!(made.without_a_box);
+        annotated_made = Some(made.path);
     }
-    result["path"] = json!(delivered(path, out.as_deref())?);
+    let (plain, annotated) = both_delivered(
+        path,
+        annotated_made,
+        out.as_deref(),
+        annotated_out.as_deref(),
+    )?;
+    result["path"] = json!(plain);
+    if let Some(annotated) = annotated {
+        result["annotated_path"] = json!(annotated);
+    }
     Ok(Output {
         result,
         page: Value::Null,
@@ -1141,11 +1208,11 @@ fn compare(identity: &Path, sides: &[PathBuf; 2], out: PathBuf) -> Result<Output
     } else {
         let draft = drafts.join("both.mov");
         narration::compare_movies(sides, &draft).and_then(|(width, height, duration_ms)| {
-            delivered_video(&draft, Some(&out))?;
-            let is_mov = Video::of(&out) == Some(Video::Mov);
-            let side = |pixels: u32| if is_mov { pixels } else { side_in_mp4(pixels) };
+            let made = made_as_asked(&draft, Some(&out))?;
+            let (width, height) = size_of_video(&made, (width, height))?;
+            delivered(made, Some(&out))?;
             Ok(json!({
-                "path": out, "width": side(width), "height": side(height), "duration_ms": duration_ms,
+                "path": out, "width": width, "height": height, "duration_ms": duration_ms,
             }))
         })
     };

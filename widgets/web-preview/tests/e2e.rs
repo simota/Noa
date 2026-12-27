@@ -147,6 +147,7 @@ const SCENARIOS: &[Scenario] = &[
         annotated_screenshot,
     ),
     ("before and after stand side by side", compares),
+    ("a large page is recorded in full", records_a_large_page),
     (
         "a box stands only where its element was measured",
         boxes_and_scrolls,
@@ -493,6 +494,12 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
                };\
                requestAnimationFrame(next);\
              }</script>",
+        ),
+        "/spoofed" => named(
+            "Spoofed",
+            "<div id=mark style='position: absolute; left: 60px; top: 60px; width: 80px;\
+             height: 40px; background: rgb(20, 140, 60)'></div>\
+             <script>Object.defineProperty(window, 'visualViewport', {value: {width: 195}})</script>",
         ),
         "/tall" => named(
             "Tall",
@@ -2134,6 +2141,12 @@ fn annotated_screenshot(world: &World) {
     assert_eq!((plain.width, plain.height), (780, 1688));
     assert_eq!(annotated.width, 780);
     assert!(annotated.height > 1688);
+    session.open(&world.site.url("/spoofed"));
+    session.ask(&["note", "clear"]);
+    session.ask(&["note", "add", "目印", "--selector", "#mark"]);
+    let spoofed = session.ask(&["screenshot", "--annotated"])["result"].clone();
+    let spoofed = picture_in(path_in(&spoofed, "annotated_path"));
+    assert!(is_like(colour_at(&spoofed, 200.0, 198.0), [190, 18, 60]));
     let on_the_edge = (2.0 * 100.0, 2.0 * 99.0);
     let changed = |picture: &Rgba| colour_at(picture, on_the_edge.0, on_the_edge.1);
     assert_ne!(changed(&plain), changed(&annotated));
@@ -2175,6 +2188,16 @@ fn boxes_and_scrolls(world: &World) {
         assert_eq!(boxed, [true, false, true], "{viewport}: {story}");
     }
     session.ask(&["note", "clear"]);
+}
+
+fn records_a_large_page(world: &World) {
+    let session = &world.shared;
+    session.open_at(&world.site.url("/"), "3840x2160");
+    session.ask(&["record", "start"]);
+    let out = session.repo.join("large.mov");
+    let result = session.ask(&["record", "stop", "--out", out.to_str().unwrap()]);
+    assert_eq!(result["result"]["width"], 3840);
+    assert_eq!(Movie::open(&out).unwrap().size(), (3840, 2160));
 }
 
 fn compares(world: &World) {

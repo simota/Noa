@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.49] - 2026-12-27
+
+Agents can show what they changed on a web page, in videos, annotated pictures
+and before/after comparisons, and the Web Preview handles input and navigation
+more reliably.
+
 ### Added
 
 - Web Preview uploads files: a page's file input opens the macOS file dialog,
@@ -16,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explanations and boxes on it, `--annotated` gives a video or a screenshot both
   plain and with them, and `compare` puts two of them side by side as before and
   after.
+
+### Changed
+
+- The web preview, verify, orchestration, workflow and factory skills capture a
+  page before and after a change that can be seen on it, without being asked.
 
 ### Fixed
 
@@ -40,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upload or a screenshot meets a page that is moving on.
 - `web-preview-control click` reaches elements larger than the screen and links
   that wrap over lines, and refuses a point outside the screen.
+
+After upgrading, run `"$NOA_BIN" +skills update` to get the new skills.
 
 ## [0.9.48] - 2026-12-27
 

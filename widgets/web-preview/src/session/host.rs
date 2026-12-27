@@ -1703,7 +1703,7 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<()> {
 
 impl Host {
     pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Host>> {
-        Self::start_within(config, launcher, Limits::default(), now_ms())
+        Self::start_within(config, launcher, Limits::OF_A_SESSION, now_ms())
     }
 
     fn start_within(

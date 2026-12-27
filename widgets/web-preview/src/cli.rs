@@ -987,7 +987,10 @@ fn blank_tab(place: &Place, request: &Request, limit: Duration) -> Result<Output
             ));
         }
         thread::sleep(LOAD_POLL.min(time_left(deadline)));
-        *view = session_before(&opened, deadline)?;
+        let latest = session_before(&opened, deadline);
+        if Instant::now() < deadline {
+            *view = latest?;
+        }
     }
     match (view.phase == Phase::Ready, outcome_of_the_load(&view)) {
         (false, Some(outcome)) => outcome,

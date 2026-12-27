@@ -323,6 +323,7 @@ pub(super) struct State {
     tab: u64,
     opener: Option<u64>,
     board: Arc<Board>,
+    is_a_blank_popup: bool,
     identity: PathBuf,
     pub(super) file_root: Option<PathBuf>,
     phase: Phase,
@@ -373,6 +374,7 @@ impl State {
     fn new(config: &Config, shots: Shots, place: TabPlace) -> Self {
         let TabPlace {
             family,
+            is_a_blank_popup,
             board,
             opener,
             viewport,
@@ -393,6 +395,7 @@ impl State {
         );
         Self {
             tab,
+            is_a_blank_popup,
             opener,
             identity: config.identity.clone(),
             file_root: config.file_root.clone(),
@@ -440,7 +443,7 @@ impl State {
             identity: self.identity.clone(),
             phase: self.phase.clone(),
             browser: self.browser.clone(),
-            url: shown_url(&self.url),
+            url: self.shown_address(),
             title: self.title.clone(),
             load: self.shown_load(),
             can_go_back: self.can_go_back,
@@ -481,6 +484,9 @@ impl State {
     }
 
     fn show_the_picture_anew(&mut self) {
+        if self.is_picture_outdated {
+            self.picture = None;
+        }
         if let Some((meta, _)) = &mut self.picture {
             meta.seq = self.board.count(Count::Frame);
             meta.live = self.live;
@@ -495,7 +501,7 @@ impl State {
             is_active: false,
             is_frozen: self.is_held,
             is_down: self.is_down(),
-            url: shown_url(&self.url),
+            url: self.shown_address(),
             title: self.title.clone(),
             load: self.shown_load(),
             viewport: self.viewport,
@@ -742,11 +748,24 @@ impl State {
         self.view();
     }
 
+    fn shows_a_blank_popup(&self) -> bool {
+        self.is_a_blank_popup && self.url.is_empty() && self.phase == Phase::Ready
+    }
+
+    fn shown_address(&self) -> String {
+        if self.shows_a_blank_popup() {
+            "about:blank".into()
+        } else {
+            shown_url(&self.url)
+        }
+    }
+
     fn shown_load(&self) -> Load {
         match (&self.no_picture, &self.load) {
             (Some(reason), Load::Loading | Load::Loaded) => Load::Failed {
                 reason: reason.clone(),
             },
+            (_, Load::Blank) if self.shows_a_blank_popup() => Load::Loaded,
             (_, load) => load.clone(),
         }
     }
@@ -932,6 +951,7 @@ struct Worker {
     live: Option<Box<Live>>,
     lost: Option<Lost>,
     launching: Option<Launching>,
+    has_launched: bool,
     retiring: usize,
     ending: Option<Ending>,
     restarts_followed: u64,
@@ -1305,6 +1325,10 @@ impl Worker {
             ErrorCode::Unavailable,
             "ブラウザを再起動したため、操作を中止しました",
         ));
+        if std::mem::replace(&mut self.has_launched, true) {
+            self.state.is_a_blank_popup = false;
+            self.state.board.leave_the_family(self.state.tab);
+        }
         self.state.phase = Phase::Starting;
         self.launching = Some(launching);
         self.send_errand(Errand::Launch {
@@ -1403,6 +1427,9 @@ impl Worker {
                 }
             }
             Message::LeaveTheTab { answer } => {
+                if let Some(film) = &mut self.state.film {
+                    film.stop(Instant::now());
+                }
                 self.end_the_tab("タブを閉じました", Some(answer));
             }
             Message::Dropped => self.end("サービスが終了しました", None),
@@ -1795,6 +1822,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(super) struct TabPlace {
     pub family: Option<u64>,
+    pub is_a_blank_popup: bool,
     pub board: Arc<Board>,
     pub opener: Option<u64>,
     pub viewport: Viewport,
@@ -1831,6 +1859,7 @@ impl Host {
         let shots = Shots::open(&config.state, now_ms)?;
         let place = TabPlace {
             family: None,
+            is_a_blank_popup: false,
             board: Board::new(now_ms, config.browser.clone()),
             opener: None,
             viewport: Viewport::DESKTOP,
@@ -1878,6 +1907,7 @@ impl Host {
             live: None,
             lost: None,
             launching: None,
+            has_launched: false,
             retiring: 0,
             ending: None,
             restarts_followed: board.restarts(),
@@ -2035,6 +2065,7 @@ pub(super) mod stage {
         };
         let place = TabPlace {
             family: None,
+            is_a_blank_popup: false,
             board: Board::new(1_000, None),
             opener: None,
             viewport: Viewport::DESKTOP,
@@ -4635,5 +4666,45 @@ mod tests {
             tabs.map(|tab| tab.join().unwrap())
         });
         assert_eq!(tidied, [(); 8].map(Ok));
+    }
+
+    #[test]
+    fn a_picture_of_the_document_before_takes_no_input_when_a_window_turns_back() {
+        let stage = Stage::opened();
+        film(&stage);
+        let casts = stage.browser.cdp.calls_of("Page.startScreencast").len();
+        stage.commit("http://localhost:3000/next");
+        stage.settle();
+        let window = Outbox::new();
+        let id = stage.host.board.admit_a_window();
+        stage.host.begin_a_turn();
+        stage.host.watch(id, window.clone());
+        stage.settle();
+        let live = stage.view().live;
+        while let Some(news) = window.next(Duration::ZERO) {
+            assert!(!matches!(news, Outgoing::Frame(meta, _) if meta.live == live));
+        }
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.wait_for_calls("Page.startScreencast", casts + 1);
+        stage.settle();
+        stage.emit(PAGE, "Page.screencastFrame", picture_of(320, 200));
+        let until = Instant::now() + SOON;
+        loop {
+            match window.next(Duration::from_millis(5)) {
+                Some(Outgoing::Frame(meta, _)) if meta.live == live => break,
+                _ => assert!(Instant::now() < until),
+            }
+        }
+    }
+
+    #[test]
+    fn a_recording_is_kept_when_its_tab_goes() {
+        let stage = Stage::opened();
+        film(&stage);
+        thread::sleep(Duration::from_millis(60));
+        wait_for(&stage.host.leave()).unwrap();
+        let kept = recordings::newest(stage.files.path()).unwrap();
+        let movie = crate::movie::Movie::open(&kept.expect("the recording")).unwrap();
+        assert_eq!(movie.frames(), 1);
     }
 }

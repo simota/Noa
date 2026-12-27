@@ -1538,4 +1538,16 @@ mod drawing {
             failed(line, preview.place.run(line), exit);
         }
     }
+
+    #[test]
+    fn a_blank_tab_that_goes_on_starting_is_a_timeout() {
+        use web_preview::model::Phase;
+
+        let line = ["tab", "new", "--timeout-secs=1"].as_slice();
+        let mut starting = view(Load::Blank);
+        starting.phase = Phase::Starting;
+        let preview = Preview::replying(Reply::Session(Box::new(starting)));
+        let error = failed(line, preview.place.run(line), 1);
+        assert_eq!(error["code"], "timeout");
+    }
 }

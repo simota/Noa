@@ -118,7 +118,7 @@ impl Tabs {
             shots,
             limits,
         });
-        tabs.add(&mut tabs.desk(), None, Viewport::DESKTOP, None, None)?;
+        tabs.add(&mut tabs.desk(), tabs.place(Viewport::DESKTOP), None)?;
         Ok(tabs)
     }
 
@@ -126,20 +126,7 @@ impl Tabs {
         self.desk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn add(
-        &self,
-        desk: &mut Desk,
-        opener: Option<u64>,
-        viewport: Viewport,
-        popup: Option<Seat>,
-        family: Option<u64>,
-    ) -> Result<Arc<Host>> {
-        let place = TabPlace {
-            family,
-            board: self.board.clone(),
-            opener,
-            viewport,
-        };
+    fn add(&self, desk: &mut Desk, place: TabPlace, popup: Option<Seat>) -> Result<Arc<Host>> {
         let launcher = |tab| self.browser.launcher_of(tab, popup);
         let host = Host::start_in(
             place,
@@ -150,6 +137,16 @@ impl Tabs {
         )?;
         desk.hosts.insert(host.tab(), host.clone());
         Ok(host)
+    }
+
+    fn place(&self, viewport: Viewport) -> TabPlace {
+        TabPlace {
+            family: None,
+            is_a_blank_popup: false,
+            board: self.board.clone(),
+            opener: None,
+            viewport,
+        }
     }
 
     fn view_of(&self, tab: u64) -> Result<TabView> {
@@ -210,7 +207,7 @@ impl Tabs {
             Some(viewport) => checked_viewport(viewport)?,
             None => self.view_of(self.board.active())?.viewport,
         };
-        let host = self.add(&mut desk, None, viewport, None, None)?;
+        let host = self.add(&mut desk, self.place(viewport), None)?;
         if !background {
             self.turn_to(&mut desk, host.tab());
         }
@@ -255,8 +252,8 @@ impl Tabs {
 
     fn hand_over(&self, request: Request, origin: Origin) -> Result<Answered> {
         let (tab, request) = match request {
-            Request::InTab { tab, request } => (tab, *request),
-            request => (self.board.active(), request),
+            Request::InTab { tab, request } => (Some(tab), *request),
+            request => (None, request),
         };
         match request {
             Request::TabNew {
@@ -268,11 +265,8 @@ impl Tabs {
             Request::TabClose { tab } => self.close_from(tab, origin),
             request => {
                 let desk = self.desk();
-                let tab = if is_about_the_marks_of_every_tab(&request) {
-                    self.board.active()
-                } else {
-                    tab
-                };
+                let named = tab.filter(|_| !is_about_the_marks_of_every_tab(&request));
+                let tab = named.unwrap_or_else(|| self.board.active());
                 let host = desk.hosts.get(&tab).ok_or_else(|| no_tab(tab))?;
                 let is_left = origin != Origin::Cli && tab != self.board.active();
                 if is_left && acts_on_the_page(&request) {
@@ -331,6 +325,7 @@ impl TabKeeper for Tabs {
         let Popup {
             opener,
             can_reach_its_opener,
+            is_blank,
             seat,
         } = popup;
         let mut desk = self.desk();
@@ -343,7 +338,13 @@ impl TabKeeper for Tabs {
             .board
             .family_of(opener)
             .filter(|_| can_reach_its_opener);
-        let host = self.add(&mut desk, Some(opener), viewport, Some(seat), family);
+        let place = TabPlace {
+            family,
+            is_a_blank_popup: is_blank,
+            opener: Some(opener),
+            ..self.place(viewport)
+        };
+        let host = self.add(&mut desk, place, Some(seat));
         let tab = host.ok()?.tab();
         if self.board.active() == opener && !opened_by.is_frozen {
             self.turn_to(&mut desk, tab);
@@ -1122,5 +1123,38 @@ mod tests {
         stage.until("the end of a popup that was not prepared", || {
             matches!(stage.view(popup).phase, Phase::Crashed { .. })
         });
+    }
+
+    #[test]
+    fn a_tab_that_started_anew_no_longer_stands_still_with_its_opener() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        announce(&stage.browser.cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 2);
+        let popup = stage.ids()[1];
+        stage.until_ready(popup);
+        stage.tabs.board.ask_for_a_freeze(1);
+        let board = &stage.tabs.board;
+        assert!(board.stands_still_with_a_relative(popup));
+        let restart = Request::Restart { browser: None }.in_tab(popup);
+        assert!(stage.ask(restart, Origin::Cli).is_ok());
+        assert!(!board.stands_still_with_a_relative(popup));
+    }
+
+    #[test]
+    fn a_request_without_a_tab_goes_to_the_one_that_is_active_once_it_is_taken() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(false);
+        let mut desk = stage.tabs.desk();
+        let answered = std::thread::scope(|scope| {
+            let ask = || stage.tabs.hand_over(Request::Status, Origin::Cli).map(drop);
+            let asking = scope.spawn(ask);
+            std::thread::sleep(Duration::from_millis(100));
+            drop(stage.tabs.close(&mut desk, second).unwrap());
+            drop(desk);
+            asking.join().unwrap()
+        });
+        assert_eq!(answered, Ok(()));
     }
 }

@@ -154,6 +154,15 @@ impl Board {
         known.map(|tab| tab.family)
     }
 
+    pub fn leave_the_family(&self, tab: u64) {
+        let mut entries = self.entries();
+        entries.last_tab += 1;
+        let family = entries.last_tab;
+        if let Some(tab) = entries.tabs.iter_mut().find(|known| known.view.id == tab) {
+            tab.family = family;
+        }
+    }
+
     pub fn stands_still_with_a_relative(&self, tab: u64) -> bool {
         let family = self.family_of(tab);
         let entries = self.entries();

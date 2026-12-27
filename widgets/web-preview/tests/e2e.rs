@@ -189,6 +189,14 @@ const SCENARIOS: &[Scenario] = &[
         "a link and a frame of another site open popups as tabs",
         popups_of_links_and_frames,
     ),
+    (
+        "a popup that its opener writes is shown",
+        shows_a_written_popup,
+    ),
+    (
+        "tabs outlast a browser that is asked to end",
+        tabs_after_an_end,
+    ),
     ("a popup opens no local file", popup_of_a_local_file),
     ("a popup too many is closed and named", too_many_popups),
     (
@@ -520,6 +528,13 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             "<button id=pay onclick=\"window.open('/pay')\">pay</button><p id=state>waiting</p>\
              <script>localStorage.cart = 'tea'; document.cookie = 'login=mika';\
              addEventListener('message', (event) => { state.textContent = event.data })</script>",
+        ),
+        "/writes" => named(
+            "Writes",
+            "<button id=open onclick=\"const w = window.open('');\
+             w.document.body.innerHTML = '<button id=ok style=&quot;width: 390px; height: 800px;\
+             background: rgb(20, 90, 200)&quot;>ok</button>';\
+             w.document.querySelector('button').onclick = () => { window.heard = 'ok' }\">open</button>",
         ),
         "/pay" => named(
             "Pay",
@@ -2689,6 +2704,43 @@ fn acts_beside_a_frozen_page_it_cannot_reach(world: &World) {
         let said = session.ask(&["evaluate", "document.title", "--tab", &popup]);
         (said["page"]["value"] == "clicked").then_some(())
     });
+}
+
+fn shows_a_written_popup(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/writes"));
+    let mut window = Window::open(session);
+    let (opener, _) = opened_by_a_click(session, "#open");
+    window.until("the written popup", |window| {
+        (window.view().url == "about:blank").then_some(())
+    });
+    window.live_picture("the written page", |_, picture| {
+        shows_at(picture, (20.0, 400.0), BLUE)
+    });
+    let live = window.view().live;
+    for answer in window.press(live, (200.0, 300.0)) {
+        answer.unwrap();
+    }
+    until(LONG, "the click", || {
+        let said = session.ask(&["evaluate", "window.heard", "--tab", &opener]);
+        (said["page"]["value"] == "ok").then_some(())
+    });
+}
+
+fn tabs_after_an_end(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/one"));
+    for _ in 0..3 {
+        session.ask(&["tab", "new", &world.site.url("/second"), "--background"]);
+    }
+    let browser = session.running().browser;
+    // SAFETY: kill accesses no memory of this process; the browser is one this test started.
+    assert_eq!(unsafe { libc::kill(browser, libc::SIGTERM) }, 0);
+    let status = session.status_when("crashed tabs", |status| {
+        let tabs = status["result"]["tabs"].as_array().unwrap();
+        tabs.iter().all(|tab| tab["crashed"] == true)
+    });
+    assert_eq!(tabs_in(&status).len(), 4);
 }
 
 fn closes_itself(world: &World) {

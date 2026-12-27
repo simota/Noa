@@ -122,6 +122,7 @@ mod timeline;
 mod widget;
 
 pub use app::AppConfig;
+pub use app_actions::BuildInfo;
 pub use cli::{CliAction, Invocation, parse_invocation, run_action, unknown_action_message};
 pub use commands::{AppCommand, FontSizeAction, SearchAction, TerminalAction, ViewportScroll};
 pub use events::UserEvent;

@@ -7,6 +7,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The seed written to a missing config file the first time the user opens
@@ -76,18 +77,34 @@ fn about_notice(version: &str, copied: bool) -> String {
     format!("{version}\nThe terminal for running coding agents in parallel\n{clipboard}")
 }
 
+/// What `bin/noa`'s build script embeds about the build, for the About panel.
+/// Either is empty when it is not known.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuildInfo {
+    /// The commit's short hash.
+    pub git_hash: &'static str,
+    /// UTC `YYYY-MM-DD`.
+    pub build_date: &'static str,
+}
+
+static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
+
+impl BuildInfo {
+    /// Makes this the build the About panel names. The first call counts.
+    pub fn install(self) {
+        let _ = BUILD_INFO.set(self);
+    }
+}
+
 /// The About panel's version string: `CARGO_PKG_VERSION` extended with the
-/// build.rs-embedded git hash and UTC build date when both are available
+/// git hash and UTC build date of [`BuildInfo`] when both are available
 /// (R-6), else the plain crate version (R-5 — a non-git build environment).
 /// This extended form is About-panel-only; `cli.rs`'s `--version` and
 /// `noa-grid`'s XTVERSION/DA report both keep using the bare
 /// `CARGO_PKG_VERSION` (NFR-2).
 fn version_string() -> String {
-    compose_version(
-        env!("CARGO_PKG_VERSION"),
-        env!("NOA_GIT_HASH"),
-        env!("NOA_BUILD_DATE"),
-    )
+    let build = BUILD_INFO.get().copied().unwrap_or_default();
+    compose_version(env!("CARGO_PKG_VERSION"), build.git_hash, build.build_date)
 }
 
 /// Pure formatting logic behind [`version_string`], split out because

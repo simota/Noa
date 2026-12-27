@@ -6038,37 +6038,44 @@ mod tests {
     // it waited for was taken for its own, lost one.
     #[test]
     fn a_lost_spawn_never_takes_the_worker_of_a_spawn_it_waited_for() {
-        for more in [&[][..], &["--no-board"]] {
-            let mut board = with_pane(panel(0, None, false), 2);
-            board.label = Some(board_label(1));
-            let noa = LateNoa::start("worker", vec![board]);
-            let (mut first, mut second) = (noa.session(), noa.session());
-            std::thread::scope(|scope| {
-                let first = scope.spawn({
-                    let noa = &noa.dir;
-                    let line: Vec<&str> = ["spawn", "--cwd", noa.to_str().unwrap()]
-                        .into_iter()
-                        .chain(more.iter().copied())
-                        .chain(["--", "sleep", "1"])
-                        .collect();
-                    let Ok(Command::Spawn(spawn)) = parse_args(&args(&line)) else {
-                        panic!("{line:?} did not parse");
-                    };
-                    move || first.spawn(spawn, serde_json::Map::new(), run_attr::NewRun::SpawnTask)
-                });
-                if noa.worker_asked.recv_timeout(LATE * 10).is_err() {
-                    let ended = first.join().unwrap().map_err(|failure| failure.message);
-                    panic!("{more:?}: the first spawn asked for no worker: {ended:?}");
-                }
-                let lost = noa.spawn(&mut second, more);
-                assert_eq!(first.join().unwrap().ok(), Some(EXIT_OK));
-                assert_eq!(
-                    lost.map_err(|failure| failure.code),
-                    Err(EXIT_UNAVAILABLE),
-                    "{more:?}"
-                );
+        lost_spawn_takes_no_other_worker("worker", &[]);
+    }
+
+    #[test]
+    fn a_lost_boardless_spawn_never_takes_the_worker_of_a_spawn_it_waited_for() {
+        lost_spawn_takes_no_other_worker("worker-no-board", &["--no-board"]);
+    }
+
+    fn lost_spawn_takes_no_other_worker(name: &str, more: &[&str]) {
+        let mut board = with_pane(panel(0, None, false), 2);
+        board.label = Some(board_label(1));
+        let noa = LateNoa::start(name, vec![board]);
+        let (mut first, mut second) = (noa.session(), noa.session());
+        std::thread::scope(|scope| {
+            let first = scope.spawn({
+                let noa = &noa.dir;
+                let line: Vec<&str> = ["spawn", "--cwd", noa.to_str().unwrap()]
+                    .into_iter()
+                    .chain(more.iter().copied())
+                    .chain(["--", "sleep", "1"])
+                    .collect();
+                let Ok(Command::Spawn(spawn)) = parse_args(&args(&line)) else {
+                    panic!("{line:?} did not parse");
+                };
+                move || first.spawn(spawn, serde_json::Map::new(), run_attr::NewRun::SpawnTask)
             });
-        }
+            if noa.worker_asked.recv_timeout(LATE * 10).is_err() {
+                let ended = first.join().unwrap().map_err(|failure| failure.message);
+                panic!("{more:?}: the first spawn asked for no worker: {ended:?}");
+            }
+            let lost = noa.spawn(&mut second, more);
+            assert_eq!(first.join().unwrap().ok(), Some(EXIT_OK));
+            assert_eq!(
+                lost.map_err(|failure| failure.code),
+                Err(EXIT_UNAVAILABLE),
+                "{more:?}"
+            );
+        });
     }
 
     // Review finding: a board whose answer came too late released the lock

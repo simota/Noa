@@ -603,12 +603,13 @@ fn ac25_load_detail_fetches_a_number_once_and_retries_a_failure() {
             .count()
     };
 
-    rig.view_fails
-        .lock()
-        .unwrap()
-        .push_back(GhFailure::Failed("boom".into()));
+    // `gh` takes its failure from here: held, the first ask cannot be
+    // answered before the second one is made.
+    let mut fails = rig.view_fails.lock().unwrap();
+    fails.push_back(GhFailure::Failed("boom".into()));
     rig.feed.load_detail(42);
     rig.feed.load_detail(42); // already asked
+    drop(fails);
     wait("failed detail", || {
         matches!(rig.feed.view().details.get(&42), Some(Err(_)))
     });

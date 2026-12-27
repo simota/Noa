@@ -51,7 +51,7 @@ rm -rf "${raw_dir}"
 
 # ── 1. instrumented build of the headless ingest benches ────────────────
 echo "==> building instrumented benches"
-CARGO_TARGET_DIR="${instr_dir}" \
+CARGO_TARGET_DIR="${instr_dir}" CARGO_BUILD_BUILD_DIR="${instr_dir}" \
 RUSTFLAGS="-Cprofile-generate=${raw_dir}" \
   cargo build --release -p noa-grid \
     --example feed_bench --example bench_throughput

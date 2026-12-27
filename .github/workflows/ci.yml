@@ -17,26 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - run: rustup toolchain install 1.92.0 --profile minimal --no-self-update && rustup default 1.92.0
-      - name: Processes
-        shell: bash
-        run: |
-          sysctl -n hw.ncpu hw.memsize; which -a git; type -a sh
-          t() { python3 - "$@" <<'P'
-          import subprocess,sys,time
-          a=sys.argv[1:]; n=40; s=time.time()
-          for _ in range(n): subprocess.run(a,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-          print(f"{(time.time()-s)/n*1000:7.1f} ms", *a)
-          P
-          }
-          for g in $(which -a git); do t $g --version; t $g status; done
-          t /usr/bin/true; t /bin/sh -c true; t /bin/ps ax
-          real=$(xcrun -f git); echo "$real"; t "$real" --version
-          python3 -c "
-          import time
-          for d in (.001,.005,.02):
-            s=time.time()
-            for _ in range(50): time.sleep(d)
-            print('sleep',d,(time.time()-s)/50)"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -49,20 +29,32 @@ jobs:
       - name: Tests
         shell: bash
         run: |
+          set +e
+          naps() { python3 -c "
+          import time
+          for d in (.001,.005,.02):
+            s=time.time()
+            for _ in range(50): time.sleep(d)
+            print('sleep',d,round((time.time()-s)/50*1000,1),'ms')"; }
           for w in workflow ember web-preview; do
             cargo test --manifest-path widgets/$w/Cargo.toml --locked --no-run 2>&1 | grep Executable >bins-$w
-            for b in $(sed -n 's/.*(\(.*\))/\1/p' bins-$w); do
-              case $b in *integration_queue-* | */deps/${w//-/_}-*) ;; *) continue ;; esac
-              echo "## $b"
-              (cd widgets/$w && RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR=$PWD bash -c 'time "$0" -Zunstable-options --report-time' $b) >out 2>&1 &
-              pid=$!
-              sleep 15
-              top -l 2 -n 12 -o cpu -stats pid,command,cpu,time | tail -14
-              kid=$(pgrep -f "^$b" | head -1)
-              [ -n "$kid" ] && sample $kid 3 -mayDie -file s.txt >/dev/null 2>&1 && grep -A45 'Sort by top of stack' s.txt | head -30
-              wait $pid
-              grep -E 'test result|real|user|sys' out
-              grep -oE '^test .*<[0-9.]+s>' out | sed -E 's/^test (.*) \.\.\. ([^ ]+) <([0-9.]+)s>/\3 \1/' | sort -rn | head -25
-              grep -oE '<[0-9.]+s>' out | tr -d '<s>' | awk '{s+=$1} END {print "sum", s, NR}'
-            done
           done
+          round() {
+            echo "#### $1"; naps; top -l 2 -n 4 -o cpu -stats command,cpu | tail -4
+            for w in workflow ember web-preview; do
+              for b in $(sed -n 's/.*(\(.*\))/\1/p' bins-$w); do
+                case $b in *integration_queue-* | */deps/${w//-/_}-*) ;; *) continue ;; esac
+                echo "## $1 $(basename $b)"
+                (cd widgets/$w && export RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR=$PWD && time ../../$b -Zunstable-options --report-time) >out 2>&1
+                grep -E 'test result|real|user|sys' out | cut -c1-80
+                grep -oE '^test .*<[0-9.]+s>' out | sed -E 's/^test (.*) \.\.\. ([^ ]+) <([0-9.]+)s>/\3 \1/' | sort -rn | head -6
+              done
+            done
+          }
+          sed -i '' "s|$PWD/||" bins-*; head -3 bins-*
+          round default
+          sysctl kern.timer
+          sudo sysctl -w kern.timer.coalescing_enabled=0
+          round timer
+          sudo mdutil -a -i off
+          round timer+spotlight

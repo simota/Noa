@@ -1274,10 +1274,7 @@ fn no_previous_writer(panels: &[noa_ipc::Panel], job: &Job) -> Result<(), String
         if std::fs::canonicalize(&panel.cwd).ok().as_ref() == Some(&worktree)
             && panel.exit.is_none()
         {
-            return Err(
-                "同じ実装worktreeで生存中のペインがあります。停止を確認してから再試行してください"
-                    .into(),
-            );
+            return Err("同じ実装worktreeで生存中のペインがあります。停止を確認してから再試行してください".into());
         }
     }
     Ok(())
@@ -1298,7 +1295,9 @@ fn stage_paths(run_root: &Path, node: &Node, attempt: u32) -> (PathBuf, PathBuf)
 }
 
 fn bundle_blocked(why: &str) -> String {
-    format!("成果物は受領しましたが、実行の証跡束を保存できません。結果の照合を待っています: {why}")
+    format!(
+        "成果物は受領しましたが、実行の証跡束を保存できません。結果の照合を待っています: {why}"
+    )
 }
 
 fn validate_identity(job: &Job, report: &AgentReport) -> Result<(), String> {
@@ -1621,11 +1620,7 @@ mod tests {
             }
             assert!(matches!(target, noa_ipc::SpawnTarget::BoardTab { .. }));
             let outcome = std::mem::take(&mut *self.board_outcome.lock().unwrap());
-            let lost = || {
-                Err(noa_ipc::IpcError::OutcomeUnknown(
-                    "request timed out".into(),
-                ))
-            };
+            let lost = || Err(noa_ipc::IpcError::OutcomeUnknown("request timed out".into()));
             if matches!(outcome, BoardOutcome::NeitherOpenedNorReplied) {
                 return lost();
             }
@@ -1776,10 +1771,7 @@ mod tests {
 
     fn try_board(adapters: &mut Adapters) -> Option<u64> {
         let instance = adapters.connection.as_ref().unwrap().instance();
-        adapters
-            .reserve_board(&instance)
-            .ok()
-            .map(|board| board.pane)
+        adapters.reserve_board(&instance).ok().map(|board| board.pane)
     }
 
     #[test]
@@ -2061,10 +2053,7 @@ mod tests {
             "{observed:?}"
         );
         let panels = backend.panels.lock().unwrap();
-        assert_eq!(
-            (workers_on(&panels, 100), workers_on(&panels, 101)),
-            (20, 1)
-        );
+        assert_eq!((workers_on(&panels, 100), workers_on(&panels, 101)), (20, 1));
     }
 
     #[test]
@@ -2348,13 +2337,7 @@ mod tests {
 
         let observed = adapters.observe("run", "implement", 1, false);
         assert!(
-            matches!(
-                &observed,
-                Observation::Failed {
-                    retryable: false,
-                    ..
-                }
-            ),
+            matches!(&observed, Observation::Failed { retryable: false, .. }),
             "{observed:?}"
         );
     }
@@ -3043,12 +3026,7 @@ mod tests {
             ));
             let saved = adapters.load("run", "verify", 1).unwrap().unwrap();
             assert_eq!(saved.phase, Phase::Finishing);
-            assert!(
-                saved
-                    .finish_blocked
-                    .as_deref()
-                    .is_some_and(|m| m.contains("証跡束"))
-            );
+            assert!(saved.finish_blocked.as_deref().is_some_and(|m| m.contains("証跡束")));
         }
         drop(adapters);
         let mut reopened = Adapters::new(root.join("repository"), root.join("runs")).unwrap();

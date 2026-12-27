@@ -555,7 +555,9 @@ impl WorkflowDefinition {
                 NodeKind::Trigger => &[],
                 NodeKind::Plan => &[ArtifactKind::Task],
                 NodeKind::Implement => &[ArtifactKind::Plan, ArtifactKind::Task],
-                NodeKind::Review | NodeKind::Verify | NodeKind::Approval => &[ArtifactKind::Change],
+                NodeKind::Review | NodeKind::Verify | NodeKind::Approval => {
+                    &[ArtifactKind::Change]
+                }
                 NodeKind::PullRequest => &[ArtifactKind::Approval],
             };
             if !required.is_empty()

@@ -23,11 +23,12 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "0.3", features = ["NSString", "NSArray", "NSLocale"] }
 
-# The tests lay out and shape text through cosmic-text, and unoptimized this
-# dominates them. Only the crates of that path are optimized, and they are built
-# once per lockfile: a cold build takes a few seconds longer, while the tasks
-# widget's UI tests go from 65s to 34s on CI's Linux runner. Debug assertions
-# and overflow checks stay on.
+# The tests load the system fonts, lay out and shape text through cosmic-text,
+# and unoptimized this dominates them. Only the crates of that path are
+# optimized, and they are built once per lockfile: a cold build takes a few
+# seconds longer, while on CI the tasks widget's UI tests go from 65s to 34s
+# (Linux) and the review widget's from 58s to 23s (macOS, which has many more
+# fonts to parse). Debug assertions and overflow checks stay on.
 [profile.dev.package.font-types]
 opt-level = 3
 [profile.dev.package.read-fonts]
@@ -47,4 +48,12 @@ opt-level = 3
 [profile.dev.package.cosmic-text]
 opt-level = 3
 [profile.dev.package.taffy]
+opt-level = 3
+[profile.dev.package.fontdb]
+opt-level = 3
+[profile.dev.package.ttf-parser]
+opt-level = 3
+[profile.dev.package.slotmap]
+opt-level = 3
+[profile.dev.package.tinyvec]
 opt-level = 3

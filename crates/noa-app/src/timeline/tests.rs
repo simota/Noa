@@ -1511,6 +1511,42 @@ fn ac1_failed_read_during_rebuild_keeps_the_board_poisoned() {
     assert_eq!(after.seq, Seq(3));
 }
 
+/// Keeps what a child process between its `fork` and its `exec` has: another
+/// descriptor of every lock file taken.
+struct ForkedChild(Arc<parking_lot::Mutex<Vec<fs::File>>>);
+
+impl StoreIo for ForkedChild {
+    fn lock(&self, file: &fs::File) -> io::Result<()> {
+        RealIo.lock(file)?;
+        self.0.lock().push(file.try_clone()?);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_closed_store_leaves_no_lock_in_a_child_being_started() {
+    let root = temp_root("forked-lock");
+    let inherited = Arc::default();
+    let open_forking = || {
+        Store::open(
+            root.clone(),
+            INSTANCE.to_owned(),
+            StoreLimits::default(),
+            Box::new(ForkedChild(Arc::clone(&inherited))),
+        )
+        .unwrap()
+    };
+    let board_id = board(&mut open_forking(), "a").board_id;
+    // Locked for its creation first, then by a store that reopens it.
+    for held in [1, 2] {
+        assert_eq!(inherited.lock().len(), held);
+        ok::<PostResult>(post(
+            &mut open_forking(),
+            manual(&board_id, "cli", "r", input("t", "e")),
+        ));
+    }
+}
+
 #[test]
 fn ac1_failed_catch_up_after_lock_drops_the_writer() {
     let root = temp_root("lock-catch-up");

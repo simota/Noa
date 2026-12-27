@@ -221,9 +221,28 @@ enum Health {
     Corrupt(Corrupt),
 }
 
+/// A board's `lock` file while this store holds its `flock`.
+struct BoardLock(File);
+
+impl BoardLock {
+    fn take(io: &dyn StoreIo, file: File) -> io::Result<Self> {
+        io.lock(&file)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BoardLock {
+    /// Closing the file is not enough: a child process forked by another
+    /// thread has it open until its `exec`, and would keep the lock that long.
+    fn drop(&mut self) {
+        // SAFETY: `flock` on a descriptor this value owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// The lock and the append handle, held from the first write on.
 struct Writer {
-    _lock: File,
+    _lock: BoardLock,
     posts: File,
 }
 
@@ -672,16 +691,16 @@ impl Store {
         let board = self.boards.get_mut(id).expect("read_board loaded it");
         if board.writer.is_none() {
             let lock = open_private(io, &board.dir.join(LOCK), false).map_err(io_error)?;
-            if let Err(err) = io.lock(&lock) {
-                return Err(if err.kind() == io::ErrorKind::WouldBlock {
+            let lock = BoardLock::take(io, lock).map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
                     TimelineError::new(
                         TimelineErrorKind::Busy,
                         format!("board {id} is open for writing in another Noa"),
                     )
                 } else {
                     io_error(err)
-                });
-            }
+                }
+            })?;
             let posts = open_private(io, &board.posts_path(), true).map_err(io_error)?;
             // Whatever the previous holder wrote before we locked. The
             // writer is kept only once that is read: holding it means the
@@ -744,9 +763,8 @@ impl Store {
         };
         let created = (|| -> io::Result<Board> {
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            let lock = open_private(io, &dir.join(LOCK), false)?;
             // A fresh directory has no other holder.
-            io.lock(&lock)?;
+            let lock = BoardLock::take(io, open_private(io, &dir.join(LOCK), false)?)?;
             let posts = open_private(io, &dir.join(POSTS), true)?;
             io.sync_data(&posts)?;
             let meta = Meta {

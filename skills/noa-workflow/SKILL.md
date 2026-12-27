@@ -136,7 +136,8 @@ you left open is still reported. A `timeout` with a named key still in
   the run's worktree can leave files there that change the target.
 - **Agent stage with `input_sequence` set** (permission or question): read
   `message`, pick the reply implied by the objective (allow safe in-worktree
-  commands/tests), and submit:
+  commands/tests, and `web-preview-control` within the noa-orchestration skill's
+  unattended rules for web pages), and submit:
   ```sh
   "$wfc_sh" make-answer --status-file "$d/status.json" \
     --node "$NODE_ID" --answer "$ANSWER" --out "$d/req-answer-$NODE_ID.json"

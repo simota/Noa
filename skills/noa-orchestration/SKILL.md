@@ -232,6 +232,16 @@ prompts other than folder trust always wait for the human):
 - **Approve**: reading/editing inside that worktree, building, testing, linting,
   formatting, committing on `orch/…`, writing `$NOA_RESULT`, and the folder
   trust prompt of a worker you spawned in this repo or a worktree of it.
+- **Approve, for a web page**: starting the repo's dev server on a loopback
+  address, and `web-preview-control` outside the sandbox when the prompt shows
+  nothing else but its `web-preview.sh find-bin` lookup, `printf` text piped
+  into it, `jq` on its output or a redirect into the worktree. It must act on
+  the worker's own worktree (`--repo` absent or naming it) and be `status`,
+  `screenshot`, `console`, `network`, `inspect`, `click`, `type`, `evaluate`,
+  `feedback list`, `close`, or `open` of a `localhost`, `127.0.0.1` or `[::1]` address or a `file:` URL in that worktree.
+  `--out` must stay in the worktree, `evaluate` must only read, and `type` must
+  carry no credential. Refuse `open` of any other address and
+  `serve --browser`, which runs the program it names.
 - **Refuse** (Esc / "no"): pushing, publishing, deploying, writing/deleting
   outside the worktree, installing/downloading, changing config/credentials, or
   touching other panes.

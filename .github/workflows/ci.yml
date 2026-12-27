@@ -85,10 +85,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ steps.dependencies.outputs.hash }}
+          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ steps.dependencies.outputs.hash }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
       # macOS delays the timers of background processes, the runner's included,
       # to fire them together: on this runner a sleep of 5 ms took 20-27 ms.
@@ -106,11 +106,11 @@ jobs:
       # Only main saves, so pull requests restore main's cache and never
       # evict it from the repository's 10 GB quota with their own.
       - name: Trim build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'workflow_dispatch' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-trim-target.sh
 
       - name: Save build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'workflow_dispatch' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -192,10 +192,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-${{ steps.dependencies.outputs.hash }}
+          key: measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-${{ steps.dependencies.outputs.hash }}
           restore-keys: |
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-
-            cargo-v2-${{ runner.os }}-${{ runner.arch }}-1.92.0-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.cache }}-
+            measure-v3-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
       - name: Verify
         env:
@@ -205,11 +205,11 @@ jobs:
       # Only main saves, so pull requests restore main's cache and never
       # evict it from the repository's 10 GB quota with their own.
       - name: Trim build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'workflow_dispatch' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-trim-target.sh
 
       - name: Save build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name == 'workflow_dispatch' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

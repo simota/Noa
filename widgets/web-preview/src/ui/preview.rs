@@ -1527,7 +1527,7 @@ impl Preview {
     fn pointer_over_the_area(&self, tree: &UiTree) -> Option<Point> {
         let asked_at = &tree.get::<PageArea>(self.area)?.cursor_asked_at;
         asked_at.set(None);
-        // noa-gpui-core 0.5.0 tells where a still pointer is to `Widget::cursor` alone.
+        // noa-gpui-core 0.5.1 tells where a still pointer is to `Widget::cursor` alone.
         tree.cursor();
         let local = asked_at.take()?;
         let origin = tree.window_origin(self.area)?;
@@ -1543,7 +1543,7 @@ impl Preview {
             return;
         }
         if let Some(pos) = self.pointer_over_the_area(tree) {
-            // noa-gpui-core 0.5.0 hovers nothing once the hovered widget was hidden, and
+            // noa-gpui-core 0.5.1 hovers nothing once the hovered widget was hidden, and
             // then tells no widget that the pointer left the window.
             tree.dispatch(Event::PointerMove { pos }, text);
         }

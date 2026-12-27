@@ -12,7 +12,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -106,11 +106,11 @@ jobs:
       # Only main saves, so pull requests restore main's cache and never
       # evict it from the repository's 10 GB quota with their own.
       - name: Trim build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-trim-target.sh
 
       - name: Save build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -205,11 +205,11 @@ jobs:
       # Only main saves, so pull requests restore main's cache and never
       # evict it from the repository's 10 GB quota with their own.
       - name: Trim build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/ci-trim-target.sh
 
       - name: Save build cache
-        if: success() && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.cache.outputs.cache-hit != 'true'
+        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

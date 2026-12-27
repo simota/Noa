@@ -27,6 +27,7 @@ pub(super) type Answers = mpsc::Sender<Result<Answer>>;
 
 const TIME_TO_PREPARE: Duration = Duration::from_secs(10);
 const PAGE_LOOK_INTERVAL: Duration = Duration::from_millis(50);
+const LEAST_BETWEEN_BOX_LOOKS: Duration = Duration::from_millis(30);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
@@ -232,6 +233,10 @@ enum Then {
         taker: Option<Taker>,
     },
     Taken(Taker),
+    BoxSeen {
+        look: u64,
+        node: i64,
+    },
     Width,
     CaptureAll,
     Captured {
@@ -248,6 +253,13 @@ enum Then {
     Resized(Viewport),
     CastStarted(u64),
     CastStopped,
+}
+
+struct BoxLook {
+    number: u64,
+    unanswered: usize,
+    of_the_picture_at: Instant,
+    until: Instant,
 }
 
 struct Step {
@@ -667,6 +679,8 @@ pub(super) struct Page {
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
+    box_look: Option<BoxLook>,
+    last_box_look: Option<Instant>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -827,6 +841,8 @@ impl Page {
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
+                box_look: None,
+                last_box_look: None,
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -1398,15 +1414,12 @@ impl Page {
             }
             Turn::Ends(looked) => looked,
         };
-        let done = looked.and_then(|Looked { element, scroll }| match looking.purpose {
+        let done = looked.and_then(|Looked { element, place }| match looking.purpose {
             Purpose::Description => Ok(Reply::Element(Box::new(element))),
             Purpose::Annotation { frame, comment } => {
                 state.annotate(frame, Mark::Element(Box::new(element)), comment)
             }
-            Purpose::Note { text, selector } => {
-                let place = scroll.map(|scroll| (element.rect, scroll));
-                state.add_note(text, Some(selector), place)
-            }
+            Purpose::Note { text, selector } => state.add_note(text, Some(selector), place),
         });
         self.finish(job, done.map(plain));
     }
@@ -2622,7 +2635,55 @@ impl Page {
         state.no_picture = (now >= awaited.due).then(|| awaited.reason());
     }
 
+    fn look_at_the_boxes(&mut self, state: &mut State, now: Instant) {
+        let is_looking = self.box_look.as_ref().is_some_and(|look| now < look.until);
+        let is_too_early = self
+            .last_box_look
+            .is_some_and(|last| now < last + LEAST_BETWEEN_BOX_LOOKS);
+        if is_looking || is_too_early {
+            return;
+        }
+        let Some((of_the_picture_at, nodes)) = state.boxes_to_look_at() else {
+            return;
+        };
+        let number = self.number();
+        self.last_box_look = Some(now);
+        self.box_look = Some(BoxLook {
+            number,
+            unanswered: nodes.len(),
+            of_the_picture_at,
+            until: now + self.limits.answer,
+        });
+        for node in nodes {
+            let then = Then::BoxSeen { look: number, node };
+            self.send(
+                "DOM.getBoxModel",
+                json!({"backendNodeId": node}),
+                None,
+                then,
+            );
+        }
+    }
+
+    fn on_box_seen(&mut self, state: &mut State, look: u64, node: i64, answer: Result<Value>) {
+        let Some(present) = self
+            .box_look
+            .as_mut()
+            .filter(|present| present.number == look)
+        else {
+            return;
+        };
+        present.unanswered -= 1;
+        let of_the_picture_at = present.of_the_picture_at;
+        if present.unanswered == 0 {
+            self.box_look = None;
+        }
+        let rect = answer.ok().and_then(|model| inspect::border_in(&model));
+        state.see_the_box(node, rect, of_the_picture_at);
+    }
+
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
+        self.look_at_the_boxes(state, now);
         for (step, error) in std::mem::take(&mut self.unsent) {
             self.on_step(state, step, Err(error));
         }
@@ -2727,6 +2788,7 @@ impl Page {
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::CastStarted(cast), _) => self.on_cast_started(state, cast, answer),
             (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
+            (Then::BoxSeen { look, node }, _) => self.on_box_seen(state, look, node, answer),
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
                     self.on_not_stopped(state, begun, child, error);
@@ -2881,6 +2943,7 @@ impl Page {
             | Then::Search
             | Then::Resized(_)
             | Then::CastStarted(_)
+            | Then::BoxSeen { .. }
             | Then::CastStopped => {}
         }
     }
@@ -3254,6 +3317,8 @@ impl Page {
     }
 
     fn on_commit(&mut self, state: &mut State, params: &Value) {
+        state.begin_another_document();
+        self.box_look = None;
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.arriving.clear();
         self.leaving = None;
@@ -3304,7 +3369,6 @@ impl Page {
     }
 
     fn show_commit(&mut self, state: &mut State, params: &Value) {
-        state.begin_another_document();
         let frame = &params["frame"];
         let url = committed_url(params);
         let unreachable = text_of(frame, "unreachableUrl");
@@ -8432,6 +8496,32 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let reason = error.message;
         assert_eq!(bench.shows(), (SECOND, &Load::Failed { reason }));
         assert_eq!(bench.state.view().target, target);
+    }
+
+    #[test]
+    fn a_document_that_comes_out_of_turn_takes_the_boxes_away_too() {
+        let mut bench = Bench::new();
+        let place = crate::model::CssRect {
+            x: 1.0,
+            y: 1.0,
+            width: 5.0,
+            height: 5.0,
+        };
+        let selector = Some("#save".to_owned());
+        let placed = Some(inspect::Place {
+            rect: place,
+            scroll: (0.0, 0.0),
+            node: None,
+        });
+        bench.state.add_note("A".into(), selector, placed).unwrap();
+        let (_older, _newer) = (bench.open(FIRST), bench.open(SECOND));
+        bench.navigated(0, json!({"loaderId": loader_of(FIRST)}));
+        bench.commit(FIRST);
+        bench.settle();
+        let Reply::Notes(notes) = bench.state.listed_notes() else {
+            panic!("no notes");
+        };
+        assert_eq!((&notes[0].selector, &notes[0].rect), (&None, &None));
     }
 
     #[test]

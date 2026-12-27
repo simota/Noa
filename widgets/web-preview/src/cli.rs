@@ -75,8 +75,8 @@ with a box around the element --selector names; note clear takes all away.
 Notes change nothing on the page. --annotated makes a second picture or video of
 the same take, \"annotated_path\", with the boxes, and with the texts below the
 page. A video follows the notes as they are added and cleared, and marks each
-click. In a video a box is there only while the page is scrolled as it was when
-the note was added; in a screenshot it is measured again, and
+click. In a video a box is there only while its element is where it was when the
+note was added; in a screenshot it is measured again, and
 \"notes_without_box\" numbers the notes whose element is gone, off the screen or
 moved meanwhile.
 Another document takes all boxes away. The texts stay. With --out
@@ -1074,32 +1074,40 @@ fn notes_output(notes: &[Note]) -> Output {
     }
 }
 
-fn width_in_css(identity: &Path) -> Result<f64> {
-    match ask(identity, &Request::PageWidth)? {
-        Reply::Value(width) => width.as_f64().filter(|width| *width >= 1.0).ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "ページの幅が分からないため、注釈を付けられません",
-            )
-        }),
-        _ => Err(unexpected()),
+#[derive(PartialEq)]
+struct Measured {
+    css_width: Option<f64>,
+    places: Vec<Option<CssRect>>,
+}
+
+fn unless_the_page_changed<T>(measured: Result<T>) -> Result<Option<T>> {
+    match measured {
+        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::Conflict) => Ok(None),
+        measured => measured.map(Some),
     }
 }
 
-fn places(identity: &Path, notes: &[Note]) -> Result<Vec<Option<CssRect>>> {
+fn measured(identity: &Path, notes: &[Note]) -> Result<Measured> {
     let place = |note: &Note| {
         let Some(selector) = &note.selector else {
             return Ok(None);
         };
         let target = Target::Selector(selector.clone());
-        match ask(identity, &Request::Inspect { target }) {
-            Ok(Reply::Element(element)) => Ok(Some(element.rect)),
-            Ok(_) => Err(unexpected()),
-            Err(error) if error.code == ErrorCode::NotFound => Ok(None),
-            Err(error) => Err(error),
+        match unless_the_page_changed(ask(identity, &Request::Inspect { target }))? {
+            Some(Reply::Element(element)) => Ok(Some(element.rect)),
+            Some(_) => Err(unexpected()),
+            None => Ok(None),
         }
     };
-    notes.iter().map(place).collect()
+    let css_width = match unless_the_page_changed(ask(identity, &Request::PageWidth))? {
+        Some(Reply::Value(width)) => width.as_f64().filter(|width| *width >= 1.0),
+        Some(_) => return Err(unexpected()),
+        None => None,
+    };
+    Ok(Measured {
+        css_width,
+        places: notes.iter().map(place).collect::<Result<_>>()?,
+    })
 }
 
 struct Annotated {
@@ -1111,23 +1119,26 @@ fn annotated_picture(
     identity: &Path,
     shot: &Path,
     noted: &[Note],
-    before: &[Option<CssRect>],
+    before: &Measured,
 ) -> Result<Annotated> {
-    let after = places(identity, noted)?;
+    let after = measured(identity, noted)?;
     let latest = notes(identity, &Request::Notes)?;
     let png = fs::read(shot).map_err(|error| not_written(shot, error))?;
     let image = frame::decode(ImageFormat::Png, &png)?;
-    let css_width = width_in_css(identity)?;
+    let css_width = after
+        .css_width
+        .filter(|_| before.css_width == after.css_width);
     let mut boxed = noted.to_vec();
     for (number, note) in boxed.iter_mut().enumerate() {
         let is_of_this_page = latest
             .get(number)
             .is_some_and(|latest| latest.selector == note.selector);
-        let stood_still = before[number] == after[number];
-        note.rect = after[number]
+        let stood_still = before.places[number] == after.places[number];
+        note.rect = after.places[number]
             .filter(|_| is_of_this_page && stood_still)
-            .filter(|rect| annotate::shows(&image, css_width, *rect));
+            .filter(|rect| css_width.is_some_and(|width| annotate::shows(&image, width, *rect)));
     }
+    let css_width = css_width.unwrap_or(image.width.into());
     let image = narration::picture(image, css_width, Viewport::SCALE as f32, &boxed)?;
     let path = annotated_beside(shot);
     paths::write_private(&path, &frame::encode_png(&image)?)?;
@@ -1160,7 +1171,11 @@ fn screenshot(
             "説明がありません。note add で付けてから撮影してください",
         ));
     }
-    let before = places(identity, &notes)?;
+    let before = if annotated {
+        Some(measured(identity, &notes)?)
+    } else {
+        None
+    };
     let Reply::Shot(Shot {
         path,
         width,
@@ -1171,7 +1186,7 @@ fn screenshot(
     };
     let mut result = json!({ "width": width, "height": height });
     let mut annotated_made = None;
-    if annotated {
+    if let Some(before) = before {
         let made = annotated_picture(identity, &path, &notes, &before)?;
         result["notes_without_box"] = json!(made.without_a_box);
         annotated_made = Some(made.path);
@@ -1216,9 +1231,10 @@ fn compare(identity: &Path, sides: &[PathBuf; 2], out: PathBuf) -> Result<Output
             }))
         })
     };
-    let tidied = fs::remove_dir_all(&drafts).map_err(|error| not_written(&drafts, error));
+    if let Err(left) = fs::remove_dir_all(&drafts) {
+        eprintln!("一時ファイルを削除できません: {}: {left}", drafts.display());
+    }
     let result = made?;
-    tidied?;
     Ok(Output {
         result,
         page: Value::Null,

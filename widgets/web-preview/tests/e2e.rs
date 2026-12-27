@@ -501,6 +501,12 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
              height: 40px; background: rgb(20, 140, 60)'></div>\
              <script>Object.defineProperty(window, 'visualViewport', {value: {width: 195}})</script>",
         ),
+        "/list" => named(
+            "List",
+            "<div id=list style='height: 200px; overflow: auto'><div style='height: 60px'></div>\
+             <button id=mark style='display: block; width: 80px; height: 40px'>a</button>\
+             <div style='height: 900px'></div></div>",
+        ),
         "/tall" => named(
             "Tall",
             "<div id=mark style='margin-top: 200px; width: 80px; height: 40px;\
@@ -2157,16 +2163,20 @@ fn annotated_screenshot(world: &World) {
 
 fn boxes_and_scrolls(world: &World) {
     let session = &world.shared;
-    for viewport in ["mobile", "801x600"] {
-        session.open_at(&world.site.url("/tall"), viewport);
-        session.evaluate("scrollTo(0, 40)");
+    for (page, viewport, scrolls) in [
+        ("/tall", "390x844", "scrollTo"),
+        ("/tall", "801x600", "scrollTo"),
+        ("/list", "700x600", "list.scrollTo"),
+    ] {
+        session.open_at(&world.site.url(page), viewport);
+        session.evaluate(&format!("{scrolls}(0, 40)"));
         session.ask(&["note", "clear"]);
         session.ask(&["note", "add", "目印", "--selector", "#mark"]);
         session.ask(&["record", "start"]);
         thread::sleep(Duration::from_millis(300));
-        session.evaluate("scrollTo(0, 90)");
+        session.evaluate(&format!("{scrolls}(0, 90)"));
         thread::sleep(Duration::from_millis(300));
-        session.evaluate("scrollTo(0, 40)");
+        session.evaluate(&format!("{scrolls}(0, 40)"));
         thread::sleep(Duration::from_millis(300));
         let out = session.repo.join(format!("{viewport}.mov"));
         let line = [

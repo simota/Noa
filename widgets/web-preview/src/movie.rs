@@ -20,6 +20,7 @@ const INDEX_WITHOUT_ROWS: u64 = 1_024;
 const INDEX_OF_A_SAMPLE: u64 = 20;
 pub const INDEX_OF_REPEATS: u64 =
     MAX_RECORDING.as_millis() as u64 / LONGEST_SAMPLE_MS as u64 * INDEX_OF_A_SAMPLE;
+const MAX_PICTURE: u32 = 64 * 1024 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
 const LONGEST_MOVIE_MS: u32 = MAX_RECORDING.as_millis() as u32 + 1_000;
 const DOTS_PER_INCH: u32 = 72 << 16;
@@ -220,7 +221,7 @@ impl Movie {
         let places: Vec<(u64, u32)> = offsets.zip(lengths).collect();
         let is_in_the_file = |&(offset, length): &(u64, u32)| {
             let after = offset.checked_add(length.into());
-            after.is_some_and(|after| after <= end)
+            length <= MAX_PICTURE && after.is_some_and(|after| after <= end)
         };
         if places.is_empty() || !places.iter().all(is_in_the_file) {
             return None;
@@ -238,14 +239,19 @@ impl Movie {
                 end_ms = end_ms.checked_add(duration)?;
             }
         }
-        if samples.len() < places.len() || end_ms > LONGEST_MOVIE_MS {
+        let (width, height) = (side(32)?, side(34)?);
+        if samples.len() < places.len()
+            || !(1..=LONGEST_MOVIE_MS).contains(&end_ms)
+            || width == 0
+            || height == 0
+        {
             return None;
         }
         samples.dedup_by_key(|sample| sample.offset);
         Some(Movie {
             file,
-            width: side(32)?,
-            height: side(34)?,
+            width,
+            height,
             end,
             end_ms,
             samples,
@@ -472,5 +478,37 @@ mod tests {
         bytes[row - 1] += 1;
         std::fs::write(&path, bytes).unwrap();
         assert!(Movie::open(&path).is_err(), "one more place than lengths");
+    }
+
+    #[test]
+    fn a_picture_larger_than_any_browser_sends_is_refused_before_it_is_read() {
+        const LARGE: u32 = 2 << 30;
+
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let mut movie = Movie::create(&path, (390, 844)).unwrap();
+        movie.add(0, b"first").unwrap();
+        movie.end += u64::from(LARGE);
+        movie.samples[0].length = LARGE;
+        movie.finish(40).unwrap();
+        assert!(Movie::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_movie_without_a_duration_or_a_size_does_not_open() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let whole = finished(&path, 40);
+        let (duration, width) = (at(&whole, b"stts") + 16, at(&whole, b"jpeg") + 28);
+        assert_eq!(
+            whole[width..width + 4],
+            [390u16.to_be_bytes(), 844u16.to_be_bytes()].concat()
+        );
+        for (at, length) in [(duration, 4), (width, 2), (width + 2, 2)] {
+            let mut bytes = whole.clone();
+            bytes[at..at + length].fill(0);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Movie::open(&path).is_err(), "{at}");
+        }
     }
 }

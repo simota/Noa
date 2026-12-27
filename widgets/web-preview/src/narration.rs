@@ -13,6 +13,7 @@ use crate::{caption, jpeg};
 
 const CLICK_IS_SHOWN_FOR_MS: u32 = 700;
 const GAP: u32 = 16;
+const LEAST_LABEL_WIDTH: f32 = 80.0;
 
 fn lines(notes: &[Note]) -> Vec<String> {
     let numbered = (1..).zip(notes);
@@ -222,7 +223,9 @@ struct Sides {
 
 impl Sides {
     fn of([before, after]: [(u32, u32); 2], dots: f32) -> Result<Sides> {
-        let label = |text: &str, width| caption::strip(&[text.to_owned()], width, dots);
+        let least = (LEAST_LABEL_WIDTH * dots) as u32;
+        let label =
+            |text: &str, width: u32| caption::strip(&[text.to_owned()], width.max(least), dots);
         Ok(Sides {
             labels: [label("Before", before.0)?, label("After", after.0)?],
             height: before.1.max(after.1),
@@ -267,7 +270,7 @@ fn put(onto: &mut Rgba, picture: &Rgba, (left, top): (u32, u32)) {
 pub fn compare_pictures(paths: [&Path; 2]) -> Result<Rgba> {
     let read = |path: &Path| {
         let bytes = std::fs::read(path).map_err(|error| unreadable(path, error))?;
-        frame::decode(ImageFormat::Png, &bytes)
+        frame::decode_annotated_png(&bytes)
     };
     let pictures = [read(paths[0])?, read(paths[1])?];
     let sizes = [0, 1].map(|side: usize| (pictures[side].width, pictures[side].height));

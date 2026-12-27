@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::devtools::{Recorder, now_ms, shown_text, shown_url};
 use super::film::{Film, PlacedNote, Shown, already_recording, no_recording};
+use super::inspect::Place;
 use super::page::{
     Answers, Limits, Page, Purpose, Unprepared, held_for_annotating, is_answered_while_frozen,
     plain, reply,
@@ -22,8 +23,8 @@ use crate::feedback::annotate::{self, Overlay};
 use crate::feedback::prompt;
 use crate::frame::Rgba;
 use crate::limits::{
-    MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_NOTES, MAX_SHOTS, MAX_STILLS,
-    STOP_GRACE,
+    MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_FRAME_SIDE, MAX_NOTE_CHARS, MAX_NOTES, MAX_SHOTS,
+    MAX_STILLS, STOP_GRACE,
 };
 use crate::model::{
     Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level, Load,
@@ -326,6 +327,7 @@ pub(super) struct State {
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     is_picture_outdated: bool,
+    boxes_not_seen_since: Option<Instant>,
     last_frame: u64,
     pub(super) live: u64,
     target: u64,
@@ -360,6 +362,7 @@ impl State {
             watchers: Vec::new(),
             picture: None,
             is_picture_outdated: false,
+            boxes_not_seen_since: None,
             last_frame: 0,
             live: now_ms,
             target: now_ms,
@@ -436,7 +439,10 @@ impl State {
         let Some((_, bytes)) = &self.picture else {
             return;
         };
+        let Viewport { width, height, .. } = self.viewport;
+        let is_sent_in_full = width.max(height) <= MAX_FRAME_SIDE;
         if frame::jpeg_size(bytes).is_ok_and(|size| self.viewport.is_filled_by(size))
+            && is_sent_in_full
             && !self.is_picture_outdated
         {
             self.film_the_picture();
@@ -452,7 +458,36 @@ impl State {
                 scroll: self.scroll,
                 viewport: self.viewport,
             };
-            film.on_picture(bytes, shown, Instant::now());
+            let now = Instant::now();
+            film.on_picture(bytes, shown, now);
+            self.boxes_not_seen_since.get_or_insert(now);
+        }
+    }
+
+    pub(super) fn boxes_to_look_at(&mut self) -> Option<(Instant, Vec<i64>)> {
+        if !self.is_filmed() {
+            return None;
+        }
+        let since = self.boxes_not_seen_since.take()?;
+        let nodes: Vec<i64> = self.notes.iter().filter_map(|note| note.node).collect();
+        (!nodes.is_empty()).then_some((since, nodes))
+    }
+
+    pub(super) fn see_the_box(&mut self, node: i64, rect: Option<CssRect>, seen_at: Instant) {
+        let mut is_any_changed = false;
+        for placed in &mut self.notes {
+            if placed.node != Some(node) {
+                continue;
+            }
+            let is_in_place = match (rect, placed.note.rect) {
+                (Some(rect), Some(noted)) => is_near(rect, noted),
+                _ => false,
+            };
+            is_any_changed |= is_in_place != placed.is_in_place;
+            placed.is_in_place = is_in_place;
+        }
+        if is_any_changed && let Some(film) = &mut self.film {
+            film.on_notes(&self.notes, seen_at);
         }
     }
 
@@ -466,7 +501,7 @@ impl State {
         &mut self,
         text: String,
         selector: Option<String>,
-        place: Option<(CssRect, (f64, f64))>,
+        place: Option<Place>,
     ) -> Result<Reply> {
         if self.notes.len() >= MAX_NOTES {
             return Err(Error::new(
@@ -474,20 +509,24 @@ impl State {
                 format!("説明は {MAX_NOTES} 件までです。note clear で消してから追加してください"),
             ));
         }
-        let (rect, scroll) = place.unzip();
+        let (rect, scroll, node) = place.map_or((None, (0.0, 0.0), None), |place| {
+            (Some(place.rect), place.scroll, place.node)
+        });
         self.notes.push(PlacedNote {
             note: Note {
                 text,
                 selector,
                 rect,
             },
-            scroll: scroll.unwrap_or_default(),
+            scroll,
+            node,
+            is_in_place: true,
         });
         self.film_the_notes();
         Ok(self.listed_notes())
     }
 
-    fn listed_notes(&self) -> Reply {
+    pub(super) fn listed_notes(&self) -> Reply {
         Reply::Notes(
             self.notes
                 .iter()
@@ -513,8 +552,11 @@ impl State {
 
     pub(super) fn begin_another_document(&mut self) {
         self.is_picture_outdated = true;
-        for PlacedNote { note, .. } in &mut self.notes {
-            (note.selector, note.rect) = (None, None);
+        if let Some(film) = &mut self.film {
+            film.on_another_document();
+        }
+        for PlacedNote { note, node, .. } in &mut self.notes {
+            (note.selector, note.rect, *node) = (None, None, None);
         }
         self.film_the_notes();
     }
@@ -736,6 +778,11 @@ struct Worker {
     last_cli: Option<Instant>,
     last_message: Instant,
     ended: Arc<Mutex<Option<String>>>,
+}
+
+fn is_near(one: CssRect, other: CssRect) -> bool {
+    let sides = |rect: CssRect| [rect.x, rect.y, rect.width, rect.height];
+    std::iter::zip(sides(one), sides(other)).all(|(one, other)| (one - other).abs() < 1.0)
 }
 
 fn not_ready(phase: &Phase) -> Error {
@@ -1370,8 +1417,9 @@ impl Worker {
     }
 
     fn add_note(&mut self, text: String, selector: Option<String>, answer: Answers) {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let length = text.chars().count();
-        let added = if text.trim().is_empty() || length > MAX_NOTE_CHARS {
+        let added = if text.is_empty() || length > MAX_NOTE_CHARS {
             Err(Error::new(
                 ErrorCode::InvalidRequest,
                 format!("説明は 1〜{MAX_NOTE_CHARS} 文字で指定してください（{length} 文字）"),
@@ -3768,7 +3816,7 @@ mod tests {
     fn a_host_that_starts_removes_what_a_killed_one_left_unfinished() {
         let files = scratch();
         let recordings = files.path().join("recordings");
-        let [unfinished, finished] = ["1", "2"].map(|name| recordings.join(name));
+        let [unfinished, finished] = [1, 2].map(|id| recordings::directory_of(files.path(), id));
         for directory in [&recordings, &unfinished, &finished] {
             paths::private_dir(directory).unwrap();
         }
@@ -3866,5 +3914,77 @@ mod tests {
         stage.wait_for_calls("Page.startScreencast", casts + 1);
         picture_arrives(&stage, picture_of(320, 200));
         assert_eq!(recorded(&stage, 0).ended, RecordingEnd::Resized);
+    }
+
+    #[test]
+    fn a_note_on_a_new_page_has_no_box_until_a_picture_of_that_page_comes() {
+        let stage = Stage::opened();
+        film(&stage);
+        stage.commit("http://localhost:3000/next");
+        stage.emit(PAGE, "Page.loadEventFired", json!({}));
+        stage.settle();
+        stage.ask_from_shell(note("A", Some("#save"))).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        picture_arrives(&stage, picture_of(320, 200));
+        let story = story_of(&recorded(&stage, 0));
+        let boxed: Vec<bool> = story
+            .scenes
+            .iter()
+            .filter_map(|scene| scene.notes.first())
+            .map(|note| note.rect.is_some())
+            .collect();
+        assert_eq!(boxed, [false, true]);
+    }
+
+    #[test]
+    fn a_picture_that_was_made_smaller_for_the_window_begins_no_recording() {
+        let stage = Stage::opened();
+        let viewport = Viewport::custom(2561, 200).unwrap();
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        stage.host.attach(Outbox::new());
+        stage.wait_for_calls("Page.startScreencast", 1);
+        picture_arrives(&stage, picture_of(2560, 200));
+        begins_only_with(&stage, picture_of(2561, 200));
+    }
+
+    fn answer_boxes_at(stage: &Stage, y: f64) {
+        let border = [10.0, y, 110.0, y, 110.0, y + 40.0, 10.0, y + 40.0];
+        let answer = Ok(json!({"model": {"border": border}}));
+        stage.browser.cdp.answer("DOM.getBoxModel", answer);
+    }
+
+    #[test]
+    fn a_box_is_shown_only_while_its_element_is_where_it_was() {
+        let stage = Stage::opened();
+        let described = json!({"node": {"nodeName": "BUTTON", "backendNodeId": 70}});
+        stage.browser.cdp.answer("DOM.describeNode", Ok(described));
+        film(&stage);
+        stage.ask_from_shell(note("A", Some("#save"))).unwrap();
+        for y in [20.0, 90.0, 20.0] {
+            answer_boxes_at(&stage, y);
+            thread::sleep(Duration::from_millis(60));
+            picture_arrives(&stage, picture_of(320, 200));
+            thread::sleep(Duration::from_millis(60));
+        }
+        let story = story_of(&recorded(&stage, 0));
+        let boxed: Vec<bool> = story
+            .scenes
+            .iter()
+            .filter_map(|scene| scene.notes.first())
+            .map(|note| note.rect.is_some())
+            .collect();
+        assert_eq!(boxed, [true, false, true]);
+    }
+
+    #[test]
+    fn a_note_is_one_paragraph() {
+        let stage = Stage::opened();
+        let text = format!(" 一行目{}二行目 ", "\n\u{2028}\u{b}".repeat(40));
+        let Ok(Reply::Notes(notes)) = stage.ask_from_shell(note(&text, None)) else {
+            panic!("the note was not added");
+        };
+        assert_eq!(notes[0].text, "一行目 二行目");
+        let blank = stage.ask_from_shell(note("\n\n", None));
+        assert_eq!(code(blank), ErrorCode::InvalidRequest);
     }
 }

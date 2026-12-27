@@ -6,32 +6,116 @@ use crate::limits::MAX_RECORDINGS;
 
 pub const FINISHED: &str = "recording.mov";
 pub const UNFINISHED: &str = "unfinished.mov";
+const ID_DIGITS: usize = 20;
 
 pub fn directory(state: &Path) -> PathBuf {
     state.join("recordings")
 }
 
-fn by_whether_finished(state: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let entries = match fs::read_dir(directory(state)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
-    };
-    let mut recordings = entries
+pub fn directory_of(state: &Path, id: u64) -> PathBuf {
+    directory(state).join(format!("{id:0ID_DIGITS$}"))
+}
+
+fn is_a_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
+}
+
+fn is_named_by_an_id(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| {
+        name.len() == ID_DIGITS && name.bytes().all(|digit| digit.is_ascii_digit())
+    })
+}
+
+fn all(state: &Path) -> io::Result<Vec<PathBuf>> {
+    let directory = directory(state);
+    if !is_a_directory(&directory) {
+        return Ok(Vec::new());
+    }
+    let mut recordings = fs::read_dir(directory)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<io::Result<Vec<_>>>()?;
+    recordings.retain(|path| is_named_by_an_id(path) && is_a_directory(path));
     recordings.sort_unstable();
-    let is_finished = |recording: &PathBuf| recording.join(FINISHED).is_file();
-    Ok(recordings.into_iter().partition(is_finished))
+    Ok(recordings)
+}
+
+fn was_never_finished(recording: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(recording)? {
+        if entry?.file_name() != UNFINISHED {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn keep_the_newest(state: &Path) -> io::Result<()> {
-    let (finished, _) = by_whether_finished(state)?;
+    let mut finished = all(state)?;
+    finished.retain(|recording| recording.join(FINISHED).is_file());
     let surplus = finished.len().saturating_sub(MAX_RECORDINGS);
     finished[..surplus].iter().try_for_each(fs::remove_dir_all)
 }
 
 pub fn remove_what_was_never_finished(state: &Path) -> io::Result<()> {
-    let (_, unfinished) = by_whether_finished(state)?;
-    unfinished.iter().try_for_each(fs::remove_dir_all)
+    for recording in all(state)? {
+        if was_never_finished(&recording)? {
+            fs::remove_dir_all(recording)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::testkit::scratch;
+
+    fn put(directory: &Path, file: Option<&str>) {
+        fs::create_dir_all(directory).unwrap();
+        if let Some(file) = file {
+            fs::write(directory.join(file), b"kept").unwrap();
+        }
+    }
+
+    #[test]
+    fn only_what_a_recording_left_is_removed() {
+        let state = scratch();
+        let recordings = directory(state.path());
+        let id = |number: u32| recordings.join(format!("{number:020}"));
+        put(&id(1), Some(UNFINISHED));
+        put(&id(2), None);
+        let others = [recordings.join("backup"), id(3), id(4)];
+        put(&others[0], Some("notes.txt"));
+        put(&others[1], Some("notes.txt"));
+        put(&others[2], Some(FINISHED));
+        remove_what_was_never_finished(state.path()).unwrap();
+        assert!(!id(1).exists() && !id(2).exists());
+        assert!(others.iter().all(|other| other.is_dir()));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_directory_is_not_followed() {
+        let (state, elsewhere) = (scratch(), scratch());
+        let recording = elsewhere.path().join(format!("{:020}", 1));
+        put(&recording, Some(UNFINISHED));
+        symlink(elsewhere.path(), directory(state.path())).unwrap();
+        remove_what_was_never_finished(state.path()).unwrap();
+        assert!(recording.is_dir());
+    }
+
+    #[test]
+    fn only_recordings_count_among_the_newest() {
+        let state = scratch();
+        let recordings = directory(state.path());
+        let foreign = recordings.join("0-backup");
+        put(&foreign, Some(FINISHED));
+        for number in 0..MAX_RECORDINGS {
+            put(&recordings.join(format!("{number:020}")), Some(FINISHED));
+        }
+        keep_the_newest(state.path()).unwrap();
+        assert!(foreign.is_dir());
+        assert!(recordings.join(format!("{:020}", 0)).is_dir());
+    }
 }

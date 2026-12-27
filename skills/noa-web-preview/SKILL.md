@@ -146,10 +146,8 @@ shows. Without `--annotated` there is only the plain one.
 - `record start` answers when the first picture is taken. Leave a second or two
   after each step: a viewer has to read it.
 - A note stays until `note clear`, which takes all of them. In a video its box is
-  there only while the page is scrolled as it was when you added it, and it goes
-  for good when another document opens: clear and add it again there. When the
-  page moves the element without a scroll, the box stays where it was: clear the
-  note before you cause that.
+  there only while the element is where it was when you added it, and it goes for
+  good when another document opens: clear and add it again there.
 - `result.ended` other than `stopped` means that the video ends early: at
   `resized` (set the viewport before you record), `time_limit` (10 minutes) or
   `size_limit`. It shows no pointer and has no sound.

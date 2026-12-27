@@ -1055,6 +1055,14 @@ mod drawing {
     }
 
     fn shows_a_page_with(
+        notes: impl FnMut() -> Vec<Note> + Send + 'static,
+        inspected: impl FnMut() -> Result<Reply> + Send + 'static,
+    ) -> Preview {
+        shows_a_page_of(|| 100.0, notes, inspected)
+    }
+
+    fn shows_a_page_of(
+        mut width: impl FnMut() -> f64 + Send + 'static,
         mut notes: impl FnMut() -> Vec<Note> + Send + 'static,
         mut inspected: impl FnMut() -> Result<Reply> + Send + 'static,
     ) -> Preview {
@@ -1069,7 +1077,7 @@ mod drawing {
                     width: 200,
                     height: 200,
                 })),
-                Request::PageWidth => Ok(Reply::Value(json!(100.0))),
+                Request::PageWidth => Ok(Reply::Value(json!(width()))),
                 Request::Inspect { .. } => inspected(),
                 other => panic!("{other:?}"),
             })
@@ -1140,8 +1148,12 @@ mod drawing {
         r#"(version 1)(allow default)(deny process-exec (literal "/usr/bin/avconvert"))"#;
 
     fn run_without_the_converter(place: &Place, line: &[&str]) -> Output {
+        run_restricted(place, WITHOUT_THE_CONVERTER, line)
+    }
+
+    fn run_restricted(place: &Place, rules: &str, line: &[&str]) -> Output {
         Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", WITHOUT_THE_CONVERTER, CONTROL])
+            .args(["-p", rules, CONTROL])
             .args(line)
             .current_dir(&place.repo)
             .envs(place.variables())
@@ -1262,5 +1274,60 @@ mod drawing {
         assert!(!earlier[0].exists());
         assert!(earlier[1..].iter().all(|directory| directory.is_dir()));
         assert!(unfinished.is_dir());
+    }
+
+    #[test]
+    fn a_page_of_another_width_meanwhile_gets_no_box() {
+        let mut widths = [100.0, 50.0].into_iter();
+        let preview = shows_a_page_of(
+            move || widths.next().unwrap_or(50.0),
+            || noted(Some("#add")),
+            || at(10.0, 10.0),
+        );
+        assert_eq!(without_a_box(&preview), json!([1]));
+    }
+
+    #[test]
+    fn a_page_that_opens_while_an_element_is_looked_up_leaves_the_text() {
+        let moved = || Err(Error::new(ErrorCode::Conflict, "移動しました"));
+        let preview = shows_a_noted_page(moved);
+        assert_eq!(without_a_box(&preview), json!([1]));
+    }
+
+    #[test]
+    fn the_tallest_annotated_picture_can_be_compared() {
+        let place = Place::new();
+        let picture = frame::encode_png(&flat(400, 4_320 + 9_000)).unwrap();
+        std::fs::write(place.repo.join("a.png"), picture).unwrap();
+        let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
+        succeeded(line, place.run(line));
+    }
+
+    #[test]
+    fn narrow_pictures_are_labelled_too() {
+        let place = Place::new();
+        let picture = frame::encode_png(&flat(20, 20)).unwrap();
+        std::fs::write(place.repo.join("a.png"), picture).unwrap();
+        let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
+        succeeded(line, place.run(line));
+        let png = std::fs::read(place.repo.join("both.png")).unwrap();
+        let both = frame::decode(ImageFormat::Png, &png).unwrap();
+        let label = &both.pixels[..both.width as usize * 4 * (both.height as usize - 20)];
+        let light = label.chunks(4).filter(|pixel| pixel[0] > 200).count();
+        assert!(light > 100, "{light} light pixels in the labels");
+    }
+
+    #[test]
+    fn a_comparison_that_was_handed_over_is_no_failure() {
+        const KEEPS_DRAFTS: &str =
+            r#"(version 1)(allow default)(deny file-write-unlink (regex #"/comparison-"))"#;
+
+        let place = Place::new();
+        write_movie(&place.repo.join("a.mov"), (320, 200));
+        let line = ["compare", "a.mov", "a.mov", "--out", "both.mov"].as_slice();
+        let output = run_restricted(&place, KEEPS_DRAFTS, line);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "what is left is told");
+        assert!(place.repo.join("both.mov").is_file());
     }
 }

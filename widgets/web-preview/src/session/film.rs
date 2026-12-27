@@ -54,6 +54,7 @@ pub(super) struct Film {
     progress: Progress,
     most_bytes: u64,
     shown: Option<Shown>,
+    awaits_another_document: bool,
     notes: Vec<PlacedNote>,
     story: Story,
 }
@@ -69,13 +70,17 @@ pub(super) struct Shown {
 pub(super) struct PlacedNote {
     pub note: Note,
     pub scroll: (f64, f64),
+    pub node: Option<i64>,
+    pub is_in_place: bool,
 }
 
 impl PlacedNote {
     fn on(&self, shown: &Shown) -> Note {
         let is_scrolled = |now: f64, noted: f64| (now - noted).abs() >= LEAST_SCROLL;
         let mut note = self.note.clone();
-        if is_scrolled(shown.scroll.0, self.scroll.0) || is_scrolled(shown.scroll.1, self.scroll.1)
+        if !self.is_in_place
+            || is_scrolled(shown.scroll.0, self.scroll.0)
+            || is_scrolled(shown.scroll.1, self.scroll.1)
         {
             note.rect = None;
         }
@@ -87,7 +92,7 @@ impl Film {
     pub(super) fn begin(state: &Path, id: u64, answer: Answers, now: Instant) -> Result<Film> {
         let recordings = recordings::directory(state);
         paths::private_dir(&recordings)?;
-        let directory = recordings.join(format!("{id:020}"));
+        let directory = recordings::directory_of(state, id);
         paths::private_dir(&directory)?;
         Ok(Film {
             directory,
@@ -97,6 +102,7 @@ impl Film {
             },
             most_bytes: MAX_RECORDING_BYTES,
             shown: None,
+            awaits_another_document: false,
             notes: Vec::new(),
             story: Story::default(),
         })
@@ -139,17 +145,32 @@ impl Film {
         let Some(shown) = &self.shown else {
             return;
         };
+        let note_on_the_picture = |placed: &PlacedNote| {
+            let mut note = placed.on(shown);
+            note.rect = note.rect.filter(|_| !self.awaits_another_document);
+            note
+        };
         let last = self.story.scenes.last();
         let scene = Scene {
             at_ms: last.map_or(0, |last| at_ms.max(last.at_ms)),
             css_width: shown.css_width,
-            notes: self.notes.iter().map(|note| note.on(shown)).collect(),
+            notes: self.notes.iter().map(note_on_the_picture).collect(),
         };
         let is_the_same =
             |last: &Scene| (last.css_width, &last.notes) == (scene.css_width, &scene.notes);
         if !last.is_some_and(is_the_same) {
             self.story.scenes.push(scene);
         }
+    }
+
+    pub(super) fn on_another_document(&mut self) {
+        self.awaits_another_document = true;
+    }
+
+    fn annotated_at(&self) -> u32 {
+        let click = self.story.clicks.last().map(|click| click.at_ms);
+        let scene = self.story.scenes.last().map(|scene| scene.at_ms);
+        click.max(scene).unwrap_or(0)
     }
 
     pub(super) fn on_click(&mut self, (x, y): (f64, f64), now: Instant) {
@@ -188,6 +209,7 @@ impl Film {
         let is_resized = self
             .shown
             .is_some_and(|before| !is_as_large(before.viewport, shown.viewport));
+        let annotated_at = self.annotated_at();
         self.progress = match std::mem::replace(&mut self.progress, Progress::NeverBegan) {
             Progress::Awaiting { answer, .. } => self.first_picture(answer, size, jpeg, now),
             Progress::Running(reel) if is_resized || size != reel.movie.size() => {
@@ -195,13 +217,14 @@ impl Film {
                 Progress::Ended(reel, at_ms, RecordingEnd::Resized)
             }
             Progress::Running(reel) => {
-                reel.next_picture(self.most_bytes, &self.directory, jpeg, now)
+                reel.next_picture(self.most_bytes, annotated_at, &self.directory, jpeg, now)
             }
             progress => progress,
         };
         if let Progress::Running(reel) = &self.progress {
             let at_ms = reel.held_at_ms;
             self.shown = Some(shown);
+            self.awaits_another_document = false;
             self.tell_the_scene(at_ms);
         }
     }
@@ -307,12 +330,9 @@ impl Film {
                 }
                 Progress::NeverBegan => return Err(no_picture_yet()),
             };
-        let click = self.story.clicks.last().map(|click| click.at_ms);
-        let scene = self.story.scenes.last().map(|scene| scene.at_ms);
-        let annotated_at = click.max(scene).unwrap_or(0);
         let end_ms = end_ms
             .max(reel.held_at_ms + 1)
-            .max(annotated_at + LAST_ANNOTATION_IS_SHOWN_FOR_MS);
+            .max(self.annotated_at() + LAST_ANNOTATION_IS_SHOWN_FOR_MS);
         let (unfinished, finished) = (
             self.directory.join(UNFINISHED),
             self.directory.join(FINISHED),
@@ -360,12 +380,18 @@ impl Reel {
     fn next_picture(
         mut self,
         most_bytes: u64,
+        annotated_at: u32,
         directory: &Path,
         jpeg: &Arc<Vec<u8>>,
         now: Instant,
     ) -> Progress {
         let at_ms = millis(now.duration_since(self.began));
-        let replaces_the_held_one = at_ms - self.held_at_ms < LEAST_BETWEEN_FRAMES;
+        let is_the_first_held = self.movie.frames() == 0;
+        let was_annotated_since = annotated_at > self.held_at_ms;
+        let replaces_the_held_one = at_ms == self.held_at_ms
+            || at_ms - self.held_at_ms < LEAST_BETWEEN_FRAMES
+                && !is_the_first_held
+                && !was_annotated_since;
         let to_keep = if replaces_the_held_one {
             0
         } else {
@@ -481,6 +507,8 @@ mod tests {
             &[PlacedNote {
                 note,
                 scroll: (0.0, 0.0),
+                node: None,
+                is_in_place: true,
             }],
             start + Duration::from_secs(5),
         );
@@ -516,5 +544,21 @@ mod tests {
             assert!(Movie::open(&movie).is_ok());
             assert!(error.message.contains(movie.to_str().unwrap()), "{error}");
         }
+    }
+
+    #[test]
+    fn a_picture_keeps_its_time_when_something_happened_since_the_last_one() {
+        let files = scratch();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut film = begun(files.path(), start);
+        film.on_picture(&picture(), scrolled_by(0.0), start);
+        film.on_picture(&picture(), scrolled_by(0.0), after(10));
+        film.on_picture(&picture(), scrolled_by(0.0), after(100));
+        film.on_click((1.0, 1.0), after(110));
+        film.on_picture(&picture(), scrolled_by(0.0), after(120));
+        let recording = film.finish(0, false, after(500)).unwrap();
+        let starts: Vec<u32> = Movie::open(&recording.path).unwrap().starts().collect();
+        assert_eq!(starts, [0, 10, 100, 120]);
     }
 }

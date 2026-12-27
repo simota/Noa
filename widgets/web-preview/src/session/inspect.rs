@@ -1029,7 +1029,17 @@ pub(super) fn place_to_click(node: i64) -> Inquiry<Option<Point>> {
 
 pub(super) struct Looked {
     pub element: ElementInfo,
-    pub scroll: Option<(f64, f64)>,
+    pub place: Option<Place>,
+}
+
+pub(super) struct Place {
+    pub rect: CssRect,
+    pub scroll: (f64, f64),
+    pub node: Option<i64>,
+}
+
+pub(super) fn border_in(model: &Value) -> Option<CssRect> {
+    corners(&model["model"]["border"]).map(bounds)
 }
 
 pub(super) fn inquire_with_the_scroll(
@@ -1039,19 +1049,26 @@ pub(super) fn inquire_with_the_scroll(
     Inquiry::new(|look| async move {
         let mut before = look.scroll().await?;
         for _ in 0..LOOKS_AT_A_MOVING_PAGE {
-            let element =
+            let (element, node) =
                 describe_element(look.clone(), target.clone(), None, sessions.clone()).await?;
             let after = look.scroll().await?;
             if after == before {
-                let scroll = Some((after.x, after.y));
-                return Ok(Looked { element, scroll });
+                let described = look
+                    .call("DOM.describeNode", json!({"nodeId": node}))
+                    .await?;
+                let place = Some(Place {
+                    rect: element.rect,
+                    scroll: (after.x, after.y),
+                    node: described["node"]["backendNodeId"].as_i64(),
+                });
+                return Ok(Looked { element, place });
             }
             before = after;
         }
-        let element = describe_element(look, target, None, sessions).await?;
+        let (element, _) = describe_element(look, target, None, sessions).await?;
         Ok(Looked {
             element,
-            scroll: None,
+            place: None,
         })
     })
 }
@@ -1062,10 +1079,10 @@ pub(super) fn inquire(
     sessions: SessionsOfFrames,
 ) -> Inquiry<Looked> {
     Inquiry::new(|look| async move {
-        let element = describe_element(look, target, scrolled, sessions).await?;
+        let (element, _) = describe_element(look, target, scrolled, sessions).await?;
         Ok(Looked {
             element,
-            scroll: None,
+            place: None,
         })
     })
 }
@@ -1182,7 +1199,7 @@ async fn describe_element(
     target: Target,
     scrolled: Option<Scrolled>,
     sessions: SessionsOfFrames,
-) -> Result<ElementInfo> {
+) -> Result<(ElementInfo, i64)> {
     let mut spot = Spot::on_page(look, &target, scrolled).await?;
     if let Target::Point { x, y } = target {
         let mut point = (x, y);
@@ -1207,14 +1224,15 @@ async fn describe_element(
     let html = look
         .call("DOM.getOuterHTML", json!({"nodeId": found.node}))
         .await?;
-    Ok(ElementInfo {
+    let element = ElementInfo {
         selector: short(&selector, MAX_TEXT_CHARS),
         tag: short(text_of(&described, "tag"), MAX_TAG_CHARS),
         text: short(text_of(&described, "text"), MAX_TEXT_CHARS),
         html: short(&redact::html(text_of(&html, "outerHTML")), MAX_HTML_CHARS),
         rect,
         styles,
-    })
+    };
+    Ok((element, found.node))
 }
 
 #[cfg(test)]

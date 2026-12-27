@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.50] - 2026-12-28
+
+The Web Preview follows a flow that spans several pages, such as a login or
+payment window beside the page that opened it.
+
 ### Added
 
 - Web Preview opens up to 10 pages in tabs (⌘T, ⌘W, ⌘1–⌘9) that share cookies

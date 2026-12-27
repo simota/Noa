@@ -142,9 +142,9 @@ if [ "$full" = 1 ]; then
   in_part core && run build cargo build --workspace --locked
   in_part core && run test cargo test --workspace --locked
   in_part core && run dashboard widget_check "$dashboard"
-  in_part widgets && run browser widget_check "$browser"
+  in_part preview && run browser widget_check "$browser"
   in_part preview && run web-preview widget_check "$web_preview"
-  in_part widgets && run discussion widget_check "$discussion"
+  in_part core && run discussion widget_check "$discussion"
   in_part widgets && run competition widget_check "$competition"
   in_part widgets && run review widget_check "$review"
   in_part widgets && run verify widget_check "$verify"

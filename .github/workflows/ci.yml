@@ -135,10 +135,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - part: core,preview
+          - part: core
             name: ""
             cache: core
-          - part: widgets
+          - part: widgets,preview
             name: ", widgets"
             cache: widgets
     timeout-minutes: 30

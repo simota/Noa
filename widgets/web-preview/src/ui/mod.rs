@@ -765,15 +765,15 @@ impl WebPreview {
                 self.say(String::new());
             }
             let last = self.state.view.replace(view);
-            self.follow_the_tab(last.map(|last| last.tab));
+            self.follow_the_tab(last.map(|last| (last.tab, last.turn)));
         }
     }
 
-    fn follow_the_tab(&mut self, last: Option<u64>) {
+    fn follow_the_tab(&mut self, last: Option<(u64, u64)>) {
         let Some(view) = self.state.view.as_ref() else {
             return;
         };
-        if last.is_none_or(|last| last == view.tab) {
+        if last.is_none_or(|last| last == (view.tab, view.turn)) {
             return;
         }
         let is_blank = view.url.is_empty();
@@ -1041,7 +1041,13 @@ impl WebPreview {
             Action::Request(request) => {
                 self.awaits_a_new_tab |= matches!(request, Request::TabNew { .. });
                 let newest_before = self.pending.newest_feedback(&self.state);
+                let shown = self.state.view.as_ref().map(|view| view.tab);
                 let waiting = match request.inside() {
+                    _ if matches!(&request, Request::InTab { tab, .. } if Some(*tab) != shown) => {
+                        Waiting::Other {
+                            is_deliberate: false,
+                        }
+                    }
                     _ if matches!(request, Request::Open { .. }) => Waiting::TypedAddress,
                     Request::FeedbackList => Waiting::Feedback,
                     Request::FeedbackPrompt => Waiting::Prompt {
@@ -2148,6 +2154,43 @@ mod tests {
             let asked = window.requests().pop().unwrap();
             assert!(matches!(asked, Request::InTab { tab: 4, .. }), "{asked:?}");
         }
+    }
+
+    #[test]
+    fn a_tab_that_was_left_and_is_back_starts_over_although_the_other_was_never_seen() {
+        let mut window = Window::open();
+        let shown = |revision, turn| {
+            view(revision, |view| {
+                (view.tab, view.turn, view.console_seq) = (4, turn, 1);
+            })
+        };
+        window.receive([shown(1, 1)]);
+        let first = window.last_id();
+        window.reply(first, Ok(Reply::Console(vec![console(1)])));
+        let text = "x".to_owned();
+        let event = InputEvent::Insert { text };
+        let late = Request::Input { live: 1, event };
+        window.screen.perform(Action::Request(late));
+        let late = window.last_id();
+        window.receive([shown(2, 3)]);
+        assert_eq!(window.state().console, []);
+        window.reply(late, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn a_file_that_a_hidden_tab_refuses_is_not_told_in_the_tab_on_show() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.tab = 4)]);
+        window.receive([view(2, |view| {
+            (view.tab, view.file_chooser) = (4, chooser(7, true));
+        })]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        window.receive([view(3, |view| view.tab = 9)]);
+        let opened = FileDialogResult::Opened(vec!["/a.png".into()]);
+        window.screen.file_dialog_finished(opened, &mut window.text);
+        window.reply(window.last_id(), Err(refusal(ErrorCode::NotFound)));
+        assert_eq!(window.screen.notice, "");
     }
 
     #[test]

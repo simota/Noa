@@ -1507,4 +1507,35 @@ mod drawing {
             );
         }
     }
+
+    #[test]
+    fn a_blank_tab_is_there_only_once_its_browser_is() {
+        use web_preview::model::Phase;
+
+        let line = ["tab", "new"].as_slice();
+        for (phase, exit) in [
+            (
+                Phase::NoBrowser {
+                    searched: vec!["/Applications".into()],
+                },
+                4,
+            ),
+            (
+                Phase::Crashed {
+                    reason: "終了しました".into(),
+                },
+                5,
+            ),
+        ] {
+            let preview = Place::new().preview(move |request| {
+                let mut view = view(Load::Blank);
+                view.phase = match request.inside() {
+                    Request::Status => phase.clone(),
+                    _ => Phase::Starting,
+                };
+                Some(Ok(Reply::Session(Box::new(view))))
+            });
+            failed(line, preview.place.run(line), exit);
+        }
+    }
 }

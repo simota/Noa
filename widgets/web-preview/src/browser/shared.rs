@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -16,11 +16,14 @@ const MOST_UNREAD: usize = 128 * 1024 * 1024;
 const TIME_TO_CLOSE: Duration = Duration::from_secs(6);
 const TIME_TO_ANSWER: Duration = Duration::from_secs(3);
 const START_AGAIN_AFTER: Duration = Duration::from_millis(50);
+const CLOSE_A_KEPT_PAGE_AFTER: Duration = Duration::from_secs(1);
+const MOST_GONE_FRAMES: usize = 256;
 const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const FIRST_PAGE: &str = "about:blank";
 
 pub struct Popup {
     pub opener: u64,
+    pub can_reach_its_opener: bool,
     pub seat: Seat,
 }
 
@@ -128,6 +131,7 @@ struct Routes {
     pages_by_call: HashMap<CallId, String>,
     before_the_first_page: Vec<CdpEvent>,
     frames: HashMap<String, String>,
+    gone_frames: VecDeque<String>,
     expected: usize,
     is_stopping: bool,
     is_closing: bool,
@@ -160,9 +164,15 @@ impl Routes {
             _ => return,
         };
         if method != "Page.frameDetached" {
+            self.gone_frames.retain(|gone| gone != frame);
             self.frames.insert(frame.to_owned(), page.to_owned());
         } else if params["reason"] != "swap" {
-            self.frames.remove(frame);
+            self.gone_frames.push_back(frame.to_owned());
+            if self.gone_frames.len() > MOST_GONE_FRAMES
+                && let Some(oldest) = self.gone_frames.pop_front()
+            {
+                self.frames.remove(&oldest);
+            }
         }
     }
 
@@ -335,7 +345,13 @@ impl Running {
             session: text_of(&event.params, "sessionId").to_owned(),
         };
         let keeper = keeper.upgrade();
-        let taken = keeper.and_then(|keeper| keeper.popup(Popup { opener, seat }));
+        let taken = keeper.and_then(|keeper| {
+            keeper.popup(Popup {
+                opener,
+                can_reach_its_opener: event.params["targetInfo"]["canAccessOpener"] != false,
+                seat,
+            })
+        });
         if let Some(tab) = taken {
             if let Some(page) = lock(&self.routes).pages.get_mut(target) {
                 page.tab = Some(tab);
@@ -511,6 +527,11 @@ impl Running {
         let (is_closing, unwanted) = {
             let mut routes = lock(&self.routes);
             routes.expected -= 1;
+            if let Ok((target, _)) = &arrived
+                && let Some(page) = routes.pages.get_mut(target)
+            {
+                page.was_expected = false;
+            }
             let unwanted: Vec<String> = routes
                 .pages
                 .iter()
@@ -548,7 +569,7 @@ impl Running {
         )
     }
 
-    fn leave(&self, target: &str) -> Result<()> {
+    fn leave(self: &Arc<Self>, target: &str) -> Result<()> {
         let (popups, is_closing) = {
             let mut routes = lock(&self.routes);
             let popups = routes.unseat(target);
@@ -561,7 +582,18 @@ impl Running {
         pages.fold(Ok(()), |closed, page| closed.and(self.close_page(page)))
     }
 
-    fn close_page(&self, target: &str) -> Result<()> {
+    fn close_a_kept_page(&self, target: &str) {
+        while !lock(&self.routes).is_closed && self.has(target) != Ok(false) {
+            thread::sleep(CLOSE_A_KEPT_PAGE_AFTER);
+            let close = json!({"targetId": target});
+            let closed = self.call_within(TIME_TO_ANSWER, "Target.closeTarget", close);
+            if closed.is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn close_page(self: &Arc<Self>, target: &str) -> Result<()> {
         let until = Instant::now() + TIME_TO_CLOSE;
         loop {
             let close = json!({"targetId": target});
@@ -578,7 +610,11 @@ impl Running {
             }
             if Instant::now() >= until {
                 return match still_there {
-                    Ok(_) => Err(error),
+                    Ok(_) => {
+                        let (running, target) = (self.clone(), target.to_owned());
+                        thread::spawn(move || running.close_a_kept_page(&target));
+                        Err(error)
+                    }
                     Err(_) => self.stop(),
                 };
             }
@@ -687,6 +723,7 @@ struct TabLauncher {
 
 impl Launcher for TabLauncher {
     fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+        let is_a_popup = self.popup.is_some();
         let Seat {
             running,
             target,
@@ -726,6 +763,8 @@ impl Launcher for TabLauncher {
                 session,
                 inbox,
                 start: Start::Due(Instant::now()),
+                is_a_popup,
+                unanswered: HashSet::new(),
             }),
             process: Box::new(TabProcess { running, target }),
         })
@@ -746,6 +785,8 @@ struct TabCdp {
     session: String,
     inbox: Arc<Inbox>,
     start: Start,
+    is_a_popup: bool,
+    unanswered: HashSet<CallId>,
 }
 
 impl TabCdp {
@@ -807,10 +848,41 @@ impl Cdp for TabCdp {
         }
     }
 
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        mut calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        if self.is_a_popup {
+            for (method, params) in calls {
+                let mut routes = lock(&self.running.routes);
+                let id = self.cdp.send(session, method, params)?;
+                routes.pages_by_call.insert(id, self.target.clone());
+                self.unanswered.insert(id);
+            }
+            self.start_the_prepared_page();
+            return Ok(());
+        }
+        calls.push(("Runtime.runIfWaitingForDebugger", json!({})));
+        self.cdp.call_all(session, calls, timeout)?;
+        self.start = Start::Done;
+        Ok(())
+    }
+
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
         self.start_the_prepared_page();
         let signal = self.inbox.next(wait)?;
-        (!self.is_the_answer_to_the_start(&signal)).then_some(signal)
+        if self.is_the_answer_to_the_start(&signal) {
+            return None;
+        }
+        match signal {
+            CdpSignal::Answer { id, result } if self.unanswered.remove(&id) => {
+                let reason = result.err()?.message;
+                Some(CdpSignal::Closed { reason })
+            }
+            signal => Some(signal),
+        }
     }
 
     fn share(&self) -> Box<dyn Cdp> {
@@ -821,6 +893,8 @@ impl Cdp for TabCdp {
             session: self.session.clone(),
             inbox: self.inbox.clone(),
             start: self.start,
+            is_a_popup: self.is_a_popup,
+            unanswered: HashSet::new(),
         })
     }
 }
@@ -1207,5 +1281,72 @@ mod tests {
         };
         assert_eq!(methods(&mut one, "Browser.downloadWillBegin"), 2);
         assert_eq!(methods(&mut other, "Page.loadEventFired"), 0);
+    }
+
+    #[test]
+    fn a_page_that_the_browser_keeps_for_long_is_closed_in_the_end() {
+        let bench = Bench::new();
+        let [_stays, mut kept] = [1, 2].map(|tab| bench.tab(tab));
+        let cdp = &bench.crowded.cdp;
+        let there = json!({"targetInfos": [{"targetId": "page 2"}]});
+        cdp.answer("Target.getTargets", Ok(there));
+        let no = Error::new(ErrorCode::Unavailable, "no");
+        cdp.answer(CLOSE, Err(no));
+        assert!(kept.process.stop().is_err());
+        let refused = cdp.calls_of(CLOSE).len();
+        cdp.wait_for_calls(CLOSE, refused + 1, Duration::from_secs(5));
+        cdp.answer(CLOSE, Ok(json!({})));
+        thread::sleep(Duration::from_millis(1_500));
+        let closed = cdp.calls_of(CLOSE).len();
+        thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(cdp.calls_of(CLOSE).len(), closed);
+    }
+
+    #[test]
+    fn a_failed_start_takes_no_page_of_another_tab_along() {
+        let bench = Bench::new();
+        let _first = bench.tab(1);
+        let cdp = bench.crowded.cdp.clone();
+        cdp.answer("Target.createTarget", Ok(json!({"targetId": "page 2"})));
+        cdp.emit(None, "Target.attachedToTarget", attached("early", None));
+        let announcing = cdp.clone();
+        let announced = thread::spawn(move || {
+            announcing.wait_for_calls("Target.createTarget", 1, SOON);
+            announcing.emit(None, "Target.attachedToTarget", attached("page 2", None));
+        });
+        let seat = bench.browser.page().unwrap();
+        announced.join().unwrap();
+        cdp.answer(
+            "Target.createTarget",
+            Err(Error::new(ErrorCode::Unavailable, "no")),
+        );
+        assert!(bench.browser.page().is_err());
+        assert!(lock(&seat.running.routes).pages.contains_key("page 2"));
+    }
+
+    #[test]
+    fn a_download_of_a_frame_that_is_gone_is_told_to_its_own_tab_alone() {
+        let bench = Bench::new();
+        let [mut one, mut other] = [1, 2].map(|tab| bench.tab(tab));
+        let cdp = &bench.crowded.cdp;
+        let frame = json!({"frameId": "frame", "parentFrameId": "page 1", "reason": "remove"});
+        for method in ["Page.frameAttached", "Page.frameDetached"] {
+            cdp.emit(Some("of page 1"), method, frame.clone());
+        }
+        let begun = json!({"frameId": "frame"});
+        cdp.emit(None, "Browser.downloadWillBegin", begun);
+        cdp.emit(Some("of page 2"), "Page.loadEventFired", json!({}));
+        let until_it_hears = |tab: &mut Launched, last: &str| {
+            let mut heard = Vec::new();
+            while heard.last().is_none_or(|method| method != last) {
+                if let CdpSignal::Event(event) = tab.cdp.next(SOON).expect("an event") {
+                    heard.push(event.method);
+                }
+            }
+            heard
+        };
+        until_it_hears(&mut one, "Browser.downloadWillBegin");
+        let heard = until_it_hears(&mut other, "Page.loadEventFired");
+        assert!(!heard.iter().any(|method| method.contains("download")));
     }
 }

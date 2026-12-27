@@ -984,9 +984,11 @@ mod tests {
         let _server = place.serve(&session);
         let link = Link::over(place.connect(), Arc::new(|| {}));
         let deadline = Instant::now() + LONG;
-        while link.poll().len() < 2 {
+        let mut heard = 0;
+        while heard < 2 {
+            heard += link.poll().len();
             assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(5));
         }
         let shown = |revision, tab| {
             let mut view = session_view();

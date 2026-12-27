@@ -171,6 +171,14 @@ const SCENARIOS: &[Scenario] = &[
     ("a popup is a tab and its opener goes on", popup),
     ("pages in two tabs work together", works_across_tabs),
     (
+        "a frozen page stops the input of its popup until it goes on",
+        acts_beside_a_frozen_opener,
+    ),
+    (
+        "a frozen page does not hold up a popup that cannot reach it",
+        acts_beside_a_frozen_page_it_cannot_reach,
+    ),
+    (
         "a tab that closes itself gives way to its opener",
         closes_itself,
     ),
@@ -2640,6 +2648,49 @@ fn records_beside_a_popup(world: &World) {
     assert!(is_like(colour_at(&last, 200.0, 400.0), BLUE));
 }
 
+fn acts_beside_a_frozen_opener(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/shop"));
+    let mut window = Window::open(session);
+    let (shop, pay) = opened_by_a_click(session, "#pay");
+    let tab = shop.parse().unwrap();
+    window.ask(Request::TabSelect { tab }).unwrap();
+    window.live_picture("the opener", |_, _| true);
+    window.freeze();
+    let beside = session.run(&["evaluate", "cart.textContent", "--tab", &pay]);
+    let shot = session.run(&["screenshot", "--tab", &pay]);
+    assert_eq!(beside.json["page"]["value"], "tea login=mika");
+    assert_eq!(shot.code, 0, "{}", shot.json);
+    let heard = "tell.onclick = () => { cart.textContent = 'clicked' }";
+    session.ask(&["evaluate", heard, "--tab", &pay]);
+    let click = ["click", "--selector", "#tell", "--tab", &pay];
+    assert_eq!(error_code(&session.run(&click)), "conflict");
+    window.ask(Request::Unfreeze).unwrap();
+    session.ask(&click);
+    until(LONG, "the click after the freeze", || {
+        let said = session.ask(&["evaluate", "cart.textContent", "--tab", &pay]);
+        (said["page"]["value"] == "clicked").then_some(())
+    });
+}
+
+fn acts_beside_a_frozen_page_it_cannot_reach(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/links"));
+    let mut window = Window::open(session);
+    let (links, popup) = opened_by_a_click(session, "#link");
+    let tab = links.parse().unwrap();
+    window.ask(Request::TabSelect { tab }).unwrap();
+    window.live_picture("the opener", |_, _| true);
+    window.freeze();
+    let heard = "onclick = () => { document.title = 'clicked' }";
+    session.ask(&["evaluate", heard, "--tab", &popup]);
+    session.ask(&["click", "--selector", "body", "--tab", &popup]);
+    until(LONG, "the click beside the frozen page", || {
+        let said = session.ask(&["evaluate", "document.title", "--tab", &popup]);
+        (said["page"]["value"] == "clicked").then_some(())
+    });
+}
+
 fn closes_itself(world: &World) {
     let session = &Session::in_a_worktree();
     session.open(&world.site.url("/shop"));
@@ -2750,7 +2801,11 @@ fn popups_of_links_and_frames(world: &World) {
     session.open(&world.site.url("/links"));
     let first = active_in(&session.status()).to_string();
     session.ask(&["click", "--selector", "#link"]);
-    session.status_when("the tab of the link", |status| tabs_in(status).len() == 2);
+    session.status_when("the loaded tab of the link", |status| {
+        let is_loaded = status["result"]["load"]["state"] == "loaded";
+        tabs_in(status).len() == 2 && is_loaded
+    });
+    assert_eq!(session.evaluate("location.pathname"), "/popup");
     session.ask(&["click", "--at", "100,150", "--tab", &first]);
     let status = session.status_when("the tab of the frame", |status| tabs_in(status).len() == 3);
     let tabs = status["result"]["tabs"].as_array().unwrap();

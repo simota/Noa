@@ -208,6 +208,7 @@ enum Then {
     Guarded(String),
     PopupGuarded(String),
     PopupClosed(String),
+    PopupRan(String),
     Released {
         parent: Option<String>,
         session: String,
@@ -644,12 +645,21 @@ impl Navigation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Run {
+    WithTheEnd,
+    Due,
+    Asked,
+    Over,
+}
+
 struct ClosingPopup {
     target: String,
     unconfirmed: usize,
-    may_run: bool,
-    guarded_until: Instant,
+    run: Run,
+    until: Instant,
     close_at: Option<Instant>,
+    is_closed: bool,
 }
 
 pub(super) struct Page {
@@ -686,6 +696,7 @@ pub(super) struct Page {
     other_pages: HashSet<String>,
     closing_popups: HashMap<String, ClosingPopup>,
     held_buttons: Vec<(Button, Point)>,
+    releases_due: Vec<InputEvent>,
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
@@ -794,21 +805,19 @@ fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
         "Browser.setDownloadBehavior",
         json!({"behavior": "deny", "eventsEnabled": true}),
     )?;
-    for (method, params) in events().into_iter().chain(guards()) {
+    for (method, params) in guards() {
         call(Some(&session), method, params)?;
     }
     call(None, "Target.setAutoAttach", auto_attach())?;
     call(None, "Target.setDiscoverTargets", json!({"discover": true}))?;
-    call(
-        Some(&session),
-        "Emulation.setDeviceMetricsOverride",
-        metrics_of(viewport),
-    )?;
-    call(
-        Some(&session),
+    let mut calls = events().to_vec();
+    calls.push(("Emulation.setDeviceMetricsOverride", metrics_of(viewport)));
+    calls.push((
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled": true}),
-    )?;
+    ));
+    let left = until.saturating_duration_since(Instant::now());
+    cdp.call_all(Some(&session), calls, left)?;
     Ok(Prepared { session, target })
 }
 
@@ -853,6 +862,7 @@ impl Page {
                 other_pages: HashSet::new(),
                 closing_popups: HashMap::new(),
                 held_buttons: Vec::new(),
+                releases_due: Vec::new(),
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
@@ -1301,7 +1311,7 @@ impl Page {
                 self.held_buttons.retain(|(held, _)| held != button);
                 self.held_buttons.push((*button, (*x, *y)));
             }
-            InputEvent::Release { button, .. } => {
+            InputEvent::Release { button, .. } if is_sent => {
                 self.held_buttons.retain(|(held, _)| held != button);
             }
             InputEvent::Move { x, y, .. } => {
@@ -2689,6 +2699,7 @@ impl Page {
             self.on_step(state, step, Err(error));
         }
         self.close_the_popups_that_are_due(now);
+        self.send_the_releases_that_are_due();
         self.follow_the_cast(state, now);
         self.follow_the_title(state, now);
         self.ask_whether_the_page_answers(now);
@@ -2785,6 +2796,7 @@ impl Page {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
             (Then::PopupGuarded(popup), _) => self.on_guarded_popup(&popup, answer.is_ok()),
             (Then::PopupClosed(popup), _) => self.on_closed_popup(&popup, answer.is_ok()),
+            (Then::PopupRan(popup), _) => self.on_popup_that_ran(&popup, answer.is_ok()),
             (Then::Released { parent, session }, _) => {
                 let params = json!({"sessionId": session});
                 self.tell(parent.as_deref(), "Target.detachFromTarget", params);
@@ -2939,6 +2951,7 @@ impl Page {
             | Then::Guarded(_)
             | Then::PopupGuarded(_)
             | Then::PopupClosed(_)
+            | Then::PopupRan(_)
             | Then::Released { .. }
             | Then::ShowHistory(_)
             | Then::Navigated(_)
@@ -3520,7 +3533,9 @@ impl Page {
             return;
         }
         popup.unconfirmed -= 1;
-        popup.may_run &= is_confirmed;
+        if !is_confirmed {
+            popup.run = Run::Over;
+        }
         if popup.unconfirmed == 0 {
             self.close_the_popup(session);
         }
@@ -3536,27 +3551,57 @@ impl Page {
             job: None,
             then: Then::PopupClosed(session.to_owned()),
         };
-        let runs = std::mem::take(&mut popup.may_run);
+        let runs = popup.run == Run::WithTheEnd;
         self.send_to(None, "Target.closeTarget", close, step);
         if runs {
-            self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
+            self.run_the_popup(session);
         }
     }
 
     fn on_closed_popup(&mut self, session: &str, is_closed: bool) {
-        if is_closed {
-            self.closing_popups.remove(session);
-        } else if let Some(popup) = self.closing_popups.get_mut(session) {
+        let Some(popup) = self.closing_popups.get_mut(session) else {
+            return;
+        };
+        popup.is_closed = is_closed;
+        if !is_closed {
             popup.close_at = Some(Instant::now() + CLOSE_AGAIN_AFTER);
+        }
+        self.forget_a_popup_that_is_over(session);
+    }
+
+    fn run_the_popup(&mut self, session: &str) {
+        if let Some(popup) = self.closing_popups.get_mut(session) {
+            popup.run = Run::Asked;
+        }
+        let step = Step {
+            job: None,
+            then: Then::PopupRan(session.to_owned()),
+        };
+        let goes_on = "Runtime.runIfWaitingForDebugger";
+        self.send_to(Some(session), goes_on, json!({}), step);
+    }
+
+    fn on_popup_that_ran(&mut self, session: &str, has_run: bool) {
+        if let Some(popup) = self.closing_popups.get_mut(session) {
+            let is_over = has_run || Instant::now() >= popup.until;
+            popup.run = if is_over { Run::Over } else { Run::Due };
+        }
+        self.forget_a_popup_that_is_over(session);
+    }
+
+    fn forget_a_popup_that_is_over(&mut self, session: &str) {
+        let is_over = |popup: &ClosingPopup| popup.is_closed && popup.run == Run::Over;
+        if self.closing_popups.get(session).is_some_and(is_over) {
+            self.closing_popups.remove(session);
         }
     }
 
     fn close_the_popups_that_are_due(&mut self, now: Instant) {
         let mut due = Vec::new();
         for (session, popup) in &mut self.closing_popups {
-            if popup.unconfirmed > 0 && now >= popup.guarded_until {
+            if popup.unconfirmed > 0 && now >= popup.until {
                 popup.unconfirmed = 0;
-                popup.may_run = false;
+                popup.run = Run::Over;
                 due.push(session.clone());
             } else if popup.close_at.is_some_and(|at| now >= at) {
                 due.push(session.clone());
@@ -3564,6 +3609,23 @@ impl Page {
         }
         for session in due {
             self.close_the_popup(&session);
+        }
+        let waits = |(_, popup): &(&String, &ClosingPopup)| popup.run == Run::Due;
+        let waiting = self.closing_popups.iter().filter(waits);
+        for session in waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            self.run_the_popup(&session);
+        }
+    }
+
+    fn send_the_releases_that_are_due(&mut self) {
+        for release in std::mem::take(&mut self.releases_due) {
+            let refused_before = self.unsent.len();
+            for (method, params) in input_calls(&release) {
+                self.send(method, params, None, Then::Nothing);
+            }
+            if self.unsent.len() > refused_before {
+                self.releases_due.push(release);
+            }
         }
     }
 
@@ -3577,10 +3639,9 @@ impl Page {
                 held: self.held_buttons.iter().map(|(held, _)| *held).collect(),
                 mods: Mods::default(),
             };
-            for (method, params) in input_calls(&release) {
-                self.send(method, params, None, Then::Nothing);
-            }
+            self.releases_due.push(release);
         }
+        self.send_the_releases_that_are_due();
         state.begin_the_next_live_stretch();
     }
 
@@ -3656,9 +3717,10 @@ impl Page {
                 let popup = ClosingPopup {
                     target: target.to_owned(),
                     unconfirmed: guards.len(),
-                    may_run: true,
-                    guarded_until: Instant::now() + self.limits.answer,
+                    run: Run::WithTheEnd,
+                    until: Instant::now() + self.limits.answer,
                     close_at: None,
+                    is_closed: false,
                 };
                 self.closing_popups.insert(session.to_owned(), popup);
                 for (method, params) in guards {
@@ -8072,6 +8134,47 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         });
         let runs = "Runtime.runIfWaitingForDebugger";
         assert!(!methods(&calls).contains(&runs));
+    }
+
+    #[test]
+    fn a_popup_runs_although_the_first_order_to_run_was_not_taken() {
+        let (stage, queue) = opened_behind_a_queue(Limits::default());
+        let runs = "Runtime.runIfWaitingForDebugger";
+        queue.is_full_for(&[runs]);
+        stage.emit(None, "Target.attachedToTarget", a_popup());
+        let ran = stage
+            .browser
+            .cdp
+            .wait_for_calls(runs, 1, Duration::from_secs(3));
+        assert_eq!(ran[0].session.as_deref(), Some("p"));
+        stage.settle();
+        assert_eq!(stage.browser.cdp.calls_of(runs).len(), 1);
+    }
+
+    #[test]
+    fn a_button_is_released_although_the_first_order_was_not_taken() {
+        const MOUSE: &str = "Input.dispatchMouseEvent";
+        for is_refused_before_leaving in [false, true] {
+            let (stage, queue) = opened_behind_a_queue(Limits::default());
+            let other = stage.host.board.admit_a_window();
+            let window = stage.host.board.admit_a_window();
+            stage.host.watch(window, Outbox::new());
+            stage.ask(stage.input(mouse_press(Button::Left))).unwrap();
+            queue.is_full_for(&[MOUSE]);
+            if is_refused_before_leaving {
+                let release = stage.input(mouse_release(Button::Left));
+                assert!(stage.ask(release).is_err());
+            }
+            stage.host.unwatch(window);
+            let calls = stage
+                .browser
+                .cdp
+                .wait_for_calls(MOUSE, 2, Duration::from_secs(3));
+            assert_eq!(calls[1].params["type"], "mouseReleased");
+            stage.settle();
+            assert_eq!(stage.browser.cdp.calls_of(MOUSE).len(), 2);
+            stage.host.board.dismiss(other);
+        }
     }
 
     #[test]

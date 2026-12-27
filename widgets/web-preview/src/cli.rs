@@ -969,9 +969,29 @@ fn the_tab_on_show(place: &Place) -> Result<Place> {
 fn blank_tab(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
     let deadline = Instant::now() + limit;
     let mut client = Client::connect_or_start_before(&place.identity, deadline)?;
-    match client.request(request, time_left(deadline))?.reply {
-        Reply::Session(view) => Ok(session_output(&view)),
-        _ => Err(unexpected()),
+    let Reply::Session(mut view) = client.request(request, time_left(deadline))?.reply else {
+        return Err(unexpected());
+    };
+    let opened = Place {
+        identity: place.identity.clone(),
+        tab: Some(view.tab).filter(|tab| *tab != 0),
+    };
+    while view.phase == Phase::Starting {
+        if Instant::now() >= deadline {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                format!(
+                    "{} 秒以内にタブの準備が終わりませんでした。status で状態を確認できます",
+                    limit.as_secs()
+                ),
+            ));
+        }
+        thread::sleep(LOAD_POLL.min(time_left(deadline)));
+        *view = session_before(&opened, deadline)?;
+    }
+    match (view.phase == Phase::Ready, outcome_of_the_load(&view)) {
+        (false, Some(outcome)) => outcome,
+        _ => Ok(session_output(&view)),
     }
 }
 

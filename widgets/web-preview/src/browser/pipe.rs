@@ -95,6 +95,15 @@ impl Cdp for PipeCdp {
         self.0.call(session, method, params, timeout)
     }
 
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.call_all(session, calls, timeout)
+    }
+
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
         self.0.next(wait)
     }
@@ -117,6 +126,15 @@ impl Cdp for SharedPipe {
         timeout: Duration,
     ) -> Result<Value> {
         self.0.call(session, method, params, timeout)
+    }
+
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.0.call_all(session, calls, timeout)
     }
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
@@ -298,6 +316,31 @@ impl Connection {
         timeout: Duration,
     ) -> Result<Value> {
         let id = self.post(session, method, params, Some(AnswerTo::Caller))?;
+        self.answer_to(id, method, timeout)
+    }
+
+    fn call_all(
+        &self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let until = Instant::now() + timeout;
+        let asked: Vec<(&str, Result<CallId>)> = calls
+            .into_iter()
+            .map(|(method, params)| {
+                let caller = Some(AnswerTo::Caller);
+                (method, self.post(session, method, params, caller))
+            })
+            .collect();
+        let answers = asked.into_iter().map(|(method, asked)| {
+            let left = until.saturating_duration_since(Instant::now());
+            self.answer_to(asked?, method, left).map(drop)
+        });
+        answers.fold(Ok(()), Result::and)
+    }
+
+    fn answer_to(&self, id: CallId, method: &str, timeout: Duration) -> Result<Value> {
         self.wait_until(timeout, |state| state.answers.remove(&id))
             .unwrap_or_else(|| {
                 let mut state = self.state();
@@ -714,6 +757,23 @@ mod tests {
             browser.asked(),
             json!({"id": second, "method": "Page.enable", "params": {"a": 1}, "sessionId": "s"})
         );
+    }
+
+    #[test]
+    fn calls_that_belong_together_are_all_sent_before_the_first_answer() {
+        let (mut cdp, mut browser) = Browser::connect();
+        let calling = thread::spawn(move || {
+            let calls = vec![("Page.enable", json!({})), ("Runtime.enable", json!({}))];
+            cdp.call_all(Some("s"), calls, Duration::from_secs(20))
+        });
+        let asked = [browser.asked(), browser.asked()];
+        let methods = asked.each_ref().map(|call| call["method"].clone());
+        assert_eq!(methods, ["Page.enable", "Runtime.enable"]);
+        for call in asked {
+            let answer = json!({"id": call["id"], "result": {}});
+            browser.say(format!("{answer}\0").as_bytes());
+        }
+        assert_eq!(calling.join().unwrap(), Ok(()));
     }
 
     #[test]

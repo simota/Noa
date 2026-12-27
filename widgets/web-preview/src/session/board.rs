@@ -20,6 +20,7 @@ struct Tab {
     frozen: Option<PathBuf>,
     freezes_asked: usize,
     turn: u64,
+    family: u64,
 }
 
 struct Entries {
@@ -77,7 +78,7 @@ impl Board {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn add_a_tab(&self, view: TabView) -> u64 {
+    pub fn add_a_tab(&self, family: Option<u64>, view: TabView) -> u64 {
         let mut entries = self.entries();
         entries.last_tab += 1;
         let id = entries.last_tab;
@@ -96,6 +97,7 @@ impl Board {
             frozen: None,
             freezes_asked: 0,
             turn: 0,
+            family: family.unwrap_or(id),
         };
         entries.tabs.insert(place, tab);
         if entries.tabs.len() == 1 {
@@ -144,6 +146,21 @@ impl Board {
         if let Some(tab) = entries.tabs.iter_mut().find(|tab| tab.view.id == view.id) {
             (tab.view, tab.frozen) = (view, frozen);
         }
+    }
+
+    pub fn family_of(&self, tab: u64) -> Option<u64> {
+        let entries = self.entries();
+        let known = entries.tabs.iter().find(|known| known.view.id == tab);
+        known.map(|tab| tab.family)
+    }
+
+    pub fn stands_still_with_a_relative(&self, tab: u64) -> bool {
+        let family = self.family_of(tab);
+        let entries = self.entries();
+        entries.tabs.iter().any(|other| {
+            let is_frozen = other.view.is_frozen || other.freezes_asked > 0;
+            other.view.id != tab && Some(other.family) == family && is_frozen
+        })
     }
 
     pub fn ask_for_a_freeze(&self, tab: u64) {

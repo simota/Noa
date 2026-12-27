@@ -372,21 +372,25 @@ struct Stopping {
 impl State {
     fn new(config: &Config, shots: Shots, place: TabPlace) -> Self {
         let TabPlace {
+            family,
             board,
             opener,
             viewport,
         } = place;
-        let tab = board.add_a_tab(TabView {
-            id: 0,
-            opener,
-            is_active: false,
-            is_frozen: false,
-            is_down: false,
-            url: String::new(),
-            title: String::new(),
-            load: Load::Blank,
-            viewport,
-        });
+        let tab = board.add_a_tab(
+            family,
+            TabView {
+                id: 0,
+                opener,
+                is_active: false,
+                is_frozen: false,
+                is_down: false,
+                url: String::new(),
+                title: String::new(),
+                load: Load::Blank,
+                viewport,
+            },
+        );
         Self {
             tab,
             opener,
@@ -1790,6 +1794,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(super) struct TabPlace {
+    pub family: Option<u64>,
     pub board: Arc<Board>,
     pub opener: Option<u64>,
     pub viewport: Viewport,
@@ -1797,7 +1802,7 @@ pub(super) struct TabPlace {
 
 pub(super) struct Host {
     tab: u64,
-    board: Arc<Board>,
+    pub(super) board: Arc<Board>,
     queue: SyncSender<Message>,
     ended: Arc<Mutex<Option<String>>>,
 }
@@ -1825,6 +1830,7 @@ impl Host {
     ) -> Result<Arc<Host>> {
         let shots = Shots::open(&config.state, now_ms)?;
         let place = TabPlace {
+            family: None,
             board: Board::new(now_ms, config.browser.clone()),
             opener: None,
             viewport: Viewport::DESKTOP,
@@ -2028,6 +2034,7 @@ pub(super) mod stage {
             last_id: Arc::default(),
         };
         let place = TabPlace {
+            family: None,
             board: Board::new(1_000, None),
             opener: None,
             viewport: Viewport::DESKTOP,

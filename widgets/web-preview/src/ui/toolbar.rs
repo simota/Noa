@@ -229,7 +229,7 @@ pub(crate) struct Toolbar {
     apply: WidgetId,
     session: Option<Viewport>,
     shown_url: String,
-    shown_tab: Option<u64>,
+    shown_tab: Option<(u64, u64)>,
     address_is_of_another_tab: bool,
     entered: Address,
     annotating: Offered<Offer>,
@@ -264,7 +264,7 @@ impl Toolbar {
     }
 
     fn follow_the_tab(&mut self, tree: &mut UiTree, state: &UiState) {
-        let tab = state.view.as_ref().map(|view| view.tab);
+        let tab = state.view.as_ref().map(|view| (view.tab, view.turn));
         let last = std::mem::replace(&mut self.shown_tab, tab);
         if last.is_some() && tab.is_some() && last != tab {
             self.address_is_of_another_tab = true;
@@ -2322,5 +2322,15 @@ mod tests {
                 (&*width.to_string(), "")
             );
         }
+    }
+
+    #[test]
+    fn a_tab_that_was_left_and_is_back_shows_its_own_address() {
+        let mut bench = Bench::new();
+        bench.change(|view| (view.tab, view.turn) = (4, 1));
+        bench.chord('l');
+        bench.send(Event::Text("exam".into()));
+        bench.change(|view| view.turn = 3);
+        assert_eq!(bench.address(), "http://localhost:3000/");
     }
 }

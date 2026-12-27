@@ -249,7 +249,8 @@ and `error.code` with `error.message`.
 | 5 | `load_failed`, `browser_crashed`, `evaluation_failed` | The page or your expression failed: read the message, then `console` and `network` |
 
 **`conflict` while `status` shows `result.frozen`** means that a person is
-annotating the frozen page. The other tabs still take commands with `--tab`. Wait, and look at `status` every 30 seconds or so;
+annotating the frozen page. The other tabs still take commands with `--tab`, but
+a popup of that page and its opener stand still with it: they can only be looked at. Wait, and look at `status` every 30 seconds or so;
 do not repeat the command in a loop and do not `close` the session. Reading
 (`status`, `console`, `network`, `inspect`, `screenshot` without `--full-page`)
 works meanwhile. `feedback list --prompt` answers `conflict` while a person keeps

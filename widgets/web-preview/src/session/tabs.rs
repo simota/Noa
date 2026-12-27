@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::board::Board;
 use super::devtools::now_ms;
 use super::host::{Host, Shots, TabPlace, checked_viewport, ended_error, replaced_meanwhile};
-use super::page::{Limits, held_for_annotating, reply};
+use super::page::{Limits, held_for_annotating, is_answered_while_frozen, reply};
 use super::{Answer, Config, Origin, Session};
 use crate::browser::Launcher;
 use crate::browser::shared::{Popup, Seat, SharedBrowser, TabKeeper};
@@ -43,6 +43,21 @@ fn too_many_tabs() -> Error {
     Error::new(
         ErrorCode::TooLarge,
         format!("タブは {MAX_TABS} 個までです。不要なタブを閉じてください"),
+    )
+}
+
+fn needs_a_running_page(request: &Request) -> bool {
+    let is_answered = matches!(
+        request.inside(),
+        Request::Evaluate { .. } | Request::Screenshot { .. }
+    );
+    !is_answered && !is_answered_while_frozen(request)
+}
+
+fn held_with_a_relative() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "このタブとつながっているページが注釈のために固定されていて、このページも止まっています。注釈モードを終えてからもう一度実行してください",
     )
 }
 
@@ -103,7 +118,7 @@ impl Tabs {
             shots,
             limits,
         });
-        tabs.add(&mut tabs.desk(), None, Viewport::DESKTOP, None)?;
+        tabs.add(&mut tabs.desk(), None, Viewport::DESKTOP, None, None)?;
         Ok(tabs)
     }
 
@@ -117,8 +132,10 @@ impl Tabs {
         opener: Option<u64>,
         viewport: Viewport,
         popup: Option<Seat>,
+        family: Option<u64>,
     ) -> Result<Arc<Host>> {
         let place = TabPlace {
+            family,
             board: self.board.clone(),
             opener,
             viewport,
@@ -193,7 +210,7 @@ impl Tabs {
             Some(viewport) => checked_viewport(viewport)?,
             None => self.view_of(self.board.active())?.viewport,
         };
-        let host = self.add(&mut desk, None, viewport, None)?;
+        let host = self.add(&mut desk, None, viewport, None, None)?;
         if !background {
             self.turn_to(&mut desk, host.tab());
         }
@@ -261,6 +278,9 @@ impl Tabs {
                 if is_left && acts_on_the_page(&request) {
                     return Err(replaced_meanwhile());
                 }
+                if self.board.stands_still_with_a_relative(tab) && needs_a_running_page(&request) {
+                    return Err(held_with_a_relative());
+                }
                 if matches!(request.inside(), Request::Freeze) {
                     self.board.ask_for_a_freeze(tab);
                 }
@@ -308,14 +328,22 @@ impl Session for Tabs {
 
 impl TabKeeper for Tabs {
     fn popup(&self, popup: Popup) -> Option<u64> {
-        let Popup { opener, seat } = popup;
+        let Popup {
+            opener,
+            can_reach_its_opener,
+            seat,
+        } = popup;
         let mut desk = self.desk();
         if self.board.over().is_some() || desk.hosts.len() >= MAX_TABS {
             return None;
         }
         let opened_by = self.view_of(opener).ok()?;
         let viewport = opened_by.viewport;
-        let host = self.add(&mut desk, Some(opener), viewport, Some(seat));
+        let family = self
+            .board
+            .family_of(opener)
+            .filter(|_| can_reach_its_opener);
+        let host = self.add(&mut desk, Some(opener), viewport, Some(seat), family);
         let tab = host.ok()?.tab();
         if self.board.active() == opener && !opened_by.is_frozen {
             self.turn_to(&mut desk, tab);
@@ -1049,5 +1077,50 @@ mod tests {
         assert!(restart().is_ok());
         stage.until_ready(1);
         stage.until_ready(second);
+    }
+
+    #[test]
+    fn a_popup_whose_tab_is_closed_while_it_starts_runs_for_its_opener() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let cdp = &stage.browser.cdp;
+        cdp.hold("Fetch.enable");
+        announce(cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 2);
+        cdp.wait_for_calls("Fetch.enable", 2, SOON);
+        let tab = stage.ids()[1];
+        let closed = stage
+            .tabs
+            .submit(Request::TabClose { tab }, Origin::Widget(1));
+        cdp.release("Fetch.enable");
+        assert!(closed.recv_timeout(SOON).unwrap().is_ok());
+        let calls = cdp.calls();
+        let place = |method: &str, is_it: &dyn Fn(&crate::testkit::Call) -> bool| {
+            calls.iter().position(|c| c.method == method && is_it(c))
+        };
+        let runs = place("Runtime.runIfWaitingForDebugger", &|call| {
+            call.session.as_deref() == Some("of popup")
+        });
+        let closes = place("Target.closeTarget", &|call| {
+            call.params["targetId"] == "popup"
+        });
+        assert!(runs.is_some_and(|runs| runs < closes.unwrap()));
+    }
+
+    #[test]
+    fn a_popup_whose_first_answers_wait_for_its_document_is_ready_all_the_same() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let cdp = &stage.browser.cdp;
+        cdp.hold("Page.enable");
+        announce(cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 2);
+        let popup = stage.ids()[1];
+        stage.until_ready(popup);
+        cdp.answer_once("Page.enable", Err(no_tab(popup)));
+        cdp.release("Page.enable");
+        stage.until("the end of a popup that was not prepared", || {
+            matches!(stage.view(popup).phase, Phase::Crashed { .. })
+        });
     }
 }

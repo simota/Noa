@@ -36,6 +36,16 @@ pub trait Cdp: Send {
         params: Value,
         timeout: Duration,
     ) -> Result<Value>;
+    fn call_all(
+        &mut self,
+        session: Option<&str>,
+        calls: Vec<(&'static str, Value)>,
+        timeout: Duration,
+    ) -> Result<()> {
+        calls
+            .into_iter()
+            .try_for_each(|(method, params)| self.call(session, method, params, timeout).map(drop))
+    }
     fn next(&mut self, wait: Duration) -> Option<CdpSignal>;
     fn share(&self) -> Box<dyn Cdp>;
 }

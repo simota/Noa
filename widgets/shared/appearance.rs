@@ -379,6 +379,7 @@ impl SettingsScreen {
             Some(row),
             Button::new("保存")
                 .default_button(true)
+                .cancel_button(true)
                 .cancel_button(false),
         );
         tree.set_accessible_label(save, "表示設定を保存");

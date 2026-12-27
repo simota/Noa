@@ -198,5 +198,6 @@ pub(crate) trait Panel {
         Vec::new()
     }
     fn frame(&mut self, _meta: FrameMeta, _bytes: Vec<u8>) {}
+    fn before_layout(&mut self, _tree: &UiTree) {}
     fn placed(&mut self, _tree: &UiTree) {}
 }

@@ -410,10 +410,20 @@ impl WidgetScreen {
                     .find(|(_, widget)| *widget == focus)
                     .map(|(id, _)| id.clone())
             });
+            let mut composing: Vec<_> = self
+                .inputs
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    let input = field.take_composing(&mut self.tree)?;
+                    Some((field.id.clone(), input))
+                })
+                .collect();
             let mut kept: Vec<_> = self
                 .inputs
                 .fields
                 .iter()
+                .filter(|field| composing.iter().all(|(id, _)| *id != field.id))
                 .filter_map(|field| {
                     self.tree
                         .take_subtree(field.widget)
@@ -433,6 +443,10 @@ impl WidgetScreen {
                 &mut self.inputs,
             );
             for field in &mut self.inputs.fields {
+                if let Some(at) = composing.iter().position(|(id, _)| *id == field.id) {
+                    field.put_composing(&mut self.tree, composing.swap_remove(at).1);
+                    continue;
+                }
                 let Some(at) = kept.iter().position(|(id, _)| *id == field.id) else {
                     continue;
                 };

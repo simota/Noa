@@ -1179,6 +1179,9 @@ impl Screen for WebPreview {
         self.adapt_layout(viewport);
         let toolbar = &self.panels.toolbar;
         toolbar.keep_a_composition_without_the_focus(&mut self.tree);
+        for panel in self.panels.each() {
+            panel.before_layout(&self.tree);
+        }
         let mut changed = self.lay_out(viewport, text);
         for _ in 0..HEADER_FIT_PASSES {
             if !header::fit(&mut self.tree, &self.header) {

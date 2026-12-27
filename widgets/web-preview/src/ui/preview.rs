@@ -378,6 +378,7 @@ struct Pointer {
     is_over_another_point: bool,
     question: Option<Question>,
     hover_is_due: bool,
+    is_hidden: bool,
     composition: String,
     told: Vec<Told>,
 }
@@ -392,6 +393,7 @@ impl Pointer {
             period,
             map: self.map,
             is_covered: self.is_covered,
+            is_hidden: self.is_hidden,
             down,
             told: std::mem::take(&mut self.told),
             ..Self::default()
@@ -402,8 +404,7 @@ impl Pointer {
         let hovered_before = self.hovered();
         self.map = map;
         if map.is_none() {
-            self.moved = None;
-            self.wheeled.clear();
+            self.forget_what_waits();
         }
         self.compare_with(hovered_before);
     }
@@ -602,7 +603,15 @@ impl Pointer {
             .collect()
     }
 
+    fn forget_what_waits(&mut self) {
+        self.moved = None;
+        self.wheeled.clear();
+    }
+
     fn left(&mut self) -> Vec<Told> {
+        if self.is_hidden {
+            self.forget_what_waits();
+        }
         let mut told = self.flush();
         if matches!(self.whereabouts, Whereabouts::OverTheArea(_)) {
             self.whereabouts = Whereabouts::Elsewhere;
@@ -2185,6 +2194,10 @@ impl Panel for Preview {
                 self.receive(decoded);
             }
         }
+    }
+
+    fn before_layout(&mut self, tree: &UiTree) {
+        self.display.pointer.borrow_mut().is_hidden = tree.is_hidden(self.area);
     }
 
     fn placed(&mut self, tree: &UiTree) {

@@ -151,6 +151,11 @@ pub struct FormButton {
     pub clear: bool,
 }
 
+pub enum ComposingInput {
+    Field(TextField),
+    Area(TextArea),
+}
+
 impl InputField {
     pub fn text(&self, tree: &UiTree) -> String {
         if self.multiline {
@@ -172,6 +177,38 @@ impl InputField {
         } else {
             tree.get::<TextField>(self.widget)
                 .is_some_and(|field| !field.composition().is_empty())
+        }
+    }
+
+    pub fn take_composing(&self, tree: &mut UiTree) -> Option<ComposingInput> {
+        if !self.composing(tree) {
+            return None;
+        }
+        if self.multiline {
+            tree.update::<TextArea, _>(self.widget, |area, _| {
+                ComposingInput::Area(std::mem::replace(area, TextArea::new("")))
+            })
+        } else {
+            tree.update::<TextField, _>(self.widget, |field, _| {
+                ComposingInput::Field(std::mem::replace(field, TextField::new("", 0.0)))
+            })
+        }
+    }
+
+    pub fn put_composing(&self, tree: &mut UiTree, input: ComposingInput) {
+        match input {
+            ComposingInput::Area(kept) => {
+                tree.update::<TextArea, _>(self.widget, |area, cx| {
+                    *area = kept;
+                    cx.request_layout();
+                });
+            }
+            ComposingInput::Field(kept) => {
+                tree.update::<TextField, _>(self.widget, |field, cx| {
+                    *field = kept;
+                    cx.request_layout();
+                });
+            }
         }
     }
 

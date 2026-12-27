@@ -262,6 +262,10 @@ impl Toolbar {
     }
 
     fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+        let field = tree.get::<TextField>(self.address);
+        if field.is_some_and(|field| !field.composition().is_empty()) {
+            return;
+        }
         let is_refused = matches!(opened, Asked::Refused(_));
         if is_refused && matches!(self.entered, Address::Sent { .. }) {
             self.entered = Address::Edited;
@@ -277,7 +281,15 @@ impl Toolbar {
         };
         if gives_its_place {
             self.entered = Address::OfTheSession;
-            tree.update::<TextField, _>(self.address, |field, cx| field.set_text(cx, &view.url));
+            tree.update::<TextField, _>(self.address, |field, cx| {
+                let was = field.text();
+                let was_selected_as_a_whole =
+                    !was.is_empty() && field.selection() == (0..was.len());
+                field.set_text(cx, &view.url);
+                if was_selected_as_a_whole {
+                    field.select(cx, 0..view.url.len());
+                }
+            });
         }
     }
 
@@ -316,17 +328,6 @@ impl Toolbar {
         for side in self.both_sides() {
             side.shows = Shows::TheSession;
         }
-    }
-
-    pub fn composition_that_a_press_ends(&self, event: &Event, tree: &UiTree) -> Option<String> {
-        let Event::PointerDown { pos, .. } = event else {
-            return None;
-        };
-        let focused = tree.focused()?;
-        let mut sides = [&self.width, &self.height].into_iter();
-        let side = sides.find(|side| side.field == focused)?;
-        let is_ended = side.is_composed(tree) && tree.hit_test(*pos) != Some(focused);
-        is_ended.then(|| side.composition(tree).to_owned())
     }
 
     pub fn keep_a_composition_without_the_focus(&self, tree: &mut UiTree) {
@@ -1075,6 +1076,7 @@ mod tests {
             feedback_revision: 0,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 

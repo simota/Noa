@@ -13,7 +13,7 @@ mod page;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    Widget,
+    Widget(u64),
     Cli,
 }
 

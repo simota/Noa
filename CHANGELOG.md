@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview uploads files: a page's file input opens the macOS file dialog,
+  files can be dropped on the page, and `web-preview-control upload` gives files
+  to a file input or to the file chooser a click has opened.
+
+### Fixed
+
+- Web Preview: ⌘C, ⌘X and ⌘V in a page use the macOS clipboard.
+- Web Preview: text still being composed by an input method is entered where it
+  was begun, instead of being lost or entered elsewhere, when another place is
+  pressed.
+- Web Preview: hover menus of a page close when the pointer leaves it, and Tab
+  leaves a page that takes no input.
+- Web Preview: an address being entered is no longer mixed with the one the page
+  moves to, and requests made without a connection say why nothing happened.
+- Web Preview: an edited prompt survives a reconnect, and the result of an
+  earlier send is not shown beside a new prompt.
+- Web Preview: a `<select>` shows its options in the page, so that the mouse, the
+  keyboard and `web-preview-control click` can choose one.
+- Web Preview: a title changed by a script is shown.
+- Web Preview: ⌘⇧Z redoes in a page, a download that is stopped is named in the
+  console, and the reason of a failed load goes once a page is loaded.
+- Web Preview: a page in an endless loop can be left; its browser is restarted.
+- Web Preview: a promise that never settles no longer blocks annotating.
+- `web-preview-control` no longer stalls and times out when a click, typing, an
+  upload or a screenshot meets a page that is moving on.
+- `web-preview-control click` reaches elements larger than the screen and links
+  that wrap over lines, and refuses a point outside the screen.
+
 ## [0.9.48] - 2026-12-27
 
 Noa previews web pages next to your agents, and the agent skills finish runs

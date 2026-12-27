@@ -309,6 +309,7 @@ struct Prompt {
     about: WidgetId,
     again: WidgetId,
     composed: Option<PromptDraft>,
+    awaits_the_list: bool,
     asked_for: Option<u64>,
 }
 
@@ -331,6 +332,7 @@ impl Prompt {
             about,
             again,
             composed: None,
+            awaits_the_list: false,
             asked_for: None,
         }
     }
@@ -340,7 +342,9 @@ impl Prompt {
             Some(Ok(draft)) => Some(draft),
             _ => None,
         };
-        if self.composed.as_ref() != draft {
+        self.awaits_the_list =
+            draft.is_none() && state.feedback.revision == 0 && self.is_edited(tree);
+        if self.composed.as_ref() != draft && !self.awaits_the_list {
             self.composed = draft.cloned();
             let text = draft.map(|draft| draft.text.clone()).unwrap_or_default();
             tree.update::<TextView, _>(self.view, |view, cx| {
@@ -373,8 +377,13 @@ impl Prompt {
         tree.get::<TextView>(self.view).map_or("", TextView::text)
     }
 
+    fn is_edited(&self, tree: &UiTree) -> bool {
+        let composed = self.composed.as_ref();
+        composed.is_some_and(|draft| draft.text != self.text(tree))
+    }
+
     fn to_copy(&self, tree: &UiTree) -> Option<String> {
-        self.composed.as_ref()?;
+        self.composed.as_ref().filter(|_| !self.awaits_the_list)?;
         let text = self.text(tree);
         (!text.trim().is_empty()).then(|| text.to_owned())
     }
@@ -767,6 +776,12 @@ impl FeedbackPanel {
     }
 }
 
+impl FeedbackPanel {
+    pub fn has_an_edited_prompt(&self, tree: &UiTree) -> bool {
+        self.prompt.is_edited(tree)
+    }
+}
+
 impl Panel for FeedbackPanel {
     fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
         let start: StartPost = Box::new(|wake| Box::new(Courier::start(wake)));
@@ -775,7 +790,11 @@ impl Panel for FeedbackPanel {
 
     fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
         self.notes.sync(tree, state);
+        let composed_before = self.prompt.composed.clone();
         self.prompt.sync(tree, state);
+        if self.prompt.composed.is_some() && self.prompt.composed != composed_before {
+            self.delivery.result = None;
+        }
         self.delivery.sync(tree, text, &self.prompt);
     }
 
@@ -910,6 +929,7 @@ mod tests {
             feedback_revision: 1,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 
@@ -1598,5 +1618,20 @@ mod tests {
             bench.press(again),
             [Action::Request(Request::FeedbackPrompt)]
         );
+    }
+
+    #[test]
+    fn the_result_of_an_earlier_prompt_is_not_shown_beside_a_new_one() {
+        let mut bench = Bench::new();
+        bench.choose(vec![pane(1, None)], 0);
+        bench.press(bench.panel.delivery.send);
+        bench.receive(CourierEvent::Sent {
+            pane: 1,
+            result: Ok(()),
+        });
+        assert!(!bench.tree.is_hidden(bench.panel.delivery.outcome));
+        bench.state.prompt = draft("別の本文");
+        bench.sync();
+        assert!(bench.tree.is_hidden(bench.panel.delivery.outcome));
     }
 }

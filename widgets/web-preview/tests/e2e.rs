@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use web_preview::browser::find::{self, OVERRIDE_VARIABLE};
 use web_preview::client::{Client, Link};
 use web_preview::error::{Error, ErrorCode, Result};
-use web_preview::frame::{Rgba, decode};
+use web_preview::frame::{Rgba, decode, encode_png};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
     Annotation, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView, Target,
@@ -23,7 +23,8 @@ use web_preview::model::{
 };
 use web_preview::paths;
 use web_preview::wire::{
-    Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, replaced_by_another_open,
+    Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, UploadTo,
+    replaced_by_another_open,
 };
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
@@ -51,10 +52,91 @@ type Scenario = (&'static str, fn(&World));
 const SCENARIOS: &[Scenario] = &[
     ("a page loads and has its title", loads),
     ("clicks arrive by selector and by point", clicks),
+    (
+        "a click reaches what shows only in part or on two lines",
+        clicks_on_parts,
+    ),
+    (
+        "a promise that never settles does not stop the annotations",
+        freezes_beside_a_promise,
+    ),
     ("Japanese text is typed into a field", types),
+    ("chosen and dropped pictures reach the page", uploads),
+    (
+        "pictures reach a drop zone of every effect and no folder does",
+        drops,
+    ),
+    (
+        "a file chooser ends with its frame and not with an address",
+        chooser_ends,
+    ),
+    (
+        "a file chooser stays until its input has taken a picture",
+        chooser_stays,
+    ),
+    (
+        "a file chooser takes as many pictures as its input does now",
+        chooser_counts,
+    ),
+    (
+        "a file chooser is for the window that opened it alone",
+        chooser_of_one_window,
+    ),
+    (
+        "a file input for one picture refuses a drop of two",
+        drops_on_an_input,
+    ),
+    (
+        "a file input of another site refuses a drop of two pictures",
+        drops_on_another_site,
+    ),
+    (
+        "a file input of an XHTML page refuses a drop of two pictures",
+        drops_on_xhtml,
+    ),
+    (
+        "a file chooser stays when its page takes the dropped picture",
+        drops_that_the_page_takes,
+    ),
+    (
+        "pictures go on after the frame that was given one is gone",
+        gives_after_a_frame,
+    ),
+    (
+        "pictures go on after the page or frame that was given one moved",
+        gives_after_a_move,
+    ),
+    (
+        "pictures go on after a frame that removes itself was given one",
+        gives_after_a_frame_that_ends_itself,
+    ),
+    (
+        "a file chooser stays when the page empties its input at a drop",
+        drops_that_empty_the_input,
+    ),
+    (
+        "a picture dropped where nothing takes it leaves the page",
+        drops_that_nothing_takes,
+    ),
+    (
+        "a file chooser ends when a drop zone fills its input",
+        drops_that_fill_the_input,
+    ),
+    (
+        "a double click opens one file chooser",
+        chooser_of_a_double_click,
+    ),
+    (
+        "pictures dropped beside every element reach the page",
+        drops_beside_the_elements,
+    ),
     ("a console error and a failed request are listed", reports),
     ("secrets appear in no output", hides_secrets),
     ("screenshots have their sizes and are complete", screenshots),
+    (
+        "a screenshot outlives a change of the page",
+        screenshots_of_a_moving_page,
+    ),
     ("live frames follow the viewport", live_frames),
     ("elements are picked where the picture shows them", picks),
     (
@@ -83,6 +165,17 @@ const SCENARIOS: &[Scenario] = &[
         "a request aimed at a replaced page is refused",
         aimed_at_a_replaced_page,
     ),
+    (
+        "text is copied and cut out of the page and its frames",
+        copies,
+    ),
+    (
+        "an option is chosen by the mouse and by keys",
+        chooses_options,
+    ),
+    ("a download that is stopped is named", names_a_download),
+    ("a page in an endless loop can be left", leaves_a_busy_page),
+    ("a title follows the script of the page", follows_the_title),
     ("an address opened twice in a row loads", opened_twice),
     (
         "IDs rise over a restart and a clock that lies behind",
@@ -317,6 +410,49 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             "Innermost",
             "<script>console.log('from the innermost frame')</script>",
         ),
+        "/copy" => named(
+            "Copy",
+            &format!(
+                "<style>* {{ margin: 0; border: 0 }}</style>\
+                 <textarea id=here style='width: 200px; height: 50px'>from the page</textarea>\
+                 <p id=text>a paragraph</p><input id=secret type=password value=hidden>\
+                 <iframe src='http://localhost:{port}/copied' style='position: absolute;\
+                 left: 0; top: 200px; width: 200px; height: 100px'></iframe>"
+            ),
+        ),
+        "/copied" => named(
+            "Copied",
+            "<textarea onclick='this.select()' style='width: 200px; height: 100px'>\
+             from the frame</textarea>",
+        ),
+        "/select" => named(
+            "Select",
+            &format!(
+                "<select id=one style='position: absolute; left: 0; top: 0; width: 150px;\
+                 height: 30px'><option>red<option disabled>grey<option>green\
+                 <optgroup label=more><option>blue</select>\
+                 <iframe src='http://localhost:{port}/chosen' style='position: absolute; border: 0;\
+                 left: 0; top: 300px; width: 300px; height: 200px'></iframe>\
+                 <script>window.heard = []; for (const kind of ['input', 'change'])\
+                 one.addEventListener(kind, () => heard.push(kind + ' ' + one.value));\
+                 addEventListener('message', (event) => heard.push(event.data))</script>"
+            ),
+        ),
+        "/chosen" => named(
+            "Chosen",
+            "<dialog id=box style='margin: 0; padding: 0; border: 0'>\
+             <select id=two style='width: 150px; height: 30px'><option>first<option>second</select>\
+             </dialog><script>box.showModal();\
+             two.onchange = () => parent.postMessage('frame ' + two.value, '*')</script>",
+        ),
+        "/parts" => named(
+            "Parts",
+            "<div id=tall style='height: 4000px'></div>\
+             <button id=wide style='width: 4000px'>wide</button>\
+             <p style='width: 300px'><span style='display: inline-block; width: 200px'></span>\
+             <a id=lines>first<br>2</a></p>\
+             <script>addEventListener('click', (event) => { window.clicked = event.target.id })</script>",
+        ),
         "/files" => named(
             "Files",
             &format!(
@@ -372,6 +508,154 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             page.after = Duration::from_millis(500);
             Some(page)
         }
+        "/upload" => named(
+            "Upload",
+            "<style>body > * { position: absolute; left: 20px; width: 200px; height: 40px }</style>\
+             <input type=file id=one accept='image/*' style='top: 20px'>\
+             <button id=pick style='top: 80px'>pick</button>\
+             <div id=zone style='top: 140px; background: rgb(200, 30, 30)'></div>\
+             <input type=file id=native multiple style='top: 200px'>\
+             <script>\
+               window.taken = [];\
+               const take = async (way, files) => {\
+                 for (const file of [...files]) {\
+                   const image = new Image();\
+                   image.src = URL.createObjectURL(file);\
+                   await image.decode();\
+                   await new Promise((done) => setTimeout(done, 300));\
+                   taken.push([way, file.name, image.naturalWidth]);\
+                 }\
+               };\
+               one.onchange = () => take('one', one.files);\
+               native.onchange = () => take('native', native.files);\
+               pick.onclick = () => {\
+                 const input = document.createElement('input');\
+                 input.type = 'file';\
+                 input.multiple = true;\
+                 input.onchange = () => take('pick', input.files);\
+                 input.click();\
+               };\
+               zone.ondragover = (event) => event.preventDefault();\
+               zone.ondrop = (event) => {\
+                 event.preventDefault();\
+                 take('zone', event.dataTransfer.files);\
+               };\
+             </script>",
+        ),
+        "/drops" => named(
+            "Drops",
+            "<style>div { position: absolute; left: 20px; width: 200px; height: 40px;\
+             background: rgb(200, 30, 30) }</style>\
+             <div id=copy style='top: 20px'></div>\
+             <div id=move style='top: 80px'></div>\
+             <div id=link style='top: 140px'></div>\
+             <script>\
+               window.taken = [];\
+               for (const zone of document.querySelectorAll('div')) {\
+                 zone.ondragover = (event) => {\
+                   event.preventDefault();\
+                   event.dataTransfer.dropEffect = zone.id;\
+                 };\
+                 zone.ondrop = (event) => {\
+                   event.preventDefault();\
+                   taken.push([zone.id, event.dataTransfer.files.length]);\
+                 };\
+               }\
+             </script>",
+        ),
+        "/choosers" => named(
+            "Choosers",
+            "<input type=file id=one><iframe src='/chooser'></iframe>\
+             <script>\
+               const frame = document.querySelector('iframe');\
+               window.pick = () => frame.contentDocument.querySelector('input').click();\
+             </script>",
+        ),
+        "/another-site" => named(
+            "Another site",
+            &format!(
+                "<iframe src='http://localhost:{port}/counting' style='position: absolute;\
+                 left: 0; top: 0; width: 300px; height: 200px; border: 0'></iframe>"
+            ),
+        ),
+        "/xhtml" => Some(Page {
+            kind: "application/xhtml+xml",
+            ..html(
+                "<html xmlns='http://www.w3.org/1999/xhtml'><head><title>XHTML</title>\
+                 <meta name='viewport' content='width=device-width, initial-scale=1'/>\
+                 <style>input { position: absolute; left: 20px; top: 20px; width: 200px;\
+                 height: 40px; background: rgb(200, 30, 30) }</style></head>\
+                 <body><input type='file' id='one'/></body></html>",
+            )?
+        }),
+        "/busy-site" => named(
+            "Busy site",
+            &format!(
+                "<iframe src='http://localhost:{port}/busy' style='position: absolute;\
+                 left: 0; top: 0; width: 300px; height: 200px; border: 0'></iframe>\
+                 <input type=file id=own style='position: absolute; top: 300px'>"
+            ),
+        ),
+        "/own-frame" => named(
+            "Own frame",
+            "<iframe src='/ends-itself' style='position: absolute; left: 0; top: 0;\
+             width: 300px; height: 200px; border: 0'></iframe>\
+             <input type=file id=own style='position: absolute; top: 300px'>",
+        ),
+        "/ends-itself" => named(
+            "Ends itself",
+            "<style>input { position: absolute; left: 20px; top: 20px; width: 200px;\
+             height: 40px; background: rgb(200, 30, 30) }</style><input type=file id=one>\
+             <script>one.onchange = () => {\
+               parent.taken = one.files.length;\
+               parent.document.querySelector('iframe').remove();\
+             };</script>",
+        ),
+        "/busy-later-site" => named(
+            "Busy later site",
+            &format!(
+                "<iframe src='http://localhost:{port}/busy-later' style='position: absolute;\
+                 left: 0; top: 0; width: 300px; height: 200px; border: 0'></iframe>\
+                 <input type=file id=own style='position: absolute; top: 300px'>"
+            ),
+        ),
+        "/busy-later" => named(
+            "Busy later",
+            "<style>input { position: absolute; left: 20px; top: 20px; width: 200px;\
+             height: 40px; background: rgb(200, 30, 30) }</style><input type=file id=one>\
+             <script>one.onchange = () => queueMicrotask(() => setTimeout(() => {\
+               console.log('busy with the picture');\
+               const end = Date.now() + 3000;\
+               while (Date.now() < end);\
+             }));</script>",
+        ),
+        "/busy" => named(
+            "Busy",
+            "<style>input { position: absolute; left: 20px; top: 20px; width: 200px;\
+             height: 40px; background: rgb(200, 30, 30) }</style><input type=file id=one>\
+             <script>one.onchange = () => {\
+               console.log('busy with the picture');\
+               const end = Date.now() + 3000;\
+               while (Date.now() < end);\
+             };</script>",
+        ),
+        "/counting" => named(
+            "Counting",
+            "<style>input { position: absolute; left: 20px; top: 20px; width: 200px;\
+             height: 40px; background: rgb(200, 30, 30) }</style><input type=file id=one>\
+             <script>one.onchange = () => console.log(`took ${one.files.length}`);</script>",
+        ),
+        "/blank" => named(
+            "Blank",
+            "<script>\
+               document.ondragover = (event) => event.preventDefault();\
+               document.ondrop = (event) => {\
+                 event.preventDefault();\
+                 window.taken = event.dataTransfer.files.length;\
+               };\
+             </script>",
+        ),
+        "/chooser" => named("Chooser", "<input type=file>"),
         "/popup" | "/one" | "/two" => named(path, path),
         "/items" | "/pressed-old" | "/pressed-new" => html("[]"),
         _ => None,
@@ -787,8 +1071,12 @@ impl Window {
         }
     }
 
-    fn press(&mut self, live: u64, (x, y): (f64, f64)) -> [Result<Reply>; 2] {
-        let (button, count, held, mods) = (Button::Left, 1, Vec::new(), Mods::default());
+    fn press(&mut self, live: u64, place: (f64, f64)) -> [Result<Reply>; 2] {
+        self.press_counted(live, place, 1)
+    }
+
+    fn press_counted(&mut self, live: u64, (x, y): (f64, f64), count: u32) -> [Result<Reply>; 2] {
+        let (button, held, mods) = (Button::Left, Vec::new(), Mods::default());
         let press = InputEvent::Press {
             x,
             y,
@@ -912,12 +1200,730 @@ fn clicks(world: &World) {
     }
 }
 
+fn copies(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/copy"));
+    let mut window = Window::open(session);
+    window.live_picture("a live picture", |_, _| true);
+    let mut press = |command: &str| {
+        let live = window.view().live;
+        let event = InputEvent::Key {
+            key: "c".into(),
+            code: "KeyC".into(),
+            key_code: 67,
+            text: None,
+            command: Some(command.into()),
+            mods: Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        };
+        window.ask(Request::Input { live, event }).unwrap()
+    };
+    let copied = |text: &str| Reply::Copied(text.into());
+    session.evaluate("here.focus(), here.select()");
+    assert_eq!(press("copy"), copied("from the page"));
+    assert_eq!(press("cut"), copied("from the page"));
+    assert_eq!(session.evaluate("here.value"), "");
+    press("undo");
+    assert_eq!(session.evaluate("here.value"), "from the page");
+    press("redo");
+    assert_eq!(session.evaluate("here.value"), "");
+    session.evaluate("secret.focus(), secret.select()");
+    assert_eq!(press("copy"), copied(""));
+    session.evaluate("secret.blur(), getSelection().selectAllChildren(text)");
+    assert_eq!(press("copy"), copied("a paragraph"));
+    session.ask(&["click", "--at", "50,250"]);
+    assert_eq!(press("copy"), copied("from the frame"));
+}
+
+fn chooses_options(world: &World) {
+    let session = &world.shared;
+    for viewport in ["desktop", "mobile"] {
+        session.open_at(&world.site.url("/select"), viewport);
+        let mut window = Window::open(session);
+        window.live_picture("a live picture", |_, _| true);
+        let mut press_key = |key: &str, key_code: u32| {
+            let live = window.view().live;
+            let event = InputEvent::Key {
+                key: key.into(),
+                code: key.into(),
+                key_code,
+                text: None,
+                command: None,
+                mods: Mods::default(),
+            };
+            window.ask(Request::Input { live, event }).unwrap();
+        };
+        let click = |at: &str| session.ask(&["click", "--at", at]);
+        let heard = || session.evaluate("heard.splice(0)");
+        click("50,15");
+        assert_eq!(session.evaluate("one.value"), "red");
+        click("50,58");
+        assert_eq!(heard(), json!([]), "a disabled option");
+        click("50,80");
+        assert_eq!(heard(), json!(["input green", "change green"]));
+        click("50,15");
+        press_key("ArrowDown", 40);
+        press_key("Enter", 13);
+        assert_eq!(heard(), json!(["input blue", "change blue"]));
+        press_key("ArrowDown", 40);
+        press_key("Home", 36);
+        press_key("Escape", 27);
+        assert_eq!(heard(), json!([]));
+        assert_eq!(session.evaluate("one.value"), "blue");
+        click("50,15");
+        click("250,200");
+        assert_eq!(
+            session.evaluate("document.documentElement.children.length"),
+            2
+        );
+        click("50,315");
+        click("50,358");
+        until(LONG, "the choice in the frame", || {
+            Some(heard()).filter(|heard| *heard == json!(["frame second"]))
+        });
+    }
+}
+
+fn names_a_download(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.evaluate(
+        "Object.assign(document.createElement('a'), {href: '/inner?file', download: 'f'}).click()",
+    );
+    let note = session.message("止めました");
+    assert!(note["text"].as_str().unwrap().contains("/inner?file"));
+}
+
+fn leaves_a_busy_page(world: &World) {
+    let session = Session::in_a_worktree();
+    session.open(&world.site.url("/"));
+    session.evaluate("void setTimeout(() => { for (;;); }, 50)");
+    thread::sleep(LOOK_AT_PROCESSES * 3);
+    let page = session.open(&world.site.url("/inner"));
+    assert_eq!(page["page"]["title"], "Inner");
+    session.message("ブラウザを再起動して開き直しました");
+    session.ask(&["close"]);
+}
+
+fn follows_the_title(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.evaluate("document.title = '3 件の通知'");
+    session.status_when("the new title", |status| {
+        status["page"]["title"] == "3 件の通知"
+    });
+}
+
+fn clicks_on_parts(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/parts"));
+    for id in ["tall", "wide", "lines"] {
+        session.ask(&["click", "--selector", &format!("#{id}")]);
+        assert_eq!(session.evaluate("window.clicked"), id);
+    }
+    let refused = session.run(&["click", "--at", "5000,20"]);
+    assert_eq!(error_code(&refused), "not_found");
+    assert_eq!(session.evaluate("window.clicked"), "lines");
+}
+
+fn freezes_beside_a_promise(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let mut window = Window::open(session);
+    window.live_picture("a live picture", |_, _| true);
+    let pending = session.run(&["evaluate", "new Promise(() => {})"]);
+    assert_eq!(error_code(&pending), "outcome_unknown");
+    window.freeze();
+    window.ask(Request::Unfreeze).unwrap();
+}
+
 fn types(world: &World) {
     let session = &world.shared;
     session.open(&world.site.url("/"));
     session.ask(&["type", "日本語", "--selector", "#name"]);
     let typed = session.evaluate("document.getElementById('name').value");
     assert_eq!(typed, "日本語");
+}
+
+fn uploads(world: &World) {
+    let session = &world.shared;
+    let pictures = temporary();
+    let [a, b] = [("a.png", 3), ("日本 語.png", 5)].map(|(name, side)| {
+        let picture = Rgba {
+            width: side,
+            height: side,
+            pixels: vec![255; (side * side * 4) as usize],
+        };
+        let path = pictures.path().join(name);
+        fs::write(&path, encode_png(&picture).unwrap()).unwrap();
+        path
+    });
+    let [a_text, b_text] = [&a, &b].map(|path| path.to_str().unwrap());
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    let took = |expected: Value| {
+        until(LONG, &format!("{expected} in the page"), || {
+            (session.evaluate("taken") == expected).then_some(())
+        });
+        session.evaluate("taken.splice(0)");
+    };
+    let chooser_is = |open: bool| {
+        session.status_when("the file chooser", |status| {
+            status["result"]["file_chooser"].is_null() != open
+        });
+    };
+
+    session.ask(&["upload", a_text, "--selector", "#one"]);
+    took(json!([["one", "a.png", 3]]));
+    for refused in [
+        ["upload", a_text, b_text, "--selector=#one"].as_slice(),
+        &["upload", a_text, "--selector=#pick"],
+    ] {
+        assert_eq!(error_code(&session.run(refused)), "invalid_request");
+    }
+
+    session.ask(&["click", "--selector", "#pick"]);
+    chooser_is(true);
+    session.ask(&["upload", a_text, b_text]);
+    took(json!([["pick", "a.png", 3], ["pick", "日本 語.png", 5]]));
+    chooser_is(false);
+
+    let live = window.view().live;
+    for (way, place) in [("one", (60.0, 40.0)), ("pick", (100.0, 100.0))] {
+        assert_eq!(
+            window.press(live, place),
+            [Ok(Reply::Done), Ok(Reply::Done)]
+        );
+        let chooser = window.until("the file chooser of the window", |window| {
+            window.view().file_chooser
+        });
+        assert!(chooser.is_for_the_window);
+        assert_eq!(chooser.multiple, way == "pick");
+        let to = UploadTo::Chooser(chooser.id);
+        let files = vec![b.clone()];
+        assert_eq!(window.ask(Request::Upload { to, files }), Ok(Reply::Done));
+        took(json!([[way, "日本 語.png", 5]]));
+        window.until("the end of the file chooser", |window| {
+            window.view().file_chooser.is_none().then_some(())
+        });
+    }
+
+    for (way, (x, y)) in [("zone", (100.0, 160.0)), ("native", (60.0, 220.0))] {
+        let files = vec![a.clone(), b.clone()];
+        let event = InputEvent::Drop { x, y, files };
+        assert_eq!(window.ask(Request::Input { live, event }), Ok(Reply::Done));
+        took(json!([[way, "a.png", 3], [way, "日本 語.png", 5]]));
+    }
+}
+
+fn chooser_counts(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    let picture = picture.to_str().unwrap();
+    session.open(&world.site.url("/choosers"));
+    let mut seen = Vec::new();
+    for (before, after) in [(true, false), (false, true)] {
+        session.evaluate(&format!("one.value = '', one.multiple = {before}, 0"));
+        session.ask(&["click", "--selector", "#one"]);
+        waits_for_a_chooser(session, true);
+        session.evaluate(&format!("one.multiple = {after}, 0"));
+        let said = session.run(&["upload", picture, picture]);
+        seen.push((said.code, session.evaluate("one.files.length")));
+    }
+    assert_eq!(seen, [(2, json!(0)), (0, json!(2))]);
+}
+
+fn chooser_of_one_window(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/upload"));
+    let mut windows = [Window::open(session), Window::open(session)];
+    for window in &mut windows {
+        window.live_picture("the drop zone", |_, picture| {
+            shows_at(picture, (100.0, 160.0), RED)
+        });
+    }
+    for opener in [0, 1, 0] {
+        let live = windows[opener].view().live;
+        for pressed in windows[opener].press(live, (100.0, 100.0)) {
+            pressed.unwrap();
+        }
+        let choosers = windows
+            .each_mut()
+            .map(|window| window.until("the file chooser", |window| window.view().file_chooser));
+        let is_for = choosers.map(|chooser| chooser.is_for_the_window);
+        assert_eq!(is_for, [opener == 0, opener == 1]);
+        let id = choosers[0].id;
+        windows[opener].ask(Request::DismissChooser { id }).unwrap();
+        for window in &mut windows {
+            window.until("the end of the file chooser", |window| {
+                window.view().file_chooser.is_none().then_some(())
+            });
+        }
+    }
+}
+
+fn drops_on_an_input(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    let live = window.view().live;
+    let (x, y, files) = (60.0, 40.0, vec![picture.clone(), picture.clone()]);
+    let event = InputEvent::Drop { x, y, files };
+    let dropped = window.ask(Request::Input { live, event });
+    assert_eq!(dropped.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(session.evaluate("one.files.length"), 0);
+
+    session.ask(&["click", "--selector", "#one"]);
+    waits_for_a_chooser(session, true);
+    let (x, y, files) = (60.0, 40.0, vec![picture]);
+    let event = InputEvent::Drop { x, y, files };
+    assert_eq!(window.ask(Request::Input { live, event }), Ok(Reply::Done));
+    assert_eq!(session.evaluate("one.files.length"), 1);
+    waits_for_a_chooser(session, false);
+}
+
+fn drops_on_another_site(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/another-site"));
+    let mut window = Window::open(session);
+    window.live_picture("the file input of the other site", |_, picture| {
+        shows_at(picture, (200.0, 40.0), RED)
+    });
+    let live = window.view().live;
+    let mut drop = |files: Vec<PathBuf>| {
+        let (x, y) = (60.0, 40.0);
+        let event = InputEvent::Drop { x, y, files };
+        window.ask(Request::Input { live, event })
+    };
+    assert_eq!(drop(vec![picture.clone()]), Ok(Reply::Done));
+    session.message("took 1");
+    let refused = drop(vec![picture.clone(), picture]);
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+fn drop_at(window: &mut Window, (x, y): (f64, f64), files: Vec<PathBuf>) -> Result<Reply> {
+    let live = window.view().live;
+    let event = InputEvent::Drop { x, y, files };
+    window.ask(Request::Input { live, event })
+}
+
+fn drops_on_xhtml(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/xhtml"));
+    let mut window = Window::open(session);
+    window.live_picture("the file input", |_, picture| {
+        shows_at(picture, (200.0, 40.0), RED)
+    });
+    let two = vec![picture.clone(), picture];
+    let refused = drop_at(&mut window, (60.0, 40.0), two);
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+fn drops_that_the_page_takes(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    session.ask(&["click", "--selector", "#one"]);
+    waits_for_a_chooser(session, true);
+    let mut drop = || drop_at(&mut window, (60.0, 40.0), vec![picture.clone()]);
+    session.evaluate("one.ondrop = (event) => event.preventDefault(), 0");
+    assert_eq!(drop(), Ok(Reply::Done));
+    assert_eq!(session.evaluate("one.files.length"), 0);
+    assert!(has_an_open_chooser(session));
+    session.evaluate("one.ondrop = null, 0");
+    for _ in 0..2 {
+        assert_eq!(drop(), Ok(Reply::Done));
+        assert_eq!(session.evaluate("one.files.length"), 1);
+        waits_for_a_chooser(session, false);
+        session.ask(&["click", "--selector", "#one"]);
+        waits_for_a_chooser(session, true);
+    }
+}
+
+fn gives_after_a_frame(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    for drops in [false, true] {
+        session.open(&world.site.url("/busy-site"));
+        let mut window = Window::open(session);
+        window.live_picture("the file input of the other site", |_, picture| {
+            shows_at(picture, (200.0, 40.0), RED)
+        });
+        session.ask(&["click", "--at", "60,40"]);
+        waits_for_a_chooser(session, true);
+        let seen = session.status()["result"]["console_seq"].as_u64();
+        let files = vec![picture.clone()];
+        let given = window.link.request(if drops {
+            let (live, x, y) = (window.view().live, 60.0, 40.0);
+            let event = InputEvent::Drop { x, y, files };
+            Request::Input { live, event }
+        } else {
+            let to = UploadTo::OpenChooser;
+            Request::Upload { to, files }
+        });
+        session.entry_when("console", "the busy frame", |entry| {
+            entry["seq"].as_u64() > seen && entry["text"] == "busy with the picture"
+        });
+        session.evaluate("document.querySelector('iframe').remove(), 0");
+        session.ask(&["upload", picture.to_str().unwrap(), "--selector", "#own"]);
+        assert_eq!(session.evaluate("own.files.length"), 1);
+        let given = window.until("the end of what was given first", |window| {
+            window.replies.remove(&given)
+        });
+        assert_eq!(given.unwrap_err().code, ErrorCode::OutcomeUnknown);
+    }
+}
+
+fn give_to_the_chooser(session: &Session, window: &mut Window, drops: bool, picture: &Path) -> u64 {
+    window.live_picture("the file input", |_, picture| {
+        shows_at(picture, (200.0, 40.0), RED)
+    });
+    session.ask(&["click", "--at", "60,40"]);
+    waits_for_a_chooser(session, true);
+    let files = vec![picture.to_owned()];
+    window.link.request(if drops {
+        let (live, x, y) = (window.view().live, 60.0, 40.0);
+        let event = InputEvent::Drop { x, y, files };
+        Request::Input { live, event }
+    } else {
+        let to = UploadTo::OpenChooser;
+        Request::Upload { to, files }
+    })
+}
+
+fn gives_after_a_move(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    let port = world.site.port;
+    let mut failed = Vec::new();
+    for (path, drops) in [
+        ("/busy", false),
+        ("/busy", true),
+        ("/busy-site", false),
+        ("/busy-site", true),
+        ("/busy-later-site", true),
+    ] {
+        session.open(&world.site.url(path));
+        let mut window = Window::open(session);
+        let seen = session.status()["result"]["console_seq"].as_u64();
+        let given = give_to_the_chooser(session, &mut window, drops, &picture);
+        session.entry_when("console", "the busy page", |entry| {
+            entry["seq"].as_u64() > seen && entry["text"] == "busy with the picture"
+        });
+        window.listen();
+        assert!(!window.replies.contains_key(&given), "{path} {drops}");
+        let input = if path == "/busy" {
+            session.open(&format!("http://localhost:{port}/choosers"));
+            "#one"
+        } else {
+            let next = format!("http://nested.localhost:{port}/one");
+            session.evaluate(&format!(
+                "document.querySelector('iframe').src = '{next}', 0"
+            ));
+            "#own"
+        };
+        let next = session.run(&["upload", picture.to_str().unwrap(), "--selector", input]);
+        if next.code != 0 {
+            failed.push((path, drops, next.json));
+        }
+        session.run(&["close"]);
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+fn gives_after_a_frame_that_ends_itself(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    for drops in [false, true] {
+        session.open(&world.site.url("/own-frame"));
+        let mut window = Window::open(session);
+        let given = give_to_the_chooser(session, &mut window, drops, &picture);
+        let given = window.until("the end of what was given first", |window| {
+            window.replies.remove(&given)
+        });
+        assert_eq!(session.evaluate("taken"), 1);
+        assert_eq!(given, Ok(Reply::Done), "{drops}");
+        session.ask(&["upload", picture.to_str().unwrap(), "--selector", "#own"]);
+        assert_eq!(session.evaluate("own.files.length"), 1);
+    }
+}
+
+fn drops_that_empty_the_input(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    for (handler, stays) in [
+        (
+            "one.ondrop = (event) => { event.preventDefault(); one.files = new DataTransfer().files }",
+            true,
+        ),
+        (
+            "one.ondrop = (event) => { event.preventDefault(); const own = new DataTransfer(); own.items.add(new File(['x'], 'own.png')); one.files = own.files }",
+            true,
+        ),
+        (
+            "one.ondrop = (event) => { event.preventDefault(); one.files = event.dataTransfer.files }",
+            false,
+        ),
+        (
+            "one.ondrop = null, one.value = '', one.onchange = () => { one.value = '' }",
+            false,
+        ),
+    ] {
+        session.ask(&["click", "--selector", "#one"]);
+        waits_for_a_chooser(session, true);
+        session.evaluate(&format!("{handler}, 0"));
+        let dropped = drop_at(&mut window, (60.0, 40.0), vec![picture.clone()]);
+        assert_eq!(dropped, Ok(Reply::Done));
+        assert_eq!(has_an_open_chooser(session), stays, "{handler}");
+    }
+}
+
+fn drops_that_nothing_takes(world: &World) {
+    let session = &world.shared;
+    let outside = temporary();
+    let inside = session.repo.join("dropped.png");
+    let picture = picture_file(&outside);
+    fs::copy(&picture, &inside).unwrap();
+    for picture in [picture, inside] {
+        let url = world.site.url("/upload");
+        session.open(&url);
+        let mut window = Window::open(session);
+        window.live_picture("the drop zone", |_, picture| {
+            shows_at(picture, (100.0, 160.0), RED)
+        });
+        session.evaluate("window.stays = true");
+        let _ = drop_at(&mut window, (300.0, 600.0), vec![picture]);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(session.status()["page"]["url"], *url);
+        assert_eq!(session.evaluate("window.stays === true"), true);
+    }
+}
+
+fn drops_that_fill_the_input(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    session.ask(&["click", "--selector", "#one"]);
+    waits_for_a_chooser(session, true);
+    let mut drop = || drop_at(&mut window, (100.0, 160.0), vec![picture.clone()]);
+    assert_eq!(drop(), Ok(Reply::Done));
+    assert!(has_an_open_chooser(session));
+    session.evaluate(
+        "zone.ondrop = (event) => { event.preventDefault(); one.files = event.dataTransfer.files }, 0",
+    );
+    assert_eq!(drop(), Ok(Reply::Done));
+    assert_eq!(session.evaluate("one.files.length"), 1);
+    assert!(!has_an_open_chooser(session));
+}
+
+fn chooser_of_a_double_click(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/upload"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zone", |_, picture| {
+        shows_at(picture, (100.0, 160.0), RED)
+    });
+    let live = window.view().live;
+    for place in [(60.0, 40.0), (100.0, 100.0)] {
+        let mut seen = Vec::new();
+        for count in 1..=2 {
+            for done in window.press_counted(live, place, count) {
+                done.unwrap();
+            }
+            thread::sleep(Duration::from_millis(200));
+            window.listen();
+            seen.push(window.view().file_chooser.unwrap().id);
+        }
+        assert_eq!(seen[0], seen[1], "{place:?}");
+        let (to, files) = (UploadTo::Chooser(seen[0]), vec![picture.clone()]);
+        assert_eq!(window.ask(Request::Upload { to, files }), Ok(Reply::Done));
+        window.until("the end of the file chooser", |window| {
+            window.view().file_chooser.is_none().then_some(())
+        });
+    }
+    session.evaluate(
+        "window.opened = [], pick.onclick = () => {\
+           const input = document.createElement('input');\
+           input.type = 'file';\
+           const place = opened.push(0) - 1;\
+           input.onchange = () => { opened[place] = input.files.length };\
+           input.click();\
+         }, 0",
+    );
+    session.ask(&["click", "--selector", "#pick", "--count", "2"]);
+    until(LONG, "both clicks", || {
+        (session.evaluate("opened.length") == 2).then_some(())
+    });
+    waits_for_a_chooser(session, true);
+    thread::sleep(Duration::from_millis(200));
+    session.ask(&["upload", picture.to_str().unwrap()]);
+    assert_eq!(session.evaluate("opened"), json!([1, 0]));
+}
+
+fn drops_beside_the_elements(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/blank"));
+    let mut window = Window::open(session);
+    window.live_picture("the blank page", |_, picture| {
+        shows_at(picture, (200.0, 200.0), WHITE)
+    });
+    let live = window.view().live;
+    let (x, y, files) = (200.0, 500.0, vec![picture.clone(), picture]);
+    let event = InputEvent::Drop { x, y, files };
+    assert_eq!(window.ask(Request::Input { live, event }), Ok(Reply::Done));
+    assert_eq!(session.evaluate("taken"), 2);
+}
+
+fn picture_file(directory: &TempDir) -> PathBuf {
+    let picture = Rgba {
+        width: 3,
+        height: 3,
+        pixels: vec![255; 36],
+    };
+    let path = directory.path().join("a.png");
+    fs::write(&path, encode_png(&picture).unwrap()).unwrap();
+    path
+}
+
+fn has_an_open_chooser(session: &Session) -> bool {
+    !session.status()["result"]["file_chooser"].is_null()
+}
+
+fn waits_for_a_chooser(session: &Session, open: bool) {
+    let what = format!("a file chooser that is open: {open}");
+    until(LONG, &what, || {
+        (has_an_open_chooser(session) == open).then_some(())
+    });
+}
+
+fn drops(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    session.open(&world.site.url("/drops"));
+    let mut window = Window::open(session);
+    window.live_picture("the drop zones", |_, picture| {
+        shows_at(picture, (100.0, 40.0), RED)
+    });
+    let live = window.view().live;
+    let mut drop_at = |y: f64, file: &Path| {
+        let (x, files) = (100.0, vec![file.to_owned()]);
+        let event = InputEvent::Drop { x, y, files };
+        window.ask(Request::Input { live, event })
+    };
+    let folder = drop_at(40.0, directory.path());
+    let from_the_folder = session.evaluate("taken.splice(0)");
+    let mut taken = Vec::new();
+    for y in [40.0, 100.0, 160.0] {
+        assert_eq!(drop_at(y, &picture), Ok(Reply::Done));
+        taken.push(session.evaluate("taken.splice(0)"));
+    }
+    assert_eq!(
+        taken,
+        [
+            json!([["copy", 1]]),
+            json!([["move", 1]]),
+            json!([["link", 1]])
+        ]
+    );
+    assert_eq!(from_the_folder, json!([]));
+    assert_eq!(folder.unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+fn chooser_ends(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    let picture = picture.to_str().unwrap();
+    session.open(&world.site.url("/choosers"));
+    session.ask(&["click", "--selector", "#one"]);
+    waits_for_a_chooser(session, true);
+    session.evaluate("history.pushState(null, '', '/choosers?next'), 0");
+    session.status_when("the next address", |status| {
+        let url = status["page"]["url"].as_str().unwrap();
+        url.ends_with("?next")
+    });
+    session.ask(&["upload", picture]);
+    assert_eq!(session.evaluate("one.files.length"), 1);
+    waits_for_a_chooser(session, false);
+
+    for end in [
+        "frame.contentWindow.location.replace('/chooser'), 0",
+        "frame.remove(), 0",
+    ] {
+        session.evaluate("new Promise((is) => { const look = () => frame.contentDocument.querySelector('input') ? is(0) : setTimeout(look, 10); look(); })");
+        session.evaluate("pick(), 0");
+        waits_for_a_chooser(session, true);
+        session.evaluate(end);
+        waits_for_a_chooser(session, false);
+        assert_eq!(error_code(&session.run(&["upload", picture])), "not_found");
+    }
+}
+
+fn chooser_stays(world: &World) {
+    let session = &world.shared;
+    let directory = temporary();
+    let picture = picture_file(&directory);
+    let picture = picture.to_str().unwrap();
+    session.open(&world.site.url("/choosers"));
+    let open_one = || {
+        session.ask(&["click", "--selector", "#one"]);
+        waits_for_a_chooser(session, true);
+    };
+    open_one();
+    session.ask(&["upload", picture, "--selector", "#one"]);
+    waits_for_a_chooser(session, false);
+
+    open_one();
+    session.evaluate("one.type = 'text', 0");
+    let refused = session.run(&["upload", picture]);
+    assert_eq!(error_code(&refused), "invalid_request");
+    assert!(has_an_open_chooser(session));
+    session.evaluate("one.type = 'file', 0");
+    session.ask(&["upload", picture]);
+    assert_eq!(session.evaluate("one.files.length"), 1);
+    waits_for_a_chooser(session, false);
+
+    session.ask(&["upload", "Cargo.toml", "--selector", "#one"]);
+    assert_eq!(session.evaluate("one.files[0].name"), "Cargo.toml");
 }
 
 fn reports(world: &World) {
@@ -1014,6 +2020,21 @@ fn screenshots(world: &World) {
         colour_at(&full, 600.0 * scale, 9_790.0 * scale),
         WHITE
     ));
+}
+
+fn screenshots_of_a_moving_page(world: &World) {
+    let session = &world.shared;
+    for full_page in [false, true] {
+        for _ in 0..5 {
+            session.open(&world.site.url("/"));
+            session.evaluate("void (location.href = '/inner')");
+            let started = Instant::now();
+            let mut arguments = vec!["screenshot"];
+            arguments.extend(full_page.then_some("--full-page"));
+            session.ask(&arguments);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
 }
 
 fn live_frames(world: &World) {

@@ -109,6 +109,7 @@ pub fn session_view() -> SessionView {
         feedback_revision: 0,
         live: 1,
         target: 1,
+        file_chooser: None,
     }
 }
 
@@ -228,6 +229,10 @@ impl FakeCdp {
         self.change(|state| {
             state.held.insert(method.to_owned());
         });
+    }
+
+    pub fn pass(&self, method: &str) {
+        self.change(|state| state.held.remove(method));
     }
 
     pub fn release(&self, method: &str) {

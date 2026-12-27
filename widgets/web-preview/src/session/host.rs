@@ -22,8 +22,8 @@ use crate::feedback::prompt;
 use crate::frame::Rgba;
 use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_SHOTS, STOP_GRACE};
 use crate::model::{
-    Annotation, CssRect, Feedback, FrameMeta, FrozenFrame, ImageFormat, Level, Load, Mark, Phase,
-    PromptDraft, SessionView, Viewport,
+    Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level, Load,
+    Mark, Phase, PromptDraft, SessionView, Viewport,
 };
 use crate::outbox::Outbox;
 use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
@@ -40,6 +40,7 @@ const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const PNG: &str = "png";
 const SHOTS: &str = "shots";
 const LAST_ID: &str = "last-id";
+const STUCK: &str = "前のページが応答せず移動できないため、ブラウザを再起動して開き直しました";
 pub(super) const MOST_ADDRESSES_OF_A_TARGET: usize = 256;
 
 enum Message {
@@ -325,6 +326,9 @@ pub(super) struct State {
     target: u64,
     addresses: AddressesOfATarget,
     pub(super) no_picture: Option<String>,
+    pub(super) file_chooser: Option<FileChooser>,
+    chooser_window: Option<u64>,
+    last_chooser: u64,
     published: Option<SessionView>,
 }
 
@@ -352,6 +356,9 @@ impl State {
             target: now_ms,
             addresses: AddressesOfATarget::default(),
             no_picture: None,
+            file_chooser: None,
+            chooser_window: None,
+            last_chooser: now_ms,
             published: None,
         }
     }
@@ -380,13 +387,18 @@ impl State {
             feedback_revision: self.feedback.revision,
             live: self.live,
             target: self.target,
+            file_chooser: self.file_chooser,
         };
         if self.published.as_ref() != Some(&view) {
             if self.published.is_some() {
                 view.revision += 1;
             }
-            for (_, outbox) in &self.watchers {
-                outbox.put_session(view.clone());
+            for (watcher, outbox) in &self.watchers {
+                let mut view = view.clone();
+                if let Some(chooser) = &mut view.file_chooser {
+                    chooser.is_for_the_window = self.chooser_window == Some(*watcher);
+                }
+                outbox.put_session(view);
             }
             self.published = Some(view.clone());
         }
@@ -404,6 +416,16 @@ impl State {
             },
             (_, load) => load.clone(),
         }
+    }
+
+    pub(super) fn open_file_chooser(&mut self, multiple: bool, window: Option<u64>) {
+        self.chooser_window = window;
+        self.last_chooser += 1;
+        self.file_chooser = Some(FileChooser {
+            id: self.last_chooser,
+            multiple,
+            is_for_the_window: false,
+        });
     }
 
     pub(super) fn has_a_picture_again(&mut self) {
@@ -475,6 +497,7 @@ impl State {
         self.thaw();
         self.picture = None;
         self.no_picture = None;
+        self.file_chooser = None;
         self.can_go_back = false;
         self.can_go_forward = false;
         if self.load == Load::Loading {
@@ -761,6 +784,14 @@ impl Worker {
                 self.crash(&reason);
             }
         }
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.page.cannot_be_left(now))
+        {
+            self.state.recorder.note(Level::Warning, STUCK);
+            self.launch(Launching::default());
+        }
         let used = self.last_cli.unwrap_or(self.started);
         if self.state.watchers.is_empty() && now.duration_since(used) >= self.lease {
             self.end("使われていないため終了しました", None);
@@ -871,7 +902,7 @@ impl Worker {
                 if origin == Origin::Cli {
                     self.last_cli = Some(self.last_message);
                 }
-                self.on_request(request, answer);
+                self.on_request(request, origin, answer);
             }
             Message::Attach { watcher, outbox } => self.on_attach(watcher, outbox),
             Message::Detach { watcher } => self.on_detach(watcher),
@@ -983,7 +1014,7 @@ impl Worker {
         target == view.target && is_there
     }
 
-    fn on_request(&mut self, mut request: Request, answer: Answers) {
+    fn on_request(&mut self, mut request: Request, origin: Origin, answer: Answers) {
         let mut is_aimed = false;
         while let Request::At {
             target,
@@ -1047,9 +1078,11 @@ impl Worker {
                 let (width, height) = (width.unwrap_or(last.width), height.unwrap_or(last.height));
                 return self.resize(Viewport::custom(width, height), answer);
             }
-            Request::Unfreeze if self.live.is_none() => Ok(Reply::Done),
+            Request::Unfreeze | Request::DismissChooser { .. } if self.live.is_none() => {
+                Ok(Reply::Done)
+            }
             request => match &mut self.live {
-                Some(live) => return live.page.request(&mut self.state, request, answer),
+                Some(live) => return live.page.request(&mut self.state, request, origin, answer),
                 None => Err(not_ready(&self.state.phase)),
             },
         };
@@ -1506,7 +1539,7 @@ pub(super) mod stage {
         }
 
         pub fn later(&self, request: Request) -> Receiver<Result<Answer>> {
-            self.host.submit(request, Origin::Widget)
+            self.host.submit(request, Origin::Widget(1))
         }
 
         pub fn ask(&self, request: Request) -> Result<Reply> {

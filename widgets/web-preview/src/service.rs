@@ -589,7 +589,7 @@ impl Peer {
                         let _ = due.send(Due::Events(outbox));
                     }
                     let origin = match attached {
-                        Some(_) => Origin::Widget,
+                        Some((watcher, _)) => Origin::Widget(watcher),
                         None => Origin::Cli,
                     };
                     Due::Reply {
@@ -1187,9 +1187,9 @@ mod tests {
             session.requests(),
             [
                 (Request::Status, Origin::Cli),
-                (Request::Attach, Origin::Widget),
-                (Request::Attach, Origin::Widget),
-                (Request::Status, Origin::Widget),
+                (Request::Attach, Origin::Widget(1)),
+                (Request::Attach, Origin::Widget(1)),
+                (Request::Status, Origin::Widget(1)),
             ]
         );
         let [outbox] = session.watchers().try_into().ok().unwrap();

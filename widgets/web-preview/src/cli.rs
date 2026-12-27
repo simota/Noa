@@ -25,7 +25,7 @@ use crate::paths;
 use crate::service::Claim;
 use crate::session::host::Host;
 use crate::session::{Config, Origin, Session};
-use crate::wire::{Button, Reply, Request, Shot};
+use crate::wire::{Button, Reply, Request, Shot, UploadTo};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
 
@@ -38,6 +38,7 @@ Usage:
   web-preview-control inspect (--selector S | --at X,Y)
   web-preview-control click (--selector S | --at X,Y) [--button left|middle|right] [--count N]
   web-preview-control type TEXT [--selector S] [--submit]
+  web-preview-control upload FILE... [--selector S]
   web-preview-control evaluate EXPRESSION
   web-preview-control feedback list [--prompt]
   web-preview-control close
@@ -57,7 +58,9 @@ must not exist yet. console and network list what follows --after; pass
 \"last_seq\" of the last call, which stays before a request that has not
 finished, so that it is listed again. --at takes CSS pixels of the viewport. click takes
 --count 1 to 3. type puts TEXT into the focused element, or into the one
---selector names, and --submit presses Enter. feedback list prints what a
+--selector names, and --submit presses Enter. upload gives files to the file
+input --selector names, or without it to the file chooser that a click has
+opened; status shows an open one as \"file_chooser\". feedback list prints what a
 person annotated in the window; --prompt adds the prompt made from it. close
 ends the session and waits until the browser is gone. serve is the session
 itself in the foreground; Ctrl-C ends it.
@@ -122,6 +125,10 @@ enum Command {
         target: Option<Target>,
         submit: bool,
     },
+    Upload {
+        files: Vec<PathBuf>,
+        to: UploadTo,
+    },
     Evaluate(Text),
     FeedbackList {
         prompt: bool,
@@ -166,6 +173,7 @@ const COMMANDS: &[Accepted] = &[
     accepts("inspect", &["--selector", "--at"], &[]),
     accepts("click", &["--selector", "--at", "--button", "--count"], &[]),
     accepts("type", &["--selector"], &["--submit"]),
+    accepts("upload", &["--selector"], &[]),
     accepts("evaluate", &[], &[]),
     accepts("feedback", &[], &["--prompt"]),
     accepts("close", &[], &[]),
@@ -376,6 +384,17 @@ impl Given {
                 target: self.target()?,
                 submit: self.flag("--submit"),
             },
+            "upload" => {
+                let mut files = vec![self.plain_operand("FILE")?.into()];
+                while !self.operands.is_empty() {
+                    files.push(self.plain_operand("FILE")?.into());
+                }
+                let selector = self.values.remove("--selector");
+                Command::Upload {
+                    files,
+                    to: selector.map_or(UploadTo::OpenChooser, UploadTo::Element),
+                }
+            }
             "evaluate" => Command::Evaluate(self.operand("EXPRESSION")?),
             "feedback" => match self.plain_operand("list")?.as_str() {
                 "list" => Command::FeedbackList {
@@ -477,6 +496,9 @@ fn session_output(view: &SessionView) -> Output {
             "console_seq": view.console_seq,
             "network_seq": view.network_seq,
             "feedback_revision": view.feedback_revision,
+            "file_chooser": view.file_chooser.map(|chooser| json!({
+                "multiple": chooser.multiple,
+            })),
         }),
         page: json!({
             "url": view.url,
@@ -692,6 +714,15 @@ fn not_written(out: &Path, reason: impl std::fmt::Display) -> Error {
         ErrorCode::Storage,
         format!("画像を保存できません: {}: {reason}", out.display()),
     )
+}
+
+fn absolute(file: &Path) -> Result<PathBuf> {
+    std::path::absolute(file).map_err(|error| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("ファイルを確認できません: {}: {error}", file.display()),
+        )
+    })
 }
 
 fn copy_to_a_new_file(from: &Path, out: &Path) -> Result<()> {
@@ -951,6 +982,13 @@ fn execute(Invocation { command, repo }: Invocation) -> Result<()> {
                 submit,
             },
         ),
+        Command::Upload { files, to } => {
+            let files = files
+                .iter()
+                .map(|file| absolute(file))
+                .collect::<Result<_>>()?;
+            act(identity, &Request::Upload { to, files })
+        }
         Command::Evaluate(expression) => {
             let expression = text_of(expression)?;
             match ask(identity, &Request::Evaluate { expression })? {
@@ -1174,6 +1212,26 @@ mod tests {
                 submit: true,
             }
         );
+    }
+
+    #[test]
+    fn files_go_to_the_open_chooser_or_to_the_input_that_is_named() {
+        assert_eq!(
+            command(&["upload", "a.png", "b c.png"]),
+            Command::Upload {
+                files: vec!["a.png".into(), "b c.png".into()],
+                to: UploadTo::OpenChooser,
+            }
+        );
+        assert_eq!(
+            command(&["upload", "--selector", "input", "--", "-a.png"]),
+            Command::Upload {
+                files: vec!["-a.png".into()],
+                to: UploadTo::Element("input".into()),
+            }
+        );
+        assert!(parsed(&["upload"]).is_err());
+        assert!(parsed(&["upload", "-"]).is_err());
     }
 
     #[test]

@@ -1,16 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{
     Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    TabView, Tone,
+    TabView, TextArea, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, DragData, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
 };
-use noa_gpui_platform::Screen;
+use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
@@ -18,9 +18,10 @@ use web_preview::frame::Rgba;
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    ConsoleFilter, Feedback, Load, NetworkEntry, NetworkFilter, Phase, SessionView,
+    ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase, PromptDraft,
+    SessionView,
 };
-use web_preview::wire::{Reply, Request, replaced_by_another_open};
+use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -313,6 +314,21 @@ fn ends_an_accepted_open(error: &Error) -> bool {
     has_a_code_of_its_own.contains(&error.code) || *error == replaced_by_another_open()
 }
 
+fn composition_of(tree: &UiTree, field: WidgetId) -> Option<&str> {
+    let line = tree.get::<TextField>(field).map(TextField::composition);
+    line.or_else(|| tree.get::<TextArea>(field).map(TextArea::composition))
+        .or_else(|| tree.get::<TextView>(field).map(TextView::composition))
+}
+
+fn composition_that_a_press_ends(event: &Event, tree: &UiTree) -> Option<String> {
+    let Event::PointerDown { pos, .. } = event else {
+        return None;
+    };
+    let focused = tree.focused()?;
+    let composed = composition_of(tree, focused).filter(|composed| !composed.is_empty())?;
+    (tree.hit_test(*pos) != Some(focused)).then(|| composed.to_owned())
+}
+
 fn contains_annotation(feedback: &Feedback, id: u64) -> bool {
     feedback.annotations.iter().any(|a| a.id == id)
 }
@@ -375,11 +391,16 @@ pub(crate) struct WebPreview {
     counters: Counters,
     notice: String,
     is_notice_of_a_selector: bool,
+    is_notice_of_a_failed_load: bool,
     pane: Pane,
     layout: Option<Layout>,
     side_width: f32,
     synced: bool,
     awaits_a_layout: bool,
+    last_chooser: u64,
+    chooser_to_show: Option<FileChooser>,
+    choosers_on_show: VecDeque<u64>,
+    before_the_loss: Option<(Feedback, PromptDraft)>,
 }
 
 impl WebPreview {
@@ -523,11 +544,16 @@ impl WebPreview {
             counters: Counters::default(),
             notice: String::new(),
             is_notice_of_a_selector: false,
+            is_notice_of_a_failed_load: false,
             pane: Pane::Page,
             layout: None,
             side_width: SIDE_WIDTH,
             synced: false,
             awaits_a_layout: true,
+            last_chooser: 0,
+            chooser_to_show: None,
+            choosers_on_show: VecDeque::new(),
+            before_the_loss: None,
         }
     }
 
@@ -651,24 +677,37 @@ impl WebPreview {
         let newest_before = self.pending.newest_feedback(&self.state);
         match event {
             LinkEvent::Connected => {
+                let asked_meanwhile = std::mem::take(&mut self.pending.replies);
+                let opened = self.state.opened;
+                let was_without_a_session = self.state.view.is_none();
                 self.forget_requests();
+                if was_without_a_session {
+                    self.pending.replies = asked_meanwhile;
+                    self.state.opened = opened;
+                }
                 self.notice.clear();
                 self.state.lost = None;
                 self.state.console.clear();
                 self.state.network.clear();
                 self.state.element = None;
-                self.state.feedback = Feedback::default();
-                self.state.prompt = None;
+                let feedback = std::mem::take(&mut self.state.feedback);
+                let is_edited = self.panels.feedback.has_an_edited_prompt(&self.tree);
+                if let Some(Ok(draft)) = self.state.prompt.take().filter(|_| is_edited) {
+                    self.before_the_loss = Some((feedback, draft));
+                }
                 self.state.selected = None;
             }
             LinkEvent::Lost { reason } => {
                 self.forget_requests();
                 self.state.lost = Some(reason);
             }
-            _ if self.state.lost.is_some() => return,
-            LinkEvent::Session(view) => self.on_view(*view),
-            LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
             LinkEvent::Reply { id, result } => self.on_reply(id, result),
+            _ if self.state.lost.is_some() => return,
+            LinkEvent::Session(view) => {
+                self.follow_the_file_chooser(view.file_chooser);
+                self.on_view(*view);
+            }
+            LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
         }
         self.pending.reconcile_freeze(&mut self.state);
         self.pending
@@ -680,6 +719,8 @@ impl WebPreview {
         self.pending = Pending::default();
         self.counters = Counters::default();
         self.state.view = None;
+        self.chooser_to_show = None;
+        self.last_chooser = 0;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
@@ -695,7 +736,23 @@ impl WebPreview {
             .as_ref()
             .is_none_or(|last| view.revision > last.revision)
         {
+            if view.load == Load::Loaded && self.is_notice_of_a_failed_load {
+                self.say(String::new());
+            }
             self.state.view = Some(view);
+        }
+    }
+
+    fn follow_the_file_chooser(&mut self, chooser: Option<FileChooser>) {
+        self.chooser_to_show
+            .take_if(|shown| Some(*shown) != chooser);
+        let Some(chooser) = chooser.filter(|chooser| chooser.id > self.last_chooser) else {
+            return;
+        };
+        self.last_chooser = chooser.id;
+        let was_open_before_this_window = self.state.view.is_none();
+        if chooser.is_for_the_window && !was_open_before_this_window {
+            self.chooser_to_show = Some(chooser);
         }
     }
 
@@ -732,6 +789,12 @@ impl WebPreview {
                 if feedback.revision >= self.pending.newest_feedback(&self.state) {
                     self.counters.feedback = feedback.revision;
                     Pending::reconcile_list(&mut self.state, waiting, feedback);
+                    if let Some((listed, draft)) = self.before_the_loss.take()
+                        && listed == self.state.feedback
+                        && self.state.prompt.is_none()
+                    {
+                        self.state.prompt = Some(Ok(draft));
+                    }
                 }
             }
             (
@@ -764,6 +827,9 @@ impl WebPreview {
                 }
             }
             (_, Ok(Reply::Session(view))) => self.on_view(*view),
+            (_, Ok(Reply::Copied(text))) if !text.is_empty() => {
+                self.tree.clipboard().write_text(&text);
+            }
             (_, Ok(_)) => {}
             (
                 Waiting::Element {
@@ -783,7 +849,10 @@ impl WebPreview {
                 },
                 Err(_),
             ) => {}
-            (_, Err(error)) => self.say(error.message),
+            (_, Err(error)) => {
+                self.say(error.message);
+                self.is_notice_of_a_failed_load = error.code == ErrorCode::LoadFailed;
+            }
         }
     }
 
@@ -824,6 +893,7 @@ impl WebPreview {
     fn say(&mut self, notice: String) {
         self.notice = notice;
         self.is_notice_of_a_selector = false;
+        self.is_notice_of_a_failed_load = false;
     }
 
     fn on_change_of_marks(&mut self, id: u64, is_stored: bool) {
@@ -1025,6 +1095,13 @@ impl WebPreview {
             self.ask(end, Waiting::Other { is_deliberate });
         }
     }
+
+    fn follow_the_end_of_a_composition(&self) {
+        let preview = &self.panels.preview;
+        if preview.has_ended_a_composition() {
+            preview.end_the_session_of_the_input_method();
+        }
+    }
 }
 
 impl Screen for WebPreview {
@@ -1045,10 +1122,68 @@ impl Screen for WebPreview {
         self.sync(text);
     }
 
+    fn take_file_dialogs(&mut self) -> Vec<FileDialogRequest> {
+        let view = self.state.view.as_ref();
+        let open = view.and_then(|view| view.file_chooser).map(|open| open.id);
+        let is_open = |chooser: &FileChooser| Some(chooser.id) == open;
+        let to_show = self.chooser_to_show.take().filter(is_open);
+        let dialogs = to_show.into_iter().map(|chooser| {
+            self.choosers_on_show.push_back(chooser.id);
+            let title = if chooser.multiple {
+                "ページに渡すファイルを選択"
+            } else {
+                "ページに渡すファイルを 1 件選択"
+            };
+            FileDialogRequest {
+                save: false,
+                title: title.into(),
+                file_name: String::new(),
+                filters: Vec::new(),
+            }
+        });
+        dialogs.collect()
+    }
+
+    fn file_dialog_finished(&mut self, result: FileDialogResult, text: &mut TextStore) {
+        let Some(id) = self.choosers_on_show.pop_front() else {
+            return;
+        };
+        let request = match result {
+            FileDialogResult::Opened(files) => Request::Upload {
+                to: UploadTo::Chooser(id),
+                files,
+            },
+            FileDialogResult::Saved(_) | FileDialogResult::Cancelled => {
+                Request::DismissChooser { id }
+            }
+        };
+        self.carry_out(vec![Action::Request(request)]);
+        self.sync(text);
+    }
+
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
-        let toolbar = &self.panels.toolbar;
-        if let Some(composed) = toolbar.composition_that_a_press_ends(&event, &self.tree) {
+        let event = match event {
+            Event::Drop {
+                pos,
+                data: data @ DragData::Files(_),
+            } => {
+                // winit 0.30 on macOS reports no pointer moves while files are dragged.
+                let pos = self.panels.preview.pointer_in_the_window().unwrap_or(pos);
+                let data_over = data.clone();
+                self.tree.dispatch(
+                    Event::DragOver {
+                        pos,
+                        data: data_over,
+                    },
+                    text,
+                );
+                Event::Drop { pos, data }
+            }
+            event => event,
+        };
+        if let Some(composed) = composition_that_a_press_ends(&event, &self.tree) {
             self.dispatch(Event::Text(composed), text);
+            self.panels.preview.end_the_session_of_the_input_method();
         }
         if reaches_the_panels_first(&event) {
             let mut actions = Vec::new();
@@ -1061,6 +1196,7 @@ impl Screen for WebPreview {
         self.tree.dispatch(event, text);
         self.handle_messages(text);
         self.after_input();
+        self.follow_the_end_of_a_composition();
     }
 
     fn woken(&mut self, text: &mut TextStore) {
@@ -1091,12 +1227,16 @@ impl Screen for WebPreview {
     }
 
     fn prepare(&mut self, viewport: Size, text: &mut TextStore) -> bool {
+        self.follow_the_end_of_a_composition();
         if !self.synced {
             self.sync(text);
         }
         self.adapt_layout(viewport);
         let toolbar = &self.panels.toolbar;
         toolbar.keep_a_composition_without_the_focus(&mut self.tree);
+        for panel in self.panels.each() {
+            panel.before_layout(&self.tree);
+        }
         let mut changed = self.lay_out(viewport, text);
         for _ in 0..HEADER_FIT_PASSES {
             if !header::fit(&mut self.tree, &self.header) {
@@ -1314,6 +1454,7 @@ mod canned {
             feedback_revision: 2,
             live: 1,
             target: 1,
+            file_chooser: None,
         }
     }
 
@@ -1672,6 +1813,7 @@ mod tests {
             feedback_revision: 0,
             live: 1,
             target: 1,
+            file_chooser: None,
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))
@@ -1776,6 +1918,121 @@ mod tests {
             LinkEvent::Session(session) => Ok(Reply::Session(session)),
             _ => unreachable!(),
         }
+    }
+
+    fn chooser(id: u64, is_for_the_window: bool) -> Option<FileChooser> {
+        Some(FileChooser {
+            id,
+            multiple: true,
+            is_for_the_window,
+        })
+    }
+
+    #[test]
+    fn a_file_chooser_that_a_person_opened_is_shown_once_and_its_files_are_sent() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        for revision in 2..=3 {
+            window.receive([view(revision, |view| view.file_chooser = chooser(7, true))]);
+        }
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        let files = vec!["/a.png".into()];
+        let opened = FileDialogResult::Opened(files.clone());
+        window.screen.file_dialog_finished(opened, &mut window.text);
+        let to = UploadTo::Chooser(7);
+        let upload = Request::Upload { to, files };
+        assert_eq!(window.requests().last(), Some(&upload));
+
+        window.receive([view(4, |view| view.file_chooser = chooser(8, true))]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        let cancelled = FileDialogResult::Cancelled;
+        window
+            .screen
+            .file_dialog_finished(cancelled, &mut window.text);
+        let dismissed = Request::DismissChooser { id: 8 };
+        assert_eq!(window.requests().last(), Some(&dismissed));
+    }
+
+    #[test]
+    fn an_answer_that_tells_of_a_file_chooser_neither_hides_nor_shows_it() {
+        let told = |revision| view(revision, |view| view.file_chooser = chooser(7, true));
+        let answered = |revision| {
+            let view = view(revision, |view| view.file_chooser = chooser(7, false));
+            let LinkEvent::Session(view) = view else {
+                panic!("{view:?}");
+            };
+            LinkEvent::Reply {
+                id: 1,
+                result: Ok(Reply::Session(view)),
+            }
+        };
+        for (events, dialogs) in [
+            (vec![answered(2), told(2)], 1),
+            (vec![told(2), answered(3)], 1),
+            (vec![answered(2)], 0),
+        ] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            let viewport = Viewport::MOBILE;
+            let asked = send(&mut window, Request::SetViewport { viewport });
+            assert_eq!(asked, 1);
+            window.receive(events);
+            assert_eq!(window.screen.take_file_dialogs().len(), dialogs);
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_that_a_newer_answer_does_not_tell_of_is_not_shown() {
+        let told = || view(2, |view| view.file_chooser = chooser(7, true));
+        let answered = || LinkEvent::Reply {
+            id: 1,
+            result: session_with(3, Viewport::MOBILE),
+        };
+        for events in [[told(), answered()], [answered(), told()]] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            let viewport = Viewport::MOBILE;
+            send(&mut window, Request::SetViewport { viewport });
+            window.receive(events);
+            assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_new_session_may_count_its_file_choosers_from_a_lower_number() {
+        let mut window = Window::open();
+        for (id, start) in [(7, None), (5, Some(LinkEvent::Connected))] {
+            window.receive(start);
+            window.receive([view(1, |_| {})]);
+            window.receive([view(2, |view| view.file_chooser = chooser(id, true))]);
+            assert_eq!(window.screen.take_file_dialogs().len(), 1, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_that_ended_before_it_was_shown_is_not_shown() {
+        let ended = [
+            LinkEvent::Lost {
+                reason: "gone".into(),
+            },
+            view(3, |_| {}),
+            view(3, |view| view.file_chooser = chooser(8, false)),
+        ];
+        for ended in ended {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            window.receive([view(2, |view| view.file_chooser = chooser(7, true)), ended]);
+            assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        }
+    }
+
+    #[test]
+    fn a_file_chooser_of_the_command_line_or_from_before_the_window_is_not_shown() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.file_chooser = chooser(7, true))]);
+        window.receive([view(2, |view| view.file_chooser = chooser(8, false))]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
     }
 
     #[test]
@@ -5379,6 +5636,182 @@ mod tests {
                     .and_then(|view| view.frozen)
                     .map(|frozen| frozen.id)
             );
+        }
+    }
+
+    fn compose(text: &str) -> Event {
+        Event::Composition {
+            text: text.into(),
+            cursor: Some((text.len(), text.len())),
+        }
+    }
+
+    fn text_of_the_focused_field(window: &Window) -> String {
+        let tree = &window.screen.tree;
+        let field = tree.get::<TextField>(tree.focused().unwrap());
+        field.unwrap().text().to_owned()
+    }
+
+    fn find_in_the_panel(window: &Window, is_it: impl Fn(&UiTree, WidgetId) -> bool) -> WidgetId {
+        let tree = &window.screen.tree;
+        let mut left = vec![window.screen.side_pane];
+        while let Some(id) = left.pop() {
+            if is_it(tree, id) {
+                return id;
+            }
+            left.extend(tree.children(id));
+        }
+        panic!("the panel has no such widget");
+    }
+
+    #[test]
+    fn a_comment_is_saved_with_the_composition_that_the_press_on_save_ends() {
+        let mut window = Window::open();
+        window.screen.show_tab(FEEDBACK_TAB);
+        window.receive([feedback_view(1)]);
+        window.answer(&Request::FeedbackList, list(1, &[1]));
+        window.screen.carry_out(vec![Action::Select(Some(1))]);
+        window.screen.sync(&mut window.text);
+        window.screen.prepare(WIDE, &mut window.text);
+        let area = find_in_the_panel(&window, |tree, id| tree.get::<TextArea>(id).is_some());
+        let save = find_in_the_panel(&window, |tree, id| {
+            let button = tree.get::<noa_gpui_core::widgets::Button>(id);
+            button.is_some_and(|button| button.label() == "コメントを保存")
+        });
+        window.screen.tree.set_focus(Some(area));
+        let before = window.screen.tree.get::<TextArea>(area).unwrap();
+        let before = before.text().to_owned();
+        take(&mut window, compose("ひろく"));
+        let rect = window.screen.tree.window_rect(save).unwrap();
+        let pos = noa_gpui_scene::Point::new(rect.x + 4.0, rect.y + 4.0);
+        let button = noa_gpui_core::PointerButton::Primary;
+        take(&mut window, Event::PointerDown { pos, button });
+        take(&mut window, Event::PointerUp { pos, button });
+        let saved = window.requests().last().cloned().unwrap();
+        let Request::FeedbackEdit { id: 1, comment } = saved else {
+            panic!("{saved:?}");
+        };
+        assert!(comment.contains("ひろく"));
+        assert_eq!(comment.replace("ひろく", ""), before);
+    }
+
+    fn go_to_the_address(window: &mut Window) {
+        window.screen.prepare(WIDE, &mut window.text);
+        take(window, command('l'));
+    }
+
+    fn the_page_moves_on(window: &mut Window) {
+        window.receive([view(2, |v| v.url = "http://localhost:3000/next".into())]);
+        window.screen.prepare(WIDE, &mut window.text);
+    }
+
+    #[test]
+    fn an_address_being_entered_is_not_mixed_with_the_one_the_page_moves_to() {
+        for is_composed in [false, true] {
+            let mut window = Window::open();
+            window.receive([view(1, |_| {})]);
+            go_to_the_address(&mut window);
+            if is_composed {
+                take(&mut window, compose("example"));
+            }
+            the_page_moves_on(&mut window);
+            take(&mut window, Event::Text("example.com".into()));
+            assert_eq!(text_of_the_focused_field(&window), "example.com");
+        }
+    }
+
+    #[test]
+    fn an_address_that_waited_for_the_connection_says_why_it_was_refused() {
+        let mut window = Window::open();
+        go_to_the_address(&mut window);
+        take(&mut window, Event::Text("file:///etc/hosts".into()));
+        take(&mut window, key(Key::Enter));
+        let asked = window.last_id();
+        window.receive([LinkEvent::Connected, view(1, |_| {})]);
+        window.reply(asked, Err(refusal(ErrorCode::NavigationRefused)));
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn the_reason_of_a_failed_load_goes_once_a_page_is_loaded() {
+        for (code, is_kept) in [
+            (ErrorCode::LoadFailed, false),
+            (ErrorCode::NavigationRefused, true),
+        ] {
+            let mut window = Window::open();
+            window.receive([view(1, |v| v.load = Load::Loading)]);
+            let request = Request::Open {
+                url: "http://localhost:1/".into(),
+                viewport: None,
+            };
+            window.screen.carry_out(vec![Action::Request(request)]);
+            window.reply(window.last_id(), Err(refusal(code)));
+            assert_eq!(window.screen.notice, "理由");
+            window.receive([view(2, |v| v.load = Load::Loaded)]);
+            assert_eq!(!window.screen.notice.is_empty(), is_kept, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_connection_says_why_nothing_happens() {
+        let mut window = Window::open();
+        window.receive([feedback_view(1)]);
+        window.answer(&Request::FeedbackList, list(1, &[1]));
+        window.receive([LinkEvent::Lost {
+            reason: "切れました".into(),
+        }]);
+        window.screen.carry_out(vec![Action::Request(edit())]);
+        window.reply(window.last_id(), Err(refusal(ErrorCode::Unavailable)));
+        assert_eq!(window.screen.notice, "理由");
+    }
+
+    #[test]
+    fn copied_text_reaches_the_clipboard_and_nothing_copied_leaves_it() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        for (copied, held) in [("選んだ文字", "選んだ文字"), ("", "選んだ文字")] {
+            let event = InputEvent::Insert { text: "x".into() };
+            let request = Request::Input { live: 1, event };
+            window.screen.carry_out(vec![Action::Request(request)]);
+            window.reply(window.last_id(), Ok(Reply::Copied(copied.into())));
+            let clipboard = window.screen.tree.clipboard().read_text();
+            assert_eq!(clipboard.as_deref(), Some(held));
+        }
+    }
+
+    #[test]
+    fn an_edited_prompt_survives_a_reconnect_only_with_the_same_annotations() {
+        for is_the_same in [true, false] {
+            let mut window = Window::open();
+            window.screen.show_tab(FEEDBACK_TAB);
+            window.receive([feedback_view(1)]);
+            window.answer(&Request::FeedbackList, list(1, &[1]));
+            window.screen.prepare(WIDE, &mut window.text);
+            window.receive([]);
+            window.answer(
+                &Request::FeedbackPrompt,
+                Ok(Reply::Prompt(draft(1, "本文"))),
+            );
+            window.screen.prepare(WIDE, &mut window.text);
+            let viewer = find_in_the_panel(&window, |tree, id| {
+                let view = tree.get::<TextView>(id);
+                view.is_some_and(|view| view.text() == "本文")
+            });
+            window.screen.tree.set_focus(Some(viewer));
+            take(&mut window, Event::Text("追記".into()));
+            let reason = "切れました".into();
+            window.receive([
+                LinkEvent::Lost { reason },
+                LinkEvent::Connected,
+                feedback_view(1),
+            ]);
+            let annotation = if is_the_same { 1 } else { 2 };
+            window.answer(&Request::FeedbackList, list(1, &[annotation]));
+            window.screen.prepare(WIDE, &mut window.text);
+            let tree = &window.screen.tree;
+            let shown = tree.get::<TextView>(viewer).unwrap().text();
+            assert_eq!(shown.contains("追記"), is_the_same);
+            assert_eq!(tree.is_visible(viewer), is_the_same);
         }
     }
 }

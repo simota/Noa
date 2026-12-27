@@ -1,201 +1,68 @@
 name: CI
-
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
   workflow_dispatch:
-
 permissions: {}
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
-  cancel-in-progress: true
-
 env:
-  CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # One target directory for the workspace and every widget crate. The
-  # widgets live outside the workspace, each with a target/ of its own, so
-  # without this each one compiles the same noa-gpui stack from scratch; with
-  # it, Cargo reuses what an earlier build left (artifacts are keyed by
-  # version and features, so differing lockfiles still build apart).
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
-  # Every CI build starts from a fresh checkout, so incremental state is never
-  # reused: it only costs time to write (local cold run 469s -> 423s, target
-  # 23G -> 17G). Line tables keep file:line in backtraces but drop the rest of
-  # the debug info (423s -> 370s, 17G -> 8.1G). Neither changes what the tests
-  # check: debug assertions and overflow checks stay on.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-
 jobs:
-  # macOS runs --full as two jobs side by side, one per part of
-  # scripts/verify.sh: the runner has 3 vCPUs, which the checks keep busy, so
-  # only a second machine shortens the wait. The core part keeps the job's
-  # old name, which branch protection may require.
-  build-and-test:
-    name: Build and test${{ matrix.part == 'widgets' && ' (widgets)' || '' }}
+  diagnose:
+    name: Diagnose (temporary)
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [core, widgets]
     timeout-minutes: 30
     permissions:
       contents: read
-
     steps:
-      - name: Check out source
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          # The diff guard compares against the parent: on a pull request the
-          # merge commit's first parent is the base, on main the previous commit.
-          fetch-depth: 2
-
-      - name: Install Rust 1.92.0
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - run: rustup toolchain install 1.92.0 --profile minimal --no-self-update && rustup default 1.92.0
+      - name: Processes
         shell: bash
         run: |
-          set -euo pipefail
-          rustup toolchain install 1.92.0 \
-            --profile minimal \
-            --component rustfmt \
-            --no-self-update
-          rustup default 1.92.0
-
-      # Restore the build of the registry dependencies, which a fresh checkout
-      # otherwise compiles from scratch. Noa's own crates rebuild every run
-      # (their sources are newer than any cached artifact), so the key only
-      # follows what decides the dependencies: the toolchain, the lockfiles
-      # and the manifests (the widgets set per-package profiles there).
-      # Each part builds different crates, so each keeps a cache of its own;
-      # failing that, it starts from any macOS cache (the other part's, or
-      # one from before the split).
-      - name: Restore build cache
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          sysctl -n hw.ncpu hw.memsize; which -a git; type -a sh
+          t() { python3 - "$@" <<'P'
+          import subprocess,sys,time
+          a=sys.argv[1:]; n=40; s=time.time()
+          for _ in range(n): subprocess.run(a,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          print(f"{(time.time()-s)/n*1000:7.1f} ms", *a)
+          P
+          }
+          for g in $(which -a git); do t $g --version; t $g status; done
+          t /usr/bin/true; t /bin/sh -c true; t /bin/ps ax
+          real=$(xcrun -f git); echo "$real"; t "$real" --version
+          python3 -c "
+          import time
+          for d in (.001,.005,.02):
+            s=time.time()
+            for _ in range(50): time.sleep(d)
+            print('sleep',d,(time.time()-s)/50)"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'widgets/*/Cargo.lock', 'widgets/*/Cargo.toml') }}
-          restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-
-
-      # The checks live in scripts/verify.sh; CI lists none of its own.
-      - name: Verify
-        env:
-          VERIFY_BASE: HEAD^1
-        run: scripts/verify.sh --full --part ${{ matrix.part }}
-
-      # Only main saves, so pull requests restore main's cache and never
-      # evict it from the repository's 10 GB quota with their own.
-      - name: Trim build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        run: scripts/ci-trim-target.sh
-
-      - name: Save build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Keep verify output
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: verify-output-macos-${{ matrix.part }}
-          include-hidden-files: true
-          path: .verify/
-
-  build-and-test-linux:
-    name: Build and test (Linux)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          # The diff guard compares against the parent: on a pull request the
-          # merge commit's first parent is the base, on main the previous commit.
-          fetch-depth: 2
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libfontconfig1-dev libfreetype-dev \
-            libxkbcommon-dev libwayland-dev \
-            fonts-dejavu-core desktop-file-utils appstream
-
-      - name: Install Rust 1.92.0
+          key: none
+          restore-keys: cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-widgets-
+      - name: Tests
         shell: bash
         run: |
-          set -euo pipefail
-          rustup toolchain install 1.92.0 \
-            --profile minimal \
-            --component clippy \
-            --component rustfmt \
-            --no-self-update
-          rustup default 1.92.0
-
-      # Restore the build of the registry dependencies, which a fresh checkout
-      # otherwise compiles from scratch. Noa's own crates rebuild every run
-      # (their sources are newer than any cached artifact), so the key only
-      # follows what decides the dependencies: the toolchain, the lockfiles
-      # and the manifests (the widgets set per-package profiles there).
-      - name: Restore build cache
-        id: cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'widgets/*/Cargo.lock', 'widgets/*/Cargo.toml') }}
-          restore-keys: cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-
-
-      - name: Verify
-        env:
-          VERIFY_BASE: HEAD^1
-        run: scripts/verify.sh --full
-
-      # Only main saves, so pull requests restore main's cache and never
-      # evict it from the repository's 10 GB quota with their own.
-      - name: Trim build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        run: scripts/ci-trim-target.sh
-
-      - name: Save build cache
-        if: success() && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Keep verify output
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: verify-output-linux
-          include-hidden-files: true
-          path: .verify/
+          for w in workflow ember web-preview; do
+            cargo test --manifest-path widgets/$w/Cargo.toml --locked --no-run 2>&1 | grep Executable >bins-$w
+            for b in $(sed -n 's/.*(\(.*\))/\1/p' bins-$w); do
+              case $b in *integration_queue-* | */deps/${w//-/_}-*) ;; *) continue ;; esac
+              echo "## $b"
+              (cd widgets/$w && RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR=$PWD bash -c 'time "$0" -Zunstable-options --report-time' $b) >out 2>&1 &
+              pid=$!
+              sleep 15
+              top -l 2 -n 12 -o cpu -stats pid,command,cpu,time | tail -14
+              kid=$(pgrep -f "^$b" | head -1)
+              [ -n "$kid" ] && sample $kid 3 -mayDie -file s.txt >/dev/null 2>&1 && grep -A45 'Sort by top of stack' s.txt | head -30
+              wait $pid
+              grep -E 'test result|real|user|sys' out
+              grep -oE '^test .*<[0-9.]+s>' out | sed -E 's/^test (.*) \.\.\. ([^ ]+) <([0-9.]+)s>/\3 \1/' | sort -rn | head -25
+              grep -oE '<[0-9.]+s>' out | tr -d '<s>' | awk '{s+=$1} END {print "sum", s, NR}'
+            done
+          done

@@ -2047,9 +2047,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-core"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "148d9b7d538307d051c839e2520ed93bed0cb9d266e3747106fb14edff34c840"
+checksum = "139be72daae8d856332785bdae671d7010076e6fd1f9a997243e8e5adf625b34"
 dependencies = [
  "accesskit",
  "noa-gpui-layout",
@@ -2061,9 +2061,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-layout"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16b7e8f190fd9ce75fc8ab9ed13982527c0732040fc14e1ea98cf47273be8b39"
+checksum = "7cd82567aa3d02a344e3f03d41f42686dda168f7ed76c304580f0f9832f14b36"
 dependencies = [
  "noa-gpui-scene",
  "taffy",
@@ -2071,9 +2071,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-platform"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cccd7a13dc312d26b0476aa4c1d188788750c977df15ab4c1af4003f7b8777f"
+checksum = "4219ab993eddcee198c464804349df1b07d2f5fcb1794000f64288c21e7d00f1"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2097,9 +2097,9 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-render-wgpu"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8612fc56fef13af5b26752011899fdf951eaedd04e7a18da350016468ac2c62"
+checksum = "80b92852f54bdd6e0d29f7a55109da389a169188d6437d930028c49a6eefc157"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -2111,15 +2111,15 @@ dependencies = [
 
 [[package]]
 name = "noa-gpui-scene"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64b05b01595b2616ec1d26f2a2a3b6e234ed4245af3e2b586ca2b06b599372c6"
+checksum = "2320404aca46530e7c0c495796b3b10bdba061ff77ce2617cb7003aab5609ccd"
 
 [[package]]
 name = "noa-gpui-text"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf47561e853bfd1e452306c76623d5d457ff8790cccf990ab61c4891402bf51"
+checksum = "0f60d8c7e5698dea0b2698afc5a34b40c6074ba52a55ac99456b00767aa661aa"
 dependencies = [
  "cosmic-text",
  "noa-gpui-scene",

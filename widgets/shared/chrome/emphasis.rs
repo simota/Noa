@@ -10,11 +10,18 @@ pub enum Emphasis {
     Quiet,
 }
 
+fn filled_answering_no_key(button: Button) -> Button {
+    button
+        .default_button(true)
+        .cancel_button(true)
+        .cancel_button(false)
+}
+
 /// A button with `emphasis`; `Primary` is filled but never takes Return.
 pub fn button(label: impl Into<String>, emphasis: Emphasis) -> Button {
     let button = Button::new(label);
     match emphasis {
-        Emphasis::Primary => button.default_button(true).cancel_button(false),
+        Emphasis::Primary => filled_answering_no_key(button),
         Emphasis::Normal => button,
         Emphasis::Quiet => button.style(ButtonStyle::Recessed),
     }

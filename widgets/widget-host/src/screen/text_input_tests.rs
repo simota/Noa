@@ -359,6 +359,7 @@ fn a_live_data_snapshot_during_an_ime_composition_keeps_it_and_enter_does_not_su
     type_into(&mut screen, "subject", "書き", &mut text);
     compose(&mut screen, "かけ", &mut text);
     update_status(&mut screen, &manifest, &mut text);
+    screen.prepare(Size::new(800.0, 900.0), &mut text);
     let widget = field(&screen, "subject").widget;
     assert_eq!(
         screen.tree.get::<TextField>(widget).unwrap().composition(),

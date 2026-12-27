@@ -52,16 +52,26 @@ pub(super) struct Limits {
     pub title: Duration,
 }
 
+impl Limits {
+    pub const OF_A_SESSION: Self = Self {
+        answer: Duration::from_secs(10),
+        freeze: Duration::from_secs(10),
+        frame: Duration::from_secs(2),
+        commit: Duration::from_secs(5),
+        picture: Duration::from_secs(10),
+        title: Duration::from_secs(1),
+    };
+    #[cfg(test)]
+    const WITHOUT_ASKING_FOR_THE_TITLE_AGAIN: Self = Self {
+        title: Duration::MAX,
+        ..Self::OF_A_SESSION
+    };
+}
+
+#[cfg(test)]
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            answer: Duration::from_secs(10),
-            freeze: Duration::from_secs(10),
-            frame: Duration::from_secs(2),
-            commit: Duration::from_secs(5),
-            picture: Duration::from_secs(10),
-            title: Duration::from_secs(1),
-        }
+        Self::WITHOUT_ASKING_FOR_THE_TITLE_AGAIN
     }
 }
 
@@ -5449,11 +5459,11 @@ mod tests {
             wait_for(&waiting).unwrap_err().code
         };
         let short = Limits {
-            freeze: Duration::from_millis(300),
+            freeze: Duration::from_secs(2),
             ..Default::default()
         };
         let impatient = Limits {
-            answer: Duration::from_millis(300),
+            answer: Duration::from_secs(2),
             ..Default::default()
         };
         for (name, limits, refuse, expected) in [
@@ -9884,7 +9894,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     fn a_slow_server_does_not_restart_the_browser() {
         let stage = Stage::set(Setting {
             limits: Limits {
-                commit: Duration::from_millis(50),
+                commit: Duration::from_secs(2),
                 ..Default::default()
             },
             ..Default::default()

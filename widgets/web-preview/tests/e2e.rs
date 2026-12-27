@@ -52,6 +52,14 @@ type Scenario = (&'static str, fn(&World));
 const SCENARIOS: &[Scenario] = &[
     ("a page loads and has its title", loads),
     ("clicks arrive by selector and by point", clicks),
+    (
+        "a click reaches what shows only in part or on two lines",
+        clicks_on_parts,
+    ),
+    (
+        "a promise that never settles does not stop the annotations",
+        freezes_beside_a_promise,
+    ),
     ("Japanese text is typed into a field", types),
     ("chosen and dropped pictures reach the page", uploads),
     (
@@ -125,6 +133,10 @@ const SCENARIOS: &[Scenario] = &[
     ("a console error and a failed request are listed", reports),
     ("secrets appear in no output", hides_secrets),
     ("screenshots have their sizes and are complete", screenshots),
+    (
+        "a screenshot outlives a change of the page",
+        screenshots_of_a_moving_page,
+    ),
     ("live frames follow the viewport", live_frames),
     ("elements are picked where the picture shows them", picks),
     (
@@ -153,6 +165,17 @@ const SCENARIOS: &[Scenario] = &[
         "a request aimed at a replaced page is refused",
         aimed_at_a_replaced_page,
     ),
+    (
+        "text is copied and cut out of the page and its frames",
+        copies,
+    ),
+    (
+        "an option is chosen by the mouse and by keys",
+        chooses_options,
+    ),
+    ("a download that is stopped is named", names_a_download),
+    ("a page in an endless loop can be left", leaves_a_busy_page),
+    ("a title follows the script of the page", follows_the_title),
     ("an address opened twice in a row loads", opened_twice),
     (
         "IDs rise over a restart and a clock that lies behind",
@@ -386,6 +409,49 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
         "/innermost" => named(
             "Innermost",
             "<script>console.log('from the innermost frame')</script>",
+        ),
+        "/copy" => named(
+            "Copy",
+            &format!(
+                "<style>* {{ margin: 0; border: 0 }}</style>\
+                 <textarea id=here style='width: 200px; height: 50px'>from the page</textarea>\
+                 <p id=text>a paragraph</p><input id=secret type=password value=hidden>\
+                 <iframe src='http://localhost:{port}/copied' style='position: absolute;\
+                 left: 0; top: 200px; width: 200px; height: 100px'></iframe>"
+            ),
+        ),
+        "/copied" => named(
+            "Copied",
+            "<textarea onclick='this.select()' style='width: 200px; height: 100px'>\
+             from the frame</textarea>",
+        ),
+        "/select" => named(
+            "Select",
+            &format!(
+                "<select id=one style='position: absolute; left: 0; top: 0; width: 150px;\
+                 height: 30px'><option>red<option disabled>grey<option>green\
+                 <optgroup label=more><option>blue</select>\
+                 <iframe src='http://localhost:{port}/chosen' style='position: absolute; border: 0;\
+                 left: 0; top: 300px; width: 300px; height: 200px'></iframe>\
+                 <script>window.heard = []; for (const kind of ['input', 'change'])\
+                 one.addEventListener(kind, () => heard.push(kind + ' ' + one.value));\
+                 addEventListener('message', (event) => heard.push(event.data))</script>"
+            ),
+        ),
+        "/chosen" => named(
+            "Chosen",
+            "<dialog id=box style='margin: 0; padding: 0; border: 0'>\
+             <select id=two style='width: 150px; height: 30px'><option>first<option>second</select>\
+             </dialog><script>box.showModal();\
+             two.onchange = () => parent.postMessage('frame ' + two.value, '*')</script>",
+        ),
+        "/parts" => named(
+            "Parts",
+            "<div id=tall style='height: 4000px'></div>\
+             <button id=wide style='width: 4000px'>wide</button>\
+             <p style='width: 300px'><span style='display: inline-block; width: 200px'></span>\
+             <a id=lines>first<br>2</a></p>\
+             <script>addEventListener('click', (event) => { window.clicked = event.target.id })</script>",
         ),
         "/files" => named(
             "Files",
@@ -1134,6 +1200,145 @@ fn clicks(world: &World) {
     }
 }
 
+fn copies(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/copy"));
+    let mut window = Window::open(session);
+    window.live_picture("a live picture", |_, _| true);
+    let mut press = |command: &str| {
+        let live = window.view().live;
+        let event = InputEvent::Key {
+            key: "c".into(),
+            code: "KeyC".into(),
+            key_code: 67,
+            text: None,
+            command: Some(command.into()),
+            mods: Mods {
+                meta: true,
+                ..Mods::default()
+            },
+        };
+        window.ask(Request::Input { live, event }).unwrap()
+    };
+    let copied = |text: &str| Reply::Copied(text.into());
+    session.evaluate("here.focus(), here.select()");
+    assert_eq!(press("copy"), copied("from the page"));
+    assert_eq!(press("cut"), copied("from the page"));
+    assert_eq!(session.evaluate("here.value"), "");
+    press("undo");
+    assert_eq!(session.evaluate("here.value"), "from the page");
+    press("redo");
+    assert_eq!(session.evaluate("here.value"), "");
+    session.evaluate("secret.focus(), secret.select()");
+    assert_eq!(press("copy"), copied(""));
+    session.evaluate("secret.blur(), getSelection().selectAllChildren(text)");
+    assert_eq!(press("copy"), copied("a paragraph"));
+    session.ask(&["click", "--at", "50,250"]);
+    assert_eq!(press("copy"), copied("from the frame"));
+}
+
+fn chooses_options(world: &World) {
+    let session = &world.shared;
+    for viewport in ["desktop", "mobile"] {
+        session.open_at(&world.site.url("/select"), viewport);
+        let mut window = Window::open(session);
+        window.live_picture("a live picture", |_, _| true);
+        let mut press_key = |key: &str, key_code: u32| {
+            let live = window.view().live;
+            let event = InputEvent::Key {
+                key: key.into(),
+                code: key.into(),
+                key_code,
+                text: None,
+                command: None,
+                mods: Mods::default(),
+            };
+            window.ask(Request::Input { live, event }).unwrap();
+        };
+        let click = |at: &str| session.ask(&["click", "--at", at]);
+        let heard = || session.evaluate("heard.splice(0)");
+        click("50,15");
+        assert_eq!(session.evaluate("one.value"), "red");
+        click("50,58");
+        assert_eq!(heard(), json!([]), "a disabled option");
+        click("50,80");
+        assert_eq!(heard(), json!(["input green", "change green"]));
+        click("50,15");
+        press_key("ArrowDown", 40);
+        press_key("Enter", 13);
+        assert_eq!(heard(), json!(["input blue", "change blue"]));
+        press_key("ArrowDown", 40);
+        press_key("Home", 36);
+        press_key("Escape", 27);
+        assert_eq!(heard(), json!([]));
+        assert_eq!(session.evaluate("one.value"), "blue");
+        click("50,15");
+        click("250,200");
+        assert_eq!(
+            session.evaluate("document.documentElement.children.length"),
+            2
+        );
+        click("50,315");
+        click("50,358");
+        until(LONG, "the choice in the frame", || {
+            Some(heard()).filter(|heard| *heard == json!(["frame second"]))
+        });
+    }
+}
+
+fn names_a_download(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.evaluate(
+        "Object.assign(document.createElement('a'), {href: '/inner?file', download: 'f'}).click()",
+    );
+    let note = session.message("止めました");
+    assert!(note["text"].as_str().unwrap().contains("/inner?file"));
+}
+
+fn leaves_a_busy_page(world: &World) {
+    let session = Session::in_a_worktree();
+    session.open(&world.site.url("/"));
+    session.evaluate("void setTimeout(() => { for (;;); }, 50)");
+    thread::sleep(LOOK_AT_PROCESSES * 3);
+    let page = session.open(&world.site.url("/inner"));
+    assert_eq!(page["page"]["title"], "Inner");
+    session.message("ブラウザを再起動して開き直しました");
+    session.ask(&["close"]);
+}
+
+fn follows_the_title(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    session.evaluate("document.title = '3 件の通知'");
+    session.status_when("the new title", |status| {
+        status["page"]["title"] == "3 件の通知"
+    });
+}
+
+fn clicks_on_parts(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/parts"));
+    for id in ["tall", "wide", "lines"] {
+        session.ask(&["click", "--selector", &format!("#{id}")]);
+        assert_eq!(session.evaluate("window.clicked"), id);
+    }
+    let refused = session.run(&["click", "--at", "5000,20"]);
+    assert_eq!(error_code(&refused), "not_found");
+    assert_eq!(session.evaluate("window.clicked"), "lines");
+}
+
+fn freezes_beside_a_promise(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/"));
+    let mut window = Window::open(session);
+    window.live_picture("a live picture", |_, _| true);
+    let pending = session.run(&["evaluate", "new Promise(() => {})"]);
+    assert_eq!(error_code(&pending), "outcome_unknown");
+    window.freeze();
+    window.ask(Request::Unfreeze).unwrap();
+}
+
 fn types(world: &World) {
     let session = &world.shared;
     session.open(&world.site.url("/"));
@@ -1815,6 +2020,21 @@ fn screenshots(world: &World) {
         colour_at(&full, 600.0 * scale, 9_790.0 * scale),
         WHITE
     ));
+}
+
+fn screenshots_of_a_moving_page(world: &World) {
+    let session = &world.shared;
+    for full_page in [false, true] {
+        for _ in 0..5 {
+            session.open(&world.site.url("/"));
+            session.evaluate("void (location.href = '/inner')");
+            let started = Instant::now();
+            let mut arguments = vec!["screenshot"];
+            arguments.extend(full_page.then_some("--full-page"));
+            session.ask(&arguments);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
 }
 
 fn live_frames(world: &World) {

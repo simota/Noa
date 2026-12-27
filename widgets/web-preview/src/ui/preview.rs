@@ -36,6 +36,7 @@ const PAGE_MARGIN: f32 = 6.0;
 const FOCUS_RING: f32 = 2.0;
 const CARET_HEIGHT: f32 = 20.0;
 const DRAG_THRESHOLD: f32 = 4.0;
+const BESIDE_THE_PAGE: (f64, f64) = (-1.0, -1.0);
 const HOVER_INTERVAL: f64 = 0.08;
 const CARD_WIDTH: f32 = 460.0;
 const CARD_LINES: u32 = 8;
@@ -143,13 +144,14 @@ fn character(typed: char) -> Option<(String, String, u32)> {
 }
 
 fn editing_command(key: Key, held: Modifiers) -> Option<&'static str> {
-    if held.shift || held.alt || held.control() {
+    if held.alt || held.control() {
         return None;
     }
     match key {
+        Key::Char('z' | 'Z') if held.shift => Some("redo"),
+        _ if held.shift => None,
         Key::Char('a') => Some("selectAll"),
         Key::Char('c') => Some("copy"),
-        Key::Char('v') => Some("paste"),
         Key::Char('x') => Some("cut"),
         Key::Char('z') => Some("undo"),
         _ => None,
@@ -160,6 +162,7 @@ fn editing_command(key: Key, held: Modifiers) -> Option<&'static str> {
 enum KeyUse {
     Page(InputEvent),
     TextFollows,
+    Paste,
     LeavesPage,
     Window,
 }
@@ -167,6 +170,10 @@ enum KeyUse {
 fn key_use(key: Key, held: Modifiers) -> KeyUse {
     if key == Key::Escape && held.shift {
         return KeyUse::LeavesPage;
+    }
+    let pastes = key == Key::Char('v') && !held.shift && !held.alt && !held.control();
+    if pastes && held.command {
+        return KeyUse::Paste;
     }
     let command = editing_command(key, held).filter(|_| held.command);
     if held.command && command.is_none() {
@@ -380,6 +387,8 @@ struct Pointer {
     hover_is_due: bool,
     is_hidden: bool,
     composition: String,
+    has_ended_a_composition: bool,
+    is_over_the_page: bool,
     told: Vec<Told>,
 }
 
@@ -441,6 +450,7 @@ impl Pointer {
     fn pressed(&mut self, button: MouseButton, seen: Seen) -> Vec<Told> {
         self.hear_of_the_pointer();
         let mut told = self.flush();
+        told.extend(self.end_the_composition());
         match self.let_go_of(button) {
             Some(Right::Page { count }) => told.extend(self.release(button, count, seen.mods)),
             Some(Right::Mark(_)) => told.push(Told::Dragged),
@@ -613,11 +623,32 @@ impl Pointer {
             self.forget_what_waits();
         }
         let mut told = self.flush();
+        told.extend(self.leave_the_page(Mods::default()));
         if matches!(self.whereabouts, Whereabouts::OverTheArea(_)) {
             self.whereabouts = Whereabouts::Elsewhere;
             told.push(Told::Over(None));
         }
         told
+    }
+
+    fn leave_the_page(&mut self, mods: Mods) -> Option<Told> {
+        if !self.is_over_the_page || !self.held().is_empty() {
+            return None;
+        }
+        let (x, y) = BESIDE_THE_PAGE;
+        let held = Vec::new();
+        let told = self.for_the_page(InputEvent::Move { x, y, held, mods })?;
+        self.is_over_the_page = false;
+        Some(told)
+    }
+
+    fn end_the_composition(&mut self) -> Option<Told> {
+        let text = std::mem::take(&mut self.composition);
+        if text.is_empty() {
+            return None;
+        }
+        self.has_ended_a_composition = true;
+        self.for_the_page(InputEvent::Insert { text })
     }
 
     fn for_the_page(&self, event: InputEvent) -> Option<Told> {
@@ -687,11 +718,16 @@ impl Pointer {
         match self.period {
             Period::Input(_) => {
                 let held = self.held();
-                let (x, y) = if held.is_empty() {
-                    self.hovers_at(at)?
-                } else {
+                let (x, y) = if !held.is_empty() {
                     map.to_css_clamped(at)
+                } else if let Some(css) = self.hovers_at(at) {
+                    css
+                } else if map.to_css(at).is_none() {
+                    return self.leave_the_page(mods);
+                } else {
+                    return None;
                 };
+                self.is_over_the_page = true;
                 self.last_css = (x, y);
                 self.for_the_page(InputEvent::Move { x, y, held, mods })
             }
@@ -755,8 +791,13 @@ impl PageArea {
             KeyUse::Window => return,
             KeyUse::TextFollows => {}
             KeyUse::LeavesPage => cx.emit(AreaNews::FocusLeaves),
-            KeyUse::Page(event) => {
-                let told = pointer.for_the_page(event);
+            KeyUse::Page(event) => match pointer.for_the_page(event) {
+                Some(told) => tell(cx, &mut pointer, [told]),
+                None => return,
+            },
+            KeyUse::Paste => {
+                let text = cx.clipboard().read_text().filter(|text| !text.is_empty());
+                let told = text.and_then(|text| pointer.for_the_page(InputEvent::Insert { text }));
                 tell(cx, &mut pointer, told);
             }
         }
@@ -884,7 +925,9 @@ impl Widget for PageArea {
             }
             Event::FocusChanged(focused) => {
                 if !focused {
-                    self.pointer.borrow_mut().compose("");
+                    let mut pointer = self.pointer.borrow_mut();
+                    let told = pointer.end_the_composition();
+                    tell(cx, &mut pointer, told);
                 }
                 cx.emit(AreaNews::HintChanged);
             }
@@ -2021,6 +2064,17 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
         cause,
         browser,
         ways,
+    }
+}
+
+impl Preview {
+    pub(super) fn has_ended_a_composition(&self) -> bool {
+        let mut pointer = self.display.pointer.borrow_mut();
+        std::mem::take(&mut pointer.has_ended_a_composition)
+    }
+
+    pub(super) fn end_the_session_of_the_input_method(&self) {
+        self.surface.end_the_session_of_the_input_method();
     }
 }
 
@@ -3292,6 +3346,17 @@ mod tests {
         height: 800.0,
     };
 
+    fn leaves_the_page(request: &Request) -> bool {
+        let Request::Input {
+            event: InputEvent::Move { x, y, held, .. },
+            ..
+        } = request
+        else {
+            return false;
+        };
+        (*x, *y) == BESIDE_THE_PAGE && held.is_empty()
+    }
+
     fn inputs(actions: &[Action]) -> Vec<InputEvent> {
         actions
             .iter()
@@ -3774,7 +3839,6 @@ mod tests {
         for (key, command) in [
             ('a', "selectAll"),
             ('c', "copy"),
-            ('v', "paste"),
             ('x', "cut"),
             ('z', "undo"),
         ] {
@@ -3783,6 +3847,12 @@ mod tests {
             assert_eq!(sent.3, None);
             assert!(sent.5.meta);
         }
+        let redo = Modifiers {
+            shift: true,
+            ..COMMAND
+        };
+        let sent = key_of(&bench.key(Key::Char('z'), redo));
+        assert_eq!(sent.4.as_deref(), Some("redo"));
         for key in [Key::Char('r'), Key::Char('l'), Key::Enter] {
             assert_eq!(bench.key(key, COMMAND), []);
         }
@@ -3806,6 +3876,79 @@ mod tests {
             );
             assert_eq!(bench.wait(0.1), []);
         }
+    }
+
+    #[test]
+    fn the_page_is_told_once_that_the_pointer_left_it() {
+        let beside = |bench: &Bench| Point::new(bench.page().x - 3.0, bench.page().y + 60.0);
+        let leaves: [fn(&Bench, Point) -> Event; 2] = [
+            |_, pos| Event::PointerMove { pos },
+            |_, _| Event::PointerLeave,
+        ];
+        for leave in leaves {
+            let mut bench = Bench::browsing();
+            bench.move_to(bench.at(150.0, 60.0));
+            assert_eq!(inputs(&bench.wait(0.02)).len(), 1);
+            let event = leave(&bench, beside(&bench));
+            let mut told = bench.send(event.clone());
+            told.extend(bench.wait(0.02));
+            let [Action::Request(request)] = &told[..] else {
+                panic!("{told:?}");
+            };
+            assert!(leaves_the_page(request), "{request:?}");
+            assert_eq!(bench.send(event), []);
+            assert_eq!(bench.wait(0.02), []);
+        }
+    }
+
+    #[test]
+    fn a_composition_is_entered_where_it_was_begun() {
+        let entered = InputEvent::Insert {
+            text: "にほ".into(),
+        };
+        let mut bench = Bench::browsing();
+        bench.focus_page();
+        bench.compose("にほ");
+        let pressed = inputs(&bench.press(bench.at(150.0, 60.0)));
+        assert_eq!(pressed[0], entered);
+        assert!(matches!(pressed[1..], [InputEvent::Press { .. }]));
+        assert!(bench.preview.has_ended_a_composition());
+        assert!(!bench.preview.has_ended_a_composition());
+
+        bench.compose("にほ");
+        let shifted = Modifiers {
+            shift: true,
+            ..Modifiers::on_apple()
+        };
+        bench
+            .tree
+            .insert(bench.tree.root(), Button::new("次の操作"));
+        assert_eq!(inputs(&bench.key(Key::Escape, shifted)), [entered]);
+    }
+
+    #[test]
+    fn paste_enters_the_text_of_the_system_clipboard() {
+        let mut bench = Bench::browsing();
+        bench.focus_page();
+        assert_eq!(bench.key(Key::Char('v'), COMMAND), []);
+        bench.tree.clipboard().write_text("他のアプリ\nから");
+        let text = "他のアプリ\nから".into();
+        let pasted = inputs(&bench.key(Key::Char('v'), COMMAND));
+        assert_eq!(pasted, [InputEvent::Insert { text }]);
+    }
+
+    #[test]
+    fn tab_leaves_a_page_that_takes_no_input() {
+        let mut bench = Bench::browsing();
+        bench
+            .tree
+            .insert(bench.tree.root(), Button::new("次の操作"));
+        bench.view().frozen = Some(frozen(3));
+        bench.settle();
+        bench.focus_page();
+        assert_eq!(bench.takes(), Takes::Nothing);
+        bench.key(Key::Tab, Modifiers::on_apple());
+        assert_ne!(bench.tree.focused(), Some(bench.preview.area));
     }
 
     #[test]
@@ -8410,6 +8553,7 @@ mod tests {
                             .set_hidden(window.screen.panels.preview.area, true);
                         window.settle();
                     });
+                    sent.retain(|request| !leaves_the_page(request));
                     let last = |request: &Request| match request {
                         Request::Input {
                             event:
@@ -9550,6 +9694,7 @@ mod tests {
             fn in_a_word(request: &Request) -> String {
                 match request.inside() {
                     Request::Input { event, .. } => match event {
+                        InputEvent::Move { x, .. } if *x < 0.0 => "leave".into(),
                         InputEvent::Move { .. } => "move".into(),
                         InputEvent::Wheel { .. } => "turn".into(),
                         InputEvent::Press { .. } => "press".into(),
@@ -9690,16 +9835,16 @@ mod tests {
                 ⌘R                       | move reload        | turn reload        | reload ; release      | reload ; w700        | reload ; h900        | reload ; w700        | reload ; h900        | reload ; open        | reload
                 Return                   | move               | turn               | Enter ; release       | open ; w700          | open ; h900          | w700                 | h900                 | open ; open          | Enter
                 a text                   | move               | turn               | x ; release           | ; w700               | ; h900               |                      |                      | ; open               | x
-                a press on 戻る            | move back          | turn back          | release back          | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
-                a press on the page      | move press release | turn press release | release press release | press release ; w700 | press release ; h900 | press release ; w700 | press release ; h900 | press release ; open | press release
-                AT: 戻る                   | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
-                AT: モバイル                 | move preset        | turn preset        | preset ; release      | preset               | preset               | preset               | preset               | preset ; open        | preset
-                a press on 適用            | move               | turn               | release               | w700                 | h900                 | w700                 | h900                 | ; open               |
+                a press on 戻る            | move leave back    | turn back          | release back          | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | にほ back
+                a press on the page      | move press release | turn press release | release press release | press release ; w700 | press release ; h900 | press release ; w700 | press release ; h900 | press release ; open | にほ press release
+                AT: 戻る                   | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back にほ
+                AT: モバイル                 | move preset        | turn preset        | preset ; release      | preset               | preset               | preset               | preset               | preset ; open        | preset にほ
+                a press on 適用            | move leave         | turn               | release               | w700                 | h900                 | w700                 | h900                 | ; open               | にほ
                 AT: 適用                   | move               | turn               | ; release             | w700                 | h900                 | w700                 | h900                 | ; open               |
                 AT: 注釈                   | freeze             | freeze             | freeze                | freeze               | freeze               | freeze               | freeze               | freeze               | freeze
-                AT: パネル                  |                    |                    | release               | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
-                AT: focus                | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
-                AT: focus, 戻る            | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back
+                AT: パネル                  |                    |                    | release               | ; w700               | ; h900               | ; w700               | ; h900               | ; open               | にほ
+                AT: focus                | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               | にほ
+                AT: focus, 戻る            | move back          | turn back          | back ; release        | back ; w700          | back ; h900          | back ; w700          | back ; h900          | back ; open          | back にほ
                 a layout                 | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
                 a frame                  | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
                 a view                   | move               | turn               | ; release             | ; w700               | ; h900               | ; w700               | ; h900               | ; open               |
@@ -11439,7 +11584,7 @@ mod tests {
                                 Next::APressOnTheAddress.act(window, label);
                                 window.wait(A_MOMENT);
                             });
-                            assert_eq!(in_words(&sent), word, "{label}");
+                            assert_eq!(in_words(&sent).replace(" leave", ""), word, "{label}");
                             let sent = window.sent_while(|window| {
                                 Next::APressOnThePage.act(window, label);
                             });
@@ -11450,7 +11595,8 @@ mod tests {
                                 window.wait(1.0);
                             });
                             let size = in_a_word(&side(label, length.parse().unwrap()));
-                            assert_eq!(in_words(&sent), format!("{word} {size}"), "{label}");
+                            let words = in_words(&sent).replace(" leave", "");
+                            assert_eq!(words, format!("{word} {size}"), "{label}");
                         }
                     }
                 }
@@ -15618,6 +15764,7 @@ mod tests {
                 let page = host.window.map().unwrap().rect();
                 let mut model = Model::new(page, host.address());
                 let mut steps = Vec::new();
+                let mut is_over_the_page = false;
                 let mut next = Vec::new().into_iter();
                 for _ in 0..STEPS_OF_A_SEED {
                     let step = next.next().unwrap_or_else(|| {
@@ -15627,8 +15774,20 @@ mod tests {
                     steps.push(step);
                     let (scene, last_change) = (model.scene, model.last_change);
                     let expected = model.take(step, host.window.now);
-                    let sent =
+                    let mut sent =
                         host.sent_while(|host| host.take(step, model.page, scene, last_change));
+                    sent.retain(|request| {
+                        let leaves = leaves_the_page(request);
+                        assert!(!leaves || is_over_the_page, "seed {seed} after {steps:#?}");
+                        let event = match request {
+                            Request::Input { event, .. } => Some(event),
+                            _ => None,
+                        };
+                        if matches!(event, Some(InputEvent::Move { .. })) {
+                            is_over_the_page = !leaves;
+                        }
+                        !leaves
+                    });
                     let window = &host.window;
                     let (tree, area) = (&window.screen.tree, window.screen.panels.preview.area);
                     model.picture = host.freezes;

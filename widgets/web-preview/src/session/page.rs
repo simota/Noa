@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
-    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, OpenInput, Scrolled,
-    SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
+    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, OpenInput, Point,
+    SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
 };
 use super::{Answer, Origin};
 use crate::browser::{CallId, Cdp, CdpEvent, CdpSignal};
@@ -40,6 +40,8 @@ const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
+const SELECT_MENUS: &str = include_str!("select.js");
+const SELECT_WORLD: &str = "noa-select-menus";
 const ABORTED: &str = "net::ERR_ABORTED";
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +51,7 @@ pub(super) struct Limits {
     pub frame: Duration,
     pub commit: Duration,
     pub picture: Duration,
+    pub title: Duration,
 }
 
 impl Default for Limits {
@@ -59,6 +62,7 @@ impl Default for Limits {
             frame: Duration::from_secs(2),
             commit: Duration::from_secs(5),
             picture: Duration::from_secs(10),
+            title: Duration::from_secs(1),
         }
     }
 }
@@ -192,8 +196,20 @@ enum Then {
     Navigated(u64),
     Walk(HistoryStep),
     Evaluated,
+    SelectionRead {
+        copying: InputEvent,
+        live: u64,
+        elsewhere: Vec<String>,
+    },
+    GoesOnAfter(u64),
+    HearsOfLeaving,
     Click {
         node: i64,
+        button: Button,
+        count: u32,
+    },
+    ClickAt {
+        point: Point,
         button: Button,
         count: u32,
     },
@@ -213,7 +229,9 @@ enum Then {
     },
     Taken(Taker),
     CaptureAll,
-    Captured,
+    Captured {
+        full_page: bool,
+    },
     Stopped {
         begun: u64,
         child: Option<String>,
@@ -221,6 +239,7 @@ enum Then {
     Hold(u64),
     LetGo,
     Look,
+    Search,
     Resized(Viewport),
     CastStarted(u64),
     CastStopped,
@@ -317,6 +336,22 @@ struct ChooserInput {
     node: i64,
 }
 
+enum Search {
+    Node(Inquiry<i64>, NodeFor),
+    Place(Inquiry<Option<Point>>, Button, u32),
+}
+
+enum NodeFor {
+    Click { button: Button, count: u32 },
+    Typing { text: String, submit: bool },
+    Upload { files: Vec<PathBuf> },
+}
+
+struct Searching {
+    job: u64,
+    search: Search,
+}
+
 struct Look {
     job: u64,
     target: Target,
@@ -368,9 +403,15 @@ struct Arriving {
     until: Instant,
 }
 
+struct Leaving {
+    since: Instant,
+    is_asked: bool,
+}
+
 #[derive(Default)]
 struct HistoryView {
     asked: bool,
+    asked_at: Option<Instant>,
     stale: bool,
 }
 
@@ -597,8 +638,10 @@ pub(super) struct Page {
     last_number: u64,
     looks: VecDeque<Look>,
     looking: Option<Looking>,
+    searching: Option<Searching>,
     in_picture: Option<InPicture>,
     navigation: Navigation,
+    leaving: Option<Leaving>,
     left_for_blank: bool,
     refused_page: Option<String>,
     main_request: Option<String>,
@@ -637,9 +680,13 @@ fn auto_attach() -> Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 }
 
-fn events() -> [(&'static str, Value); 8] {
+fn events() -> [(&'static str, Value); 9] {
     [
         ("Page.enable", json!({})),
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": SELECT_MENUS, "worldName": SELECT_WORLD, "runImmediately": true}),
+        ),
         ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
         (
             "Page.setInterceptFileChooserDialog",
@@ -707,7 +754,7 @@ fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
     call(
         None,
         "Browser.setDownloadBehavior",
-        json!({"behavior": "deny"}),
+        json!({"behavior": "deny", "eventsEnabled": true}),
     )?;
     for (method, params) in events().into_iter().chain(guards()) {
         call(Some(&session), method, params)?;
@@ -749,8 +796,10 @@ impl Page {
                 last_number: 0,
                 looks: VecDeque::new(),
                 looking: None,
+                searching: None,
                 in_picture: None,
                 navigation: Navigation::of_a_loaded_page(),
+                leaving: None,
                 left_for_blank: false,
                 refused_page: None,
                 main_request: None,
@@ -873,6 +922,17 @@ impl Page {
         }
     }
 
+    fn is_evaluating(&self, job: u64) -> bool {
+        self.steps
+            .values()
+            .any(|Sent { step, .. }| step.job == Some(job) && matches!(step.then, Then::Evaluated))
+    }
+
+    fn forget(&mut self, job: u64) {
+        self.steps.retain(|_, sent| sent.step.job != Some(job));
+        self.jobs.remove(&job);
+    }
+
     pub(super) fn is_wanted(&self, job: u64) -> bool {
         self.jobs.get(&job).is_some_and(|job| job.answer.is_some())
     }
@@ -993,6 +1053,12 @@ impl Page {
             };
             self.steps.values().any(gives)
         };
+        let is_copying = || {
+            self.steps.values().any(|Sent { step, .. }| {
+                matches!(step.then, Then::SelectionRead { .. })
+                    && step.job.is_some_and(|job| self.is_wanted(job))
+            })
+        };
         let drops = matches!(
             request,
             Request::Input {
@@ -1002,6 +1068,8 @@ impl Page {
         );
         let gives_files = drops || matches!(request, Request::Upload { .. });
         is_typing
+            || self.searching.is_some()
+            || is_copying()
             || self.dropping.is_some()
             || drops && self.is_using_nodes()
             || gives_files && is_giving_files()
@@ -1016,6 +1084,7 @@ impl Page {
         };
         let is_holding = self.freezing.as_ref().is_some_and(|f| f.is_taking);
         self.looking.is_some()
+            || self.searching.is_some()
             || self.dropping.is_some()
             || is_holding
             || self.steps.values().any(is_clicking)
@@ -1048,6 +1117,10 @@ impl Page {
         match request {
             Request::Input { live, .. } if live != state.live => {
                 self.finish(job, Err(screen_changed()));
+            }
+            Request::Input { live, event } if copies(&event) => {
+                let elsewhere = self.running_frames().into_values().collect();
+                self.read_the_selection(job, None, event, live, elsewhere);
             }
             Request::Input { live, event } => {
                 if let InputEvent::Drop { x, y, files } = &event {
@@ -1097,6 +1170,58 @@ impl Page {
         }
     }
 
+    fn read_the_selection(
+        &mut self,
+        job: u64,
+        session: Option<String>,
+        copying: InputEvent,
+        live: u64,
+        elsewhere: Vec<String>,
+    ) {
+        let session = session.unwrap_or_else(|| self.session.clone());
+        let step = Step {
+            job: Some(job),
+            then: Then::SelectionRead {
+                copying,
+                live,
+                elsewhere,
+            },
+        };
+        let selection = json!({"expression": SELECTED_TEXT, "returnByValue": true});
+        self.send_to(Some(&session), "Runtime.evaluate", selection, step);
+    }
+
+    fn on_selection(
+        &mut self,
+        state: &mut State,
+        job: u64,
+        copying: InputEvent,
+        live: u64,
+        mut elsewhere: Vec<String>,
+        answer: Result<Value>,
+    ) {
+        if !self.is_wanted(job) {
+            return;
+        }
+        if live != state.live {
+            return self.finish(job, Err(screen_changed()));
+        }
+        let selected = answer
+            .ok()
+            .and_then(|answer| Some(answer["result"]["value"].as_str()?.to_owned()));
+        if selected.is_none()
+            && let Some(frame) = elsewhere.pop()
+        {
+            return self.read_the_selection(job, Some(frame), copying, live, elsewhere);
+        }
+        if let (Some(text), Some(job)) = (selected, self.jobs.get_mut(&job)) {
+            job.outcome = Reply::Copied(text);
+        }
+        if !self.hand_over(job, &copying) {
+            self.begin_the_next_live_stretch(state);
+        }
+    }
+
     fn has_acted(&mut self, job: u64, act: Act) {
         if self.is_wanted(job) {
             let presses = match act {
@@ -1135,12 +1260,11 @@ impl Page {
             self.begin_the_next_live_stretch(state);
         }
         for (job, _) in waiting {
-            let error = Error::new(
-                ErrorCode::Conflict,
-                "ページが別のアドレスへ移動するため、この操作は実行しませんでした",
-            );
-            self.finish(job, Err(error));
+            self.finish(job, Err(left_meanwhile()));
             self.settle(job);
+        }
+        if let Some(Searching { job, .. }) = self.searching.take() {
+            self.finish(job, Err(left_meanwhile()));
         }
         let Some(typing) = self.typing else {
             return;
@@ -1315,6 +1439,39 @@ impl Page {
         let job = self.begin(place, answer, true, WhenLate::ShowSession);
         self.navigate(state, &url, Some(job));
         self.settle(job);
+        self.leaving.get_or_insert(Leaving {
+            since: Instant::now(),
+            is_asked: false,
+        });
+    }
+
+    pub(super) fn cannot_be_left(&self, now: Instant) -> bool {
+        self.leaving.as_ref().is_some_and(|leaving| {
+            leaving.is_asked && now.duration_since(leaving.since) >= self.limits.commit
+        })
+    }
+
+    fn ask_whether_the_page_answers(&mut self, now: Instant) {
+        let patience = self.limits.commit / 2;
+        let is_due = |leaving: &&mut Leaving| {
+            !leaving.is_asked && now.duration_since(leaving.since) >= patience
+        };
+        if let Some(leaving) = self.leaving.as_mut().filter(is_due) {
+            leaving.is_asked = true;
+            let method = "Runtime.getHeapUsage";
+            self.send(method, json!({}), None, Then::HearsOfLeaving);
+        }
+    }
+
+    fn follow_the_title(&mut self, state: &State, now: Instant) {
+        let is_old = |asked: Instant| now.duration_since(asked) >= self.limits.title;
+        if state.load == Load::Loaded
+            && !self.is_held(state)
+            && !self.history.asked
+            && self.history.asked_at.is_none_or(is_old)
+        {
+            self.show_history();
+        }
     }
 
     fn navigate(&mut self, state: &State, url: &str, job: Option<u64>) {
@@ -1464,26 +1621,103 @@ impl Page {
             );
         }
         match target {
-            Target::Point { x, y } => self.click_at(job, (x, y), button, count),
-            Target::Selector(_) => {
-                match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
-                    Ok(node) => self.send(
-                        "DOM.scrollIntoViewIfNeeded",
-                        json!({"nodeId": node}),
-                        Some(job),
-                        Then::Click {
-                            node,
-                            button,
-                            count,
-                        },
-                    ),
-                    Err(error) => self.finish(job, Err(error)),
+            Target::Point { x, y } => self.send(
+                "Page.getLayoutMetrics",
+                json!({}),
+                Some(job),
+                Then::ClickAt {
+                    point: (x, y),
+                    button,
+                    count,
+                },
+            ),
+            Target::Selector(_) => self.search(
+                job,
+                Search::Node(inspect::node_of(target), NodeFor::Click { button, count }),
+            ),
+        }
+    }
+
+    fn search(&mut self, job: u64, search: Search) {
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Timeout;
+        }
+        self.go_on_searching(Searching { job, search }, None);
+    }
+
+    fn go_on_searching(
+        &mut self,
+        Searching { job, search }: Searching,
+        answer: Option<Result<Value>>,
+    ) {
+        let (command, search) = match search {
+            Search::Node(mut inquiry, purpose) => match inquiry.go_on(answer) {
+                Turn::Asks(command) => (command, Search::Node(inquiry, purpose)),
+                Turn::Ends(Ok(node)) => return self.use_the_node(job, node, purpose),
+                Turn::Ends(Err(error)) => return self.finish(job, Err(error)),
+            },
+            Search::Place(mut inquiry, button, count) => match inquiry.go_on(answer) {
+                Turn::Asks(command) => (command, Search::Place(inquiry, button, count)),
+                Turn::Ends(place) => {
+                    self.may_act(job);
+                    return match place {
+                        Ok(Some(place)) => self.click_at(job, place, button, count),
+                        Ok(None) => self.finish(job, Err(not_shown())),
+                        Err(error) => self.finish(job, Err(error)),
+                    };
                 }
+            },
+        };
+        self.searching = Some(Searching { job, search });
+        let Command { method, params, .. } = command;
+        self.send(method, params, Some(job), Then::Search);
+    }
+
+    fn may_act(&mut self, job: u64) {
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.when_late = WhenLate::Unknown;
+        }
+    }
+
+    fn use_the_node(&mut self, job: u64, node: i64, purpose: NodeFor) {
+        match purpose {
+            NodeFor::Click { button, count } => self.send(
+                "DOM.scrollIntoViewIfNeeded",
+                json!({"nodeId": node}),
+                Some(job),
+                Then::Click {
+                    node,
+                    button,
+                    count,
+                },
+            ),
+            NodeFor::Typing { text, submit } => {
+                self.may_act(job);
+                self.send(
+                    "DOM.focus",
+                    json!({"nodeId": node}),
+                    Some(job),
+                    Then::Insert { text, submit },
+                );
+                self.has_acted(job, Act::Other);
+            }
+            NodeFor::Upload { files } => {
+                let session = self.session.clone();
+                self.look_at_the_input(job, session, json!({"nodeId": node}), None, files);
             }
         }
     }
 
-    fn click_at(&mut self, job: u64, (x, y): (f64, f64), button: Button, count: u32) {
+    fn on_search(&mut self, state: &mut State, job: u64, answer: Result<Value>) {
+        if let Some(searching) = self.searching.take_if(|searching| searching.job == job)
+            && self.is_wanted(job)
+        {
+            self.go_on_searching(searching, Some(answer));
+            self.start_waiting(state);
+        }
+    }
+
+    fn click_at(&mut self, job: u64, (x, y): Point, button: Button, count: u32) {
         let mods = Mods::default();
         let mut events = vec![InputEvent::Move {
             x,
@@ -1520,18 +1754,8 @@ impl Page {
         let Some(target) = target else {
             return self.insert(job, text, submit);
         };
-        match inspect::node_of(self.cdp.as_mut(), &self.session, target) {
-            Ok(node) => {
-                self.send(
-                    "DOM.focus",
-                    json!({"nodeId": node}),
-                    Some(job),
-                    Then::Insert { text, submit },
-                );
-                self.has_acted(job, Act::Other);
-            }
-            Err(error) => self.finish(job, Err(error)),
-        }
+        let purpose = NodeFor::Typing { text, submit };
+        self.search(job, Search::Node(inspect::node_of(target), purpose));
     }
 
     fn insert(&mut self, job: u64, text: String, submit: bool) {
@@ -1562,12 +1786,10 @@ impl Page {
 
     fn upload(&mut self, state: &State, job: u64, to: UploadTo, files: Vec<PathBuf>) -> Result<()> {
         check_files(&files)?;
-        let session = self.session.clone();
-        let (session, node, chooser) = match to {
+        match to {
             UploadTo::Element(selector) => {
-                let target = Target::Selector(selector);
-                let node = inspect::node_of(self.cdp.as_mut(), &session, target)?;
-                (session, json!({"nodeId": node}), None)
+                let node = inspect::node_of(Target::Selector(selector));
+                self.search(job, Search::Node(node, NodeFor::Upload { files }));
             }
             UploadTo::OpenChooser => return Err(no_open_chooser()),
             UploadTo::Chooser(id) => {
@@ -1576,9 +1798,21 @@ impl Page {
                     return Err(no_open_chooser());
                 };
                 let node = json!({"backendNodeId": input.node});
-                (input.session.clone(), node, Some(chooser.id))
+                let session = input.session.clone();
+                self.look_at_the_input(job, session, node, Some(chooser.id), files);
             }
-        };
+        }
+        Ok(())
+    }
+
+    fn look_at_the_input(
+        &mut self,
+        job: u64,
+        session: String,
+        node: Value,
+        chooser: Option<u64>,
+        files: Vec<PathBuf>,
+    ) {
         if let Some(job) = self.jobs.get_mut(&job) {
             job.when_late = WhenLate::Timeout;
         }
@@ -1593,7 +1827,6 @@ impl Page {
             then: Then::UploadPlace(giving),
         };
         self.send_to(Some(&session), "DOM.describeNode", node, step);
-        Ok(())
     }
 
     fn give(
@@ -1791,9 +2024,11 @@ impl Page {
             Then::Dropped { landed_in, .. } => {
                 is_gone(landed_in) || Some(landed_in.as_str()) == moved
             }
-            Then::UploadPlace(_) | Then::Uploaded { .. } | Then::DropPlace | Then::Taken(_) => {
-                sent.session.as_ref().is_some_and(is_gone)
-            }
+            Then::UploadPlace(_)
+            | Then::Uploaded { .. }
+            | Then::DropPlace
+            | Then::Taken(_)
+            | Then::SelectionRead { .. } => sent.session.as_ref().is_some_and(is_gone),
             _ => false,
         };
         let owed: Vec<Step> = self
@@ -1910,6 +2145,11 @@ impl Page {
 
     fn screenshot(&mut self, place: Place, full_page: bool, answer: Answers) -> u64 {
         let job = self.begin(place, Some(answer), full_page, WhenLate::Timeout);
+        self.photograph(job, full_page);
+        job
+    }
+
+    fn photograph(&mut self, job: u64, full_page: bool) {
         if full_page {
             self.send(
                 "Page.getLayoutMetrics",
@@ -1918,9 +2158,28 @@ impl Page {
                 Then::CaptureAll,
             );
         } else {
-            self.capture(json!({"format": "png"}), Some(job), Then::Captured);
+            let then = Then::Captured { full_page };
+            self.capture(json!({"format": "png"}), Some(job), then);
         }
-        job
+    }
+
+    fn photograph_the_new_document(&mut self) {
+        let photographs = |Sent { step, .. }: &Sent| {
+            let full_page = match step.then {
+                Then::Captured { full_page } => full_page,
+                Then::CaptureAll => true,
+                _ => return None,
+            };
+            Some((step.job.filter(|job| self.is_wanted(*job))?, full_page))
+        };
+        let lost: Vec<(u64, bool)> = self.steps.values().filter_map(photographs).collect();
+        for (number, full_page) in lost {
+            self.steps.retain(|_, sent| sent.step.job != Some(number));
+            if let Some(job) = self.jobs.get_mut(&number) {
+                job.unanswered = 0;
+            }
+            self.photograph(number, full_page);
+        }
     }
 
     fn capture(&mut self, params: Value, job: Option<u64>, then: Then) {
@@ -2325,6 +2584,8 @@ impl Page {
             self.on_step(state, step, Err(error));
         }
         self.follow_the_cast(state, now);
+        self.follow_the_title(state, now);
+        self.ask_whether_the_page_answers(now);
         let is_late = |child: &Child| matches!(child.progress, Progress::Guarding { until, .. } if now >= until);
         if self.children.values().any(is_late) {
             self.leave_unguarded(state);
@@ -2358,6 +2619,11 @@ impl Page {
                 )),
             };
             self.finish(number, result);
+            if self.is_evaluating(number) {
+                let nothing = json!({"expression": "0"});
+                let then = Then::GoesOnAfter(number);
+                self.send("Runtime.evaluate", nothing, None, then);
+            }
         }
         if let Some(freezing) = self.freezing.as_ref().filter(|f| now >= f.until) {
             let error = if self.awaits_a_document() {
@@ -2386,6 +2652,10 @@ impl Page {
         }
         self.start_waiting(state);
         self.drop_late_look();
+        let is_wanted = |job| self.is_wanted(job);
+        if self.searching.as_ref().is_some_and(|s| !is_wanted(s.job)) {
+            self.searching = None;
+        }
         self.start_looking(state);
         self.advance_freeze(state);
     }
@@ -2427,7 +2697,22 @@ impl Page {
                     state.recorder.note(Level::Error, &error.message);
                 }
             }
+            (
+                Then::SelectionRead {
+                    copying,
+                    live,
+                    elsewhere,
+                },
+                Some(job),
+            ) => self.on_selection(state, job, copying, live, elsewhere, answer),
+            (Then::GoesOnAfter(evaluation), _) => {
+                if answer.is_ok() {
+                    self.forget(evaluation);
+                }
+            }
+            (Then::HearsOfLeaving, _) => self.leaving = None,
             (Then::Look, Some(job)) => self.on_look(state, job, answer),
+            (Then::Search, Some(job)) => self.on_search(state, job, answer),
             (
                 Then::Dropped {
                     taker: Some(taker), ..
@@ -2485,14 +2770,22 @@ impl Page {
                 node,
                 button,
                 count,
-            } => match inspect::rect_of(self.cdp.as_mut(), &self.session, node) {
-                Ok(Some(rect)) => {
-                    let centre = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
-                    self.click_at(job, centre, button, count);
+            } => self.search(
+                job,
+                Search::Place(inspect::place_to_click(node), button, count),
+            ),
+            Then::ClickAt {
+                point,
+                button,
+                count,
+            } => {
+                let screen = Screen::in_metrics(answer);
+                if screen.shows(point) {
+                    self.click_at(job, point, button, count);
+                } else {
+                    self.finish(job, Err(outside(screen)));
                 }
-                Ok(None) => self.finish(job, Err(not_shown())),
-                Err(error) => self.finish(job, Err(error)),
-            },
+            }
             Then::Insert { text, submit } => self.insert(job, text, submit),
             Then::UploadPlace(giving) => {
                 if let Err(error) = self.give(state, job, giving, &answer["node"]) {
@@ -2516,9 +2809,9 @@ impl Page {
                         "scale": (f64::from(MAX_IMAGE_SIDE) / pixels).min(1.0),
                     },
                 });
-                self.capture(params, Some(job), Then::Captured);
+                self.capture(params, Some(job), Then::Captured { full_page: true });
             }
-            Then::Captured => {
+            Then::Captured { .. } => {
                 let shot = picture_in(answer).and_then(|picture| shot_of(state, picture));
                 self.finish(job, shot);
             }
@@ -2531,10 +2824,14 @@ impl Page {
             | Then::Released { .. }
             | Then::ShowHistory(_)
             | Then::Navigated(_)
+            | Then::SelectionRead { .. }
+            | Then::GoesOnAfter(_)
+            | Then::HearsOfLeaving
             | Then::Stopped { .. }
             | Then::Hold(_)
             | Then::LetGo
             | Then::Look
+            | Then::Search
             | Then::Resized(_)
             | Then::CastStarted(_)
             | Then::CastStopped => {}
@@ -2658,11 +2955,13 @@ impl Page {
         let failed = told_failure.or_else(|| is_overtaken.then(|| OVERTAKEN.to_owned()));
         let Some(failed) = failed else {
             if self.navigation.is_unanswered() {
+                self.leaving = None;
                 self.stay_in_document(state);
             }
             let view = plain(Reply::Session(Box::new(state.view())));
             return answered(self, Ok(view));
         };
+        self.leaving = None;
         let reason = match (&self.refusal, &state.load) {
             (Some(refusal), _) => refusal.clone(),
             (None, Load::Failed { reason }) => reason.clone(),
@@ -2697,6 +2996,7 @@ impl Page {
             return;
         }
         self.history.asked = true;
+        self.history.asked_at = Some(Instant::now());
         self.send(
             "Page.getNavigationHistory",
             json!({}),
@@ -2828,6 +3128,13 @@ impl Page {
                     self.take_the_screen_back();
                 }
             }
+            "Browser.downloadWillBegin" => state.recorder.note(
+                Level::Warning,
+                &format!(
+                    "ダウンロードは許可していないため、止めました: {}",
+                    shown_url(text_of(params, "url"))
+                ),
+            ),
             "Page.fileChooserOpened" => self.on_file_chooser(state, from, params),
             "Page.windowOpen" => self.popup_url = Some(text_of(params, "url").to_owned()),
             method if from_page => self.on_page_event(state, method, params),
@@ -2902,6 +3209,7 @@ impl Page {
     fn on_commit(&mut self, state: &mut State, params: &Value) {
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.arriving.clear();
+        self.leaving = None;
         self.main_request
             .take_if(|request| request == loader_in(params));
         self.no_longer_awaits(loader_in(params));
@@ -2930,6 +3238,7 @@ impl Page {
             state.load = Load::Loading;
         }
         self.begin_the_next_live_stretch(state);
+        self.photograph_the_new_document();
     }
 
     fn show_arrival(&mut self, state: &mut State, arrival: Option<Arrival>) {
@@ -3293,6 +3602,22 @@ fn not_shown() -> Error {
     )
 }
 
+fn outside(Screen { width, height }: Screen) -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        format!(
+            "この位置は画面の外にあるため、クリックしませんでした。画面は {width}x{height} です（CSS ピクセル）"
+        ),
+    )
+}
+
+fn left_meanwhile() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "ページが別のアドレスへ移動するため、この操作は実行しませんでした",
+    )
+}
+
 fn screen_changed() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -3315,6 +3640,10 @@ fn check_files(files: &[PathBuf]) -> Result<()> {
         )),
         None => Ok(()),
     }
+}
+
+fn copies(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::Key { command: Some(command), .. } if command == "copy" || command == "cut")
 }
 
 fn act_that_may_open_a_file_chooser(event: &InputEvent) -> Option<Act> {
@@ -3391,7 +3720,9 @@ fn refusal(then: &Then, error: Error) -> Error {
             ErrorCode::InvalidRequest,
             "ファイルを渡せませんでした。ファイル選択の input 要素を指定してください",
         ),
-        Then::CaptureAll | Then::Captured => (ErrorCode::Unavailable, "画面を撮影できませんでした"),
+        Then::CaptureAll | Then::Captured { .. } => {
+            (ErrorCode::Unavailable, "画面を撮影できませんでした")
+        }
         _ => (
             ErrorCode::Unavailable,
             "ブラウザが操作を受け付けませんでした",
@@ -8770,6 +9101,10 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
                 code(stage.ask(click(selector("#save"), 1))),
                 ErrorCode::NotFound
             );
+            for (x, y) in [(1280.0, 1.0), (1.0, 800.0), (-1.0, 1.0)] {
+                let outside = Target::Point { x, y };
+                assert_eq!(code(stage.ask(click(outside, 1))), ErrorCode::NotFound);
+            }
             let at = Target::Point { x: 1.0, y: 1.0 };
             assert_eq!(code(stage.ask(click(at, 9))), ErrorCode::InvalidRequest);
         });
@@ -9340,7 +9675,193 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         stage.browser.cdp.release("Runtime.evaluate");
         wait_for(&freeze).unwrap();
         assert!(stage.view().frozen.is_some());
-        assert_eq!(stage.browser.cdp.calls_of("Runtime.evaluate").len(), 1);
+        let evaluated = stage.browser.cdp.calls_of("Runtime.evaluate");
+        assert!(
+            evaluated
+                .iter()
+                .all(|call| call.params["expression"] != "late()")
+        );
+    }
+
+    #[test]
+    fn a_title_that_changes_without_an_event_is_shown() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                title: Duration::from_millis(20),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let entry = json!({"id": 1, "url": HOME, "title": "3 件の通知"});
+        let history = json!({"currentIndex": 0, "entries": [entry]});
+        stage
+            .browser
+            .cdp
+            .answer("Page.getNavigationHistory", Ok(history));
+        stage.until(|view| view.title == "3 件の通知");
+    }
+
+    #[test]
+    fn a_page_that_does_not_let_go_is_replaced_with_its_browser() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                commit: Duration::from_millis(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let second = stage.launcher.add();
+        show_a_page(&second);
+        stage.browser.cdp.hold("Runtime.getHeapUsage");
+        stage.browser.cdp.hold("Page.navigate");
+        drop(stage.later(open(NEXT)));
+        let opened = second.cdp.wait_for_calls("Page.navigate", 1, SOON);
+        assert_eq!(opened[0].params["url"], NEXT);
+        assert_eq!(stage.browser.process.stops(), 1);
+        let view = stage.until(|view| view.phase == Phase::Ready);
+        assert_eq!((view.url.as_str(), &view.load), (NEXT, &Load::Loading));
+    }
+
+    #[test]
+    fn a_slow_server_does_not_restart_the_browser() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                commit: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        stage.browser.cdp.hold("Page.navigate");
+        assert!(stage.ask(open(NEXT)).is_ok());
+        stage.settle();
+        assert_eq!(stage.browser.process.stops(), 0);
+        assert_eq!(stage.view().load, Load::Loading);
+    }
+
+    fn command(name: &str) -> InputEvent {
+        InputEvent::Key {
+            key: name.into(),
+            code: name.into(),
+            key_code: 67,
+            text: None,
+            command: Some(name.into()),
+            mods: Mods::default(),
+        }
+    }
+
+    #[test]
+    fn a_copy_reads_the_selection_before_its_key_and_holds_back_what_follows() {
+        for name in ["copy", "cut"] {
+            let stage = Stage::opened();
+            let cdp = &stage.browser.cdp;
+            let selected = json!({"result": {"type": "string", "value": "選択"}});
+            cdp.answer("Runtime.evaluate", Ok(selected));
+            cdp.hold("Runtime.evaluate");
+            let calls = stage.calls_during(|| {
+                let copied = stage.later(stage.input(command(name)));
+                let text = "x".into();
+                let typed = stage.later(stage.input(InputEvent::Insert { text }));
+                stage.settle();
+                assert!(cdp.calls_of("Input.dispatchKeyEvent").is_empty());
+                assert!(cdp.calls_of("Input.insertText").is_empty());
+                cdp.release("Runtime.evaluate");
+                let reply = wait_for(&copied).unwrap().reply;
+                assert_eq!(reply, Reply::Copied("選択".into()));
+                assert_eq!(wait_for(&typed).unwrap().reply, Reply::Done);
+            });
+            assert_eq!(
+                methods(&calls),
+                [
+                    "Runtime.evaluate",
+                    "Input.dispatchKeyEvent",
+                    "Input.dispatchKeyEvent",
+                    "Input.insertText"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_in_a_frame_of_another_process_reads_its_selection() {
+        let stage = Stage::opened();
+        let cdp = &stage.browser.cdp;
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.wait_for_calls("Runtime.runIfWaitingForDebugger", 1);
+        stage.settle();
+        cdp.answer_with("Runtime.evaluate", |call| {
+            Ok(match call.session.as_deref() {
+                Some("inner") => json!({"result": {"type": "string", "value": "中"}}),
+                _ => json!({"result": {"type": "object", "subtype": "null", "value": null}}),
+            })
+        });
+        let copied = stage.ask(stage.input(command("copy")));
+        assert_eq!(copied, Ok(Reply::Copied("中".into())));
+        assert_eq!(cdp.calls_of("Input.dispatchKeyEvent").len(), 2);
+    }
+
+    #[test]
+    fn a_screenshot_that_met_a_new_document_is_taken_again() {
+        for full_page in [false, true] {
+            let stage = Stage::opened();
+            let cdp = &stage.browser.cdp;
+            cdp.hold("Page.captureScreenshot");
+            let taken = stage.later(Request::Screenshot { full_page });
+            stage.wait_for_calls("Page.captureScreenshot", 1);
+            cdp.pass("Page.captureScreenshot");
+            stage.commit(NEXT);
+            assert!(matches!(wait_for(&taken).unwrap().reply, Reply::Shot(_)));
+            assert_eq!(cdp.calls_of("Page.captureScreenshot").len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_search_for_an_element_holds_back_no_navigation_and_ends_with_it() {
+        let requests = [
+            click(selector("#save"), 1),
+            typed("A", "#a", false),
+            Request::Upload {
+                to: UploadTo::Element("#f".into()),
+                files: vec!["/etc/hosts".into()],
+            },
+        ];
+        for request in requests {
+            let stage = Stage::opened();
+            let cdp = &stage.browser.cdp;
+            cdp.hold("DOM.querySelector");
+            let asked = stage.later(request);
+            stage.wait_for_calls("DOM.querySelector", 1);
+            pause(&stage, "page", "next", "Document", NEXT);
+            stage.wait_for_calls("Fetch.continueRequest", 1);
+            stage.commit(NEXT);
+            assert_eq!(wait_for(&asked).unwrap_err().code, ErrorCode::Conflict);
+            cdp.release("DOM.querySelector");
+            stage.ask(click(selector("#save"), 1)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_promise_that_never_settles_keeps_no_later_freeze_from_the_page() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let cdp = &stage.browser.cdp;
+        cdp.hold("Runtime.evaluate");
+        let pending = stage.later(evaluate("new Promise(() => {})"));
+        stage.wait_for_calls("Runtime.evaluate", 1);
+        cdp.pass("Runtime.evaluate");
+        assert_eq!(
+            wait_for(&pending).unwrap_err().code,
+            ErrorCode::OutcomeUnknown
+        );
+        assert!(stage.ask(Request::Freeze).is_ok());
+        assert!(stage.view().frozen.is_some());
     }
 
     #[test]
@@ -10541,13 +11062,18 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let target = || selector("#save");
         let inspect = || Request::Inspect { target: target() };
         let steps = |calls: &[Call]| -> Vec<String> {
-            let known = ["DOM.getDocument", "DOM.getOuterHTML", "DOM.getBoxModel"];
+            let known = [
+                "DOM.getDocument",
+                "DOM.getOuterHTML",
+                "DOM.getBoxModel",
+                "DOM.getContentQuads",
+            ];
             let mut names = methods(calls);
             names.retain(|name| known.contains(name));
             names.into_iter().map(str::to_owned).collect()
         };
         let look = ["DOM.getDocument", "DOM.getBoxModel", "DOM.getOuterHTML"];
-        let clicked = ["DOM.getDocument", "DOM.getBoxModel"];
+        let clicked = ["DOM.getDocument", "DOM.getContentQuads"];
 
         stage.browser.cdp.hold("DOM.getOuterHTML");
         let calls = stage.calls_during(|| {

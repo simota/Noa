@@ -231,6 +231,10 @@ impl FakeCdp {
         });
     }
 
+    pub fn pass(&self, method: &str) {
+        self.change(|state| state.held.remove(method));
+    }
+
     pub fn release(&self, method: &str) {
         self.change(|state| {
             state.held.remove(method);

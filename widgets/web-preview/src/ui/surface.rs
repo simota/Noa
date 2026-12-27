@@ -32,6 +32,10 @@ impl Surface {
         self.native.pointer_in_the_window()
     }
 
+    pub fn end_the_session_of_the_input_method(&self) {
+        self.native.end_the_session_of_the_input_method();
+    }
+
     #[cfg(test)]
     pub fn placed(&self) -> Option<Rect> {
         self.placed
@@ -44,7 +48,8 @@ mod native {
 
     use noa_gpui_scene::{Point, Rect};
     use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, runtime::AnyObject};
+    use objc2::runtime::{AnyObject, NSObjectProtocol};
+    use objc2::{MainThreadMarker, msg_send, sel};
     use objc2_app_kit::{NSApplication, NSWindow};
     use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
@@ -92,6 +97,19 @@ mod native {
             let at = window.mouseLocationOutsideOfEventStream();
             let at = window.contentView()?.convertPoint_fromView(at, None);
             Some(Point::new(at.x as f32, at.y as f32))
+        }
+
+        pub fn end_the_session_of_the_input_method(&self) {
+            let window = MainThreadMarker::new()
+                .and_then(|main| NSApplication::sharedApplication(main).keyWindow());
+            let view = window.and_then(|window| window.firstResponder());
+            let Some(view) = view.filter(|view| view.respondsToSelector(sel!(unmarkText))) else {
+                return;
+            };
+            // SAFETY: NSTextInputClient declares `unmarkText` without arguments or a result.
+            unsafe {
+                let () = msg_send![&*view, unmarkText];
+            }
         }
 
         pub fn place(&self, rect: Option<Rect>) {
@@ -198,5 +216,7 @@ mod native {
         }
 
         pub fn place(&self, _rect: Option<Rect>) {}
+
+        pub fn end_the_session_of_the_input_method(&self) {}
     }
 }

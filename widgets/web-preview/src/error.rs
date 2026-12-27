@@ -6,6 +6,8 @@ pub enum ErrorCode {
     InvalidRequest,
     NavigationRefused,
     Conflict,
+    Covered,
+    ConditionUnmet,
     NotFound,
     Unavailable,
     Storage,
@@ -31,6 +33,7 @@ const INVALID_ARGUMENTS: u8 = 2;
 const OUTCOME_UNKNOWN: u8 = 3;
 const NO_BROWSER: u8 = 4;
 const PAGE_FAILED: u8 = 5;
+const CONDITION_UNMET: u8 = 6;
 
 impl Error {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -44,6 +47,7 @@ impl Error {
         match self.code {
             ErrorCode::NavigationRefused
             | ErrorCode::Conflict
+            | ErrorCode::Covered
             | ErrorCode::NotFound
             | ErrorCode::Unavailable
             | ErrorCode::Storage
@@ -52,6 +56,7 @@ impl Error {
             ErrorCode::InvalidRequest => INVALID_ARGUMENTS,
             ErrorCode::OutcomeUnknown => OUTCOME_UNKNOWN,
             ErrorCode::NoBrowser => NO_BROWSER,
+            ErrorCode::ConditionUnmet => CONDITION_UNMET,
             ErrorCode::BrowserCrashed | ErrorCode::LoadFailed | ErrorCode::EvaluationFailed => {
                 PAGE_FAILED
             }
@@ -78,12 +83,14 @@ mod tests {
             (ErrorCode::Conflict, 1),
             (ErrorCode::Unavailable, 1),
             (ErrorCode::Timeout, 1),
+            (ErrorCode::Covered, 1),
             (ErrorCode::InvalidRequest, 2),
             (ErrorCode::OutcomeUnknown, 3),
             (ErrorCode::NoBrowser, 4),
             (ErrorCode::BrowserCrashed, 5),
             (ErrorCode::LoadFailed, 5),
             (ErrorCode::EvaluationFailed, 5),
+            (ErrorCode::ConditionUnmet, 6),
         ] {
             assert_eq!(Error::new(code, "").exit_code(), exit, "{code:?}");
         }

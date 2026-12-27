@@ -1542,6 +1542,8 @@ mod canned {
         };
         let missing = demo == Demo::Missing;
         SessionView {
+            now: None,
+            load_since: None,
             revision: 1,
             identity: IDENTITY.into(),
             phase,
@@ -1940,6 +1942,8 @@ mod tests {
 
     fn view(revision: u64, change: impl FnOnce(&mut SessionView)) -> LinkEvent {
         let mut view = SessionView {
+            now: None,
+            load_since: None,
             revision,
             identity: "/repo".into(),
             phase: Phase::Ready,

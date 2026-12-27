@@ -6,6 +6,7 @@ pub mod error;
 pub mod feedback;
 pub mod frame;
 pub mod jpeg;
+pub mod keys;
 pub mod limits;
 pub mod link;
 pub mod model;
@@ -20,4 +21,5 @@ pub mod service;
 pub mod session;
 #[cfg(test)]
 pub mod testkit;
+mod watch;
 pub mod wire;

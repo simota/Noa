@@ -1,19 +1,17 @@
 use std::collections::HashMap;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
 use noa_gpui_core::widgets::{
-    Container, ControlSize, SearchField, SegmentMode, SegmentedControl, SelectionChanged,
-    SplitPane, SplitView, TabView, TextArea, TextField, TextView, Tone,
+    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
+    TabView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, Event, Length, Message, PointerButton, Role, Style, StylePatch, Theme, UiTree,
-    Widget, WidgetId,
+    Appearance, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
 };
 use noa_gpui_platform::Screen;
-use noa_gpui_scene::{ImageId, Point, Size};
+use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
@@ -382,38 +380,6 @@ pub(crate) struct WebPreview {
     side_width: f32,
     synced: bool,
     awaits_a_layout: bool,
-    clicks: Clicks,
-}
-
-#[derive(Default)]
-struct Clicks {
-    last: Option<(f64, Point, PointerButton)>,
-    count: u8,
-    has_forgotten_a_text: bool,
-}
-
-impl Clicks {
-    fn place_of_a_third(&mut self, event: &Event, tree: &UiTree) -> Option<Point> {
-        let Event::PointerDown { pos, button } = *event else {
-            return None;
-        };
-        let (interval, distance) = tree.multi_click();
-        let now = tree.now();
-        let goes_on = self.last.is_some_and(|(then, place, pressed)| {
-            pressed == button
-                && now - then <= interval
-                && (pos.x - place.x).abs() <= distance
-                && (pos.y - place.y).abs() <= distance
-        });
-        self.count = if goes_on {
-            self.count.saturating_add(1)
-        } else {
-            1
-        };
-        self.last = Some((now, pos, button));
-        let is_a_third = self.count.is_multiple_of(3) && button == PointerButton::Primary;
-        is_a_third.then_some(pos)
-    }
 }
 
 impl WebPreview {
@@ -562,7 +528,6 @@ impl WebPreview {
             side_width: SIDE_WIDTH,
             synced: false,
             awaits_a_layout: true,
-            clicks: Clicks::default(),
         }
     }
 
@@ -1022,31 +987,6 @@ impl WebPreview {
         changed
     }
 
-    fn hand_on(&mut self, event: Event, text: &mut TextStore) {
-        if self.clicks.has_forgotten_a_text && matches!(event, Event::PointerMove { .. }) {
-            return;
-        }
-        let tree = &mut self.tree;
-        let third = self.clicks.place_of_a_third(&event, tree);
-        let viewport = tree.viewport();
-        let awaits_a_frame = viewport.is_some_and(|viewport| tree.needs_update(viewport));
-        let pressed = third.filter(|_| awaits_a_frame);
-        let Some(pressed) = pressed.and_then(|pos| tree.hit_test(pos)) else {
-            tree.dispatch(event, text);
-            return;
-        };
-        let paragraph = selected_paragraph(tree, pressed);
-        self.clicks.has_forgotten_a_text = forget_the_drawn_text::<TextField>(tree, pressed, text)
-            || forget_the_drawn_text::<SearchField>(tree, pressed, text)
-            || forget_the_drawn_text::<TextArea>(tree, pressed, text)
-            || forget_the_drawn_text::<TextView>(tree, pressed, text);
-        tree.dispatch(event, text);
-        if let Some(paragraph) = paragraph {
-            tree.update::<TextArea, _>(pressed, |area, cx| area.select(cx, paragraph.clone()));
-            tree.update::<TextView, _>(pressed, |view, cx| view.select(cx, paragraph));
-        }
-    }
-
     fn wake_the_panels(&mut self, text: &mut TextStore) {
         let mut actions = Vec::new();
         for panel in self.panels.each() {
@@ -1118,7 +1058,7 @@ impl Screen for WebPreview {
             self.carry_out(actions);
             self.sync(text);
         }
-        self.hand_on(event, text);
+        self.tree.dispatch(event, text);
         self.handle_messages(text);
         self.after_input();
     }
@@ -1168,31 +1108,8 @@ impl Screen for WebPreview {
             panel.placed(&self.tree);
         }
         self.awaits_a_layout = false;
-        self.clicks.has_forgotten_a_text = false;
         changed
     }
-}
-
-fn forget_the_drawn_text<W: Widget>(tree: &mut UiTree, id: WidgetId, text: &mut TextStore) -> bool {
-    let forgotten = tree.update::<W, _>(id, |widget, cx| {
-        widget.removed(text);
-        cx.request_layout();
-    });
-    forgotten.is_some()
-}
-
-fn selected_paragraph(tree: &UiTree, id: WidgetId) -> Option<Range<usize>> {
-    let area = tree.get::<TextArea>(id);
-    let area = area.map(|area| (area.text(), area.selection(), area.composition()));
-    let view = tree.get::<TextView>(id);
-    let view = view.map(|view| (view.text(), view.selection(), view.composition()));
-    let (text, selected, composition) = area.or(view)?;
-    let (before, after) = text.split_at(selected.start);
-    let start = before.rfind('\n').map_or(0, |end| end + 1);
-    let end = after
-        .find('\n')
-        .map_or(text.len(), |end| before.len() + end);
-    composition.is_empty().then_some(start..end)
 }
 
 fn whole() -> LayoutSize<noa_gpui_core::style::Dimension> {
@@ -1632,6 +1549,8 @@ mod tests {
     use web_preview::wire::{Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods};
 
     use super::*;
+    use noa_gpui_core::PointerButton;
+    use noa_gpui_scene::Point;
 
     const WIDE: Size = Size::new(1280.0, 860.0);
     const NARROW: Size = Size::new(720.0, 640.0);

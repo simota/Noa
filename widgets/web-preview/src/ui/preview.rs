@@ -12200,6 +12200,64 @@ mod tests {
                 }
             }
 
+            fn after_a_third_click_near_the_end_of_the_width(
+                is_heard: bool,
+                goes_on: impl FnOnce(&mut Window, Point),
+            ) -> Vec<Request> {
+                let mut window = Window::connected(ONE_PANE, of_a_custom_size());
+                window.show(None);
+                write_over(&mut window, (WIDTH.0, "700"));
+                window.wait(1.0);
+                let edge = right_edge_of(&window, WIDTH.0);
+                let pos = Point::new(edge.x - 30.0, edge.y);
+                for _ in 0..2 {
+                    window.click(pos);
+                    window.wait(0.1);
+                }
+                if is_heard {
+                    let title = news(&window, |session| session.title.push('題'));
+                    window.receive_without_a_frame(vec![title]);
+                    assert!(window.screen.tree.needs_update(window.size));
+                }
+                let button = PRIMARY;
+                window.sent_while(|window| {
+                    window.take_without_a_frame(&Event::PointerDown { pos, button });
+                    goes_on(window, pos);
+                })
+            }
+
+            #[test]
+            fn a_length_typed_after_a_third_click_is_the_same_whatever_was_heard_before_it() {
+                let [quiet, heard] = [false, true].map(|is_heard| {
+                    after_a_third_click_near_the_end_of_the_width(is_heard, |window, pos| {
+                        let (pos, button) = (Point::new(pos.x + 1.0, pos.y), PRIMARY);
+                        window.take_without_a_frame(&Event::PointerMove { pos });
+                        window.take_without_a_frame(&Event::PointerUp { pos, button });
+                        window.draw();
+                        window.take_without_a_frame(&Event::Text("99".into()));
+                        window.take_without_a_frame(&key(Key::Enter));
+                    })
+                });
+                assert!(matches!(quiet[..], [Request::Resize { .. }]), "{quiet:?}");
+                assert_eq!(heard, quiet);
+            }
+
+            #[test]
+            fn a_drag_over_the_page_after_a_third_click_elsewhere_reaches_the_page_whole() {
+                let [quiet, heard] = [false, true].map(|is_heard| {
+                    after_a_third_click_near_the_end_of_the_width(is_heard, |window, pos| {
+                        let (from, to) = (window.at(150.0, 60.0), window.at(170.0, 70.0));
+                        let button = PRIMARY;
+                        window.take_without_a_frame(&Event::PointerUp { pos, button });
+                        window.take_without_a_frame(&Event::PointerDown { pos: from, button });
+                        window.take_without_a_frame(&Event::PointerMove { pos: to });
+                        window.take_without_a_frame(&Event::PointerUp { pos: to, button });
+                    })
+                });
+                assert!(quiet.len() >= 3, "{quiet:?}");
+                assert_eq!(heard, quiet);
+            }
+
             #[test]
             fn a_drag_from_a_third_click_on_the_page_is_the_same_whatever_was_heard_before_it() {
                 let [quiet, heard] = [false, true].map(|is_heard| {

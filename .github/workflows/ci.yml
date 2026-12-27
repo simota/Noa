@@ -88,21 +88,6 @@ jobs:
             cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-${{ matrix.part }}-
             cargo-v1-${{ runner.os }}-${{ runner.arch }}-1.92.0-
 
-      # The tests write many small files durably, and on macOS every sync_all
-      # is an F_FULLFSYNC, which waits for the runner's disk. Their temporary
-      # files go to an APFS volume in memory instead: the same calls on the same
-      # kind of file system. Without the volume the tests run as before.
-      - name: Keep temporary files in memory
-        shell: bash
-        run: |
-          set -uo pipefail
-          if device=$(hdiutil attach -nomount ram://4194304) &&
-            diskutil erasevolume APFS noa-tmp ${device}; then
-            echo "TMPDIR=/Volumes/noa-tmp/" >>"$GITHUB_ENV"
-          else
-            echo "::warning::no memory volume; temporary files stay on disk"
-          fi
-
       # The checks live in scripts/verify.sh; CI lists none of its own.
       - name: Verify
         env:

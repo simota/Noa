@@ -931,6 +931,7 @@ mod drawing {
                 notes: vec![Note {
                     text: "保存を押す".into(),
                     selector: None,
+                    wants_a_box: false,
                     rect: None,
                 }],
             }],
@@ -1046,6 +1047,7 @@ mod drawing {
         vec![Note {
             text: "追加".into(),
             selector: selector.map(str::to_owned),
+            wants_a_box: selector.is_some(),
             rect: None,
         }]
     }
@@ -1425,5 +1427,31 @@ mod drawing {
         assert_eq!(error["code"], "unavailable");
         let message = error["message"].as_str().unwrap();
         assert!(message.contains(movie.to_str().unwrap()), "{message}");
+    }
+
+    #[test]
+    fn a_huge_picture_file_is_refused_without_its_size_in_memory() {
+        let place = Place::new();
+        let path = place.repo.join("a.png");
+        std::fs::write(&path, frame::encode_png(&flat(20, 20)).unwrap()).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(2 << 30).unwrap();
+        let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
+        let (most, output) = memory_of(&place, line);
+        assert!(most < 300 << 20, "{most} bytes");
+        assert!(!output.status.success());
+    }
+
+    #[test]
+    fn a_picture_that_would_fill_the_memory_is_refused_by_its_header() {
+        let place = Place::new();
+        let mut header =
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x40\0\0\0\x40\0\x08\x06\0\0\0".to_vec();
+        header.extend(0xa9c8_1084_u32.to_be_bytes());
+        header.extend(b"\0\0\0\x05IDAT\x78\x9c\x03\0\0");
+        std::fs::write(place.repo.join("a.png"), &header).unwrap();
+        let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
+        let error = failed(line, place.run(line), 1);
+        assert_eq!(error["code"], "too_large", "{error}");
     }
 }

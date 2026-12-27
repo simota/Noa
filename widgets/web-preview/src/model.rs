@@ -58,7 +58,7 @@ impl Viewport {
     }
 
     pub fn is_filled_by(self, (width, height): (u16, u16)) -> bool {
-        self.width.abs_diff(width.into()) <= 1 && self.height.abs_diff(height.into()) <= 1
+        (self.width, self.height) == (width.into(), height.into())
     }
 
     pub fn parse(text: &str) -> Result<Viewport> {
@@ -383,6 +383,7 @@ pub struct Still {
 pub struct Note {
     pub text: String,
     pub selector: Option<String>,
+    pub wants_a_box: bool,
     pub rect: Option<CssRect>,
 }
 

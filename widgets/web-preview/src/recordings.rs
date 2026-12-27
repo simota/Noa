@@ -42,7 +42,8 @@ fn all(state: &Path) -> io::Result<Vec<PathBuf>> {
 
 fn was_never_finished(recording: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(recording)? {
-        if entry?.file_name() != UNFINISHED {
+        let entry = entry?;
+        if entry.file_name() != UNFINISHED || !entry.file_type()?.is_file() {
             return Ok(false);
         }
     }
@@ -124,5 +125,14 @@ mod tests {
         keep_the_newest(state.path()).unwrap();
         assert!(foreign.is_dir());
         assert!(recordings.join(format!("{:020}", 0)).is_dir());
+    }
+
+    #[test]
+    fn a_directory_named_like_an_unfinished_movie_is_kept() {
+        let state = scratch();
+        let nested = directory_of(state.path(), 1).join(UNFINISHED);
+        put(&nested, Some("notes.txt"));
+        remove_what_was_never_finished(state.path()).unwrap();
+        assert!(nested.join("notes.txt").is_file());
     }
 }

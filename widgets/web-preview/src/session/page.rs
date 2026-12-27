@@ -3112,6 +3112,7 @@ impl Page {
                 if from_page && self.cast.is_on() {
                     self.on_running_cast(state);
                     show_frame(state, params);
+                    self.look_at_the_boxes(state, Instant::now());
                 }
                 return None;
             }

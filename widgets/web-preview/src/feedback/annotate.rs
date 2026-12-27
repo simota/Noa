@@ -105,12 +105,13 @@ pub fn draw(image: &mut Rgba, css_width: f64, overlay: &Overlay<'_>) {
     }
 }
 
-pub fn draw_click(image: &mut Rgba, css_width: f64, (x, y): (f64, f64)) {
+pub fn draw_click(image: &mut Rgba, css_width: f64, (x, y): (f64, f64), rings_inside: usize) {
     let scale = f64::from(image.width) / css_width;
     let edge = (EDGE_CSS * scale)
         .round()
         .clamp(EDGE_PIXELS.0, EDGE_PIXELS.1);
     let (x, y, radius) = (x * scale, y * scale, CLICK_RADIUS_CSS * scale);
+    let radius = radius * (1.0 + rings_inside as f64 / 2.0);
     let reach = radius + 2.0 * edge;
     let within = |from: f64, most: u32| from.clamp(0.0, f64::from(most)) as u32;
     for row in within(y - reach, image.height)..within(y + reach + 1.0, image.height) {

@@ -77,6 +77,12 @@ pub fn decode_annotated_png(bytes: &[u8]) -> Result<Rgba> {
     decode_png(bytes, MAX_ANNOTATED_SIDE)
 }
 
+pub fn png_size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let header = decoder.read_header_info().map_err(unreadable)?;
+    Ok((header.width, header.height))
+}
+
 fn decode_png(bytes: &[u8], most: u32) -> Result<Rgba> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());

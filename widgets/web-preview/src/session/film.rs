@@ -1,3 +1,4 @@
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,7 +107,10 @@ impl Film {
         let recordings = recordings::directory(state);
         paths::private_dir(&recordings)?;
         let directory = recordings::directory_of(state, id);
-        paths::private_dir(&directory)?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|error| unwritable(&directory, error))?;
         Ok(Film {
             directory,
             progress: Progress::Awaiting {
@@ -147,8 +151,7 @@ impl Film {
             .map_or(0, |began| millis(now.duration_since(began)))
     }
 
-    pub(super) fn take_a_box_away(&mut self, gone: &Note, from: Instant) {
-        let from_ms = self.at_ms(from);
+    pub(super) fn take_a_box_away(&mut self, gone: &Note, from_ms: u32) {
         let scenes = &mut self.story.scenes;
         let first = scenes.partition_point(|scene| scene.at_ms < from_ms);
         if first > 0 && scenes.get(first).is_none_or(|next| next.at_ms > from_ms) {
@@ -250,20 +253,25 @@ impl Film {
         };
     }
 
-    pub(super) fn on_picture(&mut self, jpeg: &Arc<Vec<u8>>, shown: Shown, now: Instant) {
+    pub(super) fn on_picture(
+        &mut self,
+        jpeg: &Arc<Vec<u8>>,
+        shown: Shown,
+        now: Instant,
+    ) -> Option<u32> {
         self.tick(now);
         if !self.wants_pictures() {
-            return;
+            return None;
         }
         let Ok(size) = frame::jpeg_size(jpeg) else {
-            return;
+            return None;
         };
         let is_resized = self
             .shown
             .is_some_and(|before| !is_as_large(before.viewport, shown.viewport));
         let is_awaiting = matches!(self.progress, Progress::Awaiting { .. });
         if is_awaiting && !shown.viewport.is_filled_by(size) {
-            return;
+            return None;
         }
         let is_annotated = self.is_annotated_since_the_picture;
         self.progress = match std::mem::replace(&mut self.progress, Progress::NeverBegan) {
@@ -277,14 +285,16 @@ impl Film {
             }
             progress => progress,
         };
-        if let Progress::Running(reel) = &self.progress {
-            let at_ms = reel.held_at_ms;
-            self.began = Some(reel.began);
-            self.shown = Some(shown);
-            self.awaits_another_document = false;
-            self.tell_the_scene(at_ms);
-            self.is_annotated_since_the_picture = false;
-        }
+        let Progress::Running(reel) = &self.progress else {
+            return None;
+        };
+        let at_ms = reel.held_at_ms;
+        self.began = Some(reel.began);
+        self.shown = Some(shown);
+        self.awaits_another_document = false;
+        self.tell_the_scene(at_ms);
+        self.is_annotated_since_the_picture = false;
+        Some(at_ms)
     }
 
     fn first_picture(
@@ -555,6 +565,7 @@ mod tests {
         let note = Note {
             text: "a".into(),
             selector: Some("#a".into()),
+            wants_a_box: true,
             rect: Some(crate::model::CssRect {
                 x: 1.0,
                 y: 1.0,
@@ -654,5 +665,16 @@ mod tests {
             narration::drawn_at(&story, last.at_ms),
             narration::drawn_at(&story, moment)
         );
+    }
+
+    #[test]
+    fn a_picture_one_pixel_off_does_not_begin_a_recording() {
+        let files = scratch();
+        let now = Instant::now();
+        let mut film = begun(files.path(), now);
+        let mut shown = scrolled_by(0.0);
+        shown.viewport.width = 65;
+        film.on_picture(&picture(), shown, now);
+        assert!(film.finish(0, false, now).is_err());
     }
 }

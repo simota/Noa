@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +42,7 @@ const WAIT_AT_REST: Duration = Duration::from_millis(30);
 const IN_USE_AFTER_A_MESSAGE: Duration = Duration::from_secs(2);
 const TIME_FOR_AN_EXIT_REPORT: Duration = Duration::from_millis(500);
 const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
-const A_SLOW_LOOK: Duration = Duration::from_millis(50);
+const MOST_BOX_LOOKS: usize = 64;
 const A_BOX_RETURNS_AFTER: Duration = Duration::from_millis(100);
 const TIME_FOR_THE_LAST_LOOK: Duration = Duration::from_millis(500);
 const PNG: &str = "png";
@@ -330,8 +330,8 @@ pub(super) struct State {
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
     is_picture_outdated: bool,
-    pictures_not_seen: Option<Pictures>,
-    box_look: Option<BoxLook>,
+    picture_not_seen: Option<u32>,
+    box_looks: BTreeMap<u64, BoxLook>,
     cleared_unseen: Vec<PlacedNote>,
     last_frame: u64,
     pub(super) live: u64,
@@ -347,16 +347,10 @@ pub(super) struct State {
     published: Option<SessionView>,
 }
 
-#[derive(Clone, Copy)]
-struct Pictures {
-    first: Instant,
-    count: usize,
-}
-
 struct BoxLook {
-    number: u64,
     unanswered: usize,
-    pictures: Pictures,
+    from_ms: u32,
+    scroll: (f64, f64),
     until: Instant,
 }
 
@@ -387,8 +381,8 @@ impl State {
             watchers: Vec::new(),
             picture: None,
             is_picture_outdated: false,
-            pictures_not_seen: None,
-            box_look: None,
+            picture_not_seen: None,
+            box_looks: BTreeMap::new(),
             cleared_unseen: Vec::new(),
             last_frame: 0,
             live: now_ms,
@@ -485,13 +479,8 @@ impl State {
                 scroll: self.scroll,
                 viewport: self.viewport,
             };
-            let now = Instant::now();
-            film.on_picture(bytes, shown, now);
-            let one_more = |seen: Option<Pictures>| Pictures {
-                first: seen.map_or(now, |seen| seen.first),
-                count: seen.map_or(1, |seen| seen.count + 1),
-            };
-            self.pictures_not_seen = Some(one_more(self.pictures_not_seen));
+            let from_ms = film.on_picture(bytes, shown, Instant::now());
+            self.picture_not_seen = from_ms.or(self.picture_not_seen);
         }
     }
 
@@ -501,50 +490,38 @@ impl State {
         now: Instant,
         until: Instant,
     ) -> Vec<i64> {
-        if self.box_look.as_ref().is_some_and(|look| now < look.until) {
-            return Vec::new();
+        self.return_the_boxes(now);
+        let is_overdue = |look: &BoxLook| now >= look.until;
+        if self.box_looks.len() >= MOST_BOX_LOOKS || self.box_looks.values().any(is_overdue) {
+            self.take_the_unseen_boxes_away();
         }
-        let given_up = self.box_look.take().map(|look| look.pictures);
-        let Some(pictures) = self.pictures_not_seen.take().or(given_up) else {
-            self.return_the_boxes(now);
+        let Some(from_ms) = self.picture_not_seen.take() else {
             return Vec::new();
         };
-        let pictures = given_up.map_or(pictures, |earlier| Pictures {
-            first: earlier.first,
-            count: earlier.count + pictures.count,
-        });
         let placed = self.notes.iter().chain(&self.cleared_unseen);
         let nodes: Vec<i64> = placed.filter_map(|placed| placed.node).collect();
-        if self.film.is_none() || nodes.is_empty() {
-            self.cleared_unseen.clear();
-            return Vec::new();
+        if !nodes.is_empty() {
+            let look = BoxLook {
+                unanswered: nodes.len(),
+                from_ms,
+                scroll: self.scroll,
+                until,
+            };
+            self.box_looks.insert(number, look);
         }
-        self.box_look = Some(BoxLook {
-            number,
-            unanswered: nodes.len(),
-            pictures,
-            until,
-        });
         nodes
     }
 
     pub(super) fn see_the_box(&mut self, look: u64, node: i64, rect: Option<CssRect>) {
-        let Some(present) = self
-            .box_look
-            .as_mut()
-            .filter(|present| present.number == look)
-        else {
+        let Some(present) = self.box_looks.get_mut(&look) else {
             return;
         };
         present.unanswered -= 1;
-        let pictures = present.pictures;
+        let (from_ms, scroll) = (present.from_ms, present.scroll);
         if present.unanswered == 0 {
-            self.box_look = None;
+            self.box_looks.remove(&look);
         }
         let now = Instant::now();
-        let missed_some = pictures.count > 1 && now.duration_since(pictures.first) > A_SLOW_LOOK;
-        let scroll = self.scroll;
-        let film = &mut self.film;
         for placed in self.notes.iter_mut().chain(&mut self.cleared_unseen) {
             if placed.node != Some(node) {
                 continue;
@@ -553,28 +530,25 @@ impl State {
                 (Some(rect), Some(noted)) => is_near(rect, noted),
                 _ => false,
             };
-            let back_since = is_here.then_some(now);
+            let returns = is_here.then_some(now);
             placed.sight = match placed.sight {
-                Sight::Away {
-                    back_since: Some(earlier),
-                } if is_here => Sight::Away {
-                    back_since: Some(earlier),
+                Sight::Away { back_since } => Sight::Away {
+                    back_since: back_since.filter(|_| is_here).or(returns),
                 },
-                Sight::Away { .. } => Sight::Away { back_since },
-                Sight::Unseen if is_here && placed.is_scrolled_from(scroll) => {
-                    Sight::Away { back_since }
-                }
-                Sight::Unseen | Sight::Here if is_here && !missed_some => Sight::Here,
+                Sight::Unseen if is_here && placed.is_scrolled_from(scroll) => Sight::Away {
+                    back_since: returns,
+                },
+                Sight::Unseen | Sight::Here if is_here => Sight::Here,
                 Sight::Unseen | Sight::Here => {
-                    if let Some(film) = film {
-                        film.take_a_box_away(&placed.note, pictures.first);
+                    if let Some(film) = &mut self.film {
+                        film.take_a_box_away(&placed.note, from_ms);
                     }
-                    Sight::Away { back_since }
+                    Sight::Away { back_since: None }
                 }
             };
         }
         self.tell_the_film_where_the_boxes_are();
-        if self.box_look.is_none() && self.pictures_not_seen.is_none() {
+        if self.are_all_boxes_seen() {
             self.cleared_unseen.clear();
         }
     }
@@ -603,21 +577,24 @@ impl State {
     }
 
     fn are_all_boxes_seen(&self) -> bool {
-        self.box_look.is_none() && self.pictures_not_seen.is_none()
+        self.box_looks.is_empty() && self.picture_not_seen.is_none()
     }
 
     fn take_the_unseen_boxes_away(&mut self) {
-        let look = self.box_look.take().map(|look| look.pictures);
-        let Some(pictures) = look.or(self.pictures_not_seen) else {
+        let looks = std::mem::take(&mut self.box_looks);
+        let unseen = looks
+            .values()
+            .map(|look| look.from_ms)
+            .chain(self.picture_not_seen.take());
+        let Some(from_ms) = unseen.min() else {
             return;
         };
-        self.pictures_not_seen = None;
         for placed in self.notes.iter_mut().chain(&mut self.cleared_unseen) {
             if placed.node.is_none() {
                 continue;
             }
             if let Some(film) = &mut self.film {
-                film.take_a_box_away(&placed.note, pictures.first);
+                film.take_a_box_away(&placed.note, from_ms);
             }
             placed.sight = Sight::Away { back_since: None };
         }
@@ -648,6 +625,7 @@ impl State {
         self.notes.push(PlacedNote {
             note: Note {
                 text,
+                wants_a_box: selector.is_some(),
                 selector,
                 rect,
             },
@@ -1141,10 +1119,14 @@ impl Worker {
         let Some(live) = &mut self.live else {
             return reply(answer, Err(not_ready(&self.state.phase)));
         };
-        let begun = self
-            .state
-            .shots
-            .next_id()
+        let shots = &mut self.state.shots;
+        let mut unused_id = || loop {
+            let id = shots.next_id()?;
+            if std::fs::symlink_metadata(recordings::directory_of(&self.directory, id)).is_err() {
+                return Ok(id);
+            }
+        };
+        let begun = unused_id()
             .and_then(|id| Film::begin(&self.directory, id, answer.clone(), Instant::now()));
         match begun {
             Ok(film) => {
@@ -3830,6 +3812,7 @@ mod tests {
             [Note {
                 text: "保存".into(),
                 selector: None,
+                wants_a_box: true,
                 rect: None
             }]
         );
@@ -4215,8 +4198,19 @@ mod tests {
         thread::sleep(Duration::from_millis(80));
         answer_boxes_at(&stage, 20.0);
         picture_arrives(&stage, picture_of(320, 200));
-        thread::sleep(Duration::from_millis(40));
-        assert_eq!(boxed_scenes(&stage), [true, false]);
+        thread::sleep(Duration::from_millis(250));
+        let recording = recorded(&stage, 0);
+        let movie = crate::movie::Movie::open(&recording.path).unwrap();
+        let showed_it_back = movie.starts().last().unwrap();
+        let story = story_of(&recording);
+        let gone = story
+            .scenes
+            .iter()
+            .position(|scene| scene.notes.first().is_some_and(|note| note.rect.is_none()))
+            .unwrap();
+        let returned = &story.scenes[gone + 1];
+        assert!(returned.notes[0].rect.is_some());
+        assert!(returned.at_ms >= showed_it_back + 99, "{story:?}");
     }
 
     #[test]
@@ -4229,6 +4223,96 @@ mod tests {
             thread::sleep(Duration::from_millis(12));
         }
         assert!(boxed_scenes(&stage).contains(&false));
+    }
+
+    #[test]
+    fn what_happens_after_a_recording_ended_does_not_change_it() {
+        let stage = filmed_with_a_box();
+        stage.host.attach(Outbox::new());
+        picture_arrives(&stage, picture_of(320, 200));
+        let viewport = Viewport::custom(330, 200).unwrap();
+        stage.ask(Request::SetViewport { viewport }).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        answer_boxes_at(&stage, 90.0);
+        picture_arrives(&stage, picture_of(330, 200));
+        thread::sleep(Duration::from_millis(60));
+        let recording = recorded(&stage, 0);
+        assert!(recording.duration_ms < 500, "{recording:?}");
+        assert_eq!(boxes_at_the_end(&recording), 1);
+    }
+
+    #[test]
+    fn a_picture_that_replaces_another_loses_its_box_from_where_it_is_shown() {
+        let stage = filmed_with_a_box();
+        let picture = picture_of(320, 200);
+        picture_arrives(&stage, picture.clone());
+        thread::sleep(Duration::from_millis(100));
+        for y in [20.0, 90.0] {
+            answer_boxes_at(&stage, y);
+            stage.emit(PAGE, "Page.screencastFrame", picture.clone());
+            thread::sleep(Duration::from_millis(12));
+        }
+        let recording = recorded(&stage, 0);
+        let story = story_of(&recording);
+        let gone = story
+            .scenes
+            .iter()
+            .find(|scene| scene.notes.first().is_some_and(|note| note.rect.is_none()));
+        let movie = crate::movie::Movie::open(&recording.path).unwrap();
+        let last = movie.starts().last().unwrap();
+        assert_eq!(gone.unwrap().at_ms, last);
+    }
+
+    #[test]
+    fn each_picture_has_a_look_of_its_own_however_slowly_the_page_answers() {
+        for (places, is_boxed_throughout) in [([20.0; 3], true), ([20.0, 90.0, 20.0], false)] {
+            let stage = filmed_with_a_box();
+            let cdp = &stage.browser.cdp;
+            let looks = cdp.calls_of("DOM.getBoxModel").len();
+            cdp.hold("DOM.getBoxModel");
+            for _ in places {
+                stage.emit(PAGE, "Page.screencastFrame", picture_of(320, 200));
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(cdp.calls_of("DOM.getBoxModel").len(), looks + places.len());
+            let mut answers = places.into_iter();
+            cdp.answer_with("DOM.getBoxModel", move |_| {
+                let y = answers.next().unwrap_or(20.0);
+                let border = [10.0, y, 110.0, y, 110.0, y + 40.0, 10.0, y + 40.0];
+                Ok(json!({"model": {"border": border}}))
+            });
+            cdp.release("DOM.getBoxModel");
+            stage.settle();
+            let boxed = boxed_scenes(&stage);
+            assert_eq!(!boxed.contains(&false), is_boxed_throughout, "{boxed:?}");
+        }
+    }
+
+    #[test]
+    fn a_recording_uses_no_directory_that_is_there_already() {
+        let stage = Stage::opened();
+        let last: u64 = std::fs::read_to_string(stage.files.path().join(LAST_ID))
+            .map_or(0, |last| last.trim().parse().unwrap());
+        film(&stage);
+        let first = recorded(&stage, 0).path;
+        let used: u64 = first
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str()?.parse().ok())
+            .unwrap();
+        assert!(used > last);
+        let taken = recordings::directory_of(stage.files.path(), used + 1);
+        paths::private_dir(&taken).unwrap();
+        std::fs::write(taken.join("notes.txt"), b"kept").unwrap();
+        let _started = stage.host.submit(Request::RecordStart, Origin::Cli);
+        stage.settle();
+        stage
+            .ask_from_shell(Request::RecordStop {
+                stills: 0,
+                annotated: false,
+            })
+            .unwrap_err();
+        assert!(taken.join("notes.txt").is_file());
     }
 
     #[test]

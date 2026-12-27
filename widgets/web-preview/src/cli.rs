@@ -1161,7 +1161,7 @@ fn annotated_picture(
     let image = narration::picture(image, css_width, Viewport::SCALE as f32, &boxed)?;
     let path = annotated_beside(shot);
     paths::write_private(&path, &frame::encode_png(&image)?)?;
-    let lacks_its_box = |note: &Note| note.selector.is_some() && note.rect.is_none();
+    let lacks_its_box = |note: &Note| note.wants_a_box && note.rect.is_none();
     Ok(Annotated {
         path,
         without_a_box: (1..)

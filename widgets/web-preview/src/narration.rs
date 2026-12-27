@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -7,13 +8,16 @@ use std::thread;
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate::{self, Overlay};
 use crate::frame::{self, Rgba};
-use crate::model::{Annotation, CssRect, ImageFormat, Mark, Note, Scene, Story, Viewport};
+use crate::model::{Annotation, Click, CssRect, ImageFormat, Mark, Note, Scene, Story, Viewport};
 use crate::movie::Movie;
 use crate::{caption, jpeg};
 
 const CLICK_IS_SHOWN_FOR_MS: u32 = 700;
 const GAP: u32 = 16;
 const MEMORY_FOR_FRAMES: usize = 512 * 1024 * 1024;
+const MOST_BYTES_OF_A_PICTURE: u64 = 128 * 1024 * 1024;
+const MOST_PIXELS_OF_A_PICTURE: u64 = 8_192 * 8_192;
+const BYTES_WITH_THE_HEADER: u64 = 1024 * 1024;
 const PICTURES_OF_A_FRAME: usize = 3;
 const LEAST_LABEL_WIDTH: f32 = 80.0;
 
@@ -83,15 +87,20 @@ pub fn drawn_at(story: &Story, at_ms: u32) -> (Option<usize>, Vec<usize>) {
     (scene_at(story, at_ms), clicks_at(story, at_ms))
 }
 
+struct Strip {
+    png: Vec<u8>,
+    height: u32,
+}
+
 pub struct Narration<'a> {
     story: &'a Story,
-    strips: Vec<Option<Arc<Rgba>>>,
+    strips: Vec<Option<Arc<Strip>>>,
     strip_height: u32,
 }
 
 impl<'a> Narration<'a> {
     pub fn new(story: &'a Story, width: u32) -> Result<Narration<'a>> {
-        let mut drawn: HashMap<Vec<String>, Arc<Rgba>> = HashMap::new();
+        let mut drawn: HashMap<Vec<String>, Arc<Strip>> = HashMap::new();
         let mut strip_of = |scene: &Scene| {
             let texts = lines(&scene.notes);
             if texts.is_empty() {
@@ -100,7 +109,11 @@ impl<'a> Narration<'a> {
             if let Some(strip) = drawn.get(&texts) {
                 return Ok(Some(strip.clone()));
             }
-            let strip = Arc::new(caption::strip(&texts, width, 1.0)?);
+            let image = caption::strip(&texts, width, 1.0)?;
+            let strip = Arc::new(Strip {
+                height: image.height,
+                png: frame::encode_png(&image)?,
+            });
             drawn.insert(texts, strip.clone());
             Ok(Some(strip))
         };
@@ -126,11 +139,23 @@ impl<'a> Narration<'a> {
         if let Some(scene) = number.map(|number| &self.story.scenes[number]) {
             draw_boxes(&mut image, scene.css_width, &scene.notes);
         }
-        for click in clicks.into_iter().map(|number| self.story.clicks[number]) {
-            annotate::draw_click(&mut image, click.css_width, (click.x, click.y));
+        let clicks: Vec<Click> = clicks
+            .into_iter()
+            .map(|number| self.story.clicks[number])
+            .collect();
+        for (number, click) in clicks.iter().enumerate() {
+            let is_at_the_same_place = |earlier: &&Click| {
+                (earlier.x - click.x).hypot(earlier.y - click.y) < annotate::CLICK_RADIUS_CSS
+            };
+            let rings_inside = clicks[..number].iter().filter(is_at_the_same_place).count();
+            let place = (click.x, click.y);
+            annotate::draw_click(&mut image, click.css_width, place, rings_inside);
         }
         let strip = number.and_then(|number| self.strips[number].as_deref());
-        put_below(&mut image, strip, self.strip_height);
+        let strip = strip
+            .map(|strip| frame::decode(ImageFormat::Png, &strip.png))
+            .transpose()?;
+        put_below(&mut image, strip.as_ref(), self.strip_height);
         Ok(image)
     }
 
@@ -245,21 +270,31 @@ impl Sides {
     }
 
     fn beside(&self, pictures: [&Rgba; 2]) -> Rgba {
+        let mut both = self.labelled();
+        for (side, picture) in pictures.into_iter().enumerate() {
+            self.put_picture(&mut both, side, picture);
+        }
+        both
+    }
+
+    fn left_of(&self, side: usize) -> u32 {
+        [0, self.labels[0].width + GAP][side]
+    }
+
+    fn put_picture(&self, both: &mut Rgba, side: usize, picture: &Rgba) {
+        let below_the_labels = both.height - self.height;
+        put(both, picture, (self.left_of(side), below_the_labels));
+    }
+
+    fn labelled(&self) -> Rgba {
         let (width, height) = self.size();
-        let below_the_labels = height - self.height;
         let mut both = Rgba {
             width,
             height,
             pixels: caption::BACKGROUND.repeat(width as usize * height as usize),
         };
-        for ((label, picture), left) in self
-            .labels
-            .iter()
-            .zip(pictures)
-            .zip([0, self.labels[0].width + GAP])
-        {
-            put(&mut both, label, (left, 0));
-            put(&mut both, picture, (left, below_the_labels));
+        for (side, label) in self.labels.iter().enumerate() {
+            put(&mut both, label, (self.left_of(side), 0));
         }
         both
     }
@@ -273,25 +308,73 @@ fn put(onto: &mut Rgba, picture: &Rgba, (left, top): (u32, u32)) {
     }
 }
 
-pub fn compare_pictures(paths: [&Path; 2]) -> Result<Rgba> {
-    let is_a_still = |path: &Path| path.extension().is_some_and(|kind| kind == "jpg");
-    let read = |path: &Path| {
-        let bytes = std::fs::read(path).map_err(|error| unreadable(path, error))?;
-        if is_a_still(path) {
-            frame::decode(ImageFormat::Jpeg, &bytes)
-        } else {
-            frame::decode_annotated_png(&bytes)
+struct PictureFile<'a> {
+    path: &'a Path,
+    is_a_still: bool,
+    size: (u32, u32),
+}
+
+impl PictureFile<'_> {
+    fn open(path: &Path) -> Result<PictureFile<'_>> {
+        let failed = |error: io::Error| unreadable(path, error);
+        let too_large = |what: String| {
+            let message = format!("画像が大きすぎます: {}: {what}", path.display());
+            Error::new(ErrorCode::TooLarge, message)
+        };
+        let file = File::open(path).map_err(failed)?;
+        let length = file.metadata().map_err(failed)?.len();
+        if length > MOST_BYTES_OF_A_PICTURE {
+            return Err(too_large(format!("{length} バイト")));
         }
-    };
-    let pictures = [read(paths[0])?, read(paths[1])?];
-    let sizes = [0, 1].map(|side: usize| (pictures[side].width, pictures[side].height));
-    let dots = if paths.into_iter().all(is_a_still) {
+        let mut head = Vec::new();
+        file.take(BYTES_WITH_THE_HEADER)
+            .read_to_end(&mut head)
+            .map_err(failed)?;
+        let is_a_still = path.extension().is_some_and(|kind| kind == "jpg");
+        let size = if is_a_still {
+            let (width, height) = frame::jpeg_size(&head)?;
+            (width.into(), height.into())
+        } else {
+            frame::png_size(&head)?
+        };
+        if u64::from(size.0) * u64::from(size.1) > MOST_PIXELS_OF_A_PICTURE {
+            return Err(too_large(format!("{}x{}", size.0, size.1)));
+        }
+        Ok(PictureFile {
+            path,
+            is_a_still,
+            size,
+        })
+    }
+
+    fn read(&self) -> Result<Rgba> {
+        let bytes = std::fs::read(self.path).map_err(|error| unreadable(self.path, error))?;
+        let picture = if self.is_a_still {
+            frame::decode(ImageFormat::Jpeg, &bytes)?
+        } else {
+            frame::decode_annotated_png(&bytes)?
+        };
+        if (picture.width, picture.height) == self.size {
+            Ok(picture)
+        } else {
+            Err(unreadable(self.path, "読み取り中に画像が替わりました"))
+        }
+    }
+}
+
+pub fn compare_pictures(paths: [&Path; 2]) -> Result<Rgba> {
+    let files = [PictureFile::open(paths[0])?, PictureFile::open(paths[1])?];
+    let dots = if files.iter().all(|file| file.is_a_still) {
         1.0
     } else {
         Viewport::SCALE as f32
     };
-    let sides = Sides::of(sizes, dots)?;
-    Ok(sides.beside([&pictures[0], &pictures[1]]))
+    let sides = Sides::of([files[0].size, files[1].size], dots)?;
+    let mut both = sides.labelled();
+    for (side, file) in files.iter().enumerate() {
+        sides.put_picture(&mut both, side, &file.read()?);
+    }
+    Ok(both)
 }
 
 pub fn compare_movies(paths: [&Path; 2], to: &Path) -> Result<(u32, u32, u32)> {
@@ -317,7 +400,6 @@ pub fn compare_movies(paths: [&Path; 2], to: &Path) -> Result<(u32, u32, u32)> {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
-    use crate::model::Click;
     use crate::testkit::scratch;
 
     const SIZE: (u16, u16) = (200, 120);
@@ -346,6 +428,7 @@ mod tests {
         let note = Note {
             text: "保存を押す".into(),
             selector: Some("#save".into()),
+            wants_a_box: true,
             rect: Some(CssRect {
                 x: 50.0,
                 y: 60.0,
@@ -462,6 +545,7 @@ mod tests {
         let note = |rect| Note {
             text: "保存を押す".into(),
             selector: Some("#save".into()),
+            wants_a_box: true,
             rect,
         };
         let boxed = CssRect {
@@ -482,7 +566,7 @@ mod tests {
         };
         let narration = Narration::new(&story, 200).unwrap();
         let strips = narration.strips.iter().flatten();
-        let places: BTreeSet<_> = strips.map(|strip| strip.pixels.as_ptr()).collect();
+        let places: BTreeSet<_> = strips.map(|strip| strip.png.as_ptr()).collect();
         assert_eq!(places.len(), 1);
     }
 
@@ -491,5 +575,51 @@ mod tests {
         assert_eq!(frames_at_once((400, 900), 10), 10);
         assert_eq!(frames_at_once((7_696, 2_220), 10), 2);
         assert_eq!(frames_at_once((7_696, 8_192), 10), 1);
+    }
+
+    fn bytes_of_the_strips(narration: &Narration<'_>) -> usize {
+        let strips = narration.strips.iter().flatten();
+        strips.map(|strip| strip.png.len()).sum()
+    }
+
+    #[test]
+    fn many_different_notes_take_little_memory() {
+        let story = Story {
+            scenes: (0..60)
+                .map(|number| Scene {
+                    at_ms: number,
+                    css_width: 3_840.0,
+                    notes: vec![Note {
+                        text: format!("説明 {number}"),
+                        selector: None,
+                        wants_a_box: false,
+                        rect: None,
+                    }],
+                })
+                .collect(),
+            clicks: Vec::new(),
+        };
+        let narration = Narration::new(&story, 3_840).unwrap();
+        let held = bytes_of_the_strips(&narration);
+        assert!(held < 4 << 20, "{held} bytes");
+    }
+
+    #[test]
+    fn a_second_click_on_the_same_place_can_be_told_from_one() {
+        let click = Click {
+            at_ms: 0,
+            css_width: 200.0,
+            x: 100.0,
+            y: 60.0,
+        };
+        let drawn = |clicks: Vec<Click>| {
+            let story = Story {
+                scenes: Vec::new(),
+                clicks,
+            };
+            let narration = Narration::new(&story, 200).unwrap();
+            narration.at(10, &white()).unwrap()
+        };
+        assert_ne!(drawn(vec![click]), drawn(vec![click, click]));
     }
 }

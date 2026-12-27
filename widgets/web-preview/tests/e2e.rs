@@ -2168,6 +2168,9 @@ fn annotated_screenshot(world: &World) {
     let on_the_edge = (2.0 * 100.0, 2.0 * 99.0);
     let changed = |picture: &Rgba| colour_at(picture, on_the_edge.0, on_the_edge.1);
     assert_ne!(changed(&plain), changed(&annotated));
+    session.open(&world.site.url("/tall"));
+    let elsewhere = session.ask(&["screenshot", "--annotated"]);
+    assert_eq!(elsewhere["result"]["notes_without_box"], json!([1]));
     session.ask(&["note", "clear"]);
     let refused = session.run(&["screenshot", "--annotated"]);
     assert_eq!(error_code(&refused), "not_found");

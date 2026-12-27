@@ -201,9 +201,16 @@ impl Movie {
     }
 
     fn of_index(file: File, end: u64, index: &[u8]) -> Option<Movie> {
-        let samples = [b"moov", b"trak", b"mdia", b"minf", b"stbl"]
-            .iter()
-            .try_fold(index, |atoms, kind| inside(atoms, kind))?;
+        let within = |atoms, path: &[&[u8; 4]]| {
+            path.iter()
+                .try_fold(atoms, |atoms, kind| inside(atoms, kind))
+        };
+        let media = within(index, &[b"moov", b"trak", b"mdia"])?;
+        let samples = within(media, &[b"minf", b"stbl"])?;
+        let ticks = inside(media, b"mdhd")?.get(12..16)?;
+        if ticks != TICKS_PER_SECOND.to_be_bytes() {
+            return None;
+        }
         let rows = |kind, before: usize, length: usize| {
             let table = inside(samples, kind)?;
             let count = u32::from_be_bytes(*table.get(before - 4..)?.first_chunk()?);
@@ -211,6 +218,9 @@ impl Movie {
             (rows.len() == length.checked_mul(count as usize)?).then_some(rows)
         };
         let picture = inside(samples, b"stsd")?.get(8..)?;
+        if picture.get(4..8)? != b"jpeg" {
+            return None;
+        }
         let side = |at| Some(u16::from_be_bytes(*picture.get(at..)?.first_chunk()?));
         let offsets =
             pairs(rows(b"co64", 8, 8)?).map(|(high, low)| u64::from(high) << 32 | u64::from(low));
@@ -563,6 +573,22 @@ mod tests {
             bytes[second_length..second_length + 4].copy_from_slice(&length.to_be_bytes());
             std::fs::write(&path, bytes).unwrap();
             assert!(Movie::open(&path).is_err(), "{length}");
+        }
+    }
+
+    #[test]
+    fn a_movie_of_another_codec_or_time_scale_does_not_open() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let whole = finished(&path, 200);
+        for (at, value) in [
+            (at(&whole, b"jpeg"), *b"mp4v"),
+            (at(&whole, b"mdhd") + 16, 600u32.to_be_bytes()),
+        ] {
+            let mut bytes = whole.clone();
+            bytes[at..at + 4].copy_from_slice(&value);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Movie::open(&path).is_err(), "{value:?}");
         }
     }
 }

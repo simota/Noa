@@ -124,6 +124,7 @@ struct Page {
     inbox: Arc<Inbox>,
     popups_to_close: Vec<String>,
     was_expected: bool,
+    still_to_run: Option<String>,
     opens: Option<String>,
 }
 
@@ -153,6 +154,7 @@ impl Routes {
             inbox,
             popups_to_close: Vec::new(),
             was_expected: false,
+            still_to_run: None,
             opens: None,
         };
         self.pages.insert(target.to_owned(), page);
@@ -235,6 +237,7 @@ enum Destination {
     Page(Arc<Inbox>),
     EveryPage(Vec<Arc<Inbox>>),
     Popup { opener: u64, target: String },
+    Orphan { target: String },
     LeftByItsPage { tab: u64, inbox: Arc<Inbox> },
     Nowhere,
 }
@@ -338,8 +341,14 @@ impl Running {
                 }
             }
             Destination::Popup { opener, target } => self.offer(opener, &target, event, keeper),
+            Destination::Orphan { target } => self.close_an_orphan(target),
             Destination::Nowhere => {}
         }
+    }
+
+    fn close_an_orphan(self: &Arc<Self>, target: String) {
+        let running = self.clone();
+        thread::spawn(move || running.close_page(&target, None));
     }
 
     fn offer(
@@ -394,8 +403,8 @@ impl Running {
             drop(routes);
             let _ = self.stop();
         } else {
-            let (running, target) = (self.clone(), target.to_owned());
-            thread::spawn(move || running.close_page(&target));
+            drop(routes);
+            self.close_an_orphan(target.to_owned());
         }
     }
 
@@ -491,6 +500,10 @@ impl Running {
                     self.changed.notify_all();
                     return Destination::Nowhere;
                 }
+                None if !info["openerId"].is_null() => {
+                    let target = target.to_owned();
+                    return Destination::Orphan { target };
+                }
                 _ => {}
             }
         }
@@ -569,7 +582,7 @@ impl Running {
             self.stop()?;
         } else {
             for target in unwanted {
-                self.close_page(&target)?;
+                self.close_page(&target, None)?;
             }
         }
         arrived.map(|(target, session)| Seat {
@@ -591,37 +604,47 @@ impl Running {
     }
 
     fn leave(self: &Arc<Self>, target: &str) -> Result<()> {
-        let (popups, is_closing) = {
+        let (still_to_run, popups, is_closing) = {
             let mut routes = lock(&self.routes);
+            let page = routes.pages.get_mut(target);
+            let still_to_run = page.and_then(|page| page.still_to_run.take());
             let popups = routes.unseat(target);
-            (popups, routes.is_closing)
+            (still_to_run, popups, routes.is_closing)
         };
         if is_closing || self.session_is_over.load(Ordering::Acquire) {
             return self.stop();
         }
-        let pages = popups.iter().map(String::as_str).chain([target]);
-        pages.fold(Ok(()), |closed, page| closed.and(self.close_page(page)))
+        let popups = popups.iter().map(|popup| (popup.as_str(), None));
+        let mut pages = popups.chain([(target, still_to_run)]);
+        pages.try_for_each(|(page, still_to_run)| self.close_page(page, still_to_run))
     }
 
-    fn close_a_kept_page(&self, target: &str) {
+    fn close_once_it_runs(&self, target: &str, still_to_run: &mut Option<String>) -> Result<()> {
+        if let Some(session) = still_to_run {
+            let goes_on = "Runtime.runIfWaitingForDebugger";
+            lock(&self.cdp).send(Some(session), goes_on, json!({}))?;
+            *still_to_run = None;
+        }
+        let close = json!({"targetId": target});
+        self.call_within(TIME_TO_ANSWER, "Target.closeTarget", close)
+            .map(drop)
+    }
+
+    fn close_a_kept_page(&self, target: &str, mut still_to_run: Option<String>) {
         while !lock(&self.routes).is_closed && self.has(target) != Ok(false) {
             thread::sleep(CLOSE_A_KEPT_PAGE_AFTER);
-            let close = json!({"targetId": target});
-            let closed = self.call_within(TIME_TO_ANSWER, "Target.closeTarget", close);
-            if closed.is_ok() {
+            if self.close_once_it_runs(target, &mut still_to_run).is_ok() {
                 return;
             }
         }
     }
 
-    fn close_page(self: &Arc<Self>, target: &str) -> Result<()> {
+    fn close_page(self: &Arc<Self>, target: &str, mut still_to_run: Option<String>) -> Result<()> {
         let until = Instant::now() + TIME_TO_CLOSE;
         let heard = || lock(&self.cdp).heard();
         let heard_before = heard();
         loop {
-            let close = json!({"targetId": target});
-            let closed = self.call_within(TIME_TO_ANSWER, "Target.closeTarget", close);
-            let Err(error) = closed else {
+            let Err(error) = self.close_once_it_runs(target, &mut still_to_run) else {
                 return Ok(());
             };
             if lock(&self.routes).is_closed {
@@ -635,7 +658,7 @@ impl Running {
                     return self.stop();
                 }
                 let (running, target) = (self.clone(), target.to_owned());
-                thread::spawn(move || running.close_a_kept_page(&target));
+                thread::spawn(move || running.close_a_kept_page(&target, still_to_run));
                 return Err(error);
             }
             thread::sleep(CLOSE_AGAIN_AFTER);
@@ -854,6 +877,12 @@ impl TabCdp {
         {
             self.start_the_prepared_page();
             thread::sleep(CLOSE_AGAIN_AFTER / 10);
+        }
+        if self.is_a_popup
+            && matches!(self.start, Start::Due(_))
+            && let Some(page) = lock(&self.running.routes).pages.get_mut(&self.target)
+        {
+            page.still_to_run = Some(self.session.clone());
         }
     }
 
@@ -1562,5 +1591,55 @@ mod tests {
         let runs = place(&|call| call.method == RUN && call.session.as_deref() == Some("of popup"));
         let closes = place(&|call| call.method == CLOSE).unwrap();
         assert!(runs.is_some_and(|runs| runs < closes), "{calls:?}");
+    }
+
+    #[test]
+    fn a_popup_whose_opener_has_left_is_told_to_no_other_tab() {
+        let bench = Bench::new();
+        let [mut opener, mut other] = [1, 2].map(|tab| bench.tab(tab));
+        opener.process.stop().unwrap();
+        let cdp = &bench.crowded.cdp;
+        let popup = attached("popup", Some("page 1"));
+        cdp.emit(None, "Target.attachedToTarget", popup);
+        cdp.emit(Some("of popup"), "Log.entryAdded", json!({}));
+        cdp.emit(Some("of page 2"), "Page.loadEventFired", json!({}));
+        let mut heard = Vec::new();
+        while heard
+            .last()
+            .is_none_or(|last| last != "Page.loadEventFired")
+        {
+            if let Some(CdpSignal::Event(event)) = other.cdp.next(SOON) {
+                heard.push(event.method);
+            }
+        }
+        assert!(!heard.iter().any(|method| method.contains("attached")));
+        assert!(!heard.iter().any(|method| method.contains("Log")));
+        bench.closed("popup");
+    }
+
+    #[test]
+    fn a_popup_that_could_not_run_for_long_runs_before_it_is_closed_all_the_same() {
+        let bench = Bench::new();
+        let _opener = bench.tab(1);
+        let mut popup = bench.popup();
+        let there = json!({"targetInfos": [{"targetId": "popup"}]});
+        bench.crowded.cdp.answer("Target.getTargets", Ok(there));
+        lock(&bench.crowded.turned_away).extend(vec![RUN; 100_000]);
+        let calls = vec![("Page.enable", json!({}))];
+        assert_eq!(popup.cdp.call_all(Some("of popup"), calls, SOON), Ok(()));
+        assert!(popup.cdp.send(None, "Browser.close", json!({})).is_err());
+        drop(popup.cdp);
+        let turned_away = bench.crowded.turned_away.clone();
+        let has_room_again = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            lock(&turned_away).clear();
+        });
+        popup.process.stop().unwrap();
+        has_room_again.join().unwrap();
+        let calls = bench.crowded.cdp.calls();
+        let place = |wanted: &dyn Fn(&crate::testkit::Call) -> bool| calls.iter().position(wanted);
+        let runs = place(&|call| call.method == RUN && call.session.as_deref() == Some("of popup"));
+        let closes = place(&|call| call.method == CLOSE).unwrap();
+        assert!(runs.is_some_and(|runs| runs < closes));
     }
 }

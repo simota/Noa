@@ -532,7 +532,7 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
         "/writes" | "/writes-marked" => named(
             "Writes",
             "<button id=open onclick=\"const marked = location.pathname != '/writes';\
-             const w = window.open(marked ? 'about:blank#pay' : '');\
+             const w = window.open(marked ? 'about:blank#pay' : ''); w.document.title = 'Written';\
              w.document.body.innerHTML = '<button id=ok style=&quot;width: 390px; height: 800px;\
              background: rgb(20, 90, 200)&quot;>ok</button>';\
              w.document.querySelector('button').onclick = () => { window.heard = 'ok' }\">open</button>",
@@ -2719,7 +2719,8 @@ fn shows_the_popup_that_is_written_by(world: &World, page: &str) {
     let mut window = Window::open(session);
     let (opener, _) = opened_by_a_click(session, "#open");
     window.until("the written popup", |window| {
-        (window.view().url == "about:blank").then_some(())
+        let view = window.view();
+        (view.url == "about:blank" && view.title == "Written").then_some(())
     });
     window.live_picture("the written page", |_, picture| {
         shows_at(picture, (20.0, 400.0), BLUE)

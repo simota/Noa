@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::board::Board;
 use super::devtools::now_ms;
 use super::host::{Host, Shots, TabPlace, checked_viewport, ended_error, replaced_meanwhile};
-use super::page::{Limits, held_for_annotating, is_answered_while_frozen, reply};
+use super::page::{Limits, held_for_annotating, held_with_a_relative, needs_a_running_page, reply};
 use super::{Answer, Config, Origin, Session};
 use crate::browser::Launcher;
 use crate::browser::shared::{Popup, Seat, SharedBrowser, TabKeeper};
@@ -44,21 +44,6 @@ fn too_many_tabs() -> Error {
     Error::new(
         ErrorCode::TooLarge,
         format!("タブは {MAX_TABS} 個までです。不要なタブを閉じてください"),
-    )
-}
-
-fn needs_a_running_page(request: &Request) -> bool {
-    let is_answered = matches!(
-        request.inside(),
-        Request::Evaluate { .. } | Request::Screenshot { .. }
-    );
-    !is_answered && !is_answered_while_frozen(request)
-}
-
-fn held_with_a_relative() -> Error {
-    Error::new(
-        ErrorCode::Conflict,
-        "このタブとつながっているページが注釈のために固定されていて、このページも止まっています。注釈モードを終えてからもう一度実行してください",
     )
 }
 
@@ -436,6 +421,10 @@ mod tests {
         }
 
         fn set(lease: Duration, chosen: Option<PathBuf>) -> Self {
+            Self::limited(lease, chosen, Limits::OF_A_SESSION)
+        }
+
+        fn limited(lease: Duration, chosen: Option<PathBuf>, limits: Limits) -> Self {
             let (launcher, files) = (FakeLauncher::new(), scratch());
             let browser = a_browser(&launcher);
             let config = Config {
@@ -446,7 +435,7 @@ mod tests {
                 lease,
             };
             let handed = Box::new(launcher.clone());
-            let tabs = Tabs::start_within(config, handed, Limits::OF_A_SESSION, now_ms());
+            let tabs = Tabs::start_within(config, handed, limits, now_ms());
             Self {
                 tabs: tabs.unwrap(),
                 launcher,
@@ -678,6 +667,7 @@ mod tests {
         let restarted = stage.ask(Request::Restart { browser }, Origin::Widget(1));
         assert!(restarted.is_ok(), "{restarted:?}");
         stage.until_ready(1);
+        std::thread::sleep(Duration::from_millis(300));
         stage.until_ready(second);
         assert_eq!(stage.launcher.asked().len(), 2);
     }
@@ -1437,5 +1427,129 @@ mod tests {
             stage.until_ready(popup);
             assert_eq!(stage.view(popup).url, "about:blank", "{url}");
         }
+    }
+
+    #[test]
+    fn every_tab_comes_back_when_a_page_that_cannot_be_left_starts_the_browser_anew() {
+        let limits = Limits {
+            commit: Duration::from_millis(400),
+            ..Limits::OF_A_SESSION
+        };
+        let stage = Stage::limited(SOON * 3, None, limits);
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        for method in [
+            "Page.navigate",
+            "Runtime.getHeapUsage",
+            "Target.closeTarget",
+            "Target.getTargets",
+            "Target.createTarget",
+        ] {
+            stage.browser.cdp.hold(method);
+        }
+        a_browser(&stage.launcher);
+        let (url, viewport) = ("http://localhost:3000/".into(), None);
+        let open = Request::Open { url, viewport }.in_tab(1);
+        drop(stage.tabs.submit(open, Origin::Cli));
+        stage.until("the end of the browser", || {
+            stage.browser.process.stops() == 1
+        });
+        stage.until_ready(1);
+        std::thread::sleep(Duration::from_millis(300));
+        stage.until_ready(second);
+        assert_eq!(stage.launcher.asked().len(), 2);
+    }
+
+    #[test]
+    fn what_was_asked_before_a_relative_was_frozen_does_not_act_on_the_page_that_stands_still() {
+        use crate::model::Target;
+
+        let click = || Request::Click {
+            target: Target::Point { x: 1.0, y: 2.0 },
+            button: crate::wire::Button::Left,
+            count: 1,
+        };
+        let typing = || Request::Type {
+            text: "a".into(),
+            target: None,
+            submit: false,
+        };
+        for (first, held) in [
+            (None, "Page.getLayoutMetrics"),
+            (Some(typing()), "Input.insertText"),
+        ] {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let cdp = &stage.browser.cdp;
+            let shown = json!({"clientWidth": 1280, "clientHeight": 800, "pageX": 0, "pageY": 0});
+            let metrics = json!({"cssLayoutViewport": shown, "cssVisualViewport": shown});
+            cdp.answer("Page.getLayoutMetrics", Ok(metrics));
+            announce(cdp, page("popup", Some("first")));
+            stage.until("the tab of the popup", || stage.ids().len() == 2);
+            let popup = stage.ids()[1];
+            stage.until_ready(popup);
+            cdp.hold(held);
+            let _first = first.map(|first| stage.tabs.submit(first.in_tab(popup), Origin::Cli));
+            let clicked = stage.tabs.submit(click().in_tab(popup), Origin::Cli);
+            cdp.wait_for_calls(held, 1, SOON);
+            stage.view(popup);
+            stage.tabs.board.ask_for_a_freeze(1);
+            cdp.release(held);
+            let answer = clicked.recv_timeout(SOON).unwrap();
+            assert_eq!(cdp.calls_of("Input.dispatchMouseEvent"), [], "{held}");
+            assert_eq!(answer.unwrap_err().code, ErrorCode::Conflict, "{held}");
+        }
+    }
+
+    #[test]
+    fn a_blank_popup_has_the_title_that_its_opener_gave_it() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let cdp = &stage.browser.cdp;
+        cdp.emit(
+            Some("of first"),
+            "Page.windowOpen",
+            json!({"url": "about:blank"}),
+        );
+        announce(cdp, page("popup", Some("first")));
+        stage.until("the tab of the popup", || stage.ids().len() == 2);
+        let popup = stage.ids()[1];
+        stage.until_ready(popup);
+        let history = json!({"currentIndex": 0, "entries":
+            [{"id": 1, "url": "about:blank", "title": "Pay"}]});
+        cdp.answer("Page.getNavigationHistory", Ok(history));
+        stage.until("the title", || stage.view(popup).title == "Pay");
+    }
+
+    #[test]
+    fn every_tab_comes_back_when_a_page_without_a_picture_starts_the_browser_anew() {
+        let limits = Limits {
+            picture: Duration::from_millis(200),
+            ..Limits::OF_A_SESSION
+        };
+        let stage = Stage::limited(SOON * 3, None, limits);
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        for method in [
+            "Page.startScreencast",
+            "Target.closeTarget",
+            "Target.getTargets",
+            "Target.createTarget",
+        ] {
+            stage.browser.cdp.hold(method);
+        }
+        stage.tabs.attach(Outbox::new());
+        std::thread::sleep(Duration::from_millis(600));
+        a_browser(&stage.launcher);
+        let (url, viewport) = ("http://localhost:3000/".into(), None);
+        let open = Request::Open { url, viewport }.in_tab(1);
+        drop(stage.tabs.submit(open, Origin::Cli));
+        stage.until("the end of the browser", || {
+            stage.browser.process.stops() == 1
+        });
+        stage.until_ready(1);
+        std::thread::sleep(Duration::from_millis(300));
+        stage.until_ready(second);
+        assert_eq!(stage.launcher.asked().len(), 2);
     }
 }

@@ -135,6 +135,7 @@ enum Waiting {
         was_outdated_once: bool,
     },
     Freeze,
+    FreezeGivenUp,
     Element {
         is_of_a_selector: bool,
     },
@@ -190,7 +191,7 @@ impl Pending {
         self.composed_feedback.max(listed).max(announced)
     }
 
-    fn forget_the_tab_that_was_left(&mut self) {
+    fn forget_the_tab_that_was_left(&mut self, mode: Mode) {
         for waiting in self.replies.values_mut() {
             if let Waiting::Annotation {
                 editing: None,
@@ -199,6 +200,9 @@ impl Pending {
             } = waiting
             {
                 *was_left = true;
+            }
+            if *waiting == Waiting::Freeze && mode == Mode::Browse {
+                *waiting = Waiting::FreezeGivenUp;
             }
         }
         self.replies.retain(|_, waiting| {
@@ -791,7 +795,7 @@ impl WebPreview {
         if self.panels.toolbar.composes(&self.tree) {
             self.panels.preview.end_the_session_of_the_input_method();
         }
-        self.pending.forget_the_tab_that_was_left();
+        self.pending.forget_the_tab_that_was_left(self.state.mode);
         self.counters.console = Counter::default();
         self.counters.network = Counter::default();
         self.state.console.clear();
@@ -884,6 +888,10 @@ impl WebPreview {
                 result,
             ) => self.on_prompt(id, newest_before, was_outdated_once, result),
             (Waiting::Freeze, result) => self.on_freeze(result),
+            (Waiting::FreezeGivenUp, Ok(Reply::Session(frozen))) => {
+                self.unfreeze((frozen.tab, frozen.target), false)
+            }
+            (Waiting::FreezeGivenUp, _) => {}
             (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
@@ -945,14 +953,13 @@ impl WebPreview {
         match result {
             Ok(Reply::Session(frozen)) => {
                 let target = frozen.target;
+                let shown = (frozen.tab, target);
                 self.on_view(*frozen);
                 let is_on_show = |view: &SessionView| view.target == target;
                 if !self.state.view.as_ref().is_some_and(is_on_show) {
                     self.state.mode = Mode::Browse;
                 } else if is_given_up {
-                    let is_deliberate = false;
-                    let end = Request::Unfreeze.at(target);
-                    self.ask(end, Waiting::Other { is_deliberate });
+                    self.unfreeze(shown, false);
                 }
             }
             Err(error) if !is_given_up => {
@@ -1185,12 +1192,16 @@ impl WebPreview {
     }
 
     fn end_annotating(&mut self) {
-        let shown = self.state.view.as_ref().map(|view| view.target);
-        if let Some(target) = shown.filter(|_| !self.pending.has(Waiting::Freeze)) {
-            let is_deliberate = true;
-            let end = Request::Unfreeze.at(target);
-            self.ask(end, Waiting::Other { is_deliberate });
+        let shown = self.state.view.as_ref().map(|view| (view.tab, view.target));
+        if let Some(shown) = shown.filter(|_| !self.pending.has(Waiting::Freeze)) {
+            self.unfreeze(shown, true);
         }
+    }
+
+    fn unfreeze(&mut self, (tab, target): (u64, u64), is_deliberate: bool) {
+        let end = Request::Unfreeze.at(target);
+        let end = if tab == 0 { end } else { end.in_tab(tab) };
+        self.ask(end, Waiting::Other { is_deliberate });
     }
 
     fn follow_the_end_of_a_composition(&self) {
@@ -2088,6 +2099,33 @@ mod tests {
                 "理由"
             };
             assert_eq!(window.screen.notice, expected);
+        }
+    }
+
+    #[test]
+    fn a_freeze_that_was_given_up_is_ended_in_the_tab_that_was_left() {
+        for is_answered_first in [false, true] {
+            let mut window = Window::open();
+            window.receive([in_tab(1, 4, &[4, 9])]);
+            window.screen.perform(Action::SetMode(Mode::Annotate));
+            let asked = window.last_id();
+            window.screen.perform(Action::SetMode(Mode::Browse));
+            let LinkEvent::Session(mut stopped) = in_tab(2, 4, &[4, 9]) else {
+                unreachable!()
+            };
+            stopped.frozen = Some(frozen());
+            let answer = LinkEvent::Reply {
+                id: asked,
+                result: Ok(Reply::Session(stopped)),
+            };
+            let turned = in_tab(3, 9, &[4, 9]);
+            window.receive(if is_answered_first {
+                [answer, turned]
+            } else {
+                [turned, answer]
+            });
+            let end = Request::Unfreeze.at(2).in_tab(4);
+            assert!(window.requests().contains(&end), "{:?}", window.requests());
         }
     }
 

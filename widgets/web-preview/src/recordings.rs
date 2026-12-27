@@ -55,9 +55,10 @@ fn was_never_finished(recording: &Path) -> io::Result<bool> {
 fn finished(state: &Path) -> io::Result<Vec<PathBuf>> {
     let mut finished = Vec::new();
     for recording in all(state)? {
-        let movie = recording.join(FINISHED);
-        if movie.is_file() {
-            finished.push((fs::metadata(movie)?.modified()?, recording));
+        match fs::metadata(recording.join(FINISHED)) {
+            Ok(movie) if movie.is_file() => finished.push((movie.modified()?, recording)),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     finished.sort_unstable();
@@ -87,7 +88,20 @@ pub fn newest_of(state: &Path, tab: u64) -> io::Result<Option<PathBuf>> {
 pub fn keep_the_newest(state: &Path) -> io::Result<()> {
     let finished = finished(state)?;
     let surplus = finished.len().saturating_sub(MAX_RECORDINGS);
-    finished[..surplus].iter().try_for_each(fs::remove_dir_all)
+    finished[..surplus].iter().try_for_each(|r| remove(r))
+}
+
+fn remove(recording: &Path) -> io::Result<()> {
+    loop {
+        match fs::remove_dir_all(recording) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !recording.exists() {
+                    return Ok(());
+                }
+            }
+            removed => return removed,
+        }
+    }
 }
 
 pub fn remove_what_was_never_finished(state: &Path) -> io::Result<()> {
@@ -176,5 +190,22 @@ mod tests {
         assert!(first.is_file());
         assert_eq!(newest(state.path()).unwrap(), Some(first));
         assert!(!directory_of(state.path(), 2).exists());
+    }
+
+    #[test]
+    fn recordings_that_several_tabs_tidy_at_once_are_all_tidied() {
+        for _ in 0..30 {
+            let state = scratch();
+            for id in 0..40 {
+                put(&directory_of(state.path(), id), Some(FINISHED));
+            }
+            let tidied = std::thread::scope(|scope| {
+                let tidy = || keep_the_newest(state.path()).map_err(|error| error.kind());
+                let tabs = [(); 6].map(|()| scope.spawn(tidy));
+                tabs.map(|tab| tab.join().unwrap())
+            });
+            assert_eq!(tidied, [Ok(()); 6]);
+            assert_eq!(all(state.path()).unwrap().len(), MAX_RECORDINGS);
+        }
     }
 }

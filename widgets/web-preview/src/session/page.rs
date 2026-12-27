@@ -104,6 +104,21 @@ pub(super) fn held_for_annotating() -> Error {
     )
 }
 
+pub(super) fn needs_a_running_page(request: &Request) -> bool {
+    let is_answered = matches!(
+        request.inside(),
+        Request::Evaluate { .. } | Request::Screenshot { .. }
+    );
+    !is_answered && !is_answered_while_frozen(request.inside())
+}
+
+pub(super) fn held_with_a_relative() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "このタブとつながっているページが注釈のために固定されていて、このページも止まっています。注釈モードを終えてからもう一度実行してください",
+    )
+}
+
 pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
     match request {
         Request::Attach
@@ -1355,7 +1370,46 @@ impl Page {
         self.follow_watchers(state);
     }
 
-    fn stop_acting(&mut self, state: &mut State) {
+    pub(super) fn stand_still_with_a_relative(&mut self, state: &mut State) {
+        if self.jobs.is_empty() || !state.stands_still_with_a_relative() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let (acts, evaluations): (VecDeque<_>, VecDeque<_>) =
+            waiting.partition(|(_, request)| needs_a_running_page(request));
+        self.waiting = acts;
+        self.stop_acting(state, "つながっているページが注釈のために固定されたため");
+        self.waiting = evaluations;
+        let only_asks = |sent: &Sent| {
+            let then = &sent.step.then;
+            let asks = matches!(
+                then,
+                Then::Walk(_)
+                    | Then::SelectionRead { .. }
+                    | Then::Click { .. }
+                    | Then::ClickAt { .. }
+                    | Then::UploadPlace(_)
+            );
+            sent.step.job.filter(|_| asks)
+        };
+        let asking: Vec<u64> = self.steps.values().filter_map(only_asks).collect();
+        for job in asking {
+            self.finish(job, Err(held_with_a_relative()));
+        }
+        if let Some(dropping) = self.dropping.take() {
+            self.finish(dropping.job, Err(held_with_a_relative()));
+            self.give_the_drop_up(dropping);
+        }
+        self.start_waiting(state);
+    }
+
+    fn stop_acting(&mut self, state: &mut State, cause: &str) {
+        let not_done = || {
+            Error::new(
+                ErrorCode::Conflict,
+                format!("{cause}、この操作は実行しませんでした"),
+            )
+        };
         let waiting = std::mem::take(&mut self.waiting);
         let is_given_up = |(job, request): &(u64, Request)| {
             self.is_wanted(*job) && is_input_of(state.live, request)
@@ -1364,11 +1418,11 @@ impl Page {
             self.begin_the_next_live_stretch(state);
         }
         for (job, _) in waiting {
-            self.finish(job, Err(left_meanwhile()));
+            self.finish(job, Err(not_done()));
             self.settle(job);
         }
         if let Some(Searching { job, .. }) = self.searching.take() {
-            self.finish(job, Err(left_meanwhile()));
+            self.finish(job, Err(not_done()));
         }
         let Some(typing) = self.typing else {
             return;
@@ -1377,11 +1431,13 @@ impl Page {
             _ if step.job != Some(typing) => None,
             Then::Insert { .. } => Some(Error::new(
                 ErrorCode::Conflict,
-                "ページが別のアドレスへ移動するため、入力を中止しました",
+                format!("{cause}、入力を中止しました"),
             )),
             Then::Submit => Some(Error::new(
                 ErrorCode::OutcomeUnknown,
-                "ページが別のアドレスへ移動するため、入力を中止しました。文字は入力された可能性がありますが、Enter は送っていません",
+                format!(
+                    "{cause}、入力を中止しました。文字は入力された可能性がありますが、Enter は送っていません"
+                ),
             )),
             _ => None,
         });
@@ -1536,7 +1592,7 @@ impl Page {
             Ok(place) => place,
             Err(error) => return refuse(state, answer, error),
         };
-        self.stop_acting(state);
+        self.stop_acting(state, LEAVES);
         self.left_for_blank = false;
         self.await_a_picture_anew(state);
         state.load = Load::Loading;
@@ -1571,7 +1627,7 @@ impl Page {
 
     fn follow_the_title(&mut self, state: &State, now: Instant) {
         let is_old = |asked: Instant| now.duration_since(asked) >= self.limits.title;
-        if state.load == Load::Loaded
+        if state.shown_load() == Load::Loaded
             && !self.is_held(state)
             && !self.history.asked
             && self.history.asked_at.is_none_or(is_old)
@@ -1698,7 +1754,7 @@ impl Page {
         if step == HistoryStep::Stop {
             self.begin_the_next_live_stretch(state);
         } else {
-            self.stop_acting(state);
+            self.stop_acting(state, LEAVES);
         }
         let when_late = match step {
             HistoryStep::Back | HistoryStep::Forward => WhenLate::Timeout,
@@ -3183,7 +3239,8 @@ impl Page {
             state.can_go_forward = after.iter().any(open);
             let current = history["entries"].get(before.len());
             if self.navigation.is_shown()
-                && let Some(current) = current.filter(|entry| open(entry))
+                && let Some(current) =
+                    current.filter(|entry| state.shows_a_blank_popup() || open(entry))
             {
                 state.title = shown_title(text_of(current, "title"));
             }
@@ -3397,7 +3454,7 @@ impl Page {
             self.expect_arrival(&frame, Some(&session), Some(loader_in(params)));
         }
         self.await_a_picture_anew(state);
-        self.stop_acting(state);
+        self.stop_acting(state, LEAVES);
         self.close_file_chooser(state);
         if let Some(dropping) = self.dropping.take() {
             self.give_the_drop_up(dropping);
@@ -3951,12 +4008,7 @@ fn outside(Screen { width, height }: Screen) -> Error {
     )
 }
 
-fn left_meanwhile() -> Error {
-    Error::new(
-        ErrorCode::Conflict,
-        "ページが別のアドレスへ移動するため、この操作は実行しませんでした",
-    )
-}
+const LEAVES: &str = "ページが別のアドレスへ移動するため";
 
 fn screen_changed() -> Error {
     Error::new(

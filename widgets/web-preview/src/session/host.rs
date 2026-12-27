@@ -14,7 +14,7 @@ use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recordin
 use super::inspect::Place;
 use super::page::{
     Abandoned, Answers, Limits, Page, Purpose, Unprepared, held_for_annotating,
-    is_answered_while_frozen, plain, reply,
+    held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
 };
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
@@ -744,11 +744,15 @@ impl State {
         self.film_the_notes();
     }
 
+    pub(super) fn stands_still_with_a_relative(&self) -> bool {
+        self.board.stands_still_with_a_relative(self.tab)
+    }
+
     fn publish(&mut self) {
         self.view();
     }
 
-    fn shows_a_blank_popup(&self) -> bool {
+    pub(super) fn shows_a_blank_popup(&self) -> bool {
         self.is_a_blank_popup && self.url.is_empty() && self.phase == Phase::Ready
     }
 
@@ -760,7 +764,7 @@ impl State {
         }
     }
 
-    fn shown_load(&self) -> Load {
+    pub(super) fn shown_load(&self) -> Load {
         let load = match &self.load {
             Load::Blank if self.shows_a_blank_popup() => &Load::Loaded,
             load => load,
@@ -1125,6 +1129,7 @@ impl Worker {
                 }
             }
             CdpSignal::Answer { id, result } => {
+                live.page.stand_still_with_a_relative(&mut self.state);
                 live.page.on_answer(&mut self.state, id, result);
             }
             CdpSignal::Closed { reason } => {
@@ -1156,7 +1161,7 @@ impl Worker {
             .is_some_and(|live| live.page.cannot_be_left(now))
         {
             self.state.recorder.note(Level::Warning, STUCK);
-            self.launch(Launching::default());
+            self.start_the_browser_anew(None, Launching::default());
         }
         self.follow(restart);
         if self.state.board.is_unused_at(now, self.lease) {
@@ -1205,6 +1210,14 @@ impl Worker {
         }
         self.stop_filming();
         self.finish_once_the_boxes_are_seen(now);
+    }
+
+    fn stop_the_film(&mut self) {
+        let now = Instant::now();
+        self.tend_the_film(now);
+        if let Some(film) = &mut self.state.film {
+            film.stop(now);
+        }
     }
 
     fn stop_filming(&mut self) {
@@ -1452,9 +1465,7 @@ impl Worker {
                 }
             }
             Message::LeaveTheTab { answer } => {
-                if let Some(film) = &mut self.state.film {
-                    film.stop(Instant::now());
-                }
+                self.stop_the_film();
                 let tab = self.state.tab;
                 let abandoned = Abandoned {
                     begun: Error::new(
@@ -1520,6 +1531,9 @@ impl Worker {
         if let Some(ending) = &mut self.ending {
             ending.answers.extend(answer);
             return;
+        }
+        if !self.state.board.has(self.state.tab) {
+            self.stop_the_film();
         }
         self.keep_what_was_filmed(&abandoned.other);
         let error = abandoned.other.clone();
@@ -1624,6 +1638,15 @@ impl Worker {
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
             Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
             _ if self.ending.is_some() => Err(self.end_error()),
+            request
+                if needs_a_running_page(&request)
+                    && self
+                        .state
+                        .board
+                        .stands_still_with_a_relative(self.state.tab) =>
+            {
+                Err(held_with_a_relative())
+            }
             Request::FeedbackAdd {
                 frame,
                 mark,
@@ -1701,12 +1724,17 @@ impl Worker {
         if self.launching.is_some() {
             return reply(answer, Err(not_ready(&Phase::Starting)));
         }
-        self.restarts_followed = self.state.board.restart(browser);
-        self.own_restart = Some(self.restarts_followed);
-        self.launch(Launching {
+        let launching = Launching {
             restart: Some(answer),
             open: None,
-        });
+        };
+        self.start_the_browser_anew(browser, launching);
+    }
+
+    fn start_the_browser_anew(&mut self, browser: Option<PathBuf>, launching: Launching) {
+        self.restarts_followed = self.state.board.restart(browser);
+        self.own_restart = Some(self.restarts_followed);
+        self.launch(launching);
     }
 
     fn open(&mut self, url: Result<String>, viewport: Option<Viewport>, answer: Answers) {
@@ -1718,7 +1746,8 @@ impl Worker {
         if matches!(self.state.phase, Phase::NoBrowser { .. }) {
             return reply(answer, Err(not_ready(&self.state.phase)));
         }
-        if self.state.no_picture.is_some() {
+        let has_no_picture = self.state.no_picture.is_some();
+        if has_no_picture {
             self.retire_page(Error::new(
                 ErrorCode::Unavailable,
                 "ページが応答しないため、ブラウザを再起動しました",
@@ -1739,10 +1768,17 @@ impl Worker {
                     reply(earlier, Err(replaced_by_another_open()));
                 }
             }
-            None => self.launch(Launching {
-                restart: None,
-                open: Some(answer),
-            }),
+            None => {
+                let launching = Launching {
+                    restart: None,
+                    open: Some(answer),
+                };
+                if has_no_picture {
+                    self.start_the_browser_anew(None, launching);
+                } else {
+                    self.launch(launching);
+                }
+            }
         }
         self.state.replace_the_target();
     }
@@ -4791,5 +4827,38 @@ mod tests {
         let reason = "no picture".to_owned();
         state.no_picture = Some(reason.clone());
         assert_eq!(state.shown_load(), Load::Failed { reason });
+    }
+
+    #[test]
+    fn a_recording_is_kept_when_the_session_ends_while_its_tab_goes() {
+        let stage = Stage::opened();
+        film(&stage);
+        stage.host.board.remove(stage.host.tab());
+        stage.host.board.end("the end");
+        stage.wait_for_end();
+        let kept = recordings::newest(stage.files.path()).unwrap();
+        assert!(kept.is_some());
+    }
+
+    #[test]
+    fn the_click_that_closes_a_tab_is_recorded() {
+        for _ in 0..10 {
+            let stage = Stage::opened();
+            film(&stage);
+            let press = stage.input(InputEvent::Press {
+                x: 12.0,
+                y: 34.0,
+                button: crate::wire::Button::Left,
+                count: 1,
+                held: Vec::new(),
+                mods: Default::default(),
+            });
+            let _pressed = stage.later(press);
+            wait_for(&stage.host.leave()).unwrap();
+            let kept = recordings::newest(stage.files.path()).unwrap().unwrap();
+            let told = std::fs::read(kept.with_file_name(recordings::STORY)).unwrap();
+            let story: crate::model::Story = serde_json::from_slice(&told).unwrap();
+            assert_eq!(story.clicks.len(), 1);
+        }
     }
 }

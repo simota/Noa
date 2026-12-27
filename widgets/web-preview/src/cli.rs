@@ -951,6 +951,15 @@ fn open(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
     loop {
         let view = session_before(&opened, deadline);
         loaded_in_time()?;
+        let view = view.map_err(|error| match error.code {
+            ErrorCode::NotFound => Error::new(
+                ErrorCode::OutcomeUnknown,
+                format!(
+                    "読み込みの途中でタブが閉じました。ページは開かれた可能性があります: {error}"
+                ),
+            ),
+            _ => error,
+        });
         if let Some(outcome) = outcome_of_the_load(&view?) {
             return outcome;
         }

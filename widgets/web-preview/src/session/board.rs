@@ -113,6 +113,10 @@ impl Board {
         self.entries().tabs.retain(|known| known.view.id != tab);
     }
 
+    pub fn has(&self, tab: u64) -> bool {
+        self.entries().tabs.iter().any(|known| known.view.id == tab)
+    }
+
     pub fn activate(&self, tab: u64) {
         let mut entries = self.entries();
         entries.active = tab;

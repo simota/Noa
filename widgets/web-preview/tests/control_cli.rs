@@ -475,6 +475,27 @@ fn open_does_not_wait_past_its_time_limit_for_an_answer() {
 }
 
 #[test]
+fn an_address_whose_tab_is_closed_while_it_loads_may_have_been_opened() {
+    for line in [
+        ["open", "http://h/"].as_slice(),
+        &["tab", "new", "http://h/"],
+    ] {
+        let preview = Place::new().preview(|request| {
+            Some(match request.inside() {
+                Request::Status => Err(Error::new(ErrorCode::NotFound, "タブ 4 はありません")),
+                _ => {
+                    let mut opened = view(Load::Loading);
+                    opened.tab = 4;
+                    Ok(Reply::Session(Box::new(opened)))
+                }
+            })
+        });
+        let error = failed(line, preview.place.run(line), 3);
+        assert_eq!(error["code"], "outcome_unknown");
+    }
+}
+
+#[test]
 fn an_address_whose_answer_is_lost_may_not_have_been_opened() {
     let preview = Place::new().preview(|request| match request {
         Request::Status => Some(Ok(Reply::Session(Box::new(view(Load::Loaded))))),

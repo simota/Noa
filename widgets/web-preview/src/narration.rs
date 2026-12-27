@@ -13,6 +13,8 @@ use crate::{caption, jpeg};
 
 const CLICK_IS_SHOWN_FOR_MS: u32 = 700;
 const GAP: u32 = 16;
+const MEMORY_FOR_FRAMES: usize = 512 * 1024 * 1024;
+const PICTURES_OF_A_FRAME: usize = 3;
 const LEAST_LABEL_WIDTH: f32 = 80.0;
 
 fn lines(notes: &[Note]) -> Vec<String> {
@@ -174,12 +176,16 @@ fn shown(movie: &Movie, path: &Path, at_ms: u32) -> Result<Rgba> {
     let (_, jpeg) = movie
         .frame(number)
         .map_err(|error| unreadable(path, error))?;
-    let image = frame::decode(ImageFormat::Jpeg, &jpeg)?;
-    let (width, height) = movie.size();
-    if (image.width, image.height) != (width.into(), height.into()) {
+    if frame::jpeg_size(&jpeg)? != movie.size() {
         return Err(unreadable(path, "画像の大きさが録画の大きさと違います"));
     }
-    Ok(image)
+    frame::decode(ImageFormat::Jpeg, &jpeg)
+}
+
+fn frames_at_once((width, height): (u16, u16), processors: usize) -> usize {
+    let picture = usize::from(width) * usize::from(height) * 4;
+    let fitting = MEMORY_FOR_FRAMES / (picture * PICTURES_OF_A_FRAME).max(1);
+    fitting.clamp(1, processors)
 }
 
 fn write_frames(
@@ -196,7 +202,7 @@ fn write_frames(
         )
     };
     let mut movie = Movie::create(to, size).map_err(failed)?;
-    let at_once = thread::available_parallelism().map_or(1, usize::from);
+    let at_once = frames_at_once(size, thread::available_parallelism().map_or(1, usize::from));
     for moments in moments.chunks(at_once) {
         let drawn: Vec<Result<Vec<u8>>> = thread::scope(|scope| {
             let draw = &draw;
@@ -268,13 +274,23 @@ fn put(onto: &mut Rgba, picture: &Rgba, (left, top): (u32, u32)) {
 }
 
 pub fn compare_pictures(paths: [&Path; 2]) -> Result<Rgba> {
+    let is_a_still = |path: &Path| path.extension().is_some_and(|kind| kind == "jpg");
     let read = |path: &Path| {
         let bytes = std::fs::read(path).map_err(|error| unreadable(path, error))?;
-        frame::decode_annotated_png(&bytes)
+        if is_a_still(path) {
+            frame::decode(ImageFormat::Jpeg, &bytes)
+        } else {
+            frame::decode_annotated_png(&bytes)
+        }
     };
     let pictures = [read(paths[0])?, read(paths[1])?];
     let sizes = [0, 1].map(|side: usize| (pictures[side].width, pictures[side].height));
-    let sides = Sides::of(sizes, Viewport::SCALE as f32)?;
+    let dots = if paths.into_iter().all(is_a_still) {
+        1.0
+    } else {
+        Viewport::SCALE as f32
+    };
+    let sides = Sides::of(sizes, dots)?;
     Ok(sides.beside([&pictures[0], &pictures[1]]))
 }
 
@@ -468,5 +484,12 @@ mod tests {
         let strips = narration.strips.iter().flatten();
         let places: BTreeSet<_> = strips.map(|strip| strip.pixels.as_ptr()).collect();
         assert_eq!(places.len(), 1);
+    }
+
+    #[test]
+    fn frames_are_drawn_at_once_only_as_far_as_memory_allows() {
+        assert_eq!(frames_at_once((400, 900), 10), 10);
+        assert_eq!(frames_at_once((7_696, 2_220), 10), 2);
+        assert_eq!(frames_at_once((7_696, 8_192), 10), 1);
     }
 }

@@ -166,7 +166,7 @@ the source and again after it, then join them:
 "$wp" compare "$before_mov" "$after_mov" --out compare.mp4
 ```
 
-For videos, `compare` takes `result.mov_path` of each `record stop`, or
+For pictures it takes `.png` files or the `.jpg` stills of a recording. For videos, `compare` takes `result.mov_path` of each `record stop`, or
 `result.annotated_mov_path` for the annotated version. Only the last 10
 recordings are kept, so compare soon.
 

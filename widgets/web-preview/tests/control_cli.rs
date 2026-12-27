@@ -1330,4 +1330,100 @@ mod drawing {
         assert!(!output.stderr.is_empty(), "what is left is told");
         assert!(place.repo.join("both.mov").is_file());
     }
+
+    fn memory_of(place: &Place, line: &[&str]) -> (u64, Output) {
+        let output = Command::new("/usr/bin/time")
+            .args(["-l", CONTROL])
+            .args(line)
+            .current_dir(&place.repo)
+            .envs(place.variables())
+            .output()
+            .unwrap();
+        let told = String::from_utf8(output.stderr.clone()).unwrap();
+        let most = told
+            .lines()
+            .find_map(|line| line.trim().strip_suffix("maximum resident set size"))
+            .and_then(|bytes| bytes.trim().parse().ok());
+        (most.unwrap(), output)
+    }
+
+    #[test]
+    fn a_picture_that_is_larger_than_its_movie_says_is_not_decoded() {
+        const MOST_MEMORY: u64 = 150 << 20;
+
+        let place = Place::new();
+        let mut large = jpeg::encode(&flat(320, 200));
+        let sides = large
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .unwrap()
+            + 5;
+        large[sides..sides + 4].copy_from_slice(&[0x20, 0, 0x20, 0]);
+        let mut movie = Movie::create(&place.repo.join("a.mov"), (320, 200)).unwrap();
+        movie.add(0, &large).unwrap();
+        movie.finish(500).unwrap();
+        let line = ["compare", "a.mov", "a.mov", "--out", "both.mov"].as_slice();
+        let (most, output) = memory_of(&place, line);
+        assert!(!output.status.success());
+        assert!(most < MOST_MEMORY, "{most} bytes");
+    }
+
+    #[test]
+    fn drafts_of_an_earlier_process_with_the_same_number_are_left_alone() {
+        let place = Place::new();
+        write_movie(&place.repo.join("a.mov"), (320, 200));
+        let identity = paths::identity_of(&place.repo).unwrap();
+        let state = place.directory.path().join("state");
+        let of_this_worktree = state.join(paths::key_of(&identity));
+        for directory in [&state, &of_this_worktree] {
+            paths::private_dir(directory).unwrap();
+        }
+        let script = r#"d="$1/comparison-$$"; mkdir -m 700 "$d"; echo kept > "$d/notes"
+            shift; exec "$@""#;
+        let output = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(&of_this_worktree)
+            .args([CONTROL, "compare", "a.mov", "a.mov", "--out", "both.mov"])
+            .current_dir(&place.repo)
+            .envs(place.variables())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let left: Vec<PathBuf> = std::fs::read_dir(&of_this_worktree)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].join("notes").is_file());
+    }
+
+    #[test]
+    fn stills_are_compared_like_pictures() {
+        let place = Place::new();
+        std::fs::write(place.repo.join("a.jpg"), jpeg::encode(&flat(320, 200))).unwrap();
+        let line = ["compare", "a.jpg", "a.jpg", "--out", "both.png"].as_slice();
+        let (result, _) = succeeded(line, place.run(line));
+        assert_eq!(result["width"], json!(656));
+    }
+
+    #[test]
+    fn a_stop_without_a_session_names_the_last_recording() {
+        let place = Place::new();
+        let identity = paths::identity_of(&place.repo).unwrap();
+        let state = place.directory.path().join("state");
+        let of_this_worktree = state.join(paths::key_of(&identity));
+        let recording = web_preview::recordings::directory_of(&of_this_worktree, 7);
+        std::fs::create_dir_all(&recording).unwrap();
+        for directory in [&state, &of_this_worktree] {
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(directory, private).unwrap();
+        }
+        let movie = recording.join("recording.mov");
+        std::fs::write(&movie, b"whole").unwrap();
+        let line = ["record", "stop"].as_slice();
+        let error = failed(line, place.run(line), 1);
+        assert_eq!(error["code"], "unavailable");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(movie.to_str().unwrap()), "{message}");
+    }
 }

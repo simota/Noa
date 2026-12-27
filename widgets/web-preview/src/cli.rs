@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode, Stdio};
 use std::str::FromStr;
@@ -68,7 +68,8 @@ is longer than 3840 pixels; \"width\" and \"height\" are those of the file. --st
 pictures spread over the recording. The video has the CSS pixels of the
 viewport, no sound and no pointer. It ends by itself after 10 minutes, at 512
 MiB, or when the viewport changes; \"ended\" says which, and record stop still
-gives what was taken. The last 10 recordings are kept.
+gives what was taken. The last 10 recordings are kept,
+also one that had ended by itself when its session ended.
 
 note add puts a numbered explanation of up to 200 characters on what is shown,
 with a box around the element --selector names; note clear takes all away.
@@ -82,7 +83,7 @@ moved meanwhile.
 Another document takes all boxes away. The texts stay. With --out
 the second file is FILE-annotated.
 
-compare puts two pictures (.png) or two recordings (the .mov files that record
+compare puts two pictures (.png, or the .jpg stills of a recording) or two recordings (the .mov files that record
 stop gives as \"mov_path\" and \"annotated_mov_path\") side by side as Before and
 After. It needs no session.
 
@@ -186,6 +187,10 @@ enum Command {
     Serve {
         browser: Option<PathBuf>,
     },
+}
+
+fn is_picture(file: &Path) -> bool {
+    is_png(file) || file.extension().is_some_and(|kind| kind == "jpg")
 }
 
 fn is_png(file: &Path) -> bool {
@@ -483,11 +488,11 @@ impl Given {
                             "--out には .png、.mp4、.mov で終わるファイル名が必要です".into()
                         );
                     }
-                    None => |side: &PathBuf| is_png(side),
+                    None => |side: &PathBuf| is_picture(side),
                 };
                 if !sides.iter().all(fits) {
                     return Err(
-                        "画像は .png どうし、動画は record stop の mov_path どうしを指定してください"
+                        "画像は .png か .jpg どうし、動画は record stop の mov_path どうしを指定してください"
                             .into(),
                     );
                 }
@@ -984,7 +989,9 @@ fn stop_recording(
     stills: u32,
 ) -> Result<Output> {
     let outs = new_files(out, annotated)?;
-    let Reply::Recording(recording) = ask(identity, &Request::RecordStop { stills, annotated })?
+    let stopped = ask(identity, &Request::RecordStop { stills, annotated });
+    let Reply::Recording(recording) =
+        stopped.map_err(|error| beside_the_last_recording(identity, error))?
     else {
         return Err(unexpected());
     };
@@ -999,6 +1006,18 @@ fn stop_recording(
         result,
         page: Value::Null,
     })
+}
+
+fn beside_the_last_recording(identity: &Path, error: Error) -> Error {
+    let state = paths::state_dir(identity).ok();
+    let newest = state.and_then(|state| recordings::newest(&state).ok()?);
+    match (error.code, newest) {
+        (ErrorCode::NotFound | ErrorCode::Unavailable, Some(movie)) => {
+            let is_there = format!("{error}。最後に完成した録画は {} です", movie.display());
+            Error::new(error.code, is_there)
+        }
+        _ => error,
+    }
 }
 
 fn handed_over(
@@ -1207,12 +1226,23 @@ fn screenshot(
     })
 }
 
+fn a_new_directory(state: &Path) -> Result<PathBuf> {
+    let mut number = 0;
+    loop {
+        let directory = state.join(format!("comparison-{}-{number}", process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(not_written(&directory, error)),
+        }
+    }
+}
+
 fn compare(identity: &Path, sides: &[PathBuf; 2], out: PathBuf) -> Result<Output> {
     let sides = [sides[0].as_path(), sides[1].as_path()];
     let out = std::path::absolute(&out).map_err(|error| not_written(&out, error))?;
     a_new_file(Some(out.clone()))?;
-    let drafts = paths::state_dir(identity)?.join(format!("comparison-{}", process::id()));
-    paths::private_dir(&drafts)?;
+    let drafts = a_new_directory(&paths::state_dir(identity)?)?;
     let made = if is_png(&out) {
         let draft = drafts.join("both.png");
         narration::compare_pictures(sides).and_then(|both| {

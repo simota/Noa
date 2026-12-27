@@ -27,7 +27,6 @@ pub(super) type Answers = mpsc::Sender<Result<Answer>>;
 
 const TIME_TO_PREPARE: Duration = Duration::from_secs(10);
 const PAGE_LOOK_INTERVAL: Duration = Duration::from_millis(50);
-const LEAST_BETWEEN_BOX_LOOKS: Duration = Duration::from_millis(30);
 const JPEG_QUALITY: u32 = 80;
 const MAX_CLICKS: u32 = 3;
 const MAX_JOBS: usize = 256;
@@ -253,13 +252,6 @@ enum Then {
     Resized(Viewport),
     CastStarted(u64),
     CastStopped,
-}
-
-struct BoxLook {
-    number: u64,
-    unanswered: usize,
-    of_the_picture_at: Instant,
-    until: Instant,
 }
 
 struct Step {
@@ -679,8 +671,6 @@ pub(super) struct Page {
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
-    box_look: Option<BoxLook>,
-    last_box_look: Option<Instant>,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -841,8 +831,6 @@ impl Page {
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
-                box_look: None,
-                last_box_look: None,
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -1274,7 +1262,7 @@ impl Page {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
         });
-        if let (true, InputEvent::Press { x, y, count: 1, .. }) = (is_sent, event) {
+        if let (true, InputEvent::Press { x, y, .. }) = (is_sent, event) {
             self.clicked.push((*x, *y));
         }
         if let Some(act) = act_that_may_open_a_file_chooser(event) {
@@ -2636,50 +2624,17 @@ impl Page {
     }
 
     fn look_at_the_boxes(&mut self, state: &mut State, now: Instant) {
-        let is_looking = self.box_look.as_ref().is_some_and(|look| now < look.until);
-        let is_too_early = self
-            .last_box_look
-            .is_some_and(|last| now < last + LEAST_BETWEEN_BOX_LOOKS);
-        if is_looking || is_too_early {
+        let number = self.last_number + 1;
+        let nodes = state.begin_a_look_at_the_boxes(number, now, now + self.limits.answer);
+        if nodes.is_empty() {
             return;
         }
-        let Some((of_the_picture_at, nodes)) = state.boxes_to_look_at() else {
-            return;
-        };
-        let number = self.number();
-        self.last_box_look = Some(now);
-        self.box_look = Some(BoxLook {
-            number,
-            unanswered: nodes.len(),
-            of_the_picture_at,
-            until: now + self.limits.answer,
-        });
+        self.last_number = number;
         for node in nodes {
             let then = Then::BoxSeen { look: number, node };
-            self.send(
-                "DOM.getBoxModel",
-                json!({"backendNodeId": node}),
-                None,
-                then,
-            );
+            let params = json!({"backendNodeId": node});
+            self.send("DOM.getBoxModel", params, None, then);
         }
-    }
-
-    fn on_box_seen(&mut self, state: &mut State, look: u64, node: i64, answer: Result<Value>) {
-        let Some(present) = self
-            .box_look
-            .as_mut()
-            .filter(|present| present.number == look)
-        else {
-            return;
-        };
-        present.unanswered -= 1;
-        let of_the_picture_at = present.of_the_picture_at;
-        if present.unanswered == 0 {
-            self.box_look = None;
-        }
-        let rect = answer.ok().and_then(|model| inspect::border_in(&model));
-        state.see_the_box(node, rect, of_the_picture_at);
     }
 
     pub(super) fn tick(&mut self, state: &mut State, now: Instant) {
@@ -2788,7 +2743,10 @@ impl Page {
             (Then::ShowHistory(loaded), _) => self.on_history(state, loaded, answer),
             (Then::CastStarted(cast), _) => self.on_cast_started(state, cast, answer),
             (Then::CastStopped, _) => self.on_cast_stopped(state, answer),
-            (Then::BoxSeen { look, node }, _) => self.on_box_seen(state, look, node, answer),
+            (Then::BoxSeen { look, node }, _) => {
+                let rect = answer.ok().and_then(|model| inspect::border_in(&model));
+                state.see_the_box(look, node, rect);
+            }
             (Then::Stopped { begun, child }, _) => {
                 if let Err(error) = answer {
                     self.on_not_stopped(state, begun, child, error);
@@ -3318,7 +3276,6 @@ impl Page {
 
     fn on_commit(&mut self, state: &mut State, params: &Value) {
         state.begin_another_document();
-        self.box_look = None;
         text_of(&params["frame"], "id").clone_into(&mut self.main_frame);
         self.arriving.clear();
         self.leaving = None;

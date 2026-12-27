@@ -149,6 +149,10 @@ const SCENARIOS: &[Scenario] = &[
     ("before and after stand side by side", compares),
     ("a large page is recorded in full", records_a_large_page),
     (
+        "a box stays on a page that never stands still",
+        keeps_the_box_on_a_busy_page,
+    ),
+    (
         "a box stands only where its element was measured",
         boxes_and_scrolls,
     ),
@@ -506,6 +510,14 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             "<div id=list style='height: 200px; overflow: auto'><div style='height: 60px'></div>\
              <button id=mark style='display: block; width: 80px; height: 40px'>a</button>\
              <div style='height: 900px'></div></div>",
+        ),
+        "/turning" => named(
+            "Turning",
+            "<style>@keyframes turn { to { transform: rotate(360deg) } }\
+             #turning { width: 60px; height: 60px; background: rgb(20, 140, 60);\
+             animation: turn 1s linear infinite }</style>\
+             <button id=mark style='position: fixed; left: 120px; top: 20px; width: 80px;\
+             height: 40px'>a</button><div id=turning></div><div style='height: 3000px'></div>",
         ),
         "/tall" => named(
             "Tall",
@@ -2200,8 +2212,48 @@ fn boxes_and_scrolls(world: &World) {
     session.ask(&["note", "clear"]);
 }
 
+fn story_beside(result: &Value) -> Value {
+    let story = path_in(result, "mov_path").with_file_name("annotations.json");
+    serde_json::from_slice(&fs::read(story).unwrap()).unwrap()
+}
+
+fn keeps_the_box_on_a_busy_page(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/turning"));
+    session.ask(&["note", "clear"]);
+    session.ask(&["record", "start"]);
+    session.ask(&["note", "add", "目印", "--selector", "#mark"]);
+    thread::sleep(Duration::from_millis(700));
+    session.evaluate("scrollTo(0, 300)");
+    thread::sleep(Duration::from_millis(1_300));
+    let out = session.repo.join("busy.mov");
+    let result = session.ask(&["record", "stop", "--out", out.to_str().unwrap()])["result"].clone();
+    let story = story_beside(&result);
+    let end = result["duration_ms"].as_u64().unwrap();
+    let scenes = story["scenes"].as_array().unwrap();
+    let start = |scene: &Value| scene["at_ms"].as_u64().unwrap();
+    let ends = scenes.iter().skip(1).map(start).chain([end]);
+    let boxed: u64 = scenes
+        .iter()
+        .zip(ends)
+        .filter(|(scene, _)| scene["notes"][0]["rect"].is_object())
+        .map(|(scene, end)| end - start(scene))
+        .sum();
+    println!(
+        "e2e:   {boxed} of {end} ms with a box, {} frames",
+        result["frames"]
+    );
+    assert!(boxed * 10 > end * 8, "{story}");
+    session.ask(&["note", "clear"]);
+}
+
 fn records_a_large_page(world: &World) {
     let session = &world.shared;
+    session.open(&world.site.url("/wide.html"));
+    session.ask(&["record", "start"]);
+    let wide = session.repo.join("wide.mov");
+    let result = session.ask(&["record", "stop", "--out", wide.to_str().unwrap()]);
+    assert_eq!(result["result"]["width"], 390);
     session.open_at(&world.site.url("/"), "3840x2160");
     session.ask(&["record", "start"]);
     let out = session.repo.join("large.mov");

@@ -49,6 +49,13 @@ fn was_never_finished(recording: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
+    let movies = all(state)?
+        .into_iter()
+        .map(|recording| recording.join(FINISHED));
+    Ok(movies.filter(|movie| movie.is_file()).next_back())
+}
+
 pub fn keep_the_newest(state: &Path) -> io::Result<()> {
     let mut finished = all(state)?;
     finished.retain(|recording| recording.join(FINISHED).is_file());

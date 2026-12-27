@@ -21,7 +21,8 @@ const INDEX_OF_A_SAMPLE: u64 = 20;
 pub const INDEX_OF_REPEATS: u64 =
     MAX_RECORDING.as_millis() as u64 / LONGEST_SAMPLE_MS as u64 * INDEX_OF_A_SAMPLE;
 const MAX_PICTURE: u32 = 64 * 1024 * 1024;
-const MAX_INDEX: u64 = 64 * 1024 * 1024;
+const MAX_INDEX: u64 = 16 * 1024 * 1024;
+const MAX_AREA: u32 = 3_840 * 8_192;
 const LONGEST_MOVIE_MS: u32 = MAX_RECORDING.as_millis() as u32 + 1_000;
 const DOTS_PER_INCH: u32 = 72 << 16;
 const NAME_OF_THE_COMPRESSOR: usize = 32;
@@ -218,17 +219,27 @@ impl Movie {
             return None;
         }
         let lengths = lengths.map(|length| u32::from_be_bytes(*length));
+        if lengths.len() > LONGEST_MOVIE_MS as usize {
+            return None;
+        }
         let places: Vec<(u64, u32)> = offsets.zip(lengths).collect();
         let is_in_the_file = |&(offset, length): &(u64, u32)| {
             let after = offset.checked_add(length.into());
-            length <= MAX_PICTURE && after.is_some_and(|after| after <= end)
+            (1..=MAX_PICTURE).contains(&length) && after.is_some_and(|after| after <= end)
         };
+        let is_one_picture = |pair: &[(u64, u32)]| pair[0].0 != pair[1].0 || pair[0].1 == pair[1].1;
+        if !places.windows(2).all(is_one_picture) {
+            return None;
+        }
         if places.is_empty() || !places.iter().all(is_in_the_file) {
             return None;
         }
         let mut end_ms: u32 = 0;
         let mut samples = Vec::with_capacity(places.len());
         for (count, duration) in pairs(rows(b"stts", 8, 8)?) {
+            if duration == 0 {
+                return None;
+            }
             let these = places.get(samples.len()..)?.get(..count as usize)?;
             for &(offset, length) in these {
                 samples.push(Sample {
@@ -242,8 +253,7 @@ impl Movie {
         let (width, height) = (side(32)?, side(34)?);
         if samples.len() < places.len()
             || !(1..=LONGEST_MOVIE_MS).contains(&end_ms)
-            || width == 0
-            || height == 0
+            || !(1..=MAX_AREA).contains(&(u32::from(width) * u32::from(height)))
         {
             return None;
         }
@@ -276,6 +286,10 @@ impl Movie {
                 starts.map(|at_ms| Sample { at_ms, ..*sample })
             })
             .collect();
+        self.index_of(&samples, end_ms)
+    }
+
+    fn index_of(&self, samples: &[Sample], end_ms: u32) -> Vec<u8> {
         let ends = samples.iter().skip(1).map(|sample| sample.at_ms);
         let durations: Vec<u8> = samples
             .iter()
@@ -509,6 +523,46 @@ mod tests {
             bytes[at..at + length].fill(0);
             std::fs::write(&path, bytes).unwrap();
             assert!(Movie::open(&path).is_err(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_movie_with_more_rows_than_moments_does_not_open() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let mut movie = Movie::create(&path, (390, 844)).unwrap();
+        for _ in 0..LONGEST_MOVIE_MS + 1 {
+            let next = movie.samples.len() as u64;
+            movie.samples.push(Sample {
+                offset: DATA_LENGTH_AT + 8 + next,
+                length: 1,
+                at_ms: 0,
+            });
+        }
+        movie.end += movie.samples.len() as u64;
+        movie.file.set_len(movie.end).unwrap();
+        let index = movie.index_of(&movie.samples, 0);
+        movie.file.write_all_at(&index, movie.end).unwrap();
+        let length = (movie.end - DATA_AT).to_be_bytes();
+        movie.file.write_all_at(&length, DATA_LENGTH_AT).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last_duration = at(&bytes, b"stsc") - 8;
+        bytes[last_duration..last_duration + 4].copy_from_slice(&40u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        assert!(Movie::open(&path).is_err());
+    }
+
+    #[test]
+    fn a_repeated_picture_has_one_length() {
+        let files = scratch();
+        let path = files.path().join("a.mov");
+        let whole = finished(&path, 200);
+        let second_length = at(&whole, b"stsz") + 20;
+        for length in [0u32, 3] {
+            let mut bytes = whole.clone();
+            bytes[second_length..second_length + 4].copy_from_slice(&length.to_be_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Movie::open(&path).is_err(), "{length}");
         }
     }
 }

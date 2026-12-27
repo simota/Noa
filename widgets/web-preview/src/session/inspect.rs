@@ -1200,6 +1200,23 @@ async fn describe_element(
     scrolled: Option<Scrolled>,
     sessions: SessionsOfFrames,
 ) -> Result<(ElementInfo, i64)> {
+    let described =
+        describe_what_is_there(look.clone(), target.clone(), scrolled, sessions.clone()).await;
+    match (described, &target) {
+        (Err(error), Target::Selector(_)) if error.code == ErrorCode::Unavailable => {
+            look.find(&target, scrolled).await?;
+            describe_what_is_there(look, target, scrolled, sessions).await
+        }
+        (described, _) => described,
+    }
+}
+
+async fn describe_what_is_there(
+    look: Look,
+    target: Target,
+    scrolled: Option<Scrolled>,
+    sessions: SessionsOfFrames,
+) -> Result<(ElementInfo, i64)> {
     let mut spot = Spot::on_page(look, &target, scrolled).await?;
     if let Target::Point { x, y } = target {
         let mut point = (x, y);
@@ -1577,6 +1594,34 @@ pub(super) mod tests {
         });
         let error = pick(&cdp, 50.0, 45.0, &inner).unwrap_err();
         assert_eq!(error.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn an_element_that_goes_while_it_is_described_is_not_found() {
+        for method in [
+            "DOM.resolveNode",
+            "DOM.getOuterHTML",
+            "CSS.getComputedStyleForNode",
+        ] {
+            let cdp = FakeCdp::new();
+            show_a_button(&cdp);
+            let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let is_gone = gone.clone();
+            cdp.answer_with(method, move |_| {
+                is_gone.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Could not find node with given id",
+                ))
+            });
+            cdp.answer_with("DOM.querySelector", move |_| {
+                let is_gone = gone.load(std::sync::atomic::Ordering::Relaxed);
+                Ok(json!({"nodeId": if is_gone { 0 } else { 7 }}))
+            });
+            let target = Target::Selector("#save".into());
+            let error = look_at(&cdp, target).unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound, "{method}: {error}");
+        }
     }
 
     #[test]

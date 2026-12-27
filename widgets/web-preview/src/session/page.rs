@@ -62,10 +62,7 @@ impl Default for Limits {
             frame: Duration::from_secs(2),
             commit: Duration::from_secs(5),
             picture: Duration::from_secs(10),
-            // The tests compare what was sent call by call, and a question that
-            // comes by the clock would turn up in any that takes a second; the
-            // one about it sets its own time.
-            title: Duration::from_secs(if cfg!(test) { 3600 } else { 1 }),
+            title: Duration::from_secs(1),
         }
     }
 }

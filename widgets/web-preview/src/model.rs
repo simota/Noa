@@ -204,14 +204,19 @@ impl ConsoleFilter {
     }
 }
 
+impl NetworkEntry {
+    pub fn has_failed(&self) -> bool {
+        self.failure.is_some()
+            || self
+                .status
+                .is_some_and(|status| status >= FIRST_ERROR_STATUS)
+    }
+}
+
 impl NetworkFilter {
     pub fn matches(&self, entry: &NetworkEntry) -> bool {
-        let failed = entry.failure.is_some()
-            || entry
-                .status
-                .is_some_and(|status| status >= FIRST_ERROR_STATUS);
         follows(self.after, entry.seq)
-            && (failed || !self.failed_only)
+            && (entry.has_failed() || !self.failed_only)
             && any_holds(
                 self.text.as_deref(),
                 [
@@ -231,6 +236,99 @@ impl NetworkFilter {
 pub enum Target {
     Selector(String),
     Point { x: f64, y: f64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Moment {
+    pub console: u64,
+    pub network: u64,
+    pub documents: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hit {
+    Target,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Acted {
+    pub tab: u64,
+    pub since: Moment,
+    pub hit: Option<Hit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cover {
+    pub selector: String,
+    pub tag: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sought {
+    Selector(String),
+    UrlPath(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sight {
+    Unknown,
+    Absent,
+    Hidden,
+    Visible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dialog {
+    pub kind: String,
+    pub message: String,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Observed {
+    pub errors: usize,
+    pub failed_requests: usize,
+    pub aborted_requests: usize,
+    pub pending_requests: usize,
+    pub history_gap: bool,
+    pub console_dropped_before: u64,
+    pub network_dropped_before: u64,
+    pub dialogs: Vec<Dialog>,
+    pub console: Vec<ConsoleEntry>,
+    pub network: Vec<NetworkEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutlinedElement {
+    pub role: String,
+    pub name: String,
+    pub tag: String,
+    pub selector: String,
+    pub rect: CssRect,
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outline {
+    pub total: usize,
+    pub frames: usize,
+    pub shadow_roots: usize,
+    pub elements: Vec<OutlinedElement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -361,6 +459,10 @@ pub struct SessionView {
     pub turn: u64,
     #[serde(default)]
     pub tabs: Vec<TabView>,
+    #[serde(default)]
+    pub now: Option<Moment>,
+    #[serde(default)]
+    pub load_since: Option<Moment>,
 }
 
 impl SessionView {

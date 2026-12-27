@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
-    Annotation, ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, FrameMeta,
-    NetworkEntry, NetworkFilter, Note, PromptDraft, Recording, SessionView, Target, Viewport,
+    Acted, Annotation, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback,
+    FrameMeta, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline, PromptDraft,
+    Recording, SessionView, Sight, Sought, Target, Viewport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,37 @@ pub enum InputEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyPress {
+    pub key: String,
+    pub code: String,
+    pub key_code: u32,
+    pub text: Option<String>,
+    pub command: Option<String>,
+    pub mods: Mods,
+}
+
+impl From<KeyPress> for InputEvent {
+    fn from(press: KeyPress) -> Self {
+        let KeyPress {
+            key,
+            code,
+            key_code,
+            text,
+            command,
+            mods,
+        } = press;
+        InputEvent::Key {
+            key,
+            code,
+            key_code,
+            text,
+            command,
+            mods,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UploadTo {
@@ -126,11 +158,29 @@ pub enum Request {
         target: Target,
         button: Button,
         count: u32,
+        #[serde(default)]
+        accept_dialog: Option<String>,
     },
     Type {
         text: String,
         target: Option<Target>,
         submit: bool,
+        #[serde(default)]
+        clear: bool,
+    },
+    Press {
+        key: KeyPress,
+    },
+    Probe {
+        sought: Sought,
+    },
+    Observe {
+        since: Moment,
+        with_entries: bool,
+    },
+    Outline {
+        within: Option<String>,
+        limit: usize,
     },
     Console {
         filter: ConsoleFilter,
@@ -260,6 +310,11 @@ pub struct Shot {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    Acted(Acted),
+    Covered(Cover),
+    Sight(Sight),
+    Observed(Box<Observed>),
+    Outline(Outline),
     Session(Box<SessionView>),
     Console(Vec<ConsoleEntry>),
     Network(Vec<NetworkEntry>),

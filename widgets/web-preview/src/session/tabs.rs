@@ -890,6 +890,7 @@ mod tests {
         let cdp = &stage.browser.cdp;
         cdp.hold("Input.insertText");
         let typing = Request::Type {
+            clear: false,
             text: "first".into(),
             target: None,
             submit: false,
@@ -1173,6 +1174,7 @@ mod tests {
             cdp.hold(method);
         }
         let typing = || Request::Type {
+            clear: false,
             text: "a".into(),
             target: None,
             submit: false,
@@ -1301,6 +1303,7 @@ mod tests {
         use crate::wire::{HistoryStep, InputEvent};
 
         let click = Request::Click {
+            accept_dialog: None,
             target: Target::Point { x: 1.0, y: 2.0 },
             button: crate::wire::Button::Left,
             count: 1,
@@ -1465,11 +1468,13 @@ mod tests {
         use crate::model::Target;
 
         let click = || Request::Click {
+            accept_dialog: None,
             target: Target::Point { x: 1.0, y: 2.0 },
             button: crate::wire::Button::Left,
             count: 1,
         };
         let typing = || Request::Type {
+            clear: false,
             text: "a".into(),
             target: None,
             submit: false,

@@ -27,8 +27,9 @@ use crate::limits::{
     MAX_STILLS, STOP_GRACE,
 };
 use crate::model::{
-    Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level, Load,
-    Mark, Note, Phase, PromptDraft, Recording, SessionView, TabView, Target, Viewport,
+    Acted, Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level,
+    Load, Mark, Moment, Note, Phase, PromptDraft, Recording, SessionView, TabView, Target,
+    Viewport,
 };
 use crate::outbox::Outbox;
 use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
@@ -331,6 +332,8 @@ pub(super) struct State {
     pub(super) url: String,
     pub(super) title: String,
     pub(super) load: Load,
+    documents: u64,
+    load_since: Moment,
     pub(super) can_go_back: bool,
     pub(super) can_go_forward: bool,
     pub(super) viewport: Viewport,
@@ -404,6 +407,8 @@ impl State {
             url: String::new(),
             title: String::new(),
             load: Load::Blank,
+            documents: 0,
+            load_since: Moment::default(),
             can_go_back: false,
             can_go_forward: false,
             viewport,
@@ -429,6 +434,27 @@ impl State {
             published: None,
             board,
         }
+    }
+
+    pub(super) fn moment(&self) -> Moment {
+        let (console, network) = self.recorder.seqs();
+        Moment {
+            console,
+            network,
+            documents: self.documents,
+        }
+    }
+
+    pub(super) fn begin_a_load(&mut self) {
+        self.load_since = self.moment();
+    }
+
+    pub(super) fn acted(&self) -> Reply {
+        Reply::Acted(Acted {
+            tab: self.tab,
+            since: self.moment(),
+            hit: None,
+        })
     }
 
     pub(super) fn view(&mut self) -> SessionView {
@@ -460,6 +486,8 @@ impl State {
             tab: self.tab,
             turn: self.board.turn_of(self.tab),
             tabs: self.tabs(),
+            now: Some(self.moment()),
+            load_since: Some(self.load_since),
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -733,6 +761,7 @@ impl State {
     }
 
     pub(super) fn begin_another_document(&mut self) {
+        self.documents += 1;
         self.take_the_unseen_boxes_away();
         self.is_picture_outdated = true;
         if let Some(film) = &mut self.film {
@@ -1635,6 +1664,12 @@ impl Worker {
             Request::Attach | Request::Status => Ok(Reply::Session(Box::new(self.state.view()))),
             Request::Console { filter } => Ok(Reply::Console(self.state.recorder.console(&filter))),
             Request::Network { filter } => Ok(Reply::Network(self.state.recorder.network(&filter))),
+            Request::Observe {
+                since,
+                with_entries,
+            } => Ok(Reply::Observed(Box::new(
+                self.state.recorder.observe(since, with_entries),
+            ))),
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
             Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
             _ if self.ending.is_some() => Err(self.end_error()),
@@ -4082,6 +4117,7 @@ mod tests {
         assert!(notes[0].rect.is_none() && notes[1].rect.is_some());
         stage
             .ask_from_shell(Request::Click {
+                accept_dialog: None,
                 target: Target::Point { x: 12.0, y: 34.0 },
                 button: crate::wire::Button::Left,
                 count: 1,

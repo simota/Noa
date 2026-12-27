@@ -7,17 +7,21 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::devtools::{shown_exception, shown_text, shown_title, shown_url, text_of};
+use super::devtools::{ABORTED, path_in, shown_exception, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
-    self, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput, Point,
-    SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn, keeping_cause,
+    self, Aim, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput,
+    Point, SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn,
+    keeping_cause,
 };
 use super::{Answer, Origin};
 use crate::browser::{BLANK, CallId, Cdp, CdpEvent, CdpSignal, Order, is_blank};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
-use crate::model::{FileChooser, FrozenFrame, ImageFormat, Level, Load, Mark, Target, Viewport};
+use crate::model::{
+    FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, Outline, Sight, Sought, Target,
+    Viewport,
+};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
@@ -40,7 +44,6 @@ const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const SELECT_MENUS: &str = include_str!("select.js");
 const SELECT_WORLD: &str = "noa-select-menus";
-const ABORTED: &str = "net::ERR_ABORTED";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -128,6 +131,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Console { .. }
         | Request::Network { .. }
         | Request::Inspect { .. }
+        | Request::Observe { .. }
         | Request::Screenshot { full_page: false }
         | Request::Notes
         | Request::PageWidth
@@ -148,6 +152,9 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Input { .. }
         | Request::Click { .. }
         | Request::Type { .. }
+        | Request::Press { .. }
+        | Request::Probe { .. }
+        | Request::Outline { .. }
         | Request::Upload { .. }
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
@@ -224,6 +231,8 @@ struct Job {
     answer: Option<Answers>,
     window: Option<u64>,
     outcome: Reply,
+    confirm_to_accept: Option<String>,
+    has_pressed: bool,
     changes_page: bool,
     may_move_focus: bool,
     unanswered: usize,
@@ -265,8 +274,10 @@ enum Then {
     Insert {
         text: String,
         submit: bool,
+        clear: bool,
     },
     Submit,
+    Ask,
     Uploaded {
         chooser: Option<u64>,
     },
@@ -393,13 +404,32 @@ struct ChooserInput {
 
 enum Search {
     Node(Inquiry<i64>, NodeFor),
-    Place(Inquiry<Option<Point>>, Button, u32),
+    Aim(Inquiry<Aim>, Button, u32),
 }
 
 enum NodeFor {
-    Click { button: Button, count: u32 },
-    Typing { text: String, submit: bool },
-    Upload { files: Vec<PathBuf> },
+    Click {
+        button: Button,
+        count: u32,
+    },
+    Typing {
+        text: String,
+        submit: bool,
+        clear: bool,
+    },
+    Upload {
+        files: Vec<PathBuf>,
+    },
+}
+
+enum Asking {
+    Sight(Inquiry<Sight>),
+    Outline(Inquiry<Outline>),
+    Field {
+        course: Inquiry<bool>,
+        text: String,
+        submit: bool,
+    },
 }
 
 struct Searching {
@@ -711,6 +741,7 @@ pub(super) struct Page {
     looks: VecDeque<Look>,
     looking: Option<Looking>,
     searching: Option<Searching>,
+    asking: HashMap<u64, Asking>,
     in_picture: Option<InPicture>,
     navigation: Navigation,
     leaving: Option<Leaving>,
@@ -877,6 +908,7 @@ impl Page {
                 looks: VecDeque::new(),
                 looking: None,
                 searching: None,
+                asking: HashMap::new(),
                 in_picture: None,
                 navigation: Navigation::of_a_loaded_page(),
                 leaving: None,
@@ -998,6 +1030,8 @@ impl Page {
                 answer,
                 window: None,
                 outcome: Reply::Done,
+                confirm_to_accept: None,
+                has_pressed: false,
                 changes_page,
                 may_move_focus: false,
                 unanswered: 0,
@@ -1063,6 +1097,15 @@ impl Page {
                 let width = state.frozen.as_ref().map(|frame| frame.css_width);
                 return reply(answer, Ok(plain(Reply::Value(json!(width)))));
             }
+            Request::Probe {
+                sought: Sought::UrlPath(path),
+            } => {
+                let sight = match path_in(&state.url) == path {
+                    true => Sight::Visible,
+                    false => Sight::Absent,
+                };
+                return reply(answer, Ok(plain(Reply::Sight(sight))));
+            }
             Request::DismissChooser { id } => {
                 self.close_file_chooser_numbered(state, id);
                 return reply(answer, Ok(plain(Reply::Done)));
@@ -1088,6 +1131,7 @@ impl Page {
             Request::Input { .. }
             | Request::Click { .. }
             | Request::Type { .. }
+            | Request::Press { .. }
             | Request::Upload { .. }
             | Request::Evaluate { .. } => {
                 let request = match for_the_chooser_open_now(request, state.file_chooser) {
@@ -1095,13 +1139,36 @@ impl Page {
                     Err(error) => return reply(answer, Err(error)),
                 };
                 let job = self.begin(place, Some(answer), true, WhenLate::NotStarted);
-                if let (Origin::Widget(window), Some(job)) = (origin, self.jobs.get_mut(&job)) {
-                    job.window = Some(window);
+                if let Some(job) = self.jobs.get_mut(&job) {
+                    match origin {
+                        Origin::Widget(window) => job.window = Some(window),
+                        Origin::Cli => job.outcome = state.acted(),
+                    }
                 }
                 self.waiting.push_back((job, request));
                 return self.start_waiting(state);
             }
-            Request::History { step } => self.walk(state, place, step, answer),
+            Request::History { step } => {
+                let outcome = match (origin, step) {
+                    (Origin::Cli, HistoryStep::Reload) => state.acted(),
+                    _ => Reply::Done,
+                };
+                let job = self.walk(state, place, step, answer);
+                if let Some(job) = self.jobs.get_mut(&job) {
+                    job.outcome = outcome;
+                }
+                job
+            }
+            Request::Probe {
+                sought: Sought::Selector(selector),
+            } => {
+                let sight = inspect::sight_of(selector, self.main_frame.clone());
+                self.ask_the_page(place, Asking::Sight(sight), answer)
+            }
+            Request::Outline { within, limit } => {
+                let outline = inspect::outline_of(within, limit, self.main_frame.clone());
+                self.ask_the_page(place, Asking::Outline(outline), answer)
+            }
             Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
             Request::PageWidth => {
                 let job = self.begin(place, Some(answer), false, WhenLate::Timeout);
@@ -1174,7 +1241,7 @@ impl Page {
             || self.dropping.is_some()
             || drops && self.is_using_nodes()
             || gives_files && is_giving_files()
-            || matches!(request, Request::Type { .. }) && may_lose_focus()
+            || matches!(request, Request::Type { .. } | Request::Press { .. }) && may_lose_focus()
             || looks_up_an_element && self.is_using_nodes()
     }
 
@@ -1208,6 +1275,9 @@ impl Page {
                 job.may_move_focus = true;
                 job.until = Instant::now() + self.limits.answer;
                 job.when_late = WhenLate::Unknown;
+                if let Reply::Acted(acted) = &mut job.outcome {
+                    acted.since = state.moment();
+                }
             }
             self.start(state, job, request);
             self.settle(job);
@@ -1252,14 +1322,24 @@ impl Page {
                 target,
                 button,
                 count,
-            } => self.click(job, target, button, count),
+                accept_dialog,
+            } => {
+                if let Some(job) = self.jobs.get_mut(&job) {
+                    job.confirm_to_accept = accept_dialog;
+                }
+                self.click(job, target, button, count);
+            }
             Request::Type {
                 text,
                 target,
                 submit,
+                clear,
             } => {
                 self.typing = Some(job);
-                self.type_text(job, text, target, submit);
+                self.type_text(job, text, target, submit, clear);
+            }
+            Request::Press { key } => {
+                self.hand_over(job, &key.into());
             }
             Request::Upload { to, files } => {
                 if let Err(error) = self.upload(state, job, to, files) {
@@ -1429,7 +1509,7 @@ impl Page {
         };
         let next = self.steps.values().find_map(|Sent { step, .. }| match step.then {
             _ if step.job != Some(typing) => None,
-            Then::Insert { .. } => Some(Error::new(
+            Then::Insert { .. } | Then::Ask => Some(Error::new(
                 ErrorCode::Conflict,
                 format!("{cause}、入力を中止しました"),
             )),
@@ -1595,6 +1675,7 @@ impl Page {
         self.stop_acting(state, LEAVES);
         self.left_for_blank = false;
         self.await_a_picture_anew(state);
+        state.begin_a_load();
         state.load = Load::Loading;
         state.url.clone_from(&url);
         state.replace_the_target();
@@ -1823,13 +1904,19 @@ impl Page {
                 Turn::Ends(Ok(node)) => return self.use_the_node(job, node, purpose),
                 Turn::Ends(Err(error)) => return self.finish(job, Err(error)),
             },
-            Search::Place(mut inquiry, button, count) => match inquiry.go_on(answer) {
-                Turn::Asks(command) => (command, Search::Place(inquiry, button, count)),
-                Turn::Ends(place) => {
+            Search::Aim(mut inquiry, button, count) => match inquiry.go_on(answer) {
+                Turn::Asks(command) => (command, Search::Aim(inquiry, button, count)),
+                Turn::Ends(aim) => {
                     self.may_act(job);
-                    return match place {
-                        Ok(Some(place)) => self.click_at(job, place, button, count),
-                        Ok(None) => self.finish(job, Err(not_shown())),
+                    return match aim {
+                        Ok(Aim::At(place, hit)) => {
+                            self.tell_what_is_hit(job, hit);
+                            self.click_at(job, place, button, count);
+                        }
+                        Ok(Aim::Covered(cover)) => {
+                            self.finish(job, Ok(plain(Reply::Covered(cover))));
+                        }
+                        Ok(Aim::NotShown) => self.finish(job, Err(not_shown())),
                         Err(error) => self.finish(job, Err(error)),
                     };
                 }
@@ -1864,19 +1951,73 @@ impl Page {
                     count,
                 },
             ),
-            NodeFor::Typing { text, submit } => {
+            NodeFor::Typing {
+                text,
+                submit,
+                clear,
+            } => {
                 self.may_act(job);
                 self.send(
                     "DOM.focus",
                     json!({"nodeId": node}),
                     Some(job),
-                    Then::Insert { text, submit },
+                    Then::Insert {
+                        text,
+                        submit,
+                        clear,
+                    },
                 );
                 self.has_acted(job, Act::Other);
             }
             NodeFor::Upload { files } => {
                 let session = self.session.clone();
                 self.look_at_the_input(job, session, json!({"nodeId": node}), None, files);
+            }
+        }
+    }
+
+    fn tell_what_is_hit(&mut self, job: u64, hit: Hit) {
+        let outcome = self.jobs.get_mut(&job).map(|job| &mut job.outcome);
+        if let Some(Reply::Acted(acted)) = outcome {
+            acted.hit = Some(hit);
+        }
+    }
+
+    fn ask_the_page(&mut self, place: Place, asking: Asking, answer: Answers) -> u64 {
+        let job = self.begin(place, Some(answer), false, WhenLate::Timeout);
+        self.go_on_asking(job, asking, None);
+        job
+    }
+
+    fn go_on_asking(&mut self, job: u64, mut asking: Asking, answer: Option<Result<Value>>) {
+        let ended = match &mut asking {
+            Asking::Sight(course) => match course.go_on(answer) {
+                Turn::Asks(command) => Err(command),
+                Turn::Ends(sight) => Ok(sight.map(Reply::Sight)),
+            },
+            Asking::Outline(course) => match course.go_on(answer) {
+                Turn::Asks(command) => Err(command),
+                Turn::Ends(outline) => Ok(outline.map(Reply::Outline)),
+            },
+            Asking::Field {
+                course,
+                text,
+                submit,
+            } => match course.go_on(answer) {
+                Turn::Asks(command) => Err(command),
+                Turn::Ends(Ok(true)) => {
+                    let (text, submit) = (std::mem::take(text), *submit);
+                    return self.replace_what_is_selected(job, text, submit);
+                }
+                Turn::Ends(Ok(false)) => Ok(Err(no_field_to_clear())),
+                Turn::Ends(Err(error)) => Ok(Err(error)),
+            },
+        };
+        match ended {
+            Ok(result) => self.finish(job, result.map(plain)),
+            Err(Command { method, params, .. }) => {
+                self.asking.insert(job, asking);
+                self.send(method, params, Some(job), Then::Ask);
             }
         }
     }
@@ -1920,6 +2061,9 @@ impl Page {
                 mods,
             });
         }
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.has_pressed = true;
+        }
         for event in &events {
             if !self.hand_over(job, event) {
                 return;
@@ -1927,12 +2071,53 @@ impl Page {
         }
     }
 
-    fn type_text(&mut self, job: u64, text: String, target: Option<Target>, submit: bool) {
-        let Some(target) = target else {
-            return self.insert(job, text, submit);
+    fn type_text(
+        &mut self,
+        job: u64,
+        text: String,
+        target: Option<Target>,
+        submit: bool,
+        clear: bool,
+    ) {
+        match target {
+            Some(target) => {
+                let purpose = NodeFor::Typing {
+                    text,
+                    submit,
+                    clear,
+                };
+                self.search(job, Search::Node(inspect::node_of(target), purpose));
+            }
+            None if clear => self.replace(job, text, submit),
+            None => self.insert(job, text, submit),
+        }
+    }
+
+    fn replace(&mut self, job: u64, text: String, submit: bool) {
+        let course = inspect::field_to_replace(self.main_frame.clone());
+        let asking = Asking::Field {
+            course,
+            text,
+            submit,
         };
-        let purpose = NodeFor::Typing { text, submit };
-        self.search(job, Search::Node(inspect::node_of(target), purpose));
+        self.go_on_asking(job, asking, None);
+    }
+
+    fn replace_what_is_selected(&mut self, job: u64, text: String, submit: bool) {
+        if text.is_empty() {
+            let delete = InputEvent::Key {
+                key: "Backspace".into(),
+                code: "Backspace".into(),
+                key_code: 8,
+                text: None,
+                command: Some("deleteBackward".into()),
+                mods: Mods::default(),
+            };
+            if !self.hand_over(job, &delete) {
+                return;
+            }
+        }
+        self.insert(job, text, submit);
     }
 
     fn insert(&mut self, job: u64, text: String, submit: bool) {
@@ -2926,6 +3111,13 @@ impl Page {
             (Then::HearsOfLeaving, _) => self.leaving = None,
             (Then::Look, Some(job)) => self.on_look(state, job, answer),
             (Then::Search, Some(job)) => self.on_search(state, job, answer),
+            (Then::Ask, Some(job)) => {
+                if let Some(asking) = self.asking.remove(&job)
+                    && self.is_wanted(job)
+                {
+                    self.go_on_asking(job, asking, Some(answer));
+                }
+            }
             (
                 Then::Dropped {
                     taker: Some(taker), ..
@@ -2985,7 +3177,11 @@ impl Page {
                 count,
             } => self.search(
                 job,
-                Search::Place(inspect::place_to_click(node), button, count),
+                Search::Aim(
+                    inspect::aim_at(node, self.main_frame.clone()),
+                    button,
+                    count,
+                ),
             ),
             Then::ClickAt {
                 point,
@@ -3000,7 +3196,12 @@ impl Page {
                     self.finish(job, Err(outside(screen)));
                 }
             }
-            Then::Insert { text, submit } => self.insert(job, text, submit),
+            Then::Insert {
+                text,
+                submit,
+                clear: true,
+            } => self.replace(job, text, submit),
+            Then::Insert { text, submit, .. } => self.insert(job, text, submit),
             Then::UploadPlace(giving) => {
                 if let Err(error) = self.give(state, job, giving, &answer["node"]) {
                     self.finish(job, Err(error));
@@ -3053,6 +3254,7 @@ impl Page {
             | Then::LetGo
             | Then::Look
             | Then::Search
+            | Then::Ask
             | Then::Resized(_)
             | Then::CastStarted(_)
             | Then::BoxSeen { .. }
@@ -3335,18 +3537,12 @@ impl Page {
             }
             "Page.javascriptDialogOpening" => {
                 let kind = text_of(params, "type");
-                self.tell(
-                    from,
-                    "Page.handleJavaScriptDialog",
-                    json!({"accept": kind == "beforeunload"}),
-                );
-                state.recorder.note(
-                    Level::Warning,
-                    &format!(
-                        "ダイアログを閉じました（{kind}）: {}",
-                        shown_text(text_of(params, "message"))
-                    ),
-                );
+                let message = text_of(params, "message");
+                let accept = kind == "beforeunload"
+                    || kind == "confirm" && from_page && self.takes_the_one_to_accept(message);
+                let how = json!({"accept": accept});
+                self.tell(from, "Page.handleJavaScriptDialog", how);
+                state.recorder.on_dialog(kind, message, accept);
             }
             "Target.targetCreated" => {
                 let info = &params["targetInfo"];
@@ -3376,6 +3572,17 @@ impl Page {
         }
         state.recorder.on_event(event);
         None
+    }
+
+    fn takes_the_one_to_accept(&mut self, message: &str) -> bool {
+        let mut pressing = self
+            .jobs
+            .values_mut()
+            .filter(|job| job.has_pressed && job.answer.is_some());
+        pressing.any(|job| {
+            let is_it = |wanted: &mut String| wanted == message;
+            job.confirm_to_accept.take_if(is_it).is_some()
+        })
     }
 
     fn on_page_event(&mut self, state: &mut State, method: &str, params: &Value) {
@@ -3992,6 +4199,13 @@ fn not_held(error: Error) -> Error {
     keeping_cause(error, ErrorCode::Unavailable, failed)
 }
 
+fn no_field_to_clear() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "消去できる入力欄にフォーカスがないため、入力しませんでした",
+    )
+}
+
 fn not_shown() -> Error {
     Error::new(
         ErrorCode::NotFound,
@@ -4374,6 +4588,7 @@ mod tests {
 
     fn click(target: Target, count: u32) -> Request {
         Request::Click {
+            accept_dialog: None,
             target,
             button: Button::Left,
             count,
@@ -7387,6 +7602,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let window = Outbox::new();
         stage.host.attach(window.clone());
         let typed = |target: Option<Target>| Request::Type {
+            clear: false,
             text: "a".into(),
             target,
             submit: false,
@@ -7807,11 +8023,13 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let window = Outbox::new();
         stage.host.attach(window.clone());
         let absent = Request::Type {
+            clear: false,
             text: "a".into(),
             target: Some(selector("#absent")),
             submit: false,
         };
         let nothing = Request::Type {
+            clear: false,
             text: String::new(),
             target: None,
             submit: false,
@@ -9691,6 +9909,192 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         assert!(stage.notices()[0].contains("本当に？"));
     }
 
+    const PRESSES: &str = "Input.dispatchMouseEvent";
+    const ASKS: &str = "Do it?";
+
+    fn click_that_accepts(message: &str) -> Request {
+        Request::Click {
+            target: Target::Point { x: 1.0, y: 2.0 },
+            button: Button::Left,
+            count: 1,
+            accept_dialog: Some(message.into()),
+        }
+    }
+
+    fn open_a_dialog(stage: &Stage, session: Option<&str>, kind: &str, message: &str) -> bool {
+        let answers = "Page.handleJavaScriptDialog";
+        let before = stage.browser.cdp.calls_of(answers).len();
+        let dialog = json!({"type": kind, "message": message});
+        stage.emit(session, "Page.javascriptDialogOpening", dialog);
+        let calls = stage.wait_for_calls(answers, before + 1);
+        calls[before].params["accept"].as_bool().unwrap()
+    }
+
+    #[test]
+    fn only_the_named_confirm_that_opens_during_the_click_is_accepted_and_once() {
+        let stage = Stage::opened();
+        assert!(!open_a_dialog(&stage, PAGE, "confirm", ASKS));
+        stage.browser.cdp.hold(PRESSES);
+        let click = click_that_accepts(ASKS);
+        let clicked = stage.host.submit(click, Origin::Cli);
+        stage.wait_for_calls(PRESSES, 3);
+        assert!(!open_a_dialog(&stage, PAGE, "confirm", "Do another thing?"));
+        assert!(!open_a_dialog(&stage, PAGE, "prompt", ASKS));
+        assert!(!open_a_dialog(&stage, Some("child"), "confirm", ASKS));
+        assert!(open_a_dialog(&stage, PAGE, "confirm", ASKS));
+        assert!(!open_a_dialog(&stage, PAGE, "confirm", ASKS));
+        stage.browser.cdp.release(PRESSES);
+        let Reply::Acted(acted) = wait_for(&clicked).unwrap().reply else {
+            panic!("the click told nothing");
+        };
+        let since = acted.since;
+        let with_entries = false;
+        let observe = Request::Observe {
+            since,
+            with_entries,
+        };
+        let Ok(Reply::Observed(observed)) = stage.ask(observe) else {
+            panic!("nothing was observed");
+        };
+        let accepted: Vec<bool> = observed.dialogs.iter().map(|d| d.accepted).collect();
+        assert_eq!(accepted, [false, false, false, true, false]);
+        assert!(!open_a_dialog(&stage, PAGE, "confirm", ASKS));
+    }
+
+    fn tells_what_is_hit(stage: &Stage, told: &'static str) {
+        stage
+            .browser
+            .cdp
+            .answer_with("Runtime.callFunctionOn", move |call| {
+                let function = call.params["functionDeclaration"].as_str().unwrap();
+                let asks_what_is_hit = function.contains("isTransparent");
+                Ok(if asks_what_is_hit {
+                    json!({"result": {"value": told}})
+                } else if call.params["returnByValue"] == true {
+                    json!({"result": {"value": {"selector": "#over", "tag": "div", "text": ""}}})
+                } else {
+                    json!({"result": {"objectId": "over"}})
+                })
+            });
+    }
+
+    #[test]
+    fn a_click_on_a_covered_element_presses_nothing_and_names_what_lies_over_it() {
+        let stage = Stage::opened();
+        for (told, hit) in [("target", Hit::Target), ("unknown", Hit::Unknown)] {
+            tells_what_is_hit(&stage, told);
+            let clicked = stage.ask_from_shell(click(selector("#save"), 1));
+            let Ok(Reply::Acted(acted)) = clicked else {
+                panic!("{clicked:?}");
+            };
+            assert_eq!(acted.hit, Some(hit));
+        }
+        tells_what_is_hit(&stage, "covered");
+        let calls = stage.calls_during(|| {
+            let clicked = stage.ask_from_shell(click(selector("#save"), 1));
+            let Ok(Reply::Covered(cover)) = clicked else {
+                panic!("{clicked:?}");
+            };
+            assert_eq!(cover.selector, "#over");
+        });
+        assert!(!methods(&calls).contains(&PRESSES));
+    }
+
+    #[test]
+    fn an_action_is_dated_when_it_starts_and_not_when_it_was_asked() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Input.insertText");
+        drop(stage.later(typed("A", "#a", false)));
+        stage.wait_for_calls("Input.insertText", 1);
+        let click = click(Target::Point { x: 1.0, y: 2.0 }, 1);
+        let clicked = stage.host.submit(click, Origin::Cli);
+        stage.emit(
+            PAGE,
+            "Runtime.consoleAPICalled",
+            json!({"type": "error", "args": [{"type": "string", "value": "of the typing"}]}),
+        );
+        let before = stage.until(|view| view.console_seq > 0).console_seq;
+        stage.browser.cdp.release("Input.insertText");
+        let Reply::Acted(acted) = wait_for(&clicked).unwrap().reply else {
+            panic!("the click told nothing");
+        };
+        assert_eq!(acted.since.console, before);
+    }
+
+    #[test]
+    fn a_reload_from_the_shell_tells_the_document_it_replaces() {
+        let stage = Stage::opened();
+        let documents = stage.view().now.unwrap().documents;
+        let Ok(Reply::Acted(acted)) = stage.ask_from_shell(RELOAD) else {
+            panic!("the reload told nothing");
+        };
+        assert_eq!(acted.since.documents, documents);
+        stage.commit(HOME);
+        stage.until(|view| view.now.unwrap().documents == documents + 1);
+        assert_eq!(stage.ask(RELOAD), Ok(Reply::Done));
+    }
+
+    #[test]
+    fn text_replaces_only_what_was_selected_in_a_field() {
+        let clearing = |text: &str| Request::Type {
+            clear: true,
+            text: text.into(),
+            target: Some(selector("#name")),
+            submit: false,
+        };
+        let selects = |stage: &Stage, value: Value| {
+            let selected = json!({"result": {"value": value}});
+            stage
+                .browser
+                .cdp
+                .answer("Runtime.callFunctionOn", Ok(selected));
+        };
+        let types = ["Input.insertText", "Input.dispatchKeyEvent"];
+        let stage = Stage::opened();
+        selects(&stage, json!(true));
+        stage.ask(clearing("new")).unwrap();
+        assert_eq!(stage.browser.cdp.calls_of(types[0]).len(), 1);
+        assert!(stage.browser.cdp.calls_of(types[1]).is_empty());
+        stage.ask(clearing("")).unwrap();
+        let keys = stage.browser.cdp.calls_of(types[1]);
+        assert_eq!(keys[0].params["key"], "Backspace");
+        selects(&stage, json!(false));
+        assert_eq!(code(stage.ask(clearing("new"))), ErrorCode::NotFound);
+        assert_eq!(stage.browser.cdp.calls_of(types[0]).len(), 1);
+    }
+
+    #[test]
+    fn a_look_for_a_condition_does_not_hold_up_what_a_person_does() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold("Page.createIsolatedWorld");
+        let sought = Sought::Selector(".toast".into());
+        let looking = stage.host.submit(Request::Probe { sought }, Origin::Cli);
+        stage.wait_for_calls("Page.createIsolatedWorld", 1);
+        let press = stage.input(mouse_press(Button::Left));
+        assert_eq!(stage.ask(press), Ok(Reply::Done));
+        stage.browser.cdp.pass("Page.createIsolatedWorld");
+        stage.freeze();
+        let sought = Sought::Selector(".toast".into());
+        let refused = stage.ask_from_shell(Request::Probe { sought });
+        assert_eq!(code(refused), ErrorCode::Conflict);
+        drop(looking);
+    }
+
+    #[test]
+    fn a_path_is_compared_whole_and_without_the_query() {
+        let stage = Stage::opened();
+        show_within(&stage, "http://localhost:3000/orders?token=a#top");
+        for (path, sight) in [
+            ("/orders", Sight::Visible),
+            ("/order", Sight::Absent),
+            ("/", Sight::Absent),
+        ] {
+            let sought = Sought::UrlPath(path.into());
+            let seen = stage.ask(Request::Probe { sought });
+            assert_eq!(seen, Ok(Reply::Sight(sight)), "{path}");
+        }
+    }
+
     #[test]
     fn a_click_scrolls_to_the_element_and_hits_its_centre() {
         let stage = Stage::opened();
@@ -9749,6 +10153,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     fn typing_focuses_inserts_and_submits_in_this_order() {
         let stage = Stage::opened();
         let type_into = |target| Request::Type {
+            clear: false,
             text: "日本語".into(),
             target,
             submit: true,
@@ -9861,7 +10266,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let stage = Stage::opened();
         let calls = stage.calls_during(|| {
             let click = click(Target::Point { x: 1.0, y: 2.0 }, 1);
-            assert_eq!(stage.ask_from_shell(click), Ok(Reply::Done));
+            stage.ask_from_shell(click).unwrap();
         });
         let expected = [
             ("mouseMoved", "none", 0),
@@ -10195,6 +10600,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
                 evaluate("document.body.remove()"),
                 click(Target::Point { x: 1.0, y: 1.0 }, 1),
                 Request::Type {
+                    clear: false,
                     text: "x".into(),
                     target: None,
                     submit: false,
@@ -11766,6 +12172,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
 
     fn typed(text: &str, field: &str, submit: bool) -> Request {
         Request::Type {
+            clear: false,
             text: text.into(),
             target: Some(selector(field)),
             submit,

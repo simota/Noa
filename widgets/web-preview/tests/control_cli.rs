@@ -14,9 +14,9 @@ use tempfile::TempDir;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::limits::MAX_CLIENT_JSON;
 use web_preview::model::{
-    Annotation, ConsoleEntry, ConsoleFilter, ConsoleSource, CssRect, ElementInfo, Feedback,
-    FrozenFrame, Level, Load, Mark, NetworkEntry, NetworkFilter, Phase, PromptDraft, SessionView,
-    Target, Viewport,
+    Acted, Annotation, ConsoleEntry, ConsoleFilter, ConsoleSource, Cover, CssRect, Dialog,
+    ElementInfo, Feedback, FrozenFrame, Hit, Level, Load, Mark, Moment, NetworkEntry,
+    NetworkFilter, Observed, Phase, PromptDraft, SessionView, Sight, Sought, Target, Viewport,
 };
 use web_preview::outbox::Outbox;
 use web_preview::paths;
@@ -25,8 +25,10 @@ use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 17] = [
+const COMMANDS: [&str; 22] = [
     "open",
+    "reload",
+    "viewport",
     "status",
     "screenshot",
     "record",
@@ -35,15 +37,23 @@ const COMMANDS: [&str; 17] = [
     "console",
     "network",
     "inspect",
+    "outline",
     "click",
     "type",
+    "press",
     "upload",
+    "wait",
     "evaluate",
     "feedback",
     "tab",
     "close",
     "serve",
 ];
+const BEFORE: Moment = Moment {
+    console: 2,
+    network: 3,
+    documents: 1,
+};
 const PNG: &[u8] = b"a picture";
 const WELL_BEFORE_THE_DEFAULT_LIMIT: Duration = Duration::from_secs(20);
 
@@ -53,6 +63,8 @@ fn skill() -> PathBuf {
 
 fn view(load: Load) -> SessionView {
     SessionView {
+        now: Some(BEFORE),
+        load_since: None,
         revision: 4,
         identity: "/repo".into(),
         phase: Phase::Ready,
@@ -592,6 +604,19 @@ fn a_screenshot_is_a_path_and_never_replaces_a_file() {
     assert_eq!(std::fs::read(&copy).unwrap(), b"kept");
 }
 
+fn listing(reply: Reply) -> Preview {
+    Place::new().preview(move |request| {
+        Some(Ok(match request {
+            Request::Observe { .. } => Reply::Observed(Box::new(Observed {
+                console_dropped_before: 7,
+                network_dropped_before: 3,
+                ..Default::default()
+            })),
+            _ => reply.clone(),
+        }))
+    })
+}
+
 #[test]
 fn console_and_network_pass_their_filters_and_list_under_page() {
     let entry = ConsoleEntry {
@@ -604,7 +629,7 @@ fn console_and_network_pass_their_filters_and_list_under_page() {
         column: Some(1),
         at_ms: 1,
     };
-    let preview = Preview::replying(Reply::Console(vec![entry]));
+    let preview = listing(Reply::Console(vec![entry]));
     let (result, page) = preview.succeeds(&[
         "console",
         "--level=error",
@@ -612,7 +637,8 @@ fn console_and_network_pass_their_filters_and_list_under_page() {
         "--after=8",
         "--limit=5",
     ]);
-    assert_eq!(result, json!({"count": 1, "last_seq": 9}));
+    let told = json!({"count": 1, "last_seq": 9, "dropped_before": 7});
+    assert_eq!(result, told);
     assert_eq!(page["console"][0]["text"], "boom");
     assert_eq!(page["console"][0]["line"], 3);
     let filter = ConsoleFilter {
@@ -621,7 +647,7 @@ fn console_and_network_pass_their_filters_and_list_under_page() {
         text: Some("boom".into()),
         limit: Some(5),
     };
-    assert_eq!(preview.last_request(), Request::Console { filter });
+    assert_eq!(preview.asked()[0], Request::Console { filter });
 
     let entry = NetworkEntry {
         seq: 4,
@@ -637,16 +663,17 @@ fn console_and_network_pass_their_filters_and_list_under_page() {
         request_headers: Vec::new(),
         response_headers: Vec::new(),
     };
-    let preview = Preview::replying(Reply::Network(vec![entry]));
+    let preview = listing(Reply::Network(vec![entry]));
     let (result, page) = preview.succeeds(&["network", "--failed", "--text", "api"]);
-    assert_eq!(result, json!({"count": 1, "last_seq": 4}));
+    let told = json!({"count": 1, "last_seq": 4, "dropped_before": 3});
+    assert_eq!(result, told);
     assert_eq!(page["network"][0]["status"], 500);
     let filter = NetworkFilter {
         failed_only: true,
         text: Some("api".into()),
         ..NetworkFilter::default()
     };
-    assert_eq!(preview.last_request(), Request::Network { filter });
+    assert_eq!(preview.asked()[0], Request::Network { filter });
 }
 
 #[test]
@@ -660,25 +687,104 @@ fn inspect_prints_the_element_under_page() {
     assert_eq!(preview.last_request(), Request::Inspect { target });
 }
 
+fn acted(request: &Request) -> Option<Result<Reply>> {
+    Some(Ok(match request {
+        Request::Status => Reply::Session(Box::new(SessionView {
+            tab: 4,
+            ..view(Load::Loaded)
+        })),
+        Request::InTab { request, .. } => return acted(request),
+        Request::Observe { .. } => Reply::Observed(Box::new(Observed {
+            errors: 1,
+            pending_requests: 2,
+            ..Default::default()
+        })),
+        Request::Probe { .. } => Reply::Sight(Sight::Hidden),
+        _ => Reply::Acted(Acted {
+            tab: 4,
+            since: BEFORE,
+            hit: Some(Hit::Target),
+        }),
+    }))
+}
+
+impl Preview {
+    fn asked(&self) -> Vec<Request> {
+        let state = self.page.0.lock().unwrap();
+        state.requests.iter().map(|r| r.inside().clone()).collect()
+    }
+
+    fn acts_asked(&self) -> Vec<Request> {
+        let looks = |request: &Request| {
+            matches!(
+                request,
+                Request::Status | Request::Observe { .. } | Request::Probe { .. }
+            )
+        };
+        self.asked().into_iter().filter(|r| !looks(r)).collect()
+    }
+}
+
+fn click_on(target: Target) -> Request {
+    Request::Click {
+        target,
+        button: Button::Left,
+        count: 1,
+        accept_dialog: None,
+    }
+}
+
 #[test]
-fn click_and_type_say_what_to_do_and_print_nothing_of_the_page() {
-    let preview = Preview::replying(Reply::Done);
-    let nothing = (Value::Null, Value::Null);
+fn an_action_names_its_tab_and_what_was_seen_since() {
+    let preview = Place::new().preview(acted);
     let line = ["click", "--selector=#save", "--button=right", "--count=2"];
-    assert_eq!(preview.succeeds(&line), nothing);
+    let (result, page) = preview.succeeds(&line);
+    assert_eq!(result["action"], "acknowledged");
     assert_eq!(
-        preview.last_request(),
-        Request::Click {
-            target: target(),
-            button: Button::Right,
-            count: 2,
-        }
+        (&result["tab"], &result["hit"]),
+        (&json!(4), &json!("target"))
     );
-    let line = ["type", "日本語", "--selector", "#save", "--submit"];
-    assert_eq!(preview.succeeds(&line), nothing);
     assert_eq!(
-        preview.last_request(),
+        result["observed"],
+        json!({
+            "until": "acknowledged", "errors_so_far": 1, "failed_requests_so_far": 0,
+            "aborted_requests": 0, "pending_requests": 2, "history_gap": false,
+        })
+    );
+    assert_eq!(page, Value::Null);
+    let state = preview.page.0.lock().unwrap();
+    let is_in_the_tab = |r: &Request| matches!(r, Request::InTab { tab: 4, .. });
+    assert!(state.requests[1..].iter().all(is_in_the_tab));
+    drop(state);
+    let since = BEFORE;
+    let with_entries = false;
+    assert_eq!(
+        preview.asked()[1..],
+        [
+            Request::Click {
+                accept_dialog: None,
+                target: target(),
+                button: Button::Right,
+                count: 2,
+            },
+            Request::Observe {
+                since,
+                with_entries
+            },
+        ]
+    );
+    preview.succeeds(&[
+        "type",
+        "日本語",
+        "--selector",
+        "#save",
+        "--submit",
+        "--clear",
+    ]);
+    assert_eq!(
+        preview.acts_asked()[1],
         Request::Type {
+            clear: true,
             text: "日本語".into(),
             target: Some(target()),
             submit: true,
@@ -687,11 +793,192 @@ fn click_and_type_say_what_to_do_and_print_nothing_of_the_page() {
 }
 
 #[test]
+fn a_report_shows_entries_and_dialogs_under_page() {
+    let preview = Place::new().preview(|request| match request.inside() {
+        Request::Observe { with_entries, .. } => {
+            assert!(with_entries);
+            Some(Ok(Reply::Observed(Box::new(Observed {
+                errors: 1,
+                dialogs: vec![Dialog {
+                    kind: "confirm".into(),
+                    message: "削除しますか?".into(),
+                    accepted: false,
+                }],
+                ..Default::default()
+            }))))
+        }
+        _ => acted(request),
+    });
+    let (_, page) = preview.succeeds(&["press", "Escape", "--report"]);
+    assert_eq!(page["dialogs"][0]["message"], "削除しますか?");
+    assert_eq!(
+        (&page["console"], &page["network"]),
+        (&json!([]), &json!([]))
+    );
+}
+
+#[test]
+fn a_covered_click_is_refused_with_what_lies_over_it() {
+    let preview = Place::new().preview(|request| match request.inside() {
+        Request::Click { .. } => Some(Ok(Reply::Covered(Cover {
+            selector: ".backdrop".into(),
+            tag: "div".into(),
+            text: String::new(),
+        }))),
+        _ => acted(request),
+    });
+    let line = ["click", "--selector=#save"].as_slice();
+    let output = preview.place.run(line);
+    assert_eq!(output.status.code(), Some(1));
+    let printed = printed(line, &output);
+    assert_eq!(printed["error"]["code"], "covered");
+    assert_eq!(printed["result"]["action"], "not_sent");
+    assert_eq!(printed["page"]["hit_target"]["selector"], ".backdrop");
+}
+
+fn seen_after(looks_before: usize, sight: Sight) -> impl FnMut(&Request) -> Option<Result<Reply>> {
+    let mut looks = 0;
+    move |request| match request.inside() {
+        Request::Probe { .. } => {
+            looks += 1;
+            let seen = if looks > looks_before {
+                sight
+            } else {
+                Sight::Absent
+            };
+            Some(Ok(Reply::Sight(seen)))
+        }
+        _ => acted(request),
+    }
+}
+
+#[test]
+fn a_click_waits_in_its_tab_and_clicks_once() {
+    let preview = Place::new().preview(seen_after(3, Sight::Visible));
+    let (result, _) = preview.succeeds(&["click", "--selector=#save", "--until-selector=.toast"]);
+    assert_eq!(result["wait"]["state"], "matched");
+    assert_eq!(result["wait"]["met_before_action"], false);
+    assert_eq!(result["observed"]["until"], "condition_met");
+    assert_eq!(preview.acts_asked(), [click_on(target())]);
+    let sought = Sought::Selector(".toast".into());
+    assert_eq!(preview.asked()[1], Request::Probe { sought });
+}
+
+#[test]
+fn an_action_whose_condition_does_not_come_exits_with_six_and_says_it_was_done() {
+    let line = [
+        "click",
+        "--selector=#save",
+        "--until-selector=.toast",
+        "--timeout-secs=1",
+    ];
+    let mut looks = 0;
+    let is_frozen_later = move |request: &Request| match request.inside() {
+        Request::Probe { .. } => {
+            looks += 1;
+            Some(match looks {
+                1 => Ok(Reply::Sight(Sight::Absent)),
+                _ => Err(Error::new(ErrorCode::Conflict, "注釈")),
+            })
+        }
+        _ => acted(request),
+    };
+    for (preview, state, reason) in [
+        (Place::new().preview(acted), "timed_out", Value::Null),
+        (
+            Place::new().preview(is_frozen_later),
+            "interrupted",
+            json!("conflict"),
+        ),
+    ] {
+        let output = preview.place.run(&line);
+        assert_eq!(output.status.code(), Some(6), "{output:?}");
+        let printed = printed(&line, &output);
+        assert_eq!(printed["error"]["code"], "condition_unmet");
+        assert_eq!(printed["result"]["action"], "acknowledged");
+        assert_eq!(printed["result"]["wait"]["state"], state);
+        assert_eq!(printed["result"]["wait"]["reason"], reason);
+        assert_eq!(printed["result"]["observed"]["until"], state);
+        assert_eq!(preview.acts_asked(), [click_on(target())]);
+    }
+}
+
+#[test]
+fn a_selector_that_cannot_be_read_stops_the_action_before_it_is_sent() {
+    let preview = Place::new().preview(|request| match request.inside() {
+        Request::Probe { .. } => Some(Err(Error::new(ErrorCode::InvalidRequest, "理由"))),
+        _ => acted(request),
+    });
+    let line = ["click", "--selector=#save", "--until-selector=]"].as_slice();
+    let output = preview.place.run(line);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(preview.acts_asked(), []);
+}
+
+#[test]
+fn wait_alone_ends_with_a_timeout_that_keeps_what_was_seen() {
+    let preview = Place::new().preview(acted);
+    let line = ["wait", "--selector=.toast", "--timeout-secs=1"].as_slice();
+    let output = preview.place.run(line);
+    assert_eq!(output.status.code(), Some(1));
+    let printed = printed(line, &output);
+    assert_eq!(printed["error"]["code"], "timeout");
+    assert_eq!(printed["result"]["wait"]["state"], "timed_out");
+    assert_eq!(printed["result"]["observed"]["errors_so_far"], 1);
+    let present = ["wait", "--selector=.toast", "--state=present"];
+    let (result, _) = preview.succeeds(&present);
+    assert_eq!(result["wait"]["state"], "matched");
+}
+
+#[test]
+fn a_reload_waits_for_another_document() {
+    let mut looks = 0;
+    let preview = Place::new().preview(move |request| match request.inside() {
+        Request::Status => {
+            looks += 1;
+            let documents = if looks > 3 { 2 } else { 1 };
+            let now = Some(Moment {
+                documents,
+                ..BEFORE
+            });
+            let shown = SessionView {
+                now,
+                ..view(Load::Loaded)
+            };
+            Some(Ok(Reply::Session(Box::new(shown))))
+        }
+        _ => acted(request),
+    });
+    let (result, _) = preview.succeeds(&["reload"]);
+    assert_eq!(result["observed"]["until"], "loaded");
+    let is_status = |request: &&Request| **request == Request::Status;
+    assert_eq!(preview.asked().iter().filter(is_status).count(), 4);
+}
+
+#[test]
+fn an_older_service_is_told_apart_before_anything_is_sent() {
+    let preview = Place::new().preview(|request| match request.inside() {
+        Request::Status => {
+            let old = SessionView {
+                now: None,
+                ..view(Load::Loaded)
+            };
+            Some(Ok(Reply::Session(Box::new(old))))
+        }
+        _ => acted(request),
+    });
+    let line = ["click", "--selector=#save"].as_slice();
+    let error = failed(line, preview.place.run(line), 1);
+    assert_eq!(error["code"], "unavailable");
+    assert_eq!(preview.acts_asked(), []);
+}
+
+#[test]
 fn type_and_evaluate_read_stdin() {
     let preview = Place::new().preview(|request| {
         Some(Ok(match request {
             Request::Evaluate { .. } => Reply::Value(json!({"items": [1, 2]})),
-            _ => Reply::Done,
+            _ => return acted(request),
         }))
     });
     let piped = |line: &[&str], text: &str| {
@@ -710,8 +997,9 @@ fn type_and_evaluate_read_stdin() {
     };
     piped(&["type", "-"], "一行目\n二行目");
     assert_eq!(
-        preview.last_request(),
+        preview.acts_asked()[0],
         Request::Type {
+            clear: false,
             text: "一行目\n二行目".into(),
             target: None,
             submit: false,
@@ -845,7 +1133,7 @@ fn a_second_host_yields_to_the_first() {
     assert_eq!(result["started"], false);
     assert_eq!(result["socket"], json!(preview.place.socket()));
     assert_eq!(page, Value::Null);
-    preview.succeeds(&["click", "--selector=#save"]);
+    preview.succeeds(&["record", "start"]);
 }
 
 #[test]
@@ -905,7 +1193,10 @@ fn open_tells_a_failed_page_from_a_missing_browser() {
 
 #[test]
 fn an_action_whose_answer_is_lost_has_an_unknown_outcome() {
-    let preview = Place::new().preview(|_| None);
+    let preview = Place::new().preview(|request| match request.inside() {
+        Request::Status => acted(request),
+        _ => None,
+    });
     let line = ["click", "--at=1,1"].as_slice();
     let error = failed(line, preview.place.run(line), 3);
     assert_eq!(error["code"], "outcome_unknown");

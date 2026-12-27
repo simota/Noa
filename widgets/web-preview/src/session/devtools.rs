@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,9 +7,13 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::browser::CdpEvent;
-use crate::limits::{MAX_CONSOLE, MAX_HOST_JSON, MAX_NETWORK, MAX_TEXT_CHARS, MAX_URL_CHARS};
+use crate::limits::{
+    MAX_CONSOLE, MAX_DIALOGS, MAX_HOST_JSON, MAX_NETWORK, MAX_REPORTED, MAX_TEXT_CHARS,
+    MAX_URL_CHARS,
+};
 use crate::model::{
-    ConsoleEntry, ConsoleFilter, ConsoleSource, Level, NetworkEntry, NetworkFilter,
+    ConsoleEntry, ConsoleFilter, ConsoleSource, Dialog, Level, Moment, NetworkEntry, NetworkFilter,
+    Observed,
 };
 use crate::redact;
 
@@ -17,6 +21,7 @@ const MAX_RING_BYTES: usize = 3 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_NAME_CHARS: usize = 128;
 const READ_AHEAD: usize = 4;
+pub(super) const ABORTED: &str = "net::ERR_ABORTED";
 // v8/src/inspector/value-mirror.cc, abbreviateString: the first 50 units, an ellipsis, the last 49.
 const V8_ABBREVIATED_UNITS: usize = 100;
 const V8_UNITS_BEFORE_ELLIPSIS: usize = 50;
@@ -98,6 +103,12 @@ pub(super) fn shown_url(raw: &str) -> String {
         &redact::url(&format!("{without_user_info}{rest}")),
         MAX_URL_CHARS,
     )
+}
+
+pub(super) fn path_in(address: &str) -> &str {
+    let rest = &address[authority(address).end..];
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    &rest[..end]
 }
 
 pub(super) fn shown_text(raw: &str) -> String {
@@ -436,6 +447,7 @@ struct Ring<T> {
     entries: VecDeque<(T, usize)>,
     bytes: usize,
     most: usize,
+    dropped_before: u64,
 }
 
 impl<T: Numbered + Serialize + Clone> Ring<T> {
@@ -444,6 +456,7 @@ impl<T: Numbered + Serialize + Clone> Ring<T> {
             entries: VecDeque::new(),
             bytes: 0,
             most,
+            dropped_before: 0,
         }
     }
 
@@ -469,10 +482,11 @@ impl<T: Numbered + Serialize + Clone> Ring<T> {
 
     fn drop_oldest(&mut self) {
         while self.entries.len() > self.most || self.bytes > MAX_RING_BYTES {
-            let Some((_, bytes)) = self.entries.pop_front() else {
+            let Some((entry, bytes)) = self.entries.pop_front() else {
                 return;
             };
             self.bytes -= bytes;
+            self.dropped_before = entry.seq();
         }
     }
 
@@ -511,12 +525,26 @@ struct Unfinished {
     since: f64,
 }
 
+struct Failure {
+    at: u64,
+    is_abort: bool,
+}
+
+#[derive(Default)]
+struct Course {
+    changed_at: u64,
+    failure: Option<Failure>,
+}
+
 pub struct Recorder {
     console: Ring<ConsoleEntry>,
     network: Ring<NetworkEntry>,
     console_seq: u64,
     network_seq: u64,
     unfinished: HashMap<String, Unfinished>,
+    courses: BTreeMap<u64, Course>,
+    lost_changes_until: u64,
+    dialogs: VecDeque<(u64, Dialog)>,
 }
 
 impl Default for Recorder {
@@ -533,6 +561,9 @@ impl Recorder {
             console_seq: 0,
             network_seq: 0,
             unfinished: HashMap::new(),
+            courses: BTreeMap::new(),
+            lost_changes_until: 0,
+            dialogs: VecDeque::new(),
         }
     }
 
@@ -574,9 +605,85 @@ impl Recorder {
         (self.console_seq, self.network_seq)
     }
 
+    pub(super) fn on_dialog(&mut self, kind: &str, raw_message: &str, accepted: bool) {
+        let message = shown_text(raw_message);
+        let done = if accepted && kind != "beforeunload" {
+            "ダイアログを受け入れました"
+        } else {
+            "ダイアログを閉じました"
+        };
+        self.note(Level::Warning, &format!("{done}（{kind}）: {message}"));
+        if self.dialogs.len() == MAX_DIALOGS {
+            self.dialogs.pop_front();
+        }
+        let dialog = Dialog {
+            kind: short(kind, MAX_NAME_CHARS),
+            message,
+            accepted,
+        };
+        self.dialogs.push_back((self.console_seq, dialog));
+    }
+
+    pub(super) fn observe(&self, since: Moment, with_entries: bool) -> Observed {
+        let errors = ConsoleFilter {
+            after: Some(since.console),
+            min_level: Some(Level::Error),
+            ..Default::default()
+        };
+        let failures = |is_abort: bool| {
+            self.courses.iter().filter(move |(_, course)| {
+                let failure = course.failure.as_ref();
+                failure.is_some_and(|f| f.is_abort == is_abort && f.at > since.network)
+            })
+        };
+        let errors = self.console(&errors);
+        let mut observed = Observed {
+            errors: errors.len(),
+            failed_requests: failures(false).count(),
+            aborted_requests: failures(true).count(),
+            pending_requests: self.unfinished.len(),
+            history_gap: self.console.dropped_before > since.console
+                || self.lost_changes_until > since.network,
+            console_dropped_before: self.console.dropped_before,
+            network_dropped_before: self.network.dropped_before,
+            dialogs: self
+                .dialogs
+                .iter()
+                .filter(|(at, _)| *at > since.console)
+                .map(|(_, dialog)| dialog.clone())
+                .collect(),
+            ..Default::default()
+        };
+        if with_entries {
+            let failed: Vec<u64> = failures(false).map(|(&seq, _)| seq).collect();
+            observed.console = errors.into_iter().take(MAX_REPORTED).collect();
+            observed.network = self.network.newest_matching(None, |entry| {
+                let place = failed.binary_search(&entry.seq);
+                place.is_ok_and(|place| place < MAX_REPORTED)
+            });
+        }
+        observed
+    }
+
+    fn forget_the_dropped(&mut self) {
+        let kept = self.courses.split_off(&self.network.oldest());
+        let dropped = std::mem::replace(&mut self.courses, kept);
+        for (seq, course) in dropped {
+            let was_unfinished = self.unfinished.values().any(|open| open.seq == seq);
+            let lost = if was_unfinished {
+                self.network_seq
+            } else {
+                course.changed_at
+            };
+            self.lost_changes_until = self.lost_changes_until.max(lost);
+        }
+        let oldest = self.network.oldest();
+        self.unfinished.retain(|_, open| open.seq >= oldest);
+    }
+
     pub(super) fn abandon_requests(&mut self, reason: &str) {
         for (_, unfinished) in std::mem::take(&mut self.unfinished) {
-            self.change_request(unfinished.seq, |entry| {
+            self.change_request(unfinished.seq, true, |entry| {
                 entry.failure = Some(shown_text(reason));
             });
         }
@@ -651,13 +758,27 @@ impl Recorder {
         true
     }
 
-    fn change_request(&mut self, seq: u64, change: impl FnOnce(&mut NetworkEntry)) -> bool {
+    fn change_request(
+        &mut self,
+        seq: u64,
+        is_abort: bool,
+        change: impl FnOnce(&mut NetworkEntry),
+    ) -> bool {
+        let mut has_failed = false;
         let changed = self.network.change(seq, |entry| {
             change(entry);
             bound_headers(entry);
+            has_failed = entry.has_failed();
         });
         if changed {
             self.network_seq += 1;
+            let at = self.network_seq;
+            let course = self.courses.entry(seq).or_default();
+            course.changed_at = at;
+            if has_failed {
+                course.failure.get_or_insert(Failure { at, is_abort });
+            }
+            self.forget_the_dropped();
         }
         changed
     }
@@ -671,7 +792,7 @@ impl Recorder {
                 self.unfinished.insert(id.to_owned(), earlier);
                 return false;
             }
-            self.change_request(earlier.seq, |entry| {
+            self.change_request(earlier.seq, false, |entry| {
                 add_response(entry, redirect);
                 finish(entry, earlier.since, since, &redirect["encodedDataLength"]);
             });
@@ -696,8 +817,13 @@ impl Recorder {
         };
         bound_headers(&mut entry);
         self.network.push(entry);
-        let oldest = self.network.oldest();
-        self.unfinished.retain(|_, open| open.seq >= oldest);
+        let changed_at = self.network_seq;
+        let course = Course {
+            changed_at,
+            failure: None,
+        };
+        self.courses.insert(self.network_seq, course);
+        self.forget_the_dropped();
         self.unfinished.insert(
             id.to_owned(),
             Unfinished {
@@ -712,7 +838,7 @@ impl Recorder {
         let Some(open) = self.unfinished.get(text_of(params, "requestId")) else {
             return false;
         };
-        self.change_request(open.seq, |entry| {
+        self.change_request(open.seq, false, |entry| {
             add_response(entry, &params["response"]);
             if let Some(kind) = params["type"].as_str() {
                 entry.kind = short(kind, MAX_NAME_CHARS);
@@ -725,7 +851,7 @@ impl Recorder {
             return false;
         };
         let until = params["timestamp"].as_f64().unwrap_or(open.since);
-        self.change_request(open.seq, |entry| {
+        self.change_request(open.seq, false, |entry| {
             finish(entry, open.since, until, &params["encodedDataLength"]);
         })
     }
@@ -740,8 +866,9 @@ impl Recorder {
             text_of(params, "blockedReason"),
             text_of(&params["corsErrorStatus"], "corsError"),
         ];
+        let is_abort = params["canceled"] == true || causes[0] == ABORTED;
         let named: Vec<&str> = causes.into_iter().filter(|c| !c.is_empty()).collect();
-        self.change_request(open.seq, |entry| {
+        self.change_request(open.seq, is_abort, |entry| {
             finish(entry, open.since, until, &Value::Null);
             entry.failure = Some(if named.is_empty() {
                 "読み込みに失敗しました".to_owned()
@@ -806,6 +933,76 @@ mod tests {
 
     fn requests(recorder: &Recorder) -> Vec<NetworkEntry> {
         recorder.network(&NetworkFilter::default())
+    }
+
+    fn failed(id: &str, error: &str, is_canceled: bool) -> CdpEvent {
+        event(
+            "Network.loadingFailed",
+            json!({"requestId": id, "timestamp": 9.0, "errorText": error, "canceled": is_canceled}),
+        )
+    }
+
+    fn answered(id: &str, status: u16) -> CdpEvent {
+        event(
+            "Network.responseReceived",
+            json!({"requestId": id, "response": {"status": status}}),
+        )
+    }
+
+    fn moment(recorder: &Recorder) -> Moment {
+        let (console, network) = recorder.seqs();
+        Moment {
+            console,
+            network,
+            documents: 0,
+        }
+    }
+
+    #[test]
+    fn a_request_that_fails_late_counts_once_and_an_earlier_failure_does_not() {
+        let mut recorder = Recorder::new();
+        for id in ["early", "late", "left", "open"] {
+            recorder.on_event(&request(id, "http://localhost/api", 1.0));
+        }
+        recorder.on_event(&answered("early", 500));
+        let since = moment(&recorder);
+        let finished = json!({"requestId": "early", "timestamp": 2.0, "encodedDataLength": 1});
+        recorder.on_event(&event("Network.loadingFinished", finished));
+        recorder.on_event(&answered("late", 503));
+        recorder.on_event(&failed("late", "net::ERR_FAILED", false));
+        recorder.on_event(&failed("left", ABORTED, true));
+        let observed = recorder.observe(since, true);
+        assert_eq!(observed.failed_requests, 1);
+        assert_eq!(observed.aborted_requests, 1);
+        assert_eq!(observed.pending_requests, 1);
+        assert!(!observed.history_gap);
+        assert_eq!(observed.network.len(), 1);
+        assert_eq!(observed.network[0].status, Some(503));
+        let later = recorder.observe(moment(&recorder), true);
+        assert_eq!((later.failed_requests, later.aborted_requests), (0, 0));
+        assert_eq!(later.network, []);
+    }
+
+    #[test]
+    fn a_gap_is_told_when_something_after_the_moment_is_no_longer_kept() {
+        let mut recorder = Recorder::new();
+        let start = moment(&recorder);
+        for number in 0..=MAX_NETWORK {
+            let id = number.to_string();
+            recorder.on_event(&request(&id, "http://localhost/api", 1.0));
+        }
+        let observed = recorder.observe(start, false);
+        assert!(observed.history_gap);
+        assert_eq!(observed.network_dropped_before, 1);
+        assert!(!recorder.observe(moment(&recorder), false).history_gap);
+
+        for _ in 0..=MAX_CONSOLE {
+            recorder.note(Level::Error, "broken");
+        }
+        let observed = recorder.observe(start, true);
+        assert_eq!(observed.console_dropped_before, 1);
+        assert_eq!(observed.errors, MAX_CONSOLE);
+        assert_eq!(observed.console.len(), MAX_REPORTED);
     }
 
     #[test]

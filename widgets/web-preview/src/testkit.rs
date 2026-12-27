@@ -93,6 +93,8 @@ impl NotAWorktree {
 
 pub fn session_view() -> SessionView {
     SessionView {
+        now: None,
+        load_since: None,
         revision: 1,
         identity: "/repo".into(),
         phase: Phase::Ready,

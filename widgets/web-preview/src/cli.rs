@@ -17,22 +17,26 @@ use crate::browser::chrome::ChromeLauncher;
 use crate::client::Client;
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate;
-use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_STILLS, PROTOCOL_VERSION};
+use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_OUTLINED, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
-    ConsoleEntry, ConsoleFilter, CssRect, ElementInfo, Feedback, ImageFormat, Level, Load, Mark,
-    NetworkEntry, NetworkFilter, Note, Phase, Recording, SessionView, Story, Target, Viewport,
+    Acted, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback, ImageFormat, Level,
+    Load, Mark, Moment, NetworkEntry, NetworkFilter, Note, Outline, Phase, Recording, SessionView,
+    Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
 use crate::service::Claim;
 use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
-use crate::wire::{Button, Reply, Request, Shot, UploadTo};
-use crate::{frame, jpeg, movie, paths, recordings};
+use crate::watch::{End, Until, Waited, Wanted, add_what_happened, dropped_before};
+use crate::wire::{Button, HistoryStep, KeyPress, Reply, Request, Shot, UploadTo};
+use crate::{frame, jpeg, keys, movie, paths, recordings};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
 
 Usage:
-  web-preview-control open URL [--viewport mobile|tablet|desktop|WxH] [--timeout-secs N]
+  web-preview-control open URL [--viewport mobile|tablet|desktop|WxH] [--timeout-secs N] [--report]
+  web-preview-control reload [--timeout-secs N] [--report]
+  web-preview-control viewport (mobile|tablet|desktop|WxH)
   web-preview-control status
   web-preview-control screenshot [--full-page | --annotated] [--out FILE.png]
   web-preview-control record start
@@ -40,19 +44,27 @@ Usage:
   web-preview-control note add TEXT [--selector S]
   web-preview-control note (list | clear)
   web-preview-control compare BEFORE AFTER --out FILE.png|FILE.mp4|FILE.mov
-  web-preview-control console [--level debug|info|warning|error] [--text T] [--after SEQ] [--limit N]
-  web-preview-control network [--failed] [--text T] [--after SEQ] [--limit N]
+  web-preview-control console [--level debug|info|warning|error] [--text T] [--after SEQ] [--limit N] [--brief]
+  web-preview-control network [--failed] [--text T] [--after SEQ] [--limit N] [--brief]
   web-preview-control inspect (--selector S | --at X,Y)
+  web-preview-control outline [--within S] [--limit N]
   web-preview-control click (--selector S | --at X,Y) [--button left|middle|right] [--count N]
-  web-preview-control type TEXT [--selector S] [--submit]
-  web-preview-control upload FILE... [--selector S]
+                            [--accept-dialog MESSAGE] [UNTIL] [--report]
+  web-preview-control type TEXT [--selector S] [--clear] [--submit] [UNTIL] [--report]
+  web-preview-control press KEY [UNTIL] [--report]
+  web-preview-control upload FILE... [--selector S] [UNTIL] [--report]
+  web-preview-control wait (--selector S [--state present|visible|gone] | --url-path PATH)
+                           [--timeout-secs N] [--report]
   web-preview-control evaluate EXPRESSION
   web-preview-control feedback list [--prompt]
   web-preview-control tab list
-  web-preview-control tab new [URL] [--viewport ...] [--background] [--timeout-secs N]
+  web-preview-control tab new [URL] [--viewport ...] [--background] [--timeout-secs N] [--report]
   web-preview-control tab (select | close) ID
   web-preview-control close
   web-preview-control serve [--browser PATH]
+
+UNTIL is (--until-selector S [--state present|visible|gone] | --until-url-path PATH)
+[--timeout-secs N].
 
 Every command takes --repo PATH, which defaults to the current directory. One
 worktree has one session, shared with the Web Preview window.
@@ -102,14 +114,40 @@ After. It needs no session.
 
 console and network list what follows --after; pass
 \"last_seq\" of the last call, which stays before a request that has not
-finished, so that it is listed again. --at takes CSS pixels of the viewport. click takes
---count 1 to 3. type puts TEXT into the focused element, or into the one
---selector names, and --submit presses Enter. upload gives files to the file
+finished, so that it is listed again. \"dropped_before\" is the last number that is no longer kept, null when it is not
+known. --brief leaves out what \"omitted\" names, and in console joins equal
+entries in a row, counted as \"repeat\".
+
+outline lists what can be operated on, the headings and the notices of the page,
+each with a selector that the other commands take. It leaves out what is in the
+frames and shadow roots that \"not_listed\" counts, and names no entered value.
+
+--at takes CSS pixels of the viewport. click takes --count 1 to 3. click
+--selector is refused as \"covered\" and nothing is pressed when another element
+lies over the place; \"hit\" is \"unknown\" when that could not be told. --at presses
+whatever is there. A confirm dialog is dismissed, and \"page.dialogs\" gives its
+message; --accept-dialog accepts one that opens during the click and has exactly
+that MESSAGE. type puts TEXT into the focused element, or into the one
+--selector names, --clear replaces what is in it, and --submit presses Enter.
+press takes Enter, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp,
+PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, F1 to F12, a letter or a digit, after
+any of Shift+, Control+, Alt+ and Meta+. viewport changes the size without a
+reload; it ends a recording. upload gives files to the file
 input --selector names, or without it to the file chooser that a click has
 opened; status shows an open one as \"file_chooser\". feedback list prints what a
 person annotated in the window; --prompt adds the prompt made from it. close
 ends the session and waits until the browser is gone. serve is the session
 itself in the foreground; Ctrl-C ends it.
+
+click, type, press and upload answer once the browser has taken the input. With
+UNTIL they then wait, 10 seconds unless --timeout-secs says otherwise, in the
+tab that got the input. A selector is \"visible\" (the default) when an element
+that matches is drawn, on the screen or off it, \"present\" when one is in the
+page, and \"gone\" when none is visible. PATH is the whole path of the address.
+\"observed\" counts what happened after the input or the start of the load, or of
+wait, up to \"until\"; it does not say that the input caused it, and 0 does not
+say that nothing will follow. --report adds up to 20 of the errors and of the
+failed requests.
 
 Options are --name value or --name=value; a value that starts with - needs the
 second form. TEXT and EXPRESSION are read from stdin when they are -, and what
@@ -128,8 +166,11 @@ Exit codes:
   3  the outcome is unknown: look at status before repeating it
   4  no usable browser
   5  the page failed: a load error, a crash or a thrown exception
+  6  the input was given, and what UNTIL names did not come: do not repeat it
 ";
 
+const DEFAULT_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const DEFAULT_OUTLINE: usize = 80;
 const DEFAULT_LOAD_LIMIT: Duration = Duration::from_secs(30);
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const CLOSE_LIMIT: Duration = Duration::from_secs(45);
@@ -147,12 +188,39 @@ enum Text {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum Act {
+    Click {
+        target: Target,
+        button: Button,
+        count: u32,
+        accept_dialog: Option<String>,
+    },
+    Type {
+        text: Text,
+        target: Option<Target>,
+        submit: bool,
+        clear: bool,
+    },
+    Press(KeyPress),
+    Upload {
+        files: Vec<PathBuf>,
+        to: UploadTo,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Command {
     Open {
         url: String,
         viewport: Option<Viewport>,
         limit: Duration,
+        is_reported: bool,
     },
+    Reload {
+        limit: Duration,
+        is_reported: bool,
+    },
+    Viewport(Viewport),
     Status,
     Screenshot {
         full_page: bool,
@@ -175,22 +243,27 @@ enum Command {
         sides: [PathBuf; 2],
         out: PathBuf,
     },
-    Console(ConsoleFilter),
-    Network(NetworkFilter),
+    Console {
+        filter: ConsoleFilter,
+        is_brief: bool,
+    },
+    Network {
+        filter: NetworkFilter,
+        is_brief: bool,
+    },
     Inspect(Target),
-    Click {
-        target: Target,
-        button: Button,
-        count: u32,
+    Outline {
+        within: Option<String>,
+        limit: usize,
     },
-    Type {
-        text: Text,
-        target: Option<Target>,
-        submit: bool,
+    Wait {
+        until: Until,
+        is_reported: bool,
     },
-    Upload {
-        files: Vec<PathBuf>,
-        to: UploadTo,
+    Act {
+        act: Act,
+        until: Option<Until>,
+        is_reported: bool,
     },
     Evaluate(Text),
     FeedbackList {
@@ -202,6 +275,7 @@ enum Command {
         viewport: Option<Viewport>,
         background: bool,
         limit: Duration,
+        is_reported: bool,
     },
     TabSelect(u64),
     TabClose(u64),
@@ -262,23 +336,84 @@ const fn accepts(
 
 const REPO: &str = "--repo";
 const TAB: &str = "--tab";
+const UNTIL_SELECTOR: &str = "--until-selector";
+const UNTIL_URL_PATH: &str = "--until-url-path";
 const WITHOUT_A_TAB: [&str; 5] = ["compare", "feedback", "tab", "close", "serve"];
 const COMMANDS: &[Accepted] = &[
-    accepts("open", &["--viewport", "--timeout-secs"], &[]),
+    accepts("open", &["--viewport", "--timeout-secs"], &["--report"]),
+    accepts("reload", &["--timeout-secs"], &["--report"]),
+    accepts("viewport", &[], &[]),
     accepts("status", &[], &[]),
     accepts("screenshot", &["--out"], &["--full-page", "--annotated"]),
     accepts("record", &["--out", "--stills"], &["--annotated"]),
     accepts("note", &["--selector"], &[]),
     accepts("compare", &["--out"], &[]),
-    accepts("console", &["--level", "--text", "--after", "--limit"], &[]),
-    accepts("network", &["--text", "--after", "--limit"], &["--failed"]),
+    accepts(
+        "console",
+        &["--level", "--text", "--after", "--limit"],
+        &["--brief"],
+    ),
+    accepts(
+        "network",
+        &["--text", "--after", "--limit"],
+        &["--failed", "--brief"],
+    ),
     accepts("inspect", &["--selector", "--at"], &[]),
-    accepts("click", &["--selector", "--at", "--button", "--count"], &[]),
-    accepts("type", &["--selector"], &["--submit"]),
-    accepts("upload", &["--selector"], &[]),
+    accepts("outline", &["--within", "--limit"], &[]),
+    accepts(
+        "click",
+        &[
+            "--selector",
+            "--at",
+            "--button",
+            "--count",
+            "--accept-dialog",
+            UNTIL_SELECTOR,
+            UNTIL_URL_PATH,
+            "--state",
+            "--timeout-secs",
+        ],
+        &["--report"],
+    ),
+    accepts(
+        "type",
+        &[
+            "--selector",
+            UNTIL_SELECTOR,
+            UNTIL_URL_PATH,
+            "--state",
+            "--timeout-secs",
+        ],
+        &["--submit", "--clear", "--report"],
+    ),
+    accepts(
+        "press",
+        &[UNTIL_SELECTOR, UNTIL_URL_PATH, "--state", "--timeout-secs"],
+        &["--report"],
+    ),
+    accepts(
+        "upload",
+        &[
+            "--selector",
+            UNTIL_SELECTOR,
+            UNTIL_URL_PATH,
+            "--state",
+            "--timeout-secs",
+        ],
+        &["--report"],
+    ),
+    accepts(
+        "wait",
+        &["--selector", "--url-path", "--state", "--timeout-secs"],
+        &["--report"],
+    ),
     accepts("evaluate", &[], &[]),
     accepts("feedback", &[], &["--prompt"]),
-    accepts("tab", &["--viewport", "--timeout-secs"], &["--background"]),
+    accepts(
+        "tab",
+        &["--viewport", "--timeout-secs"],
+        &["--background", "--report"],
+    ),
     accepts("close", &[], &[]),
     accepts("serve", &["--browser"], &[]),
 ];
@@ -440,11 +575,57 @@ impl Given {
     }
 
     fn time_limit(&mut self) -> Parsed<Duration> {
+        self.time_limit_or(DEFAULT_LOAD_LIMIT)
+    }
+
+    fn until(&mut self, by_selector: &str, by_path: &str) -> Parsed<Option<Until>> {
+        let selector = self.values.remove(by_selector);
+        let path = self.values.remove(by_path);
+        let state = self.choice::<Wanted>("--state", "present、visible、gone")?;
+        let sought = match (selector, path) {
+            (Some(_), Some(_)) => {
+                return Err(format!("{by_selector} と {by_path} は同時に指定できません"));
+            }
+            (None, _) if state.is_some() => {
+                return Err(format!("--state は {by_selector} と一緒に指定してください"));
+            }
+            (Some(selector), None) => Sought::Selector(selector),
+            (None, Some(path)) if path.starts_with('/') && !path.contains(['?', '#']) => {
+                Sought::UrlPath(path)
+            }
+            (None, Some(path)) => {
+                return Err(format!(
+                    "{by_path} には / で始まり ? と # を含まないパスが必要です: {path}"
+                ));
+            }
+            (None, None) if self.values.contains_key("--timeout-secs") => {
+                return Err(format!(
+                    "--timeout-secs は {by_selector} か {by_path} と一緒に指定してください"
+                ));
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(Until {
+            sought,
+            wanted: state.unwrap_or(Wanted::Visible),
+            limit: self.time_limit_or(DEFAULT_WAIT_LIMIT)?,
+        }))
+    }
+
+    fn act(&mut self, act: Act) -> Parsed<Command> {
+        Ok(Command::Act {
+            act,
+            until: self.until(UNTIL_SELECTOR, UNTIL_URL_PATH)?,
+            is_reported: self.flag("--report"),
+        })
+    }
+
+    fn time_limit_or(&mut self, otherwise: Duration) -> Parsed<Duration> {
         match self.number("--timeout-secs", false)? {
             Some(seconds) => Some(Duration::from_secs(seconds))
                 .filter(|limit| Instant::now().checked_add(*limit).is_some())
                 .ok_or_else(|| "--timeout-secs が大きすぎます".into()),
-            None => Ok(DEFAULT_LOAD_LIMIT),
+            None => Ok(otherwise),
         }
     }
 
@@ -453,7 +634,8 @@ impl Given {
         let has_an_option = !self.flags.is_empty() || self.values.keys().any(|name| *name != REPO);
         if verb != "new" && has_an_option {
             return Err(
-                "--viewport、--timeout-secs、--background は tab new で指定してください".into(),
+                "--viewport、--timeout-secs、--background、--report は tab new で指定してください"
+                    .into(),
             );
         }
         Ok(match verb.as_str() {
@@ -466,6 +648,7 @@ impl Given {
                 viewport: self.viewport()?,
                 background: self.flag("--background"),
                 limit: self.time_limit()?,
+                is_reported: self.flag("--report"),
             },
             "select" => Command::TabSelect(self.tab_operand()?),
             "close" => Command::TabClose(self.tab_operand()?),
@@ -485,7 +668,16 @@ impl Given {
                 url: self.plain_operand("URL")?,
                 viewport: self.viewport()?,
                 limit: self.time_limit()?,
+                is_reported: self.flag("--report"),
             },
+            "reload" => Command::Reload {
+                limit: self.time_limit()?,
+                is_reported: self.flag("--report"),
+            },
+            "viewport" => {
+                let size = self.plain_operand("画面サイズ")?;
+                Command::Viewport(Viewport::parse(&size).map_err(|error| error.message)?)
+            }
             "status" => Command::Status,
             "screenshot" if self.flag("--full-page") && self.flag("--annotated") => {
                 return Err("--full-page と --annotated は同時に指定できません".into());
@@ -564,46 +756,80 @@ impl Given {
                 }
                 Command::Compare { sides, out }
             }
-            "console" => Command::Console(ConsoleFilter {
-                after: self.number("--after", true)?,
-                min_level: self.choice::<Level>("--level", "debug、info、warning、error")?,
-                text: self.values.remove("--text"),
-                limit: self.number("--limit", false)?,
-            }),
-            "network" => Command::Network(NetworkFilter {
-                after: self.number("--after", true)?,
-                failed_only: self.flag("--failed"),
-                text: self.values.remove("--text"),
-                limit: self.number("--limit", false)?,
-            }),
+            "console" => Command::Console {
+                filter: ConsoleFilter {
+                    after: self.number("--after", true)?,
+                    min_level: self.choice::<Level>("--level", "debug、info、warning、error")?,
+                    text: self.values.remove("--text"),
+                    limit: self.number("--limit", false)?,
+                },
+                is_brief: self.flag("--brief"),
+            },
+            "network" => Command::Network {
+                filter: NetworkFilter {
+                    after: self.number("--after", true)?,
+                    failed_only: self.flag("--failed"),
+                    text: self.values.remove("--text"),
+                    limit: self.number("--limit", false)?,
+                },
+                is_brief: self.flag("--brief"),
+            },
             "inspect" => Command::Inspect(self.required_target()?),
-            "click" => Command::Click {
-                target: self.required_target()?,
-                button: self
-                    .choice("--button", "left、middle、right")?
-                    .unwrap_or(Button::Left),
-                count: match self.number("--count", false)? {
-                    Some(count) if count > MOST_CLICKS => {
-                        return Err(format!("--count は {MOST_CLICKS} までです"));
+            "outline" => Command::Outline {
+                within: self.values.remove("--within"),
+                limit: match self.number("--limit", false)? {
+                    Some(limit) if limit > MAX_OUTLINED => {
+                        return Err(format!("--limit は {MAX_OUTLINED} までです"));
                     }
-                    count => count.unwrap_or(1),
+                    limit => limit.unwrap_or(DEFAULT_OUTLINE),
                 },
             },
-            "type" => Command::Type {
-                text: self.operand("TEXT")?,
-                target: self.target()?,
-                submit: self.flag("--submit"),
+            "wait" => Command::Wait {
+                until: self
+                    .until("--selector", "--url-path")?
+                    .ok_or("--selector か --url-path のどちらかが必要です")?,
+                is_reported: self.flag("--report"),
             },
+            "click" => {
+                let click = Act::Click {
+                    target: self.required_target()?,
+                    button: self
+                        .choice("--button", "left、middle、right")?
+                        .unwrap_or(Button::Left),
+                    count: match self.number("--count", false)? {
+                        Some(count) if count > MOST_CLICKS => {
+                            return Err(format!("--count は {MOST_CLICKS} までです"));
+                        }
+                        count => count.unwrap_or(1),
+                    },
+                    accept_dialog: self.values.remove("--accept-dialog"),
+                };
+                self.act(click)?
+            }
+            "type" => {
+                let typing = Act::Type {
+                    text: self.operand("TEXT")?,
+                    target: self.target()?,
+                    submit: self.flag("--submit"),
+                    clear: self.flag("--clear"),
+                };
+                self.act(typing)?
+            }
+            "press" => {
+                let name = self.plain_operand("KEY")?;
+                let key = keys::parse(&name).ok_or_else(|| {
+                    format!("このキーは押せません: {name}。文字は type で入力してください")
+                })?;
+                self.act(Act::Press(key))?
+            }
             "upload" => {
                 let mut files = vec![self.plain_operand("FILE")?.into()];
                 while !self.operands.is_empty() {
                     files.push(self.plain_operand("FILE")?.into());
                 }
                 let selector = self.values.remove("--selector");
-                Command::Upload {
-                    files,
-                    to: selector.map_or(UploadTo::OpenChooser, UploadTo::Element),
-                }
+                let to = selector.map_or(UploadTo::OpenChooser, UploadTo::Element);
+                self.act(Act::Upload { files, to })?
             }
             "evaluate" => Command::Evaluate(self.operand("EXPRESSION")?),
             "feedback" => match self.plain_operand("list")?.as_str() {
@@ -654,9 +880,38 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
 }
 
 #[derive(Debug, Default, PartialEq)]
-struct Output {
-    result: Value,
-    page: Value,
+pub(crate) struct Output {
+    pub result: Value,
+    pub page: Value,
+}
+
+struct Failure {
+    error: Error,
+    output: Output,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let output = Output::default();
+        Self { error, output }
+    }
+}
+
+impl Failure {
+    fn json(&self) -> Value {
+        let mut json = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "ok": false,
+            "error": self.error,
+        });
+        let Output { result, page } = &self.output;
+        for (part, value) in [("result", result), ("page", page)] {
+            if !value.is_null() {
+                json[part] = value.clone();
+            }
+        }
+        json
+    }
 }
 
 impl Output {
@@ -737,17 +992,68 @@ fn session_output(view: &SessionView) -> Output {
     }
 }
 
-fn console_output(entries: &[ConsoleEntry]) -> Output {
-    Output {
+const OMITTED_FROM_REQUESTS: [&str; 5] = [
+    "mime",
+    "size",
+    "started_ms",
+    "request_headers",
+    "response_headers",
+];
+const OMITTED_FROM_ENTRIES: [&str; 3] = ["source", "column", "at_ms"];
+
+pub(crate) fn console_brief(entries: &[ConsoleEntry]) -> Value {
+    let is_repeated = |one: &ConsoleEntry, next: &ConsoleEntry| {
+        let told = |e: &ConsoleEntry| (e.level, e.text.clone(), e.url.clone(), e.line);
+        told(one) == told(next)
+    };
+    let runs = entries.chunk_by(is_repeated).map(|run| {
+        let ConsoleEntry {
+            seq,
+            level,
+            text,
+            url,
+            line,
+            ..
+        } = &run[0];
+        json!({
+            "seq": seq, "level": level, "text": text, "url": url, "line": line,
+            "repeat": run.len(),
+        })
+    });
+    runs.collect()
+}
+
+pub(crate) fn network_brief(entries: &[NetworkEntry]) -> Value {
+    let brief = |entry: &NetworkEntry| {
+        json!({
+            "seq": entry.seq,
+            "method": entry.method,
+            "url": entry.url,
+            "kind": entry.kind,
+            "status": entry.status,
+            "failure": entry.failure,
+            "duration_ms": entry.duration_ms.map(f64::round),
+        })
+    };
+    entries.iter().map(brief).collect()
+}
+
+fn console_output(entries: &[ConsoleEntry], is_brief: bool) -> Output {
+    let mut output = Output {
         result: json!({
             "count": entries.len(),
             "last_seq": entries.last().map(|entry| entry.seq),
         }),
         page: json!({ "console": entries }),
+    };
+    if is_brief {
+        output.result["omitted"] = json!(OMITTED_FROM_ENTRIES);
+        output.page["console"] = console_brief(entries);
     }
+    output
 }
 
-fn network_output(entries: &[NetworkEntry]) -> Output {
+fn network_output(entries: &[NetworkEntry], is_brief: bool) -> Output {
     let unfinished = entries
         .iter()
         .find(|entry| entry.duration_ms.is_none() && entry.failure.is_none());
@@ -755,9 +1061,30 @@ fn network_output(entries: &[NetworkEntry]) -> Output {
         Some(entry) => Some(entry.seq.saturating_sub(1)),
         None => entries.last().map(|entry| entry.seq),
     };
-    Output {
+    let mut output = Output {
         result: json!({ "count": entries.len(), "last_seq": last_seq }),
         page: json!({ "network": entries }),
+    };
+    if is_brief {
+        output.result["omitted"] = json!(OMITTED_FROM_REQUESTS);
+        output.page["network"] = network_brief(entries);
+    }
+    output
+}
+
+fn outline_output(outline: &Outline) -> Output {
+    let count = outline.elements.len();
+    Output {
+        result: json!({
+            "count": count,
+            "total": outline.total,
+            "truncated": count < outline.total,
+            "not_listed": {
+                "frames": outline.frames,
+                "shadow_roots": outline.shadow_roots,
+            },
+        }),
+        page: json!({ "elements": outline.elements }),
     }
 }
 
@@ -830,7 +1157,7 @@ fn feedback_output(feedback: &Feedback) -> Output {
     }
 }
 
-fn unexpected() -> Error {
+pub(crate) fn unexpected() -> Error {
     Error::new(
         ErrorCode::Unavailable,
         "プレビューのサービスから別の種類の応答が届きました。Noa を再起動してください",
@@ -844,11 +1171,18 @@ fn no_session() -> Error {
     )
 }
 
-fn time_left(deadline: Instant) -> Duration {
+fn an_older_service() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "動作中のプレビューは古い版で、このコマンドを扱えません。何も操作していません。close で終えてから open し直してください",
+    )
+}
+
+pub(crate) fn time_left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-struct Place {
+pub(crate) struct Place {
     identity: PathBuf,
     tab: Option<u64>,
 }
@@ -862,20 +1196,147 @@ impl Place {
     }
 }
 
-fn ask(place: &Place, request: &Request) -> Result<Reply> {
+pub(crate) fn ask(place: &Place, request: &Request) -> Result<Reply> {
     ask_before(place, request, Instant::now() + REQUEST_LIMIT)
 }
 
-fn ask_before(place: &Place, request: &Request, deadline: Instant) -> Result<Reply> {
+pub(crate) fn ask_before(place: &Place, request: &Request, deadline: Instant) -> Result<Reply> {
     Client::connect_before(&place.identity, deadline)?
         .ok_or_else(no_session)?
         .request(&place.request(request), time_left(deadline))
         .map(|answer| answer.reply)
 }
 
-fn act(place: &Place, request: &Request) -> Result<Output> {
+fn done(place: &Place, request: &Request) -> Result<Output> {
     match ask(place, request)? {
         Reply::Done => Ok(Output::default()),
+        _ => Err(unexpected()),
+    }
+}
+
+fn the_tab_now(place: &Place) -> Result<(Place, Moment)> {
+    let view = session_before(place, Instant::now() + REQUEST_LIMIT)?;
+    let now = view.now.ok_or_else(an_older_service)?;
+    let tab = Place {
+        identity: place.identity.clone(),
+        tab: Some(view.tab).filter(|tab| *tab != 0),
+    };
+    Ok((tab, now))
+}
+
+fn asked_by(act: Act) -> Result<Request> {
+    Ok(match act {
+        Act::Click {
+            target,
+            button,
+            count,
+            accept_dialog,
+        } => Request::Click {
+            target,
+            button,
+            count,
+            accept_dialog,
+        },
+        Act::Type {
+            text,
+            target,
+            submit,
+            clear,
+        } => Request::Type {
+            text: text_of(text)?,
+            target,
+            submit,
+            clear,
+        },
+        Act::Press(key) => Request::Press { key },
+        Act::Upload { files, to } => {
+            let files = files.iter().map(|file| absolute(file));
+            let files = files.collect::<Result<_>>()?;
+            Request::Upload { to, files }
+        }
+    })
+}
+
+fn covered(cover: &Cover) -> Failure {
+    Failure {
+        error: Error::new(
+            ErrorCode::Covered,
+            "対象が別の要素に覆われているため、クリックしませんでした",
+        ),
+        output: Output {
+            result: json!({ "action": "not_sent" }),
+            page: json!({ "hit_target": cover }),
+        },
+    }
+}
+
+fn act(
+    place: &Place,
+    act: Act,
+    until: Option<&Until>,
+    is_reported: bool,
+) -> std::result::Result<Output, Failure> {
+    let request = asked_by(act)?;
+    let (place, _) = &the_tab_now(place)?;
+    let was_met = until
+        .map(|until| until.is_met(place, Instant::now() + REQUEST_LIMIT))
+        .transpose()?;
+    let Acted { tab, since, hit } = match ask(place, &request)? {
+        Reply::Acted(acted) => acted,
+        Reply::Covered(cover) => return Err(covered(&cover)),
+        _ => return Err(unexpected().into()),
+    };
+    let mut output = Output {
+        result: json!({ "action": "acknowledged", "tab": tab }),
+        page: Value::Null,
+    };
+    if let Some(hit) = hit {
+        output.result["hit"] = json!(hit);
+    }
+    let waited = until.map(|until| until.wait(place));
+    let observed_until = waited
+        .as_ref()
+        .map_or("acknowledged", Waited::observed_until);
+    add_what_happened(&mut output, place, since, observed_until, is_reported);
+    let Some(waited) = waited else {
+        return Ok(output);
+    };
+    output.result["wait"] = waited.json();
+    output.result["wait"]["met_before_action"] = json!(was_met);
+    let reason = match waited.end {
+        End::Met => return Ok(output),
+        End::TimedOut => "時間内に条件を満たしませんでした".to_owned(),
+        End::Interrupted(error) => format!("待機を続けられませんでした: {error}"),
+    };
+    let message = format!("操作は送りましたが、{reason}。操作は繰り返さないでください");
+    let error = Error::new(ErrorCode::ConditionUnmet, message);
+    Err(Failure { error, output })
+}
+
+fn wait(place: &Place, until: &Until, is_reported: bool) -> std::result::Result<Output, Failure> {
+    let (place, since) = &the_tab_now(place)?;
+    until.is_met(place, Instant::now() + REQUEST_LIMIT)?;
+    let waited = until.wait(place);
+    let mut output = Output {
+        result: json!({ "tab": place.tab, "wait": waited.json() }),
+        page: Value::Null,
+    };
+    let observed_until = waited.observed_until();
+    add_what_happened(&mut output, place, *since, observed_until, is_reported);
+    let error = match waited.end {
+        End::Met => return Ok(output),
+        End::TimedOut => Error::new(
+            ErrorCode::Timeout,
+            format!("{} 秒以内に条件を満たしませんでした", until.limit.as_secs()),
+        ),
+        End::Interrupted(error) => error,
+    };
+    Err(Failure { error, output })
+}
+
+fn viewport(place: &Place, viewport: Viewport) -> Result<Output> {
+    match ask(place, &Request::SetViewport { viewport })? {
+        Reply::Session(view) => Ok(session_output(&view)),
         _ => Err(unexpected()),
     }
 }
@@ -932,25 +1393,63 @@ fn in_time(deadline: Instant, limit: Duration, what: &str) -> Result<()> {
     ))
 }
 
-fn open(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
+const NOT_LOADED: &str = "読み込みが終わりませんでした。status で状態を確認できます";
+
+fn open(place: &Place, request: &Request, limit: Duration, is_reported: bool) -> Result<Output> {
     let deadline = Instant::now() + limit;
-    let in_time = |what: &str| in_time(deadline, limit, what);
-    let loaded_in_time = || in_time("読み込みが終わりませんでした。status で状態を確認できます");
     let connected = Client::connect_or_start_before(&place.identity, deadline);
-    in_time("プレビューのサービスに接続できませんでした。ページは開いていません")?;
+    in_time(
+        deadline,
+        limit,
+        "プレビューのサービスに接続できませんでした。ページは開いていません",
+    )?;
     let answered = connected?.request(&place.request(request), time_left(deadline));
-    loaded_in_time()?;
-    let tab = match answered?.reply {
-        Reply::Session(opened) if opened.tab != 0 => Some(opened.tab),
-        _ => place.tab,
+    in_time(deadline, limit, NOT_LOADED)?;
+    let (tab, since) = match answered?.reply {
+        Reply::Session(opened) => (
+            Some(opened.tab).filter(|tab| *tab != 0).or(place.tab),
+            opened.load_since,
+        ),
+        _ => (place.tab, None),
     };
     let opened = Place {
         identity: place.identity.clone(),
         tab,
     };
+    let mut output = loaded(&opened, limit, deadline, |_| true)?;
+    if let Some(since) = since {
+        add_what_happened(&mut output, &opened, since, "loaded", is_reported);
+    }
+    Ok(output)
+}
+
+fn reload(place: &Place, limit: Duration, is_reported: bool) -> Result<Output> {
+    let deadline = Instant::now() + limit;
+    let (place, _) = &the_tab_now(place)?;
+    let step = HistoryStep::Reload;
+    let answered = ask_before(place, &Request::History { step }, deadline);
+    in_time(deadline, limit, NOT_LOADED)?;
+    let since = match answered? {
+        Reply::Acted(acted) => acted.since,
+        Reply::Session(view) => view.load_since.ok_or_else(unexpected)?,
+        _ => return Err(unexpected()),
+    };
+    let has_another_document =
+        |view: &SessionView| view.now.is_some_and(|now| now.documents > since.documents);
+    let mut output = loaded(place, limit, deadline, has_another_document)?;
+    add_what_happened(&mut output, place, since, "loaded", is_reported);
+    Ok(output)
+}
+
+fn loaded(
+    place: &Place,
+    limit: Duration,
+    deadline: Instant,
+    is_of_this_load: impl Fn(&SessionView) -> bool,
+) -> Result<Output> {
     loop {
-        let view = session_before(&opened, deadline);
-        loaded_in_time()?;
+        let view = session_before(place, deadline);
+        in_time(deadline, limit, NOT_LOADED)?;
         let view = view.map_err(|error| match error.code {
             ErrorCode::NotFound => Error::new(
                 ErrorCode::OutcomeUnknown,
@@ -959,8 +1458,10 @@ fn open(place: &Place, request: &Request, limit: Duration) -> Result<Output> {
                 ),
             ),
             _ => error,
-        });
-        if let Some(outcome) = outcome_of_the_load(&view?) {
+        })?;
+        if (view.phase != Phase::Ready || is_of_this_load(&view))
+            && let Some(outcome) = outcome_of_the_load(&view)
+        {
             return outcome;
         }
         thread::sleep(LOAD_POLL.min(time_left(deadline)));
@@ -1608,25 +2109,40 @@ fn print(output: Value) -> Result<()> {
         .map_err(|error| Error::new(ErrorCode::Storage, format!("出力できません: {error}")))
 }
 
-fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
+fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result<(), Failure> {
     let place = &Place {
         identity: paths::identity_of(&repo)?,
         tab,
     };
     let output = match command {
-        Command::Serve { browser } => return serve(&repo, browser),
+        Command::Serve { browser } => return Ok(serve(&repo, browser)?),
+        Command::Act {
+            act: asked,
+            until,
+            is_reported,
+        } => {
+            return Ok(print(
+                act(place, asked, until.as_ref(), is_reported)?.json(),
+            )?);
+        }
+        Command::Wait { until, is_reported } => {
+            return Ok(print(wait(place, &until, is_reported)?.json())?);
+        }
         Command::Open {
             url,
             viewport,
             limit,
-        } => open(place, &Request::Open { url, viewport }, limit),
+            is_reported,
+        } => open(place, &Request::Open { url, viewport }, limit, is_reported),
+        Command::Reload { limit, is_reported } => reload(place, limit, is_reported),
+        Command::Viewport(size) => viewport(place, size),
         Command::Status => status(place),
         Command::Screenshot {
             full_page,
             annotated,
             out,
         } => screenshot(place, full_page, annotated, out),
-        Command::RecordStart => act(place, &Request::RecordStart),
+        Command::RecordStart => done(place, &Request::RecordStart),
         Command::RecordStop {
             annotated,
             out,
@@ -1638,50 +2154,36 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
             let request = Request::NoteAdd { text, selector };
             Ok(notes_output(&notes(place, &request)?))
         }
-        Command::NotesClear => act(place, &Request::NotesClear),
+        Command::NotesClear => done(place, &Request::NotesClear),
         Command::Compare { sides, out } => compare(&place.identity, &sides, out),
-        Command::Console(filter) => match ask(place, &Request::Console { filter })? {
-            Reply::Console(entries) => Ok(console_output(&entries)),
+        Command::Console { filter, is_brief } => match ask(place, &Request::Console { filter })? {
+            Reply::Console(entries) => {
+                let mut output = console_output(&entries, is_brief);
+                let dropped = dropped_before(place, |observed| observed.console_dropped_before);
+                output.result["dropped_before"] = json!(dropped);
+                Ok(output)
+            }
             _ => Err(unexpected()),
         },
-        Command::Network(filter) => match ask(place, &Request::Network { filter })? {
-            Reply::Network(entries) => Ok(network_output(&entries)),
+        Command::Network { filter, is_brief } => match ask(place, &Request::Network { filter })? {
+            Reply::Network(entries) => {
+                let mut output = network_output(&entries, is_brief);
+                let dropped = dropped_before(place, |observed| observed.network_dropped_before);
+                output.result["dropped_before"] = json!(dropped);
+                Ok(output)
+            }
             _ => Err(unexpected()),
         },
         Command::Inspect(target) => match ask(place, &Request::Inspect { target })? {
             Reply::Element(element) => Ok(element_output(&element)),
             _ => Err(unexpected()),
         },
-        Command::Click {
-            target,
-            button,
-            count,
-        } => act(
-            place,
-            &Request::Click {
-                target,
-                button,
-                count,
-            },
-        ),
-        Command::Type {
-            text,
-            target,
-            submit,
-        } => act(
-            place,
-            &Request::Type {
-                text: text_of(text)?,
-                target,
-                submit,
-            },
-        ),
-        Command::Upload { files, to } => {
-            let files = files
-                .iter()
-                .map(|file| absolute(file))
-                .collect::<Result<_>>()?;
-            act(place, &Request::Upload { to, files })
+        Command::Outline { within, limit } => {
+            let (place, _) = &the_tab_now(place)?;
+            match ask(place, &Request::Outline { within, limit })? {
+                Reply::Outline(outline) => Ok(outline_output(&outline)),
+                _ => Err(unexpected()),
+            }
         }
         Command::Evaluate(expression) => {
             let expression = text_of(expression)?;
@@ -1701,6 +2203,7 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
             viewport,
             background,
             limit,
+            is_reported,
         } => {
             let has_an_address = url.is_some();
             let request = Request::TabNew {
@@ -1709,7 +2212,7 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
                 background,
             };
             if has_an_address {
-                open(place, &request, limit)
+                open(place, &request, limit, is_reported)
             } else {
                 blank_tab(place, &request, limit)
             }
@@ -1718,15 +2221,15 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> Result<()> {
             Reply::Session(view) => Ok(session_output(&view)),
             _ => Err(unexpected()),
         },
-        Command::TabClose(tab) => act(place, &Request::TabClose { tab }),
+        Command::TabClose(tab) => done(place, &Request::TabClose { tab }),
         Command::Close => close(&place.identity),
     }?;
-    print(output.json())
+    Ok(print(output.json())?)
 }
 
 pub fn run(args: Vec<String>) -> ExitCode {
     let done = match parse(args) {
-        Ok(Some(invocation)) => execute(invocation).inspect_err(|error| {
+        Ok(Some(invocation)) => execute(invocation).inspect_err(|Failure { error, .. }| {
             if error.code == ErrorCode::InvalidRequest {
                 eprintln!("{error}");
             }
@@ -1737,18 +2240,14 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         Err(message) => {
             eprintln!("{message}\n\n{HELP}");
-            Err(Error::new(ErrorCode::InvalidRequest, message))
+            Err(Error::new(ErrorCode::InvalidRequest, message).into())
         }
     };
-    let Err(error) = done else {
+    let Err(failure) = done else {
         return ExitCode::SUCCESS;
     };
-    let _ = print(json!({
-        "protocol_version": PROTOCOL_VERSION,
-        "ok": false,
-        "error": error,
-    }));
-    ExitCode::from(error.exit_code())
+    let _ = print(failure.json());
+    ExitCode::from(failure.error.exit_code())
 }
 
 #[cfg(test)]
@@ -1763,6 +2262,14 @@ mod tests {
 
     fn command(line: &[&str]) -> Command {
         parsed(line).unwrap().unwrap().command
+    }
+
+    fn at_once(act: Act) -> Command {
+        Command::Act {
+            act,
+            until: None,
+            is_reported: false,
+        }
     }
 
     fn given(text: &str) -> Text {
@@ -1825,6 +2332,7 @@ mod tests {
         assert_eq!(command(&["tab", "select", "3"]), Command::TabSelect(3));
         assert_eq!(command(&["tab", "close", "3"]), Command::TabClose(3));
         let new = |url: Option<&str>, viewport, background| Command::TabNew {
+            is_reported: false,
             url: url.map(str::to_owned),
             viewport,
             background,
@@ -1854,6 +2362,7 @@ mod tests {
     #[test]
     fn an_option_takes_its_value_in_both_forms_and_the_repository_defaults_to_here() {
         let expected = Command::Open {
+            is_reported: false,
             url: "localhost:3000".into(),
             viewport: Some(Viewport::MOBILE),
             limit: Duration::from_secs(5),
@@ -1888,6 +2397,7 @@ mod tests {
         assert_eq!(
             command(&["open", "http://h/"]),
             Command::Open {
+                is_reported: false,
                 url: "http://h/".into(),
                 viewport: None,
                 limit: Duration::from_secs(30),
@@ -1908,12 +2418,15 @@ mod tests {
                 "--limit",
                 "7",
             ]),
-            Command::Console(ConsoleFilter {
-                after: Some(0),
-                min_level: Some(Level::Warning),
-                text: Some("oops".into()),
-                limit: Some(7),
-            })
+            Command::Console {
+                filter: ConsoleFilter {
+                    after: Some(0),
+                    min_level: Some(Level::Warning),
+                    text: Some("oops".into()),
+                    limit: Some(7),
+                },
+                is_brief: false
+            }
         );
         assert_eq!(
             command(&[
@@ -1921,14 +2434,18 @@ mod tests {
                 "--failed",
                 "--text=api",
                 "--after=9",
-                "--limit=1"
+                "--limit=1",
+                "--brief"
             ]),
-            Command::Network(NetworkFilter {
-                after: Some(9),
-                failed_only: true,
-                text: Some("api".into()),
-                limit: Some(1),
-            })
+            Command::Network {
+                filter: NetworkFilter {
+                    after: Some(9),
+                    failed_only: true,
+                    text: Some("api".into()),
+                    limit: Some(1),
+                },
+                is_brief: true
+            }
         );
     }
 
@@ -1940,19 +2457,21 @@ mod tests {
         );
         assert_eq!(
             command(&["click", "--at=12.5,-3", "--button", "right", "--count", "2"]),
-            Command::Click {
+            at_once(Act::Click {
                 target: Target::Point { x: 12.5, y: -3.0 },
                 button: Button::Right,
                 count: 2,
-            }
+                accept_dialog: None,
+            })
         );
         assert_eq!(
             command(&["click", "--selector=a"]),
-            Command::Click {
+            at_once(Act::Click {
                 target: Target::Selector("a".into()),
                 button: Button::Left,
                 count: 1,
-            }
+                accept_dialog: None,
+            })
         );
     }
 
@@ -1973,29 +2492,116 @@ mod tests {
         );
         assert_eq!(
             command(&["type", "日本語", "--selector", "input", "--submit"]),
-            Command::Type {
+            at_once(Act::Type {
                 text: given("日本語"),
                 target: Some(Target::Selector("input".into())),
                 submit: true,
-            }
+                clear: false,
+            })
         );
+    }
+
+    #[test]
+    fn an_action_waits_for_what_it_names_and_ten_seconds_unless_told_otherwise() {
+        let until = |line: &[&str]| match command(line) {
+            Command::Act { until, .. } => until.unwrap(),
+            Command::Wait { until, .. } => until,
+            other => panic!("{other:?}"),
+        };
+        let toast = Until {
+            sought: Sought::Selector(".toast".into()),
+            wanted: Wanted::Visible,
+            limit: Duration::from_secs(10),
+        };
+        let click = ["click", "--selector=a", "--until-selector=.toast"];
+        assert_eq!(until(&click), toast);
+        assert_eq!(until(&["wait", "--selector", ".toast"]), toast);
+        let gone = ["press", "Escape", "--until-selector=.toast", "--state=gone"];
+        assert_eq!(until(&gone).wanted, Wanted::Gone);
+        let path = ["type", "a", "--until-url-path=/a", "--timeout-secs=3"];
+        assert_eq!(until(&path).sought, Sought::UrlPath("/a".into()));
+        assert_eq!(until(&path).limit, Duration::from_secs(3));
+        for refused in [
+            ["click", "--selector=a", "--state=gone"].as_slice(),
+            &["click", "--selector=a", "--timeout-secs=3"],
+            &[
+                "press",
+                "Escape",
+                "--until-selector=a",
+                "--until-url-path=/",
+            ],
+            &["wait"],
+            &["wait", "--url-path", "orders"],
+            &["wait", "--url-path", "/orders?page=2"],
+            &["wait", "--url-path", "/orders", "--state=gone"],
+            &["press", "word"],
+            &["outline", "--limit", "301"],
+            &["viewport", "watch"],
+        ] {
+            assert!(parsed(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_brief_list_leaves_headers_out_and_joins_equal_entries_in_a_row() {
+        let headers = |count: usize| {
+            let header = |n| crate::model::Header {
+                name: format!("x-header-{n}"),
+                value: "a value of a usual length".into(),
+            };
+            (0..count).map(header).collect::<Vec<_>>()
+        };
+        let requests: Vec<NetworkEntry> = (1..=100)
+            .map(|seq| NetworkEntry {
+                request_headers: headers(8),
+                response_headers: headers(10),
+                ..request(seq, Some(3.0), None)
+            })
+            .collect();
+        let written = |is_brief| network_output(&requests, is_brief).json().to_string().len();
+        assert!(written(true) * 5 <= written(false));
+
+        let entry = |seq, text: &str| ConsoleEntry {
+            seq,
+            level: Level::Error,
+            source: crate::model::ConsoleSource::Console,
+            text: text.into(),
+            url: None,
+            line: None,
+            column: None,
+            at_ms: seq,
+        };
+        let entries = [entry(1, "a"), entry(2, "a"), entry(3, "b"), entry(4, "a")];
+        let output = console_output(&entries, true);
+        let told = output.page["console"].as_array().unwrap();
+        let runs: Vec<_> = told
+            .iter()
+            .map(|run| (run["seq"].as_u64(), run["repeat"].as_u64()))
+            .collect();
+        let expected = [(1, 2), (3, 1), (4, 1)];
+        assert_eq!(
+            runs,
+            expected.map(|(seq, repeat)| (Some(seq), Some(repeat)))
+        );
+        assert_eq!(output.result["last_seq"], 4);
+        assert_eq!(output.result["count"], 4);
     }
 
     #[test]
     fn files_go_to_the_open_chooser_or_to_the_input_that_is_named() {
         assert_eq!(
             command(&["upload", "a.png", "b c.png"]),
-            Command::Upload {
+            at_once(Act::Upload {
                 files: vec!["a.png".into(), "b c.png".into()],
                 to: UploadTo::OpenChooser,
-            }
+            })
         );
         assert_eq!(
             command(&["upload", "--selector", "input", "--", "-a.png"]),
-            Command::Upload {
+            at_once(Act::Upload {
                 files: vec!["-a.png".into()],
                 to: UploadTo::Element("input".into()),
-            }
+            })
         );
         assert!(parsed(&["upload"]).is_err());
         assert!(parsed(&["upload", "-"]).is_err());
@@ -2107,8 +2713,8 @@ mod tests {
             session_output(&view),
             element_output(&marked),
             feedback_output(&feedback),
-            console_output(&[console]),
-            network_output(&[request(1, None, Some(FROM_THE_PAGE))]),
+            console_output(&[console], false),
+            network_output(&[request(1, None, Some(FROM_THE_PAGE))], false),
         ] {
             assert!(output.page.to_string().contains(FROM_THE_PAGE));
             assert!(
@@ -2169,7 +2775,7 @@ mod tests {
     #[test]
     fn an_unfinished_request_is_listed_again_by_the_next_call() {
         let last_seq =
-            |entries: &[NetworkEntry]| network_output(entries).result["last_seq"].clone();
+            |entries: &[NetworkEntry]| network_output(entries, false).result["last_seq"].clone();
         let done = |seq| request(seq, Some(1.0), None);
         assert_eq!(last_seq(&[]), Value::Null);
         assert_eq!(last_seq(&[done(4), request(5, None, Some("refused"))]), 5);

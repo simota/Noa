@@ -132,6 +132,38 @@ const SCENARIOS: &[Scenario] = &[
         drops_beside_the_elements,
     ),
     ("a console error and a failed request are listed", reports),
+    (
+        "a click waits for its condition while a person goes on",
+        waits_for_a_condition,
+    ),
+    (
+        "what fails after a click is counted for that click",
+        counts_what_follows,
+    ),
+    (
+        "a load is judged by its own errors alone",
+        judges_a_load_by_itself,
+    ),
+    (
+        "a covered element is not clicked and a usual overlay is",
+        refuses_covered_clicks,
+    ),
+    (
+        "a confirm is accepted by its message alone",
+        accepts_a_confirm,
+    ),
+    (
+        "keys, a cleared field and a size reach the page as it stands",
+        presses_and_clears,
+    ),
+    (
+        "an outline is enough to fill and send a form",
+        outlines_a_form,
+    ),
+    (
+        "an exception names its callers",
+        names_the_callers_of_an_exception,
+    ),
     ("secrets appear in no output", hides_secrets),
     ("screenshots have their sizes and are complete", screenshots),
     (
@@ -778,6 +810,80 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
              </script>",
         ),
         "/chooser" => named("Chooser", "<input type=file>"),
+        "/waits" => named(
+            "Waits",
+            "<button id=slow onclick=\"setTimeout(() => { toast.hidden = false }, 11000)\">slow</button>\
+             <button id=quick onclick=\"setTimeout(() => { toast.hidden = false }, 300)\">quick</button>\
+             <button id=opens onclick=\"window.open('/popup')\">opens</button>\
+             <button id=moves onclick=\"history.pushState({}, '', '/moved?a=1')\">moves</button>\
+             <button id=person onclick='window.pressed = true' style='position: absolute;\
+             left: 0; top: 200px; width: 100px; height: 40px'>person</button>\
+             <p id=toast hidden>saved</p>\
+             <script>window.clicks = 0; slow.addEventListener('click', () => clicks++);\
+             opens.addEventListener('click', () => clicks++)</script>",
+        ),
+        "/fails" => named(
+            "Fails",
+            "<button id=begin onclick=\"fetch('/late-broken').catch(() => {})\">begin</button>\
+             <button id=waits onclick='setTimeout(() => { done.hidden = false }, 2500)'>waits</button>\
+             <button id=aborts onclick=\"const c = new AbortController();\
+             fetch('/late', {signal: c.signal}).catch(() => {});\
+             setTimeout(() => { c.abort(); left.hidden = false }, 200)\">aborts</button>\
+             <p id=done hidden>done</p><p id=left hidden>left</p>",
+        ),
+        "/fixable" => named(
+            "Fixable",
+            "<script>if (!sessionStorage.isFixed) { console.error('still broken'); fetch('/broken') }</script>",
+        ),
+        "/covers" => named(
+            "Covers",
+            "<style>body > * { position: absolute; left: 20px; width: 200px; height: 40px }\
+             #box { opacity: 0; position: absolute; inset: 0 }</style>\
+             <button id=under style='top: 20px'>under</button>\
+             <div id=over style='top: 10px; height: 60px'>over</div>\
+             <label id=label style='top: 100px'><input type=checkbox id=agree><span>agree</span></label>\
+             <div id=chooser style='top: 160px'><span id=look style='display: block; height: 40px'>\
+             choose</span><input type=file id=box></div>\
+             <div id=host style='top: 220px'></div>\
+             <button id=icon style='top: 280px'><svg id=glyph width=20 height=20><rect width=20\
+             height=20 /></svg></button>\
+             <iframe id=frame src='/one' style='top: 340px'></iframe>\
+             <button id=passes style='top: 420px; pointer-events: none'>passes</button>\
+             <script>window.heard = [];\
+             for (const kind of ['mousedown', 'click'])\
+             addEventListener(kind, (event) => heard.push(kind + ' ' + event.target.id));\
+             host.attachShadow({mode: 'closed'}).innerHTML =\
+             '<button style=\"width: 200px; height: 40px\">inside</button>';</script>",
+        ),
+        "/asks" => named(
+            "Asks",
+            "<button id=delete>delete</button><script>window.answers = [];\
+             document.getElementById('delete').onclick = () => {\
+             answers.push(confirm('Delete it?'));\
+             if (answers.at(-1)) answers.push(confirm('Delete it?')); }</script>",
+        ),
+        "/form" => named(
+            "Form",
+            "<h1>Sign up</h1><form onsubmit=\"event.preventDefault(); sent.textContent = 'sent ' +\
+             mail.value + ' ' + agree.checked + ' ' + size.value\">\
+             <label>Mail<input id=mail value='old@entered'></label>\
+             <label for=pass>Password</label><input id=pass type=password value='entered-secret'>\
+             <label><input type=checkbox id=agree>I agree</label>\
+             <label>Size<select id=size><option>entered-small<option>large</select></label>\
+             <textarea aria-label=Note>entered-note</textarea>\
+             <button disabled>Not yet</button><button data-testid=send>Send</button></form>\
+             <button hidden>unseen</button><p role=status id=sent></p>\
+             <script>window.keys = []; window.inputs = 0;\
+             addEventListener('keydown', (event) => keys.push(event.key));\
+             mail.addEventListener('input', () => inputs++)</script>",
+        ),
+        "/throws" => named(
+            "Throws",
+            "<script>const innermostOne = (text) => { throw new Error(text) };\
+             const theCaller = (text) => innermostOne(text);\
+             for (const text of ['short one', 'long one ' + 'x'.repeat(1000)])\
+             setTimeout(() => theCaller(text))</script>",
+        ),
         "/popup" | "/one" | "/two" | "/second" => named(path, path),
         "/items" | "/pressed-old" | "/pressed-new" => html("[]"),
         _ => None,
@@ -829,6 +935,10 @@ fn answer(stream: TcpStream, port: u16, hits: &Mutex<Vec<Hit>>) -> Option<()> {
         path: path.clone(),
         cookie,
     });
+    if path == "/late-broken" {
+        thread::sleep(Duration::from_millis(1_000));
+        return None;
+    }
     if path == "/broken" {
         return None;
     }
@@ -2071,6 +2181,248 @@ fn reports(world: &World) {
     assert_eq!(served["status"], 200);
 }
 
+fn waits_for_a_condition(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/waits"));
+    let mut window = Window::open(session);
+    let waits = [
+        "click",
+        "--selector=#slow",
+        "--until-selector=#toast",
+        "--timeout-secs=20",
+    ];
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| session.run(&waits));
+        until(LONG, "the click", || {
+            (session.evaluate("clicks") == 1).then_some(())
+        });
+        let live = window.view().live;
+        let pressed = window.press(live, (50.0, 220.0));
+        assert_eq!(pressed, [Ok(Reply::Done), Ok(Reply::Done)]);
+        assert_eq!(session.evaluate("window.pressed"), true);
+        assert!(!waiting.is_finished());
+        window.freeze();
+        let said = waiting.join().unwrap();
+        assert_eq!((said.code, error_code(&said)), (6, "condition_unmet"));
+        let waited = &said.json["result"]["wait"];
+        assert_eq!(waited["state"], "interrupted");
+        assert_eq!(waited["reason"], "conflict");
+        window.ask(Request::Unfreeze).unwrap();
+    });
+
+    session.open(&world.site.url("/waits"));
+    let said = session.ask(&waits);
+    assert_eq!(said["result"]["wait"]["state"], "matched");
+    assert_eq!(said["result"]["wait"]["met_before_action"], false);
+    assert!(said["result"]["wait"]["elapsed_ms"].as_u64().unwrap() > 10_000);
+    assert_eq!(session.evaluate("clicks"), 1);
+    let gone = [
+        "wait",
+        "--selector=#toast",
+        "--state=gone",
+        "--timeout-secs=1",
+    ];
+    assert_eq!(session.run(&gone).code, 1);
+
+    let moved = ["click", "--selector=#moves", "--until-url-path=/moved"];
+    assert_eq!(session.ask(&moved)["result"]["wait"]["state"], "matched");
+
+    session.open(&world.site.url("/waits"));
+    let popup = [
+        "click",
+        "--selector=#opens",
+        "--until-selector=#toast",
+        "--timeout-secs=2",
+    ];
+    let opener = session.status()["result"]["tab"].clone();
+    let said = session.run(&popup);
+    assert_eq!((said.code, error_code(&said)), (6, "condition_unmet"));
+    assert_eq!(said.json["result"]["action"], "acknowledged");
+    assert_eq!(said.json["result"]["tab"], opener);
+    let shown = session.status_when("the popup", |status| status["result"]["tab"] != opener);
+    session.ask(&["tab", "close", &shown["result"]["tab"].to_string()]);
+    assert_eq!(session.evaluate("clicks"), 1);
+}
+
+fn counts_what_follows(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/fails"));
+    session.ask(&["click", "--selector=#begin"]);
+    let waits = [
+        "click",
+        "--selector=#waits",
+        "--until-selector=#done",
+        "--report",
+    ];
+    let said = session.ask(&waits);
+    let observed = &said["result"]["observed"];
+    assert_eq!(observed["until"], "condition_met");
+    assert_eq!(observed["failed_requests_so_far"], 1, "{said}");
+    let failed = &said["page"]["network"][0];
+    assert_eq!(failed["url"], *world.site.url("/late-broken"));
+    let said = session.ask(&["click", "--selector=#aborts", "--until-selector=#left"]);
+    let observed = &said["result"]["observed"];
+    assert_eq!(observed["failed_requests_so_far"], 0, "{said}");
+    assert_eq!(observed["aborted_requests"], 1, "{said}");
+}
+
+fn judges_a_load_by_itself(world: &World) {
+    let session = &world.shared;
+    let url = world.site.url("/fixable");
+    session.open(&url);
+    session.message("still broken");
+    let errors = |said: &Value| said["result"]["observed"]["errors_so_far"].clone();
+    assert_ne!(errors(&session.ask(&["reload"])), 0);
+    session.evaluate("sessionStorage.isFixed = 'yes'");
+    let said = session.ask(&["reload"]);
+    assert_eq!(said["result"]["load"]["state"], "loaded");
+    assert_eq!(
+        (errors(&said), &said["result"]["observed"]["until"]),
+        (json!(0), &json!("loaded"))
+    );
+    let said = session.open(&url);
+    assert_eq!(errors(&said), 0);
+    assert_eq!(said["result"]["observed"]["failed_requests_so_far"], 0);
+}
+
+fn refuses_covered_clicks(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/covers"));
+    let said = session.run(&["click", "--selector=#under"]);
+    assert_eq!((said.code, error_code(&said)), (1, "covered"));
+    assert_eq!(said.json["page"]["hit_target"]["selector"], "#over");
+    assert_eq!(session.evaluate("heard.length"), 0);
+    for (selector, hit) in [
+        ("#label", "target"),
+        ("#agree", "target"),
+        ("#look", "target"),
+        ("#box", "target"),
+        ("#host", "target"),
+        ("#icon", "target"),
+        ("#glyph", "target"),
+        ("#frame", "target"),
+        ("#passes", "unknown"),
+    ] {
+        let said = session.ask(&["click", "--selector", selector]);
+        assert_eq!(said["result"]["hit"], hit, "{selector}");
+    }
+    let pressed = session.evaluate("heard.filter((what) => what.startsWith('mousedown')).length");
+    assert_eq!(pressed, 8);
+}
+
+fn accepts_a_confirm(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/asks"));
+    let said = session.ask(&["click", "--selector=#delete"]);
+    let dialog = json!({"kind": "confirm", "message": "Delete it?", "accepted": false});
+    assert_eq!(said["page"]["dialogs"], json!([dialog]));
+    let accepting = |message: &str| {
+        session.ask(&["click", "--selector=#delete", "--accept-dialog", message]);
+        session.evaluate("answers.splice(0)")
+    };
+    session.evaluate("answers.splice(0)");
+    assert_eq!(accepting("Delete"), json!([false]));
+    assert_eq!(accepting("Delete it?"), json!([true, false]));
+}
+
+fn presses_and_clears(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/form"));
+    session.evaluate("window.isTheSame = true");
+    session.ask(&["type", "new@site", "--selector=#mail", "--clear"]);
+    assert_eq!(session.evaluate("mail.value"), "new@site");
+    assert_eq!(session.evaluate("inputs"), 1);
+    assert_eq!(session.evaluate("pass.value"), "entered-secret");
+    let said = session.ask(&["viewport", "desktop"]);
+    assert_eq!(said["result"]["viewport"]["width"], 1280);
+    assert_eq!(
+        session.evaluate("mail.value + isTheSame + innerWidth"),
+        "new@sitetrue1280"
+    );
+    session.ask(&["press", "Escape"]);
+    session.ask(&["press", "Backspace"]);
+    session.ask(&["press", "a"]);
+    assert_eq!(
+        session.evaluate("keys"),
+        json!(["Escape", "Backspace", "a"])
+    );
+    assert_eq!(session.evaluate("mail.value"), "new@sita");
+    session.ask(&["press", "Tab"]);
+    assert_eq!(session.evaluate("document.activeElement.id"), "pass");
+    session.ask(&["type", "", "--selector=#mail", "--clear"]);
+    assert_eq!(session.evaluate("mail.value"), "");
+    let said = session.run(&["type", "a", "--selector=#agree", "--clear"]);
+    assert_eq!((said.code, error_code(&said)), (1, "not_found"));
+    let mut window = Window::open(session);
+    window.freeze();
+    for line in [["press", "Escape"], ["viewport", "mobile"]] {
+        assert_eq!(error_code(&session.run(&line)), "conflict", "{line:?}");
+    }
+    assert_eq!(error_code(&session.run(&["reload"])), "conflict");
+    window.ask(Request::Unfreeze).unwrap();
+}
+
+fn outlines_a_form(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/form"));
+    let said = session.ask(&["outline"]);
+    let text = said.to_string();
+    assert!(!text.contains("entered"), "{text}");
+    assert!(!text.contains("unseen") && !text.contains('<'), "{text}");
+    assert_eq!(said["result"]["truncated"], false);
+    let elements = said["page"]["elements"].as_array().unwrap().clone();
+    let named = |name: &str| {
+        let found = elements.iter().find(|element| element["name"] == name);
+        found.unwrap_or_else(|| panic!("{name}: {text}"))
+    };
+    let selector_of = |name: &str| named(name)["selector"].as_str().unwrap();
+    assert_eq!(named("Sign up")["level"], 1);
+    assert_eq!(named("Not yet")["disabled"], true);
+    assert_eq!(named("Password")["filled"], true);
+    assert_eq!(named("I agree")["checked"], false);
+    assert_eq!(named("Size")["role"], "combobox");
+    assert_eq!(named("Note")["role"], "textbox");
+    session.ask(&[
+        "type",
+        "me@site",
+        "--clear",
+        "--selector",
+        selector_of("Mail"),
+    ]);
+    session.ask(&["click", "--selector", selector_of("I agree")]);
+    let send = [
+        "click",
+        "--selector",
+        selector_of("Send"),
+        "--until-selector=#sent:not(:empty)",
+    ];
+    session.ask(&send);
+    assert_eq!(
+        session.evaluate("sent.textContent"),
+        "sent me@site true entered-small"
+    );
+    let few = session.ask(&["outline", "--within=form", "--limit=2"]);
+    assert_eq!(
+        (&few["result"]["count"], &few["result"]["truncated"]),
+        (&json!(2), &json!(true))
+    );
+    let said = session.run(&["outline", "--within=#nothing"]);
+    assert_eq!(error_code(&said), "not_found");
+}
+
+fn names_the_callers_of_an_exception(world: &World) {
+    let session = &world.shared;
+    session.open(&world.site.url("/throws"));
+    for text in ["short one", "long one"] {
+        let entry = session.message(text);
+        let told = entry["text"].as_str().unwrap();
+        assert!(
+            told.contains("innermostOne") && told.contains("theCaller"),
+            "{told}"
+        );
+    }
+}
+
 fn hides_secrets(world: &World) {
     let session = &world.shared;
     let mut window = Window::open(session);
@@ -2983,6 +3335,7 @@ fn clicks_and_lookups(world: &World) {
     let target = || Target::Selector("#save".into());
     let requests = [
         Request::Click {
+            accept_dialog: None,
             target: target(),
             button: Button::Left,
             count: 1,

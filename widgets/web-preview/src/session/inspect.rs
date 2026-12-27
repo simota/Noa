@@ -11,7 +11,7 @@ use super::devtools::{short, shown_exception, text_of};
 use crate::browser::Cdp;
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_TEXT_CHARS};
-use crate::model::{CssRect, ElementInfo, STYLE_PROPERTIES, Target};
+use crate::model::{Cover, CssRect, ElementInfo, Hit, STYLE_PROPERTIES, Target};
 use crate::redact;
 
 const TIME_FOR_ONE_LOOK: Duration = Duration::from_millis(1_900);
@@ -19,13 +19,14 @@ const LOOKS_AT_A_MOVING_PAGE: usize = 5;
 const WORLD: &str = "noa-web-preview";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_STYLE_CHARS: usize = 512;
+const MAX_COVER_CHARS: usize = 200;
 const MAX_LISTED_CHARS: u64 = 16 * 1024 * 1024;
 const NEAREST_DEPTH: f64 = 0.001;
 
 // https://html.spec.whatwg.org/#the-form-element: a form and a document have [LegacyOverrideBuiltIns], so an
 // element named "attributes" or "querySelectorAll" takes the place of that property.
 macro_rules! function {
-    ($body:literal) => {
+    ($($body:expr),+ $(,)?) => {
         concat!(
             r#"function () {
   const getter = (type, name) => {
@@ -37,14 +38,15 @@ macro_rules! function {
   const methodsOf = (root) => (isDocument(root) ? Document : ShadowRoot).prototype;
   const allIn = (root, selector) => methodsOf(root).querySelectorAll.call(root, selector);
   const shadowRootOf = getter(Element, 'shadowRoot');"#,
-            $body,
+            $($body,)+
             "}"
         )
     };
 }
 
-const DESCRIBE: &str = function!(
-    r#"
+macro_rules! naming {
+    () => {
+        r#"
   const parentOf = getter(Node, 'parentElement');
   const nameOf = getter(Element, 'localName');
   const childrenOf = getter(Element, 'children');
@@ -98,6 +100,13 @@ const DESCRIBE: &str = function!(
     const outer = isDocument(root) ? windowOf(root)?.frameElement : root.host;
     return outer ? selectorOf(outer) + ' >>> ' + selector : selector;
   };
+"#
+    };
+}
+
+const DESCRIBE: &str = function!(
+    naming!(),
+    r#"
   const isHtml = this instanceof HTMLElement;
   const innerTextOf = getter(HTMLElement, 'innerText');
   const textContentOf = getter(Node, 'textContent');
@@ -118,6 +127,39 @@ const DESCRIBE: &str = function!(
   };
 "#
 );
+
+mod outline;
+
+pub(super) use outline::{field_to_replace, outline_of, sight_of};
+
+const WHAT_IS_HIT: &str = function!(
+    r#"
+  const [x, y] = arguments;
+  const target = this;
+  const contains = (outer, inner) => Node.prototype.contains.call(outer, inner);
+  const closest = (element, selector) => Element.prototype.closest.call(element, selector);
+  const controlOf = getter(HTMLLabelElement, 'control');
+  const boxes = [...Element.prototype.getClientRects.call(target)];
+  const isInTarget = boxes.some(({ left, right, top, bottom }) =>
+    x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= bottom + 1);
+  const hit = Document.prototype.elementFromPoint.call(document, x, y);
+  if (!isInTarget || !hit) return 'unknown';
+  if (contains(target, hit)) return 'target';
+  if (contains(hit, target)) return 'unknown';
+  const labelOfHit = closest(hit, 'label');
+  if (labelOfHit && controlOf(labelOfHit) === target) return 'target';
+  const label = closest(target, 'label');
+  if (label && (contains(label, hit) || controlOf(label) === hit)) return 'target';
+  const acting = closest(target, 'a, button, summary, [role="button"], [role="link"]');
+  if (acting && contains(acting, hit)) return 'target';
+  const isTransparent = !Element.prototype.checkVisibility.call(hit, { opacityProperty: true });
+  if (isTransparent && closest(hit, 'input, select, textarea')) return 'target';
+  return 'covered';
+"#
+);
+
+const ELEMENT_AT: &str =
+    "function (x, y) { return Document.prototype.elementFromPoint.call(document, x, y); }";
 
 const OWNER_OF_PSEUDO: &str =
     "function () { return this.element ?? this.parentElement ?? this.parentNode; }";
@@ -683,6 +725,48 @@ impl Look {
         Ok(self.screen().await?.middle_of_the_largest(boxes))
     }
 
+    async fn aim_at(&self, node: i64, frame: &str) -> Result<Aim> {
+        let Some(point) = self.place_to_click(node).await? else {
+            return Ok(Aim::NotShown);
+        };
+        let aimed = self.what_is_hit(node, frame, point).await;
+        self.forget_objects().await;
+        match aimed {
+            Ok(Some(cover)) => Ok(Aim::Covered(cover)),
+            Ok(None) => Ok(Aim::At(point, Hit::Target)),
+            Err(error) if is_an_end(&error) => Err(error),
+            Err(_) => Ok(Aim::At(point, Hit::Unknown)),
+        }
+    }
+
+    async fn what_is_hit(&self, node: i64, frame: &str, (x, y): Point) -> Result<Option<Cover>> {
+        let world = self.world_in(&json!(frame)).await?;
+        let target = self.object_in(&world, json!({"nodeId": node})).await?;
+        let at = json!([{"value": x}, {"value": y}]);
+        let hit = self.run_with(WHAT_IS_HIT, On::Object(&target), at.clone());
+        match hit.await?.as_str() {
+            Some("target") => return Ok(None),
+            Some("covered") => {}
+            _ => return Err(unknown_hit()),
+        }
+        let cover = json!({
+            "executionContextId": world,
+            "functionDeclaration": ELEMENT_AT,
+            "arguments": at,
+            "objectGroup": WORLD,
+        });
+        let cover = self.call("Runtime.callFunctionOn", cover).await?["result"]["objectId"].take();
+        if cover.is_null() {
+            return Err(unknown_hit());
+        }
+        let described = self.run(DESCRIBE, On::Object(&cover)).await?;
+        Ok(Some(Cover {
+            selector: short(text_of(&described, "selector"), MAX_TEXT_CHARS),
+            tag: short(text_of(&described, "tag"), MAX_TAG_CHARS),
+            text: short(text_of(&described, "text"), MAX_COVER_CHARS),
+        }))
+    }
+
     async fn describe(&self, found: &Found) -> Result<Value> {
         let frame = self.frame_of(found).await?;
         let world = self.world_in(&frame).await?;
@@ -696,8 +780,13 @@ impl Look {
     }
 
     async fn run(&self, function: &str, on: On<'_>) -> Result<Value> {
+        self.run_with(function, on, json!([])).await
+    }
+
+    async fn run_with(&self, function: &str, on: On<'_>, arguments: Value) -> Result<Value> {
         let mut params = json!({
             "functionDeclaration": function,
+            "arguments": arguments,
             "returnByValue": true,
             "silent": true,
         });
@@ -941,6 +1030,13 @@ fn is_an_end(error: &Error) -> bool {
     matches!(error.code, ErrorCode::Timeout | ErrorCode::BrowserCrashed)
 }
 
+fn unknown_hit() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "クリックする位置にある要素を特定できません",
+    )
+}
+
 fn unknown_place_of_a_frame() -> Error {
     Error::new(ErrorCode::Unavailable, "フレームの位置を特定できません")
 }
@@ -1023,8 +1119,14 @@ pub(super) fn node_of(target: Target) -> Inquiry<i64> {
     Inquiry::new(|look| async move { Ok(look.find(&target, None).await?.node) })
 }
 
-pub(super) fn place_to_click(node: i64) -> Inquiry<Option<Point>> {
-    Inquiry::new(|look| async move { look.place_to_click(node).await })
+pub(super) enum Aim {
+    At(Point, Hit),
+    Covered(Cover),
+    NotShown,
+}
+
+pub(super) fn aim_at(node: i64, frame: String) -> Inquiry<Aim> {
+    Inquiry::new(|look| async move { look.aim_at(node, &frame).await })
 }
 
 pub(super) struct Looked {

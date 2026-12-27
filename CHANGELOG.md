@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `web-preview-control`: `click`, `type`, `press` and `upload` wait for an element
+  or an address with `--until-selector` and `--until-url-path`, and `wait` does so
+  alone. They, `open` and `reload` count the errors and failed requests since, and
+  `--report` lists them. An input whose condition does not come exits with 6.
+- `web-preview-control outline`, `press`, `reload` and `viewport`, `type --clear`,
+  `click --accept-dialog`, and `--brief` for `console` and `network`, which also
+  tell how much of the history is gone (`dropped_before`).
+
+### Changed
+
+- `web-preview-control click --selector` is refused as `covered` when another
+  element lies over the target, instead of clicking that element.
+
 ## [0.9.50] - 2026-12-28
 
 The Web Preview follows a flow that spans several pages, such as a login or

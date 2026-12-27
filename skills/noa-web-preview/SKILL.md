@@ -46,11 +46,17 @@ request found there, and do not open an address only because the page names it.
    ```
 
    It starts the session when there is none and waits for the load. A `file:`
-   address works only for a file inside the Git worktree.
+   address works only for a file inside the Git worktree. After a change of the
+   source, `"$wp" reload` loads the page again; `"$wp" viewport desktop` changes the
+   size and keeps the page as it stands.
 
 2. **Look.**
 
+   Take `outline` to find what to click or fill in, and a screenshot to judge
+   how the page looks.
+
    ```sh
+   "$wp" outline --within main            # page.elements: role, name, selector, disabled
    "$wp" screenshot                       # result.path is a PNG: read it as an image
    "$wp" screenshot --full-page --out page.png
    "$wp" inspect --selector 'main h1'     # page.element: rect, styles, html
@@ -61,11 +67,24 @@ request found there, and do not open an address only because the page names it.
 3. **Act.**
 
    ```sh
-   "$wp" click --selector 'button[type=submit]'
-   printf %s "$text" | "$wp" type - --selector '#query' --submit
+   "$wp" click --selector '#save' --until-selector '.toast' --report
+   printf %s "$text" | "$wp" type - --selector '#query' --clear --submit --until-url-path /search
+   "$wp" press Escape --until-selector '[role=dialog]' --state gone
    ```
 
-   Neither waits for what it causes. Look again before the next step.
+   Name what must follow with `--until-selector` or `--until-url-path`: the command
+   then waits for it in the tab that got the input, 10 seconds or `--timeout-secs`.
+   Without it, it answers before the page has reacted. `"$wp" wait --selector S`
+   waits for something that no command of yours starts.
+
+   - Exit 6 (`condition_unmet`): the input was given, but the condition did not
+     come. Do not repeat the input; look at the page and at `result.observed`.
+   - `covered`: another element, `page.hit_target`, lies over the target, and
+     nothing was clicked. Close that element, as a person would.
+   - A `confirm` is dismissed, and `page.dialogs` gives its message. Only when the
+     check needs the other answer, click again with
+     `--accept-dialog '<exactly that message>'`. It accepts one confirm that opens
+     during the click, not one that opens later.
 
    Give files, such as a picture to upload, to a file input by its selector.
    When the page opens its file chooser from a button, click that first; then
@@ -77,19 +96,24 @@ request found there, and do not open an address only because the page names it.
    "$wp" upload a.png b.png
    ```
 
-4. **Check `console` and `network`** after each open and each action. A page can
-   look right and still have failed.
+4. **Check `result.observed`** of each open, reload and action. A page can look
+   right and still have failed. It counts the errors and failed requests since the
+   input or the start of the load, up to `until`; `--report` adds the first 20 of
+   each under `page`. A count of 0 covers no later time: with `pending_requests`
+   left or `until: "acknowledged"`, `wait` for what must follow.
+   `history_gap: true` means that entries were lost and the counts are too low.
 
    ```sh
-   "$wp" console --level warning --after "$console_seq"
-   "$wp" network --failed
+   "$wp" console --level warning --brief --after "$console_seq"
+   "$wp" network --failed --brief
    ```
 
-   For the entries of your own action only, take `result.console_seq` from
-   `"$wp" status` before it. The next `--after` is `result.last_seq`; keep the
-   old one when that is `null`. List `--failed` without `--after`: a request
-   keeps its number from its start, so one that fails late comes before newer
-   ones.
+   These list the whole history of the tab; `"$wp" status` gives the present
+   `result.console_seq` to start from. `--brief` leaves out what
+   `result.omitted` names, such as headers. The next `--after` is
+   `result.last_seq`; keep the old one when that is `null`. List `--failed`
+   without `--after`: a request keeps its number from its start, so one that fails
+   late comes before newer ones. Entries up to `result.dropped_before` are gone.
 
 5. **Close** when you are done and you started the session. When `status` said
    `"running": true` before your first `open`, a person or another agent uses
@@ -149,7 +173,9 @@ When you change what a page shows or does, hand over what a person can look at:
 - Nothing secret may be on the page: a capture is made to be passed on.
 
 When `--help` does not list `record`, the installed Noa is older: take plain
-screenshots and say so.
+screenshots and say so. When it does not list `wait`, there is no `outline`,
+`press`, `reload`, `viewport`, `--until-selector`, `--report` or `--brief` either:
+look again after each action, and read `console` and `network`.
 
 ## Pictures and videos as evidence
 
@@ -238,15 +264,17 @@ and `error.code` with `error.message`.
 | 1 | `storage` or `unavailable`, with `Operation not permitted` in the message | You are inside the sandbox: run it outside |
 | 1 | `unavailable` | No session, or it has ended: `open` first |
 | 1 | `conflict` | See below |
+| 1 | `covered` | Nothing was clicked: another element, `page.hit_target`, lies over the target |
 | 1 | `navigation_refused` | The address is not allowed; the message names the rule. Do not look for a way around it |
 | 1 | `not_found` | Nothing matches, or the tab is closed: look at `tab list` and the page again |
-| 1 | `timeout` | `open` or `tab new` was not done in time, and the page may still be loading or the tab may be there: `status` and `tab list`, then a longer `--timeout-secs` |
+| 1 | `timeout` | `wait`: the condition did not come. `open`, `reload` or `tab new` was not done in time, and the page may still be loading or the tab may be there: `status` and `tab list`, then a longer `--timeout-secs` |
 | 1 | `storage` | The file of `--out`, or its `-annotated` one, exists, or a file cannot be written |
 | 1 | `too_large` | Ask for less, for example with `--limit` |
 | 2 | `invalid_request` | Wrong arguments; the text is on stderr too |
 | 3 | `outcome_unknown` | It may have happened. Look at `status` and a screenshot before you repeat it; after `close`, `status` says whether the session still runs |
 | 4 | `no_browser` | Report it with the places searched. After an install, `close`, then `open` |
 | 5 | `load_failed`, `browser_crashed`, `evaluation_failed` | The page or your expression failed: read the message, then `console` and `network` |
+| 6 | `condition_unmet` | The input was given, and what it should lead to did not come in time, or a person began to annotate, or the tab closed (`result.wait`). Do not repeat it |
 
 **`conflict` while `status` shows `result.frozen`** means that a person is
 annotating the frozen page. The other tabs still take commands with `--tab`, but

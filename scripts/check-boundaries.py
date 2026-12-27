@@ -19,7 +19,7 @@ import sys
 
 # The reusable core at the bottom, the platform app at the top.
 LAYERS = {
-    "noa-core": 0,
+    "noa-core": 2,
     "noa-vt": 1,
     "noa-grid": 2,
     "noa-font": 2,

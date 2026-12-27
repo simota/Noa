@@ -16,3 +16,8 @@ pub mod service;
 pub mod start;
 pub mod store;
 pub mod tasks;
+
+#[test]
+fn deliberate_test_failure_preview() {
+    assert_eq!(1 + 1, 3);
+}

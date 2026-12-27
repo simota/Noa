@@ -15,7 +15,3 @@ pub mod timeline;
 
 #[cfg(test)]
 pub(crate) mod testkit;
-
-pub fn deliberate_type_error() -> u8 {
-    "not a number"
-}

@@ -20,11 +20,3 @@ pub use geometry::{
 };
 pub use palette::{DEFAULT_BG, DEFAULT_CURSOR, DEFAULT_FG, xterm_palette, xterm_palette_color};
 pub use x11_colors::x11_color;
-
-#[allow(dead_code)]
-fn deliberately_bad( x: u8 ) -> u8 { return x; }
-
-#[test]
-fn deliberate_test_failure_core() {
-    assert_eq!(deliberately_bad(1), 2);
-}

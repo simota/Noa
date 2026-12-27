@@ -151,6 +151,7 @@ if [ "$full" = 1 ]; then
   in_part widgets && run tasks usage_check "$tasks"
   in_part widgets && run scaffold usage_check "$scaffold"
   in_part preview && run workflow usage_check "$workflow"
+  in_part widgets && run ember usage_check "$ember"
   in_part core && run usage usage_check "$usage"
   in_part core && run widget-host usage_check "$widget_host"
   in_part core && run hook-test python3 -I -B scripts/test_noa_agent_hook.py

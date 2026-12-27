@@ -86,7 +86,8 @@ instructions, they stay in front of these.
 When the objective changes a web page, name in it the address path, the
 viewports and what must be seen, and ask that Implement and Verify check it with
 the noa-web-preview skill on a free port, report console errors and failed
-requests, and close the session.
+requests, and close the session. Give the human the before/after comparison and
+the annotated video or screenshot their reports name.
 
 Keep `$d/req-start.json` until the outcome is established so any retry
 resends the exact same payload and `request_id`.

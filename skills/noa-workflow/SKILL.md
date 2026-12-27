@@ -23,7 +23,7 @@ only newline/tab control chars), and writes exact `CommandRequest` JSON files
 wfc_sh="<skill-dir>/scripts/wfc-helper.sh"
 wfc=$("$wfc_sh" find-bin)             # or build widgets/workflow --bin workflow-control
 REPO=$(git rev-parse --show-toplevel)
-d=$(mktemp -d)
+d=$(mktemp -d) && d=$(cd "$d" && pwd -P)   # workflow-control reads no file through a symlink such as /var
 ```
 
 Run every `workflow-control` and `wfc-helper.sh` call outside your shell tool's
@@ -51,14 +51,37 @@ agy `BypassSandbox: true`): the sandbox blocks the controller's socket, and a
 
 Start is refused while the current run has an active stage (`running`, `waiting`,
 `uncertain`) or while a planning request is active; report that to the human
-instead of cancelling their run. Include clear acceptance criteria in `OBJECTIVE`.
+instead of cancelling their run. Write runnable acceptance criteria in the
+objective, and keep it short: every stage reads it in every round.
 
 ```sh
 "$wfc" status --repo "$REPO" > "$d/status.json"
-rid=$("$wfc_sh" make-start --status-file "$d/status.json" \
-  --objective "$OBJECTIVE" --out "$d/req-start.json" | cut -f1)
-"$wfc_sh" submit --repo "$REPO" --file "$d/req-start.json"
+"$wfc_sh" make-definition --status-file "$d/status.json" --out "$d/definition.json"
+"$wfc" start --repo "$REPO" --request "$d/req-start.json" \
+  --objective-file "$d/objective.md" --definition "$d/definition.json"
 ```
+
+**Then check that the agent works**, every time:
+
+```sh
+"$wfc_sh" check-start --repo "$REPO" --run-id "$RUN_ID"   # receipt.run_id
+```
+
+`started` is what you want; `failed`, `canceled` and `replaced` (exit 1) say that
+no agent works on this run. `pane_stopped` (exit 1) names the pane and its screen;
+`trust_prompt: true` is the folder trust question of a first start, which Workflow
+shows as working for as long as nobody answers. When it names this repository or
+the run's worktree, answer it with the trusting choice selected
+(`"$NOA_BIN" +ctl send PANE --any-pane --answer --raw $'\r'`) and check again. Leave a
+login to the human.
+
+`make-definition` keeps the saved graph and agents and adds the instructions of
+`stages/`: what blocks a review, what a later review may still raise, who runs
+the checks, and what a report must look like. Without them reviews of one change
+keep raising new findings until the repairs run out. `--no-plan` skips the
+plan when the objective already names files and steps; `--implement`, `--review`
+and `--verify` take `PROVIDER:EFFORT`. When the human designed the graph's own
+instructions, they stay in front of these.
 
 When the objective changes a web page, name in it the address path, the
 viewports and what must be seen, and ask that Implement and Verify check it with
@@ -99,8 +122,19 @@ plain objective; `--definition` runs that graph instead of the saved draft;
 Follow the run with one blocking command instead of polling `status`:
 
 ```sh
-"$wfc" wait --repo "$REPO" --run-id "$RUN_ID" --timeout-secs 540
+"$wfc_sh" follow --repo "$REPO" --run-id "$RUN_ID" --timeout-secs 540
 ```
+
+`follow` is `workflow-control wait` with each waiting stage's `pane` added, and
+three reasons more: `pane_stopped` (the stage counts as running, but its agent
+sits at a prompt Workflow does not see, mostly the folder trust prompt of its
+first start; answer it in the pane named under `stopped` with
+`"$NOA_BIN" +ctl send PANE --any-pane --answer --raw $'\r'` when it asks about this
+repository, and leave a login to the human), `stuck` (a stage handed in its report over 10 minutes ago and
+has not ended: read its pane, and tell the agent to stop what it still waits
+for) and `answer_ignored` (read the pane; the answer did not fit the prompt).
+An unchanged one is told again after 10 minutes; until then `timeout` names it
+under `unresolved`. Do not end your turn before `ended`, unless a wait is the human's to clear.
 
 It prints why you are called and exits 0: `waiting` (an approval or an agent's
 question is open, each listed under `waiting`), `ended` (`state` is
@@ -113,23 +147,16 @@ again). Run it in the background when you have other work. Never send
 `refresh` to poll. Use `"$wfc" run --repo "$REPO" --run-id "$RUN_ID"` to
 inspect a saved/historical run.
 
-As the bot, you clear `waiting` stages one command at a time from a fresh
-`status` snapshot, then call `wait` again with `--handled-waits` set to the
+As the bot, you clear `waiting` stages one command at a time, then call `follow`
+again with `--handled-waits` set to the
 `key` of every wait you answered, comma-separated, so an answer the agent has
 not consumed yet is not reported again. Name only the waits you answered: one
 you left open is still reported. A `timeout` with a named key still in
-`open_waits` means that answer did not take:
-
-```sh
-"$wfc" status --repo "$REPO" > "$d/status.json"
-"$wfc_sh" waiting --status-file "$d/status.json"
-```
+`open_waits` means that answer did not take.
 
 - **`kind: "approval"`** (draft-PR gate): approve with the current view's digest:
   ```sh
-  "$wfc_sh" make-approve --status-file "$d/status.json" \
-    --node "$NODE_ID" --out "$d/req-approve-$NODE_ID.json"
-  "$wfc_sh" submit --repo "$REPO" --file "$d/req-approve-$NODE_ID.json"
+  "$wfc_sh" approve --repo "$REPO" --run-id "$RUN_ID" --node "$NODE_ID"
   ```
   For a web page, look at it first with the noa-web-preview skill, in a detached
   worktree of your own at the tip of `noa-workflow/$RUN_ID`: a server started in
@@ -137,16 +164,15 @@ you left open is still reported. A `timeout` with a named key still in
 - **Agent stage with `input_sequence` set** (permission or question): read
   `message`, pick the reply implied by the objective (allow safe in-worktree
   commands/tests, and `web-preview-control` within the noa-orchestration skill's
-  unattended rules for web pages), and submit:
+  prompt rules for web pages), and submit:
   ```sh
-  "$wfc_sh" make-answer --status-file "$d/status.json" \
-    --node "$NODE_ID" --answer "$ANSWER" --out "$d/req-answer-$NODE_ID.json"
-  "$wfc_sh" submit --repo "$REPO" --file "$d/req-answer-$NODE_ID.json"
+  "$wfc_sh" answer --repo "$REPO" --node "$NODE_ID" --key "$KEY" --answer "$ANSWER"   # the wait's key
   ```
-- If multiple nodes wait at once, re-read `status` after each submit (or give
-  each request its own distinct `request_id`; `wfc-helper.sh` generates unique
-  IDs automatically). After `conflict` or target-changed `invalid_request`,
-  re-read `status` and never resend a stale digest or `input_sequence`.
+- Both read a fresh `status` themselves. After exit 3 they keep the request file
+  and print its path on stderr.
+  `answer` sends nothing when the question with that key is no longer the open
+  one: read the new prompt. An empty answer presses Enter.
+  After `conflict` or a target-changed `invalid_request` run them again.
 - **Stop and hand to the human** only when the reply requires credentials,
   secrets, or a design choice the objective leaves open.
 

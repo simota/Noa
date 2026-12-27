@@ -26,6 +26,10 @@ run() {                       # run <name> <command> [args...]
   printf '== %s\n' "$name"
   if "$@" >"$log" 2>&1; then
     printf '   ok\n'
+    # Where the time went: each build, and each test binary with its count.
+    sed $'s/\033\\[[0-9;]*m//g' "$log" |
+      grep -E '^ +Finished .* target|^ +Running (unittests|tests/)|^test result:|^e2e: ' |
+      sed -E 's/^ */     /; s| \(.*/deps/.*||'
   else
     printf '   FAILED: see %s\n' "$log"
     tail -n 40 "$log"

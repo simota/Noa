@@ -5510,6 +5510,64 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         );
     }
 
+    struct StandsStillAfterInput(FakeCdp, Duration);
+
+    impl Cdp for StandsStillAfterInput {
+        fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+            let sent = self.0.send(session, method, params);
+            if method == MOUSE {
+                std::thread::sleep(self.1);
+            }
+            sent
+        }
+
+        fn call(
+            &mut self,
+            session: Option<&str>,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value> {
+            self.0.call(session, method, params, timeout)
+        }
+
+        fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+            self.0.next(wait)
+        }
+    }
+
+    struct LaunchedStandingStill(FakeBrowser, Duration);
+
+    impl Launcher for LaunchedStandingStill {
+        fn launch(&mut self, _browser: Option<&Path>) -> Result<Launched> {
+            Ok(Launched {
+                cdp: Box::new(StandsStillAfterInput(self.0.cdp.clone(), self.1)),
+                process: Box::new(self.0.process.clone()),
+                product: "FakeChrome/1.0".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_answer_that_came_in_time_is_not_late_because_the_host_stood_still() {
+        let limits = Limits {
+            answer: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let browser = FakeBrowser::default();
+        show_a_page(&browser);
+        let launcher = LaunchedStandingStill(browser.clone(), 2 * limits.answer);
+        let setting = Setting {
+            limits,
+            ..Default::default()
+        };
+        let stage = Stage::raise_with(Box::new(launcher), browser, setting);
+        stage.until(|view| view.phase == Phase::Ready);
+        stage.open(HOME);
+        let press = stage.input(mouse_press(Button::Left));
+        assert_eq!(stage.ask(press), Ok(Reply::Done));
+    }
+
     #[test]
     fn in_a_first_series_of_orders_the_page_gets_no_drag_and_no_release_without_its_press() {
         some_orders_never_part_a_drag_from_its_press(0..30);

@@ -22,6 +22,8 @@ const CHUNK: usize = 64 * 1024;
 
 pub struct PipeCdp(Arc<Connection>);
 
+struct SharedPipe(Arc<Connection>);
+
 impl PipeCdp {
     pub fn new(input: OwnedFd, output: OwnedFd) -> Result<PipeCdp> {
         Self::with_unread_limit(input, output, MAX_UNREAD)
@@ -80,8 +82,7 @@ impl PipeCdp {
 
 impl Cdp for PipeCdp {
     fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
-        self.0
-            .post(session, method, params, Some(AnswerTo::Signals))
+        self.0.send(session, method, params)
     }
 
     fn call(
@@ -91,25 +92,39 @@ impl Cdp for PipeCdp {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let id = self
-            .0
-            .post(session, method, params, Some(AnswerTo::Caller))?;
-        self.0
-            .wait_until(timeout, |state| state.answers.remove(&id))
-            .unwrap_or_else(|| {
-                let mut state = self.0.state();
-                state.waiting.remove(&id);
-                state.answers.remove(&id).unwrap_or_else(|| {
-                    Err(Error::new(
-                        ErrorCode::Timeout,
-                        format!("{method}: ブラウザが {timeout:?} 以内に応答しませんでした"),
-                    ))
-                })
-            })
+        self.0.call(session, method, params, timeout)
     }
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
-        self.0.wait_until(wait, |state| state.unread.pop())
+        self.0.next(wait)
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(SharedPipe(self.0.clone()))
+    }
+}
+
+impl Cdp for SharedPipe {
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.0.send(session, method, params)
+    }
+
+    fn call(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.0.call(session, method, params, timeout)
+    }
+
+    fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
+        self.0.next(wait)
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(SharedPipe(self.0.clone()))
     }
 }
 
@@ -269,6 +284,35 @@ impl Connection {
             state.waiting.insert(id, Waiting { method, to });
         }
         Ok(id)
+    }
+
+    fn send(&self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
+        self.post(session, method, params, Some(AnswerTo::Signals))
+    }
+
+    fn call(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let id = self.post(session, method, params, Some(AnswerTo::Caller))?;
+        self.wait_until(timeout, |state| state.answers.remove(&id))
+            .unwrap_or_else(|| {
+                let mut state = self.state();
+                state.waiting.remove(&id);
+                state.answers.remove(&id).unwrap_or_else(|| {
+                    Err(Error::new(
+                        ErrorCode::Timeout,
+                        format!("{method}: ブラウザが {timeout:?} 以内に応答しませんでした"),
+                    ))
+                })
+            })
+    }
+
+    fn next(&self, wait: Duration) -> Option<CdpSignal> {
+        self.wait_until(wait, |state| state.unread.pop())
     }
 
     pub(super) fn ask_to_quit(&self) -> Result<()> {

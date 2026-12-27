@@ -229,6 +229,8 @@ pub(crate) struct Toolbar {
     apply: WidgetId,
     session: Option<Viewport>,
     shown_url: String,
+    shown_tab: Option<u64>,
+    address_is_of_another_tab: bool,
     entered: Address,
     annotating: Offered<Offer>,
     reload_button: Offered<Action>,
@@ -261,15 +263,40 @@ impl Toolbar {
         }
     }
 
-    fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+    fn follow_the_tab(&mut self, tree: &mut UiTree, state: &UiState) {
+        let tab = state.view.as_ref().map(|view| view.tab);
+        let last = std::mem::replace(&mut self.shown_tab, tab);
+        if last.is_some() && tab.is_some() && last != tab {
+            self.address_is_of_another_tab = true;
+            self.end_the_typing();
+            for side in [&self.width, &self.height] {
+                if side.is_composed(tree) {
+                    drop_the_composition(tree, side.field);
+                }
+            }
+        }
+    }
+
+    pub fn composes(&self, tree: &UiTree) -> bool {
+        let sides = [&self.width, &self.height];
+        self.composes_an_address(tree) || sides.iter().any(|side| side.is_composed(tree))
+    }
+
+    fn composes_an_address(&self, tree: &UiTree) -> bool {
         let field = tree.get::<TextField>(self.address);
-        if field.is_some_and(|field| !field.composition().is_empty()) {
+        field.is_some_and(|field| !field.composition().is_empty())
+    }
+
+    fn follow_url(&mut self, tree: &mut UiTree, view: &SessionView, opened: Asked) {
+        let is_composed = self.composes_an_address(tree);
+        if is_composed && !self.address_is_of_another_tab {
             return;
         }
         let is_refused = matches!(opened, Asked::Refused(_));
         if is_refused && matches!(self.entered, Address::Sent { .. }) {
             self.entered = Address::Edited;
         }
+        let is_another_tab = std::mem::take(&mut self.address_is_of_another_tab);
         let is_another_url = self.shown_url != view.url;
         self.shown_url.clone_from(&view.url);
         let gives_its_place = match self.entered {
@@ -279,8 +306,11 @@ impl Toolbar {
                 is_another_url || target.is_some_and(|target| target != view.target)
             }
         };
-        if gives_its_place {
+        if gives_its_place || is_another_tab {
             self.entered = Address::OfTheSession;
+            if is_composed {
+                drop_the_composition(tree, self.address);
+            }
             tree.update::<TextField, _>(self.address, |field, cx| {
                 let was = field.text();
                 let was_selected_as_a_whole =
@@ -373,7 +403,7 @@ impl Toolbar {
         })]
     }
 
-    fn edit_address(&self, tree: &mut UiTree) {
+    pub fn edit_address(&self, tree: &mut UiTree) {
         tree.set_focus(Some(self.address));
         tree.update::<TextField, _>(self.address, |field, cx| {
             let all = 0..field.text().len();
@@ -444,6 +474,13 @@ impl Toolbar {
         };
         request.map(Action::Request)
     }
+}
+
+fn drop_the_composition(tree: &mut UiTree, field: WidgetId) {
+    tree.update::<TextField, _>(field, |field, cx| {
+        field.set_read_only(cx, true);
+        field.set_read_only(cx, false);
+    });
 }
 
 fn group() -> Container {
@@ -559,6 +596,8 @@ impl Panel for Toolbar {
             apply,
             session: None,
             shown_url: String::new(),
+            shown_tab: None,
+            address_is_of_another_tab: false,
             entered: Address::OfTheSession,
             annotating: Offered::new(),
             reload_button: Offered::new(),
@@ -588,6 +627,7 @@ impl Panel for Toolbar {
             button.set_label(cx, offer.map_or(ANNOTATE, Offer::label));
             button.set_selected(cx, state.mode == Mode::Annotate);
         });
+        self.follow_the_tab(tree, state);
         if let Some(view) = &state.view {
             self.follow_url(tree, view, state.opened);
         }
@@ -1078,6 +1118,9 @@ mod tests {
             target: 1,
             file_chooser: None,
             recording: None,
+            tab: 0,
+            turn: 0,
+            tabs: Vec::new(),
         }
     }
 
@@ -2205,6 +2248,79 @@ mod tests {
         ] {
             let rect = bench.tree.window_rect(id).unwrap();
             assert!(rect.x >= 0.0 && rect.right() <= narrow.width, "{rect:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_typed_before_the_first_view_or_during_a_reconnect_stays() {
+        let mut bench = Bench::new();
+        for tab in [3, 1] {
+            bench.state.view = None;
+            bench.sync();
+            bench.settle();
+            bench.chord('l');
+            bench.send(Event::Text("exam".into()));
+            let mut next = view();
+            next.tab = tab;
+            bench.state.view = Some(next);
+            bench.sync();
+            bench.settle();
+            assert_eq!(bench.address(), "exam", "{tab}");
+        }
+    }
+
+    #[test]
+    fn another_tab_shows_its_own_address_and_size_whatever_was_being_typed() {
+        let mut bench = Bench::custom(600, 800);
+        bench.change(|view| view.tab = 1);
+        let [side, _] = bench.sides();
+        bench.write(side, "700");
+        bench.chord('l');
+        bench.send(Event::Text("exam".into()));
+        bench.change(|view| {
+            view.tab = 2;
+            view.viewport = size(500, 400);
+            view.url = "http://localhost:3000/other".into();
+        });
+        assert_eq!(bench.address(), "http://localhost:3000/other");
+        assert_eq!(bench.shown_size(), ["500", "400"]);
+        assert!(!bench.tree.is_enabled(bench.toolbar.apply));
+    }
+
+    #[test]
+    fn a_composed_address_does_not_stay_over_the_page_of_another_tab() {
+        for url in ["http://localhost:3000/other", ""] {
+            let mut bench = Bench::new();
+            bench.change(|view| (view.tab, view.url) = (1, String::new()));
+            bench.chord('l');
+            bench.send(Event::Composition {
+                text: "へんかん".into(),
+                cursor: None,
+            });
+            bench.change(|view| (view.tab, view.url) = (2, url.into()));
+            assert_eq!(bench.address(), url);
+            let field = bench.tree.get::<TextField>(bench.toolbar.address).unwrap();
+            assert_eq!(field.composition(), "");
+        }
+    }
+
+    #[test]
+    fn a_composed_side_does_not_stay_over_the_size_of_another_tab() {
+        for width in [600, 500] {
+            let mut bench = Bench::custom(600, 800);
+            bench.change(|view| view.tab = 1);
+            let [side, _] = bench.sides();
+            bench.tree.set_focus(Some(side));
+            bench.send(Event::Composition {
+                text: "７".into(),
+                cursor: None,
+            });
+            bench.change(|view| (view.tab, view.viewport) = (2, size(width, 800)));
+            let field = bench.tree.get::<TextField>(side).unwrap();
+            assert_eq!(
+                (field.text(), field.composition()),
+                (&*width.to_string(), "")
+            );
         }
     }
 }

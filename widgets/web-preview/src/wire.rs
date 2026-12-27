@@ -187,6 +187,21 @@ pub enum Request {
         target: u64,
         request: Box<Request>,
     },
+    InTab {
+        tab: u64,
+        request: Box<Request>,
+    },
+    TabNew {
+        url: Option<String>,
+        viewport: Option<Viewport>,
+        background: bool,
+    },
+    TabSelect {
+        tab: u64,
+    },
+    TabClose {
+        tab: u64,
+    },
 }
 
 impl Request {
@@ -197,9 +212,26 @@ impl Request {
 
     pub fn inside(&self) -> &Request {
         match self {
-            Request::At { request, .. } => request.inside(),
+            Request::At { request, .. } | Request::InTab { request, .. } => request.inside(),
             request => request,
         }
+    }
+
+    pub fn in_tab(self, tab: u64) -> Request {
+        let request = Box::new(self);
+        Request::InTab { tab, request }
+    }
+
+    pub fn is_about_the_tabs(&self) -> bool {
+        matches!(
+            self,
+            Request::Attach
+                | Request::Close
+                | Request::InTab { .. }
+                | Request::TabNew { .. }
+                | Request::TabSelect { .. }
+                | Request::TabClose { .. }
+        )
     }
 }
 

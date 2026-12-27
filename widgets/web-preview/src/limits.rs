@@ -18,6 +18,7 @@ pub const MAX_BLOB: usize = 32 * 1024 * 1024;
 pub const MAX_FRAME_SIDE: u32 = 2_560;
 pub const MAX_IMAGE_SIDE: u32 = 8_192;
 pub const MAX_ANNOTATED_SIDE: u32 = 2 * MAX_IMAGE_SIDE;
+pub const MAX_TABS: usize = 10;
 pub const MAX_SHOTS: usize = 100;
 pub const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
 pub const MAX_RECORDING_BYTES: u64 = 512 * 1024 * 1024;

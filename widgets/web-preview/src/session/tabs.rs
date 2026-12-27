@@ -1,0 +1,1053 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Instant;
+
+use super::board::Board;
+use super::devtools::now_ms;
+use super::host::{Host, Shots, TabPlace, checked_viewport, ended_error, replaced_meanwhile};
+use super::page::{Limits, held_for_annotating, reply};
+use super::{Answer, Config, Origin, Session};
+use crate::browser::Launcher;
+use crate::browser::shared::{Popup, Seat, SharedBrowser, TabKeeper};
+use crate::error::{Error, ErrorCode, Result};
+use crate::limits::MAX_TABS;
+use crate::model::{TabView, Viewport};
+use crate::outbox::Outbox;
+use crate::policy;
+use crate::service::may_change_the_session;
+use crate::wire::{Request, UploadTo};
+
+type Answered = Receiver<Result<Answer>>;
+
+struct Desk {
+    hosts: BTreeMap<u64, Arc<Host>>,
+    windows: BTreeMap<u64, Arc<Outbox>>,
+}
+
+pub struct Tabs {
+    config: Config,
+    board: Arc<Board>,
+    shots: Shots,
+    browser: Arc<SharedBrowser>,
+    limits: Limits,
+    desk: Mutex<Desk>,
+}
+
+fn no_tab(tab: u64) -> Error {
+    Error::new(ErrorCode::NotFound, format!("タブ {tab} はありません"))
+}
+
+fn too_many_tabs() -> Error {
+    Error::new(
+        ErrorCode::TooLarge,
+        format!("タブは {MAX_TABS} 個までです。不要なタブを閉じてください"),
+    )
+}
+
+fn is_about_the_marks_of_every_tab(request: &Request) -> bool {
+    matches!(
+        request.inside(),
+        Request::FeedbackList
+            | Request::FeedbackEdit { .. }
+            | Request::FeedbackDelete { .. }
+            | Request::FeedbackClear
+            | Request::FeedbackPrompt
+    )
+}
+
+fn acts_on_the_page(request: &Request) -> bool {
+    may_change_the_session(request)
+        && !matches!(
+            request.inside(),
+            Request::Close
+                | Request::Unfreeze
+                | Request::DismissChooser { .. }
+                | Request::Upload {
+                    to: UploadTo::Chooser(_),
+                    ..
+                }
+                | Request::FeedbackAdd { .. }
+        )
+}
+
+fn the_last_tab() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "最後のタブは閉じられません。プレビューを終えるには close を使ってください",
+    )
+}
+
+impl Tabs {
+    pub fn start(config: Config, launcher: Box<dyn Launcher>) -> Result<Arc<Tabs>> {
+        Self::start_within(config, launcher, Limits::OF_A_SESSION, now_ms())
+    }
+
+    fn start_within(
+        config: Config,
+        launcher: Box<dyn Launcher>,
+        limits: Limits,
+        now_ms: u64,
+    ) -> Result<Arc<Tabs>> {
+        let shots = Shots::open(&config.state, now_ms)?;
+        let board = Board::new(now_ms, config.browser.clone());
+        let tabs = Arc::new_cyclic(|tabs: &Weak<Tabs>| Tabs {
+            browser: SharedBrowser::new(launcher, board.over_flag(), tabs.clone()),
+            desk: Mutex::new(Desk {
+                hosts: BTreeMap::new(),
+                windows: BTreeMap::new(),
+            }),
+            config,
+            board,
+            shots,
+            limits,
+        });
+        tabs.add(&mut tabs.desk(), None, Viewport::DESKTOP, None)?;
+        Ok(tabs)
+    }
+
+    fn desk(&self) -> MutexGuard<'_, Desk> {
+        self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(
+        &self,
+        desk: &mut Desk,
+        opener: Option<u64>,
+        viewport: Viewport,
+        popup: Option<Seat>,
+    ) -> Result<Arc<Host>> {
+        let place = TabPlace {
+            board: self.board.clone(),
+            opener,
+            viewport,
+        };
+        let launcher = |tab| self.browser.launcher_of(tab, popup);
+        let host = Host::start_in(
+            place,
+            &self.config,
+            self.shots.clone(),
+            launcher,
+            self.limits,
+        )?;
+        desk.hosts.insert(host.tab(), host.clone());
+        Ok(host)
+    }
+
+    fn view_of(&self, tab: u64) -> Result<TabView> {
+        let mut tabs = self.board.tabs().into_iter();
+        tabs.find(|view| view.id == tab).ok_or_else(|| no_tab(tab))
+    }
+
+    fn check_that_it_may_be_left(&self, origin: Origin) -> Result<()> {
+        let is_held = self.view_of(self.board.active())?.is_frozen;
+        if is_held && origin == Origin::Cli {
+            return Err(held_for_annotating());
+        }
+        Ok(())
+    }
+
+    fn turn_to(&self, desk: &mut Desk, tab: u64) {
+        let left = self.board.active();
+        if left == tab {
+            return;
+        }
+        self.board.activate(tab);
+        if let Some(host) = desk.hosts.get(&tab) {
+            host.begin_a_turn();
+        }
+        for (&window, outbox) in &mut desk.windows {
+            *outbox = outbox.for_another_tab();
+            if let Some(host) = desk.hosts.get(&left) {
+                host.unwatch(window);
+            }
+            if let Some(host) = desk.hosts.get(&tab) {
+                host.watch(window, outbox.clone());
+            }
+        }
+    }
+
+    fn open_a_tab(
+        &self,
+        url: Option<String>,
+        viewport: Option<Viewport>,
+        background: bool,
+        origin: Origin,
+    ) -> Result<Answered> {
+        let file_root = self.config.file_root.as_deref();
+        if let Some(url) = &url {
+            policy::normalize(url, file_root)?;
+        }
+        let mut desk = self.desk();
+        if let Some(reason) = self.board.over() {
+            return Err(ended_error(&reason));
+        }
+        if desk.hosts.len() >= MAX_TABS {
+            return Err(too_many_tabs());
+        }
+        if !background {
+            self.check_that_it_may_be_left(origin)?;
+        }
+        let viewport = match viewport {
+            Some(viewport) => checked_viewport(viewport)?,
+            None => self.view_of(self.board.active())?.viewport,
+        };
+        let host = self.add(&mut desk, None, viewport, None)?;
+        if !background {
+            self.turn_to(&mut desk, host.tab());
+        }
+        let viewport = None;
+        let first = url.map_or(Request::Status, |url| Request::Open { url, viewport });
+        Ok(host.submit(first, origin))
+    }
+
+    fn select(&self, tab: u64, origin: Origin) -> Result<Answered> {
+        let mut desk = self.desk();
+        let host = desk.hosts.get(&tab).cloned().ok_or_else(|| no_tab(tab))?;
+        if tab != self.board.active() {
+            self.check_that_it_may_be_left(origin)?;
+        }
+        self.turn_to(&mut desk, tab);
+        Ok(host.submit(Request::Status, origin))
+    }
+
+    fn close(&self, desk: &mut Desk, tab: u64) -> Result<Answered> {
+        if !desk.hosts.contains_key(&tab) {
+            return Err(no_tab(tab));
+        }
+        let next = self.board.after(tab).ok_or_else(the_last_tab)?;
+        if self.board.active() == tab {
+            self.turn_to(desk, next);
+        }
+        self.board.remove(tab);
+        let host = desk.hosts.remove(&tab).ok_or_else(|| no_tab(tab))?;
+        Ok(host.leave())
+    }
+
+    fn close_from(&self, tab: u64, origin: Origin) -> Result<Answered> {
+        if origin == Origin::Cli {
+            self.board.used_from_the_shell(Instant::now());
+        }
+        let mut desk = self.desk();
+        if origin == Origin::Cli && self.view_of(tab)?.is_frozen {
+            return Err(held_for_annotating());
+        }
+        self.close(&mut desk, tab)
+    }
+
+    fn hand_over(&self, request: Request, origin: Origin) -> Result<Answered> {
+        let (tab, request) = match request {
+            Request::InTab { tab, request } => (tab, *request),
+            request => (self.board.active(), request),
+        };
+        match request {
+            Request::TabNew {
+                url,
+                viewport,
+                background,
+            } => self.open_a_tab(url, viewport, background, origin),
+            Request::TabSelect { tab } => self.select(tab, origin),
+            Request::TabClose { tab } => self.close_from(tab, origin),
+            request => {
+                let desk = self.desk();
+                let tab = if is_about_the_marks_of_every_tab(&request) {
+                    self.board.active()
+                } else {
+                    tab
+                };
+                let host = desk.hosts.get(&tab).ok_or_else(|| no_tab(tab))?;
+                let is_left = origin != Origin::Cli && tab != self.board.active();
+                if is_left && acts_on_the_page(&request) {
+                    return Err(replaced_meanwhile());
+                }
+                if matches!(request.inside(), Request::Freeze) {
+                    self.board.ask_for_a_freeze(tab);
+                }
+                Ok(host.submit(request, origin))
+            }
+        }
+    }
+}
+
+impl Session for Tabs {
+    fn submit(&self, request: Request, origin: Origin) -> Answered {
+        self.hand_over(request, origin).unwrap_or_else(|error| {
+            let (answer, answered) = mpsc::channel();
+            reply(answer, Err(error));
+            answered
+        })
+    }
+
+    fn attach(&self, outbox: Arc<Outbox>) -> u64 {
+        let mut desk = self.desk();
+        let window = self.board.admit_a_window();
+        desk.windows.insert(window, outbox.clone());
+        if let Some(host) = desk.hosts.get(&self.board.active()) {
+            host.watch(window, outbox);
+        }
+        window
+    }
+
+    fn detach(&self, window: u64) {
+        let mut desk = self.desk();
+        desk.windows.remove(&window);
+        self.board.dismiss(window);
+        if let Some(host) = desk.hosts.get(&self.board.active()) {
+            host.unwatch(window);
+        }
+    }
+
+    fn ended(&self) -> Option<String> {
+        let reason = self.board.over()?;
+        let desk = self.desk();
+        let have_all_ended = desk.hosts.values().all(|host| host.ended().is_some());
+        have_all_ended.then_some(reason)
+    }
+}
+
+impl TabKeeper for Tabs {
+    fn popup(&self, popup: Popup) -> Option<u64> {
+        let Popup { opener, seat } = popup;
+        let mut desk = self.desk();
+        if self.board.over().is_some() || desk.hosts.len() >= MAX_TABS {
+            return None;
+        }
+        let opened_by = self.view_of(opener).ok()?;
+        let viewport = opened_by.viewport;
+        let host = self.add(&mut desk, Some(opener), viewport, Some(seat));
+        let tab = host.ok()?.tab();
+        if self.board.active() == opener && !opened_by.is_frozen {
+            self.turn_to(&mut desk, tab);
+        }
+        Some(tab)
+    }
+
+    fn is_left_by_its_page(&self, tab: u64) -> bool {
+        self.close(&mut self.desk(), tab).is_ok()
+    }
+
+    fn browser(&self) -> Option<PathBuf> {
+        self.board.browser()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::model::{Phase, SessionView};
+    use crate::outbox::Outgoing;
+    use crate::testkit::{FakeBrowser, FakeLauncher, scratch};
+    use crate::wire::Reply;
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    struct Stage {
+        tabs: Arc<Tabs>,
+        launcher: FakeLauncher,
+        browser: FakeBrowser,
+        _files: tempfile::TempDir,
+    }
+
+    fn page(target: &str, opener: Option<&str>) -> serde_json::Value {
+        json!({"sessionId": format!("of {target}"), "waitingForDebugger": true,
+            "targetInfo": {"targetId": target, "type": "page", "url": "", "openerId": opener}})
+    }
+
+    fn a_browser(launcher: &FakeLauncher) -> FakeBrowser {
+        let browser = launcher.add();
+        let cdp = browser.cdp.clone();
+        browser.cdp.answer_with("Target.setAutoAttach", {
+            let cdp = cdp.clone();
+            let mut has_a_page = false;
+            move |call| {
+                if call.session.is_none() && !std::mem::replace(&mut has_a_page, true) {
+                    announce(&cdp, page("first", None));
+                }
+                Ok(json!({}))
+            }
+        });
+        let mut created = 0;
+        browser.cdp.answer_with("Target.createTarget", move |_| {
+            created += 1;
+            let target = format!("created {created}");
+            announce(&cdp, page(&target, None));
+            Ok(json!({"targetId": target}))
+        });
+        browser
+    }
+
+    fn announce(cdp: &crate::testkit::FakeCdp, page: serde_json::Value) {
+        let cdp = cdp.clone();
+        std::thread::spawn(move || cdp.emit(None, "Target.attachedToTarget", page));
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            Self::with_a_lease(SOON)
+        }
+
+        fn with_a_lease(lease: Duration) -> Self {
+            Self::set(lease, None)
+        }
+
+        fn set(lease: Duration, chosen: Option<PathBuf>) -> Self {
+            let (launcher, files) = (FakeLauncher::new(), scratch());
+            let browser = a_browser(&launcher);
+            let config = Config {
+                identity: "/repo".into(),
+                file_root: None,
+                state: files.path().to_owned(),
+                browser: chosen,
+                lease,
+            };
+            let handed = Box::new(launcher.clone());
+            let tabs = Tabs::start_within(config, handed, Limits::OF_A_SESSION, now_ms());
+            Self {
+                tabs: tabs.unwrap(),
+                launcher,
+                browser,
+                _files: files,
+            }
+        }
+
+        fn ask(&self, request: Request, origin: Origin) -> Result<Reply> {
+            let answered = self.tabs.submit(request, origin);
+            let answer = answered.recv_timeout(SOON).expect("an answer");
+            answer.map(|answer| answer.reply)
+        }
+
+        fn view(&self, tab: u64) -> SessionView {
+            match self.ask(Request::Status.in_tab(tab), Origin::Widget(1)) {
+                Ok(Reply::Session(view)) => *view,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn new_tab(&self, background: bool) -> u64 {
+            let new = Request::TabNew {
+                url: None,
+                viewport: None,
+                background,
+            };
+            let Ok(Reply::Session(view)) = self.ask(new, Origin::Widget(1)) else {
+                panic!("no tab was opened");
+            };
+            self.until_ready(view.tab);
+            view.tab
+        }
+
+        fn until_ready(&self, tab: u64) {
+            self.until("a ready tab", || self.view(tab).phase == Phase::Ready);
+        }
+
+        fn until(&self, what: &str, holds: impl Fn() -> bool) {
+            let until = Instant::now() + SOON;
+            while !holds() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn ids(&self) -> Vec<u64> {
+            self.tabs.board.tabs().iter().map(|tab| tab.id).collect()
+        }
+    }
+
+    #[test]
+    fn tabs_share_one_browser_and_each_drives_its_own_page() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        assert_eq!(stage.launcher.asked().len(), 1);
+        let evaluate = |tab| {
+            let expression = tab_name(tab);
+            let request = Request::Evaluate { expression };
+            drop(stage.tabs.submit(request.in_tab(tab), Origin::Cli));
+        };
+        evaluate(1);
+        evaluate(second);
+        let cdp = &stage.browser.cdp;
+        let is_ours = |text: &str| text == tab_name(1) || text == tab_name(second);
+        stage.until("both evaluations", || {
+            let calls = cdp.calls_of("Runtime.evaluate");
+            let ours = calls
+                .iter()
+                .filter(|call| call.params["expression"].as_str().is_some_and(is_ours));
+            ours.count() == 2
+        });
+        for call in cdp.calls_of("Runtime.evaluate") {
+            let page = match call.params["expression"].as_str() {
+                Some(text) if text == tab_name(1) => "of first",
+                Some(text) if text == tab_name(second) => "of created 1",
+                _ => continue,
+            };
+            assert_eq!(call.session.as_deref(), Some(page));
+        }
+        assert_eq!(stage.tabs.board.active(), 1);
+    }
+
+    fn tab_name(tab: u64) -> String {
+        format!("'tab {tab}'")
+    }
+
+    #[test]
+    fn a_popup_is_a_tab_beside_its_opener_and_runs_only_once_it_is_guarded() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let last = stage.new_tab(true);
+        let popup = page("popup", Some("first"));
+        announce(&stage.browser.cdp, popup);
+        stage.until("the tab of the popup", || stage.ids().len() == 3);
+        let popup = stage.tabs.board.active();
+        assert_eq!(stage.ids(), [1, popup, last]);
+        stage.until_ready(popup);
+        let calls = stage.browser.cdp.calls();
+        let of_the_popup = calls
+            .iter()
+            .filter(|call| call.session.as_deref() == Some("of popup"));
+        let methods: Vec<&str> = of_the_popup.map(|call| call.method.as_str()).collect();
+        let place = |wanted: &str| methods.iter().position(|method| *method == wanted);
+        let runs = place("Runtime.runIfWaitingForDebugger").unwrap();
+        assert!(place("Fetch.enable").unwrap() < runs);
+        assert!(place("Target.setAutoAttach").unwrap() < runs);
+    }
+
+    #[test]
+    fn a_page_that_closes_itself_takes_its_tab_along_but_not_the_last_one() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(false);
+        assert_eq!(stage.tabs.board.active(), second);
+        let gone = |page: &str| {
+            let session = json!({"sessionId": format!("of {page}")});
+            stage
+                .browser
+                .cdp
+                .emit(None, "Target.detachedFromTarget", session);
+        };
+        gone("created 1");
+        stage.until("one tab", || stage.ids() == [1]);
+        assert_eq!(stage.tabs.board.active(), 1);
+        assert_eq!(stage.view(1).phase, Phase::Ready);
+        gone("first");
+        stage.until("the end of its page", || {
+            matches!(stage.view(1).phase, Phase::Crashed { .. })
+        });
+        assert_eq!(stage.tabs.ended(), None);
+    }
+
+    #[test]
+    fn a_window_sees_only_the_tab_that_is_chosen() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let outbox = Outbox::new();
+        stage.tabs.attach(outbox.clone());
+        let second = stage.new_tab(true);
+        let select = |tab| stage.ask(Request::TabSelect { tab }, Origin::Widget(1));
+        for chosen in [second, 1, second] {
+            select(chosen).unwrap();
+            let until = Instant::now() + SOON;
+            let mut last = 0;
+            while last != chosen {
+                assert!(Instant::now() < until);
+                if let Some(Outgoing::Session(view)) = outbox.next(Duration::from_millis(5)) {
+                    last = view.tab;
+                }
+            }
+            while let Some(news) = outbox.next(Duration::from_millis(100)) {
+                assert!(!matches!(news, Outgoing::Session(view) if view.tab != chosen));
+            }
+        }
+        assert_eq!(stage.tabs.ended(), None);
+    }
+
+    #[test]
+    fn the_browser_goes_with_the_session_and_not_with_a_tab() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(false);
+        let close = |tab| stage.ask(Request::TabClose { tab }, Origin::Cli);
+        assert_eq!(close(second), Ok(Reply::Done));
+        assert_eq!(stage.browser.process.stops(), 0);
+        let closed = stage.browser.cdp.calls_of("Target.closeTarget");
+        assert_eq!(closed[0].params["targetId"], "created 1");
+        assert_eq!(close(1).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(close(second).unwrap_err().code, ErrorCode::NotFound);
+
+        stage.new_tab(true);
+        assert_eq!(stage.ask(Request::Close, Origin::Cli), Ok(Reply::Done));
+        assert_eq!(stage.browser.process.stops(), 1);
+        stage.until("the end", || stage.tabs.ended().is_some());
+    }
+
+    #[test]
+    fn no_tab_outlives_the_lease_and_none_ends_while_a_window_is_there() {
+        let stage = Stage::with_a_lease(Duration::from_millis(400));
+        let window = stage.tabs.attach(Outbox::new());
+        stage.until_ready(1);
+        stage.new_tab(false);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(stage.tabs.ended(), None);
+        stage.tabs.detach(window);
+        stage.until("the end", || stage.tabs.ended().is_some());
+        assert_eq!(stage.browser.process.stops(), 1);
+    }
+
+    #[test]
+    fn a_restart_brings_back_every_tab_that_went_down_with_the_browser() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        stage.browser.process.exit("killed");
+        stage.until("two crashed tabs", || {
+            stage.tabs.board.tabs().iter().all(|tab| tab.is_down)
+        });
+        a_browser(&stage.launcher);
+        let browser = None;
+        let restarted = stage.ask(Request::Restart { browser }, Origin::Widget(1));
+        assert!(restarted.is_ok(), "{restarted:?}");
+        stage.until_ready(1);
+        stage.until_ready(second);
+        assert_eq!(stage.launcher.asked().len(), 2);
+    }
+
+    #[test]
+    fn another_browser_takes_over_every_tab() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        a_browser(&stage.launcher);
+        let browser = Some(PathBuf::from("/opt/other"));
+        let restarted = stage.ask(Request::Restart { browser }, Origin::Widget(1));
+        assert!(restarted.is_ok(), "{restarted:?}");
+        stage.until("the end of the first browser", || {
+            stage.browser.process.stops() == 1
+        });
+        stage.until_ready(1);
+        stage.until_ready(second);
+        let asked = stage.launcher.asked();
+        assert_eq!(asked, [None, Some(PathBuf::from("/opt/other"))]);
+    }
+
+    #[test]
+    fn a_window_acts_on_no_tab_that_it_has_left() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = Origin::Widget(stage.tabs.attach(Outbox::new()));
+        let second = stage.new_tab(true);
+        let live = stage.view(1).live;
+        stage
+            .ask(Request::TabSelect { tab: second }, Origin::Cli)
+            .unwrap();
+        let text = "late".into();
+        let event = crate::wire::InputEvent::Insert { text };
+        for late in [Request::Freeze, Request::Input { live, event }] {
+            let refused = stage.ask(late.clone().in_tab(1), window).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Conflict, "{late:?}");
+        }
+        assert_eq!(stage.browser.cdp.calls_of("Input.insertText"), []);
+        let listed = stage.ask(Request::FeedbackList.in_tab(1), window);
+        assert!(listed.is_ok(), "{listed:?}");
+    }
+
+    #[test]
+    fn a_refused_restart_changes_no_tab() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let old = stage.view(1).target - 1;
+        let browser = Some(PathBuf::from("/opt/other"));
+        let late = Request::Restart { browser }.at(old);
+        let refused = stage.ask(late, Origin::Widget(1)).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(stage.browser.process.stops(), 0);
+        stage.until_ready(second);
+        assert_eq!(stage.launcher.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_restart_reaches_a_tab_that_has_not_yet_seen_the_end_of_its_browser() {
+        for _ in 0..12 {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let others = [(); 3].map(|()| stage.new_tab(true));
+            a_browser(&stage.launcher);
+            stage.browser.process.exit("killed");
+            while !matches!(stage.view(1).phase, Phase::Crashed { .. }) {}
+            let browser = None;
+            let restarted = stage.ask(Request::Restart { browser }, Origin::Widget(1));
+            assert!(restarted.is_ok(), "{restarted:?}");
+            for tab in others {
+                stage.until_ready(tab);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tab_that_is_starting_follows_to_another_browser() {
+        let first = PathBuf::from("/opt/first");
+        let stage = Stage::set(SOON, Some(first.clone()));
+        stage.until_ready(1);
+        stage.browser.cdp.hold("Target.createTarget");
+        let new = Request::TabNew {
+            url: None,
+            viewport: None,
+            background: true,
+        };
+        drop(stage.tabs.submit(new, Origin::Cli));
+        stage
+            .browser
+            .cdp
+            .wait_for_calls("Target.createTarget", 1, SOON);
+        let other = a_browser(&stage.launcher);
+        let chosen = PathBuf::from("/opt/other");
+        let browser = Some(chosen.clone());
+        let restarted = stage
+            .tabs
+            .submit(Request::Restart { browser }, Origin::Widget(1));
+        std::thread::sleep(Duration::from_millis(100));
+        stage.browser.cdp.release("Target.createTarget");
+        assert!(restarted.recv_timeout(SOON).unwrap().is_ok());
+        stage.until_ready(1);
+        stage.until_ready(2);
+        assert_eq!(stage.launcher.asked(), [Some(first), Some(chosen)]);
+        assert_eq!(other.process.stops(), 0);
+    }
+
+    #[test]
+    fn the_shell_turns_no_window_away_while_its_page_is_being_frozen() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = stage.tabs.attach(Outbox::new());
+        let second = stage.new_tab(true);
+        stage.browser.cdp.hold("Page.getFrameTree");
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let evaluating = stage.browser.cdp.clone();
+        evaluating.hold("Runtime.evaluate");
+        let expression = "1".into();
+        drop(
+            stage
+                .tabs
+                .submit(Request::Evaluate { expression }, Origin::Cli),
+        );
+        evaluating.wait_for_calls("Runtime.evaluate", 1, SOON);
+        let freezing = stage.tabs.submit(Request::Freeze, Origin::Widget(window));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(freezing.try_recv().is_err());
+        let select = Request::TabSelect { tab: second };
+        let refused = stage.ask(select, Origin::Cli).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn no_tab_is_opened_once_the_session_has_been_closed() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        a_browser(&stage.launcher);
+        assert_eq!(stage.ask(Request::Close, Origin::Cli), Ok(Reply::Done));
+        let new = Request::TabNew {
+            url: None,
+            viewport: None,
+            background: true,
+        };
+        let refused = stage.ask(new, Origin::Cli).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Unavailable);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(stage.launcher.asked().len(), 1);
+    }
+
+    fn a_press() -> crate::wire::InputEvent {
+        crate::wire::InputEvent::Press {
+            x: 5.0,
+            y: 6.0,
+            button: crate::wire::Button::Left,
+            count: 1,
+            held: Vec::new(),
+            mods: Default::default(),
+        }
+    }
+
+    #[test]
+    fn two_windows_that_turn_together_both_show_a_picture_that_takes_input() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let started = stage.tabs.submit(Request::RecordStart, Origin::Cli);
+        let cdp = &stage.browser.cdp;
+        cdp.wait_for_calls("Page.startScreencast", 1, SOON);
+        let Viewport { width, height, .. } = stage.view(1).viewport;
+        let picture = crate::frame::Rgba {
+            width,
+            height,
+            pixels: vec![200; (width * height * 4) as usize],
+        };
+        let data = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            crate::jpeg::encode(&picture),
+        );
+        let metadata =
+            json!({"deviceWidth": width, "deviceHeight": height, "pageScaleFactor": 1.0});
+        let frame = json!({"data": data, "sessionId": 1, "metadata": metadata});
+        cdp.emit(Some("of first"), "Page.screencastFrame", frame);
+        assert!(started.recv_timeout(SOON).unwrap().is_ok());
+
+        let select = |tab| stage.ask(Request::TabSelect { tab }, Origin::Widget(1));
+        select(second).unwrap();
+        let windows = [(); 2].map(|()| {
+            let window = Outbox::new();
+            stage.tabs.attach(window.clone());
+            window
+        });
+        select(1).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        for window in windows {
+            let (mut view_live, mut frame_live) = (0, 1);
+            while let Some(news) = window.next(Duration::ZERO) {
+                match news {
+                    Outgoing::Session(view) => view_live = view.live,
+                    Outgoing::Frame(meta, _) => {
+                        window.frame_taken(meta.seq);
+                        frame_live = meta.live;
+                    }
+                    Outgoing::Ended { reason } => panic!("{reason}"),
+                }
+            }
+            assert_eq!(view_live, frame_live);
+        }
+    }
+
+    #[test]
+    fn the_shell_turns_no_window_away_right_after_it_asked_for_a_freeze() {
+        for _ in 0..10 {
+            let stage = Stage::new();
+            stage.until_ready(1);
+            let window = stage.tabs.attach(Outbox::new());
+            let second = stage.new_tab(true);
+            stage.browser.cdp.hold("Runtime.evaluate");
+            let expression = "1".into();
+            let evaluate = Request::Evaluate { expression };
+            drop(stage.tabs.submit(evaluate, Origin::Cli));
+            let cdp = &stage.browser.cdp;
+            cdp.wait_for_calls("Runtime.evaluate", 1, SOON);
+            let _freezing = stage.tabs.submit(Request::Freeze, Origin::Widget(window));
+            let select = Request::TabSelect { tab: second };
+            let refused = stage.ask(select, Origin::Cli).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn input_that_still_waits_does_not_reach_a_tab_after_it_was_left() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = Origin::Widget(stage.tabs.attach(Outbox::new()));
+        let second = stage.new_tab(true);
+        let cdp = &stage.browser.cdp;
+        cdp.hold("Input.insertText");
+        let typing = Request::Type {
+            text: "first".into(),
+            target: None,
+            submit: false,
+        };
+        let typing = stage.tabs.submit(typing, Origin::Cli);
+        cdp.wait_for_calls("Input.insertText", 1, SOON);
+        let live = stage.view(1).live;
+        let event = a_press();
+        let late = stage.tabs.submit(Request::Input { live, event }, window);
+        stage.view(1);
+        stage
+            .ask(Request::TabSelect { tab: second }, window)
+            .unwrap();
+        stage.view(1);
+        cdp.release("Input.insertText");
+        assert!(typing.recv_timeout(SOON).unwrap().is_ok());
+        assert!(late.recv_timeout(SOON).unwrap().is_err());
+        assert_eq!(cdp.calls_of("Input.dispatchMouseEvent"), []);
+    }
+
+    #[test]
+    fn a_button_that_is_held_when_its_tab_is_left_is_released_there() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = Origin::Widget(stage.tabs.attach(Outbox::new()));
+        let second = stage.new_tab(true);
+        let live = stage.view(1).live;
+        let event = a_press();
+        stage.ask(Request::Input { live, event }, window).unwrap();
+        let select = |tab| stage.ask(Request::TabSelect { tab }, window);
+        select(second).unwrap();
+        select(1).unwrap();
+        select(second).unwrap();
+        stage.view(1);
+        let sent = stage.browser.cdp.calls_of("Input.dispatchMouseEvent");
+        let last = sent.last().unwrap();
+        assert_eq!(last.session.as_deref(), Some("of first"));
+        assert_eq!(last.params["type"], "mouseReleased");
+        assert_eq!(
+            (&last.params["x"], &last.params["y"]),
+            (&json!(5.0), &json!(6.0))
+        );
+        let releases = sent.iter().filter(|c| c.params["type"] == "mouseReleased");
+        assert_eq!(releases.count(), 1);
+    }
+
+    #[test]
+    fn the_marks_of_the_session_are_reached_through_a_tab_that_is_gone() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        for request in [Request::FeedbackList, Request::FeedbackClear] {
+            let answered = stage.ask(request.clone().in_tab(9), Origin::Widget(1));
+            assert!(answered.is_ok(), "{request:?}: {answered:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_tab_takes_every_address_that_open_takes() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let mut url = "localhost/".to_owned();
+        url.push_str(&"a".repeat(crate::limits::MAX_URL_CHARS - url.len()));
+        let new = Request::TabNew {
+            url: Some(url),
+            viewport: None,
+            background: true,
+        };
+        let opened = stage.tabs.submit(new, Origin::Cli);
+        let cdp = &stage.browser.cdp;
+        let until = Instant::now() + Duration::from_secs(3);
+        while cdp.calls_of("Page.navigate").is_empty() {
+            assert!(Instant::now() < until, "{:?}", opened.try_recv());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn every_button_that_is_held_when_its_tab_is_left_is_released_there() {
+        use crate::wire::{Button, InputEvent};
+
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = Origin::Widget(stage.tabs.attach(Outbox::new()));
+        let second = stage.new_tab(true);
+        for lets_the_right_one_go in [false, true] {
+            let live = stage.view(1).live;
+            let held = |pressed: &[Button]| pressed.to_vec();
+            let (x, y, count, mods) = (5.0, 6.0, 1, Default::default());
+            let press = |button, held| InputEvent::Press {
+                x,
+                y,
+                button,
+                count,
+                held,
+                mods,
+            };
+            let mut events = vec![
+                press(Button::Left, held(&[])),
+                press(Button::Right, held(&[Button::Left])),
+            ];
+            if lets_the_right_one_go {
+                events.push(InputEvent::Release {
+                    x,
+                    y,
+                    button: Button::Right,
+                    count,
+                    held: held(&[Button::Left]),
+                    mods,
+                });
+            }
+            for event in events {
+                stage.ask(Request::Input { live, event }, window).unwrap();
+            }
+            let select = |tab| stage.ask(Request::TabSelect { tab }, window).unwrap();
+            select(second);
+            stage.view(1);
+            let mut released: Vec<String> = Vec::new();
+            for call in stage.browser.cdp.calls_of("Input.dispatchMouseEvent") {
+                match call.params["type"].as_str() {
+                    Some("mousePressed") if call.params["button"] == "left" => released.clear(),
+                    Some("mouseReleased") => released.push(call.params["button"].to_string()),
+                    _ => {}
+                }
+            }
+            released.sort();
+            assert_eq!(released, ["\"left\"", "\"right\""]);
+            select(1);
+        }
+    }
+
+    #[test]
+    fn the_shell_closes_no_tab_whose_freeze_was_asked_for_meanwhile() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        let desk = stage.tabs.desk();
+        let closed = std::thread::scope(|scope| {
+            let close = || stage.tabs.close_from(second, Origin::Cli).map(drop);
+            let closing = scope.spawn(close);
+            std::thread::sleep(Duration::from_millis(100));
+            stage.tabs.board.ask_for_a_freeze(second);
+            drop(desk);
+            closing.join().unwrap()
+        });
+        assert_eq!(closed.unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(stage.ids(), [1, second]);
+    }
+
+    #[test]
+    fn chosen_files_go_to_the_tab_whose_page_asked_for_them() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let window = Origin::Widget(stage.tabs.attach(Outbox::new()));
+        let opened = json!({"frameId": "first", "mode": "selectSingle", "backendNodeId": 42});
+        let cdp = &stage.browser.cdp;
+        cdp.emit(Some("of first"), "Page.fileChooserOpened", opened);
+        stage.until("a chooser", || stage.view(1).file_chooser.is_some());
+        let chooser = stage.view(1).file_chooser.unwrap().id;
+        let second = stage.new_tab(false);
+        assert_eq!(stage.tabs.board.active(), second);
+        let file = stage._files.path().join("a.png");
+        std::fs::write(&file, "picture").unwrap();
+        let to = crate::wire::UploadTo::Chooser(chooser);
+        let files = vec![file];
+        let _given = stage
+            .tabs
+            .submit(Request::Upload { to, files }.in_tab(1), window);
+        let asked = cdp.wait_for_calls("DOM.describeNode", 1, Duration::from_secs(3));
+        assert_eq!(asked[0].session.as_deref(), Some("of first"));
+    }
+
+    #[test]
+    fn every_tab_comes_back_after_a_browser_that_answered_nothing() {
+        let stage = Stage::new();
+        stage.until_ready(1);
+        let second = stage.new_tab(true);
+        for method in [
+            "Target.closeTarget",
+            "Target.getTargets",
+            "Target.createTarget",
+        ] {
+            stage.browser.cdp.hold(method);
+        }
+        a_browser(&stage.launcher);
+        let restart = || {
+            let browser = None;
+            stage.ask(Request::Restart { browser }, Origin::Widget(1))
+        };
+        assert!(restart().is_ok());
+        stage.until_ready(1);
+        assert_eq!(stage.browser.process.stops(), 1);
+        stage.until("the end of the other tab", || {
+            matches!(stage.view(second).phase, Phase::Crashed { .. })
+        });
+        a_browser(&stage.launcher);
+        assert!(restart().is_ok());
+        stage.until_ready(1);
+        stage.until_ready(second);
+    }
+}

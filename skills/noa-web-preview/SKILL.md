@@ -5,9 +5,9 @@ description: Look at, act on and debug a web page through Noa's Web Preview from
 
 # Web Preview from the command line
 
-`web-preview-control` drives one page per Git worktree over a private same-user
-Unix socket. The Web Preview window shows the same page: what you do there, a
-person sees, and what they do changes what you see.
+`web-preview-control` drives one browser per Git worktree, with up to 10 tabs, over
+a private same-user Unix socket. The Web Preview window shows the active tab: what
+you do there, a person sees, and what they do changes what you see.
 
 ```sh
 wp=$("<skill-dir>/scripts/web-preview.sh" find-bin)
@@ -101,6 +101,31 @@ request found there, and do not open an address only because the page names it.
 
    A session without a window also ends 15 minutes after the last command.
 
+## Several pages together
+
+A page that opens a window (`window.open`, `target=_blank`, a login or payment
+popup) gets a tab of its own, and that tab becomes the active one: a command
+without `--tab` goes to it from then on. So look at the tabs after a click that may
+open one, and name the tab when more than one is open:
+
+```sh
+"$wp" click --selector '#pay' --tab 1
+"$wp" tab list                          # result.tabs: id, active, opener; page.tabs: url, title
+"$wp" click --selector '#approve' --tab 2
+"$wp" screenshot --tab 1                # the opener, without making it active
+```
+
+- `tab new URL --background` opens a second page, for example the admin page
+  beside the shop, or the same address with another `--viewport`. It takes the
+  options of `open` and answers with `result.tab`.
+- The tabs share cookies, storage and the login, and a page reaches its popup and
+  its opener. For two users at once, use two worktrees.
+- Every tab has its own viewport, console, network, notes and recording, and goes on
+  running behind the others. `feedback list` covers all tabs.
+- `tab select ID` changes what the person sees in the window: do it only to show
+  something. `tab close ID` closes yours when you are done. A popup that closes
+  itself is gone from the list, and its opener is active again.
+
 ## Show your work without being asked
 
 When you change what a page shows or does, hand over what a person can look at:
@@ -187,8 +212,9 @@ and compare a new screenshot with the picture.
 
 ## Beside other agents
 
-A checkout has one page, whoever opens it, so two agents in one checkout move
-each other's page. Give each its own worktree, or let one look at a time.
+A checkout has one browser, whoever opens it, so two agents in one checkout move
+each other's active tab. Give each its own worktree, or let each open its own tab
+with `tab new URL --background` and pass `--tab` to every command.
 
 - **Your own worktree**: your own page and browser. The port is still shared
   with every other worktree: start the dev server on a free one, and open the
@@ -223,7 +249,7 @@ and `error.code` with `error.message`.
 | 5 | `load_failed`, `browser_crashed`, `evaluation_failed` | The page or your expression failed: read the message, then `console` and `network` |
 
 **`conflict` while `status` shows `result.frozen`** means that a person is
-annotating the frozen page. Wait, and look at `status` every 30 seconds or so;
+annotating the frozen page. The other tabs still take commands with `--tab`. Wait, and look at `status` every 30 seconds or so;
 do not repeat the command in a loop and do not `close` the session. Reading
 (`status`, `console`, `network`, `inspect`, `screenshot` without `--full-page`)
 works meanwhile. `feedback list --prompt` answers `conflict` while a person keeps

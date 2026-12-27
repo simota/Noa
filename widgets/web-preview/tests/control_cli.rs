@@ -25,7 +25,7 @@ use web_preview::session::{Answer, Origin, Session};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 17] = [
     "open",
     "status",
     "screenshot",
@@ -40,6 +40,7 @@ const COMMANDS: [&str; 16] = [
     "upload",
     "evaluate",
     "feedback",
+    "tab",
     "close",
     "serve",
 ];
@@ -70,6 +71,9 @@ fn view(load: Load) -> SessionView {
         target: 1,
         file_chooser: None,
         recording: None,
+        tab: 0,
+        turn: 0,
+        tabs: Vec::new(),
     }
 }
 
@@ -1073,6 +1077,7 @@ mod drawing {
         std::fs::write(&shot, frame::encode_png(&flat(200, 200)).unwrap()).unwrap();
         place.preview(move |request| {
             Some(match request {
+                Request::Status => Ok(Reply::Session(Box::new(view(Load::Loaded)))),
                 Request::Notes => Ok(Reply::Notes(notes())),
                 Request::Screenshot { .. } => Ok(Reply::Shot(Shot {
                     path: shot.clone(),
@@ -1453,5 +1458,53 @@ mod drawing {
         let line = ["compare", "a.png", "a.png", "--out", "both.png"].as_slice();
         let error = failed(line, place.run(line), 1);
         assert_eq!(error["code"], "too_large", "{error}");
+    }
+
+    #[test]
+    fn a_blank_tab_waits_no_longer_than_its_time_limit() {
+        let line = ["tab", "new", "--timeout-secs=1"].as_slice();
+        let (command_ended, until_the_command_ends) = mpsc::channel::<()>();
+        let preview = Place::new().preview(move |_| {
+            let _ = until_the_command_ends.recv();
+            Some(Ok(Reply::Done))
+        });
+        let asked = Instant::now();
+        let output = preview.place.run(line);
+        let took = asked.elapsed();
+        drop(command_ended);
+        failed(line, output, 3);
+        assert!(took < WELL_BEFORE_THE_DEFAULT_LIMIT, "{took:?}");
+    }
+
+    #[test]
+    fn an_annotated_screenshot_stays_in_the_tab_it_began_in() {
+        let mut asked = 0;
+        let preview = Place::new().preview(move |request| {
+            asked += 1;
+            let mut view = view(Load::Loaded);
+            view.tab = if asked == 1 { 4 } else { 9 };
+            Some(match request.inside() {
+                Request::Status => Ok(Reply::Session(Box::new(view))),
+                Request::Notes => Ok(Reply::Notes(vec![web_preview::model::Note {
+                    text: "説明".into(),
+                    selector: None,
+                    wants_a_box: false,
+                    rect: None,
+                }])),
+                Request::PageWidth => Ok(Reply::Value(json!(100.0))),
+                _ => Err(Error::new(ErrorCode::NotFound, "ありません")),
+            })
+        });
+        let line = ["screenshot", "--annotated"].as_slice();
+        failed(line, preview.place.run(line), 1);
+        let requests = preview.page.0.lock().unwrap().requests.clone();
+        assert_eq!(requests[0], Request::Status);
+        assert!(requests.len() > 3, "{requests:?}");
+        for request in &requests[1..] {
+            assert!(
+                matches!(request, Request::InTab { tab: 4, .. }),
+                "{request:?}"
+            );
+        }
     }
 }

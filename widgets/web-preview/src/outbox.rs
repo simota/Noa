@@ -10,6 +10,7 @@ struct State {
     untaken: Option<u64>,
     ending: Option<String>,
     ended: bool,
+    turn: u64,
 }
 
 impl State {
@@ -29,9 +30,15 @@ impl State {
     }
 }
 
-pub struct Outbox {
+#[derive(Default)]
+struct Shelf {
     state: Mutex<State>,
     changed: Condvar,
+}
+
+pub struct Outbox {
+    shelf: Arc<Shelf>,
+    turn: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,29 +51,51 @@ pub enum Outgoing {
 impl Outbox {
     pub fn new() -> Arc<Outbox> {
         Arc::new(Outbox {
-            state: Mutex::default(),
-            changed: Condvar::new(),
+            shelf: Arc::default(),
+            turn: 0,
+        })
+    }
+
+    pub fn for_another_tab(&self) -> Arc<Outbox> {
+        let mut state = self.state();
+        state.turn += 1;
+        state.session = None;
+        state.frame = None;
+        Arc::new(Outbox {
+            shelf: self.shelf.clone(),
+            turn: state.turn,
         })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shelf
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, put: impl FnOnce(&mut State)) {
+        self.change(|state| {
+            if state.turn == self.turn {
+                put(state);
+            }
+        });
     }
 
     fn change(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.state();
         if !state.ended {
             change(&mut state);
-            self.changed.notify_all();
+            self.shelf.changed.notify_all();
         }
     }
 
     pub fn put_session(&self, view: SessionView) {
-        self.change(|state| state.session = Some(Box::new(view)));
+        self.put(|state| state.session = Some(Box::new(view)));
     }
 
     pub fn put_frame(&self, meta: FrameMeta, bytes: Arc<Vec<u8>>) {
-        self.change(|state| state.frame = Some((meta, bytes)));
+        self.put(|state| state.frame = Some((meta, bytes)));
     }
 
     pub fn frame_taken(&self, seq: u64) {
@@ -97,6 +126,7 @@ impl Outbox {
                 return None;
             }
             state = self
+                .shelf
                 .changed
                 .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
@@ -141,6 +171,22 @@ mod tests {
             revision,
             ..session_view()
         }
+    }
+
+    #[test]
+    fn a_tab_that_is_no_longer_shown_puts_nothing_into_the_window() {
+        let first = Outbox::new();
+        first.put_session(view(1));
+        put(&first, 1);
+        let second = first.for_another_tab();
+        first.put_session(view(2));
+        put(&first, 2);
+        assert_eq!(first.next(NOW), None);
+        put(&second, 3);
+        assert_eq!(next_frame(&first), Some(3));
+        first.frame_taken(3);
+        put(&second, 4);
+        assert_eq!(next_frame(&first), Some(4));
     }
 
     #[test]

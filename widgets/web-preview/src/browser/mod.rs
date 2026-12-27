@@ -9,6 +9,7 @@ pub mod chrome;
 pub mod find;
 pub mod guard;
 pub mod pipe;
+pub mod shared;
 
 pub type CallId = u64;
 
@@ -36,6 +37,7 @@ pub trait Cdp: Send {
         timeout: Duration,
     ) -> Result<Value>;
     fn next(&mut self, wait: Duration) -> Option<CdpSignal>;
+    fn share(&self) -> Box<dyn Cdp>;
 }
 
 pub trait BrowserProcess: Send {

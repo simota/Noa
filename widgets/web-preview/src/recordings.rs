@@ -50,16 +50,28 @@ fn was_never_finished(recording: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
-    let movies = all(state)?
+fn finished(state: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut finished = Vec::new();
+    for recording in all(state)? {
+        let movie = recording.join(FINISHED);
+        if movie.is_file() {
+            finished.push((fs::metadata(movie)?.modified()?, recording));
+        }
+    }
+    finished.sort_unstable();
+    Ok(finished
         .into_iter()
-        .map(|recording| recording.join(FINISHED));
-    Ok(movies.filter(|movie| movie.is_file()).next_back())
+        .map(|(_, recording)| recording)
+        .collect())
+}
+
+pub fn newest(state: &Path) -> io::Result<Option<PathBuf>> {
+    let newest = finished(state)?.pop();
+    Ok(newest.map(|recording| recording.join(FINISHED)))
 }
 
 pub fn keep_the_newest(state: &Path) -> io::Result<()> {
-    let mut finished = all(state)?;
-    finished.retain(|recording| recording.join(FINISHED).is_file());
+    let finished = finished(state)?;
     let surplus = finished.len().saturating_sub(MAX_RECORDINGS);
     finished[..surplus].iter().try_for_each(fs::remove_dir_all)
 }
@@ -134,5 +146,21 @@ mod tests {
         put(&nested, Some("notes.txt"));
         remove_what_was_never_finished(state.path()).unwrap();
         assert!(nested.join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn a_recording_that_was_finished_last_is_the_newest_however_early_it_began() {
+        let state = scratch();
+        let finish = |id: u64| {
+            put(&directory_of(state.path(), id), Some(FINISHED));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        (2..12).for_each(finish);
+        finish(1);
+        keep_the_newest(state.path()).unwrap();
+        let first = directory_of(state.path(), 1).join(FINISHED);
+        assert!(first.is_file());
+        assert_eq!(newest(state.path()).unwrap(), Some(first));
+        assert!(!directory_of(state.path(), 2).exists());
     }
 }

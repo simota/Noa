@@ -33,12 +33,14 @@ mod geometry;
 pub(crate) mod panel;
 mod preview;
 mod surface;
+mod tabs;
 mod toolbar;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
 use panel::{Action, Asked, Mode, Panel, UiState, reaches_the_panels_first};
 use preview::Preview;
+use tabs::TabStrip;
 use toolbar::Toolbar;
 
 pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
@@ -144,6 +146,7 @@ enum Waiting {
     Deletion,
     Resize,
     TypedAddress,
+    OfTheSession,
     Other {
         is_deliberate: bool,
     },
@@ -184,6 +187,21 @@ impl Pending {
         let announced = state.view.as_ref().map_or(0, |view| view.feedback_revision);
         let listed = state.feedback.revision;
         self.composed_feedback.max(listed).max(announced)
+    }
+
+    fn forget_the_tab_that_was_left(&mut self) {
+        self.replies.retain(|_, waiting| {
+            !matches!(
+                waiting,
+                Waiting::Console { .. }
+                    | Waiting::Network { .. }
+                    | Waiting::Element { .. }
+                    | Waiting::Freeze
+                    | Waiting::Resize
+                    | Waiting::TypedAddress
+                    | Waiting::Other { .. }
+            )
+        });
     }
 
     fn has_an_open_change_of_marks(&self) -> bool {
@@ -358,6 +376,7 @@ struct Counters {
 }
 
 struct Panels {
+    tabs: TabStrip,
     toolbar: Toolbar,
     preview: Preview,
     debug: DebugPanel,
@@ -365,8 +384,9 @@ struct Panels {
 }
 
 impl Panels {
-    fn each(&mut self) -> [&mut dyn Panel; 4] {
+    fn each(&mut self) -> [&mut dyn Panel; 5] {
         [
+            &mut self.tabs,
             &mut self.toolbar,
             &mut self.preview,
             &mut self.debug,
@@ -397,10 +417,11 @@ pub(crate) struct WebPreview {
     side_width: f32,
     synced: bool,
     awaits_a_layout: bool,
-    last_chooser: u64,
-    chooser_to_show: Option<FileChooser>,
-    choosers_on_show: VecDeque<u64>,
+    last_choosers: HashMap<u64, u64>,
+    chooser_to_show: Option<(u64, FileChooser)>,
+    choosers_on_show: VecDeque<(u64, u64)>,
     before_the_loss: Option<(Feedback, PromptDraft)>,
+    awaits_a_new_tab: bool,
 }
 
 impl WebPreview {
@@ -486,6 +507,7 @@ impl WebPreview {
             })
             .background(Role::Surface),
         );
+        let tab_strip = TabStrip::build(&mut tree, toolbar_row, &state);
         let toolbar = Toolbar::build(&mut tree, toolbar_row, &state);
 
         let body = tree.insert(
@@ -533,6 +555,7 @@ impl WebPreview {
             tabs,
             status,
             panels: Panels {
+                tabs: tab_strip,
                 toolbar,
                 preview,
                 debug,
@@ -550,10 +573,11 @@ impl WebPreview {
             side_width: SIDE_WIDTH,
             synced: false,
             awaits_a_layout: true,
-            last_chooser: 0,
+            last_choosers: HashMap::new(),
             chooser_to_show: None,
             choosers_on_show: VecDeque::new(),
             before_the_loss: None,
+            awaits_a_new_tab: false,
         }
     }
 
@@ -704,7 +728,7 @@ impl WebPreview {
             LinkEvent::Reply { id, result } => self.on_reply(id, result),
             _ if self.state.lost.is_some() => return,
             LinkEvent::Session(view) => {
-                self.follow_the_file_chooser(view.file_chooser);
+                self.follow_the_file_chooser(view.tab, view.file_chooser);
                 self.on_view(*view);
             }
             LinkEvent::Frame(meta, bytes) => return self.panels.preview.frame(meta, bytes),
@@ -720,7 +744,8 @@ impl WebPreview {
         self.counters = Counters::default();
         self.state.view = None;
         self.chooser_to_show = None;
-        self.last_chooser = 0;
+        self.last_choosers.clear();
+        self.awaits_a_new_tab = false;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
@@ -734,25 +759,67 @@ impl WebPreview {
             .state
             .view
             .as_ref()
-            .is_none_or(|last| view.revision > last.revision)
+            .is_none_or(|last| view.order() > last.order())
         {
             if view.load == Load::Loaded && self.is_notice_of_a_failed_load {
                 self.say(String::new());
             }
-            self.state.view = Some(view);
+            let last = self.state.view.replace(view);
+            self.follow_the_tab(last.map(|last| last.tab));
         }
     }
 
-    fn follow_the_file_chooser(&mut self, chooser: Option<FileChooser>) {
-        self.chooser_to_show
-            .take_if(|shown| Some(*shown) != chooser);
-        let Some(chooser) = chooser.filter(|chooser| chooser.id > self.last_chooser) else {
+    fn follow_the_tab(&mut self, last: Option<u64>) {
+        let Some(view) = self.state.view.as_ref() else {
             return;
         };
-        self.last_chooser = chooser.id;
+        if last.is_none_or(|last| last == view.tab) {
+            return;
+        }
+        let is_blank = view.url.is_empty();
+        if self.panels.toolbar.composes(&self.tree) {
+            self.panels.preview.end_the_session_of_the_input_method();
+        }
+        self.pending.forget_the_tab_that_was_left();
+        self.counters.console = Counter::default();
+        self.counters.network = Counter::default();
+        self.state.console.clear();
+        self.state.network.clear();
+        self.state.element = None;
+        self.state.mode = Mode::Browse;
+        self.state.resized = Asked::Never;
+        self.state.inspected = Asked::Never;
+        self.state.frozen = Asked::Never;
+        self.state.opened = Asked::Never;
+        self.say(String::new());
+        if let Some(taken) = self.panels.preview.leave_the_tab() {
+            self.perform(taken);
+        }
+        if std::mem::take(&mut self.awaits_a_new_tab) && is_blank {
+            self.panels.toolbar.edit_address(&mut self.tree);
+        }
+    }
+
+    fn is_of_another_tab(&self, view: &SessionView) -> bool {
+        let shown = self.state.view.as_ref();
+        shown.is_some_and(|shown| shown.tab != view.tab)
+    }
+
+    fn follow_the_file_chooser(&mut self, tab: u64, chooser: Option<FileChooser>) {
+        let is_gone = |shown: &mut (u64, FileChooser)| (shown.0, Some(shown.1)) != (tab, chooser);
+        if let Some((of, unseen)) = self.chooser_to_show.take_if(is_gone)
+            && of != tab
+        {
+            self.last_choosers.insert(of, unseen.id - 1);
+        }
+        let last = self.last_choosers.entry(tab).or_default();
+        let Some(chooser) = chooser.filter(|chooser| chooser.id > *last) else {
+            return;
+        };
+        *last = chooser.id;
         let was_open_before_this_window = self.state.view.is_none();
         if chooser.is_for_the_window && !was_open_before_this_window {
-            self.chooser_to_show = Some(chooser);
+            self.chooser_to_show = Some((tab, chooser));
         }
     }
 
@@ -763,6 +830,7 @@ impl WebPreview {
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
+            Waiting::OfTheSession if result.is_err() => self.awaits_a_new_tab = false,
             _ => {}
         }
         if let Some(asked) = waiting.asked_in(&mut self.state)
@@ -826,6 +894,7 @@ impl WebPreview {
                     self.ask(request, Waiting::Feedback);
                 }
             }
+            (_, Ok(Reply::Session(view))) if self.is_of_another_tab(&view) => {}
             (_, Ok(Reply::Session(view))) => self.on_view(*view),
             (_, Ok(Reply::Copied(text))) if !text.is_empty() => {
                 self.tree.clipboard().write_text(&text);
@@ -970,6 +1039,7 @@ impl WebPreview {
         }
         match action {
             Action::Request(request) => {
+                self.awaits_a_new_tab |= matches!(request, Request::TabNew { .. });
                 let newest_before = self.pending.newest_feedback(&self.state);
                 let waiting = match request.inside() {
                     _ if matches!(request, Request::Open { .. }) => Waiting::TypedAddress,
@@ -991,6 +1061,10 @@ impl WebPreview {
                         select: true,
                     },
                     Request::FeedbackDelete { .. } => Waiting::Deletion,
+                    Request::FeedbackClear
+                    | Request::TabNew { .. }
+                    | Request::TabSelect { .. }
+                    | Request::TabClose { .. } => Waiting::OfTheSession,
                     _ => Waiting::Other { is_deliberate },
                 };
                 if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
@@ -1125,10 +1199,10 @@ impl Screen for WebPreview {
     fn take_file_dialogs(&mut self) -> Vec<FileDialogRequest> {
         let view = self.state.view.as_ref();
         let open = view.and_then(|view| view.file_chooser).map(|open| open.id);
-        let is_open = |chooser: &FileChooser| Some(chooser.id) == open;
+        let is_open = |(_, chooser): &(u64, FileChooser)| Some(chooser.id) == open;
         let to_show = self.chooser_to_show.take().filter(is_open);
-        let dialogs = to_show.into_iter().map(|chooser| {
-            self.choosers_on_show.push_back(chooser.id);
+        let dialogs = to_show.into_iter().map(|(tab, chooser)| {
+            self.choosers_on_show.push_back((tab, chooser.id));
             let title = if chooser.multiple {
                 "ページに渡すファイルを選択"
             } else {
@@ -1145,7 +1219,7 @@ impl Screen for WebPreview {
     }
 
     fn file_dialog_finished(&mut self, result: FileDialogResult, text: &mut TextStore) {
-        let Some(id) = self.choosers_on_show.pop_front() else {
+        let Some((tab, id)) = self.choosers_on_show.pop_front() else {
             return;
         };
         let request = match result {
@@ -1156,6 +1230,10 @@ impl Screen for WebPreview {
             FileDialogResult::Saved(_) | FileDialogResult::Cancelled => {
                 Request::DismissChooser { id }
             }
+        };
+        let request = match tab {
+            0 => request,
+            tab => request.in_tab(tab),
         };
         self.carry_out(vec![Action::Request(request)]);
         self.sync(text);
@@ -1353,7 +1431,7 @@ mod canned {
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, Feedback, FrameMeta,
         FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
-        SessionView, Viewport,
+        SessionView, TabView, Viewport,
     };
 
     use super::Demo;
@@ -1456,6 +1534,36 @@ mod canned {
             target: 1,
             file_chooser: None,
             recording: None,
+            tab: 1,
+            turn: 0,
+            tabs: tabs(demo),
+        }
+    }
+
+    fn tabs(demo: Demo) -> Vec<TabView> {
+        let tab = |id: u64, title: &str, url: &str| TabView {
+            id,
+            opener: (id > 1).then_some(1),
+            is_active: id == 1,
+            is_frozen: id == 1 && demo == Demo::Feedback,
+            is_down: false,
+            url: url.into(),
+            title: title.into(),
+            load: Load::Loaded,
+            viewport: Viewport::DESKTOP,
+        };
+        match demo {
+            Demo::Preview => vec![
+                tab(1, TITLE, URL),
+                tab(2, "お支払い", "http://localhost:3000/pay"),
+                tab(
+                    3,
+                    "管理画面: 注文の一覧と在庫の状況",
+                    "http://localhost:3001/",
+                ),
+            ],
+            Demo::Debug | Demo::Feedback => vec![tab(1, TITLE, URL)],
+            Demo::Missing | Demo::Crashed | Demo::Failed => Vec::new(),
         }
     }
 
@@ -1683,7 +1791,7 @@ mod tests {
     use std::rc::Rc;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
-    use noa_gpui_core::{Event, Key};
+    use noa_gpui_core::{Event, Key, Modifiers};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
         PromptDraft, Target, Viewport,
@@ -1816,9 +1924,273 @@ mod tests {
             target: 1,
             file_chooser: None,
             recording: None,
+            tab: 0,
+            turn: 0,
+            tabs: Vec::new(),
         };
         change(&mut view);
         LinkEvent::Session(Box::new(view))
+    }
+
+    fn tab_view(id: u64, active: u64, title: &str) -> web_preview::model::TabView {
+        web_preview::model::TabView {
+            id,
+            opener: None,
+            is_active: id == active,
+            is_frozen: false,
+            is_down: false,
+            url: format!("http://localhost:3000/{id}"),
+            title: title.into(),
+            load: Load::Loaded,
+            viewport: Viewport::DESKTOP,
+        }
+    }
+
+    fn in_tab(revision: u64, tab: u64, of: &[u64]) -> LinkEvent {
+        let tabs = of
+            .iter()
+            .map(|&id| tab_view(id, tab, &format!("tab {id}")))
+            .collect();
+        view(revision, |view| {
+            (view.tab, view.tabs) = (tab, tabs);
+            view.turn = if tab == 9 { 1 } else { 0 };
+            (view.live, view.target) = (revision, revision);
+            view.url = format!("http://localhost:3000/{tab}");
+        })
+    }
+
+    fn press_the_key(window: &mut Window, key: char) {
+        window.screen.prepare(WIDE, &mut window.text);
+        let event = Event::KeyDown {
+            key: Key::Char(key),
+            modifiers: Modifiers {
+                meta: true,
+                command: true,
+                ..Modifiers::on_apple()
+            },
+        };
+        window.screen.dispatch(event, &mut window.text);
+    }
+
+    #[test]
+    fn a_tab_is_chosen_opened_and_closed_by_its_key() {
+        let mut window = Window::open();
+        window.receive([in_tab(1, 4, &[4, 9])]);
+        press_the_key(&mut window, '2');
+        press_the_key(&mut window, 'w');
+        press_the_key(&mut window, 't');
+        let new = Request::TabNew {
+            url: None,
+            viewport: None,
+            background: false,
+        };
+        let asked = [
+            Request::TabSelect { tab: 9 },
+            Request::TabClose { tab: 4 },
+            new,
+        ];
+        assert_eq!(window.requests(), asked);
+    }
+
+    #[test]
+    fn the_picture_of_the_tab_that_was_left_is_not_shown_under_the_next_one() {
+        let mut window = Window::open();
+        let (meta, bytes) = canned::frame(Demo::Preview).unwrap();
+        window.receive([in_tab(1, 4, &[4, 9]), LinkEvent::Frame(meta, bytes)]);
+        window.receive([in_tab(2, 4, &[4, 9])]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while window.screen.picture().is_none() {
+            assert!(std::time::Instant::now() < until);
+            window.receive([]);
+        }
+        window.receive([in_tab(3, 9, &[4, 9])]);
+        assert!(window.screen.picture().is_none());
+    }
+
+    #[test]
+    fn a_picture_that_is_decoded_late_is_not_shown_in_the_next_tab() {
+        let mut window = Window::open();
+        let (meta, bytes) = canned::frame(Demo::Preview).unwrap();
+        let seq = meta.seq;
+        window.receive([in_tab(1, 4, &[4, 9]), LinkEvent::Frame(meta, bytes)]);
+        window.receive([in_tab(3, 9, &[4, 9])]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        window.receive([]);
+        assert!(window.screen.picture().is_none());
+        assert_eq!(*window.peer.taken.borrow(), [seq]);
+    }
+
+    #[test]
+    fn what_a_tab_that_was_left_answers_late_is_neither_copied_nor_said() {
+        let mut window = Window::open();
+        window.receive([in_tab(1, 4, &[4, 9])]);
+        window.screen.tree.clipboard().write_text("before");
+        let text = "x".to_owned();
+        let event = InputEvent::Insert { text };
+        let ids = [(); 2].map(|()| {
+            let live = 1;
+            let event = event.clone();
+            window
+                .screen
+                .perform(Action::Request(Request::Input { live, event }));
+            window.last_id()
+        });
+        window
+            .screen
+            .perform(Action::Request(Request::TabClose { tab: 4 }));
+        let about_the_tabs = window.last_id();
+        window.receive([in_tab(2, 9, &[4, 9])]);
+        window.reply(ids[0], Ok(Reply::Copied("late".into())));
+        window.reply(ids[1], Err(refusal(ErrorCode::Conflict)));
+        let clipboard = window.screen.tree.clipboard().read_text();
+        assert_eq!(clipboard.as_deref(), Some("before"));
+        assert_eq!(window.screen.notice, "");
+        window.reply(about_the_tabs, Err(refusal(ErrorCode::Conflict)));
+        assert_ne!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn a_file_chooser_of_the_window_is_shown_when_it_turns_back_to_its_tab() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.tab = 9)]);
+        window.receive([view(2, |view| {
+            (view.tab, view.file_chooser) = (4, chooser(7, true));
+        })]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+    }
+
+    #[test]
+    fn a_file_chooser_is_shown_although_a_later_one_was_shown_in_another_tab() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.tab = 4)]);
+        window.receive([view(2, |view| {
+            (view.tab, view.file_chooser) = (9, chooser(6, true));
+        })]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        for (revision, dialogs) in [(3, 1), (4, 0)] {
+            window.receive([view(revision, |view| {
+                (view.tab, view.file_chooser) = (4, chooser(5, true));
+            })]);
+            assert_eq!(window.screen.take_file_dialogs().len(), dialogs);
+        }
+    }
+
+    #[test]
+    fn a_new_tab_that_was_refused_or_lost_leaves_the_focus_alone_later() {
+        for is_lost in [false, true] {
+            let mut window = Window::open();
+            window.receive([in_tab(1, 4, &[4, 9])]);
+            press_the_key(&mut window, 't');
+            if is_lost {
+                let reason = "切れました".into();
+                window.receive([LinkEvent::Lost { reason }, LinkEvent::Connected]);
+                window.receive([in_tab(1, 4, &[4, 9])]);
+            } else {
+                let id = window.last_id();
+                window.reply(id, Err(refusal(ErrorCode::TooLarge)));
+            }
+            window.screen.tree.set_focus(None);
+            window.receive([view(2, |view| (view.tab, view.url) = (9, String::new()))]);
+            assert_eq!(window.screen.tree.focused(), None, "{is_lost}");
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_tab_that_is_left_does_not_keep_the_window_there() {
+        let mut window = Window::open();
+        window.receive([in_tab(5, 4, &[4, 9])]);
+        let viewport = Viewport::MOBILE;
+        window
+            .screen
+            .perform(Action::Request(Request::SetViewport { viewport }));
+        let id = window.last_id();
+        let LinkEvent::Session(late) = in_tab(9, 4, &[4, 9]) else {
+            unreachable!()
+        };
+        window.reply(id, Ok(Reply::Session(late)));
+        window.receive([in_tab(8, 9, &[4, 9])]);
+        assert_eq!(window.state().view.as_ref().unwrap().tab, 9);
+        window.receive([in_tab(7, 4, &[4, 9])]);
+        assert_eq!(window.state().view.as_ref().unwrap().tab, 9);
+    }
+
+    #[test]
+    fn a_file_dialog_that_was_not_shown_yet_is_shown_once_its_tab_is_back() {
+        let mut window = Window::open();
+        let with_a_chooser = |revision| {
+            view(revision, |view| {
+                (view.tab, view.file_chooser) = (4, chooser(7, true));
+            })
+        };
+        window.receive([view(1, |view| view.tab = 4)]);
+        window.receive([with_a_chooser(2), view(3, |view| view.tab = 9)]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
+        window.receive([with_a_chooser(4)]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        window.receive([view(5, |view| view.tab = 9), with_a_chooser(6)]);
+        assert_eq!(window.screen.take_file_dialogs().len(), 0);
+    }
+
+    #[test]
+    fn a_file_dialog_answers_the_tab_that_opened_it() {
+        for result in [
+            FileDialogResult::Opened(vec!["/a.png".into()]),
+            FileDialogResult::Cancelled,
+        ] {
+            let mut window = Window::open();
+            window.receive([view(1, |view| view.tab = 4)]);
+            window.receive([view(2, |view| {
+                (view.tab, view.file_chooser) = (4, chooser(7, true));
+            })]);
+            assert_eq!(window.screen.take_file_dialogs().len(), 1);
+            window.receive([view(3, |view| view.tab = 9)]);
+            window.screen.file_dialog_finished(result, &mut window.text);
+            let asked = window.requests().pop().unwrap();
+            assert!(matches!(asked, Request::InTab { tab: 4, .. }), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn the_only_tab_has_no_way_to_be_closed() {
+        let mut window = Window::open();
+        window.receive([in_tab(1, 4, &[4])]);
+        press_the_key(&mut window, 'w');
+        press_the_key(&mut window, '2');
+        assert_eq!(window.requests(), []);
+    }
+
+    #[test]
+    fn another_tab_brings_its_own_lists_and_drops_answers_for_the_one_that_was_left() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| (view.tab, view.console_seq) = (4, 1))]);
+        let first = window.last_id();
+        window.reply(first, Ok(Reply::Console(vec![console(1)])));
+        window.receive([view(2, |view| (view.tab, view.console_seq) = (4, 2))]);
+        let late = window.last_id();
+        window.receive([view(3, |view| (view.tab, view.console_seq) = (9, 1))]);
+        assert_eq!(window.state().console, []);
+        assert_eq!(window.requests().last(), Some(&seqs_after(None)));
+        window.reply(late, Ok(Reply::Console(vec![console(2)])));
+        assert_eq!(window.state().console, []);
+        window.reply(window.last_id(), Ok(Reply::Console(vec![console(1)])));
+        assert_eq!(window.state().console, [console(1)]);
+    }
+
+    #[test]
+    fn an_answer_with_the_view_of_another_tab_does_not_turn_the_window() {
+        let mut window = Window::open();
+        window.receive([in_tab(1, 4, &[4, 9])]);
+        let id = window.last_id() + 1;
+        window
+            .screen
+            .perform(Action::Request(Request::TabSelect { tab: 9 }));
+        let LinkEvent::Session(other) = in_tab(8, 9, &[4, 9]) else {
+            unreachable!()
+        };
+        window.reply(id, Ok(Reply::Session(other)));
+        assert_eq!(window.state().view.as_ref().unwrap().tab, 4);
+        window.receive([in_tab(9, 9, &[4, 9])]);
+        assert_eq!(window.state().view.as_ref().unwrap().tab, 9);
     }
 
     fn frozen() -> FrozenFrame {

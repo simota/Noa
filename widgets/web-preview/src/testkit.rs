@@ -111,6 +111,9 @@ pub fn session_view() -> SessionView {
         target: 1,
         file_chooser: None,
         recording: None,
+        tab: 0,
+        turn: 0,
+        tabs: Vec::new(),
     }
 }
 
@@ -338,6 +341,10 @@ impl Cdp for FakeCdp {
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
         self.wait_until(wait, |state| state.signals.pop_front())
+    }
+
+    fn share(&self) -> Box<dyn Cdp> {
+        Box::new(self.clone())
     }
 }
 

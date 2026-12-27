@@ -34,6 +34,7 @@ const MAX_LOADERS: usize = 4096;
 const OVERTAKEN: &str =
     "先に開いた別のページに置き換わったため、このアドレスを表示できませんでした";
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
+const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
 const BLANK: &str = "about:blank";
 const CHOOSER_OBJECTS: &str = "noa-file-chooser";
@@ -139,7 +140,10 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::NoteAdd { .. }
         | Request::RecordStart
         | Request::Freeze => false,
-        Request::At { request, .. } => is_answered_while_frozen(request),
+        Request::At { request, .. } | Request::InTab { request, .. } => {
+            is_answered_while_frozen(request)
+        }
+        Request::TabNew { .. } | Request::TabSelect { .. } | Request::TabClose { .. } => false,
     }
 }
 
@@ -202,6 +206,8 @@ struct Job {
 enum Then {
     Nothing,
     Guarded(String),
+    PopupGuarded(String),
+    PopupClosed(String),
     Released {
         parent: Option<String>,
         session: String,
@@ -638,6 +644,14 @@ impl Navigation {
     }
 }
 
+struct ClosingPopup {
+    target: String,
+    unconfirmed: usize,
+    may_run: bool,
+    guarded_until: Instant,
+    close_at: Option<Instant>,
+}
+
 pub(super) struct Page {
     cdp: Box<dyn Cdp>,
     limits: Limits,
@@ -669,7 +683,9 @@ pub(super) struct Page {
     refusal: Option<String>,
     failure: Option<String>,
     popup_url: Option<String>,
-    closing_popups: HashSet<String>,
+    other_pages: HashSet<String>,
+    closing_popups: HashMap<String, ClosingPopup>,
+    held_buttons: Vec<(Button, Point)>,
     title_seen: String,
     history: HistoryView,
     freezing: Option<Freezing>,
@@ -788,6 +804,11 @@ fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
         "Emulation.setDeviceMetricsOverride",
         metrics_of(viewport),
     )?;
+    call(
+        Some(&session),
+        "Emulation.setFocusEmulationEnabled",
+        json!({"enabled": true}),
+    )?;
     Ok(Prepared { session, target })
 }
 
@@ -829,7 +850,9 @@ impl Page {
                 refusal: None,
                 failure: None,
                 popup_url: None,
-                closing_popups: HashSet::new(),
+                other_pages: HashSet::new(),
+                closing_popups: HashMap::new(),
+                held_buttons: Vec::new(),
                 title_seen: String::new(),
                 history: HistoryView::default(),
                 freezing: None,
@@ -1272,8 +1295,21 @@ impl Page {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
         });
-        if let (true, InputEvent::Press { x, y, .. }) = (is_sent, event) {
-            self.clicked.push((*x, *y));
+        match event {
+            InputEvent::Press { x, y, button, .. } if is_sent => {
+                self.clicked.push((*x, *y));
+                self.held_buttons.retain(|(held, _)| held != button);
+                self.held_buttons.push((*button, (*x, *y)));
+            }
+            InputEvent::Release { button, .. } => {
+                self.held_buttons.retain(|(held, _)| held != button);
+            }
+            InputEvent::Move { x, y, .. } => {
+                for (_, at) in &mut self.held_buttons {
+                    *at = (*x, *y);
+                }
+            }
+            _ => {}
         }
         if let Some(act) = act_that_may_open_a_file_chooser(event) {
             self.has_acted(job, act);
@@ -1554,7 +1590,7 @@ impl Page {
         self.unanswered_resizes.is_empty() && self.newest_taken_resize.1 == viewport
     }
 
-    fn take_the_screen_back(&mut self) {
+    pub(super) fn take_the_screen_back(&mut self) {
         let session = self.session.clone();
         let metrics = metrics_of(self.asked_viewport());
         self.tell(
@@ -2652,6 +2688,7 @@ impl Page {
         for (step, error) in std::mem::take(&mut self.unsent) {
             self.on_step(state, step, Err(error));
         }
+        self.close_the_popups_that_are_due(now);
         self.follow_the_cast(state, now);
         self.follow_the_title(state, now);
         self.ask_whether_the_page_answers(now);
@@ -2746,6 +2783,8 @@ impl Page {
         }
         match (then, job) {
             (Then::Guarded(child), _) => self.on_guarded(state, &child, &answer),
+            (Then::PopupGuarded(popup), _) => self.on_guarded_popup(&popup, answer.is_ok()),
+            (Then::PopupClosed(popup), _) => self.on_closed_popup(&popup, answer.is_ok()),
             (Then::Released { parent, session }, _) => {
                 let params = json!({"sessionId": session});
                 self.tell(parent.as_deref(), "Target.detachFromTarget", params);
@@ -2898,6 +2937,8 @@ impl Page {
             | Then::Dropped { .. }
             | Then::Taken(_)
             | Then::Guarded(_)
+            | Then::PopupGuarded(_)
+            | Then::PopupClosed(_)
             | Then::Released { .. }
             | Then::ShowHistory(_)
             | Then::Navigated(_)
@@ -3202,8 +3243,17 @@ impl Page {
                     ),
                 );
             }
+            "Target.targetCreated" => {
+                let info = &params["targetInfo"];
+                let target = text_of(info, "targetId");
+                if info["type"] == "page" && target != self.target {
+                    self.other_pages.insert(target.to_owned());
+                }
+            }
             "Target.targetDestroyed" => {
-                if self.closing_popups.remove(text_of(params, "targetId")) {
+                let gone = text_of(params, "targetId");
+                self.closing_popups.retain(|_, popup| popup.target != gone);
+                if self.other_pages.remove(text_of(params, "targetId")) {
                     self.take_the_screen_back();
                 }
             }
@@ -3462,6 +3512,78 @@ impl Page {
         }
     }
 
+    fn on_guarded_popup(&mut self, session: &str, is_confirmed: bool) {
+        let Some(popup) = self.closing_popups.get_mut(session) else {
+            return;
+        };
+        if popup.unconfirmed == 0 {
+            return;
+        }
+        popup.unconfirmed -= 1;
+        popup.may_run &= is_confirmed;
+        if popup.unconfirmed == 0 {
+            self.close_the_popup(session);
+        }
+    }
+
+    fn close_the_popup(&mut self, session: &str) {
+        let Some(popup) = self.closing_popups.get_mut(session) else {
+            return;
+        };
+        popup.close_at = None;
+        let close = json!({"targetId": popup.target});
+        let step = Step {
+            job: None,
+            then: Then::PopupClosed(session.to_owned()),
+        };
+        let runs = std::mem::take(&mut popup.may_run);
+        self.send_to(None, "Target.closeTarget", close, step);
+        if runs {
+            self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
+        }
+    }
+
+    fn on_closed_popup(&mut self, session: &str, is_closed: bool) {
+        if is_closed {
+            self.closing_popups.remove(session);
+        } else if let Some(popup) = self.closing_popups.get_mut(session) {
+            popup.close_at = Some(Instant::now() + CLOSE_AGAIN_AFTER);
+        }
+    }
+
+    fn close_the_popups_that_are_due(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (session, popup) in &mut self.closing_popups {
+            if popup.unconfirmed > 0 && now >= popup.guarded_until {
+                popup.unconfirmed = 0;
+                popup.may_run = false;
+                due.push(session.clone());
+            } else if popup.close_at.is_some_and(|at| now >= at) {
+                due.push(session.clone());
+            }
+        }
+        for session in due {
+            self.close_the_popup(&session);
+        }
+    }
+
+    pub(super) fn give_the_place_to_another_tab(&mut self, state: &mut State) {
+        while let Some((button, (x, y))) = self.held_buttons.pop() {
+            let release = InputEvent::Release {
+                x,
+                y,
+                button,
+                count: 1,
+                held: self.held_buttons.iter().map(|(held, _)| *held).collect(),
+                mods: Mods::default(),
+            };
+            for (method, params) in input_calls(&release) {
+                self.send(method, params, None, Then::Nothing);
+            }
+        }
+        state.begin_the_next_live_stretch();
+    }
+
     fn leave_unguarded(&mut self, state: &mut State) {
         self.children
             .retain(|_, child| !matches!(child.progress, Progress::Guarding { .. }));
@@ -3530,12 +3652,23 @@ impl Page {
                 }
             }
             "page" => {
-                for (method, params) in guards() {
-                    self.tell(Some(session), method, params);
+                let guards = guards();
+                let popup = ClosingPopup {
+                    target: target.to_owned(),
+                    unconfirmed: guards.len(),
+                    may_run: true,
+                    guarded_until: Instant::now() + self.limits.answer,
+                    close_at: None,
+                };
+                self.closing_popups.insert(session.to_owned(), popup);
+                for (method, params) in guards {
+                    let step = Step {
+                        job: None,
+                        then: Then::PopupGuarded(session.to_owned()),
+                    };
+                    self.send_to(Some(session), method, params, step);
                 }
-                self.closing_popups.insert(target.to_owned());
-                self.tell(None, "Target.closeTarget", json!({"targetId": target}));
-                self.tell(Some(session), "Runtime.runIfWaitingForDebugger", json!({}));
+                self.other_pages.insert(target.to_owned());
                 let opened = self.popup_url.take();
                 if info["subtype"].is_null() {
                     let url = match text_of(info, "url") {
@@ -4663,6 +4796,10 @@ mod tests {
     }
 
     impl Cdp for AnswersTheOlderOpenApart {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.cdp.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             self.navigations += usize::from(method == "Page.navigate");
             let is_older = method == "Page.navigate" && self.navigations == 2;
@@ -5561,6 +5698,10 @@ mod tests {
     struct Queued(FakeCdp, Queue);
 
     impl Cdp for Queued {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.0.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             if !self.1.takes(method) {
                 return Err(unavailable("not sent"));
@@ -6614,6 +6755,10 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     struct StandsStillAfterInput(FakeCdp, Duration);
 
     impl Cdp for StandsStillAfterInput {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.0.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             let sent = self.0.send(session, method, params);
             if method == MOUSE {
@@ -7771,6 +7916,10 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     struct WithoutGuards(FakeCdp);
 
     impl Cdp for WithoutGuards {
+        fn share(&self) -> Box<dyn Cdp> {
+            self.0.share()
+        }
+
         fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<CallId> {
             if GUARDS.contains(&method) {
                 return Err(unavailable("not sent"));
@@ -7885,6 +8034,68 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         assert_eq!(calls[2].params["targetId"], "popup");
     }
 
+    fn a_popup() -> Value {
+        json!({"sessionId": "p", "waitingForDebugger": true,
+            "targetInfo": {"targetId": "popup", "type": "page", "url": ""}})
+    }
+
+    #[test]
+    fn a_popup_that_the_browser_did_not_close_is_closed_again_and_runs_once() {
+        let stage = Stage::opened();
+        let refused = || Err(unavailable("refused"));
+        for _ in 0..2 {
+            stage
+                .browser
+                .cdp
+                .answer_once("Target.closeTarget", refused());
+        }
+        let calls = stage.calls_during(|| {
+            stage.emit(None, "Target.attachedToTarget", a_popup());
+            stage.wait_for_calls("Target.closeTarget", 3);
+            stage.settle();
+        });
+        let of_the_end = methods(&calls).split_off(2);
+        let closes = "Target.closeTarget";
+        let runs = "Runtime.runIfWaitingForDebugger";
+        assert_eq!(of_the_end, [closes, runs, closes, closes]);
+    }
+
+    #[test]
+    fn a_popup_whose_guards_are_not_confirmed_in_time_is_closed_and_never_runs() {
+        let stage = with_short_limits();
+        stage.browser.cdp.hold("Fetch.enable");
+        let calls = stage.calls_during(|| {
+            stage.emit(None, "Target.attachedToTarget", a_popup());
+            stage.wait_for_calls("Target.closeTarget", 1);
+            stage.browser.cdp.release("Fetch.enable");
+            stage.settle();
+        });
+        let runs = "Runtime.runIfWaitingForDebugger";
+        assert!(!methods(&calls).contains(&runs));
+    }
+
+    #[test]
+    fn a_popup_that_could_not_be_guarded_never_runs() {
+        for guard in GUARDS {
+            let stage = Stage::opened();
+            stage.browser.cdp.answer(guard, Err(unavailable("refused")));
+            let no_page = Err(unavailable("refused"));
+            stage.browser.cdp.answer("Target.closeTarget", no_page);
+            let calls = stage.calls_during(|| {
+                stage.emit(
+                    None,
+                    "Target.attachedToTarget",
+                    json!({"sessionId": "p", "waitingForDebugger": true,
+                        "targetInfo": {"targetId": "popup", "type": "page", "url": ""}}),
+                );
+                stage.wait_for_calls("Target.closeTarget", 1);
+                stage.settle();
+            });
+            let runs = "Runtime.runIfWaitingForDebugger";
+            assert!(!methods(&calls).contains(&runs), "{guard}");
+        }
+    }
+
     #[test]
     fn the_page_gets_its_size_again_once_a_popup_is_gone() {
         const SIZE: &str = "Emulation.setDeviceMetricsOverride";
@@ -7946,13 +8157,14 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             [
                 "Fetch.enable",
                 "Target.setAutoAttach",
-                "Target.closeTarget",
                 "Runtime.runIfWaitingForDebugger",
+                "Target.closeTarget",
                 "Runtime.runIfWaitingForDebugger",
                 "Target.detachFromTarget"
             ]
         );
-        assert_eq!(calls[2].params["targetId"], "popup");
+        assert_eq!(calls[2].session.as_deref(), Some("w"));
+        assert_eq!(calls[3].params["targetId"], "popup");
         let notices = stage.notices();
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains("http://localhost:3000/help"));

@@ -5,6 +5,8 @@ use web_preview::frame::Rgba;
 pub(crate) struct Surface {
     placed: Option<Rect>,
     native: native::Layer,
+    #[cfg(test)]
+    sessions_ended: std::cell::Cell<usize>,
 }
 
 impl Surface {
@@ -12,6 +14,8 @@ impl Surface {
         Self {
             placed: None,
             native: native::Layer::default(),
+            #[cfg(test)]
+            sessions_ended: Default::default(),
         }
     }
 
@@ -33,7 +37,14 @@ impl Surface {
     }
 
     pub fn end_the_session_of_the_input_method(&self) {
+        #[cfg(test)]
+        self.sessions_ended.set(self.sessions_ended.get() + 1);
         self.native.end_the_session_of_the_input_method();
+    }
+
+    #[cfg(test)]
+    pub fn sessions_ended(&self) -> usize {
+        self.sessions_ended.get()
     }
 
     #[cfg(test)]

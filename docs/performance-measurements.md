@@ -552,3 +552,53 @@ Candidates looked at and not changed:
   each mark once it is full (about 7% of `osc_links`). A cached lower bound
   would need invalidating at every site that shifts marks (several, and the
   field is public), and real shells record about four marks per command.
+
+## Local verification time (2026-12-27)
+
+What `scripts/verify.sh` checks is unchanged; this is the time it takes.
+Linux 6.18 VM, 4 CPUs (Xeon 2.1 GHz), 15 GB of memory, Rust 1.92.0,
+dependencies already downloaded. Baseline: `15d0ddf`. Seconds, median
+[min–max]; at least 5 runs each, 3 from no artifacts. Each changed run has an edit not
+built before.
+
+| Condition | Baseline | After |
+| --- | ---: | ---: |
+| `--full`, no artifacts | 2760 | 815 [795–823] |
+| `--full`, nothing changed | 228 | 137 [127–160] |
+| `--full`, a function in `noa-core` changed | 334 | 231 [225–259] |
+| `noa-app`'s `command_palette.rs` changed | 42.3 [38.9–97.7] | 36.3 [34.8–37.8] |
+| `widgets/scaffold`'s `demo.rs` changed | 22.5 [21.6–23.5] | 15.9 [15.8–17.7] |
+| `cargo test -p noa-app --lib command_palette::` after that change | 7.5 [7.5–64.0] | 7.3 [7.0–7.3] |
+| Disk taken by the build | 60 GB | 20 GB |
+
+The baseline's `--full` numbers are the medians of `--part core` and
+`--part widgets,preview` added up: its artifacts did not fit the disk together.
+One test fails before and after, because this machine's kernel has no IPv6; the
+runs pass `--no-fail-fast` to `cargo test` so that the tests after it count.
+
+Where the time was, and what changed:
+
+- The 13 widgets are workspaces of their own, and each compiled the same 290 or
+  so dependencies. `.cargo/config.toml` gives them one build directory. The
+  finished binaries stay in each widget's `target`. `cargo clean` in a widget
+  now clears the shared directory too.
+- `noa-app`'s build script reran after each commit (always, in a linked
+  worktree) and rebuilt the crates above it. `bin/noa` embeds the commit now.
+- The exhaustive tests of `noa-vt` and `noa-grid` and the widgets' software
+  renderer ran unoptimized. They are optimized, with debug assertions and
+  overflow checks on. Dev builds carry line tables only:
+  `CARGO_PROFILE_DEV_DEBUG=full` for a debugger that shows variables.
+- Ember and Workflow slept 10–25 ms before they looked again for the end of a
+  git call of a few milliseconds. They start at 0.5 ms and double up to the
+  old interval.
+- Workflow's queue looked for a run held twice in quadratic time.
+
+Looked at and not changed:
+
+- Optimizing the widget crates themselves: 1–2 s less in the tests, twice the
+  time to rebuild after a change.
+- `cosmic-text` keeps 6 shape plans; the widgets' fallback fonts need more, so
+  it makes them again. With 64 the UI tests of four widgets take about 25 s
+  less. It needs a vendored or upstream change.
+- Ember's `Cargo.lock` has other patch versions of about 112 crates than the
+  rest: about 100 s of a build from no artifacts.

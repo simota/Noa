@@ -2731,11 +2731,13 @@ pub(super) mod stage {
         /// Answers alone show nothing: a busy host gives many in one round.
         pub fn settle(&self) {
             for _ in 0..8 {
-                if let Some(cdp) = self.launcher.last_launched() {
-                    let times = cdp.times_heard_out();
-                    while !cdp.is_heard_out_since(times, Duration::from_millis(50))
-                        && self.view().phase == Phase::Ready
-                    {}
+                let cdp = self.launcher.last_launched();
+                let cdp = cdp.unwrap_or_else(|| self.browser.cdp.clone());
+                let (times, until) = (cdp.times_heard_out(), Instant::now() + SOON);
+                while !cdp.is_heard_out_since(times, Duration::from_millis(50))
+                    && self.view().phase == Phase::Ready
+                {
+                    assert!(Instant::now() < until, "the host hears no browser");
                 }
                 self.view();
             }

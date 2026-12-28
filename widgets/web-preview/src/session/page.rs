@@ -5699,6 +5699,7 @@ mod tests {
     }
 
     fn refuses_as_replaced(stage: &Stage, request: Request) {
+        stage.settle();
         let seen = stage.view();
         let calls = stage.calls_during(|| {
             let refused = Error::new(ErrorCode::Conflict, REPLACED);
@@ -11810,6 +11811,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         for (session, frame, arrives) in arrivals {
             let stage = Stage::opened();
             arrives(&stage);
+            stage.settle();
             let freeze = stage.later(Request::Freeze);
             stage.settle();
             assert_eq!(holds(&stage), [""; 0], "{frame}");
@@ -11822,6 +11824,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let frame = json!({"id": "main", "loaderId": "back", "url": HOME});
         let restored = json!({"type": "BackForwardCacheRestore", "frame": frame});
         stage.emit(PAGE, "Page.frameNavigated", restored);
+        stage.settle();
         let begun = Instant::now();
         stage.freeze();
         assert!(begun.elapsed() < Limits::default().frame);
@@ -11832,6 +11835,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let stage = waiting_shortly_for_frames();
         stage.browser.cdp.hold("Page.captureScreenshot");
         shows_another_document(&stage, "page", "frame-3");
+        stage.settle();
         let freeze = stage.later(Request::Freeze);
         stage.wait_for_calls("Page.captureScreenshot", 1);
         shows_another_document(&stage, "page", "frame-3");

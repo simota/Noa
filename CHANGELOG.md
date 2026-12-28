@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `raised_by` and `decision` in `feedback list` tell whose an annotation is and what was
   decided.
 
+### Changed
+
+- Web Preview: the field and the buttons that answer an agent stay in sight below the
+  panel, whatever the window's size, and the panel scrolls to what was said last. An
+  annotation's own words now open its talk, the list shows more of each comment, and a
+  narrow window counts what waits on its switch between ページ and パネル. The page sizes
+  moved to the header, 注釈 reads 注釈を終える while it is on, the page says at which size it
+  is drawn, and a filter that nothing passes can be undone where the list was.
+
 ## [0.9.52] - 2026-12-28
 
 Web Preview keeps the steps taken in a page and repeats them, and a person can

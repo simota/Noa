@@ -2,13 +2,16 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
-use noa_gpui_core::style::{FlexDirection, Size as LayoutSize, auto, length, percent};
+use noa_gpui_core::style::{
+    FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
+};
 use noa_gpui_core::widgets::{
-    Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView,
-    TabView, TextArea, TextField, TextView, Tone,
+    Container, ControlSize, SegmentMode, SegmentStyle, SegmentedControl, SelectionChanged,
+    SplitPane, SplitView, TextArea, TextField, TextView, Tone,
 };
 use noa_gpui_core::{
-    Appearance, DragData, Event, Length, Message, Role, Style, StylePatch, Theme, UiTree, WidgetId,
+    Appearance, DragData, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, Widget,
+    WidgetId,
 };
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{ImageId, Size};
@@ -60,9 +63,11 @@ const TWO_PANES_MIN_WINDOW: f32 = 900.0;
 const PAGE_MIN: f32 = 320.0;
 const SIDE_MIN: f32 = 280.0;
 const FEEDBACK: &str = "フィードバック";
+const SIDE_MARGIN: f32 = 12.0;
 const SIDE_WIDTH: f32 = 380.0;
 const HEADER_FIT_PASSES: usize = 4;
 const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
+const SIDE_TABS: [&str; 3] = ["デバッグ", FEEDBACK, "操作"];
 const FEEDBACK_TAB: usize = 1;
 const STEPS_TAB: usize = 2;
 const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
@@ -450,6 +455,7 @@ pub(crate) struct WebPreview {
     page_pane: WidgetId,
     side_pane: WidgetId,
     tabs: WidgetId,
+    side_pages: [WidgetId; SIDE_TABS.len()],
     status: StatusBar,
     panels: Panels,
     state: UiState,
@@ -469,7 +475,41 @@ pub(crate) struct WebPreview {
     choosers_on_show: VecDeque<(u64, u64)>,
     before_the_loss: Option<(Feedback, PromptDraft)>,
     awaits_a_new_tab: bool,
-    feedback_title: String,
+    waiting: usize,
+    is_pressed: bool,
+}
+
+/// The two panes a narrow window switches between; the panel's says how many annotations wait.
+fn pane_switch(waiting: usize, pane: Pane) -> SegmentedControl {
+    let labels = Pane::ALL.map(|pane| match pane {
+        Pane::Page => pane.label().to_owned(),
+        Pane::Side => with_a_count(pane.label(), waiting),
+    });
+    SegmentedControl::new(labels, SegmentMode::SelectOne)
+        .control_size(control_size(ControlSize::Small))
+        .with_selected(&[usize::from(pane == Pane::Side)])
+}
+
+fn side_tabs(waiting: usize, tab: usize) -> SegmentedControl {
+    let mut labels = SIDE_TABS.map(str::to_owned);
+    labels[FEEDBACK_TAB] = with_a_count(FEEDBACK, waiting);
+    SegmentedControl::new(labels, SegmentMode::SelectOne)
+        .style(SegmentStyle::Underline)
+        .control_size(control_size(ControlSize::Small))
+        .with_selected(&[tab])
+}
+
+fn with_a_count(name: &str, count: usize) -> String {
+    match count {
+        0 => name.to_owned(),
+        count => format!("{name}（{count}）"),
+    }
+}
+
+fn chosen_in(tree: &UiTree, control: WidgetId) -> usize {
+    let control = tree.get::<SegmentedControl>(control);
+    let chosen = control.and_then(|control| control.selected().iter().position(|chosen| *chosen));
+    chosen.unwrap_or_default()
 }
 
 impl WebPreview {
@@ -543,13 +583,6 @@ impl WebPreview {
 
         let header = header::header(&mut tree, root, SCREEN_NAME);
         header::set_context(&mut tree, &header, &identity.display().to_string());
-        let pane_switch = tree.insert(
-            Some(header.actions),
-            SegmentedControl::new(Pane::ALL.map(Pane::label), SegmentMode::SelectOne)
-                .control_size(control_size(ControlSize::Small))
-                .with_selected(&[0]),
-        );
-        tree.set_accessible_label(pane_switch, "表示するペイン");
 
         let toolbar_row = tree.insert(
             Some(root),
@@ -565,7 +598,9 @@ impl WebPreview {
             .background(Role::Surface),
         );
         let tab_strip = TabStrip::build(&mut tree, toolbar_row, &state);
-        let toolbar = Toolbar::build(&mut tree, toolbar_row, &state);
+        let pane_switch = tree.insert(Some(header.actions), pane_switch(0, Pane::Page));
+        tree.set_accessible_label(pane_switch, "表示するペイン");
+        let toolbar = Toolbar::build_with_sizes_in(&mut tree, toolbar_row, header.actions);
 
         let body = tree.insert(
             Some(root),
@@ -589,22 +624,39 @@ impl WebPreview {
         let page_pane = tree.insert(Some(split), column());
         let preview = Preview::build(&mut tree, page_pane, &state);
         let side_pane = tree.insert(Some(split), column());
-        let tabs = tree.insert(
+        let tab_row = tree.insert(
             Some(side_pane),
-            TabView::new(["デバッグ", FEEDBACK, "操作"]),
+            Container::new(Style {
+                flex_direction: FlexDirection::Row,
+                flex_shrink: 0.0,
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                padding: LayoutRect {
+                    left: length(SIDE_MARGIN),
+                    right: length(SIDE_MARGIN),
+                    top: length(crate::appearance::space(4.0)),
+                    bottom: length(0.0),
+                },
+                ..Default::default()
+            })
+            .background(Role::Surface)
+            .border(1.0, Role::Separator),
         );
-        let mut full_height = StylePatch::default();
-        full_height.height = Some(Length::Percent(1.0));
-        tree.set_inline_style(tabs, full_height);
-        let debug_page = tree.insert(Some(tabs), column());
+        let tabs = tree.insert(Some(tab_row), side_tabs(0, 0));
+        tree.set_accessible_label(tabs, "パネルの表示");
+        let side_page = |tree: &mut UiTree| tree.insert(Some(side_pane), side_page());
+        let debug_page = side_page(&mut tree);
         let debug = DebugPanel::build(&mut tree, debug_page, &state);
-        let feedback_page = tree.insert(Some(tabs), column());
+        let feedback_page = side_page(&mut tree);
         let feedback = FeedbackPanel::build(&mut tree, feedback_page, &state);
-        let steps_page = tree.insert(Some(tabs), column());
+        let steps_page = side_page(&mut tree);
         let steps = StepsPanel::build(&mut tree, steps_page, &state);
 
+        let side_pages = [debug_page, feedback_page, steps_page];
         let (status, _) = status_bar(&mut tree, root, PRESENCE_WIDTHS);
-        Self {
+        let mut screen = Self {
             tree,
             header,
             pane_switch,
@@ -612,6 +664,7 @@ impl WebPreview {
             page_pane,
             side_pane,
             tabs,
+            side_pages,
             status,
             panels: Panels {
                 tabs: tab_strip,
@@ -638,13 +691,16 @@ impl WebPreview {
             choosers_on_show: VecDeque::new(),
             before_the_loss: None,
             awaits_a_new_tab: false,
-            feedback_title: FEEDBACK.into(),
-        }
+            waiting: 0,
+            is_pressed: false,
+        };
+        screen.show_the_chosen_page();
+        screen
     }
 
     fn sync(&mut self, text: &mut TextStore) {
         self.state.forget_a_still_that_is_gone();
-        self.show_how_many_wait_for_the_person();
+        self.show_how_many_wait_for_the_person(text);
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
         }
@@ -699,6 +755,8 @@ impl WebPreview {
             .set_hidden(self.side_pane, !layout.shows(Pane::Side));
         self.tree
             .set_hidden(self.pane_switch, layout == Layout::Both);
+        let toolbar = &self.panels.toolbar;
+        toolbar.offer_sizes(&mut self.tree, layout.shows(Pane::Page));
         let chosen = usize::from(self.pane == Pane::Side);
         self.tree
             .update::<SegmentedControl, _>(self.pane_switch, |switch, cx| {
@@ -715,23 +773,52 @@ impl WebPreview {
             .any(|ancestor| self.tree.is_hidden(ancestor))
     }
 
-    fn show_tab(&mut self, tab: usize) {
-        self.tree
-            .update::<TabView, _>(self.tabs, |tabs, cx| tabs.set_selected(cx, tab));
+    /// The arrow keys turn the tabs at once, as they do in a tab view.
+    fn turns_a_tab(&self, event: &Event) -> bool {
+        let focused = self.tree.focused();
+        let is_tab = [self.tabs, self.pane_switch].map(Some).contains(&focused);
+        is_tab
+            && matches!(
+                event,
+                Event::KeyDown {
+                    key: Key::ArrowLeft | Key::ArrowRight,
+                    modifiers,
+                } if *modifiers == Modifiers::default()
+            )
     }
 
-    fn show_how_many_wait_for_the_person(&mut self) {
-        let waits = |a: &&Annotation| a.review.progress.waits_for_the_person();
-        let count = self.state.feedback.annotations.iter().filter(waits);
-        let title = match count.count() {
-            0 => FEEDBACK.to_owned(),
-            count => format!("{FEEDBACK}（{count}）"),
-        };
-        if self.feedback_title != title {
-            self.tree.update::<TabView, _>(self.tabs, |tabs, cx| {
-                tabs.set_title(cx, FEEDBACK_TAB, title.clone());
+    fn show_tab(&mut self, tab: usize) {
+        self.tree
+            .update::<SegmentedControl, _>(self.tabs, |tabs, cx| {
+                tabs.set_selected(cx, &[tab]);
             });
-            self.feedback_title = title;
+        self.show_the_chosen_page();
+    }
+
+    fn show_the_chosen_page(&mut self) {
+        let chosen = chosen_in(&self.tree, self.tabs);
+        for (tab, page) in self.side_pages.into_iter().enumerate() {
+            self.tree.set_hidden(page, tab != chosen);
+        }
+    }
+
+    fn show_how_many_wait_for_the_person(&mut self, text: &mut TextStore) {
+        let waits = |a: &&Annotation| a.review.progress.waits_for_the_person();
+        let annotations = &self.state.feedback.annotations;
+        let waiting = annotations.iter().filter(waits).count();
+        // A press on a tab would be lost with the control it began on.
+        if self.waiting == waiting || self.is_pressed {
+            return;
+        }
+        self.waiting = waiting;
+        let tabs = side_tabs(waiting, chosen_in(&self.tree, self.tabs));
+        let switch = pane_switch(waiting, self.pane);
+        for (id, control) in [(self.tabs, tabs), (self.pane_switch, switch)] {
+            self.tree.update::<SegmentedControl, _>(id, |shown, cx| {
+                shown.removed(text);
+                *shown = control;
+                cx.request_layout();
+            });
         }
     }
 
@@ -1320,6 +1407,10 @@ impl WebPreview {
             self.pane = pane;
             return;
         }
+        if message.source == self.tabs {
+            self.show_the_chosen_page();
+            return;
+        }
         let mut actions = Vec::new();
         for panel in self.panels.each() {
             actions.extend(panel.handle(message, &mut self.tree, &self.state));
@@ -1488,9 +1579,26 @@ impl Screen for WebPreview {
             self.carry_out(actions);
             self.sync(text);
         }
+        match event {
+            Event::KeyDown { .. } => self.panels.feedback.by_keyboard = true,
+            Event::PointerDown { .. } => {
+                self.panels.feedback.by_keyboard = false;
+                self.is_pressed = true;
+            }
+            Event::PointerUp { .. } => self.is_pressed = false,
+            _ => {}
+        }
+        let turns_a_tab = self.turns_a_tab(&event);
         self.tree.dispatch(event, text);
+        if turns_a_tab {
+            let (key, modifiers) = (Key::Space, Modifiers::default());
+            self.tree.dispatch(Event::KeyDown { key, modifiers }, text);
+        }
         self.handle_messages(text);
         self.after_input();
+        if !self.is_pressed {
+            self.show_how_many_wait_for_the_person(text);
+        }
         self.follow_the_end_of_a_composition();
     }
 
@@ -1539,6 +1647,15 @@ impl Screen for WebPreview {
             }
             changed |= self.lay_out(viewport, text);
         }
+        if self.panels.preview.tell_the_scale(&mut self.tree) {
+            changed |= self.lay_out(viewport, text);
+        }
+        if self.panels.feedback.fit(&mut self.tree) {
+            changed |= self.lay_out(viewport, text);
+        }
+        if self.panels.feedback.bring_up_the_talk(&mut self.tree) {
+            changed |= self.lay_out(viewport, text);
+        }
         for panel in self.panels.each() {
             panel.placed(&self.tree);
         }
@@ -1559,6 +1676,21 @@ fn column() -> Container {
         flex_direction: FlexDirection::Column,
         flex_grow: 1.0,
         size: whole(),
+        ..Default::default()
+    })
+    .clip(true)
+}
+
+fn side_page() -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        flex_basis: length(0.0),
+        min_size: LayoutSize::length(0.0),
+        size: LayoutSize {
+            width: percent(1.0),
+            height: auto(),
+        },
         ..Default::default()
     })
     .clip(true)
@@ -2279,9 +2411,9 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
+    use web_preview::review::Said;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
-    use noa_gpui_core::{Event, Key, Modifiers};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
         PromptDraft, Target, Viewport,
@@ -5472,7 +5604,7 @@ mod tests {
             state: is_frozen,
             annotates: true,
             on: On::TheToolbar,
-            label: "注釈",
+            label: "注釈を終える",
             asks: unfreeze_it,
         },
     ];
@@ -6562,7 +6694,7 @@ mod tests {
             let pane = screen.tree.window_rect(screen.side_pane).unwrap();
             let page = screen
                 .tree
-                .visible_rect(TabView::page(&screen.tree, screen.tabs, FEEDBACK_TAB).unwrap())
+                .visible_rect(screen.side_pages[FEEDBACK_TAB])
                 .unwrap();
             let below = pane.y + pane.height - (page.y + page.height);
             assert!((0.0..24.0).contains(&below), "{page:?} in {pane:?}");
@@ -6604,12 +6736,223 @@ mod tests {
         assert_eq!(screen.state.still, None);
     }
 
+    /// What a segment reads out, which is also what it shows.
+    fn title(screen: &WebPreview, control: WidgetId, segment: usize) -> String {
+        let control = screen.tree.get::<SegmentedControl>(control).unwrap();
+        let items = control.accessibility_items();
+        items[segment].label().unwrap().to_owned()
+    }
+
+    const DECIDED_IN: [(Demo, &[&str]); 3] = [
+        (Demo::Review, &["これでよい", "差し戻す"]),
+        (Demo::Options, &["案 2 にする", "回答する"]),
+        (
+            Demo::Raised,
+            &["直してもらう", "このままでよい", "言葉で答える"],
+        ),
+    ];
+
+    #[test]
+    fn what_answers_the_agent_is_whole_in_sight_in_every_window() {
+        let narrowest = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        for (demo, labels) in DECIDED_IN {
+            for size in [WIDE, NARROW, narrowest] {
+                let mut text = TextStore::new(Default::default());
+                let mut screen = WebPreview::demo(demo);
+                screen.pane = Pane::Side;
+                screen.prepare(size, &mut text);
+                let tree = &screen.tree;
+                for label in labels {
+                    let reads = |id| tree.get::<Button>(id).is_some_and(|b| b.label() == *label);
+                    let button = find(tree, tree.root().unwrap(), &reads).unwrap();
+                    let whole = tree.window_rect(button).unwrap();
+                    let seen = tree.visible_rect(button);
+                    assert_eq!(seen, Some(whole), "{demo:?} {size:?} {label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_said_last_is_in_sight_when_it_arrives() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.pane = Pane::Side;
+        screen.prepare(NARROW, &mut text);
+        for turn in 1..=6 {
+            let review = &mut screen.state.feedback.annotations[0].review;
+            review.changed += 1;
+            review.talk.push(Said {
+                by: Speaker::Agent,
+                text: format!("{turn} 回目の返事です"),
+            });
+            screen.sync(&mut text);
+            screen.prepare(NARROW, &mut text);
+            let last = screen.panels.feedback.last_words().unwrap();
+            let seen = screen.tree.visible_rect(last);
+            assert_eq!(seen, screen.tree.window_rect(last), "{turn}");
+        }
+    }
+
+    fn a_review(size: Size, text: &mut TextStore) -> WebPreview {
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.pane = Pane::Side;
+        screen.prepare(size, text);
+        screen
+    }
+
+    fn the_agent_says(screen: &mut WebPreview, words: &str, size: Size, text: &mut TextStore) {
+        let selected = screen.state.selected;
+        let annotations = &mut screen.state.feedback.annotations;
+        let chosen = annotations.iter_mut().find(|a| Some(a.id) == selected);
+        let review = &mut chosen.unwrap().review;
+        review.changed += 1;
+        review.progress = Progress::Reported;
+        review.talk.push(Said {
+            by: Speaker::Agent,
+            text: words.into(),
+        });
+        screen.sync(text);
+        screen.prepare(size, text);
+    }
+
+    #[test]
+    fn a_long_answer_leaves_its_buttons_in_sight_in_the_smallest_window() {
+        let smallest = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(smallest, &mut text);
+        let [_, words, _, send] = screen.panels.feedback.conversation_widgets();
+        screen.tree.set_focus(Some(words));
+        let long = "とても長い返事です。".repeat(60);
+        screen.dispatch(Event::Text(long), &mut text);
+        screen.prepare(smallest, &mut text);
+        let whole = screen.tree.window_rect(send);
+        assert!(whole.is_some());
+        assert_eq!(screen.tree.visible_rect(send), whole);
+    }
+
+    #[test]
+    fn words_being_written_stay_as_they_are_when_the_agent_reports() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(NARROW, &mut text);
+        let selected = screen.state.selected;
+        let annotations = &mut screen.state.feedback.annotations;
+        let chosen = annotations.iter_mut().find(|a| Some(a.id) == selected);
+        chosen.unwrap().review.progress = Progress::Working;
+        screen.sync(&mut text);
+        screen.prepare(NARROW, &mut text);
+        let [_, words, ..] = screen.panels.feedback.conversation_widgets();
+        screen.tree.set_focus(Some(words));
+        screen.dispatch(Event::Text("角も".into()), &mut text);
+        screen.dispatch(key(Key::ArrowLeft), &mut text);
+        let composition = Event::Composition {
+            text: "まる".into(),
+            cursor: None,
+        };
+        screen.dispatch(composition, &mut text);
+        let written = |screen: &WebPreview| {
+            let area = screen.tree.get::<TextArea>(words).unwrap();
+            let composed = area.composition().to_owned();
+            (area.text().to_owned(), area.caret(), composed)
+        };
+        let before = written(&screen);
+        assert_eq!(before.2, "まる");
+        the_agent_says(&mut screen, "直しました", NARROW, &mut text);
+        assert_eq!(written(&screen), before);
+    }
+
+    #[test]
+    fn the_view_stays_where_the_keyboard_works_in_it() {
+        let short = Size::new(NARROW.width, 500.0);
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(short, &mut text);
+        let table = screen.panels.feedback.list();
+        screen.tree.set_focus(Some(table));
+        for turn in [Key::ArrowDown, Key::ArrowUp, Key::ArrowDown] {
+            screen.dispatch(key(turn), &mut text);
+            screen.prepare(short, &mut text);
+            assert!(screen.tree.visible_rect(table).is_some(), "{turn:?}");
+        }
+        let before = screen.tree.window_rect(table);
+        the_agent_says(&mut screen, "直しました", short, &mut text);
+        assert_eq!(screen.tree.window_rect(table), before);
+    }
+
+    #[test]
+    fn the_arrow_keys_turn_the_tabs_at_once() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(NARROW, &mut text);
+        screen.tree.set_focus(Some(screen.tabs));
+        screen.dispatch(key(Key::ArrowRight), &mut text);
+        assert_eq!(chosen_in(&screen.tree, screen.tabs), STEPS_TAB);
+        let hidden = screen.side_pages.map(|page| screen.tree.is_hidden(page));
+        assert_eq!(hidden, [true, true, false]);
+    }
+
+    #[test]
+    fn a_press_on_a_tab_counts_when_the_count_changes_under_it() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.prepare(NARROW, &mut text);
+        let place = screen.tree.window_rect(screen.pane_switch).unwrap();
+        let pos = Point::new(place.x + place.width - 12.0, place.y + place.height / 2.0);
+        let button = PointerButton::Primary;
+        screen.dispatch(Event::PointerDown { pos, button }, &mut text);
+        for annotation in &mut screen.state.feedback.annotations {
+            annotation.review.progress = Progress::Accepted;
+        }
+        screen.sync(&mut text);
+        screen.dispatch(Event::PointerUp { pos, button }, &mut text);
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [false, true]);
+        assert_eq!(title(&screen, screen.pane_switch, 1), "パネル");
+    }
+
+    #[test]
+    fn a_narrow_window_on_the_panel_keeps_its_name() {
+        let smallest = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut text = TextStore::new(Default::default());
+        let screen = a_review(smallest, &mut text);
+        assert!(!screen.tree.is_hidden(screen.header.title));
+    }
+
+    #[test]
+    fn a_narrow_window_on_the_page_says_how_many_annotations_wait() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [true, false]);
+        assert_eq!(title(&screen, screen.pane_switch, 1), "パネル（2）");
+        for annotation in &mut screen.state.feedback.annotations {
+            annotation.review.progress = Progress::Accepted;
+        }
+        screen.sync(&mut text);
+        assert_eq!(title(&screen, screen.pane_switch, 1), "パネル");
+    }
+
+    #[test]
+    fn the_size_a_page_is_drawn_at_follows_the_window() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Preview);
+        let mut told = |size| {
+            screen.prepare(size, &mut text);
+            screen.panels.preview.told_scale(&screen.tree).to_owned()
+        };
+        let (wide, narrow) = (told(WIDE), told(NARROW));
+        assert!(wide.starts_with("1280×800 を "), "{wide}");
+        assert_ne!(wide, narrow);
+        assert_eq!(told(Size::new(2400.0, 1400.0)), "1280×800");
+    }
+
     #[test]
     fn what_the_agent_answers_is_told_once_and_counted_on_the_tab() {
         let mut text = TextStore::new(Default::default());
         let mut screen = WebPreview::demo(Demo::Review);
         screen.sync(&mut text);
-        assert_eq!(screen.feedback_title, "フィードバック（2）");
+        assert_eq!(
+            title(&screen, screen.tabs, FEEDBACK_TAB),
+            "フィードバック（2）"
+        );
         let before = screen.state.feedback.clone();
         screen.tell_what_the_agent_said(&before);
         assert_eq!(screen.notice, "");
@@ -6632,7 +6975,7 @@ mod tests {
             annotation.review.progress = Progress::Accepted;
         }
         screen.sync(&mut text);
-        assert_eq!(screen.feedback_title, "フィードバック");
+        assert_eq!(title(&screen, screen.tabs, FEEDBACK_TAB), "フィードバック");
     }
 
     #[test]
@@ -6640,7 +6983,10 @@ mod tests {
         let mut text = TextStore::new(Default::default());
         let mut screen = WebPreview::demo(Demo::Raised);
         screen.sync(&mut text);
-        assert_eq!(screen.feedback_title, "フィードバック（3）");
+        assert_eq!(
+            title(&screen, screen.tabs, FEEDBACK_TAB),
+            "フィードバック（3）"
+        );
         let all = screen.state.feedback.clone();
         let mut before = all.clone();
         let raised = before.annotations.pop().unwrap();
@@ -6752,6 +7098,9 @@ mod tests {
         let tree = &window.screen.tree;
         let mut left = vec![window.screen.side_pane];
         while let Some(id) = left.pop() {
+            if tree.is_hidden(id) {
+                continue;
+            }
             if is_it(tree, id) {
                 return id;
             }

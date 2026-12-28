@@ -1407,6 +1407,7 @@ pub(crate) struct Preview {
     stage: WidgetId,
     area: WidgetId,
     hint: WidgetId,
+    scale: WidgetId,
     editor: Editor,
     card_widgets: CardWidgets,
     card: Option<Card>,
@@ -1645,6 +1646,32 @@ impl Preview {
             Err(error) if !self.is_demo => self.trouble = Some(error.message),
             Err(_) => {}
         }
+    }
+
+    /// Says how large the page is and how much smaller it is drawn; true when that changed.
+    pub fn tell_the_scale(&self, tree: &mut UiTree) -> bool {
+        let picture = self.display.picture.as_ref();
+        let picture = picture.filter(|_| !self.still.is_wanted());
+        let told = picture.zip(self.page_map(tree)).map(|(picture, map)| {
+            let (width, height) = picture.natural;
+            let percent = f64::from(map.rect().width) / width * 100.0;
+            match percent.round() {
+                100.0 => format!("{width:.0}×{height:.0}"),
+                percent => format!("{width:.0}×{height:.0} を {percent:.0}% で表示"),
+            }
+        });
+        let told = told.unwrap_or_default();
+        let is_told = |label: &Label| label.text() == told;
+        if tree.get::<Label>(self.scale).is_none_or(is_told) {
+            return false;
+        }
+        say(tree, self.scale, &told);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn told_scale<'a>(&self, tree: &'a UiTree) -> &'a str {
+        tree.get::<Label>(self.scale).unwrap().text()
     }
 
     fn page_map(&self, tree: &UiTree) -> Option<PageMap> {
@@ -2193,12 +2220,15 @@ impl Panel for Preview {
             Some(hint_slot),
             Text::Note.label("").truncation(Truncation::Tail),
         );
+        tree.insert(Some(hint_slot), Container::row().grow(1.0));
+        let scale = tree.insert(Some(hint_slot), Text::Note.label(""));
         let editor = build_editor(tree, stage);
         let card_widgets = build_card(tree, parent);
         Self {
             stage,
             area,
             hint,
+            scale,
             editor,
             card_widgets,
             card: None,
@@ -10345,7 +10375,7 @@ mod tests {
                         window.take_without_a_frame(&Event::Text("x".into()));
                     }),
                     later("a press on 注釈", |window| {
-                        let annotate = centre(window, window.button("注釈"));
+                        let annotate = centre(window, window.button("注釈を終える"));
                         press_without_a_frame(window, annotate);
                     }),
                     later("AT: 追加", |window| {
@@ -10356,7 +10386,10 @@ mod tests {
                         let cancel = access_id(window.screen.panels.preview.editor.cancel);
                         click_by_technology(window, cancel);
                     }),
-                    later("AT: 注釈", annotate_by_technology),
+                    later("AT: 注釈", |window| {
+                        let end = access_id(window.button("注釈を終える"));
+                        click_by_technology(window, end);
+                    }),
                     later("AT: パネル", choose_the_side_panel_by_technology),
                     later("AT: focus", go_to_the_address_by_technology),
                     later("a layout", Window::draw),
@@ -12389,7 +12422,29 @@ mod tests {
                 assert!(window.screen.prepare(window.size, &mut window.text));
             }
 
-            /// A window whose toolbar has the button 適用 on a line of its own once the
+            /// In these windows an annotation waits for the person once the page has
+            /// loaded, and none while it loads: the count that the header then shows is
+            /// what moves the sides.
+            fn let_an_annotation_wait_once_loaded(window: &mut Window) {
+                use web_preview::review::{Progress, Review};
+                let state = &mut window.screen.state;
+                let has_loaded = state.view.as_ref().unwrap().load == Load::Loaded;
+                let review = Review {
+                    progress: Progress::Asked,
+                    ..Default::default()
+                };
+                let waiting = has_loaded.then(|| Annotation {
+                    id: 1,
+                    frame: 1,
+                    mark: Mark::Region(BOX),
+                    comment: "余白".into(),
+                    review,
+                });
+                state.feedback.annotations = waiting.into_iter().collect();
+                window.screen.synced = false;
+            }
+
+            /// A window whose header has the button 適用 on a line of its own once the
             /// page has loaded, and not while it loads. Which widths do that depends
             /// on the system's fonts, so it is measured: the middle of them.
             fn wrapping() -> Size {
@@ -12403,8 +12458,10 @@ mod tests {
                             ..of_a_custom_size()
                         };
                         let text_of_last = text.take().unwrap();
-                        let window =
+                        let mut window =
                             Window::connected_with(text_of_last, size(width.into()), session);
+                        let_an_annotation_wait_once_loaded(&mut window);
+                        window.draw();
                         let y = centre(&window, apply_button(&window)).y;
                         text = Some(window.text);
                         y
@@ -12442,6 +12499,7 @@ mod tests {
                     ..of_a_custom_size()
                 };
                 let mut window = Window::connected_with(text, wrapping(), session);
+                let_an_annotation_wait_once_loaded(&mut window);
                 let meta = FrameMeta {
                     css_width: 600.0,
                     css_height: 800.0,
@@ -12463,6 +12521,7 @@ mod tests {
             fn hear_that_the_load_turns(window: &mut Window) {
                 let turned = news(window, turn_the_load);
                 window.receive_without_a_frame(vec![turned]);
+                let_an_annotation_wait_once_loaded(window);
             }
 
             #[test]
@@ -12609,6 +12668,7 @@ mod tests {
                             session.viewport = viewport;
                         });
                         window.receive_without_a_frame(vec![changed]);
+                        let_an_annotation_wait_once_loaded(&mut window);
                         let sent = window.sent_while(|window| {
                             let (pos, button) = (edge, PRIMARY);
                             window.take_without_a_frame(&Event::PointerDown { pos, button });

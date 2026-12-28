@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use noa_gpui_core::style::AlignItems;
+use noa_gpui_core::style::{AlignItems, JustifyContent};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, ColumnAlign, Container, ControlSize,
     Label, PopUpButton, RowSelectionChanged, SearchField, SearchSubmitted, SegmentMode,
@@ -20,6 +20,7 @@ use super::panel::{Action, Panel, UiState};
 use crate::appearance::{font, space};
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
+use crate::chrome::look::Look;
 use crate::chrome::text::Text;
 
 const VIEWS: [&str; 3] = ["コンソール", "ネットワーク", "要素"];
@@ -33,6 +34,7 @@ const FILTER_WIDTH: f32 = 180.0;
 const ROW_HEIGHT: f32 = 40.0;
 const DETAIL_HEIGHT: f32 = 190.0;
 const SEQ: usize = usize::MAX;
+const NONE_PASSES: &str = "絞り込みに合うものはありません";
 const PENDING: &str = "通信中";
 
 pub(super) trait Entry: Clone + PartialEq + 'static {
@@ -79,6 +81,9 @@ pub(super) struct Log<E: Entry> {
     pub search: WidgetId,
     count: WidgetId,
     pub table: WidgetId,
+    empty: WidgetId,
+    nothing: WidgetId,
+    pub unfilter: WidgetId,
     detail: WidgetId,
     all: Vec<E>,
     shown: Rc<[E]>,
@@ -103,7 +108,16 @@ impl<E: Entry> Log<E> {
                 .fill_height(),
         );
         tree.set_accessible_label(table, name);
-        let count = tree.insert(Some(page), Text::Note.label(E::EMPTY).wrap(true));
+        let empty = tree.insert(Some(page), nothing_to_list());
+        let nothing = tree.insert(Some(empty), Text::Body.label(E::EMPTY).wrap(true));
+        let unfilter = tree.insert(
+            Some(empty),
+            button("絞り込みを解除", Emphasis::Normal).control_size(ControlSize::Small),
+        );
+        let count = tree.insert(Some(page), Text::Note.label("").wrap(true));
+        tree.set_hidden(table, true);
+        tree.set_hidden(unfilter, true);
+        tree.set_hidden(count, true);
         let detail = tree.insert(
             Some(page),
             TextView::new(font(E::DETAIL_HEIGHT)).read_only(true),
@@ -116,6 +130,9 @@ impl<E: Entry> Log<E> {
             search,
             count,
             table,
+            empty,
+            nothing,
+            unfilter,
             detail,
             all: Vec::new(),
             shown,
@@ -129,6 +146,13 @@ impl<E: Entry> Log<E> {
     pub fn filter_by(&mut self, change: impl FnOnce(&mut E::Filter)) {
         change(&mut self.filter);
         self.filter_changed = true;
+    }
+
+    pub fn unfilter(&mut self, tree: &mut UiTree) {
+        self.filter = E::Filter::default();
+        self.filter_changed = true;
+        tree.update::<SearchField, _>(self.search, |search, cx| search.set_text(cx, ""));
+        tree.set_focus(Some(self.search));
     }
 
     pub fn sync(&mut self, tree: &mut UiTree, entries: &[E]) {
@@ -149,9 +173,21 @@ impl<E: Entry> Log<E> {
         self.show_rows(tree);
         self.show_detail(tree);
         let (shown, all) = (self.shown.len(), self.all.len());
-        let count = if all == 0 {
-            E::EMPTY.to_owned()
-        } else if shown == all {
+        let goes = if shown == 0 {
+            self.table
+        } else {
+            self.unfilter
+        };
+        if tree.focused() == Some(goes) && !tree.is_hidden(self.controls) {
+            tree.set_focus(Some(self.search));
+        }
+        tree.set_hidden(self.table, shown == 0);
+        tree.set_hidden(self.empty, shown > 0);
+        tree.set_hidden(self.unfilter, all == 0);
+        tree.set_hidden(self.count, all == 0);
+        let nothing = if all == 0 { E::EMPTY } else { NONE_PASSES };
+        tree.update::<Label, _>(self.nothing, |label, cx| label.set_text(cx, nothing));
+        let count = if shown == all {
             format!("{all} 件")
         } else {
             format!("{all} 件中 {shown} 件")
@@ -210,6 +246,14 @@ fn show_text(tree: &mut UiTree, view: WidgetId, text: &str) {
 
 fn page() -> Container {
     Container::column().gap(space(8.0)).grow(1.0)
+}
+
+fn nothing_to_list() -> Container {
+    Container::column()
+        .gap(space(12.0))
+        .grow(1.0)
+        .align_items(AlignItems::CENTER)
+        .justify_content(JustifyContent::CENTER)
 }
 
 fn controls() -> Container {
@@ -524,7 +568,22 @@ fn about_element(element: &ElementInfo) -> String {
     )
 }
 
+/// How many errors and failed requests the panel holds, whichever view is on show.
+fn troubles(state: &UiState) -> String {
+    let is_an_error = |entry: &&ConsoleEntry| entry.level == Level::Error;
+    let errors = state.console.iter().filter(is_an_error).count();
+    let failed = state.network.iter().filter(|entry| entry.tone().is_some());
+    let counts = [
+        ("コンソールのエラー", errors),
+        ("失敗した通信", failed.count()),
+    ];
+    let told = counts.into_iter().filter(|(_, count)| *count > 0);
+    let told: Vec<String> = told.map(|(what, n)| format!("{what} {n} 件")).collect();
+    told.join("、")
+}
+
 pub(crate) struct DebugPanel {
+    troubles: WidgetId,
     views: WidgetId,
     console: Log<ConsoleEntry>,
     level: WidgetId,
@@ -547,7 +606,7 @@ impl Panel for DebugPanel {
         let root = tree.insert(
             Some(parent),
             Container::column()
-                .padding(space(4.0))
+                .padding(space(12.0))
                 .gap(space(10.0))
                 .grow(1.0)
                 .clip(true),
@@ -559,6 +618,9 @@ impl Panel for DebugPanel {
                 .control_size(control_size(ControlSize::Small)),
         );
         tree.set_accessible_label(views, "デバッグの表示");
+
+        let troubles = tree.insert(Some(root), Text::Note.label("").wrap(true));
+        tree.set_hidden(troubles, true);
 
         let console = Log::<ConsoleEntry>::build(tree, root, VIEWS[0]);
         let level = tree.insert(
@@ -575,6 +637,7 @@ impl Panel for DebugPanel {
         );
 
         let panel = Self {
+            troubles,
             views,
             console,
             level,
@@ -587,6 +650,13 @@ impl Panel for DebugPanel {
     }
 
     fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {
+        let troubles = troubles(state);
+        tree.set_hidden(self.troubles, troubles.is_empty());
+        let ink = Look::new(Tone::Critical, "").ink(tree.theme());
+        tree.update::<Label, _>(self.troubles, |label, cx| {
+            label.set_color(cx, ink);
+            label.set_text(cx, troubles);
+        });
         self.console.sync(tree, &state.console);
         self.network.sync(tree, &state.network);
         self.inspector.sync(tree, state.element.as_ref());
@@ -594,7 +664,17 @@ impl Panel for DebugPanel {
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
         let source = message.source;
-        if let Some(&SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>() {
+        if message.downcast_ref::<ButtonClicked>().is_some() {
+            if source == self.console.unfilter {
+                self.console.unfilter(tree);
+                tree.update::<PopUpButton, _>(self.level, |level, cx| level.set_selected(cx, 0));
+            } else if source == self.network.unfilter {
+                self.network.unfilter(tree);
+                tree.update::<Checkbox, _>(self.failed_only, |failed_only, cx| {
+                    failed_only.set_state(cx, CheckState::Off);
+                });
+            }
+        } else if let Some(&SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>() {
             if source == self.views {
                 self.show_view(tree, chosen);
             } else if source == self.level {
@@ -798,6 +878,40 @@ mod tests {
         assert_eq!(seqs(&bench.panel.console), [4]);
         let count = bench.tree.get::<Label>(bench.panel.console.count).unwrap();
         assert_eq!(count.text(), "4 件中 1 件");
+    }
+
+    #[test]
+    fn a_filter_that_nothing_passes_is_undone_from_where_the_rows_were() {
+        let mut bench = Bench::new();
+        let level = bench.panel.level;
+        for _ in 0..3 {
+            bench.key(level, Key::ArrowDown);
+        }
+        let search = bench.panel.console.search;
+        bench.input(search, Event::Text("zzz".into()));
+        let log = &bench.panel.console;
+        let (table, unfilter) = (log.table, log.unfilter);
+        assert!(bench.tree.is_hidden(table) && !bench.tree.is_hidden(unfilter));
+
+        bench.key(unfilter, Key::Space);
+        assert_eq!(seqs(&bench.panel.console), [1, 2, 3, 4]);
+        assert!(!bench.tree.is_hidden(table));
+        assert_eq!(bench.tree.focused(), Some(search));
+        assert_eq!(bench.tree.get::<SearchField>(search).unwrap().text(), "");
+        let level = bench.tree.get::<PopUpButton>(level).unwrap();
+        assert_eq!(level.selected(), 0);
+    }
+
+    #[test]
+    fn the_keyboard_goes_to_the_filter_when_the_rows_under_it_go() {
+        let mut bench = Bench::new();
+        let (table, search) = (bench.panel.console.table, bench.panel.console.search);
+        bench.key(table, Key::ArrowDown);
+        assert_eq!(bench.tree.focused(), Some(table));
+        bench.state.console.clear();
+        bench.sync();
+        assert!(bench.tree.is_hidden(table));
+        assert_eq!(bench.tree.focused(), Some(search));
     }
 
     #[test]

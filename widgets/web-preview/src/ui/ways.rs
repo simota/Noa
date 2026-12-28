@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use noa_gpui_core::widgets::{
-    Button, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, Slider, ValueChanged,
+    Button, ControlSize, SegmentMode, SegmentStyle, SegmentedControl, SelectionChanged, Slider,
+    ValueChanged,
 };
 use noa_gpui_core::{Message, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -52,7 +53,6 @@ fn on_trial(state: &UiState, annotation: &Annotation) -> Option<Trial> {
 }
 
 impl Ways {
-    #[cfg(test)]
     pub fn section(&self) -> WidgetId {
         self.section
     }
@@ -73,15 +73,15 @@ impl Ways {
         [self.choose, self.keep]
     }
 
-    pub fn build(tree: &mut UiTree, parent: WidgetId) -> Self {
+    /// The proposals in `parent`, and the buttons that settle them at the start of `buttons`.
+    pub fn build(tree: &mut UiTree, parent: WidgetId, buttons: WidgetId) -> Self {
         let section = tree.insert(Some(parent), group());
         let choices = tree.insert(Some(section), actions());
         let name = tree.insert(Some(section), Text::Body.label("").wrap(true));
         let knobs = tree.insert(Some(section), group());
-        let row = tree.insert(Some(section), actions());
-        let choose = tree.insert(Some(row), button("", Emphasis::Primary));
+        let choose = tree.insert(Some(buttons), button("", Emphasis::Primary));
         let keep = format!("{AS_IT_IS}にする");
-        let keep = tree.insert(Some(row), button(keep, Emphasis::Normal));
+        let keep = tree.insert(Some(buttons), button(keep, Emphasis::Normal));
         let note = tree.insert(Some(section), Text::Note.label("").wrap(true));
         Self {
             section,
@@ -115,6 +115,8 @@ impl Ways {
         let offered = annotation.review.offered();
         tree.set_hidden(self.section, offered.is_empty());
         if offered.is_empty() {
+            tree.set_hidden(self.choose, true);
+            tree.set_hidden(self.keep, true);
             return;
         }
         let trial = on_trial(state, annotation);
@@ -188,6 +190,7 @@ impl Ways {
                 let numbered = (1..=offered.len()).map(|number| format!("案 {number}"));
                 let labels = [AS_IT_IS.to_owned()].into_iter().chain(numbered);
                 let control = SegmentedControl::new(labels, SegmentMode::SelectOne)
+                    .style(SegmentStyle::Underline)
                     .control_size(control_size(ControlSize::Small))
                     .with_selected(&[0]);
                 let control = tree.insert(Some(self.choices), control);

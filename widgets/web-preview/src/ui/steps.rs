@@ -222,7 +222,7 @@ impl Panel for StepsPanel {
         let root = tree.insert(
             Some(parent),
             Container::column()
-                .padding(space(4.0))
+                .padding(space(12.0))
                 .gap(space(10.0))
                 .grow(1.0)
                 .clip(true),
@@ -286,6 +286,10 @@ impl Panel for StepsPanel {
             Request::StepsStop
         } else if pressed(message, self.clear) {
             Request::StepsClear
+        } else if pressed(message, self.log.unfilter) {
+            self.is_filtered = false;
+            self.log.unfilter(tree);
+            return Vec::new();
         } else {
             if message.source == self.log.table
                 && message.downcast_ref::<RowSelectionChanged>().is_some()

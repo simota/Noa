@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use noa_gpui_core::style::{FlexDirection, Size, auto, percent};
+use noa_gpui_core::style::{FlexDirection, Rect as LayoutRect, Size, auto, length, percent};
 use noa_gpui_core::widgets::{
-    Button, Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged, TextArea,
-    TextChanged, Tone,
+    Button, Container, ControlSize, ScrollView, SegmentMode, SegmentStyle, SegmentedControl,
+    SelectionChanged, TableView, TextArea, TextChanged, Tone,
 };
-use noa_gpui_core::{Message, Style, UiTree, WidgetId};
+use noa_gpui_core::{Message, Role, Style, UiTree, Widget, WidgetId};
+use noa_gpui_scene::Rect;
 use noa_gpui_text::TextStore;
 use web_preview::limits::MAX_COMMENT_CHARS;
 use web_preview::model::Annotation;
@@ -14,7 +15,7 @@ use web_preview::redact;
 use web_preview::review::{Decision, Progress, Review, Said, Seen, Speaker};
 use web_preview::wire::Request;
 
-use super::feedback::{actions, gap, group, pressed, select_segment, set_label};
+use super::feedback::{actions, gap, group, number_of, pressed, select_segment, set_label};
 use super::panel::{Action, Mode, Side, UiState};
 use super::ways::Ways;
 use crate::chrome::controls::control_size;
@@ -33,6 +34,13 @@ const PLACES: [&[Option<Side>]; 4] = [
         Some(Side::After),
     ],
 ];
+/// How much of the panel the talk about a chosen annotation takes at least, if it is that long.
+const BROUGHT_UP: f32 = 0.75;
+const ANSWER_MARGIN: f32 = 12.0;
+const TALLEST_WORDS: f32 = 104.0;
+const SHORT_WORDS: f32 = 40.0;
+/// Below this height the panel has no room for the whole answer and the talk.
+const SHORT_PANEL: f32 = 300.0;
 const LISTED_DIFFERENCES: usize = 3;
 const MAX_DIFFERENCE_CHARS: usize = 160;
 
@@ -185,29 +193,92 @@ impl Handing {
 
 pub(super) struct Conversation {
     section: WidgetId,
+    title: WidgetId,
     mark: WidgetId,
+    /// What answers the agent, kept in sight below everything that scrolls.
+    answer: WidgetId,
     talk: WidgetId,
     shown: Option<(u64, Review)>,
     ways: Ways,
     places: [WidgetId; PLACES.len()],
     evidence: WidgetId,
+    slot: WidgetId,
     words: WidgetId,
     length: WidgetId,
+    /// What stands below the buttons, and whether a short panel may leave it out.
+    note: (String, bool),
+    is_short: bool,
     fix: WidgetId,
     keep: WidgetId,
     accept: WidgetId,
     send: WidgetId,
     drafts: HashMap<u64, String>,
+    placeholder: &'static str,
+    last_words: Option<WidgetId>,
+    brought_up: Option<(u64, usize, usize)>,
+    is_at_the_end: bool,
 }
 
 fn place_switch(tree: &mut UiTree, parent: WidgetId, places: &[Option<Side>]) -> WidgetId {
     let labels = places.iter().copied().map(name_of);
     let control = SegmentedControl::new(labels, SegmentMode::SelectOne)
+        .style(SegmentStyle::Underline)
         .control_size(control_size(ControlSize::Small))
         .with_selected(&[0]);
     let control = tree.insert(Some(parent), control);
     tree.set_accessible_label(control, "ページの表示に出す画面");
     control
+}
+
+fn answer_bar() -> Container {
+    let margin = length(crate::appearance::space(ANSWER_MARGIN));
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        gap: gap(8.0),
+        flex_shrink: 0.0,
+        size: Size {
+            width: percent(1.0),
+            height: auto(),
+        },
+        padding: LayoutRect {
+            left: margin,
+            right: margin,
+            top: length(crate::appearance::space(10.0)),
+            bottom: length(crate::appearance::space(10.0)),
+        },
+        ..Style::default()
+    })
+    .background(Role::Surface)
+    .border(1.0, Role::Separator)
+}
+
+/// Long words scroll in here, so the buttons below them stay in sight.
+fn slot_style(is_short: bool) -> Style {
+    let tallest = if is_short { SHORT_WORDS } else { TALLEST_WORDS };
+    Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 0.0,
+        size: Size {
+            width: percent(1.0),
+            height: auto(),
+        },
+        max_size: Size {
+            width: auto(),
+            height: length(crate::appearance::space(tallest)),
+        },
+        ..Style::default()
+    }
+}
+
+fn words_view() -> ScrollView {
+    ScrollView::new(Style {
+        flex_direction: FlexDirection::Column,
+        size: Size {
+            width: percent(1.0),
+            height: auto(),
+        },
+        ..Style::default()
+    })
 }
 
 fn held_to_the_choice(Comparison { same, differing }: &Comparison) -> String {
@@ -271,38 +342,132 @@ impl Conversation {
         self.evidence
     }
 
-    pub fn build(tree: &mut UiTree, parent: WidgetId) -> Self {
+    pub fn build(tree: &mut UiTree, parent: WidgetId, below: WidgetId) -> Self {
         let section = tree.insert(Some(parent), group());
-        tree.insert(Some(section), Text::Heading.label("やりとり"));
-        let mark = tree.insert(Some(section), actions());
-        let places = PLACES.map(|places| place_switch(tree, section, places));
+        let head = tree.insert(Some(section), actions());
+        let title = tree.insert(Some(head), Text::Heading.label(""));
+        let mark = tree.insert(Some(head), actions());
+        let row = tree.insert(Some(section), Container::row());
+        let places = PLACES.map(|places| place_switch(tree, row, places));
         let evidence = tree.insert(Some(section), Text::Note.label("").wrap(true));
         let talk = tree.insert(Some(section), group());
-        let ways = Ways::build(tree, section);
-        let words = tree.insert(Some(section), TextArea::new("").min_lines(2));
+        let answer = tree.insert(Some(below), answer_bar());
+        let slot = tree.insert(Some(answer), Container::new(slot_style(false)));
+        let view = tree.insert(Some(slot), words_view());
+        let words = tree.insert(Some(view), TextArea::new("").min_lines(2));
         tree.set_accessible_label(words, "エージェントへの返事");
-        let row = tree.insert(Some(section), actions());
+        let row = tree.insert(Some(answer), actions());
+        let ways = Ways::build(tree, section, row);
         let fix = tree.insert(Some(row), button("直してもらう", Emphasis::Primary));
         let keep = tree.insert(Some(row), button("このままでよい", Emphasis::Normal));
         let accept = tree.insert(Some(row), button("これでよい", Emphasis::Primary));
         let send = tree.insert(Some(row), button("差し戻す", Emphasis::Normal));
-        let length = tree.insert(Some(section), Text::Note.label("").wrap(true));
+        let length = tree.insert(Some(answer), Text::Note.label("").wrap(true));
         Self {
             section,
+            title,
             mark,
+            answer,
             talk,
             shown: None,
             ways,
             places,
             evidence,
+            slot,
             words,
             length,
+            note: (String::new(), true),
+            is_short: false,
             fix,
             keep,
             accept,
             send,
             drafts: HashMap::new(),
+            placeholder: "",
+            last_words: None,
+            brought_up: None,
+            is_at_the_end: true,
         }
+    }
+
+    /// In a short panel the answer takes less, so that what it answers can be read; true
+    /// when the layout must be prepared again.
+    pub fn fit(&mut self, tree: &mut UiTree, panel: WidgetId) -> bool {
+        let Some(panel) = tree.layout(panel).map(|layout| layout.rect.height) else {
+            return false;
+        };
+        let is_short = panel < crate::appearance::space(SHORT_PANEL);
+        if tree.is_hidden(self.answer) || self.is_short == is_short {
+            return false;
+        }
+        self.is_short = is_short;
+        tree.update::<Container, _>(self.slot, |slot, cx| {
+            slot.set_style(cx, slot_style(is_short))
+        });
+        self.show_the_note(tree);
+        true
+    }
+
+    fn show_the_note(&self, tree: &mut UiTree) {
+        let (note, may_go) = &self.note;
+        tree.set_hidden(self.length, note.is_empty() || self.is_short && *may_go);
+        set_label(tree, self.length, note.as_str());
+    }
+
+    /// Remembers whether the end of the talk was on screen, for `bring_up`.
+    pub fn placed(&mut self, tree: &UiTree) {
+        let end = self.last_words.unwrap_or(self.section);
+        self.is_at_the_end = tree.visible_rect(end).is_some();
+    }
+
+    /// Scrolls to an annotation that was just chosen, and to what was said since if the
+    /// person was at the end of the talk; true when it did. The view stays where the
+    /// person works in it with the keyboard.
+    pub fn bring_up(&mut self, tree: &mut UiTree, view: WidgetId, by_keyboard: bool) -> bool {
+        let Some((id, review)) = self.shown.as_ref() else {
+            return false;
+        };
+        let news = Some((
+            *id,
+            review.talk.len() + review.earlier,
+            review.offered().len(),
+        ));
+        if tree.is_hidden(self.section) || self.brought_up == news {
+            return false;
+        }
+        let Some(room) = tree.visible_rect(view).and(tree.layout(view)) else {
+            return false;
+        };
+        let is_another = self.brought_up.map(|(id, ..)| id) != Some(*id);
+        self.brought_up = news;
+        let works_in_it = tree.focused().is_some_and(|focused| {
+            let is_inside = tree.ancestors(focused).any(|ancestor| ancestor == view);
+            is_inside && (by_keyboard || tree.get::<TableView>(focused).is_none())
+        });
+        if works_in_it || !is_another && !self.is_at_the_end {
+            return false;
+        }
+        let most = room.rect.height * BROUGHT_UP;
+        let parts = [
+            Some(self.section),
+            Some(self.ways.section()),
+            self.last_words,
+        ];
+        for part in parts.into_iter().flatten() {
+            if tree.is_hidden(part) {
+                continue;
+            }
+            if let Some(size) = tree.layout(part).map(|layout| layout.rect) {
+                let height = size.height.min(most);
+                tree.reveal(part, Rect::new(0.0, 0.0, size.width, height));
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn last_words(&self) -> Option<WidgetId> {
+        self.last_words
     }
 
     fn drop_what_was_said(&mut self, state: &UiState) {
@@ -333,8 +498,12 @@ impl Conversation {
         });
         tree.set_hidden(self.section, annotation.is_none());
         let Some(annotation) = annotation else {
+            tree.set_hidden(self.answer, true);
+            self.brought_up = None;
             return;
         };
+        let number = number_of(&state.feedback, annotation.id).unwrap_or_default();
+        set_label(tree, self.title, format!("注釈 {number} のやりとり"));
         let review = &annotation.review;
         let shown = (annotation.id, review.clone());
         if self.shown.as_ref() != Some(&shown) {
@@ -384,8 +553,19 @@ impl Conversation {
         tree.update::<Button, _>(self.send, |button, cx| {
             button.set_label(cx, label);
         });
+        tree.set_hidden(self.answer, !may_reply);
         tree.set_accessible_label(self.words, placeholder);
-        tree.update::<TextArea, _>(self.words, |area, cx| area.set_text(cx, draft));
+        tree.update::<TextArea, _>(self.words, |area, cx| {
+            area.set_text(cx, draft);
+            // A placeholder shows in an empty field only, so words being written stay put.
+            let is_empty = area.text().is_empty() && area.composition().is_empty();
+            if is_empty && self.placeholder != placeholder {
+                area.removed(text);
+                *area = TextArea::new(placeholder).min_lines(2);
+                self.placeholder = placeholder;
+                cx.request_layout();
+            }
+        });
         tree.set_enabled(self.send, (1..=MAX_COMMENT_CHARS).contains(&length));
         tree.set_hidden(self.accept, review.progress != Progress::Reported);
         for button in [self.fix, self.keep] {
@@ -405,20 +585,25 @@ impl Conversation {
         } else {
             String::new()
         };
-        tree.set_hidden(self.length, note.is_empty());
-        set_label(tree, self.length, note);
+        self.note = (note, length <= MAX_COMMENT_CHARS);
+        self.show_the_note(tree);
     }
 
-    fn show_the_talk(&self, tree: &mut UiTree, text: &mut TextStore, annotation: &Annotation) {
+    fn show_the_talk(&mut self, tree: &mut UiTree, text: &mut TextStore, annotation: &Annotation) {
         let review = &annotation.review;
         for parent in [self.mark, self.talk] {
             for child in tree.children(parent).to_vec() {
                 tree.remove(child, text);
             }
         }
+        self.last_words = None;
         state_mark(tree, self.mark, look_of(review));
-        if review.is_raised_by_the_agent() {
-            self.show_words(tree, Speaker::Agent, &annotation.comment);
+        if !annotation.comment.trim().is_empty() {
+            let by = match review.is_raised_by_the_agent() {
+                true => Speaker::Agent,
+                false => Speaker::Person,
+            };
+            self.show_words(tree, by, &annotation.comment);
         }
         if review.earlier > 0 {
             let left_out = format!("前の {} 件は省略しました", review.earlier);
@@ -429,7 +614,7 @@ impl Conversation {
         }
     }
 
-    fn show_words(&self, tree: &mut UiTree, by: Speaker, words: &str) {
+    fn show_words(&mut self, tree: &mut UiTree, by: Speaker, words: &str) {
         let entry = tree.insert(
             Some(self.talk),
             Container::new(Style {
@@ -450,6 +635,7 @@ impl Conversation {
         tree.insert(Some(entry), Text::Note.label(by));
         let words = Text::Body.label(words);
         tree.insert(Some(entry), words.wrap(true).selectable(true));
+        self.last_words = Some(entry);
     }
 
     pub fn handle(&mut self, message: &Message, state: &UiState) -> Vec<Action> {

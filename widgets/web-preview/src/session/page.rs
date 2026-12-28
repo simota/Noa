@@ -977,6 +977,17 @@ impl Page {
         self.send_to(Some(&session), method, params, Step { job, then });
     }
 
+    /// Asks what an inquiry wants to know, in the frame it asks about.
+    pub(super) fn inquire(&mut self, command: Command, job: Option<u64>, then: Then) {
+        let Command {
+            session,
+            method,
+            params,
+        } = command;
+        let session = session.unwrap_or_else(|| self.session.clone());
+        self.send_to(Some(&session), method, params, Step { job, then });
+    }
+
     pub(super) fn tell(&mut self, session: Option<&str>, method: &str, params: Value) {
         let step = Step {
             job: None,
@@ -1605,18 +1616,9 @@ impl Page {
     ) {
         let job = looking.job;
         let looked = match looking.inquiry.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
+            Turn::Asks(command) => {
                 self.looking = Some(looking);
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: Some(job),
-                    then: Then::Look,
-                };
-                return self.send_to(Some(&session), method, params, step);
+                return self.inquire(command, Some(job), Then::Look);
             }
             Turn::Ends(looked) => looked,
         };
@@ -1936,8 +1938,7 @@ impl Page {
             },
         };
         self.searching = Some(Searching { job, search });
-        let Command { method, params, .. } = command;
-        self.send(method, params, Some(job), Then::Search);
+        self.inquire(command, Some(job), Then::Search);
     }
 
     fn only_asks(&mut self, job: u64) {
@@ -2033,9 +2034,9 @@ impl Page {
         };
         match ended {
             Ok(result) => self.finish(job, result.map(plain)),
-            Err(Command { method, params, .. }) => {
+            Err(command) => {
                 self.asking.insert(job, asking);
-                self.send(method, params, Some(job), Then::Ask);
+                self.inquire(command, Some(job), Then::Ask);
             }
         }
     }
@@ -2264,18 +2265,9 @@ impl Page {
             return self.give_the_drop_up(dropping);
         }
         match dropping.inquiry.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
+            Turn::Asks(command) => {
                 self.dropping = Some(dropping);
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: Some(job),
-                    then: Then::DropPlace,
-                };
-                self.send_to(Some(&session), method, params, step);
+                self.inquire(command, Some(job), Then::DropPlace);
             }
             Turn::Ends(landing) => {
                 let watches_in = dropping
@@ -2732,21 +2724,13 @@ impl Page {
         };
         let awaited = hold.awaited_child.take();
         match hold.course.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
-                hold.awaited_child = session.clone().map(|child| match awaited {
+            Turn::Asks(command) => {
+                hold.awaited_child = command.session.clone().map(|child| match awaited {
                     Some((before, until)) if before == child => (child, until),
                     _ => (child, Instant::now() + self.limits.frame),
                 });
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: self.freezing.as_ref().map(|freezing| freezing.job),
-                    then: Then::Hold(number),
-                };
-                self.send_to(Some(&session), method, params, step);
+                let job = self.freezing.as_ref().map(|freezing| freezing.job);
+                self.inquire(command, job, Then::Hold(number));
             }
             Turn::Ends(Ok(taken)) => self.show_picture(state, &taken),
             Turn::Ends(Err(error)) => {

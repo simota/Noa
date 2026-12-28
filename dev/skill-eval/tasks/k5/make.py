@@ -1,0 +1,26 @@
+from build import *
+R = WS + "/clinic-web"; W = WS + "/wt/予約 変更"
+init(R)
+def save(root, rel, ls): put(root, rel, "\n".join(ls) + "\n")
+def edit(root, rel, at, drop, new):
+    ls = open(f"{root}/{rel}", encoding="utf-8").read().splitlines(); ls[at - 1:at - 1 + drop] = new; save(root, rel, ls)
+save(R, "README.md", ["# clinic-web", "", "診療所の予約と受付。"]); save(R, ".gitignore", ["dist/", "*.log"])
+save(R, "src/予約/枠.ts", ["// 予約の枠"] + [f"export const slot{i} = {i * 15};" for i in range(1, 46)])
+save(R, "src/予約/取り消し.ts", ["// 予約の取り消し"] + [f"export const cancel{i} = () => {i};" for i in range(1, 40)])
+save(R, "src/受付/番号.ts", ["// 受付番号"] + [f"export const ticket{i} = {i};" for i in range(1, 30)])
+save(R, "src/old/calendar.ts", [f"// old calendar {i}" for i in range(1, 24)])
+save(R, "docs/受付 手順.md", ["# 受付の手順", ""] + [f"{i}. 手順その{i}" for i in range(1, 19)]); save(R, "config/hours.json", ["{", '  "open": "09:00",', '  "close": "17:30",', '  "lunch": true', "}"])
+commit(R, "予約と受付の土台")
+os.makedirs(WS + "/wt"); git(R, "worktree", "add", "-q", "-b", "feature/予約-変更", W, "main"); git(R, "branch", "feature/受付-端末", "main")
+edit(R, "src/受付/番号.ts", 6, 1, ["export const ticket5 = 500;"]); commit(R, "番号の桁を変える"); edit(R, "config/hours.json", 3, 1, ['  "close": "18:00",']); commit(R, "閉院時刻を変える")
+# The branch: four commits, then staged, unstaged and untracked work.
+edit(W, "src/予約/枠.ts", 16, 3, ["export const slot15 = round(15 * 15);", "export const slot16 = round(16 * 15);", "export const slot17 = round(17 * 15);", "export const slotMax = 17;"]); commit(W, "枠の時刻を丸める")
+git(W, "mv", "docs/受付 手順.md", "docs/受付と予約 手順.md"); edit(W, "docs/受付と予約 手順.md", 5, 1, ["3. 予約の変更は電話でも受ける"]); commit(W, "手順書に予約の変更を足す")
+save(W, "src/lib/slot label.ts", ["// 枠の見出し", "import { slot1 } from '../予約/枠';", "", "export function label(minutes: number) {", "  const h = Math.floor(minutes / 60);", "  const m = minutes % 60;", "  return `${h}:${m}`;", "}"])
+put(W, "public/枠 の図.png", b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 9); git(W, "rm", "-q", "src/old/calendar.ts"); commit(W, "枠の見出しと図、古い暦の削除")
+edit(W, "config/hours.json", 4, 1, ['  "lunch": false,', '  "changeUntil": "前日の 17:00"']); commit(W, "変更の締め切り")
+edit(W, "src/予約/取り消し.ts", 30, 2, ["export const cancel29 = () => notify(29);", "export const cancel30 = () => notify(30);"]); git(W, "add", "-A")
+edit(W, "src/予約/枠.ts", 2, 0, ["import { round } from '../lib/round';", ""]); edit(W, "src/lib/slot label.ts", 7, 1, ["  return `${h}時${m}分`;"]); edit(W, "src/予約/取り消し.ts", 5, 1, ["export const cancel4 = () => 0;"])
+save(W, "tests/枠の時刻.test.ts", ["// 丸めの確認"] + [f"check({i});" for i in range(1, 9)]); save(W, "メモ 1.txt", ["電話の件は総務に確認"]); save(W, "dist/app.js", ["ignored"])
+edit(R, "README.md", 3, 1, ["診療所の予約と受付。画面は3つ。"])
+remap(R)

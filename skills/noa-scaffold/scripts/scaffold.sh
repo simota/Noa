@@ -21,7 +21,8 @@ usage: scaffold.sh <command> [--repo DIR] [options]
                              trial|evaluating|adopted|reviewing|retired. KIND:
                              verify|review|task|path|commit. adopted needs evidence.
   task-exists                Exit 0 and print the file if an open local setup task
-                             ([足場] 開発環境の導入を整える) already exists, else exit 1.
+                             ([足場] 開発環境の導入を整える) already exists in this
+                             worktree or the main one, else exit 1.
   task-body                  Print the setup task body for noa-tasks.sh create.
 
 --repo defaults to the git top level of the current directory.
@@ -453,8 +454,13 @@ if cmd == "decide":
     sys.exit(0)
 
 if cmd == "task-exists":
-    d = os.path.join(REPO, ".noa", "tasks")
-    if os.path.isdir(d):
+    import subprocess
+    listed = subprocess.run(["git", "-C", REPO, "worktree", "list", "--porcelain"], capture_output=True, text=True).stdout
+    main = listed.split("\n", 1)[0].removeprefix("worktree ")
+    for root in dict.fromkeys([REPO, os.path.realpath(main) if main else REPO]):
+        d = os.path.join(root, ".noa", "tasks")
+        if not os.path.isdir(d):
+            continue
         for name in sorted(os.listdir(d)):
             if not re.fullmatch(r"t-[0-9][0-9-]*\.md", name):
                 continue

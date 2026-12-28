@@ -42,6 +42,35 @@ die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 need jq; need git
 
+# Linux takes at most 128 KiB in one argument, which the replies of a panel
+# exceed: values that could reach it go to jq through files.
+jq() {
+  local v tmp='' lead='' filter='' rc=0
+  local -a out=()
+  for v in "$@"; do [ "${#v}" -le 30000 ] || { tmp=$(mktemp -d) || return; break; }; done
+  [ -n "$tmp" ] || { command jq "$@"; return; }
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arg | --argjson)
+        if [ "${#3}" -le 30000 ]; then
+          out+=("$1" "$2" "$3")
+        else
+          printf '%s' "$3" >"$tmp/$2"
+          if [ "$1" = --arg ]; then out+=(--rawfile "$2" "$tmp/$2")
+          else out+=(--slurpfile "$2" "$tmp/$2"); lead="$lead\$$2[0] as \$$2 | "; fi
+        fi
+        shift 3 ;;
+      --slurpfile | --rawfile) out+=("$1" "$2" "$3"); shift 3 ;;
+      -*) out+=("$1"); shift ;;
+      *) if [ -z "$filter" ]; then filter=${#out[@]}; fi; out+=("$1"); shift ;;
+    esac
+  done
+  out[filter]="$lead${out[filter]}"
+  command jq "${out[@]}" || rc=$?
+  rm -r "$tmp"
+  return "$rc"
+}
+
 sha256() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
   else sha256sum "$1" | cut -d' ' -f1; fi
@@ -165,7 +194,7 @@ cmd_init() {
   ms=$(now_ms); id="skill-$ms"; local k=1
   while ! mkdir "$root/$id" 2>/dev/null; do k=$((k + 1)); id="skill-$ms-$k"; done
   sdir="$root/$id"
-  trap 'rm -r "$sdir"' EXIT
+  trap "rm -r $(printf %q "$sdir")" EXIT
   mkdir -p "$sdir/target/files" "$sdir/briefs"
 
   local files='[]' omitted='[]' total=0 label base_sha='' head_sha='' mb='' uncommitted=false
@@ -276,11 +305,11 @@ cmd_init() {
   [ "$total" -le "$MAX_TOTAL" ] || die "$total bytes exceed 24 MiB: narrow the paths with --path"
   [ "$diffb" -le "$MAX_DIFF" ] || die "the diff ($diffb bytes) exceeds 4 MiB: narrow the paths with --path"
 
-  jq -n --arg label "$label" --arg repo "$top" --arg base "$base" --arg base_sha "$base_sha" \
+  jq -n --arg name "$label" --arg repo "$top" --arg base "$base" --arg base_sha "$base_sha" \
     --arg head "$head" --arg head_sha "$head_sha" --arg mb "$mb" --argjson files "$files" \
     --argjson omitted "$omitted" --argjson diffb "$diffb" --arg dd "sha256:$(sha256 "$sdir/target/diff.patch")" \
     --argjson unc "$uncommitted" --argjson at "$(now_ms)" --arg doc "$(basename "${document:-}")" \
-    '{label:$label, repo:$repo, files:$files, omitted:$omitted, diff_bytes:$diffb, diff_digest:$dd, captured_at:$at}
+    '{label:$name, repo:$repo, files:$files, omitted:$omitted, diff_bytes:$diffb, diff_digest:$dd, captured_at:$at}
      + (if $base != "" then {base_ref:$base, base_sha:$base_sha, merge_base:$mb} else {} end)
      + (if $head_sha != "" then {head_sha:$head_sha} else {} end)
      + (if $head != "" then {head_ref:$head} else {} end)

@@ -1,0 +1,34 @@
+{"id": "s01", "prompt": "今週 Claude Code と Codex に合計いくら分のトークンを使ったか、プロジェクト別に教えて", "expect": "noa-agent-usage", "accept": ["noa-agent-usage"]}
+{"id": "s02", "prompt": "How close am I to hitting the 5-hour window on my Claude plan right now, going by what's recorded on this machine?", "expect": "noa-agent-usage", "accept": ["noa-agent-usage"]}
+{"id": "s03", "prompt": "料金ページのヒーロー部分を claude と codex と agy にそれぞれ別々に作らせて、点数を付けて一番出来のいいものをこのリポジトリに入れて", "expect": "noa-competition", "accept": ["noa-competition"]}
+{"id": "s04", "prompt": "Get three agents to each write their own version of the CSV parser, have a judge score them over two rounds, and keep the winner.", "expect": "noa-competition", "accept": ["noa-competition"]}
+{"id": "s05", "prompt": "キャッシュを Redis に寄せるか SQLite のままでいくか迷ってる。claude と codex に賛成側と反対側に分かれて何往復かやり取りしてもらって、結論を出してほしい。まだ実装はしないで", "expect": "noa-discussion", "accept": ["noa-discussion"]}
+{"id": "s06", "prompt": "モノレポに移るべきかどうか、エージェント4人くらいで意見を出し合ってもらって、論点と決定事項を議事録にまとめて", "expect": "noa-discussion", "accept": ["noa-discussion"]}
+{"id": "s07", "prompt": "寝ている間に、通知機能を仕様決めから実装、レビュー、動作確認まで何周でも回して仕上げておいて。PRは作らずローカルのブランチにまとめるだけでいい", "expect": "noa-factory", "accept": ["noa-factory"]}
+{"id": "s08", "prompt": "Take docs/import-spec.md all the way to done without me: split it up, implement each piece, get it reviewed and tested, retry failures, and leave the result on a local integration branch. Don't push.", "expect": "noa-factory", "accept": ["noa-factory"]}
+{"id": "s09", "prompt": "このリファクタリング、APIの層と画面の層と移行スクリプトの3つに分けられるから、それぞれ別のペインのエージェントに同時にやらせて結果をまとめて", "expect": "noa-orchestration", "accept": ["noa-orchestration"]}
+{"id": "s10", "prompt": "この単純な置き換え作業は安いモデルで十分だから、隣のペインで codex を立ち上げてやらせておいて", "expect": "noa-orchestration", "accept": ["noa-orchestration"]}
+{"id": "s11", "prompt": "いま4つの worktree で作業が走ってるけど、同じファイルを触ってるところはある? main に入れたときぶつかりそうなブランチも知りたい", "expect": "noa-repo-browser", "accept": ["noa-repo-browser"]}
+{"id": "s12", "prompt": "feature/login の worktree で、まだコミットされていないものも含めて何をいじったのか一覧にして", "expect": "noa-repo-browser", "accept": ["noa-repo-browser"]}
+{"id": "s13", "prompt": "このブランチの差分を、セキュリティと性能と設計の担当に分けた3人のエージェントに見てもらって、最後に1つの判定と報告書にまとめて", "expect": "noa-review", "accept": ["noa-review"]}
+{"id": "s14", "prompt": "Have a few different agents independently critique docs/migration-plan.md, let them challenge each other's findings, then give me one consolidated verdict.", "expect": "noa-review", "accept": ["noa-review"]}
+{"id": "s15", "prompt": "来月入る人がこのリポジトリをクローンしてすぐ開発を始められる状態か、READMEや依存の定義、CIなどで抜けているものを調べて", "expect": "noa-scaffold", "accept": ["noa-scaffold"]}
+{"id": "s16", "prompt": "手順書 docs/runbooks/deploy.md を試用から評価中に移したい。理由は「先月2回使って問題がなかった」で台帳に残しておいて", "expect": "noa-scaffold", "accept": ["noa-scaffold"]}
+{"id": "s17", "prompt": "今は直さなくていいけど、設定画面で長い名前がはみ出すのを忘れないように、このリポジトリのやることに書き残しておいて", "expect": "noa-tasks", "accept": ["noa-tasks"]}
+{"id": "s18", "prompt": "What's still open in this repo? Include both the local to-dos and the GitHub issues.", "expect": "noa-tasks", "accept": ["noa-tasks"]}
+{"id": "s19", "prompt": "ログイン機能が docs/spec/login.md の条件を全部満たしているか、複数のエージェントに実際に操作・実行させて、条件ごとに合否と証拠のログを残して", "expect": "noa-verify", "accept": ["noa-verify"]}
+{"id": "s20", "prompt": "この変更が受け入れ条件の5項目を本当に満たすのか、エージェントに別々の作業ツリーで動かしてもらい、食い違いがあれば裁定まで付けて報告して", "expect": "noa-verify", "accept": ["noa-verify"]}
+{"id": "s21", "prompt": "localhost:5173 の設定画面を開いて、保存ボタンを押したあとに何かエラーが出ていないか見て、その画面の画像もちょうだい", "expect": "noa-web-preview", "accept": ["noa-web-preview"]}
+{"id": "s22", "prompt": "トップページのヘッダーの余白を詰めて。変える前と後の見た目を並べて比べられるようにしておいて", "expect": "noa-web-preview", "accept": ["noa-web-preview"]}
+{"id": "s23", "prompt": "このリポジトリ用に、ベンチマーク結果のJSONを表とグラフで見せる自作パネルの定義ファイルを作って、チームで使えるようにしたい", "expect": "noa-widget-creator", "accept": ["noa-widget-creator"]}
+{"id": "s24", "prompt": "昨日作ったデプロイ状況のパネルを Noa で開いて、最新の結果に差し替えて。終わったら閉じておいて", "expect": "noa-widgets", "accept": ["noa-widgets"]}
+{"id": "s25", "prompt": "docs/objective.md の内容で、計画からドラフトPRまでの一連の流れを workflow-control で1本始めて、承認待ちになったら進めておいて", "expect": "noa-workflow", "accept": ["noa-workflow"]}
+{"id": "s26", "prompt": "The Workflow run from this morning is stuck: the verify stage failed. Check its evidence and rerun that stage.", "expect": "noa-workflow", "accept": ["noa-workflow"]}
+{"id": "s27", "prompt": "このテーブル、注文と顧客をどう正規化するのがいいと思う? 君の意見を短く聞かせて", "expect": "none", "accept": ["none"]}
+{"id": "s28", "prompt": "さっき自分で書いた関数、変数名が分かりにくくないかだけざっと見て", "expect": "none", "accept": ["none"]}
+{"id": "s29", "prompt": "cargo test を1回流して、落ちたテストの名前だけ教えて", "expect": "none", "accept": ["none"]}
+{"id": "s30", "prompt": "GitHub Actions の workflow ファイルに、main への push で動く lint のジョブを足して", "expect": "none", "accept": ["none"]}
+{"id": "s31", "prompt": "このマージコンフリクトを解消して、リベースを最後まで進めて", "expect": "none", "accept": ["none"]}
+{"id": "s32", "prompt": "Write a Playwright test suite that covers our checkout flow so it can run in CI on every pull request.", "expect": "none", "accept": ["none"]}
+{"id": "s33", "prompt": "うちのサービスで OpenAI の API を月に100万回呼んだら、いくらぐらいかかるか概算して", "expect": "none", "accept": ["none"]}
+{"id": "s34", "prompt": "Python の Factory パターンでこの Notifier クラスの生成部分を書き直して", "expect": "none", "accept": ["none"]}

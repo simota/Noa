@@ -35,11 +35,45 @@ EOF
 
 die() { printf 'noa-discussion: %s\n' "$*" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# Linux takes at most 128 KiB in one argument, which the replies of a panel
+# exceed: values that could reach it go to jq through files.
+jq() {
+  local v tmp='' lead='' filter='' rc=0
+  local -a out=()
+  for v in "$@"; do [ "${#v}" -le 30000 ] || { tmp=$(mktemp -d) || return; break; }; done
+  [ -n "$tmp" ] || { command jq "$@"; return; }
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arg | --argjson)
+        if [ "${#3}" -le 30000 ]; then
+          out+=("$1" "$2" "$3")
+        else
+          printf '%s' "$3" >"$tmp/$2"
+          if [ "$1" = --arg ]; then out+=(--rawfile "$2" "$tmp/$2")
+          else out+=(--slurpfile "$2" "$tmp/$2"); lead="$lead\$$2[0] as \$$2 | "; fi
+        fi
+        shift 3 ;;
+      --slurpfile | --rawfile) out+=("$1" "$2" "$3"); shift 3 ;;
+      -*) out+=("$1"); shift ;;
+      *) if [ -z "$filter" ]; then filter=${#out[@]}; fi; out+=("$1"); shift ;;
+    esac
+  done
+  out[filter]="$lead${out[filter]}"
+  command jq "${out[@]}" || rc=$?
+  rm -r "$tmp"
+  return "$rc"
+}
 here=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")" && pwd -P)
 
 sess() { [ -f "$1/session.json" ] || die "$1 is not a discussion session"; cat "$1/session.json"; }
 state() { cat "$1/state.json"; }
-put_state() { local t; t=$(mktemp "$1/.state.XXXXXX"); cat >"$t"; mv "$t" "$1/state.json"; }
+put_state() { # keeps the old state when the command that makes the new one failed
+  local t; t=$(mktemp "$1/.state.XXXXXX"); cat >"$t"
+  # The size too: jq 1.6 takes an empty file for a success.
+  { [ -s "$t" ] && jq -e 'type == "object"' "$t" >/dev/null 2>&1; } || { rm -f "$t"; die "the new state could not be made; $1/state.json is unchanged"; }
+  mv "$t" "$1/state.json"
+}
 
 strip_fence() {
   awk 'NR==1 && /^```/ {f=1; next} {l[NR]=$0; n=NR} END {
@@ -552,7 +586,7 @@ cmd_task() {
   [ -n "$action" ] || die "task: --action is required"
   local tasks_sh="$here/../../noa-tasks/scripts/noa-tasks.sh"
   [ -x "$tasks_sh" ] || die "task: the noa-tasks skill is not next to this one ($tasks_sh)"
-  [ -n "$title" ] || title=$(printf '%s' "$action" | head -n 1 | cut -c1-120)
+  [ -n "$title" ] || title=$(jq -rn --arg a "$action" '$a | split("\n")[0] | .[0:120]')
   local body; body=$(
     printf '## 実施するアクション\n%s\n\n' "$action"
     printf '## 議論の出典\n- ディスカッション: %s\n- トピック: %s\n- 記録: %s\n\n' \

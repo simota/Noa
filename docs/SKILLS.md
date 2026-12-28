@@ -64,6 +64,8 @@ In Claude Code, type `/<name>` to load a skill directly; every agent also
 loads one on its own when a request matches its description (Japanese phrasings
 are listed there too, e.g. 並列で or タスクに積んで).
 
+The helper scripts need bash and [jq](https://jqlang.org) 1.6 or later.
+
 | Skill | What it does | Needs |
 |---|---|---|
 | `noa-orchestration` | Delegates work to worker panes running Claude Code, Codex, agy or a plain command, each on a model tier sized to its task, optionally in its own git worktree, and checks their reports. The workers appear on the board, most urgent first | A Noa pane with the control server |

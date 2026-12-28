@@ -130,7 +130,7 @@ const DESCRIBE: &str = function!(
 
 mod outline;
 
-pub(super) use outline::{field_to_replace, outline_of, sight_of};
+pub(super) use outline::{STEPS, field_to_replace, outline_of, sight_of};
 
 const WHAT_IS_HIT: &str = function!(
     r#"
@@ -591,7 +591,7 @@ impl Look {
     async fn find(&self, target: &Target, scrolled: Option<Scrolled>) -> Result<Found> {
         let document = self.call("DOM.getDocument", json!({"depth": 0})).await?;
         match target {
-            Target::Selector(selector) => {
+            Target::Selector(selector) | Target::Spot { selector, .. } => {
                 let root = &document["root"]["nodeId"];
                 let found = self
                     .call(
@@ -712,7 +712,7 @@ impl Look {
         Ok(Screen::in_metrics(&metrics))
     }
 
-    async fn place_to_click(&self, node: i64) -> Result<Option<Point>> {
+    async fn place_to_click(&self, node: i64, spot: Option<Point>) -> Result<Option<Point>> {
         let answer = match self
             .call("DOM.getContentQuads", json!({"nodeId": node}))
             .await
@@ -722,11 +722,17 @@ impl Look {
         };
         let quads = answer["quads"].as_array().map_or(&[][..], Vec::as_slice);
         let boxes = quads.iter().filter_map(corners).map(bounds);
-        Ok(self.screen().await?.middle_of_the_largest(boxes))
+        let screen = self.screen().await?;
+        let Some((x, y)) = spot else {
+            return Ok(screen.middle_of_the_largest(boxes));
+        };
+        let whole = boxes.reduce(around);
+        let point = whole.map(|all| (all.x + all.width * x, all.y + all.height * y));
+        Ok(point.filter(|&point| screen.shows(point)))
     }
 
-    async fn aim_at(&self, node: i64, frame: &str) -> Result<Aim> {
-        let Some(point) = self.place_to_click(node).await? else {
+    async fn aim_at(&self, node: i64, spot: Option<Point>, frame: &str) -> Result<Aim> {
+        let Some(point) = self.place_to_click(node, spot).await? else {
             return Ok(Aim::NotShown);
         };
         let aimed = self.what_is_hit(node, frame, point).await;
@@ -1115,6 +1121,16 @@ fn bounds(corners: [Point; 4]) -> CssRect {
     }
 }
 
+fn around(one: CssRect, other: CssRect) -> CssRect {
+    let (x, y) = (one.x.min(other.x), one.y.min(other.y));
+    CssRect {
+        x,
+        y,
+        width: (one.x + one.width).max(other.x + other.width) - x,
+        height: (one.y + one.height).max(other.y + other.height) - y,
+    }
+}
+
 pub(super) fn node_of(target: Target) -> Inquiry<i64> {
     Inquiry::new(|look| async move { Ok(look.find(&target, None).await?.node) })
 }
@@ -1125,8 +1141,8 @@ pub(super) enum Aim {
     NotShown,
 }
 
-pub(super) fn aim_at(node: i64, frame: String) -> Inquiry<Aim> {
-    Inquiry::new(|look| async move { look.aim_at(node, &frame).await })
+pub(super) fn aim_at(node: i64, spot: Option<Point>, frame: String) -> Inquiry<Aim> {
+    Inquiry::new(move |look| async move { look.aim_at(node, spot, &frame).await })
 }
 
 pub(super) struct Looked {
@@ -1305,7 +1321,9 @@ async fn describe_element(
     let described =
         describe_what_is_there(look.clone(), target.clone(), scrolled, sessions.clone()).await;
     match (described, &target) {
-        (Err(error), Target::Selector(_)) if error.code == ErrorCode::Unavailable => {
+        (Err(error), Target::Selector(_) | Target::Spot { .. })
+            if error.code == ErrorCode::Unavailable =>
+        {
             look.find(&target, scrolled).await?;
             describe_what_is_there(look, target, scrolled, sessions).await
         }

@@ -11,6 +11,7 @@
   const close = () => {
     open?.host.remove();
     open = null;
+    if (globalThis.noaSteps) noaSteps.menu = null;
   };
 
   const highlight = (at) => {
@@ -23,8 +24,9 @@
   };
 
   const choose = (at) => {
-    const { select } = open;
+    const { select, rows } = open;
     close();
+    if (at) globalThis.noaSteps?.chose(select, at.option, rows.indexOf(at));
     if (!at || at.option.selected) return;
     at.option.selected = true;
     select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
@@ -79,6 +81,7 @@
     const left = Math.max(0, Math.min(box.left, innerWidth - list.offsetWidth));
     host.style.left = left + 'px';
     host.style.top = (isBelow ? box.bottom : Math.max(0, box.top - list.offsetHeight)) + 'px';
+    if (globalThis.noaSteps) noaSteps.menu = host;
     open = { select, host, list, rows, active: null, typed: '', typedAt: 0 };
     highlight(rows.find(({ option }) => option.selected) ?? rows[0]);
 

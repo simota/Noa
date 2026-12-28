@@ -877,6 +877,7 @@ mod tests {
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,
+                steps: Default::default(),
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
@@ -1130,6 +1131,7 @@ mod tests {
             turn: 0,
             tabs: Vec::new(),
             agent_waits: None,
+            steps: None,
         }
     }
 
@@ -1143,6 +1145,7 @@ mod tests {
             css_height: 800.0,
             path: "/shots/1.png".into(),
             scroll: None,
+            trail: None,
         }
     }
 

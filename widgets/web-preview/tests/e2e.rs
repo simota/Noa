@@ -180,6 +180,26 @@ const SCENARIOS: &[Scenario] = &[
     ),
     ("before and after stand side by side", compares),
     ("a person and an agent carry a review to and fro", reviews),
+    (
+        "an agent repeats the steps of a person and sees what changed",
+        repeats_the_steps,
+    ),
+    (
+        "every kind of step is kept and repeated",
+        repeats_every_kind,
+    ),
+    (
+        "a password is not kept and a person enters it in a replay",
+        stops_at_a_password,
+    ),
+    (
+        "a replay names what it cannot repeat or find",
+        names_what_it_cannot_repeat,
+    ),
+    (
+        "a person takes a page over from a replay",
+        takes_over_a_replay,
+    ),
     ("a large page is recorded in full", records_a_large_page),
     (
         "a box stays on a page that never stands still",
@@ -2894,6 +2914,439 @@ fn reviews(_: &World) {
     window.ask(Request::FeedbackAccept { seen }).unwrap();
     let ended = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
     assert_eq!(ended["result"]["why"], "accepted");
+}
+
+struct Person<'a> {
+    window: Window,
+    session: &'a Session,
+}
+
+impl<'a> Person<'a> {
+    fn at(session: &'a Session) -> Self {
+        let mut window = Window::open(session);
+        window.live_picture("a live picture", |_, _| true);
+        Person { window, session }
+    }
+
+    fn middle_of(&self, selector: &str) -> (f64, f64) {
+        let expression = format!(
+            "(() => {{ const e = document.querySelector({selector:?}); e.scrollIntoViewIfNeeded(); \
+             const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2] }})()"
+        );
+        let middle = self.session.evaluate(&expression);
+        (middle[0].as_f64().unwrap(), middle[1].as_f64().unwrap())
+    }
+
+    fn live(&mut self) -> u64 {
+        match self.window.ask(Request::Status) {
+            Ok(Reply::Session(view)) => view.live,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn input(&mut self, event: InputEvent) {
+        let live = self.live();
+        self.window.ask(Request::Input { live, event }).unwrap();
+    }
+
+    fn click_at(&mut self, place: (f64, f64)) {
+        let live = self.live();
+        for answer in self.window.press(live, place) {
+            answer.unwrap();
+        }
+    }
+
+    fn click(&mut self, selector: &str) {
+        self.click_at(self.middle_of(selector));
+    }
+
+    fn write(&mut self, text: &str) {
+        for letter in text.chars() {
+            self.input(InputEvent::Insert {
+                text: letter.into(),
+            });
+        }
+    }
+
+    fn key(&mut self, name: &str) {
+        self.input(web_preview::keys::parse(name).unwrap().into());
+    }
+}
+
+fn steps_of(session: &Session) -> Vec<Value> {
+    let listed = session.ask(&["steps", "list", "--limit", "200"]);
+    let steps = listed["result"]["steps"].as_array().unwrap();
+    let pages = listed["page"]["steps"].as_array().unwrap();
+    let whole = steps.iter().zip(pages).map(|(step, page)| {
+        let mut step = step.clone();
+        step["page"] = page.clone();
+        step
+    });
+    whole.collect()
+}
+
+fn kinds_of(steps: &[Value]) -> Vec<&str> {
+    steps
+        .iter()
+        .map(|step| step["kind"].as_str().unwrap())
+        .collect()
+}
+
+fn a_form_that(does: &str) -> String {
+    document(
+        "Order",
+        &format!(
+            "<form onsubmit='event.preventDefault()'>\
+             <label for=name>Your name</label><input id=name>\
+             <label>Size <select id=size style='width: 200px; height: 30px'>\
+             <option>small</option><option disabled>none</option><option>large</option></select></label>\
+             <label id=terms><input type=checkbox id=agree> I agree</label>\
+             <button id=save type=button><b>Save</b></button></form><p id=done></p>\
+             <script>save.onclick = () => {{ {does}\
+             done.textContent = [document.getElementById('name').value, size.value, agree.checked].join() }}</script>"
+        ),
+    )
+}
+
+fn repeats_the_steps(world: &World) {
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("order.html");
+    let broken = world.site.url("/broken");
+    let fails = format!("console.error('not saved'); fetch('{broken}').catch(() => {{}});");
+    fs::write(&page, a_form_that(&fails)).unwrap();
+    session.open(&file_url(&page));
+    let mut person = Person::at(session);
+    person.click("#name");
+    person.write("山田");
+    person.click("#size");
+    person.key("End");
+    person.key("Enter");
+    person.click("#terms");
+    person.click("#save");
+    let wanted = json!("山田,large,true");
+    let shown = "done.textContent";
+    until(LONG, "the order", || {
+        (session.evaluate(shown) == wanted).then_some(())
+    });
+    until(LONG, "the failure of the step", || {
+        let steps = steps_of(session);
+        let last = steps.last()?;
+        (last["errors"].as_u64() >= Some(1) && last["failed_requests"] == 1).then_some(())
+    });
+    let steps = steps_of(session);
+    assert_eq!(
+        kinds_of(&steps),
+        ["open", "click", "enter", "choose", "click", "click"],
+        "{steps:#?}"
+    );
+    assert_eq!(steps[0]["by"], "agent");
+    assert!(steps[1..].iter().all(|step| step["by"] == "person"));
+    assert_eq!(steps[2]["page"]["element"]["name"], "Your name");
+    assert_eq!(steps[3]["page"]["option"], "large");
+    assert_eq!(steps[5]["page"]["element"]["selector"], "#save");
+    assert_eq!(steps[5]["page"]["element"]["name"], "Save");
+    assert!(!json!(steps).to_string().contains("山田"));
+
+    let frame = person.window.freeze();
+    let trail = frame.trail.as_ref().expect("the steps of the picture");
+    assert_eq!((trail.span.from, trail.span.to), (1, 6));
+    let mark = MarkRequest::Region(CssRect {
+        x: 10.0,
+        y: 10.0,
+        width: 50.0,
+        height: 50.0,
+    });
+    person.window.mark(frame.id, mark);
+    let refused = session.run(&["steps", "replay"]);
+    assert_eq!(error_code(&refused), "conflict");
+    let handed = session.ask(&["feedback", "list", "--prompt"]);
+    let prompt = handed["page"]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("steps replay --tab 1 --from 1 --to 6"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("Your name") && !prompt.contains("山田"),
+        "{prompt}"
+    );
+    person.window.ask(Request::Unfreeze).unwrap();
+
+    let same = session.ask(&["steps", "replay", "--from", "1", "--to", "6"]);
+    let result = &same["result"];
+    assert_eq!(result["state"], "done");
+    assert_eq!(result["before"], result["now"], "{result:#}");
+    assert_eq!(session.evaluate(shown), wanted);
+
+    fs::write(&page, a_form_that("")).unwrap();
+    let fixed = session.ask(&["steps", "replay", "--from", "1", "--to", "6"]);
+    let result = &fixed["result"];
+    assert!(result["before"]["errors"].as_u64() >= Some(1));
+    assert_eq!(result["now"], json!({"errors": 0, "failed_requests": 0}));
+    assert_eq!(session.evaluate(shown), wanted);
+    assert_eq!(steps_of(session).len(), 6, "a replay adds no steps");
+}
+
+fn repeats_every_kind(_: &World) {
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("kinds.html");
+    let body = "<style>body { margin: 0 } #card { width: 300px; height: 80px; background: silver }\
+         #inner { margin: 20px 100px; width: 100px; height: 40px }</style>\
+         <button id=twice>twice</button><input id=seek aria-label=Seek>\
+         <textarea id=note aria-label=Note></textarea><div id=rich contenteditable>rich</div>\
+         <div id=card><button id=inner>inner</button></div>\
+         <canvas id=board width=100 height=60></canvas><input type=file id=file>\
+         <p id=heard></p><a id=next href='#next'>next</a>\
+         <script>const all = []; const say = (what) => { all.push(what); heard.textContent = all.join(' ') };\
+         twice.ondblclick = () => say('double'); inner.onclick = (e) => { e.stopPropagation(); say('inner') };\
+         card.onclick = () => say('card');\
+         board.onclick = (e) => say('board' + (e.offsetX < 50 ? 'left' : 'right'));\
+         addEventListener('keydown', (e) => { if (e.ctrlKey && e.key === 'k') { e.preventDefault(); say('palette') } });\
+         seek.onkeydown = (e) => { if (e.key === 'Enter') say('found:' + seek.value) };\
+         file.onchange = () => say('files' + file.files.length);\
+         onhashchange = () => say('hash');</script>";
+    fs::write(&page, document("Kinds", body)).unwrap();
+    session.open(&file_url(&page));
+    let mut person = Person::at(session);
+    let place = person.middle_of("#twice");
+    let live = person.window.view().live;
+    for count in [1, 2] {
+        for answer in person.window.press_counted(live, place, count) {
+            answer.unwrap();
+        }
+    }
+    person.click("#seek");
+    person.write("noa");
+    person.key("Enter");
+    person.key("Control+k");
+    person.click("#note");
+    person.write("one");
+    person.key("Enter");
+    person.write("two");
+    person.click("#rich");
+    person.key("Control+a");
+    person.write("new");
+    let (x, y) = person.middle_of("#card");
+    person.click_at((x - 140.0, y));
+    let (x, y) = person.middle_of("#board");
+    person.click_at((x + 30.0, y));
+    let picture = session.repo.join("picture.png");
+    fs::write(&picture, encode_png(&plain_picture()).unwrap()).unwrap();
+    session.ask(&["upload", picture.to_str().unwrap(), "--selector", "#file"]);
+    session.ask(&["click", "--selector", "#next"]);
+    person.key("Tab");
+    person.key("ArrowDown");
+    person.key("ArrowDown");
+    let read = "[heard.textContent, note.value, rich.innerText.trim(), seek.value]";
+    let wanted = json!([
+        "double found:noa palette card boardright files1 hash",
+        "one\ntwo",
+        "new",
+        "noa"
+    ]);
+    until(LONG, "everything that is done", || {
+        (session.evaluate(read) == wanted).then_some(())
+    });
+    let steps = steps_of(session);
+    let kinds = [
+        "open", "click", "click", "enter", "press", "press", "click", "enter", "click", "enter",
+        "click", "click", "upload", "click", "press", "press",
+    ];
+    assert_eq!(kinds_of(&steps), kinds, "{steps:#?}");
+    assert_eq!(steps[1]["count"], 2);
+    assert_eq!(steps[5]["key"], "Control+k");
+    assert_eq!(
+        (&steps[12]["by"], &steps[12]["files"]),
+        (&json!("agent"), &json!(1))
+    );
+    let last = steps.last().unwrap();
+    assert_eq!((&last["times"], &last["by"]), (&json!(2), &json!("person")));
+    assert!(steps.iter().all(|step| step["cannot_repeat"].is_null()));
+
+    let said = session.ask(&["steps", "replay"]);
+    assert_eq!(said["result"]["state"], "done", "{said:#}");
+    assert_eq!(session.evaluate(read), wanted);
+}
+
+fn plain_picture() -> Rgba {
+    Rgba {
+        width: 2,
+        height: 2,
+        pixels: vec![255; 16],
+    }
+}
+
+fn stops_at_a_password(_: &World) {
+    const PASSWORD: &str = "e2e-entered-5b0c77";
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("login.html");
+    let body = "<label>Mail<input id=mail></label><label>Password<input id=pass type=password></label>\
+         <button id=show onclick=\"pass.type = 'text'\">show</button>\
+         <button id=enter onclick=\"done.textContent = pass.value.length + ' ' + mail.value\">enter</button><p id=done></p>";
+    fs::write(&page, document("Log in", body)).unwrap();
+    session.open(&file_url(&page));
+    let mut person = Person::at(session);
+    person.click("#mail");
+    person.write("a@b");
+    person.click("#show");
+    person.click("#pass");
+    person.write(PASSWORD);
+    session.ask(&["reload"]);
+    person.window.live_picture("the page again", |_, _| true);
+    person.click("#mail");
+    person.write("a@b");
+    person.click("#pass");
+    person.write("e2e-");
+    person.click("#show");
+    person.click("#pass");
+    person.write(PASSWORD);
+    person.click("#enter");
+    let steps = steps_of(session);
+    let hidden: Vec<&Value> = steps
+        .iter()
+        .filter(|step| step["cannot_repeat"] == "secret")
+        .collect();
+    assert_eq!(hidden.len(), 3, "{steps:#?}");
+    let hidden = &hidden[1..];
+
+    let stopped = session.run(&["steps", "replay"]);
+    assert_eq!((stopped.code, error_code(&stopped)), (6, "condition_unmet"));
+    let result = &stopped.json["result"];
+    assert_eq!(result["stopped_at"], hidden[0]["seq"]);
+    assert_eq!(session.evaluate("mail.value"), "a@b");
+    let go_on = result["go_on_from"].to_string();
+    let stopped = session.run(&["steps", "replay", "--from", &go_on]);
+    assert_eq!(stopped.json["result"]["stopped_at"], hidden[1]["seq"]);
+    let go_on = stopped.json["result"]["go_on_from"].to_string();
+    person.write(PASSWORD);
+    session.ask(&["steps", "replay", "--from", &go_on]);
+    let done = format!("{} a@b", PASSWORD.len());
+    assert_eq!(session.evaluate("done.textContent"), done);
+    session.ask(&["steps", "list"]);
+    assert!(!lock(&SAID).contains(PASSWORD));
+}
+
+fn names_what_it_cannot_repeat(world: &World) {
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("hard.html");
+    let write = |of_button: &str| {
+        let body = format!(
+            "<style>iframe {{ width: 200px; height: 60px }} #drag {{ width: 100px; height: 40px;\
+             background: silver; user-select: none }}</style>\
+             <button id={of_button}>first</button><input type=range id=range>\
+             <div id=host></div><div id=drag></div>\
+             <iframe srcdoc='<body style=\"margin:0\"><button style=\"width:200px;height:60px\">framed</button>'></iframe>\
+             <script>host.attachShadow({{mode: 'open'}}).innerHTML = '<button style=\"width: 200px\">inside</button>'</script>"
+        );
+        fs::write(&page, document("Hard", &body)).unwrap();
+    };
+    write("first");
+    session.open(&file_url(&page));
+    let mut person = Person::at(session);
+    person.click("#first");
+    let (x, y) = person.middle_of("#range");
+    person.click_at((x + 30.0, y));
+    person.click("#host");
+    person.click("iframe");
+    let (x, y) = person.middle_of("#drag");
+    let live = person.window.view().live;
+    let mods = Mods::default();
+    let button = Button::Left;
+    for event in [
+        InputEvent::Press {
+            x,
+            y,
+            button,
+            count: 1,
+            held: vec![],
+            mods,
+        },
+        InputEvent::Move {
+            x: x + 30.0,
+            y,
+            held: vec![button],
+            mods,
+        },
+        InputEvent::Release {
+            x: x + 30.0,
+            y,
+            button,
+            count: 1,
+            held: vec![],
+            mods,
+        },
+    ] {
+        person.window.ask(Request::Input { live, event }).unwrap();
+    }
+    session.ask(&["click", "--at", "2,2"]);
+    let steps = steps_of(session);
+    let obstacles: Vec<&Value> = steps.iter().map(|step| &step["cannot_repeat"]).collect();
+    let wanted = json!([null, null, "value", "shadow_root", "frame", "gesture", null]);
+    assert_eq!(json!(obstacles), wanted, "{steps:#?}");
+
+    let stopped = session.run(&["steps", "replay"]);
+    assert_eq!(stopped.json["result"]["stopped_at"], 3);
+    write("renamed");
+    let begun = Instant::now();
+    let stopped = session.run(&["steps", "replay"]);
+    assert_eq!(stopped.code, 6);
+    assert_eq!(stopped.json["result"]["stopped_at"], 2);
+    assert_eq!(stopped.json["result"]["reason"]["code"], "not_found");
+    assert!(
+        begun.elapsed() >= Duration::from_secs(5),
+        "it waits for what may appear"
+    );
+    let missing = session.run(&["steps", "replay", "--from", "99"]);
+    assert_eq!((missing.code, error_code(&missing)), (1, "not_found"));
+
+    session.open(&world.site.url("/blank"));
+    let none = session.run(&["steps", "replay", "--from", "8"]);
+    assert_eq!(none.code, 0, "a page that is only opened");
+}
+
+fn takes_over_a_replay(_: &World) {
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("slow.html");
+    let body = "<button id=go onclick='setTimeout(() => { late.hidden = false }, 1500)'>go</button>\
+         <button id=late hidden onclick='count.textContent += 1'>late</button><p id=count></p>";
+    fs::write(&page, document("Slow", body)).unwrap();
+    session.open(&file_url(&page));
+    let mut person = Person::at(session);
+    person.click("#go");
+    until(LONG, "the late button", || {
+        (session.evaluate("late.hidden") == false).then_some(())
+    });
+    session.ask(&["click", "--selector", "#late"]);
+    let steps = steps_of(session);
+    assert_eq!(steps[1]["by"], "person");
+    assert_eq!(steps[2]["by"], "agent");
+    session.ask(&["steps", "replay"]);
+    assert_eq!(
+        session.evaluate("count.textContent"),
+        "1",
+        "it waited for the button"
+    );
+
+    thread::scope(|scope| {
+        let replay = scope.spawn(|| session.run(&["steps", "replay"]));
+        person.window.until("a replay", |window| {
+            let running = window.view().steps?.replaying?;
+            (running.done == 2).then_some(())
+        });
+        let refused = session.run(&["click", "--selector", "#go"]);
+        assert_eq!(error_code(&refused), "conflict");
+        person.click_at((300.0, 300.0));
+        let stopped = replay.join().unwrap();
+        assert_eq!(stopped.code, 6);
+        assert_eq!(stopped.json["result"]["reason"]["code"], "conflict");
+    });
+    assert_eq!(session.evaluate("count.textContent"), "");
+    let from_the_start = ["steps", "replay", "--from", "1", "--to", "3"];
+    let late = session.run(&[&from_the_start[..], &["--timeout-secs", "1"]].concat());
+    assert_eq!(
+        (late.code, &late.json["result"]["state"]),
+        (6, &json!("stopped"))
+    );
+    session.ask(&["click", "--selector", "#go"]);
 }
 
 fn refuses_files(world: &World) {

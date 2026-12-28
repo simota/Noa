@@ -24,10 +24,11 @@ use crate::model::{
     Outline, Phase, Recording, SessionView, Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
-use crate::review::{Progress, Review};
+use crate::review::{Progress, Review, Speaker};
 use crate::service::Claim;
 use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
+use crate::steps_cli::{self, Listing};
 use crate::watch::{End, Until, Waited, Wanted, add_what_happened, dropped_before};
 use crate::wire::{Button, HistoryStep, KeyPress, Reply, Request, Shot, UploadTo};
 use crate::{frame, jpeg, keys, movie, paths, recordings};
@@ -57,6 +58,9 @@ Usage:
   web-preview-control wait (--selector S [--state present|visible|gone] | --url-path PATH)
                            [--timeout-secs N] [--report]
   web-preview-control evaluate EXPRESSION
+  web-preview-control steps list [--by person|agent] [--after SEQ] [--limit N]
+  web-preview-control steps replay [--from SEQ] [--to SEQ] [--timeout-secs N]
+  web-preview-control steps stop
   web-preview-control feedback list [--prompt]
   web-preview-control feedback wait [--timeout-secs N]
   web-preview-control feedback start ID
@@ -143,6 +147,21 @@ opened; status shows an open one as \"file_chooser\". close
 ends the session and waits until the browser is gone. serve is the session
 itself in the foreground; Ctrl-C ends it.
 
+steps list prints what the person did in the window and what you did, in one list
+for each tab: \"by\" is \"person\" or \"agent\", and \"errors\" and
+\"failed_requests\" count what followed a step until the next one. It prints the
+newest 50 of up to 200 steps unless --limit says otherwise, never what was
+entered, and nothing that a script did. steps replay does them again in the
+tab: without --from and --to the \"run\", which is what followed the last time
+the page was opened or reloaded. It uses the viewport of each step, waits for
+an element that is not there yet, and sets \"before\", what followed when the
+steps were recorded, beside \"now\". It adds no steps, and resets neither storage nor
+the server: what a step sends is sent again. It stops where a step fails or
+cannot be repeated (\"cannot_repeat\", as for a password), when the person takes
+over, on steps stop and after 110 seconds unless --timeout-secs says otherwise.
+\"stopped_at\" is the step it stopped at, and \"go_on_from\" the one for --from
+to go on with, once that is done by hand. Meanwhile other commands that act on the tab are refused.
+
 feedback list prints what a person annotated in the window; --prompt adds the
 prompt made from what is left for you to do. Each annotation has a \"state\":
 \"written\" (the person has not handed it over, or has rewritten it), \"handed\",
@@ -188,11 +207,14 @@ Exit codes:
   3  the outcome is unknown: look at status before repeating it
   4  no usable browser
   5  the page failed: a load error, a crash or a thrown exception
-  6  the input was given, and what UNTIL names did not come: do not repeat it
+  6  the input was given, and what UNTIL names did not come: do not repeat it;
+     or steps replay stopped before its last step
 ";
 
 const DEFAULT_FEEDBACK_LIMIT: Duration = Duration::from_secs(110);
 const FEEDBACK_POLL: Duration = Duration::from_millis(500);
+const DEFAULT_REPLAY_LIMIT: Duration = Duration::from_secs(110);
+const DEFAULT_LISTED_STEPS: usize = 50;
 const DEFAULT_WAIT_LIMIT: Duration = Duration::from_secs(10);
 const DEFAULT_OUTLINE: usize = 80;
 const DEFAULT_LOAD_LIMIT: Duration = Duration::from_secs(30);
@@ -290,6 +312,13 @@ enum Command {
         is_reported: bool,
     },
     Evaluate(Text),
+    StepsList(Listing),
+    StepsReplay {
+        from: Option<u64>,
+        to: Option<u64>,
+        limit: Duration,
+    },
+    StepsStop,
     FeedbackList {
         prompt: bool,
     },
@@ -443,6 +472,18 @@ const COMMANDS: &[Accepted] = &[
         &["--report"],
     ),
     accepts("evaluate", &[], &[]),
+    accepts(
+        "steps",
+        &[
+            "--by",
+            "--after",
+            "--limit",
+            "--from",
+            "--to",
+            "--timeout-secs",
+        ],
+        &[],
+    ),
     accepts(
         "feedback",
         &["--timeout-secs"],
@@ -695,6 +736,40 @@ impl Given {
         })
     }
 
+    fn steps_command(&mut self) -> Parsed<Command> {
+        let verb = self.plain_operand("list、replay、stop のどれか")?;
+        let belongs_to = |option: &str| match option {
+            "--by" | "--after" | "--limit" => "list",
+            _ => "replay",
+        };
+        let mut given = self
+            .values
+            .keys()
+            .filter(|name| ![REPO, TAB].contains(name));
+        if let Some(option) = given.find(|given| belongs_to(given) != verb) {
+            return Err(format!(
+                "{option} は steps {} で指定してください",
+                belongs_to(option)
+            ));
+        }
+        Ok(match verb.as_str() {
+            "list" => Command::StepsList(Listing {
+                by: self.choice::<Speaker>("--by", "person、agent")?,
+                after: self.number("--after", true)?,
+                limit: self
+                    .number("--limit", false)?
+                    .unwrap_or(DEFAULT_LISTED_STEPS),
+            }),
+            "replay" => Command::StepsReplay {
+                from: self.number("--from", false)?,
+                to: self.number("--to", false)?,
+                limit: self.time_limit_or(DEFAULT_REPLAY_LIMIT)?,
+            },
+            "stop" => Command::StepsStop,
+            other => return Err(format!("steps {other} はありません")),
+        })
+    }
+
     fn feedback_command(&mut self) -> Parsed<Command> {
         let verb = self.plain_operand("list、wait、start、ask、done のどれか")?;
         let belongs_to = |option: &str| match option {
@@ -911,6 +986,7 @@ impl Given {
                 self.act(Act::Upload { files, to })?
             }
             "evaluate" => Command::Evaluate(self.operand("EXPRESSION")?),
+            "steps" => self.steps_command()?,
             "feedback" => self.feedback_command()?,
             "tab" => self.tab_command()?,
             "close" => Command::Close,
@@ -969,9 +1045,9 @@ pub(crate) struct Output {
     pub page: Value,
 }
 
-struct Failure {
-    error: Error,
-    output: Output,
+pub(crate) struct Failure {
+    pub error: Error,
+    pub output: Output,
 }
 
 impl From<Error> for Failure {
@@ -1199,6 +1275,9 @@ fn feedback_output(feedback: &Feedback) -> Output {
             "css_width": frame.css_width,
             "css_height": frame.css_height,
             "path": frame.path,
+            "steps": frame.trail.as_ref().map(|trail| json!({
+                "tab": trail.tab, "from": trail.span.from, "to": trail.span.to,
+            })),
         })
     };
     let annotations = feedback.annotations.iter().map(|annotation| {
@@ -1320,7 +1399,7 @@ fn done(place: &Place, request: &Request) -> Result<Output> {
     }
 }
 
-fn the_tab_now(place: &Place) -> Result<(Place, Moment)> {
+pub(crate) fn the_tab_now(place: &Place) -> Result<(Place, Moment)> {
     let view = session_before(place, Instant::now() + REQUEST_LIMIT)?;
     let now = view.now.ok_or_else(an_older_service)?;
     let tab = Place {
@@ -2092,7 +2171,7 @@ fn feedback_with_prompt(place: &Place) -> Result<Output> {
     ))
 }
 
-fn unless_too_old(error: Error) -> Error {
+pub(crate) fn unless_too_old(error: Error) -> Error {
     if error.code == ErrorCode::InvalidRequest && error.message.contains("unknown variant") {
         an_older_service()
     } else {
@@ -2305,6 +2384,11 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
         Command::Wait { until, is_reported } => {
             return Ok(print(wait(place, &until, is_reported)?.json())?);
         }
+        Command::StepsReplay { from, to, limit } => {
+            return Ok(print(steps_cli::replay(place, from, to, limit)?.json())?);
+        }
+        Command::StepsList(listing) => steps_cli::list(place, &listing),
+        Command::StepsStop => steps_cli::stop(place),
         Command::Open {
             url,
             viewport,
@@ -3008,6 +3092,7 @@ mod tests {
             css_height: 800.0,
             path: "/shots/5.png".into(),
             scroll: None,
+            trail: None,
         }
     }
 

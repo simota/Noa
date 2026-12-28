@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview keeps what a person and an agent do in a page as numbered steps. The
+  new 操作 panel lists who did what and which errors and failed requests followed,
+  and repeats the steps. `web-preview-control steps list`, `replay` and `stop` do
+  the same for an agent, and an annotation handed over carries the steps to its
+  picture. The text of password, card and one-time-code fields is not kept.
+
 ## [0.9.51] - 2026-12-28
 
 A person and an agent can review a web page together through annotations, and

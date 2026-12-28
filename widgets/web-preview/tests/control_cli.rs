@@ -23,10 +23,11 @@ use web_preview::paths;
 use web_preview::review::{After, Progress, Said, Speaker};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
+use web_preview::steps::{Deed, Replay, ReplayState, Replayed, Span, Step, StepOutcome, Steps};
 use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 22] = [
+const COMMANDS: [&str; 23] = [
     "open",
     "reload",
     "viewport",
@@ -46,6 +47,7 @@ const COMMANDS: [&str; 22] = [
     "wait",
     "evaluate",
     "feedback",
+    "steps",
     "tab",
     "close",
     "serve",
@@ -88,6 +90,7 @@ fn view(load: Load) -> SessionView {
         turn: 0,
         tabs: Vec::new(),
         agent_waits: None,
+        steps: None,
     }
 }
 
@@ -119,6 +122,7 @@ fn feedback() -> Feedback {
             css_height: 800.0,
             path: "/shots/5.png".into(),
             scroll: None,
+            trail: None,
         }],
         annotations: vec![Annotation {
             id: 7,
@@ -365,6 +369,9 @@ fn invalid_arguments_are_told_in_the_output_and_on_stderr_with_exit_two() {
         &["type"],
         &["evaluate"],
         &["feedback", "add"],
+        &["steps"],
+        &["steps", "replay", "--from", "x"],
+        &["steps", "list", "--by", "robot"],
         &["close", "now"],
         &["serve", "--browser"],
     ] {
@@ -395,6 +402,8 @@ fn without_a_session_status_says_so_and_the_other_commands_are_refused() {
         &["type", "a"],
         &["evaluate", "1"],
         &["feedback", "list"],
+        &["steps", "list"],
+        &["steps", "replay"],
         &["close"],
     ] {
         let error = failed(line, place.run(line), 1);
@@ -1998,4 +2007,74 @@ mod drawing {
         let error = failed(line, preview.place.run(line), 1);
         assert_eq!(error["code"], "timeout");
     }
+}
+
+fn replayed(state: ReplayState) -> Steps {
+    let step = Step {
+        seq: 1,
+        by: Speaker::Person,
+        deed: Deed::Open,
+        element: None,
+        url: "http://localhost:3000/".into(),
+        viewport: Viewport::DESKTOP,
+        outcome: StepOutcome {
+            errors: 2,
+            ..StepOutcome::default()
+        },
+        obstacle: None,
+    };
+    let done = Replayed {
+        seq: 1,
+        before: step.outcome.clone(),
+        now: StepOutcome::default(),
+    };
+    let span = Span { from: 1, to: 1 };
+    Steps {
+        steps: vec![step],
+        run: Some(span),
+        replay: Some(Replay {
+            number: 4,
+            by: Speaker::Agent,
+            span,
+            state,
+            steps: vec![done],
+        }),
+    }
+}
+
+fn replaying(last: Option<ReplayState>) -> Preview {
+    let steps = |state| Reply::Steps(Box::new(replayed(state)));
+    Place::new().preview(move |request| {
+        Some(Ok(match request {
+            Request::Status => Reply::Session(Box::new(view(Load::Loaded))),
+            Request::Steps => steps(last.clone().unwrap_or(ReplayState::Running)),
+            Request::StepsStop => steps(ReplayState::Stopped {
+                at: 1,
+                go_on_from: Some(1),
+                reason: Error::new(ErrorCode::Conflict, "止めました"),
+            }),
+            _ => steps(ReplayState::Running),
+        }))
+    })
+}
+
+#[test]
+fn a_replay_waits_for_its_end_and_compares_the_failures() {
+    let preview = replaying(Some(ReplayState::Done));
+    let (result, _) = preview.succeeds(&["steps", "replay"]);
+    assert_eq!(result["state"], "done");
+    assert_eq!(result["before"], json!({"errors": 2, "failed_requests": 0}));
+    assert_eq!(result["now"], json!({"errors": 0, "failed_requests": 0}));
+}
+
+#[test]
+fn a_replay_that_takes_too_long_is_stopped_and_exits_with_six() {
+    let preview = replaying(None);
+    let line = ["steps", "replay", "--timeout-secs", "1"];
+    let output = preview.place.run(&line);
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    let printed = printed(&line, &output);
+    assert_eq!(printed["error"]["code"], "condition_unmet");
+    assert_eq!(printed["result"]["go_on_from"], 1);
+    assert_eq!(preview.last_request(), Request::StepsStop);
 }

@@ -77,6 +77,8 @@ fn acts_on_the_page(request: &Request) -> bool {
                     ..
                 }
                 | Request::FeedbackAdd { .. }
+                | Request::StepsStop
+                | Request::StepsClear
         )
 }
 

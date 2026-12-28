@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::review::Review;
+use crate::steps::{StepsGlance, Trail};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Viewport {
@@ -246,6 +247,7 @@ impl NetworkFilter {
 pub enum Target {
     Selector(String),
     Point { x: f64, y: f64 },
+    Spot { selector: String, x: f64, y: f64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +405,8 @@ pub struct FrozenFrame {
     pub path: PathBuf,
     #[serde(default)]
     pub scroll: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<Trail>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -488,6 +492,8 @@ pub struct SessionView {
     pub load_since: Option<Moment>,
     #[serde(default)]
     pub agent_waits: Option<bool>,
+    #[serde(default)]
+    pub steps: Option<StepsGlance>,
 }
 
 impl SessionView {

@@ -1005,6 +1005,7 @@ mod tests {
             turn: 0,
             tabs: Vec::new(),
             agent_waits: None,
+            steps: None,
         }
     }
 
@@ -1046,6 +1047,7 @@ mod tests {
             css_height: 800.0,
             path: PathBuf::new(),
             scroll: None,
+            trail: None,
         };
         Feedback {
             revision: 1,
@@ -1103,6 +1105,7 @@ mod tests {
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,
+                steps: Default::default(),
                 feedback: feedback(),
                 prompt: draft("本文"),
                 selected: None,

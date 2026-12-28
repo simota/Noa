@@ -7,6 +7,7 @@ use web_preview::model::{
     Annotation, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame, NetworkEntry,
     PromptDraft, SessionView, Target,
 };
+use web_preview::steps::Steps;
 use web_preview::wire::{InputEvent, Request};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub(crate) struct UiState {
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetworkEntry>,
     pub element: Option<ElementInfo>,
+    pub steps: Steps,
     pub feedback: Feedback,
     pub prompt: Option<Result<PromptDraft>>,
     pub selected: Option<u64>,

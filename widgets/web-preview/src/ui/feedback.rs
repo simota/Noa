@@ -1114,6 +1114,7 @@ mod tests {
                 lost: None,
                 mode: Mode::Annotate,
                 demo: false,
+                can_show_pages: true,
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,
@@ -1955,7 +1956,7 @@ mod tests {
         for reconnected_at_once in [false, true] {
             let host = Rc::new(Host::default());
             let link = Box::new(HostedBy(host.clone()));
-            let mut window = WebPreview::live(Path::new("/repo"), link, Arc::new(|| {}));
+            let mut window = WebPreview::live(Path::new("/repo"), link, true, Arc::new(|| {}));
             let mut text = TextStore::new(Default::default());
             let wake = |window: &mut WebPreview, text: &mut TextStore, events: Vec<LinkEvent>| {
                 host.events.borrow_mut().extend(events);

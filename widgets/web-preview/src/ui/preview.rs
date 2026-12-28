@@ -1370,7 +1370,7 @@ impl Card {
                 "上のアドレス欄に入力して Return を押すと、ここに表示します。",
                 [None, None],
             )),
-            (Phase::Ready, _) if !cfg!(target_os = "macos") && !state.demo => {
+            (Phase::Ready, _) if !state.can_show_pages => {
                 Some(Card::waiting("ページの表示は macOS だけで利用できます"))
             }
             (Phase::Ready, Load::Loading | Load::Loaded) => {
@@ -2649,6 +2649,7 @@ mod tests {
                 lost: None,
                 mode: Mode::Browse,
                 demo,
+                can_show_pages: true,
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,
@@ -5995,7 +5996,7 @@ mod tests {
         let peer = Rc::new(Peer::default());
         let link = Box::new(PeerLink(peer.clone()));
         let mut text = TextStore::new(Default::default());
-        let mut screen = WebPreview::live(Path::new("/repo"), link, Arc::new(|| {}));
+        let mut screen = WebPreview::live(Path::new("/repo"), link, true, Arc::new(|| {}));
         let mut receive = |screen: &mut WebPreview, events: Vec<LinkEvent>| {
             peer.events.borrow_mut().extend(events);
             screen.woken(&mut text);
@@ -6061,7 +6062,7 @@ mod tests {
         let is_called = Arc::new(AtomicBool::new(false));
         let call = is_called.clone();
         let wake = Arc::new(move || call.store(true, Ordering::Relaxed));
-        let mut screen = WebPreview::live(Path::new("/repo"), link, wake);
+        let mut screen = WebPreview::live(Path::new("/repo"), link, true, wake);
         let session = SessionView {
             frozen: Some(frozen(1)),
             ..view()
@@ -6587,6 +6588,22 @@ mod tests {
             assert_eq!(bench.label(widgets.title), "異常終了しました");
             assert_eq!(bench.label(widgets.cause), reason);
         }
+    }
+
+    #[test]
+    fn a_window_that_cannot_show_pages_says_so_and_sends_no_input() {
+        let mut bench = Bench::browsing();
+        assert!(bench.preview.surface.placed().is_some());
+        bench.state.can_show_pages = false;
+        bench.settle();
+        let title = bench.label(bench.preview.card_widgets.title);
+        assert!(title.contains("macOS だけ"), "{title}");
+        assert_eq!(bench.preview.surface.placed(), None);
+        assert!(bench.preview.display.pointer.borrow().map.is_none());
+        bench.view().load = refused();
+        bench.settle();
+        let title = bench.label(bench.preview.card_widgets.title);
+        assert_eq!(title, "ページを表示できません");
     }
 
     fn open_again() -> Action {
@@ -7137,7 +7154,7 @@ mod tests {
                 let call = is_called.clone();
                 let wake = Arc::new(move || call.store(true, Ordering::Relaxed));
                 let mut window = Self {
-                    screen: WebPreview::live(Path::new("/repo"), link, wake),
+                    screen: WebPreview::live(Path::new("/repo"), link, true, wake),
                     peer,
                     text,
                     is_called,

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.53] - 2026-12-28
+
+An agent can annotate a page in Web Preview and the person decides what becomes
+work, and what answers an agent stays in sight in every window size.
+
 ### Added
 
 - Web Preview: an agent can annotate the page too (`web-preview-control feedback add`).
@@ -24,6 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   narrow window counts what waits on its switch between ページ and パネル. The page sizes
   moved to the header, 注釈 reads 注釈を終える while it is on, the page says at which size it
   is drawn, and a filter that nothing passes can be undone where the list was.
+
+### Fixed
+
+- Web Preview: a proposal or a report with a picture of an agent no longer changes or
+  scrolls the page under a running replay, and a person who tries or chooses a
+  proposal ends the replay, as every other act of theirs does.
+- Web Preview: a screenshot that is asked for while the page moves to another address
+  waits for the new page. It failed at times with "Not attached to an active page".
+- Web Preview: `feedback done --no-picture` reaches its annotation when the tab it was
+  asked through is gone.
 
 ## [0.9.52] - 2026-12-28
 
@@ -44,13 +59,6 @@ try an agent's proposals on the live page before deciding.
 
 ### Fixed
 
-- Web Preview: a proposal or a report with a picture of an agent no longer changes or
-  scrolls the page under a running replay, and a person who tries or chooses a
-  proposal ends the replay, as every other act of theirs does.
-- Web Preview: a screenshot that is asked for while the page moves to another address
-  waits for the new page. It failed at times with "Not attached to an active page".
-- Web Preview: `feedback done --no-picture` reaches its annotation when the tab it was
-  asked through is gone.
 - Web Preview: 今のページ, 修正前 and 修正後 can be switched with the arrow keys while the
   window keeps updating.
 - Web Preview: Tab on the last element of a page moves the focus the same way each

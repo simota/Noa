@@ -2401,7 +2401,7 @@ pub(super) mod dice {
 mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
     use noa_gpui_core::widgets::{
@@ -12389,7 +12389,47 @@ mod tests {
                 assert!(window.screen.prepare(window.size, &mut window.text));
             }
 
-            const WRAPPING: Size = Size::new(965.0, 860.0);
+            /// A window whose toolbar has the button 適用 on a line of its own once the
+            /// page has loaded, and not while it loads. Which widths do that depends
+            /// on the system's fonts, so it is measured: the middle of them.
+            fn wrapping() -> Size {
+                static MEASURED: OnceLock<f32> = OnceLock::new();
+                let size = |width| Size::new(width, 860.0);
+                let measure = || {
+                    let mut text = Some(TextStore::new(Default::default()));
+                    let mut line_of_apply = |width: u16, load| {
+                        let session = SessionView {
+                            load,
+                            ..of_a_custom_size()
+                        };
+                        let text_of_last = text.take().unwrap();
+                        let window =
+                            Window::connected_with(text_of_last, size(width.into()), session);
+                        let y = centre(&window, apply_button(&window)).y;
+                        text = Some(window.text);
+                        y
+                    };
+                    let mut narrowest_on_one_line = |load: Load| {
+                        let (mut wraps, mut fits) = (500, 1600);
+                        let first_line = line_of_apply(fits, load.clone());
+                        assert!(line_of_apply(wraps, load.clone()) > first_line);
+                        while fits - wraps > 1 {
+                            let width = (wraps + fits) / 2;
+                            if line_of_apply(width, load.clone()) > first_line {
+                                wraps = width;
+                            } else {
+                                fits = width;
+                            }
+                        }
+                        fits
+                    };
+                    let while_it_loads = narrowest_on_one_line(Load::Loading);
+                    let once_loaded = narrowest_on_one_line(Load::Loaded);
+                    assert!(while_it_loads < once_loaded);
+                    f32::from((while_it_loads + once_loaded) / 2)
+                };
+                size(*MEASURED.get_or_init(measure))
+            }
 
             fn about_to_wrap(text: TextStore, is_loading: bool, viewport: Viewport) -> Window {
                 let session = SessionView {
@@ -12401,7 +12441,7 @@ mod tests {
                     viewport,
                     ..of_a_custom_size()
                 };
-                let mut window = Window::connected_with(text, WRAPPING, session);
+                let mut window = Window::connected_with(text, wrapping(), session);
                 let meta = FrameMeta {
                     css_width: 600.0,
                     css_height: 800.0,
@@ -13650,7 +13690,7 @@ mod tests {
                         let session = of_a_custom_size();
                         let viewport = session.viewport;
                         let wraps = seed % 2 == 1;
-                        let size = if wraps { WRAPPING } else { ONE_PANE };
+                        let size = if wraps { wrapping() } else { ONE_PANE };
                         let mut play = Self {
                             window: Window::connected_with(text, size, session),
                             host: Host {

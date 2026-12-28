@@ -674,7 +674,7 @@ part of the CPU time. A child writes a file, then waits for the reply to a DSR.
 | --- | ---: | ---: |
 | 4 windows, build log each, slowest window (3 x 2 floods) | 2275 ms [2012-2496] | 1975 ms [1741-2121] |
 | — CPU, sum of peak RSS | 9.6 s, 965 MB | 8.0 s, 820 MB |
-| 4 windows, source each, slowest window | 2246 ms [1949-2586] | 1693 ms [1566-1966] |
+| 4 windows, source each, slowest window | 2246 ms [1949-2586] | 1715 ms [1566-1966] |
 | — CPU, sum of peak RSS | 11.6 s, 1287 MB | 7.8 s, 844 MB |
 | 1 window, repaint at 60 fps, reply p50 / p95 (3 x 480) | 795 / 2037 µs | 782 / 1522 µs |
 | **1 window, build log (40 floods)** | **64 MB/s [52-84]** | **57 MB/s [46-68]** |

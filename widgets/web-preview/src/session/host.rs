@@ -3173,6 +3173,94 @@ mod tests {
         Request::FeedbackReport { id, text, picture }
     }
 
+    fn goes_through_the_steps(stage: &Stage) {
+        stage.browser.cdp.hold("Page.navigate");
+        let (from, to) = (Some(1), None);
+        stage.ask(Request::StepsReplay { from, to }).unwrap();
+        assert!(stage.view().steps.unwrap().replaying.is_some());
+    }
+
+    fn is_going_through_the_steps(stage: &Stage) -> bool {
+        stage.view().steps.unwrap().replaying.is_some()
+    }
+
+    fn a_proposal() -> Proposal {
+        Proposal {
+            name: "広め".into(),
+            css: "button { padding: 16px }".into(),
+            adjust: Vec::new(),
+        }
+    }
+
+    fn trial_of(id: u64) -> Option<Trial> {
+        Some(Trial {
+            annotation: id,
+            option: 0,
+            values: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_replay_is_not_disturbed_by_what_an_agent_does_to_the_page() {
+        let (stage, _, id) = marked();
+        stage
+            .ask(Request::FeedbackHand { seen: seen(&stage) })
+            .unwrap();
+        stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        goes_through_the_steps(&stage);
+        let offer = Request::FeedbackOffer {
+            id,
+            text: "どちらにしますか".into(),
+            proposals: vec![a_proposal()],
+        };
+        let click = Request::Click {
+            target: Target::Selector("#save".into()),
+            button: crate::wire::Button::Left,
+            count: 1,
+            accept_dialog: None,
+        };
+        for request in [click, offer, report(id, true)] {
+            let calls = stage.calls_during(|| {
+                let refused = stage.ask_from_shell(request.clone());
+                assert_eq!(refused, Err(is_replaying()), "{request:?}");
+            });
+            assert_eq!(calls, [], "{request:?}");
+            assert!(is_going_through_the_steps(&stage), "{request:?}");
+        }
+        assert_eq!(review_of(&stage, id).progress, Progress::Working);
+        for request in [Request::Status, report(id, false)] {
+            let answered = stage.ask_from_shell(request.clone());
+            assert!(answered.is_ok(), "{request:?}: {answered:?}");
+            assert!(is_going_through_the_steps(&stage), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_who_tries_or_chooses_a_proposal_ends_a_replay() {
+        let choose = |id, option| Request::FeedbackChoose {
+            seen: Seen { id, changed: 1 },
+            option,
+            values: Vec::new(),
+            words: String::new(),
+        };
+        let try_on = |trial| Request::FeedbackTry { trial };
+        for (request, ends) in [
+            (
+                &(|id| try_on(trial_of(id))) as &dyn Fn(u64) -> Request,
+                true,
+            ),
+            (&|id| choose(id, Some(1)), true),
+            (&|_| try_on(None), false),
+            (&|id| choose(id, None), false),
+        ] {
+            let (stage, _, id) = marked();
+            goes_through_the_steps(&stage);
+            let request = request(id);
+            drop(stage.ask(request.clone()));
+            assert_eq!(is_going_through_the_steps(&stage), !ends, "{request:?}");
+        }
+    }
+
     fn seen(stage: &Stage) -> Vec<Seen> {
         let annotations = stage.feedback().annotations;
         annotations.iter().map(Annotation::seen).collect()

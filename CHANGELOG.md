@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Web Preview: a proposal or a report with a picture of an agent no longer changes or
+  scrolls the page under a running replay, and a person who tries or chooses a
+  proposal ends the replay, as every other act of theirs does.
+- Web Preview: `feedback done --no-picture` reaches its annotation when the tab it was
+  asked through is gone.
 - Web Preview: 今のページ, 修正前 and 修正後 can be switched with the arrow keys while the
   window keeps updating.
 

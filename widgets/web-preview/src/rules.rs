@@ -135,15 +135,20 @@ impl Request {
             | Request::FeedbackClear
             | Request::FeedbackStart { .. }
             | Request::FeedbackAsk { .. }
+            | Request::FeedbackReport { picture: false, .. }
             | Request::FeedbackHand { .. }
             | Request::FeedbackReply { .. }
             | Request::FeedbackAccept { .. }
             | Request::FeedbackPutAway { .. } => (TheMarks, Settles, MayStandStill, GoesOn),
-            Request::FeedbackReport { picture: false, .. } => (ATab, Acts, MayStandStill, GoesOn),
             Request::FeedbackReport { picture: true, .. }
             | Request::FeedbackOffer { .. }
-            | Request::FeedbackTry { .. }
-            | Request::FeedbackChoose { .. } => (ATab, Acts, Runs, GoesOn),
+            | Request::FeedbackTry { trial: Some(_) }
+            | Request::FeedbackChoose {
+                option: Some(_), ..
+            } => (ATab, Acts, Runs, IsDisturbed),
+            Request::FeedbackTry { trial: None } | Request::FeedbackChoose { option: None, .. } => {
+                (ATab, Acts, Runs, GoesOn)
+            }
         };
         Rules {
             about,

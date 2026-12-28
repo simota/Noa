@@ -920,6 +920,13 @@ mod tests {
             let answered = stage.ask(request.clone().in_tab(9), Origin::Widget(1));
             assert!(answered.is_ok(), "{request:?}: {answered:?}");
         }
+        let report = Request::FeedbackReport {
+            id: 5,
+            text: "直しました".into(),
+            picture: false,
+        };
+        let answered = stage.ask(report.in_tab(9), Origin::Cli);
+        assert_eq!(answered, Err(crate::review::no_annotation(5)));
     }
 
     #[test]

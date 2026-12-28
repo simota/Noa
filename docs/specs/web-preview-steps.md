@@ -25,8 +25,10 @@ either of them can repeat.
 - It ends as `done`, or as `stopped` with the step, the reason and `go_on_from`. It
   stops when the element is gone or covered, when a click, key or choice reaches
   something else than then, and at a step that cannot be repeated.
-- Clicking or typing in the window stops a replay. Input of the command line is
-  refused as `conflict` until it ends. No replay starts while a person annotates.
+- Clicking or typing in the window stops a replay, and so does trying or choosing a
+  proposal. Input of the command line is refused as `conflict` until it ends, and so
+  are proposals and a report with a picture, which put CSS on the page or scroll it.
+  No replay starts while a person annotates.
 - `steps list` prints what the page wrote only under `page`.
 
 ## Privacy
@@ -54,6 +56,7 @@ leave the page. The list ends with the session.
 | Clicks, double clicks, text, line breaks, keys, chords, choices, uploads | e2e: every kind of step is kept and repeated |
 | A password is nowhere, and the replay goes on after the person | e2e: a password is not kept and a person enters it in a replay |
 | Unrepeatable steps and missing elements are named | e2e: a replay names what it cannot repeat or find |
-| The person has priority over a replay | e2e: a person takes a page over from a replay |
+| The person has priority over a replay | e2e: a person takes a page over from a replay; `session::host`: a person who tries or chooses a proposal ends a replay |
+| An agent disturbs no replay | `session::host`: a replay is not disturbed by what an agent does to the page |
 | The prompt quotes the steps as data and drops them first when it is too long | `feedback::prompt` |
 | The panel in each state | `ui::steps` |

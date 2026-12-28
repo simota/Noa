@@ -1448,6 +1448,7 @@ fn loads(world: &World) {
 
 fn clicks(world: &World) {
     let session = &world.shared;
+    session.open(&world.site.url("/"));
     let mut window = Window::open(session);
     for (path, button, css_width) in [("/", "#save", 390.0), ("/wide.html", "#far", 1200.0)] {
         window.frames.clear();

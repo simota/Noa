@@ -553,7 +553,7 @@ impl Screen {
     /// (see [`Self::join_props`]), far too slow to repeat, or to run for the
     /// whole table up front on the first non-ASCII byte.
     #[inline]
-    fn plain_width(c: char) -> usize {
+    pub(super) fn plain_width(c: char) -> usize {
         // Stored as `width + 1`: zero marks a slot not computed yet.
         static CACHE: [std::sync::atomic::AtomicU8; 0x20000] =
             [const { std::sync::atomic::AtomicU8::new(0) }; 0x20000];

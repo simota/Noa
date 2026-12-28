@@ -30,6 +30,7 @@ pub use glyph_protocol::GlyphRequest;
 pub use handler::{
     AsciiLine, AsciiLines, Charset, CharsetSlot, ChecksumRequest, CursorStyle, DaKind, DsrKind,
     EraseDisplay, EraseLine, Handler, ModeRequest, PlainSgrUnits, SgrAsciiLine, SgrAsciiLines,
+    TextToken, TextTokens,
 };
 pub use kitty_graphics::{
     KittyAction, KittyCompression, KittyDelete, KittyFormat, KittyGraphicsCommand, KittyMedium,

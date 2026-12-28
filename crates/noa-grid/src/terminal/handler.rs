@@ -9,7 +9,7 @@ use noa_core::{CellAttrs, Color};
 use noa_vt::{
     AsciiLines, Charset, CharsetSlot, CursorStyle as VtCursorStyle, DaKind, DsrKind, EraseDisplay,
     EraseLine, Handler, KittyAction, KittyGraphicsCommand, ModeRequest, PlainSgrUnits,
-    SgrAsciiLines, SgrAttr, SixelGraphicsCommand,
+    SgrAsciiLines, SgrAttr, SixelGraphicsCommand, TextToken, TextTokens,
 };
 
 use super::{ShellIntegrationMarkKind, Terminal};
@@ -217,6 +217,42 @@ impl Handler for Terminal {
             }
             self.execute_c0(0x0a);
             rest = lines.remainder();
+        }
+    }
+
+    /// Sibling of [`Handler::print_ascii_lines`] for lines of any text and
+    /// style: each line is replayed through the canonical calls until its
+    /// line feed scrolls in a fresh row, from where the active screen batches
+    /// as many as it can
+    /// ([`crate::screen::Screen::apply_text_line_batch`]).
+    fn print_text_lines(&mut self, data: &str) {
+        self.rep_source = None;
+        let batchable =
+            self.modes.autowrap() && !self.modes.insert_mode() && self.charset.active_is_ascii();
+        let lnm = self.modes.linefeed_newline();
+        let mut attrs = Vec::new();
+        let mut tokens = TextTokens::new(data);
+        while let Some(token) = tokens.next() {
+            match token {
+                TextToken::Sgr(unit) => {
+                    noa_vt::parse_plain_sgr_unit(unit, &mut attrs);
+                    self.set_attributes(&attrs);
+                }
+                TextToken::Text(text, true) => self.print_ascii_str(text),
+                TextToken::Text(text, false) => self.print_str(text),
+                TextToken::End { crlf } => {
+                    if crlf {
+                        self.execute_c0(0x0d);
+                    }
+                    let scrolls = batchable && self.active().can_batch_lines();
+                    self.execute_c0(0x0a);
+                    if scrolls && !tokens.remainder().is_empty() {
+                        let rest = tokens.remainder();
+                        let consumed = self.active_mut().apply_text_line_batch(rest, lnm);
+                        tokens = TextTokens::new(&rest[consumed..]);
+                    }
+                }
+            }
         }
     }
 

@@ -20,6 +20,9 @@
 //! scroll a *different* background-erase blank fall back to per-line
 //! replay), so all sealed/filled rows share one blank exactly like the
 //! plain batch.
+//!
+//! [`super::text_batch`] batches lines of any text on the same
+//! [`BatchScroll`].
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -27,7 +30,9 @@ use std::ops::Range;
 use noa_vt::{AsciiLines, PlainSgrUnits, SgrAsciiLine, SgrAsciiLines, SgrAttr};
 
 use super::*;
+use crate::cell::fill_default;
 use crate::cursor::Pen;
+use crate::scrollback::{PagedScrollback, write_units};
 
 /// Longest lead+tail byte string the per-call style memo caches. Covers the
 /// flood shapes that matter (a multi-param palette lead + reset tail is
@@ -41,13 +46,13 @@ const MEMO_ENTRIES: usize = 8;
 /// starting pen and the unit bytes, so `(pen_before, lead ++ tail)` fully
 /// determines the line's cell template and the pen it leaves behind.
 #[derive(Clone, Copy)]
-struct StyleMemoEntry {
+pub(super) struct StyleMemoEntry {
     pen_before: Pen,
     key: [u8; MEMO_KEY_MAX],
     key_len: u8,
     lead_len: u8,
-    template: Cell,
-    pen_after: Pen,
+    pub(super) template: Cell,
+    pub(super) pen_after: Pen,
 }
 
 /// A tiny per-batch-call LRU-ish ring of styled-line outcomes: a flood
@@ -55,13 +60,13 @@ struct StyleMemoEntry {
 /// span, so after the first few lines every line's template/pen come from
 /// a byte-compare instead of a full SGR lex+parse+apply.
 #[derive(Default)]
-struct StyleMemo {
+pub(super) struct StyleMemo {
     entries: [Option<StyleMemoEntry>; MEMO_ENTRIES],
     next_slot: usize,
 }
 
 impl StyleMemo {
-    fn lookup(&self, pen: &Pen, lead: &[u8], tail: &[u8]) -> Option<&StyleMemoEntry> {
+    pub(super) fn lookup(&self, pen: &Pen, lead: &[u8], tail: &[u8]) -> Option<&StyleMemoEntry> {
         let key_len = lead.len() + tail.len();
         if key_len > MEMO_KEY_MAX {
             return None;
@@ -75,7 +80,7 @@ impl StyleMemo {
         })
     }
 
-    fn insert(
+    pub(super) fn insert(
         &mut self,
         pen_before: Pen,
         lead: &[u8],
@@ -112,6 +117,88 @@ struct RowRec {
     span: Range<usize>,
     template: Cell,
     wrapped: bool,
+}
+
+/// A row a batch emits, described well enough to be packed into history or
+/// written to the grid, whichever its place at the end of the batch calls for.
+pub(super) trait BatchRow {
+    /// What the batch's rows refer into.
+    type Text: ?Sized;
+    /// The columns the row's text covers.
+    fn columns(&self) -> Range<usize>;
+    fn wrapped(&self) -> bool;
+    /// Pack the row into `scrollback` as its newest, returning the rows that
+    /// evicted.
+    fn seal(
+        &self,
+        text: &Self::Text,
+        cols: u16,
+        blank: &Cell,
+        scrollback: &mut PagedScrollback,
+    ) -> usize;
+    /// Write the row's text to `cells`, the cells of [`Self::columns`].
+    fn write(&self, text: &Self::Text, cells: &mut [Cell]);
+}
+
+impl BatchRow for RowRec {
+    type Text = [u8];
+
+    #[inline]
+    fn columns(&self) -> Range<usize> {
+        self.start..self.start + self.span.len()
+    }
+
+    #[inline]
+    fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    /// No Cell row is ever built: the span, its per-line template, and the
+    /// batch blank pack directly from the bytes.
+    #[inline]
+    fn seal(
+        &self,
+        data: &[u8],
+        cols: u16,
+        blank: &Cell,
+        scrollback: &mut PagedScrollback,
+    ) -> usize {
+        scrollback.push_span_immediate(
+            &data[self.span.clone()],
+            self.start as u16,
+            cols,
+            &self.template,
+            blank,
+            self.wrapped,
+        )
+    }
+
+    #[inline]
+    fn write(&self, data: &[u8], cells: &mut [Cell]) {
+        write_units(cells, &data[self.span.clone()], self.template);
+    }
+}
+
+/// The scroll a line batch amortizes: every emitted row scrolls the region by
+/// one, but only the rows still visible at the end reach the grid, in
+/// [`Screen::finish_batch`].
+pub(super) struct BatchScroll<R> {
+    top: usize,
+    bottom: usize,
+    /// Whether rows leaving the region go to history.
+    recorded: bool,
+    full_height: bool,
+    /// The blank every scroll of the batch uses.
+    pub(super) blank: Cell,
+    default_blank: bool,
+    /// The last [`Self::ring_cap`] emitted rows: the ones still visible at
+    /// the end (everything older seals through, or is dropped when the region
+    /// does not record scrollback).
+    ring: VecDeque<R>,
+    ring_cap: usize,
+    emissions: usize,
+    /// Rows the region held before the batch that have sealed.
+    grid_sealed: usize,
 }
 
 /// The two span walkers behind the shared batch core: [`AsciiLines`] for
@@ -194,7 +281,7 @@ impl Screen {
     /// Apply each plain SGR unit of `run` to the pen, reusing `buf` for the
     /// decoded attributes. Unit-at-a-time application matches the per-byte
     /// dispatch order exactly.
-    fn apply_plain_sgr_run(&mut self, run: &[u8], buf: &mut Vec<SgrAttr>) {
+    pub(super) fn apply_plain_sgr_run(&mut self, run: &[u8], buf: &mut Vec<SgrAttr>) {
         for unit in PlainSgrUnits::new(run) {
             noa_vt::parse_plain_sgr_unit(unit, buf);
             self.cursor.apply_sgr(buf);
@@ -203,7 +290,7 @@ impl Screen {
 
     /// The pen's current print template — what `print_ascii_run` stamps into
     /// every cell it writes.
-    fn pen_template(&self) -> Cell {
+    pub(super) fn pen_template(&self) -> Cell {
         Cell {
             ch: ' ',
             fg: self.cursor.fg,
@@ -223,29 +310,10 @@ impl Screen {
         lnm: bool,
         grapheme_clustering: bool,
     ) -> usize {
-        let top = self.region.top as usize;
-        let bottom = self.region.bottom as usize;
-        let cols = self.cols as usize;
-        // The batch models every post-scroll row as fresh and every line
-        // feed as a scroll: it needs the cursor on the bottom row of a
-        // region at least two rows tall, default margins, and no kitty
-        // placements whose scroll tracking would otherwise need per-scroll
-        // replay. Anything else falls back to the per-line path.
-        // A scroll that records no scrollback, of the whole screen or of a
-        // region below the top row, recycles the retired row with its
-        // soft-wrap flag (Ghostty v1.3.1, see `scroll_up_region`), so its
-        // rows are not fresh either.
-        let recycles_rows = !self.records_scrollback_for_region(top, bottom)
-            && (top > 0 || bottom + 1 == usize::from(self.rows));
-        if bottom <= top
-            || usize::from(self.cursor.y) != bottom
-            || usize::from(self.cursor.x) >= cols
-            || self.horizontal_margins.is_some()
-            || !self.kitty_placements.is_empty()
-            || recycles_rows
-        {
+        if !self.can_batch_lines() {
             return 0;
         }
+        let cols = self.cols as usize;
         debug_assert!(autowrap, "caller gates the batch on autowrap");
         let mut sgr_buf: Vec<SgrAttr> = Vec::new();
         let mut memo = StyleMemo::default();
@@ -278,21 +346,12 @@ impl Screen {
         // ── bulk: build one `RowRec` per emitted row by mirroring
         // `print_ascii_run`'s segment math (margins are default, so a
         // segment spans to the last column), then apply the batch below.
-        let recorded = self.records_scrollback_for_region(top, bottom);
-        let full_height = top == 0 && bottom + 1 == self.rows as usize;
-        let blank = self.blank();
-        let default_blank = Self::is_default_blank(&blank);
+        let mut batch = self.begin_batch();
+        let blank = batch.blank;
         let mut cur_template = self.pen_template();
-        // The last `ring_cap` emitted rows are the ones still visible at the
-        // end (everything older seals through, or is dropped when the region
-        // does not record scrollback).
-        let ring_cap = bottom - top;
-        let mut ring: VecDeque<RowRec> = VecDeque::with_capacity(ring_cap.min(64));
         let mut x = usize::from(self.cursor.x);
         let mut latch = false;
         debug_assert!(!self.cursor.pending_wrap, "index() cleared the latch");
-        let mut emissions = 0usize;
-        let mut grid_sealed = 0usize;
         let mut last_printed = None::<u8>;
         let mut cur: Option<RowRec> = None;
         let mut pos = data.len() - lines.remainder().len();
@@ -306,28 +365,7 @@ impl Screen {
                     wrapped: false,
                 });
                 rec.wrapped = $wrapped;
-                emissions += 1;
-                if ring.len() == ring_cap {
-                    // The oldest pending row seals through — but only after
-                    // every pre-existing row above the bottom has sealed
-                    // (they scroll off first).
-                    while grid_sealed < ring_cap {
-                        if recorded {
-                            self.seal_grid_row(
-                                top + grid_sealed,
-                                &blank,
-                                default_blank,
-                                full_height,
-                            );
-                        }
-                        grid_sealed += 1;
-                    }
-                    let popped = ring.pop_front().expect("ring is full");
-                    if recorded {
-                        self.seal_span_row(&popped, data, &blank, full_height);
-                    }
-                }
-                ring.push_back(rec);
+                self.emit_batch_row(&mut batch, rec, data);
             }};
         }
 
@@ -421,55 +459,7 @@ impl Screen {
             pos = data.len() - lines.remainder().len();
         }
 
-        if emissions > 0 {
-            let k_grid = emissions.min(ring_cap);
-            while grid_sealed < k_grid {
-                if recorded {
-                    self.seal_grid_row(top + grid_sealed, &blank, default_blank, full_height);
-                }
-                grid_sealed += 1;
-            }
-            if full_height {
-                // Ring fast path (wish#4 track B): the batch's one amortized
-                // header rotate becomes an O(1) base bump. The `k_grid`
-                // retiring logical rows land on the bottom and every one of
-                // them is rewritten below (`fill_batch_row` over the last
-                // `ring.len()` rows plus the `!recorded` bottom clear), so
-                // the ring's "already replaced or cleared" contract holds.
-                self.grid.advance_base(k_grid);
-            } else {
-                self.grid.canonicalize()[top..=bottom].rotate_left(k_grid);
-            }
-            let r = ring.len();
-            for (k, rec) in ring.drain(..).enumerate() {
-                let y = bottom - r + k;
-                Self::fill_batch_row(
-                    &mut self.grid[y],
-                    &rec,
-                    data,
-                    &blank,
-                    default_blank,
-                    recorded,
-                );
-            }
-            if !recorded {
-                self.grid[bottom].clear(&blank);
-            }
-            if recorded && full_height {
-                // Pure viewport translation, exactly like the scalar path:
-                // per-row dirty bits rotated with their rows, and the
-                // renderer translates its cache by the accumulated shift.
-                self.scroll_shift = self.scroll_shift.saturating_add(emissions);
-            } else if full_height {
-                for row in &mut self.grid {
-                    row.dirty = true;
-                }
-            } else {
-                for row in &mut self.grid.canonicalize()[top..=bottom] {
-                    row.dirty = true;
-                }
-            }
-        }
+        self.finish_batch(batch, data);
 
         debug_assert!(!latch, "the final LF clears the wrap latch");
         self.cursor.x = x as u16;
@@ -478,6 +468,151 @@ impl Screen {
             self.last_printed = Some(b as char);
         }
         pos
+    }
+
+    /// Whether the screen state lets a run of lines scroll as one batch.
+    pub(crate) fn can_batch_lines(&self) -> bool {
+        let top = self.region.top as usize;
+        let bottom = self.region.bottom as usize;
+        // The batch models every post-scroll row as fresh and every line
+        // feed as a scroll: it needs the cursor on the bottom row of a
+        // region at least two rows tall, default margins, and no kitty
+        // placements whose scroll tracking would otherwise need per-scroll
+        // replay. Anything else falls back to the per-line path.
+        // A scroll that records no scrollback, of the whole screen or of a
+        // region below the top row, recycles the retired row with its
+        // soft-wrap flag (Ghostty v1.3.1, see `scroll_up_region`), so its
+        // rows are not fresh either.
+        let recycles_rows = !self.records_scrollback_for_region(top, bottom)
+            && (top > 0 || bottom + 1 == usize::from(self.rows));
+        bottom > top
+            && usize::from(self.cursor.y) == bottom
+            && self.cursor.x < self.cols
+            && self.horizontal_margins.is_none()
+            && self.kitty_placements.is_empty()
+            && !recycles_rows
+    }
+
+    /// Start a batch on a screen that [`Self::can_batch_lines`] and whose
+    /// bottom region row a scroll just brought in.
+    pub(super) fn begin_batch<R>(&self) -> BatchScroll<R> {
+        let top = self.region.top as usize;
+        let bottom = self.region.bottom as usize;
+        let blank = self.blank();
+        let ring_cap = bottom - top;
+        BatchScroll {
+            top,
+            bottom,
+            recorded: self.records_scrollback_for_region(top, bottom),
+            full_height: top == 0 && bottom + 1 == self.rows as usize,
+            blank,
+            default_blank: Self::is_default_blank(&blank),
+            ring: VecDeque::with_capacity(ring_cap.min(64)),
+            ring_cap,
+            emissions: 0,
+            grid_sealed: 0,
+        }
+    }
+
+    /// Print `row` on the bottom region row and scroll it up by one.
+    #[inline]
+    pub(super) fn emit_batch_row<R: BatchRow>(
+        &mut self,
+        batch: &mut BatchScroll<R>,
+        row: R,
+        text: &R::Text,
+    ) {
+        batch.emissions += 1;
+        if batch.ring.len() == batch.ring_cap {
+            // The oldest pending row seals through — but only after every
+            // pre-existing row above the bottom has sealed (they scroll off
+            // first).
+            if batch.grid_sealed < batch.ring_cap {
+                self.seal_grid_rows(batch, batch.ring_cap);
+            }
+            let popped = batch.ring.pop_front().expect("ring is full");
+            if batch.recorded {
+                let old_len = self.scrollback.len();
+                let evicted = popped.seal(text, self.cols, &batch.blank, &mut self.scrollback);
+                self.note_batch_push(old_len, evicted, batch.full_height);
+            }
+        }
+        batch.ring.push_back(row);
+    }
+
+    /// Scroll the batch's rows into the grid.
+    pub(super) fn finish_batch<R: BatchRow>(&mut self, mut batch: BatchScroll<R>, text: &R::Text) {
+        if batch.emissions == 0 {
+            return;
+        }
+        let k_grid = batch.emissions.min(batch.ring_cap);
+        self.seal_grid_rows(&mut batch, k_grid);
+        let BatchScroll {
+            top,
+            bottom,
+            recorded,
+            full_height,
+            blank,
+            default_blank,
+            mut ring,
+            emissions,
+            ..
+        } = batch;
+        if full_height {
+            // Ring fast path (wish#4 track B): the batch's one amortized
+            // header rotate becomes an O(1) base bump. The `k_grid`
+            // retiring logical rows land on the bottom and every one of
+            // them is rewritten below (`fill_batch_row` over the last
+            // `ring.len()` rows plus the `!recorded` bottom clear), so
+            // the ring's "already replaced or cleared" contract holds.
+            self.grid.advance_base(k_grid);
+        } else {
+            self.grid.canonicalize()[top..=bottom].rotate_left(k_grid);
+        }
+        let r = ring.len();
+        for (k, rec) in ring.drain(..).enumerate() {
+            let y = bottom - r + k;
+            Self::fill_batch_row(
+                &mut self.grid[y],
+                &rec,
+                text,
+                &blank,
+                default_blank,
+                recorded,
+            );
+        }
+        if !recorded {
+            self.grid[bottom].clear(&blank);
+        }
+        if recorded && full_height {
+            // Pure viewport translation, exactly like the scalar path:
+            // per-row dirty bits rotated with their rows, and the
+            // renderer translates its cache by the accumulated shift.
+            self.scroll_shift = self.scroll_shift.saturating_add(emissions);
+        } else if full_height {
+            for row in &mut self.grid {
+                row.dirty = true;
+            }
+        } else {
+            for row in &mut self.grid.canonicalize()[top..=bottom] {
+                row.dirty = true;
+            }
+        }
+    }
+
+    /// Seal the region's pre-batch rows up to its `end`th, in order.
+    fn seal_grid_rows<R>(&mut self, batch: &mut BatchScroll<R>, end: usize) {
+        while batch.grid_sealed < end {
+            if batch.recorded {
+                self.seal_grid_row(
+                    batch.top + batch.grid_sealed,
+                    &batch.blank,
+                    batch.default_blank,
+                    batch.full_height,
+                );
+            }
+            batch.grid_sealed += 1;
+        }
     }
 
     /// Take a pre-blanked row for the batch (recycled pool row, re-blanked
@@ -502,60 +637,27 @@ impl Screen {
         self.scrollback_push_sealed(sealed, full_height);
     }
 
-    /// Seal a pending batch row straight from its byte span — no Cell row is
-    /// ever built: the span, its per-line template, and the batch blank go
-    /// into the deferred tier as a [`noa-grid` scrollback] span row, packed
-    /// directly from the bytes by the workers.
-    fn seal_span_row(&mut self, rec: &RowRec, data: &[u8], blank: &Cell, full_height: bool) {
-        let bottom = self.region.bottom as usize;
-        let old_len = self.scrollback.len();
-        let evicted = self.scrollback.push_span_immediate(
-            &data[rec.span.clone()],
-            rec.start as u16,
-            self.cols,
-            &rec.template,
-            blank,
-            rec.wrapped,
-        );
-        if !full_height {
-            self.shift_tracked_points_down_from(old_len.saturating_add(bottom + 1), 1);
-        }
-        self.note_scrollback_evictions(evicted);
-        self.pin_viewport_for_scrollback_push(1, full_height);
-    }
-
     /// Push one sealed row and settle the same per-scroll bookkeeping the
     /// scalar `scroll_up_region(1)` performs around its push. Packs the row
     /// immediately (keeping `pending` drained so the batch's span rows take
     /// the immediate fast path — see [`noa-grid` scrollback]
     /// `push_span_immediate`).
     fn scrollback_push_sealed(&mut self, row: Row, full_height: bool) {
-        let bottom = self.region.bottom as usize;
         let old_len = self.scrollback.len();
         let evicted = self.scrollback.push_row_immediate(row);
+        self.note_batch_push(old_len, evicted, full_height);
+    }
+
+    /// Settle the bookkeeping of a history push that `old_len` rows preceded
+    /// and that evicted `evicted`.
+    #[inline]
+    fn note_batch_push(&mut self, old_len: usize, evicted: usize, full_height: bool) {
+        let bottom = self.region.bottom as usize;
         if !full_height {
             self.shift_tracked_points_down_from(old_len.saturating_add(bottom + 1), 1);
         }
         self.note_scrollback_evictions(evicted);
         self.pin_viewport_for_scrollback_push(1, full_height);
-    }
-
-    /// Write a record's byte slice into a row as template-styled cells.
-    fn write_rec_slice(row: &mut Row, rec: &RowRec, data: &[u8]) {
-        let len = rec.span.len();
-        if len == 0 {
-            return;
-        }
-        for (cell, &b) in row.cells[rec.start..rec.start + len]
-            .iter_mut()
-            .zip(&data[rec.span.clone()])
-        {
-            *cell = Cell {
-                ch: b as char,
-                ..rec.template
-            };
-        }
-        row.mark_occupied(rec.start + len);
     }
 
     /// Fill a grid row with a record's content. Recorded regions hand the
@@ -563,21 +665,22 @@ impl Screen {
     /// non-recording regions overwrite a stale row wholesale (blank around
     /// the slice), reproducing what its per-scroll `clear` + print would
     /// have left.
-    fn fill_batch_row(
+    fn fill_batch_row<R: BatchRow>(
         row: &mut Row,
-        rec: &RowRec,
-        data: &[u8],
+        rec: &R,
+        text: &R::Text,
         blank: &Cell,
         default_blank: bool,
         recorded: bool,
     ) {
+        let columns = rec.columns();
         if !recorded {
             if default_blank {
                 let end = row.occupied();
-                let slice_end = rec.start + rec.span.len();
-                row.cells[..rec.start.min(end)].fill(Cell::default());
+                let slice_end = columns.end;
+                fill_default(&mut row.cells[..columns.start.min(end)]);
                 if end > slice_end {
-                    row.cells[slice_end..end].fill(Cell::default());
+                    fill_default(&mut row.cells[slice_end..end]);
                 }
                 row.occ = slice_end as u32;
             } else {
@@ -585,8 +688,12 @@ impl Screen {
                 row.occ = row.cells.len() as u32;
             }
         }
-        Self::write_rec_slice(row, rec, data);
-        row.wrapped = rec.wrapped;
+        if !columns.is_empty() {
+            let end = columns.end;
+            rec.write(text, &mut row.cells[columns]);
+            row.mark_occupied(end);
+        }
+        row.wrapped = rec.wrapped();
         row.dirty = true;
     }
 }

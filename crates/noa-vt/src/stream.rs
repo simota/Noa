@@ -231,22 +231,26 @@ fn feed_parser<H: Handler>(
                 i += len;
                 continue;
             } else if matches!(bytes[i], b'\n' | b'\r')
-                && let Some((end, styled)) = scan_line_batch(&bytes[i..])
+                && let Some((end, kind)) = scan_line_batch(&bytes[i..])
             {
                 // Fast path: the LF ending a text run, followed by at least
-                // one whole `sgr* text sgr* (CR)? LF` line inside the chunk
-                // (bulk line floods are a run of these), hands the
-                // complete-line span to `Handler::print_ascii_lines` (or its
-                // styled sibling when any line carries edge SGRs) in one
-                // call so the state model can amortize per-line scroll
-                // costs. Pure lookahead: anything but printable ASCII +
-                // edge-SGR + CRLF/LF structure bails to the byte paths below
-                // with nothing committed.
+                // one whole line of text and SGRs inside the chunk (bulk
+                // line floods are a run of these), hands the complete-line
+                // span to `Handler::print_ascii_lines` (or the sibling its
+                // lines' shape needs) in one call so the state model can
+                // amortize per-line scroll costs. Pure lookahead: anything
+                // else bails to the byte paths below with nothing committed.
                 *display_dirty = true;
-                if styled {
-                    handler.print_sgr_ascii_lines(&bytes[i..i + end]);
-                } else {
-                    handler.print_ascii_lines(&bytes[i..i + end]);
+                let span = &bytes[i..i + end];
+                match kind {
+                    LineBatch::Ascii => handler.print_ascii_lines(span),
+                    LineBatch::SgrAscii => handler.print_sgr_ascii_lines(span),
+                    LineBatch::Text => {
+                        // SAFETY: `scan_line_batch` validated every run of
+                        // non-ASCII bytes, and all else in the span is ASCII.
+                        let text = unsafe { core::str::from_utf8_unchecked(span) };
+                        handler.print_text_lines(text);
+                    }
                 }
                 i += end;
                 continue;
@@ -373,62 +377,76 @@ fn try_scan_csi(bytes: &[u8]) -> Option<(Csi, usize)> {
     }
 }
 
-/// Scan a run of complete lines shaped `sgr* text sgr* (CR)? LF` (`text` in
-/// `0x20..=0x7E`, `sgr` a whole plain SGR — [`crate::sgr::scan_plain_sgr`])
-/// starting at `bytes[0]` (caller-checked to be `LF` or `CR`, i.e. the first
-/// group is a bare terminator). Returns the exclusive end of the last
-/// complete group plus whether any group carried an SGR unit — picking
-/// between [`Handler::print_ascii_lines`] and
-/// [`Handler::print_sgr_ascii_lines`] — when the run holds at least two
-/// groups (the threshold at which the batch beats ordinary dispatch), or
-/// `None` to leave everything to the regular paths. Pure lookahead: nothing
-/// is committed here, and every byte class the regular paths treat specially
-/// (controls, DEL, non-ASCII, a CR not followed by LF, any non-plain-SGR
-/// escape, SGRs splitting a line's text) ends the run before the line
-/// containing it.
-fn scan_line_batch(bytes: &[u8]) -> Option<(usize, bool)> {
+/// The [`Handler`] call a run of complete lines goes to: the narrowest one
+/// whose line shape every line of the run has.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum LineBatch {
+    /// `text (CR)? LF`, ASCII: [`Handler::print_ascii_lines`].
+    Ascii,
+    /// `sgr* text sgr* (CR)? LF`, ASCII: [`Handler::print_sgr_ascii_lines`].
+    SgrAscii,
+    /// `(text | sgr)* (CR)? LF`, UTF-8: [`Handler::print_text_lines`].
+    Text,
+}
+
+/// Scan a run of complete lines shaped `(text | sgr)* (CR)? LF` (`text`
+/// valid UTF-8 without C0 controls or `DEL`, `sgr` a whole plain SGR —
+/// [`crate::sgr::scan_plain_sgr`]) at the head of `bytes`, returning the
+/// run's exclusive end (just past the last LF) and which [`LineBatch`] its
+/// lines need, when the run holds at least two lines. A single line stays on
+/// the caller's per-byte path, where batching could not amortize anything.
+/// Pure lookahead: every byte of a returned run is a byte
+/// [`Parser::in_ground_plain`] dispatch would print, execute or parse as an
+/// SGR with no lasting state change.
+#[inline]
+fn scan_line_batch(bytes: &[u8]) -> Option<(usize, LineBatch)> {
     debug_assert!(matches!(bytes.first(), Some(b'\n' | b'\r')));
     let mut end = 0;
     let mut lines = 0usize;
-    let mut styled = false;
+    let mut kind = LineBatch::Ascii;
     'lines: loop {
         let mut p = end;
-        let mut line_styled = false;
-        while bytes.get(p) == Some(&0x1b) {
-            let Some(len) = crate::sgr::scan_plain_sgr(&bytes[p..]) else {
-                break 'lines;
-            };
-            p += len;
-            line_styled = true;
-        }
-        let (run, ascii) = scan_run(&bytes[p..]);
-        if !ascii {
-            break;
-        }
-        p += run;
-        while bytes.get(p) == Some(&0x1b) {
-            let Some(len) = crate::sgr::scan_plain_sgr(&bytes[p..]) else {
-                break 'lines;
-            };
-            p += len;
-            line_styled = true;
-        }
-        // Anything but the terminator here — including a second text
-        // segment after a tail SGR, which would break the one-style-per-row
-        // batch shape — ends the run before this line.
-        match bytes.get(p) {
-            Some(b'\n') => {
-                end = p + 1;
+        let mut line_kind = LineBatch::Ascii;
+        let mut text_runs = 0;
+        loop {
+            match bytes.get(p) {
+                Some(b'\n') => {
+                    end = p + 1;
+                    break;
+                }
+                Some(b'\r') if bytes.get(p + 1) == Some(&b'\n') => {
+                    end = p + 2;
+                    break;
+                }
+                Some(0x1b) => {
+                    let Some(len) = crate::sgr::scan_plain_sgr(&bytes[p..]) else {
+                        break 'lines;
+                    };
+                    p += len;
+                    line_kind = line_kind.max(LineBatch::SgrAscii);
+                }
+                Some(&b) if is_run_byte(b) => {
+                    let (len, ascii) = scan_run(&bytes[p..]);
+                    // A line broken off by the end of the chunk needs no
+                    // validation.
+                    if p + len == bytes.len()
+                        || !ascii && simdutf8::basic::from_utf8(&bytes[p..p + len]).is_err()
+                    {
+                        break 'lines;
+                    }
+                    p += len;
+                    text_runs += 1;
+                    if !ascii || text_runs > 1 {
+                        line_kind = LineBatch::Text;
+                    }
+                }
+                _ => break 'lines,
             }
-            Some(b'\r') if bytes.get(p + 1) == Some(&b'\n') => {
-                end = p + 2;
-            }
-            _ => break,
         }
         lines += 1;
-        styled |= line_styled;
+        kind = kind.max(line_kind);
     }
-    (lines >= 2).then_some((end, styled))
+    (lines >= 2).then_some((end, kind))
 }
 
 /// A byte that stays on the ground-state print path: anything but a C0

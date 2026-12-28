@@ -301,6 +301,7 @@ mod line_batch;
 mod print;
 mod reflow;
 mod text;
+mod text_batch;
 
 impl Screen {
     pub fn new(cols: u16, rows: u16) -> Self {

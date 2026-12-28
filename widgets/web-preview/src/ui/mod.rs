@@ -21,6 +21,7 @@ use web_preview::model::{
     Annotation, ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase,
     PromptDraft, SessionView,
 };
+use web_preview::proposal::Trial;
 use web_preview::review::{Progress, Speaker};
 use web_preview::steps::{Progress as Replayed, Steps};
 use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
@@ -40,6 +41,7 @@ mod still;
 mod surface;
 mod tabs;
 mod toolbar;
+mod ways;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
@@ -69,6 +71,7 @@ pub(crate) enum Demo {
     Debug,
     Feedback,
     Review,
+    Options,
     Steps,
     Missing,
     Crashed,
@@ -76,11 +79,12 @@ pub(crate) enum Demo {
 }
 
 impl Demo {
-    pub(crate) const ALL: [Demo; 8] = [
+    pub(crate) const ALL: [Demo; 9] = [
         Demo::Preview,
         Demo::Debug,
         Demo::Feedback,
         Demo::Review,
+        Demo::Options,
         Demo::Steps,
         Demo::Missing,
         Demo::Crashed,
@@ -93,6 +97,7 @@ impl Demo {
             Demo::Debug => "debug",
             Demo::Feedback => "feedback",
             Demo::Review => "review",
+            Demo::Options => "options",
             Demo::Steps => "steps",
             Demo::Missing => "missing",
             Demo::Crashed => "crashed",
@@ -165,6 +170,7 @@ enum Waiting {
     TypedAddress,
     OfTheSession,
     Review,
+    Trial,
     Other {
         is_deliberate: bool,
     },
@@ -231,6 +237,7 @@ impl Pending {
                     | Waiting::Freeze
                     | Waiting::Resize
                     | Waiting::TypedAddress
+                    | Waiting::Trial
                     | Waiting::Other { .. }
             )
         });
@@ -479,6 +486,7 @@ impl WebPreview {
             prompt: None,
             selected: None,
             still: None,
+            wish: None,
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
@@ -495,7 +503,7 @@ impl WebPreview {
         if let Some((meta, picture)) = canned::frame(demo) {
             screen.panels.preview.frame(meta, picture);
         }
-        if demo == Demo::Review || screen.state.mode == Mode::Annotate {
+        if matches!(demo, Demo::Review | Demo::Options) || screen.state.mode == Mode::Annotate {
             screen.show_tab(FEEDBACK_TAB);
         } else if demo == Demo::Steps {
             screen.show_tab(STEPS_TAB);
@@ -845,6 +853,7 @@ impl WebPreview {
         self.state.inspected = Asked::Never;
         self.state.frozen = Asked::Never;
         self.state.opened = Asked::Never;
+        self.state.wish = None;
     }
 
     fn on_view(&mut self, view: SessionView) {
@@ -886,6 +895,7 @@ impl WebPreview {
         self.state.inspected = Asked::Never;
         self.state.frozen = Asked::Never;
         self.state.opened = Asked::Never;
+        self.state.wish = None;
         self.say(String::new());
         if let Some(taken) = self.panels.preview.leave_the_tab() {
             self.perform(taken);
@@ -970,6 +980,7 @@ impl WebPreview {
                 result,
             ) => self.on_prompt(id, newest_before, was_outdated_once, result),
             (Waiting::Freeze, result) => self.on_freeze(result),
+            (Waiting::Trial, result) => self.on_tried(result),
             (Waiting::FreezeGivenUp, Ok(Reply::Session(frozen))) => {
                 self.unfreeze((frozen.tab, frozen.target), false)
             }
@@ -1180,6 +1191,7 @@ impl WebPreview {
                     Request::FeedbackDelete { .. } => Waiting::Deletion,
                     Request::FeedbackHand { .. }
                     | Request::FeedbackReply { .. }
+                    | Request::FeedbackChoose { .. }
                     | Request::FeedbackAccept { .. }
                     | Request::FeedbackPutAway { .. } => Waiting::Review,
                     Request::FeedbackClear
@@ -1198,7 +1210,20 @@ impl WebPreview {
                 }
             }
             Action::SetMode(mode) => self.set_mode(mode),
-            Action::Select(annotation) => self.state.selected = annotation,
+            Action::Select(annotation) => {
+                self.state.selected = annotation;
+                let of_another = |trial: &Trial| Some(trial.annotation) != annotation;
+                if self.state.trial().is_some_and(of_another) {
+                    self.try_on(None);
+                }
+            }
+            Action::Try(trial) => {
+                let option = |trial: Option<&Trial>| trial.map(|trial| trial.option);
+                if option(self.state.trial()) != option(trial.as_ref()) {
+                    self.pane = Pane::Page;
+                }
+                self.try_on(trial);
+            }
             Action::Show(side) => {
                 self.state.still = self.state.selected.zip(side);
                 if side.is_some() {
@@ -1214,6 +1239,38 @@ impl WebPreview {
                 Some(link) => link.reconnect(),
                 None => self.say(SENT_NOTHING_IN_A_DEMO.into()),
             },
+        }
+    }
+
+    /// Asks for one trial at a time, and after it for the newest of what was wanted meanwhile.
+    fn try_on(&mut self, trial: Option<Trial>) {
+        self.state.wish = Some(trial.clone());
+        if self.pending.has(Waiting::Trial) {
+            return;
+        }
+        if !self.ask(Request::FeedbackTry { trial }, Waiting::Trial) {
+            self.state.wish = None;
+            self.say(SENT_NOTHING_IN_A_DEMO.into());
+        }
+    }
+
+    fn on_tried(&mut self, result: Result<Reply>) {
+        match result {
+            Ok(Reply::Session(view)) => {
+                let on_the_page = view.trial.clone();
+                if !self.is_of_another_tab(&view) {
+                    self.on_view(*view);
+                }
+                match self.state.wish.take() {
+                    Some(wish) if wish != on_the_page => self.try_on(wish),
+                    _ => {}
+                }
+            }
+            Ok(_) => self.state.wish = None,
+            Err(error) => {
+                self.state.wish = None;
+                self.say(error.message);
+            }
         }
     }
 
@@ -1528,6 +1585,18 @@ fn gives_a_freeze_up(state: &UiState) -> bool {
     state.mode == Mode::Browse && matches!(state.frozen, Asked::Open(_))
 }
 
+fn told_of_a_trial(state: &UiState) -> Option<String> {
+    let told = match (state.wish.is_some(), state.trial()) {
+        (true, None) => "案を外しています".into(),
+        (true, Some(trial)) => format!("案 {} をページに当てています", trial.option),
+        (false, trial) => format!(
+            "案 {} を試しています。ソースは変わっていません",
+            trial?.option
+        ),
+    };
+    Some(told)
+}
+
 fn what_the_page_does(state: &UiState) -> String {
     let Some(view) = &state.view else {
         return String::new();
@@ -1536,6 +1605,13 @@ fn what_the_page_does(state: &UiState) -> String {
         && let Some(Replayed { done, of }) = view.steps.and_then(|steps| steps.replaying)
     {
         return format!("手順をたどっています（{done}/{of}）。ページを操作すると止まります");
+    }
+    if (&view.phase, &view.load) == (&Phase::Ready, &Load::Loaded)
+        && state.mode == Mode::Browse
+        && !gives_a_freeze_up(state)
+        && let Some(told) = told_of_a_trial(state)
+    {
+        return told;
     }
     match (&view.phase, &view.load) {
         (Phase::NoBrowser { searched }, _) => {
@@ -1576,6 +1652,7 @@ mod canned {
         FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
         SessionView, TabView, Viewport,
     };
+    use web_preview::proposal::{Adjustment, Proposal, Trial};
     use web_preview::review::{After, Progress, Review, Said, Speaker};
     use web_preview::steps::{
         Deed, Obstacle, Replay, ReplayState, Replayed, Span, Step, StepElement, StepOutcome, Steps,
@@ -1605,10 +1682,15 @@ mod canned {
     pub(super) fn state(demo: Demo) -> UiState {
         let shows_a_page = matches!(
             demo,
-            Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps
+            Demo::Preview
+                | Demo::Debug
+                | Demo::Feedback
+                | Demo::Review
+                | Demo::Options
+                | Demo::Steps
         );
         let annotates = demo == Demo::Feedback;
-        let is_annotated = annotates || demo == Demo::Review;
+        let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options);
         UiState {
             view: Some(view(demo)),
             lost: None,
@@ -1632,11 +1714,13 @@ mod canned {
             feedback: match demo {
                 Demo::Feedback => feedback(),
                 Demo::Review => reviewed(),
+                Demo::Options => offered(),
                 _ => Feedback::default(),
             },
             prompt: is_annotated.then(|| Ok(prompt())),
-            selected: is_annotated.then_some(1),
+            selected: is_annotated.then_some(if demo == Demo::Options { 2 } else { 1 }),
             still: (demo == Demo::Review).then_some((1, Side::After)),
+            wish: None,
             resized: Asked::Never,
             added: Asked::Never,
             inspected: Asked::Never,
@@ -1667,8 +1751,13 @@ mod canned {
         SessionView {
             now: None,
             load_since: None,
-            agent_waits: Some(demo == Demo::Review),
+            agent_waits: Some(matches!(demo, Demo::Review | Demo::Options)),
             steps: None,
+            trial: (demo == Demo::Options).then(|| Trial {
+                annotation: 2,
+                option: 2,
+                values: vec![28.0, 12.0],
+            }),
             revision: 1,
             identity: IDENTITY.into(),
             phase,
@@ -1723,7 +1812,9 @@ mod canned {
                     "http://localhost:3001/",
                 ),
             ],
-            Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps => vec![tab(1, TITLE, URL)],
+            Demo::Debug | Demo::Feedback | Demo::Review | Demo::Options | Demo::Steps => {
+                vec![tab(1, TITLE, URL)]
+            }
             Demo::Missing | Demo::Crashed | Demo::Failed => Vec::new(),
         }
     }
@@ -1959,6 +2050,7 @@ mod canned {
                 frame: FrozenFrame { id: 9, ..frozen() },
                 errors: 0,
                 failed_requests: 1,
+                comparison: None,
             }),
             ..Review::default()
         };
@@ -1985,6 +2077,39 @@ mod canned {
         feedback
     }
 
+    fn offered() -> Feedback {
+        let adjustment = |property: &str, label: &str, max, value| Adjustment {
+            property: property.into(),
+            label: label.into(),
+            min: 0.0,
+            max,
+            step: 2.0,
+            unit: "px".into(),
+            value,
+        };
+        let proposal = |name: &str, adjust| Proposal {
+            name: name.into(),
+            css: ".cards { gap: var(--gap) }".into(),
+            adjust,
+        };
+        let mut feedback = reviewed();
+        let cards = &mut feedback.annotations[1].review;
+        cards.talk[0].text =
+            "カードの間隔は、どちらがよいですか\n案 1: 線で区切る\n案 2: 間隔を広げて角を丸める"
+                .into();
+        cards.proposals = vec![
+            proposal("線で区切る", Vec::new()),
+            proposal(
+                "間隔を広げて角を丸める",
+                vec![
+                    adjustment("--gap", "間隔", 48.0, 24.0),
+                    adjustment("--round", "角の丸み", 24.0, 12.0),
+                ],
+            ),
+        ];
+        feedback
+    }
+
     fn prompt() -> PromptDraft {
         PromptDraft {
             revision: 2,
@@ -1996,7 +2121,7 @@ mod canned {
 
     pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
         let frozen = match demo {
-            Demo::Preview | Demo::Debug | Demo::Review | Demo::Steps => None,
+            Demo::Preview | Demo::Debug | Demo::Review | Demo::Options | Demo::Steps => None,
             Demo::Feedback => Some(FROZEN),
             Demo::Missing | Demo::Crashed | Demo::Failed => return None,
         };
@@ -2012,7 +2137,7 @@ mod canned {
     }
 
     pub(super) fn still(side: Side) -> Vec<u8> {
-        drawn(side == Side::After)
+        drawn(side != Side::Before)
     }
 
     fn picture() -> Vec<u8> {
@@ -2202,6 +2327,7 @@ mod tests {
             load_since: None,
             agent_waits: Some(false),
             steps: None,
+            trial: None,
             revision,
             identity: "/repo".into(),
             phase: Phase::Ready,
@@ -6464,7 +6590,12 @@ mod tests {
         for demo in Demo::ALL {
             let shows_a_page = matches!(
                 demo,
-                Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps
+                Demo::Preview
+                    | Demo::Debug
+                    | Demo::Feedback
+                    | Demo::Review
+                    | Demo::Options
+                    | Demo::Steps
             );
             let frame = canned::frame(demo);
             assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");
@@ -6665,5 +6796,91 @@ mod tests {
             assert_eq!(shown.contains("追記"), is_the_same);
             assert_eq!(tree.is_visible(viewer), is_the_same);
         }
+    }
+
+    fn trial_of(option: usize, value: f64) -> Option<Trial> {
+        Some(Trial {
+            annotation: 1,
+            option,
+            values: vec![value],
+        })
+    }
+
+    fn on_the_page(revision: u64, trial: Option<Trial>) -> Result<Reply> {
+        let LinkEvent::Session(view) = view(revision, |view| view.trial = trial) else {
+            unreachable!()
+        };
+        Ok(Reply::Session(view))
+    }
+
+    #[test]
+    fn a_drag_over_many_values_asks_for_one_trial_at_a_time_and_ends_on_the_last() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        window.screen.pane = Pane::Side;
+        let tries = |window: &Window| -> Vec<Option<Trial>> {
+            let asked = window.requests().into_iter();
+            let trial = |request| match request {
+                Request::FeedbackTry { trial } => Some(trial),
+                _ => None,
+            };
+            asked.filter_map(trial).collect()
+        };
+        for value in [1.0, 2.0, 3.0, 4.0] {
+            window.screen.perform(Action::Try(trial_of(1, value)));
+        }
+        assert_eq!(tries(&window), [trial_of(1, 1.0)]);
+        assert_eq!(window.state().trial(), trial_of(1, 4.0).as_ref());
+        assert!(window.screen.pane == Pane::Page, "a new proposal is shown");
+        window.screen.pane = Pane::Side;
+        window.answer(
+            &Request::FeedbackTry {
+                trial: trial_of(1, 1.0),
+            },
+            on_the_page(2, trial_of(1, 1.0)),
+        );
+        assert_eq!(tries(&window), [trial_of(1, 1.0), trial_of(1, 4.0)]);
+        assert!(
+            window.screen.pane == Pane::Side,
+            "the slider stays in sight"
+        );
+        window.answer(
+            &Request::FeedbackTry {
+                trial: trial_of(1, 4.0),
+            },
+            on_the_page(3, trial_of(1, 4.0)),
+        );
+        assert_eq!(tries(&window).len(), 2);
+        assert_eq!(window.state().wish, None);
+        let told = what_the_page_does(window.state());
+        assert_eq!(told, "案 1 を試しています。ソースは変わっていません");
+
+        window.screen.perform(Action::Select(Some(1)));
+        assert_eq!(tries(&window).len(), 2);
+        window.screen.perform(Action::Select(Some(2)));
+        assert_eq!(tries(&window).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_trial_that_is_refused_or_lost_leaves_what_is_on_the_page() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.trial = trial_of(1, 1.0))]);
+        window.screen.perform(Action::Try(trial_of(2, 1.0)));
+        let refused = Error::new(ErrorCode::Conflict, "別のページです");
+        let trial = trial_of(2, 1.0);
+        window.answer(&Request::FeedbackTry { trial }, Err(refused));
+        assert_eq!(window.screen.notice, "別のページです");
+        assert_eq!(window.state().trial(), trial_of(1, 1.0).as_ref());
+
+        window.screen.perform(Action::Try(trial_of(2, 1.0)));
+        let reason = "切れました".into();
+        window.receive([LinkEvent::Lost { reason }, LinkEvent::Connected]);
+        assert_eq!(window.state().wish, None);
+        window.receive([view(1, |_| {})]);
+        window.screen.perform(Action::Try(trial_of(1, 5.0)));
+        let asked = Request::FeedbackTry {
+            trial: trial_of(1, 5.0),
+        };
+        assert_eq!(window.requests().last(), Some(&asked));
     }
 }

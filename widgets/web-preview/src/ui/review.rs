@@ -9,17 +9,41 @@ use noa_gpui_core::{Message, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::limits::MAX_COMMENT_CHARS;
 use web_preview::model::Annotation;
+use web_preview::proposal::{Comparison, Difference};
+use web_preview::redact;
 use web_preview::review::{Progress, Review, Said, Seen, Speaker};
 use web_preview::wire::Request;
 
-use super::feedback::{actions, gap, group, pressed, set_label};
+use super::feedback::{actions, gap, group, pressed, select_segment, set_label};
 use super::panel::{Action, Mode, Side, UiState};
+use super::ways::Ways;
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::text::Text;
 
-const PLACES: [&str; 3] = ["今のページ", "修正前", "修正後"];
+const PLACES: [&[Option<Side>]; 4] = [
+    &[None, Some(Side::Before)],
+    &[None, Some(Side::Before), Some(Side::Chosen)],
+    &[None, Some(Side::Before), Some(Side::After)],
+    &[
+        None,
+        Some(Side::Before),
+        Some(Side::Chosen),
+        Some(Side::After),
+    ],
+];
+const LISTED_DIFFERENCES: usize = 3;
+const MAX_DIFFERENCE_CHARS: usize = 160;
+
+fn name_of(place: Option<Side>) -> &'static str {
+    match place {
+        None => "今のページ",
+        Some(Side::Before) => "修正前",
+        Some(Side::Chosen) => "選んだ案",
+        Some(Side::After) => "修正後",
+    }
+}
 
 pub(super) fn look_of(progress: Progress) -> Look {
     let (tone, label) = match progress {
@@ -156,7 +180,8 @@ pub(super) struct Conversation {
     mark: WidgetId,
     talk: WidgetId,
     shown: Option<(u64, Review)>,
-    places: [WidgetId; 2],
+    ways: Ways,
+    places: [WidgetId; PLACES.len()],
     evidence: WidgetId,
     words: WidgetId,
     length: WidgetId,
@@ -165,13 +190,34 @@ pub(super) struct Conversation {
     drafts: HashMap<u64, String>,
 }
 
-fn places(tree: &mut UiTree, parent: WidgetId, labels: &[&str]) -> WidgetId {
-    let control = SegmentedControl::new(labels.iter().copied(), SegmentMode::SelectOne)
+fn place_switch(tree: &mut UiTree, parent: WidgetId, places: &[Option<Side>]) -> WidgetId {
+    let labels = places.iter().copied().map(name_of);
+    let control = SegmentedControl::new(labels, SegmentMode::SelectOne)
         .control_size(control_size(ControlSize::Small))
         .with_selected(&[0]);
     let control = tree.insert(Some(parent), control);
     tree.set_accessible_label(control, "ページの表示に出す画面");
     control
+}
+
+fn held_to_the_choice(Comparison { same, differing }: &Comparison) -> String {
+    if differing.is_empty() {
+        return format!("選んだ案のとおりです（{same} 項目が一致）");
+    }
+    let told = differing.iter().take(LISTED_DIFFERENCES).map(|difference| {
+        let (told, cut) = redact::clip(&Difference::told(difference), MAX_DIFFERENCE_CHARS);
+        format!("・{told}{}", if cut { "…" } else { "" })
+    });
+    let told: Vec<String> = told.collect();
+    let more = match differing.len().saturating_sub(LISTED_DIFFERENCES) {
+        0 => String::new(),
+        more => format!("\n・ほか {more} 項目"),
+    };
+    format!(
+        "選んだ案と {} 項目が違います（{same} 項目は一致）\n{}{more}",
+        differing.len(),
+        told.join("\n"),
+    )
 }
 
 fn evidence_of(annotation: &Annotation) -> String {
@@ -183,8 +229,10 @@ fn evidence_of(annotation: &Annotation) -> String {
         count => format!("{what} {count} 件"),
     };
     let viewport = after.frame.viewport;
+    let compared = after.comparison.as_ref().map(held_to_the_choice);
+    let compared = compared.map_or_else(String::new, |told| format!("{told}\n"));
     format!(
-        "修正後: {}×{} で撮影。読み込みから撮影までのコンソールの{}、{}",
+        "{compared}修正後: {}×{} で撮影。読み込みから撮影までのコンソールの{}、{}",
         viewport.width,
         viewport.height,
         count(after.errors, "エラー"),
@@ -198,14 +246,24 @@ impl Conversation {
         [self.section, self.words, self.accept, self.send]
     }
 
+    #[cfg(test)]
+    pub fn ways(&self) -> &Ways {
+        &self.ways
+    }
+
+    #[cfg(test)]
+    pub fn evidence(&self) -> WidgetId {
+        self.evidence
+    }
+
     pub fn build(tree: &mut UiTree, parent: WidgetId) -> Self {
         let section = tree.insert(Some(parent), group());
         tree.insert(Some(section), Text::Heading.label("やりとり"));
         let mark = tree.insert(Some(section), actions());
-        let both = [&PLACES[..2], &PLACES[..]];
-        let places = both.map(|labels| places(tree, section, labels));
+        let places = PLACES.map(|places| place_switch(tree, section, places));
         let evidence = tree.insert(Some(section), Text::Note.label("").wrap(true));
         let talk = tree.insert(Some(section), group());
+        let ways = Ways::build(tree, section);
         let words = tree.insert(Some(section), TextArea::new("").min_lines(2));
         tree.set_accessible_label(words, "エージェントへの返事");
         let row = tree.insert(Some(section), actions());
@@ -217,6 +275,7 @@ impl Conversation {
             mark,
             talk,
             shown: None,
+            ways,
             places,
             evidence,
             words,
@@ -234,11 +293,13 @@ impl Conversation {
         self.drafts.retain(|id, draft| {
             let mut annotations = state.feedback.annotations.iter();
             annotations.find(|a| a.id == *id).is_some_and(|a| {
-                let said = Said {
-                    by: Speaker::Person,
-                    text: draft.trim().to_owned(),
+                let was_said = |said: &Said| {
+                    let with_a_choice = format!("\n{}", draft.trim());
+                    said.by == Speaker::Person
+                        && (said.text == draft.trim()
+                            || a.review.choice.is_some() && said.text.ends_with(&with_a_choice))
                 };
-                !draft.is_empty() && a.review.talk.last() != Some(&said)
+                !draft.is_empty() && !a.review.talk.last().is_some_and(was_said)
             })
         });
     }
@@ -261,20 +322,21 @@ impl Conversation {
             self.shown = Some(shown);
         }
 
-        let has_after = review.after.is_some();
-        let chosen = match state.still {
-            None => 0,
-            Some((_, Side::Before)) => 1,
-            Some((_, Side::After)) => 2,
-        };
+        let has = |place: &Option<Side>| place.is_none_or(|side| state.frame_of(side).is_some());
+        let there = |places: &[Option<Side>]| places.iter().filter(|place| has(place)).count();
+        let shown = PLACES
+            .iter()
+            .rposition(|places| there(places) == places.len());
+        let shown = shown.unwrap_or_default();
+        let still = state.still.map(|(_, side)| side);
         let browses = state.mode == Mode::Browse;
-        for (control, is_shown) in self.places.into_iter().zip([!has_after, has_after]) {
+        for (number, control) in self.places.into_iter().enumerate() {
+            let is_shown = number == shown;
             tree.set_hidden(control, !is_shown);
             tree.set_enabled(control, browses);
             if is_shown {
-                tree.update::<SegmentedControl, _>(control, |control, cx| {
-                    control.set_selected(cx, &[chosen]);
-                });
+                let place = PLACES[number].iter().position(|place| *place == still);
+                select_segment(tree, control, place.unwrap_or_default());
             }
         }
         let evidence = match browses {
@@ -294,6 +356,7 @@ impl Conversation {
         let may_reply = review.progress != Progress::Written;
         let draft = self.drafts.get(&annotation.id).cloned().unwrap_or_default();
         let length = draft.trim().chars().count();
+        self.ways.sync(tree, text, state, annotation, length);
         tree.set_hidden(self.words, !may_reply);
         tree.set_hidden(self.send, !may_reply);
         tree.update::<Button, _>(self.send, |button, cx| {
@@ -305,6 +368,9 @@ impl Conversation {
         tree.set_hidden(self.accept, review.progress != Progress::Reported);
         let note = if length > MAX_COMMENT_CHARS {
             format!("上限を {} 文字超えています", length - MAX_COMMENT_CHARS)
+        } else if length == 0 && !review.offered().is_empty() {
+            "案に添える言葉も書けます。どの案でもないときは、言葉だけで「回答する」を押せます"
+                .into()
         } else if length == 0 && may_reply {
             format!("{placeholder}を書くと「{label}」を押せます")
         } else {
@@ -358,14 +424,10 @@ impl Conversation {
             && let Some(TextChanged(text)) = message.downcast_ref::<TextChanged>()
         {
             self.drafts.insert(id, text.clone());
-        } else if self.places.contains(&source)
+        } else if let Some(number) = self.places.iter().position(|place| *place == source)
             && let Some(SelectionChanged(chosen)) = message.downcast_ref::<SelectionChanged>()
         {
-            let side = match chosen {
-                1 => Some(Side::Before),
-                2 => Some(Side::After),
-                _ => None,
-            };
+            let side = PLACES[number].get(*chosen).copied().flatten();
             return vec![Action::Show(side)];
         } else if pressed(message, self.send)
             && let Some(text) = self.drafts.get(&id).cloned()
@@ -375,6 +437,7 @@ impl Conversation {
             let seen = annotation.seen();
             return vec![Action::Request(Request::FeedbackAccept { seen })];
         }
-        Vec::new()
+        let words = self.drafts.get(&id).map_or("", String::as_str);
+        self.ways.handle(message, state, annotation, words)
     }
 }

@@ -11,6 +11,7 @@ use crate::model::{
     FrameMeta, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline, PromptDraft,
     Recording, SessionView, Sight, Sought, Target, Viewport,
 };
+use crate::proposal::{Proposal, Trial, Tried};
 use crate::review::Seen;
 use crate::steps::Steps;
 
@@ -250,6 +251,20 @@ pub enum Request {
         id: u64,
         text: String,
     },
+    FeedbackOffer {
+        id: u64,
+        text: String,
+        proposals: Vec<Proposal>,
+    },
+    FeedbackTry {
+        trial: Option<Trial>,
+    },
+    FeedbackChoose {
+        seen: Seen,
+        option: Option<usize>,
+        values: Vec<f64>,
+        words: String,
+    },
     FeedbackReport {
         id: u64,
         text: String,
@@ -339,6 +354,14 @@ pub struct Shot {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub trial: Option<Trial>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Offered {
+    pub annotation: Annotation,
+    pub tried: Vec<Tried>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -362,6 +385,7 @@ pub enum Reply {
     Recording(Recording),
     Feedback(Feedback),
     Annotation(Box<Annotation>),
+    Offered(Box<Offered>),
     Prompt(PromptDraft),
 }
 
@@ -600,6 +624,7 @@ mod tests {
                 path: "/tmp/a.png".into(),
                 width: 780,
                 height: 1688,
+                trial: None,
             }),
             Reply::Feedback(Feedback::default()),
             Reply::Prompt(PromptDraft {

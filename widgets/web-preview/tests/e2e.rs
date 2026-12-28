@@ -23,6 +23,8 @@ use web_preview::model::{
 };
 use web_preview::movie::Movie;
 use web_preview::paths;
+use web_preview::proposal::Trial;
+use web_preview::review::Seen;
 use web_preview::wire::{
     Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, UploadTo,
     replaced_by_another_open,
@@ -180,6 +182,18 @@ const SCENARIOS: &[Scenario] = &[
     ),
     ("before and after stand side by side", compares),
     ("a person and an agent carry a review to and fro", reviews),
+    (
+        "a person tries what an agent proposes and the page is held to the choice",
+        offers_ways,
+    ),
+    (
+        "what a proposal changes is measured on moving, nested and many elements",
+        measures_ways,
+    ),
+    (
+        "a trial ends with its page, its question and its window",
+        ends_a_trial,
+    ),
     (
         "an agent repeats the steps of a person and sees what changed",
         repeats_the_steps,
@@ -2914,6 +2928,342 @@ fn reviews(_: &World) {
     window.ask(Request::FeedbackAccept { seen }).unwrap();
     let ended = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
     assert_eq!(ended["result"]["why"], "accepted");
+}
+
+const TWO_WAYS: &str = r##"[
+  {"name": "青くする", "css": "#card { background: rgb(20, 90, 200) }"},
+  {"name": "広くする",
+   "css": "#card { width: calc(200px + var(--more)) } #card:hover { opacity: .5 }",
+   "adjust": [{"property": "--more", "label": "幅の追加", "min": 0, "max": 100,
+               "step": 10, "unit": "px", "value": 40}]}
+]"##;
+
+struct Offering {
+    session: Session,
+    window: Window,
+    page: PathBuf,
+    name: String,
+}
+
+impl Offering {
+    /// A page that allows no style but its own, with one annotation that the agent took up.
+    fn begun() -> Offering {
+        let session = Session::in_a_worktree();
+        let page = session.repo.join("page.html");
+        Self::write(&page, "background: rgb(220, 30, 30); width: 200px");
+        session.open(&file_url(&page));
+        let mut window = Window::open(&session);
+        let frame = window.freeze();
+        let point = Target::Point { x: 100.0, y: 150.0 };
+        let mark = window.mark(frame.id, MarkRequest::Element(point));
+        let seen = vec![mark.seen()];
+        window.ask(Request::FeedbackHand { seen }).unwrap();
+        window.ask(Request::Unfreeze).unwrap();
+        let name = mark.id.to_string();
+        session.ask(&["feedback", "start", &name]);
+        Offering {
+            session,
+            window,
+            page,
+            name,
+        }
+    }
+
+    fn write(page: &Path, style: &str) {
+        let body = format!(
+            "<!doctype html><meta charset=utf-8><title>Ways</title>\
+             <meta name=viewport content='width=device-width, initial-scale=1'>\
+             <meta http-equiv=Content-Security-Policy content=\"style-src 'nonce-own'\">\
+             <style nonce=own>body {{ margin: 0 }} #card {{ position: absolute; left: 40px; \
+             top: 100px; height: 100px; {style} }}</style><div id=card></div>"
+        );
+        fs::write(page, body).unwrap();
+    }
+
+    fn offer(&self, ways: &str) -> Said {
+        let file = self.session.repo.join("ways.json");
+        fs::write(&file, ways).unwrap();
+        let options = format!("--options={}", file.display());
+        let question = ["feedback", "ask", &self.name, "どちらにしますか", &options];
+        self.session.run(&question)
+    }
+
+    fn annotation(&mut self) -> Annotation {
+        match self.window.ask(Request::FeedbackList) {
+            Ok(Reply::Feedback(feedback)) => feedback.annotations[0].clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn try_on(&mut self, option: usize, values: &[f64]) -> Result<Reply> {
+        let trial = Some(Trial {
+            annotation: self.name.parse().unwrap(),
+            option,
+            values: values.into(),
+        });
+        self.window.ask(Request::FeedbackTry { trial })
+    }
+
+    fn choose(&mut self, seen: Seen, option: Option<usize>, values: &[f64]) -> Result<Reply> {
+        self.window.ask(Request::FeedbackChoose {
+            seen,
+            option,
+            values: values.into(),
+            words: "これで".into(),
+        })
+    }
+
+    fn style(&self, property: &str) -> Value {
+        let of_the_card = format!("getComputedStyle(card).getPropertyValue({property:?})");
+        self.session.evaluate(&of_the_card)
+    }
+
+    fn assert_is_as_written(&self) {
+        assert_eq!(self.style("background-color"), "rgb(220, 30, 30)");
+        assert_eq!(self.style("width"), "200px");
+        assert_eq!(self.session.status()["result"]["trial"], Value::Null);
+    }
+}
+
+fn offers_ways(_: &World) {
+    let mut offering = Offering::begun();
+    for (ways, reason) in [
+        (
+            r##"[{"name": "a", "css": "#none { color: red }"}]"##,
+            "一致する要素",
+        ),
+        (
+            r##"[{"name": "a", "css": "#card { width: 200px }"}]"##,
+            "何も変わりません",
+        ),
+        (
+            r##"[{"name": "a", "css": "#card { colour: red }"}]"##,
+            "読める宣言",
+        ),
+        (r##"[{"name": "a", "css": "colour red"}]"##, "読める宣言"),
+        (
+            r##"[{"name": "b", "css": "#card { width: 1px }"},
+                 {"name": "a", "css": "#card { width: 9px }",
+                  "adjust": [{"property": "--x", "min": 0, "max": 9, "value": 1}]}]"##,
+            "案 2「a」: --x",
+        ),
+    ] {
+        let refused = offering.offer(ways);
+        assert_eq!(error_code(&refused), "invalid_request", "{}", refused.json);
+        let message = refused.json["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(offering.annotation().review.offered().is_empty());
+        offering.assert_is_as_written();
+    }
+
+    let asked = offering.offer(TWO_WAYS);
+    assert_eq!(asked.code, 0, "{}", asked.json);
+    let options = &asked.json["result"]["options"];
+    let shown = |option: usize| picture_in(path_in(&options[option], "picture"));
+    let inside = (100.0 * 2.0, 150.0 * 2.0);
+    let beside = (260.0 * 2.0, 150.0 * 2.0);
+    let (blue, wide) = (shown(0), shown(1));
+    assert!(shows_at(&blue, inside, BLUE) && !shows_at(&blue, beside, BLUE));
+    assert!(shows_at(&wide, inside, RED) && shows_at(&wide, beside, RED));
+    assert_eq!(options[1]["only_in_states"], 1);
+    let changes = asked.json["page"]["options"][0]["changes"].as_array();
+    let is_the_colour = |change: &Value| {
+        change["selector"] == "#card"
+            && change["property"] == "background-color"
+            && (&change["was"], &change["then"])
+                == (&json!("rgb(220, 30, 30)"), &json!("rgb(20, 90, 200)"))
+    };
+    assert!(changes.unwrap().iter().any(is_the_colour), "{changes:?}");
+    offering.assert_is_as_written();
+
+    offering.try_on(1, &[]).unwrap();
+    offering
+        .window
+        .live_picture("the blue way on the live page", |_, picture| {
+            shows_at(picture, (100.0, 150.0), BLUE)
+        });
+    let shot = offering.session.ask(&["screenshot"]);
+    assert_eq!(shot["result"]["trial"]["option"], 1);
+    offering.try_on(2, &[70.0]).unwrap();
+    assert_eq!(offering.style("width"), "270px");
+    assert_eq!(offering.style("background-color"), "rgb(220, 30, 30)");
+    assert_eq!(offering.session.evaluate("document.styleSheets.length"), 1);
+    assert!(offering.try_on(2, &[101.0]).is_err());
+    assert!(offering.try_on(3, &[]).is_err());
+    assert_eq!(offering.style("width"), "270px");
+
+    let asked = offering.annotation();
+    let chosen = offering.choose(asked.seen(), Some(2), &[70.0]);
+    chosen.unwrap();
+    offering.assert_is_as_written();
+    let twice = offering.choose(asked.seen(), Some(2), &[70.0]);
+    assert!(
+        twice.is_ok(),
+        "the same choice again is no other: {twice:?}"
+    );
+    let another = offering.choose(asked.seen(), Some(1), &[]);
+    assert_eq!(another.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(offering.annotation().review.talk.len(), 2);
+
+    let session = &offering.session;
+    let handed = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
+    let choice = &handed["result"]["annotations"][0]["choice"];
+    assert_eq!(choice["option"], 2);
+    let css = choice["css"].as_str().unwrap();
+    assert!(css.contains("--more: 70px"), "{css}");
+    assert!(handed["page"]["prompt"].as_str().unwrap().contains(css));
+    let chosen = picture_in(path_in(&choice["picture"], "path"));
+    assert!(shows_at(&chosen, (300.0 * 2.0, 150.0 * 2.0), RED));
+
+    let name = offering.name.clone();
+    session.ask(&["feedback", "start", &name]);
+    let compared = |width: &str| {
+        Offering::write(
+            &offering.page,
+            &format!("background: rgb(220, 30, 30); width: {width}"),
+        );
+        session.ask(&["reload"]);
+        let done = session.ask(&["feedback", "done", &name, "広くした"]);
+        let comparison = done["result"]["annotation"]["after"]["comparison"].clone();
+        (comparison, done["page"]["differing"].clone())
+    };
+    let (comparison, differing) = compared("240px");
+    assert!(comparison["differing"].as_u64().unwrap() > 0);
+    let listed = differing[0]["differing"].as_array().unwrap();
+    let is_the_width = |told: &Value| {
+        told["property"] == "width" && told["then"] == "270px" && told["now"] == "240px"
+    };
+    assert!(listed.iter().any(is_the_width), "{listed:?}");
+    let id = name.parse().unwrap();
+    let text = "案と幅が違う".to_owned();
+    let answered = offering.window.ask(Request::FeedbackReply { id, text });
+    answered.unwrap();
+    session.ask(&["feedback", "start", &name]);
+    let (comparison, differing) = compared("calc(200px + 70px)");
+    assert_eq!(comparison["differing"], 0, "{differing}");
+    assert!(comparison["same"].as_u64().unwrap() > 0);
+}
+
+fn measures_ways(_: &World) {
+    let offering = Offering::begun();
+    let items = "<p class=item>x</p>".repeat(8);
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
+         <style>#card {{ width: 200px; height: 100px; color: rgb(0, 0, 0); \
+         transition: all 9s; margin: 100px 0 0 40px }} #card::before {{ content: 'a' }} \
+         #firm {{ width: 50px !important }}</style>\
+         <div id=card><i>i</i></div><div id=firm></div>{items}"
+    );
+    fs::write(&offering.page, body).unwrap();
+    offering.session.ask(&["reload"]);
+    let refused = offering.offer(r##"[{"name": "a", "css": "#firm { width: 90px }"}]"##);
+    let message = refused.json["error"]["message"].as_str().unwrap();
+    assert!(message.contains("何も変わりません"), "{message}");
+
+    let moving = "#card { width: 300px; i { color: rgb(1, 2, 3) } } \
+                  #card::before { content: 'b, c' } \
+                  @media (min-width: 9000px) { #card { height: 1px } } \
+                  @media (max-width: 9000px) { #card { height: 50px } }";
+    let many = ".item, .none { padding-left: 7px }";
+    let ways = json!([{"name": "動く", "css": moving}, {"name": "多い", "css": many}]);
+    let asked = offering.offer(&ways.to_string());
+    assert_eq!(asked.code, 0, "{}", asked.json);
+    let told = |change: &Value| {
+        ["selector", "property", "was", "then"].map(|of| change[of].as_str().unwrap().to_owned())
+    };
+    let changes = asked.json["page"]["options"][0]["changes"].as_array();
+    let mut changes: Vec<[String; 4]> = changes.unwrap().iter().map(told).collect();
+    changes.sort();
+    let expected = [
+        ["#card", "content", "\"a\"", "\"b, c\""],
+        ["#card", "height", "100px", "50px"],
+        ["#card", "width", "200px", "300px"],
+        [
+            "#card > i:nth-of-type(1)",
+            "color",
+            "rgb(0, 0, 0)",
+            "rgb(1, 2, 3)",
+        ],
+    ];
+    assert_eq!(changes, expected.map(|change| change.map(str::to_owned)));
+    let many = &asked.json["result"]["options"][1];
+    assert_eq!(
+        (&many["changes"], &many["left_out"]),
+        (&json!(5), &json!(3))
+    );
+}
+
+fn ends_a_trial(_: &World) {
+    let mut offering = Offering::begun();
+    let ask = |offering: &Offering| {
+        let asked = offering.offer(TWO_WAYS);
+        assert_eq!(asked.code, 0, "{}", asked.json);
+    };
+    ask(&offering);
+    offering.try_on(1, &[]).unwrap();
+    offering.session.ask(&["reload"]);
+    offering.assert_is_as_written();
+    offering.try_on(1, &[]).unwrap();
+    offering.window.freeze();
+    assert_eq!(offering.session.status()["result"]["trial"], Value::Null);
+    let frozen = offering.try_on(1, &[]);
+    assert!(frozen.is_err(), "{frozen:?}");
+    offering.window.ask(Request::Unfreeze).unwrap();
+    offering.assert_is_as_written();
+
+    offering.try_on(1, &[]).unwrap();
+    let id = offering.name.parse().unwrap();
+    let text = "どちらでもなく緑に".to_owned();
+    let answered = offering.window.ask(Request::FeedbackReply { id, text });
+    answered.unwrap();
+    offering
+        .session
+        .status_when("no trial after an answer", |status| {
+            status["result"]["trial"].is_null()
+        });
+    offering.assert_is_as_written();
+
+    offering.session.ask(&["feedback", "start", &offering.name]);
+    ask(&offering);
+    let old = offering.annotation().seen();
+    offering.choose(old, None, &[]).unwrap();
+    let kept = offering.session.ask(&["feedback", "list"]);
+    let kept = &kept["result"]["annotations"][0];
+    assert_eq!(
+        (&kept["state"], &kept["choice"]["option"]),
+        (&json!("handed"), &Value::Null)
+    );
+    offering.assert_is_as_written();
+
+    offering.session.ask(&["feedback", "start", &offering.name]);
+    ask(&offering);
+    offering.try_on(1, &[]).unwrap();
+    let elsewhere = offering.session.repo.join("other.html");
+    fs::write(&elsewhere, document("Other", "<div id=card></div>")).unwrap();
+    offering.session.open(&file_url(&elsewhere));
+    let moved = offering.try_on(1, &[]);
+    assert_eq!(moved.unwrap_err().code, ErrorCode::Conflict);
+    offering.session.open(&file_url(&offering.page));
+    offering.try_on(1, &[]).unwrap();
+    assert_eq!(offering.style("background-color"), "rgb(20, 90, 200)");
+    let Offering {
+        session,
+        window,
+        page,
+        name,
+    } = offering;
+    drop(window);
+    session.status_when("no trial without a window", |status| {
+        status["result"]["trial"].is_null()
+    });
+    let window = Window::open(&session);
+    let offering = Offering {
+        session,
+        window,
+        page,
+        name,
+    };
+    offering.assert_is_as_written();
 }
 
 struct Person<'a> {

@@ -118,6 +118,7 @@ pub fn session_view() -> SessionView {
         tabs: Vec::new(),
         agent_waits: None,
         steps: None,
+        trial: None,
     }
 }
 

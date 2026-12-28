@@ -18,6 +18,7 @@ use super::page::{
 };
 use super::replay::Course;
 use super::steps::{Hands, Heard, How, Place as PlaceOfAStep, StepBook};
+use super::trial::{Choosing, Offer, Task};
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher, is_blank};
 use crate::error::{Error, ErrorCode, Result};
@@ -34,7 +35,8 @@ use crate::model::{
     Target, Viewport,
 };
 use crate::outbox::Outbox;
-use crate::review::{self, Review, Speaker, Step, no_annotation};
+use crate::proposal::{Choice, Proposal, Trial};
+use crate::review::{self, Progress, Review, Seen, Speaker, Step, no_annotation, no_proposal};
 use crate::steps::Deed;
 use crate::wire::{HistoryStep, InputEvent, MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
@@ -371,6 +373,7 @@ pub(super) struct State {
     film: Option<Film>,
     notes: Vec<PlacedNote>,
     pub(super) scroll: (f64, f64),
+    pub(super) trial: Option<Trial>,
     published: Option<SessionView>,
 }
 
@@ -449,6 +452,7 @@ impl State {
             film: None,
             notes: Vec::new(),
             scroll: (0.0, 0.0),
+            trial: None,
             published: None,
             board,
         }
@@ -559,6 +563,7 @@ impl State {
             load_since: Some(self.load_since),
             agent_waits: Some(self.board.has_an_agent_waiting_at(Instant::now())),
             steps: Some(self.steps.glance()),
+            trial: self.trial.clone(),
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -956,6 +961,7 @@ impl State {
         self.thaw();
         self.picture = None;
         self.no_picture = None;
+        self.trial = None;
         self.file_chooser = None;
         self.can_go_back = false;
         self.can_go_forward = false;
@@ -981,11 +987,15 @@ impl State {
             annotations,
             ..
         } = self.board.feedback();
-        let reported = annotations.into_iter().filter_map(|a| a.review.after);
+        let judged = annotations.into_iter().flat_map(|a| {
+            let reported = a.review.after.map(|after| after.frame);
+            let chosen = a.review.choice.and_then(|choice| choice.frame);
+            [reported, chosen].into_iter().flatten()
+        });
         needed.extend(
             frames
                 .into_iter()
-                .chain(reported.map(|after| after.frame))
+                .chain(judged)
                 .chain(self.frozen.clone())
                 .map(|f| f.path),
         );
@@ -1085,6 +1095,12 @@ struct Worker {
     lease: Duration,
     last_message: Instant,
     ended: Arc<Mutex<Option<Ended>>>,
+}
+
+fn sheet_of(offered: &[Proposal], option: usize, values: &[f64]) -> Result<String> {
+    let place = option.checked_sub(1);
+    let proposal = place.and_then(|place| offered.get(place));
+    proposal.ok_or_else(|| no_proposal(option))?.sheet(values)
 }
 
 fn is_near(one: CssRect, other: CssRect) -> bool {
@@ -1360,6 +1376,11 @@ impl Worker {
         let restart = self.state.board.restart_after(self.restarts_followed);
         self.tend_the_film(now);
         if let Some(live) = &mut self.live {
+            if let Some(trial) = &self.state.trial
+                && !self.state.board.is_tried(trial.annotation)
+            {
+                live.page.take_the_trial_off(&mut self.state);
+            }
             live.page.tick(&mut self.state, now);
             if let Some(reason) = live.process.exited() {
                 self.crash(&reason);
@@ -1919,6 +1940,18 @@ impl Worker {
             Request::FeedbackPrompt => return self.order_prompt(answer),
             Request::FeedbackStart { id } => self.take_a_step(id, Step::Start),
             Request::FeedbackAsk { id, text } => self.take_a_step(id, Step::Ask(text)),
+            Request::FeedbackOffer {
+                id,
+                text,
+                proposals,
+            } => return self.offer(id, text, proposals, answer),
+            Request::FeedbackTry { trial } => return self.try_on(trial, answer),
+            Request::FeedbackChoose {
+                seen,
+                option,
+                values,
+                words,
+            } => return self.choose(seen, (option, values), words, answer),
             Request::FeedbackReport {
                 id,
                 text,
@@ -2118,14 +2151,124 @@ impl Worker {
         let may_report = review::check(&feedback, id, &Step::Report(text.clone(), None));
         let frame = feedback.frame_of(id).cloned();
         let frame = may_report.and_then(|()| frame.ok_or_else(|| no_annotation(id)));
+        let of_it = feedback.annotations.into_iter().find(|a| a.id == id);
+        let choice = of_it.and_then(|annotation| annotation.review.choice);
         match (frame, &mut self.live) {
             (Ok(frame), Some(live)) => {
-                let finding = Finding { id, text, frame };
-                live.page.photograph_a_finding(&self.state, finding, answer);
+                let finding = Finding {
+                    id,
+                    text,
+                    frame,
+                    comparison: None,
+                };
+                let state = &mut self.state;
+                live.page
+                    .photograph_a_finding(state, finding, choice, answer);
             }
             (Ok(_), None) => reply(answer, Err(not_ready(&self.state.phase))),
             (Err(error), _) => reply(answer, Err(error)),
         }
+    }
+
+    fn put_a_task(&mut self, task: Result<Task>, answer: Answers) {
+        match (task, &mut self.live) {
+            (Ok(task), Some(live)) => live.page.try_on(&mut self.state, task, answer),
+            (Ok(_), None) => reply(answer, Err(not_ready(&self.state.phase))),
+            (Err(error), _) => reply(answer, Err(error)),
+        }
+    }
+
+    fn offer(&mut self, id: u64, text: String, proposals: Vec<Proposal>, answer: Answers) {
+        let feedback = self.state.board.feedback();
+        let step = Step::Offer(text.clone(), proposals.clone());
+        let task = review::check(&feedback, id, &step).and_then(|()| {
+            let frame = feedback.frame_of(id).cloned();
+            Ok(Task::Offer(Offer {
+                id,
+                text,
+                proposals,
+                frame: frame.ok_or_else(|| no_annotation(id))?,
+            }))
+        });
+        self.put_a_task(task, answer);
+    }
+
+    fn try_on(&mut self, trial: Option<Trial>, answer: Answers) {
+        let feedback = self.state.board.feedback();
+        let task = match trial {
+            None => Ok(Task::Put {
+                trial: None,
+                css: String::new(),
+                frame: None,
+            }),
+            Some(trial) => {
+                let id = trial.annotation;
+                let of_it = feedback.annotations.iter().find(|a| a.id == id);
+                let offered = of_it.map_or(&[][..], |a| a.review.offered());
+                sheet_of(offered, trial.option, &trial.values).and_then(|css| {
+                    let frame = feedback.frame_of(id).cloned();
+                    Ok(Task::Put {
+                        trial: Some(trial),
+                        css,
+                        frame: Some(frame.ok_or_else(|| no_annotation(id))?),
+                    })
+                })
+            }
+        };
+        self.put_a_task(task, answer);
+    }
+
+    fn choose(
+        &mut self,
+        Seen { id, changed }: Seen,
+        (option, values): (Option<usize>, Vec<f64>),
+        words: String,
+        answer: Answers,
+    ) {
+        let feedback = self.state.board.feedback();
+        let Some(annotation) = feedback.annotations.iter().find(|a| a.id == id) else {
+            return reply(answer, Err(no_annotation(id)));
+        };
+        let review = &annotation.review;
+        let is_chosen = |choice: &Choice| choice.is_the_same_as(option, &values);
+        if review.progress == Progress::Handed
+            && review.changed == changed + 1
+            && review.choice.as_ref().is_some_and(is_chosen)
+        {
+            let annotation = Box::new(annotation.clone());
+            return reply(answer, Ok(plain(Reply::Annotation(annotation))));
+        }
+        let choice = Box::new(Choice {
+            option,
+            values: Vec::new(),
+            css: String::new(),
+            changes: Vec::new(),
+            left_out: 0,
+            frame: None,
+        });
+        let step = Step::Choose {
+            changed,
+            choice,
+            words: words.clone(),
+        };
+        let Some(option) = option else {
+            let kept = self.take_a_step(id, step);
+            return reply(answer, kept.map(plain));
+        };
+        let task = review::check(&feedback, id, &step).and_then(|()| {
+            let css = sheet_of(review.offered(), option, &values)?;
+            let frame = feedback.frame_of(id).cloned();
+            Ok(Task::Choose(Choosing {
+                id,
+                changed,
+                option,
+                values,
+                words,
+                css,
+                frame: frame.ok_or_else(|| no_annotation(id))?,
+            }))
+        });
+        self.put_a_task(task, answer);
     }
 
     fn delete_annotation(&mut self, id: u64) -> Result<Reply> {

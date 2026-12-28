@@ -40,6 +40,10 @@ run() {                       # run <name> <command> [args...]
       echo "   hint: noa-pty tests need openpty and noa-ipc/noa-app ctl tests bind loopback;"
       echo "         a sandbox denies both (PermissionDenied): rerun with the sandbox disabled"
     fi
+    if [ "$(id -u)" = 0 ] && [ "$name" = web-preview ]; then
+      echo "   hint: run as a user that is not root: Chromium does not start as root with its"
+      echo "         sandbox, and root may read the files that some tests expect to be refused"
+    fi
     if grep -qE 'failed to (download|get|load)|Could not resolve host|no matching package named' "$log"; then
       echo "   hint: a dependency could not be fetched; with dependencies already fetched,"
       echo "         export CARGO_NET_OFFLINE=true (a widget's own dependencies may still need the network)"
@@ -76,7 +80,8 @@ boundaries() { python3 -I -B scripts/check-boundaries.py --cargo; }
 # widgets/scaffold, widgets/workflow, widgets/ember, widgets/agent-usage and widgets/widget-host are crates of their own, outside the
 # workspace. Each is built with its tests everywhere; the tests run on macOS
 # only, because some expect the text widths of macOS's system fonts. The
-# exception is widgets/agent-usage, widgets/tasks, widgets/scaffold, widgets/workflow, widgets/ember and widgets/widget-host (no
+# exceptions are widgets/web-preview, whose tests run everywhere but for the few
+# named below, and widgets/agent-usage, widgets/tasks, widgets/scaffold, widgets/workflow, widgets/ember and widgets/widget-host (no
 # font-dependent test), whose tests run everywhere. Which widget ships on which
 # platform is dev/scaffold/registry.json's to say, checked by the registration
 # checker.
@@ -96,8 +101,37 @@ widget_host=widgets/widget-host/Cargo.toml
 widget_check() {
   echo "$1" >>.verify/manifests
   cargo build --manifest-path "$1" --locked --all-targets || return
-  [ "$os" = Darwin ] || return 0
-  cargo test --manifest-path "$1" --locked
+  if [ "$os" = Darwin ]; then
+    cargo test --manifest-path "$1" --locked
+  elif [ "$1" = "$web_preview" ]; then
+    web_preview_tests_off_macos
+  fi
+}
+# The web preview's tests that run a program only macOS has: avconvert, which
+# makes the MP4, sandbox-exec, or its /usr/bin/time -l. Every other test runs
+# everywhere, a new one too.
+web_preview_macos_tests=(
+  drawing::a_comparison_that_was_handed_over_is_no_failure
+  drawing::a_damaged_movie_is_refused_without_its_size_in_memory
+  drawing::a_huge_picture_file_is_refused_without_its_size_in_memory
+  drawing::a_picture_that_is_larger_than_its_movie_says_is_not_decoded
+  drawing::a_video_that_was_made_smaller_is_reported_as_it_is
+  drawing::an_error_names_no_file_that_is_gone
+  drawing::an_mp4_lasts_as_long_as_the_recording_however_it_ends
+  drawing::an_old_recording_goes_once_the_new_one_is_handed_over_and_not_before
+)
+web_preview_macos_scenarios=(
+  "a recording goes on behind a popup"
+  "a recording has a plain and an annotated video"
+  "before and after stand side by side"
+)
+web_preview_tests_off_macos() {
+  local name tests=() scenarios=()
+  for name in "${web_preview_macos_tests[@]}"; do tests+=(--skip "$name"); done
+  for name in "${web_preview_macos_scenarios[@]}"; do scenarios+=(--skip "$name"); done
+  cargo test --manifest-path "$web_preview" --locked --lib --bins --test guard || return
+  cargo test --manifest-path "$web_preview" --locked --test control_cli -- "${tests[@]}" || return
+  cargo test --manifest-path "$web_preview" --locked --test e2e -- "${scenarios[@]}"
 }
 usage_check() {
   echo "$1" >>.verify/manifests
@@ -302,7 +336,7 @@ summary="verify: ok"; [ "${#failed[@]}" -gt 0 ] && summary="verify: FAILED: ${fa
 [ "$full" = 1 ] && [ -z "$part" ] && [ -z "$(git status --porcelain)" ] && echo "$summary" >".verify/baseline-$(git rev-parse HEAD)"
 not_covered="GUI behaviour and visual parity (by hand), GPU pixel checks when no adapter is present (their validation runs on wgpu's noop backend)"
 [ "$os" = Linux ] || not_covered="clippy and desktop-file validation (Linux only, as in CI), $not_covered"
-[ "$os" = Darwin ] || not_covered="the dashboard's tests (macOS only; it is built), $not_covered"
+[ "$os" = Darwin ] || not_covered="the tests of the widgets that expect macOS's fonts (macOS only; they are built), the web preview's MP4 and memory tests (macOS only), $not_covered"
 [ -n "$part" ] && not_covered="the checks outside --part $part, $not_covered"
 echo "not covered: $not_covered"
 echo "$summary"

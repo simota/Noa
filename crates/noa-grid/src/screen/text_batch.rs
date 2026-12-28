@@ -15,9 +15,9 @@
 use std::ops::Range;
 
 use noa_core::Color;
-use noa_vt::{TextToken, TextTokens};
+use noa_vt::{SgrAttr, TextToken, TextTokens};
 
-use super::line_batch::{BatchRow, StyleMemo};
+use super::line_batch::BatchRow;
 use super::*;
 use crate::scrollback::{
     MAX_TEXT_RUNS, PagedScrollback, TextRow, TextUnit, wide_units, write_units,
@@ -106,6 +106,70 @@ impl BatchRow for TextRec {
     }
 }
 
+/// Longest SGR unit an [`SgrCache`] keeps (a truecolor pen takes 19 bytes),
+/// and the most attributes one may decode to.
+const SGR_KEY_MAX: usize = 24;
+const SGR_ATTRS_MAX: usize = 3;
+/// Slots of an [`SgrCache`], a power of two.
+const SGR_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct SgrSlot {
+    /// The unit, zero-padded. All zero in an unused slot, which no unit is.
+    key: [u64; SGR_KEY_MAX / 8],
+    attrs: [SgrAttr; SGR_ATTRS_MAX],
+    len: u8,
+}
+
+/// Decoded SGR units by their bytes. Highlighted output repeats a handful of
+/// units, one per word, and what a unit decodes to does not depend on the
+/// pen, however the pens it moves between alternate.
+struct SgrCache {
+    slots: [SgrSlot; SGR_SLOTS],
+    decoded: Vec<SgrAttr>,
+}
+
+impl Default for SgrCache {
+    fn default() -> Self {
+        SgrCache {
+            slots: [SgrSlot {
+                key: [0; SGR_KEY_MAX / 8],
+                attrs: [SgrAttr::Reset; SGR_ATTRS_MAX],
+                len: 0,
+            }; SGR_SLOTS],
+            decoded: Vec::new(),
+        }
+    }
+}
+
+impl SgrCache {
+    #[inline]
+    fn decode(&mut self, unit: &[u8]) -> &[SgrAttr] {
+        if unit.len() > SGR_KEY_MAX {
+            noa_vt::parse_plain_sgr_unit(unit, &mut self.decoded);
+            return &self.decoded;
+        }
+        let mut bytes = [0; SGR_KEY_MAX];
+        bytes[..unit.len()].copy_from_slice(unit);
+        let (words, _) = bytes.as_chunks::<8>();
+        let key = [0, 1, 2].map(|i| u64::from_le_bytes(words[i]));
+        let mix = (key[0] ^ key[1].rotate_left(21) ^ key[2].rotate_left(42))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = &mut self.slots[(mix >> (64 - SGR_SLOTS.ilog2())) as usize];
+        if slot.key != key {
+            noa_vt::parse_plain_sgr_unit(unit, &mut self.decoded);
+            let len = self.decoded.len();
+            if len > SGR_ATTRS_MAX {
+                return &self.decoded;
+            }
+            slot.key = key;
+            slot.attrs[..len].copy_from_slice(&self.decoded);
+            slot.len = len as u8;
+        }
+        &slot.attrs[..usize::from(slot.len)]
+    }
+}
+
 /// A line parsed into [`BatchText`].
 struct ParsedLine {
     /// Where its text starts, as in [`TextRec`].
@@ -126,8 +190,7 @@ impl BatchText {
         &mut self,
         tokens: &mut TextTokens<'_>,
         screen: &mut Screen,
-        memo: &mut StyleMemo,
-        sgr: &mut Vec<noa_vt::SgrAttr>,
+        sgr: &mut SgrCache,
         blank: Color,
         x: usize,
     ) -> Option<ParsedLine> {
@@ -143,19 +206,8 @@ impl BatchText {
         let crlf = loop {
             match tokens.next()? {
                 TextToken::Sgr(unit) => {
-                    let pen = screen.cursor.pen();
-                    template = match memo.lookup(&pen, unit, &[]) {
-                        Some(known) => {
-                            screen.cursor.set_pen(known.pen_after);
-                            known.template
-                        }
-                        None => {
-                            screen.apply_plain_sgr_run(unit, sgr);
-                            let template = screen.pen_template();
-                            memo.insert(pen, unit, &[], template, screen.cursor.pen());
-                            template
-                        }
-                    };
+                    screen.cursor.apply_sgr(sgr.decode(unit));
+                    template = screen.pen_template();
                 }
                 TextToken::Text(text, ascii) => {
                     if ascii && !wide {
@@ -245,15 +297,14 @@ impl Screen {
         let mut batch = self.begin_batch::<TextRec>();
         let blank = batch.blank.bg;
         let mut text = BatchText::default();
-        let mut memo = StyleMemo::default();
-        let mut sgr = Vec::new();
+        let mut sgr = SgrCache::default();
         let mut x = usize::from(self.cursor.x);
         let mut last_printed = None;
         let mut rest = TextTokens::new(data);
         while !rest.remainder().is_empty() {
             let pen = self.cursor.pen();
             let mut tokens = rest.clone();
-            let parsed = text.parse_line(&mut tokens, self, &mut memo, &mut sgr, blank, x);
+            let parsed = text.parse_line(&mut tokens, self, &mut sgr, blank, x);
             let Some(line) = parsed else {
                 self.cursor.set_pen(pen);
                 break;

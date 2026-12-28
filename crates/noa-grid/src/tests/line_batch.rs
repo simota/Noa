@@ -744,6 +744,8 @@ fn text_fuzz_body(seed: u64, cols: u64, lines: usize) -> Vec<u8> {
     const SGRS: &[&str] = &[
         "\x1b[31m", "\x1b[1m", "\x1b[m", "\x1b[m", "\x1b[0m", "\x1b[38;5;196m",
         "\x1b[38;2;1;2;3m", "\x1b[4:3;58;5;9m", "\x1b[7m",
+        // More attributes, and more bytes, than an `SgrCache` slot holds.
+        "\x1b[0;1;3;9;32m", "\x1b[38;2;200;100;250;1m", "\x1b[38;2;200;100;250;1;4;9;53m",
     ];
     let mut st = seed;
     let mut out = String::new();
@@ -755,7 +757,9 @@ fn text_fuzz_body(seed: u64, cols: u64, lines: usize) -> Vec<u8> {
                 0 => out.push_str(HARD[pick(HARD.len())]),
                 1 => out.push_str("\x1b[44m"),
                 2 => out.push_str("\x1b[42mbg\x1b[49m"),
-                3..=14 => out.push_str(SGRS[pick(SGRS.len())]),
+                // More different units than the cache has slots.
+                3..=5 => out.push_str(&format!("\x1b[38;5;{}m", pick(256))),
+                6..=16 => out.push_str(SGRS[pick(SGRS.len())]),
                 _ => out.push_str(WORDS[pick(WORDS.len())]),
             }
         }

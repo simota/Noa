@@ -1,7 +1,7 @@
 //! Paged, style-interned scrollback storage.
 //!
 //! Ghostty analog: `PageList` in `page.zig` — history is kept as a deque of
-//! fixed-target byte "pages", each an append-only arena of `PackedCell`s plus a
+//! fixed-target byte "pages", each an append-only arena of packed rows plus a
 //! page-local `StyleTable`. Unlike Ghostty's shared `PageList` (which also backs
 //! the active screen and therefore needs style refcounting), noa only interns
 //! *scrollback*: history rows never mutate after being pushed, so a page's styles
@@ -12,6 +12,18 @@
 //! and materialized back to `Row`/`Cell` on the way out ([`PagedScrollback::row`]
 //! / [`PagedScrollback::for_each_row`]), so the renderer's `FrameSnapshot`
 //! boundary is unchanged.
+//!
+//! ## Row forms
+//!
+//! Terminal output is mostly text in a few styles, so a row is packed as its
+//! text, one byte (ASCII) or one UTF-16 unit per cell, followed by the runs of
+//! columns that share a style ([`RowForm`]). A row neither can express (a
+//! grapheme cluster, more than [`MAX_TEXT_RUNS`] runs) keeps one 8-byte
+//! `PackedCell` per cell. Writing history is the part of a flood that always
+//! misses the cache, which is what the smaller forms save.
+//!
+//! `scrollback-limit` bills every form as `PackedCell`s: how many rows a limit
+//! keeps does not depend on what they hold, and their real size is smaller.
 //!
 //! ## Deferred sealing (the bulk-output fast path)
 //!
@@ -311,6 +323,9 @@ fn packed_word_base(style: StyleId, flags: PackedFlags) -> u64 {
     (style.0 as u64) << 32 | (flags.bits() as u64) << 48
 }
 
+/// Slots of [`StyleTable::recent`], a power of two.
+const RECENT_STYLES: usize = 64;
+
 /// Append-only style pool for one page, with an interning lookup.
 #[derive(Clone)]
 struct StyleTable {
@@ -320,11 +335,12 @@ struct StyleTable {
     /// rows, even whole pages at a time, so nearly every intern short-circuits
     /// here instead of paying the hash lookup.
     last: (Style, StyleId),
-    /// The entry `last` displaced. Styled output commonly alternates between
-    /// two pens (a colored word and the default around it, a link and the
-    /// plain text after it), so checking it before the hash lookup turns
+    /// Entries interned lately, in the slot [`Self::recent_slot`] gives them.
+    /// Styled output alternates between a few pens (a highlighted source line
+    /// has one per token), so checking here before the hash lookup turns
     /// those alternations into a 20-byte compare instead of a SipHash probe.
-    prev: (Style, StyleId),
+    /// Every slot holds a valid entry, the default style from the start.
+    recent: [(Style, StyleId); RECENT_STYLES],
 }
 
 impl StyleTable {
@@ -335,7 +351,7 @@ impl StyleTable {
             styles: vec![Style::default()],
             lookup,
             last: (Style::default(), StyleId(0)),
-            prev: (Style::default(), StyleId(0)),
+            recent: [(Style::default(), StyleId(0)); RECENT_STYLES],
         }
     }
 
@@ -351,7 +367,7 @@ impl StyleTable {
             styles,
             lookup,
             last: (Style::default(), StyleId(0)),
-            prev: (Style::default(), StyleId(0)),
+            recent: [(Style::default(), StyleId(0)); RECENT_STYLES],
         }
     }
 
@@ -367,24 +383,33 @@ impl StyleTable {
         self.intern_uncached(style)
     }
 
-    #[cold]
     fn intern_uncached(&mut self, style: Style) -> (StyleId, bool) {
-        if self.prev.0 == style {
-            std::mem::swap(&mut self.last, &mut self.prev);
+        let slot = Self::recent_slot(&style);
+        if self.recent[slot].0 == style {
+            self.last = self.recent[slot];
             return (self.last.1, false);
         }
-        let id = match self.lookup.get(&style) {
-            Some(&id) => id,
+        let (id, is_new) = match self.lookup.get(&style) {
+            Some(&id) => (id, false),
             None => {
                 let id = StyleId(self.styles.len() as u16);
                 self.styles.push(style);
                 self.lookup.insert(style, id);
-                self.prev = std::mem::replace(&mut self.last, (style, id));
-                return (id, true);
+                (id, true)
             }
         };
-        self.prev = std::mem::replace(&mut self.last, (style, id));
-        (id, false)
+        self.last = (style, id);
+        self.recent[slot] = self.last;
+        (id, is_new)
+    }
+
+    #[inline]
+    fn recent_slot(style: &Style) -> usize {
+        let colors = u64::from(style.fg) | u64::from(style.bg) << 32;
+        let rest = u64::from(style.meta) | u64::from(style.link) << 32;
+        let mix = (colors ^ rest.rotate_left(29) ^ u64::from(style.underline).rotate_left(13))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mix >> (64 - RECENT_STYLES.ilog2())) as usize
     }
 
     fn get(&self, id: StyleId) -> Style {
@@ -402,7 +427,7 @@ impl StyleTable {
         self.lookup.clear();
         self.lookup.insert(Style::default(), StyleId(0));
         self.last = (Style::default(), StyleId(0));
-        self.prev = (Style::default(), StyleId(0));
+        self.recent = [(Style::default(), StyleId(0)); RECENT_STYLES];
     }
 }
 

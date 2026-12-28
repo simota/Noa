@@ -231,6 +231,10 @@ impl Handler for Terminal {
             self.modes.autowrap() && !self.modes.insert_mode() && self.charset.active_is_ascii();
         let lnm = self.modes.linefeed_newline();
         let mut attrs = Vec::new();
+        // Lines the batch cannot take tend to come in stretches (a script
+        // with combining marks), and finding out costs parsing the line: each
+        // refusal in a row doubles the lines replayed before the next try.
+        let (mut refusals, mut wait) = (0u32, 0u32);
         let mut tokens = TextTokens::new(data);
         while let Some(token) = tokens.next() {
             match token {
@@ -246,9 +250,17 @@ impl Handler for Terminal {
                     }
                     let scrolls = batchable && self.active().can_batch_lines();
                     self.execute_c0(0x0a);
-                    if scrolls && !tokens.remainder().is_empty() {
+                    if wait > 0 {
+                        wait -= 1;
+                    } else if scrolls && !tokens.remainder().is_empty() {
                         let rest = tokens.remainder();
                         let consumed = self.active_mut().apply_text_line_batch(rest, lnm);
+                        refusals = if consumed == 0 {
+                            (refusals + 1).min(5)
+                        } else {
+                            0
+                        };
+                        wait = (1 << refusals) - 1;
                         tokens = TextTokens::new(&rest[consumed..]);
                     }
                 }

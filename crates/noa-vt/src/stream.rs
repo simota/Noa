@@ -389,6 +389,13 @@ enum LineBatch {
     Text,
 }
 
+/// A line whose first [`DENSE_SGRS`] SGRs have on average less than
+/// [`DENSE_RUN`] bytes of text each is left out of a batch: with a pen per
+/// cell or two there is nothing to amortize, and the regular paths hand its
+/// packing to a worker thread.
+const DENSE_SGRS: usize = 16;
+const DENSE_RUN: usize = 3;
+
 /// Scan a run of complete lines shaped `(text | sgr)* (CR)? LF` (`text`
 /// valid UTF-8 without C0 controls or `DEL`, `sgr` a whole plain SGR —
 /// [`crate::sgr::scan_plain_sgr`]) at the head of `bytes`, returning the
@@ -408,6 +415,8 @@ fn scan_line_batch(bytes: &[u8]) -> Option<(usize, LineBatch)> {
         let mut p = end;
         let mut line_kind = LineBatch::Ascii;
         let mut text_runs = 0;
+        let mut text_len = 0;
+        let mut sgrs = 0;
         loop {
             match bytes.get(p) {
                 Some(b'\n') => {
@@ -423,6 +432,10 @@ fn scan_line_batch(bytes: &[u8]) -> Option<(usize, LineBatch)> {
                         break 'lines;
                     };
                     p += len;
+                    sgrs += 1;
+                    if sgrs == DENSE_SGRS && text_len < DENSE_SGRS * DENSE_RUN {
+                        break 'lines;
+                    }
                     line_kind = line_kind.max(LineBatch::SgrAscii);
                 }
                 Some(&b) if is_run_byte(b) => {
@@ -436,6 +449,7 @@ fn scan_line_batch(bytes: &[u8]) -> Option<(usize, LineBatch)> {
                     }
                     p += len;
                     text_runs += 1;
+                    text_len += len;
                     if !ascii || text_runs > 1 {
                         line_kind = LineBatch::Text;
                     }

@@ -46,13 +46,13 @@ const MEMO_ENTRIES: usize = 8;
 /// starting pen and the unit bytes, so `(pen_before, lead ++ tail)` fully
 /// determines the line's cell template and the pen it leaves behind.
 #[derive(Clone, Copy)]
-pub(super) struct StyleMemoEntry {
+struct StyleMemoEntry {
     pen_before: Pen,
     key: [u8; MEMO_KEY_MAX],
     key_len: u8,
     lead_len: u8,
-    pub(super) template: Cell,
-    pub(super) pen_after: Pen,
+    template: Cell,
+    pen_after: Pen,
 }
 
 /// A tiny per-batch-call LRU-ish ring of styled-line outcomes: a flood
@@ -60,13 +60,13 @@ pub(super) struct StyleMemoEntry {
 /// span, so after the first few lines every line's template/pen come from
 /// a byte-compare instead of a full SGR lex+parse+apply.
 #[derive(Default)]
-pub(super) struct StyleMemo {
+struct StyleMemo {
     entries: [Option<StyleMemoEntry>; MEMO_ENTRIES],
     next_slot: usize,
 }
 
 impl StyleMemo {
-    pub(super) fn lookup(&self, pen: &Pen, lead: &[u8], tail: &[u8]) -> Option<&StyleMemoEntry> {
+    fn lookup(&self, pen: &Pen, lead: &[u8], tail: &[u8]) -> Option<&StyleMemoEntry> {
         let key_len = lead.len() + tail.len();
         if key_len > MEMO_KEY_MAX {
             return None;
@@ -80,7 +80,7 @@ impl StyleMemo {
         })
     }
 
-    pub(super) fn insert(
+    fn insert(
         &mut self,
         pen_before: Pen,
         lead: &[u8],
@@ -281,7 +281,7 @@ impl Screen {
     /// Apply each plain SGR unit of `run` to the pen, reusing `buf` for the
     /// decoded attributes. Unit-at-a-time application matches the per-byte
     /// dispatch order exactly.
-    pub(super) fn apply_plain_sgr_run(&mut self, run: &[u8], buf: &mut Vec<SgrAttr>) {
+    fn apply_plain_sgr_run(&mut self, run: &[u8], buf: &mut Vec<SgrAttr>) {
         for unit in PlainSgrUnits::new(run) {
             noa_vt::parse_plain_sgr_unit(unit, buf);
             self.cursor.apply_sgr(buf);

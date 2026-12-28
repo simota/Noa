@@ -73,6 +73,6 @@ With the skill named, k2 (a large review) scored 86, 86 and 0 with A, whose scri
 - `scripts/verify.sh` fails here on tests that fail on the base too: no IPv6, root user, no MP4 encoder, no `desktop-file-validate`.
 - The smaller model rarely loads a skill on its own (about 41 % of the prompts, 0 of 36 tasks); that is not solved.
 - The tasks no longer separate the versions for a strong model. The next round needs tasks on which A fails.
-- The gate does not run the two test files of the helper scripts, which is how 20 failing tests went unseen.
+- `scripts/verify.sh` runs the two test files of the helper scripts since this change; before, 20 failing tests went unseen. They have not run on macOS yet.
 
-To undo: revert the commit that added this file. Nothing else was changed; installed copies follow with `noa +skills update` of a Noa built from it.
+To undo: revert the commits that name the skills, this report and `scripts/verify.sh`; installed copies follow with `noa +skills update` of a Noa built from it.

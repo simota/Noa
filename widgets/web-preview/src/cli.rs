@@ -148,10 +148,11 @@ prompt made from what is left for you to do. Each annotation has a \"state\":
 \"written\" (the person has not handed it over, or has rewritten it), \"handed\",
 \"working\", \"asked\", \"reported\" or \"accepted\", and a \"talk\". start takes an
 annotation up and prints it; ask and done are refused until then, and again
-after the person has said something new. ask puts a question to the person. done reports what was changed
-and shows the person a picture of the tab, scrolled to where the annotation was
-made, beside the one it was made on; the tab must show the same path at the
-same viewport, or nothing is reported. --no-picture reports the words alone.
+after the person has said something new. ask puts a question to the person. done
+reports what was changed and shows the person a picture of the tab, scrolled to
+where the annotation was made, beside the one it was made on; the tab must show
+the same path at the same viewport, or nothing is reported. --no-picture reports
+the words alone.
 Only the person accepts an annotation, or sends it back with an answer. wait
 answers with the list and the prompt as soon as the person has handed something
 over (\"why\": \"handed\"), has accepted everything (\"accepted\") or has taken

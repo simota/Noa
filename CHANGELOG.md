@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Web Preview: an annotation carries a review to and fro. An agent waits for the
+  annotations with `web-preview-control feedback wait`, takes one up with `start`,
+  asks with `ask` and reports with `done`, which photographs the page where the
+  annotation was made. The person hands annotations over with 渡す, answers or
+  sends them back, compares 修正前 with 修正後, and finishes them with これでよい.
 - `web-preview-control`: `click`, `type`, `press` and `upload` wait for an element
   or an address with `--until-selector` and `--until-url-path`, and `wait` does so
   alone. They, `open` and `reload` count the errors and failed requests since, and

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.51] - 2026-12-28
+
+A person and an agent can review a web page together through annotations, and
+an agent can wait for and check what each of its actions did.
+
 ### Added
 
 - Web Preview: an annotation carries a review to and fro. An agent waits for the

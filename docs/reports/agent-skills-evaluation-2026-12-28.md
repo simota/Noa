@@ -55,7 +55,7 @@ A smaller model on k1-k6, 3 runs each, A against the final files (reported, not 
 | | A | final | cost |
 |---|---|---|---|
 | End to end (it loaded no skill in 36 runs, so the difference is chance) | 88.7 | 86.3 | 1.00 |
-| Skill named in the prompt | 95.7 | 100 | 0.91 |
+| Skill named in the prompt | 95.7 | 100 | 0.94 |
 
 With the skill named, k2 (a large review) scored 86, 86 and 0 with A, whose script stopped in every run, and 100 three times with the final files at 0.61 of the cost.
 

@@ -602,3 +602,105 @@ Looked at and not changed:
   less. It needs a vendored or upstream change.
 - Ember's `Cargo.lock` has other patch versions of about 112 crates than the
   rest: about 100 s of a build from no artifacts.
+
+## Program output: history as text, batches of any text (2026-12-28)
+
+Program output is seldom plain ASCII: a word is colored, a line is Japanese.
+Such lines were printed cell by cell and scrolled one at a time, at half the
+speed of plain ASCII or less, and every row that left the screen was written to
+history at 8 bytes per cell. With history bounded at 1 MiB, plain ASCII ran
+1.4 times as fast, without history 3.7 times: the writes always miss the cache.
+
+- History rows are stored as text, one byte (ASCII) or UTF-16 unit per cell,
+  plus style runs. Rows that do not fit, such as those with combining marks,
+  keep the old form. `scrollback-limit` bills as before, so it keeps the same
+  rows.
+- Lines of any text with SGRs anywhere scroll in one batch
+  (`Handler::print_text_lines`); a row that only passes through goes to history
+  without being written to the screen. Lines with a tab, `CSI K` or a combining
+  mark do not, nor does a pen per one or two cells.
+- Blank rows are copied instead of filled per cell, and the styles and SGRs
+  seen lately are looked up without hashing.
+
+Baseline: `5a01a11`. Linux 6.18 VM, 4 CPUs (Xeon 2.1 GHz), 15 GB of memory,
+release profile, `scrollback-limit` at its default.
+
+### Parser and grid, no window
+
+`feed_bench` on the 48 MiB files of `bench/gen_output_shapes.py`. MiB/s, median
+[min-max] of 3 runs per side, alternating. CPU in seconds for two passes over the
+file, all threads.
+
+| Output | Grid, bytes per read | Baseline | After | CPU | Peak RSS, MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| build | 200x50, 64 KiB | 108 [106-110] | 219 [196-228] | 0.93 → 0.48 | 102 → 63 |
+| ascii | 200x50, 64 KiB | 236 [218-254] | 348 [308-386] | 0.47 → 0.33 | 102 → 62 |
+| source | 200x50, 64 KiB | 134 [122-136] | 155 [149-171] | 1.39 → 0.67 | 125 → 66 |
+| prose | 200x50, 64 KiB | 109 [106-117] | 249 [239-260] | 1.01 → 0.42 | 113 → 68 |
+| grep | 200x50, 64 KiB | 100 [89-103] | 107 [95-115] | 1.83 → 1.54 | 127 → 80 |
+| tabs | 200x50, 64 KiB | 104 [96-106] | 143 [140-146] | 0.96 → 0.71 | 102 → 62 |
+| build | 200x50, 4 KiB | 108 [106-112] | 136 [122-138] | 0.94 → 0.74 | 102 → 63 |
+| ascii | 200x50, 4 KiB | 149 [145-150] | 218 [207-222] | 0.69 → 0.48 | 102 → 62 |
+| build | 80x24, 64 KiB | 106 [104-107] | 226 [217-237] | 0.95 → 0.46 | 102 → 63 |
+| source | 80x24, 64 KiB | 127 [118-140] | 153 [151-157] | 1.49 → 0.67 | 126 → 66 |
+| source | 200x50, 4 KiB | 129 [120-134] | 124 [123-126] | 1.44 → 0.81 | 126 → 66 |
+| **source** | **80x24, 4 KiB** | **145 [137-147]** | **123 [120-124]** | 1.30 → 0.82 | 120 → 66 |
+
+The last row is slower: the baseline packed those rows on a worker thread, which
+took 1.6 times the CPU. The pty reader fills reads to 64 KiB during a flood (over
+half of them are full, the mean is 51 KB), so it is not what a flood meets.
+
+Reading history back, same digests, two runs per side:
+
+| `bench_history`, `bench_hover`, `bench_search_images` | Baseline | After |
+| --- | ---: | ---: |
+| frame from history, p50 | 30 µs | 7-12 µs |
+| copy all, 138,186 rows | 119 ms | 48-50 ms |
+| search, no match in most rows | 131-135 ms | 63-64 ms |
+| hover on a log line in history, median | 5.8 µs | 3.4 µs |
+| hover on a line of wrapped JSON in history, median | 171 µs | 177 µs |
+
+`bench_vt_shapes`: `erase_edit` 66-68 → 75-85 MiB/s, the other sections within
+noise (`combining` 88 → 91 and `cjk_tui` 127 → 130, medians of 6 alternating runs).
+Digests match, except `combining_read`'s, which differs between runs of the
+baseline too.
+
+### The app
+
+`Noa` at 200x50 under Xvfb with a software GPU (llvmpipe), which takes a good
+part of the CPU time. A child writes a file, then waits for the reply to a DSR.
+
+| Case | Baseline | After |
+| --- | ---: | ---: |
+| 4 windows, build log each, slowest window (3 x 2 floods) | 2275 ms [2012-2496] | 1975 ms [1741-2121] |
+| — CPU, sum of peak RSS | 9.6 s, 965 MB | 8.0 s, 820 MB |
+| 4 windows, source each, slowest window | 2246 ms [1949-2586] | 1715 ms [1566-1966] |
+| — CPU, sum of peak RSS | 11.6 s, 1287 MB | 7.8 s, 844 MB |
+| 1 window, repaint at 60 fps, reply p50 / p95 (3 x 480) | 795 / 2037 µs | 782 / 1522 µs |
+| **1 window, build log (40 floods)** | **64 MB/s [52-84]** | **57 MB/s [46-68]** |
+| — CPU for 8 floods | 10.8 s | 10.3 s |
+
+**One window is slower on this VM** although Noa does less. The pty sets the
+pace: a reader that throws everything away gets 64-87 MB/s. The kernel's side of
+the write is what takes the time, and it includes waking an idle CPU per 4 KiB,
+which a VM pays dearly. The baseline kept a CPU awake. Without Noa, the same
+transport gains 12% (70 → 78 MB/s, n = 14) from an empty loop on another CPU,
+and 10% (77 → 85, n = 18) when the thread that takes the data is slowed from 5 to
+9 ns per byte, about this change's speed and the baseline's. Not measured on
+bare metal or macOS. Spinning would win the number back for the CPU it costs, so
+it was not done.
+
+### Tried and dropped
+
+- Handing the rows of short batches to the pack worker: 80 → 32-50 MiB/s and up
+  to 4 times the CPU. The rows move between cores.
+- More block comparisons in the 8-byte packer: no change; the writes are the
+  limit, not the instructions.
+- Batching a pen per cell or two (`sgr_per_cell`): 175 → 90 MiB/s, hence the cutoff
+  by density.
+- In the pty reader, waiting for `FIONREAD` or pausing 3-50 µs before a read:
+  within noise, up to a third more reader CPU.
+
+Two mistakes worth not repeating: files with bare LFs draw a staircase when no
+pty adds the CR, and the baseline's `feed_bench` ignored the new read size
+argument, so its first 4 KiB numbers were 64 KiB numbers.

@@ -248,6 +248,66 @@ impl<'a> Iterator for PlainSgrUnits<'a> {
     }
 }
 
+/// One piece of a [`Handler::print_text_lines`] batch, in stream order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextToken<'a> {
+    /// A whole plain SGR unit (`ESC [ params m`).
+    Sgr(&'a [u8]),
+    /// A maximal, non-empty run of text without C0 controls or `DEL`, and
+    /// whether it is all ASCII.
+    Text(&'a str, bool),
+    /// The end of a line: `CR LF` if `crlf`, else a bare `LF`.
+    End { crlf: bool },
+}
+
+/// Iterator over the tokens of a [`Handler::print_text_lines`] batch. The
+/// batch contract guarantees it ends behind a [`TextToken::End`].
+#[derive(Clone)]
+pub struct TextTokens<'a> {
+    rest: &'a str,
+}
+
+impl<'a> TextTokens<'a> {
+    pub fn new(data: &'a str) -> Self {
+        Self { rest: data }
+    }
+
+    /// What is not yet consumed.
+    pub fn remainder(&self) -> &'a str {
+        self.rest
+    }
+}
+
+impl<'a> Iterator for TextTokens<'a> {
+    type Item = TextToken<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<TextToken<'a>> {
+        let bytes = self.rest.as_bytes();
+        let (token, len) = match *bytes.first()? {
+            0x1b => {
+                let Some(len) = crate::sgr::scan_plain_sgr(bytes) else {
+                    debug_assert!(false, "print_text_lines escapes are plain SGRs");
+                    return None;
+                };
+                (TextToken::Sgr(&bytes[..len]), len)
+            }
+            b'\n' => (TextToken::End { crlf: false }, 1),
+            b'\r' if bytes.get(1) == Some(&b'\n') => (TextToken::End { crlf: true }, 2),
+            _ => {
+                let (len, ascii) = crate::stream::scan_run(bytes);
+                if len == 0 {
+                    debug_assert!(false, "print_text_lines lines end in (CR)? LF");
+                    return None;
+                }
+                (TextToken::Text(&self.rest[..len], ascii), len)
+            }
+        };
+        self.rest = &self.rest[len..];
+        Some(token)
+    }
+}
+
 /// The terminal-state operations a parsed VT stream drives.
 ///
 /// Methods with default no-op / composed bodies are the ones a minimal inc-1
@@ -338,6 +398,34 @@ pub trait Handler {
             let text = core::str::from_utf8(lines.remainder())
                 .expect("print_sgr_ascii_lines text is printable ASCII");
             self.print_str(text);
+        }
+    }
+
+    /// [`Handler::print_ascii_lines`] for lines of any text: `data` is one or
+    /// more `(text | sgr)* (CR)? LF` groups, where `text` holds no C0 control
+    /// or `DEL` and each `sgr` is a whole plain SGR sequence
+    /// ([`crate::sgr::scan_plain_sgr`]), anywhere in the line. Semantically
+    /// identical to, per [`TextToken`] in order: [`Handler::set_attributes`],
+    /// [`Handler::print_str`] or [`Handler::print_ascii_str`], and
+    /// [`Handler::execute_c0`] for the `CR` (when present) and the `LF`. The
+    /// default body replays exactly that.
+    fn print_text_lines(&mut self, data: &str) {
+        let mut attrs = Vec::new();
+        for token in TextTokens::new(data) {
+            match token {
+                TextToken::Sgr(unit) => {
+                    crate::sgr::parse_plain_sgr_unit(unit, &mut attrs);
+                    self.set_attributes(&attrs);
+                }
+                TextToken::Text(text, true) => self.print_ascii_str(text),
+                TextToken::Text(text, false) => self.print_str(text),
+                TextToken::End { crlf } => {
+                    if crlf {
+                        self.execute_c0(0x0d);
+                    }
+                    self.execute_c0(0x0a);
+                }
+            }
         }
     }
 

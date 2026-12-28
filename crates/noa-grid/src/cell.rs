@@ -152,6 +152,28 @@ impl Cell {
     }
 }
 
+/// Default cells to copy blanks from (see [`fill_default`]).
+static DEFAULT_CELLS: [Cell; 64] = [Cell {
+    ch: ' ',
+    fg: Color::Default,
+    bg: Color::Default,
+    underline_color: None,
+    hyperlink: None,
+    attrs: CellAttrs::empty(),
+    grapheme: None,
+}; 64];
+
+/// Overwrite `cells` with `Cell::default()`. A block copy rather than
+/// `<[Cell]>::fill`: a [`Color`] without a payload leaves padding undefined,
+/// so the pattern fill compiles to one store per field of each cell, several
+/// times the cost of copying whole cells.
+#[inline]
+pub(crate) fn fill_default(cells: &mut [Cell]) {
+    for chunk in cells.chunks_mut(DEFAULT_CELLS.len()) {
+        chunk.copy_from_slice(&DEFAULT_CELLS[..chunk.len()]);
+    }
+}
+
 /// A row of cells plus its soft-wrap and damage flags.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -271,7 +293,7 @@ impl Row {
             self.debug_assert_tail_default();
             let end = range.end.min(self.occupied());
             if range.start < end {
-                self.cells[range.start..end].fill(*template);
+                fill_default(&mut self.cells[range.start..end]);
             }
         } else {
             self.cells[range.clone()].fill(*template);
@@ -279,15 +301,14 @@ impl Row {
         }
     }
 
-    /// Fill every cell with `template` and reset wrap. `Cell` is POD, so
-    /// this is a branchless pattern fill (memset-shaped, vectorizable); a
-    /// default template only re-blanks the occupied prefix (the watermark
-    /// invariant proves the tail is already default).
+    /// Fill every cell with `template` and reset wrap. A default template
+    /// only re-blanks the occupied prefix (the watermark invariant proves the
+    /// tail is already default).
     pub fn clear(&mut self, template: &Cell) {
         if *template == Cell::default() {
             self.debug_assert_tail_default();
             let end = self.occupied();
-            self.cells[..end].fill(*template);
+            fill_default(&mut self.cells[..end]);
             self.occ = 0;
         } else {
             self.cells.fill(*template);

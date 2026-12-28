@@ -726,3 +726,156 @@ fn apply_ascii_line_batch_engages_and_consumes_whole_spans() {
     assert_eq!((t.primary.cursor.x, t.primary.cursor.y), (2, 23));
     assert!(!t.primary.cursor.pending_wrap);
 }
+
+// ── lines of any text (`Handler::print_text_lines`) ────────────────
+
+/// Lines mixing scripts, SGRs anywhere, and now and then something the batch
+/// must leave to the per-scalar path.
+fn text_fuzz_body(seed: u64, cols: u64, lines: usize) -> Vec<u8> {
+    const WORDS: &[&str] = &[
+        "fn main() ", "x", "   ", "日本語", "ログ", "é", "─│└", "😀", "✅", "Ж", "한국",
+        "\u{10000}", "ｶﾅ", "~",
+    ];
+    // A combining mark, a ZWJ sequence, a flag, VS16, conjoining Hangul, a
+    // skin tone, a narrow astral scalar, a tab.
+    const HARD: &[&str] = &[
+        "e\u{301}", "👩\u{200d}💻", "🇯🇵", "❤\u{fe0f}", "\u{1100}\u{1161}", "👍🏽", "𝒜", "\t", "\u{85}",
+    ];
+    const SGRS: &[&str] = &[
+        "\x1b[31m", "\x1b[1m", "\x1b[m", "\x1b[m", "\x1b[0m", "\x1b[38;5;196m",
+        "\x1b[38;2;1;2;3m", "\x1b[4:3;58;5;9m", "\x1b[7m",
+        // More attributes, and more bytes, than an `SgrCache` slot holds.
+        "\x1b[0;1;3;9;32m", "\x1b[38;2;200;100;250;1m", "\x1b[38;2;200;100;250;1;4;9;53m",
+    ];
+    let mut st = seed;
+    let mut out = String::new();
+    for _ in 0..lines {
+        let mut pick = |n: usize| lcg_next(&mut st) as usize % n;
+        let long = if pick(8) == 0 { cols as usize / 4 } else { 6 };
+        for _ in 0..pick(long + 1) {
+            match pick(40) {
+                0 => out.push_str(HARD[pick(HARD.len())]),
+                1 => out.push_str("\x1b[44m"),
+                2 => out.push_str("\x1b[42mbg\x1b[49m"),
+                // More different units than the cache has slots.
+                3..=5 => out.push_str(&format!("\x1b[38;5;{}m", pick(256))),
+                6..=16 => out.push_str(SGRS[pick(SGRS.len())]),
+                _ => out.push_str(WORDS[pick(WORDS.len())]),
+            }
+        }
+        if pick(3) > 0 {
+            out.push_str("\x1b[m");
+        }
+        if pick(3) > 0 {
+            out.push('\r');
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn text_line_batch_matches_per_byte_under_random_lines() {
+    let clustering: &[u8] = b"\x1b[?2027h\x1b[24;1H";
+    let setups: &[(&str, &[u8])] = &[
+        ("plain", b"\x1b[24;1H"),
+        ("clustering", clustering),
+        ("lnm", b"\x1b[20h\x1b[24;1H"),
+        ("no autowrap", b"\x1b[?7l\x1b[24;1H"),
+        ("insert", b"\x1b[4h\x1b[24;1H"),
+        ("region", b"\x1b[1;5r\x1b[5;1H"),
+        ("inner region", b"\x1b[2;5r\x1b[5;1H"),
+        ("alt screen", b"\x1b[?1049h\x1b[24;1H"),
+        ("bce pen", b"\x1b[24;1H\x1b[45m"),
+        ("hyperlink", b"\x1b[24;1H\x1b]8;;https://example.com\x1b\\"),
+        ("wide remnants", "\x1b[24;1H漢字漢字漢字\x1b[24;1H".as_bytes()),
+    ];
+    for (name, setup) in setups {
+        for seed in 1..=12u64 {
+            for (cols, rows) in [(80, 24), (13, 6), (2, 3)] {
+                assert_line_batch_equivalence(
+                    &format!("text fuzz {name} {cols}x{rows} seed {seed}"),
+                    cols,
+                    rows,
+                    setup,
+                    no_prep,
+                    &text_fuzz_body(seed * 31 + cols as u64, cols as u64, 120),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn text_line_batch_matches_per_byte_with_scrollback_limits_and_a_pinned_viewport() {
+    for seed in 1..=8u64 {
+        let body = text_fuzz_body(seed, 80, 400);
+        assert_line_batch_equivalence(
+            &format!("text without scrollback seed {seed}"),
+            80,
+            24,
+            b"\x1b[24;1H",
+            |t| t.set_scrollback_limit_bytes(0),
+            &body,
+        );
+        // Whole pages evict, and where pages end depends on the path rows
+        // take into them, so a small limit keeps the same newest rows but
+        // not the same number.
+        let fed = |feed: &dyn Fn(&mut Terminal, &mut Stream)| {
+            let mut t = Terminal::new(GridSize::new(80, 24));
+            t.set_scrollback_limit_bytes(20_000);
+            feed(&mut t, &mut Stream::new());
+            t
+        };
+        let batched = fed(&|t, s| s.feed(&body, t));
+        let scalar = fed(&|t, s| feed_per_byte(t, s, &body));
+        let (b, s) = (batched.active(), scalar.active());
+        assert!(b.rows_evicted() > 0 && s.rows_evicted() > 0);
+        assert_eq!(
+            b.rows_evicted() + b.total_rows(),
+            s.rows_evicted() + s.total_rows()
+        );
+        for back in 1..=b.total_rows().min(s.total_rows()) {
+            let br = b.absolute_row(b.total_rows() - back).unwrap();
+            let sr = s.absolute_row(s.total_rows() - back).unwrap();
+            assert_eq!((&br.cells, br.wrapped), (&sr.cells, sr.wrapped), "{back}");
+        }
+        assert_line_batch_equivalence(
+            &format!("text pinned seed {seed}"),
+            80,
+            24,
+            &text_fuzz_body(seed + 90, 80, 60),
+            |t| {
+                clear_dirty(t);
+                t.primary.scroll_viewport_up(7);
+            },
+            &body,
+        );
+    }
+}
+
+/// The batch takes the lines builds and logs print, rather than leaving them
+/// to the per-line replay the equivalence tests would also accept.
+#[test]
+fn apply_text_line_batch_engages_and_stops_before_hard_lines() {
+    let mut t = Terminal::new(GridSize::new(40, 4));
+    Stream::new().feed(b"\x1b[4;1H\n", &mut t);
+    let easy = "\x1b[1m\x1b[32m   Compiling\x1b[0m crate-5\r\n日本語 5 件 ✅\r\n──\r\n\r\nx\x1b[3my\r\n";
+    let hard = "e\u{301}\r\nz\r\n";
+    let consumed = t
+        .primary
+        .apply_text_line_batch(&format!("{easy}{hard}"), false);
+    assert_eq!(consumed, easy.len());
+    assert_eq!(t.primary.cursor.x, 0);
+    assert!(t.primary.cursor.attrs.contains(noa_core::CellAttrs::ITALIC));
+    let row = t.primary.absolute_row(t.primary.total_rows() - 5).unwrap();
+    assert_eq!(row.cells[0].ch, '日');
+    assert!(row.cells[0].attrs.contains(noa_core::CellAttrs::WIDE));
+    assert!(row.cells[1].attrs.contains(noa_core::CellAttrs::WIDE_SPACER));
+    // More style runs than a packed text row holds.
+    let many = format!("{}\r\n", "\x1b[31ma\x1b[32mb".repeat(160));
+    let mut wide = Terminal::new(GridSize::new(400, 4));
+    Stream::new().feed(b"\x1b[4;1H\n", &mut wide);
+    assert_eq!(wide.primary.apply_text_line_batch(&many, false), 0);
+    assert_eq!(wide.primary.cursor.fg, noa_core::Color::Default);
+}

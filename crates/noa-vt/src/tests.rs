@@ -1779,6 +1779,7 @@ enum LineOp {
     Exec(u8),
     Batch(Vec<u8>),
     SgrBatch(Vec<u8>),
+    TextBatch(String),
     Attrs(Vec<SgrAttr>),
     Csi(u8),
 }
@@ -1821,8 +1822,8 @@ macro_rules! line_capture_noop_methods {
     };
 }
 
-/// Captures the batch dispatches themselves (overrides `print_ascii_lines`
-/// and `print_sgr_ascii_lines`).
+/// Captures the batch dispatches themselves (overrides `print_ascii_lines`,
+/// `print_sgr_ascii_lines` and `print_text_lines`).
 #[derive(Default)]
 struct BatchCapture {
     ops: Vec<LineOp>,
@@ -1835,6 +1836,9 @@ impl crate::Handler for BatchCapture {
     }
     fn print_sgr_ascii_lines(&mut self, data: &[u8]) {
         self.ops.push(LineOp::SgrBatch(data.to_vec()));
+    }
+    fn print_text_lines(&mut self, data: &str) {
+        self.ops.push(LineOp::TextBatch(data.to_owned()));
     }
 }
 
@@ -1913,15 +1917,22 @@ fn line_batch_stops_before_bytes_the_regular_paths_own() {
             LineOp::Exec(0x0a),
         ]
     );
-    // Non-ASCII text stays on the UTF-8 print path.
-    assert_eq!(
-        batch_ops("\nab\nこ\n".as_bytes()),
-        vec![
-            LineOp::Batch(b"\nab\n".to_vec()),
-            LineOp::Print("こ".into()),
-            LineOp::Exec(0x0a),
-        ]
-    );
+    // Invalid UTF-8, and a scalar the chunk cuts off, belong to the DFA; so
+    // do DEL and the other C0 controls.
+    for line in [&b"b\xffc"[..], b"\xe3\x81", b"b\x7fc", b"b\tc"] {
+        let ops = batch_ops(&[b"\na\n", line, b"\n"].concat());
+        assert_eq!(ops[0], LineOp::Batch(b"\na\n".to_vec()), "{line:?}");
+        assert!(ops.len() > 2, "{line:?}: {ops:?}");
+        assert!(
+            !ops[1..].iter().any(|op| matches!(
+                op,
+                LineOp::Batch(_) | LineOp::SgrBatch(_) | LineOp::TextBatch(_)
+            )),
+            "{line:?}: {ops:?}"
+        );
+    }
+    let ops = batch_ops("\na\nこ".as_bytes().split_last().unwrap().1);
+    assert_eq!(ops, vec![LineOp::Batch(b"\na\n".to_vec())]);
 }
 
 #[test]
@@ -1959,17 +1970,44 @@ fn sgr_line_batch_dispatches_edge_styled_spans() {
 }
 
 #[test]
-fn sgr_line_batch_rejects_non_edge_and_non_plain_sgr_lines() {
-    // An SGR splitting a line's text ends the span before that line.
+fn text_line_batch_dispatches_lines_of_any_text_and_sgr() {
+    // Non-ASCII text, or an SGR inside a line's text, sends the whole span to
+    // `print_text_lines`, plain and edge-styled lines included.
+    for body in [
+        "\nab\nこ\n",
+        "\n\x1b[1ma\x1b[m\nb\x1b[31mc\x1b[m\r\nd é😀\n",
+    ] {
+        assert_eq!(
+            batch_ops(body.as_bytes()),
+            vec![LineOp::TextBatch(body.to_owned())]
+        );
+    }
+}
+
+#[test]
+fn text_line_default_body_replays_each_token_in_order() {
+    let mut cap = DefaultBatchCapture::default();
+    crate::Handler::print_text_lines(&mut cap, "\r\nb\x1b[31mcé\x1b[m\n");
     assert_eq!(
-        batch_ops(b"\na\nb\x1b[31mc\r\nd\ne\n"),
+        cap.ops,
         vec![
-            LineOp::Batch(b"\na\n".to_vec()),
+            LineOp::Exec(0x0d),
+            LineOp::Exec(0x0a),
             LineOp::Print("b".into()),
             LineOp::Attrs(vec![SgrAttr::Fg(Color::Palette(1))]),
-            LineOp::Print("c".into()),
-            LineOp::Batch(b"\r\nd\ne\n".to_vec()),
+            LineOp::Print("cé".into()),
+            LineOp::Attrs(vec![SgrAttr::Reset]),
+            LineOp::Exec(0x0a),
         ]
+    );
+}
+
+#[test]
+fn sgr_line_batch_rejects_non_edge_and_non_plain_sgr_lines() {
+    // An SGR splitting a line's text is no edge: the span is a text one.
+    assert_eq!(
+        batch_ops(b"\na\nb\x1b[31mc\r\nd\ne\n"),
+        vec![LineOp::TextBatch("\na\nb\x1b[31mc\r\nd\ne\n".into()),]
     );
     // XTMODKEYS (`CSI > … m`) is not a plain SGR: never batched.
     let ops = batch_ops(b"\na\n\x1b[>4;2mb\r\nc\nd\n");

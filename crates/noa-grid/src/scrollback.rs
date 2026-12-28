@@ -1,7 +1,7 @@
 //! Paged, style-interned scrollback storage.
 //!
 //! Ghostty analog: `PageList` in `page.zig` — history is kept as a deque of
-//! fixed-target byte "pages", each an append-only arena of `PackedCell`s plus a
+//! fixed-target byte "pages", each an append-only arena of packed rows plus a
 //! page-local `StyleTable`. Unlike Ghostty's shared `PageList` (which also backs
 //! the active screen and therefore needs style refcounting), noa only interns
 //! *scrollback*: history rows never mutate after being pushed, so a page's styles
@@ -12,6 +12,18 @@
 //! and materialized back to `Row`/`Cell` on the way out ([`PagedScrollback::row`]
 //! / [`PagedScrollback::for_each_row`]), so the renderer's `FrameSnapshot`
 //! boundary is unchanged.
+//!
+//! ## Row forms
+//!
+//! Terminal output is mostly text in a few styles, so a row is packed as its
+//! text, one byte (ASCII) or one UTF-16 unit per cell, followed by the runs of
+//! columns that share a style ([`RowForm`]). A row neither can express (a
+//! grapheme cluster, more than [`MAX_TEXT_RUNS`] runs) keeps one 8-byte
+//! `PackedCell` per cell. Writing history is the part of a flood that always
+//! misses the cache, which is what the smaller forms save.
+//!
+//! `scrollback-limit` bills every form as `PackedCell`s: how many rows a limit
+//! keeps does not depend on what they hold, and their real size is smaller.
 //!
 //! ## Deferred sealing (the bulk-output fast path)
 //!
@@ -50,7 +62,7 @@
 //! reading a row decompresses its page, which then stays resident until the
 //! next idle pass. Row counts and accounting sizes stay readable while
 //! compressed, so retention is unchanged. Page cells live in mmap'd
-//! [`CellArena`]s because macOS malloc keeps freed 64 KiB blocks resident:
+//! [`PageArena`]s because macOS malloc keeps freed 64 KiB blocks resident:
 //! with malloc a compressed (or even dropped) 10 MB scrollback measured no
 //! footprint drop; with arenas it measures 12.8 → 4.0 MiB.
 //!
@@ -92,7 +104,7 @@
 //!   M4: 366 ms alone, 490 ms beside a separate process feeding with three
 //!   workers, 395 ms with one).
 
-use crate::cell::{Cell, HyperlinkId, Row};
+use crate::cell::{Cell, HyperlinkId, Row, fill_default};
 use crate::grapheme::GraphemeId;
 use noa_core::{CellAttrs, Color};
 use std::collections::{HashMap, VecDeque};
@@ -276,10 +288,9 @@ bitflags::bitflags! {
     }
 }
 
-/// One scrollback cell, 8 bytes (a third of an inlined `Cell`). The
-/// `size_of` is pinned by a test. `repr(C)` fixes the field layout so the
-/// bulk-pack loops can materialize a cell as one little-endian `u64` store
-/// ([`packed_word_base`]) instead of three sub-word stores.
+/// One scrollback cell of a [`RowForm::Words`] row, 8 bytes (a third of an
+/// inlined `Cell`). The `size_of` is pinned by a test. `repr(C)` fixes the
+/// field layout that [`packed_word_base`] spells as one little-endian `u64`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PackedCell {
@@ -289,18 +300,21 @@ struct PackedCell {
 }
 
 impl PackedCell {
-    /// Whether this cell holds selectable/searchable text (mirrors
-    /// `Cell::is_blank` inverted): a non-space base or attached graphemes.
-    fn has_text(&self) -> bool {
-        self.ch != ' ' || self.flags.contains(PackedFlags::HAS_GRAPHEME)
+    /// The cell whose [`packed_word_base`] image is `word`.
+    #[inline]
+    fn from_word(word: u64) -> Self {
+        PackedCell {
+            ch: char::from_u32(word as u32).expect("a stored cell char"),
+            style: StyleId((word >> 32) as u16),
+            flags: PackedFlags::from_bits_retain((word >> 48) as u8),
+        }
     }
 }
 
 /// The little-endian `u64` image of a [`PackedCell`] with `ch == '\0'`, given
 /// its (constant-across-a-run) `style`/`flags`. OR-ing in a base-ASCII byte
-/// `b` (`b < 0x80`, so it lands in `ch`'s low byte) yields the full cell word,
-/// letting the bulk-pack loops emit one aligned-width store per cell instead
-/// of separate `ch`/`style`/`flags` writes. Layout is fixed by
+/// `b` (`b < 0x80`, so it lands in `ch`'s low byte), or any scalar, yields the
+/// full cell word. Layout is fixed by
 /// `PackedCell`'s `repr(C)`: `ch` at byte 0 (4B), `style` at 4 (2B), `flags`
 /// at 6 (1B), pad at 7 (written 0). Correct only on little-endian targets
 /// (every platform noa builds for); pinned by `packed_word_base_matches_write`.
@@ -309,16 +323,8 @@ fn packed_word_base(style: StyleId, flags: PackedFlags) -> u64 {
     (style.0 as u64) << 32 | (flags.bits() as u64) << 48
 }
 
-/// Write `word` (a [`packed_word_base`] value OR-ed with a base-ASCII byte)
-/// into the packed cell at `dst`. `dst` need only be `PackedCell`-aligned
-/// (4B); the store is unaligned-width.
-///
-/// # Safety
-/// `dst` must point to at least 8 writable bytes (one `PackedCell` slot).
-#[inline]
-unsafe fn write_packed_word(dst: *mut PackedCell, word: u64) {
-    unsafe { (dst as *mut u64).write_unaligned(word) }
-}
+/// Slots of [`StyleTable::recent`], a power of two.
+const RECENT_STYLES: usize = 64;
 
 /// Append-only style pool for one page, with an interning lookup.
 #[derive(Clone)]
@@ -329,11 +335,12 @@ struct StyleTable {
     /// rows, even whole pages at a time, so nearly every intern short-circuits
     /// here instead of paying the hash lookup.
     last: (Style, StyleId),
-    /// The entry `last` displaced. Styled output commonly alternates between
-    /// two pens (a colored word and the default around it, a link and the
-    /// plain text after it), so checking it before the hash lookup turns
+    /// Entries interned lately, in the slot [`Self::recent_slot`] gives them.
+    /// Styled output alternates between a few pens (a highlighted source line
+    /// has one per token), so checking here before the hash lookup turns
     /// those alternations into a 20-byte compare instead of a SipHash probe.
-    prev: (Style, StyleId),
+    /// Every slot holds a valid entry, the default style from the start.
+    recent: [(Style, StyleId); RECENT_STYLES],
 }
 
 impl StyleTable {
@@ -344,7 +351,7 @@ impl StyleTable {
             styles: vec![Style::default()],
             lookup,
             last: (Style::default(), StyleId(0)),
-            prev: (Style::default(), StyleId(0)),
+            recent: [(Style::default(), StyleId(0)); RECENT_STYLES],
         }
     }
 
@@ -360,7 +367,7 @@ impl StyleTable {
             styles,
             lookup,
             last: (Style::default(), StyleId(0)),
-            prev: (Style::default(), StyleId(0)),
+            recent: [(Style::default(), StyleId(0)); RECENT_STYLES],
         }
     }
 
@@ -376,24 +383,33 @@ impl StyleTable {
         self.intern_uncached(style)
     }
 
-    #[cold]
     fn intern_uncached(&mut self, style: Style) -> (StyleId, bool) {
-        if self.prev.0 == style {
-            std::mem::swap(&mut self.last, &mut self.prev);
+        let slot = Self::recent_slot(&style);
+        if self.recent[slot].0 == style {
+            self.last = self.recent[slot];
             return (self.last.1, false);
         }
-        let id = match self.lookup.get(&style) {
-            Some(&id) => id,
+        let (id, is_new) = match self.lookup.get(&style) {
+            Some(&id) => (id, false),
             None => {
                 let id = StyleId(self.styles.len() as u16);
                 self.styles.push(style);
                 self.lookup.insert(style, id);
-                self.prev = std::mem::replace(&mut self.last, (style, id));
-                return (id, true);
+                (id, true)
             }
         };
-        self.prev = std::mem::replace(&mut self.last, (style, id));
-        (id, false)
+        self.last = (style, id);
+        self.recent[slot] = self.last;
+        (id, is_new)
+    }
+
+    #[inline]
+    fn recent_slot(style: &Style) -> usize {
+        let colors = u64::from(style.fg) | u64::from(style.bg) << 32;
+        let rest = u64::from(style.meta) | u64::from(style.link) << 32;
+        let mix = (colors ^ rest.rotate_left(29) ^ u64::from(style.underline).rotate_left(13))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mix >> (64 - RECENT_STYLES.ilog2())) as usize
     }
 
     fn get(&self, id: StyleId) -> Style {
@@ -411,31 +427,98 @@ impl StyleTable {
         self.lookup.clear();
         self.lookup.insert(Style::default(), StyleId(0));
         self.last = (Style::default(), StyleId(0));
-        self.prev = (Style::default(), StyleId(0));
+        self.recent = [(Style::default(), StyleId(0)); RECENT_STYLES];
     }
+}
+
+/// How a row's cells are laid out in its page's arena, from its
+/// [`RowMeta::offset`] word on.
+///
+/// The text forms are what makes a flood cheap: history is written once, far
+/// outside every cache, so its cost is the bytes written, and terminal text
+/// is a few runs of one style each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum RowForm {
+    /// One [`packed_word_base`] word per cell: rows the text forms cannot
+    /// hold (combining marks, more than [`MAX_ROW_RUNS`] style runs).
+    Words,
+    /// One ASCII byte per cell, then the style runs.
+    Ascii,
+    /// One UTF-16 unit per cell, then the style runs. A wide glyph's two
+    /// cells are its surrogate pair, or its unit and [`WIDE_SPACER_UNIT`].
+    Utf16,
+}
+
+/// The unit of the spacer behind a wide glyph that is not a surrogate pair.
+/// It is a low surrogate, which no other cell stores without a high one
+/// before it.
+const WIDE_SPACER_UNIT: u16 = 0xDC00;
+
+/// Most style runs a row's text form holds ([`RowMeta::runs`] is a byte).
+const MAX_ROW_RUNS: usize = u8::MAX as usize;
+
+/// A style run: the cell it ends before, and its style.
+#[inline]
+fn run_word(end: usize, style: StyleId) -> u32 {
+    end as u32 | (style.0 as u32) << 16
 }
 
 #[derive(Clone)]
 struct RowMeta {
-    /// Start of this row's cells within [`Page::cells`].
+    /// The row's first word within [`Page::arena`].
     offset: u32,
     /// Cell count after trailing-default-blank trim (`<= cols`).
     len: u16,
-    wrapped: bool,
+    /// [`RowForm`] in the low bits, [`Self::WRAPPED`] above.
+    bits: u8,
+    /// Style runs, for the text forms.
+    runs: u8,
 }
 
-/// A byte-bounded arena of packed cells plus its page-local style and grapheme
+impl RowMeta {
+    const WRAPPED: u8 = 1 << 7;
+
+    fn new(offset: usize, len: usize, wrapped: bool, form: RowForm, runs: usize) -> Self {
+        RowMeta {
+            offset: offset as u32,
+            len: len as u16,
+            bits: form as u8 | if wrapped { Self::WRAPPED } else { 0 },
+            runs: runs as u8,
+        }
+    }
+
+    fn wrapped(&self) -> bool {
+        self.bits & Self::WRAPPED != 0
+    }
+
+    fn form(&self) -> RowForm {
+        match self.bits & !Self::WRAPPED {
+            0 => RowForm::Words,
+            1 => RowForm::Ascii,
+            _ => RowForm::Utf16,
+        }
+    }
+}
+
+/// A byte-bounded arena of packed rows plus its page-local style and grapheme
 /// tables. All rows in one page share `cols`.
 #[derive(Clone)]
 struct Page {
     cols: u16,
-    cells: CellArena,
+    arena: PageArena,
+    /// Cells stored. The page's size limit and its accounting count these at
+    /// [`PACKED_CELL_SIZE`] whatever form their row has, so `scrollback-limit`
+    /// keeps the same rows however well they pack.
+    cell_count: usize,
     rows: Vec<RowMeta>,
     styles: StyleTable,
-    /// (cell index within `cells`, interned combining tail) for `HAS_GRAPHEME`
-    /// cells, ascending by index. Packing appends cells in order, so pushes
+    /// (word index within `arena`, interned combining tail) for `HAS_GRAPHEME`
+    /// cells, ascending by index. Packing appends rows in order, so pushes
     /// keep it sorted without the hashing a map pays per combining cell.
     graphemes: Vec<(u32, GraphemeId)>,
+    /// Whether any row holds selectable text.
+    has_text: bool,
     /// Deterministic accounting size (see module doc).
     bytes: usize,
 }
@@ -452,45 +535,90 @@ impl Page {
             // split across pages, so the final row can overshoot the seal
             // threshold by up to `cols` cells — reserve for that too, or
             // every page pays one last doubling realloc.
-            cells: CellArena::with_capacity(PAGE_CELL_CAPACITY + cols as usize),
+            arena: PageArena::with_capacity(PAGE_CELL_CAPACITY + cols as usize),
+            cell_count: 0,
             rows: Vec::with_capacity(PAGE_CELL_CAPACITY / cols.max(1) as usize + 1),
             styles,
             graphemes: Vec::new(),
+            has_text: false,
             bytes,
         }
     }
 
     fn is_full(&self, row_cap: usize) -> bool {
-        self.cells.len() >= PAGE_CELL_CAPACITY || self.rows.len() >= row_cap
+        self.cell_count >= PAGE_CELL_CAPACITY || self.rows.len() >= row_cap
     }
 
-    fn unpack_cell(&self, packed: PackedCell, cell_index: usize) -> Cell {
-        let style = self.styles.get(packed.style);
-        let mut attrs = style.attrs();
-        if packed.flags.contains(PackedFlags::WIDE) {
-            attrs.insert(CellAttrs::WIDE);
-        }
-        if packed.flags.contains(PackedFlags::WIDE_SPACER) {
-            attrs.insert(CellAttrs::WIDE_SPACER);
-        }
-        let grapheme = if packed.flags.contains(PackedFlags::HAS_GRAPHEME) {
-            let index = cell_index as u32;
-            self.graphemes
-                .binary_search_by_key(&index, |&(i, _)| i)
-                .ok()
-                .map(|found| self.graphemes[found].1)
-        } else {
-            None
-        };
+    /// A blank carrying style `id`.
+    fn styled_blank(&self, id: StyleId) -> Cell {
+        let style = self.styles.get(id);
         Cell {
-            ch: packed.ch,
+            ch: ' ',
             fg: decode_color(style.fg),
             bg: decode_color(style.bg),
             underline_color: (style.underline != UNDERLINE_NONE)
                 .then(|| decode_color(style.underline)),
             hyperlink: style.hyperlink().and_then(|h| HyperlinkId::new(h as usize)),
-            attrs,
-            grapheme,
+            attrs: style.attrs(),
+            grapheme: None,
+        }
+    }
+
+    fn unpack_cell(&self, packed: PackedCell, word_index: usize) -> Cell {
+        let mut cell = self.styled_blank(packed.style);
+        cell.ch = packed.ch;
+        if packed.flags.contains(PackedFlags::WIDE) {
+            cell.attrs.insert(CellAttrs::WIDE);
+        }
+        if packed.flags.contains(PackedFlags::WIDE_SPACER) {
+            cell.attrs.insert(CellAttrs::WIDE_SPACER);
+        }
+        if packed.flags.contains(PackedFlags::HAS_GRAPHEME) {
+            let index = word_index as u32;
+            cell.grapheme = self
+                .graphemes
+                .binary_search_by_key(&index, |&(i, _)| i)
+                .ok()
+                .map(|found| self.graphemes[found].1);
+        }
+        cell
+    }
+
+    /// Unpack a row's stored cells into `out`, which is exactly that long.
+    fn unpack_row(&self, meta: &RowMeta, out: &mut [Cell]) {
+        let start = meta.offset as usize;
+        let len = out.len();
+        debug_assert_eq!(len, meta.len as usize);
+        match meta.form() {
+            RowForm::Words => {
+                let words = &self.arena[start..start + len];
+                for (k, (cell, &word)) in out.iter_mut().zip(words).enumerate() {
+                    *cell = self.unpack_cell(PackedCell::from_word(word), start + k);
+                }
+            }
+            RowForm::Ascii => {
+                let (text, runs) = self.arena.text_row::<u8>(start, len, meta.runs as usize);
+                self.for_each_run(runs, |run, blank| {
+                    write_units(&mut out[run.clone()], &text[run], blank);
+                });
+            }
+            RowForm::Utf16 => {
+                let (text, runs) = self.arena.text_row::<u16>(start, len, meta.runs as usize);
+                self.for_each_run(runs, |run, blank| {
+                    write_units(&mut out[run.clone()], &text[run], blank);
+                });
+            }
+        }
+    }
+
+    /// Each run's cell range and the blank carrying its style.
+    #[inline]
+    fn for_each_run(&self, runs: &[u32], mut f: impl FnMut(Range<usize>, Cell)) {
+        let mut start = 0;
+        for &run in runs {
+            let end = (run & 0xFFFF) as usize;
+            f(start..end, self.styled_blank(StyleId((run >> 16) as u16)));
+            start = end;
         }
     }
 
@@ -500,28 +628,22 @@ impl Page {
         #[cfg(test)]
         ROW_READS.set(ROW_READS.get() + 1);
         let meta = &self.rows[local];
-        let start = meta.offset as usize;
         let len = meta.len as usize;
         let width = (self.cols as usize).max(len);
-        if out.cells.len() == width {
-            // Already the right width, and blank past its watermark: only the
-            // stored prefix and whatever `out` held beyond it need writing.
-            let stale_end = out.occupied();
-            for (offset, cell) in out.cells[..len].iter_mut().enumerate() {
-                *cell = self.unpack_cell(self.cells[start + offset], start + offset);
-            }
-            if stale_end > len {
-                out.cells[len..stale_end].fill(Cell::default());
-            }
+        // At the right width `out` is blank past its watermark: only the
+        // stored prefix and whatever `out` held beyond it need writing.
+        let stale_end = if out.cells.len() == width {
+            out.occupied()
         } else {
             out.cells.clear();
-            out.cells.reserve(width);
-            out.cells.extend(
-                (start..start + len).map(|index| self.unpack_cell(self.cells[index], index)),
-            );
             out.cells.resize(width, Cell::default());
+            0
+        };
+        self.unpack_row(meta, &mut out.cells[..len]);
+        if stale_end > len {
+            fill_default(&mut out.cells[len..stale_end]);
         }
-        out.wrapped = meta.wrapped;
+        out.wrapped = meta.wrapped();
         out.dirty = false;
         // The padded tail is default by construction; the stored prefix may
         // hold anything.
@@ -532,7 +654,9 @@ impl Page {
     /// its cell arena and table allocations for reuse.
     fn reset(&mut self, cols: u16) {
         self.cols = cols;
-        self.cells.clear();
+        self.arena.clear();
+        self.cell_count = 0;
+        self.has_text = false;
         self.rows.clear();
         self.graphemes.clear();
         self.styles.reset();
@@ -549,7 +673,7 @@ impl Page {
     /// Pack one row's cells into this page's arena, appending its `RowMeta`
     /// and billing `self.bytes`. Returns `(bytes_delta, trimmed_len)`; the
     /// caller owes `bytes_delta` to the scrollback-wide total. The page must
-    /// have arena headroom for `row.cells.len()` more cells (guaranteed by
+    /// have arena headroom for `row.cells.len()` more words (guaranteed by
     /// `ensure_page` / the chunk packer's page rollover).
     fn pack_row(&mut self, row: &Row) -> (usize, usize) {
         // Start the trailing-blank trim at the row's occupancy watermark:
@@ -565,78 +689,94 @@ impl Page {
             len -= 1;
         }
 
-        let base = self.cells.len();
-        let offset = base as u32;
-        let mut delta = len * PACKED_CELL_SIZE + ROW_META_SIZE;
-
-        // The whole row fits without reallocating — the caller guarantees
-        // `len <= cols` headroom past the seal threshold — so fill the
-        // reserved tail directly and bump the length once at the end. A
-        // per-cell `Vec::push` re-loads and re-stores the vec's length (and
-        // re-checks capacity) on every one of the tens of cells per scrolled
-        // row; on the bulk-output path that store/reload dominated the pack
-        // loop over the actual style/flag work (measured).
-        self.cells.reserve(len);
-        // Raw destination pointer, not a `&mut` slice: writing through it does
-        // not borrow `self.cells`, so `self.styles`/`self.graphemes` stay
-        // freely usable in the loop, and each store carries no bounds or length
-        // bookkeeping. `intern`/`graphemes.push` never touch `self.cells`, so
-        // the pointer stays valid across them.
-        let dst = self.cells.as_mut_ptr();
         let cells = &row.cells[..len];
-        let layout = CellAttrs::WIDE | CellAttrs::WIDE_SPACER;
+        // Every form of the row fits `len` words, so writing through `dst`
+        // needs no capacity checks. `dst` is not a borrow of `self.arena`:
+        // the packers may use the page's tables, which never touch it.
+        self.arena.reserve(len);
+        let base = self.arena.len();
+        // SAFETY: `base` is within the arena.
+        let dst = unsafe { self.arena.as_mut_ptr().add(base) };
+        let interned = self.styles.len();
+        let graphemes = self.graphemes.len();
+        // SAFETY: `dst` has room for `len` words, which each form fits.
+        let (form, runs, words) = unsafe {
+            let ascii = self.pack_ascii(cells, dst);
+            let text = match ascii {
+                Ok(text) => Some((RowForm::Ascii, text)),
+                Err(Misfit::NotAscii) => self
+                    .pack_utf16(cells, dst)
+                    .map(|text| (RowForm::Utf16, text)),
+                Err(Misfit::NotText) => None,
+            };
+            match text {
+                Some((form, (runs, words))) => (form, runs, words),
+                None => {
+                    self.pack_words(cells, dst, base);
+                    (RowForm::Words, 0, len)
+                }
+            }
+        };
+        // SAFETY: the packer initialized `words <= len` words.
+        unsafe {
+            self.arena.set_len(base + words);
+        }
+        self.has_text = self.has_text || cells.iter().any(|cell| !cell.is_blank());
+        // A form given up on interned a prefix of the styles the next one
+        // did, so the count is the row's own either way.
+        let delta = len * PACKED_CELL_SIZE
+            + ROW_META_SIZE
+            + (self.styles.len() - interned) * std::mem::size_of::<Style>()
+            + (self.graphemes.len() - graphemes) * GRAPHEME_ENTRY_COST;
+        self.cell_count += len;
+        self.rows
+            .push(RowMeta::new(base, len, row.wrapped, form, runs));
+        self.bytes += delta;
+        (delta, len)
+    }
 
-        // Bulk output overwhelmingly pushes cells that share one pen with no
-        // combining marks, yet deriving the full `Style` per cell (three
-        // `encode_color` branches, the hyperlink match, the attr strip) plus
-        // the 20-byte intern compare dominated this loop (measured: 76.5% of
-        // push_row self-time even with the intern memo always hitting). So
-        // pack runs: the outer loop pays the full derivation once for a run's
-        // first cell (its "anchor"), and the inner loop reuses that interned
-        // id while cells keep matching the anchor's raw style fields — a few
-        // predictable compares per cell instead of the whole construction.
-        // Wide glyphs stay in a run (`WIDE`/`WIDE_SPACER` are layout flags,
-        // masked out of the style compare); a style change or combining mark
-        // ends the run and anchors the next one, so style-diverse rows pay at
-        // most one failed compare chain per cell on top of the old cost.
-        let mut i = 0usize;
-        while i < len {
-            // Run anchor: full style/flags derivation, grapheme handling.
+    /// Pack `cells` as [`RowForm::Ascii`], returning its runs and words, or
+    /// why not as soon as a cell does not fit the form.
+    ///
+    /// Bulk output overwhelmingly holds one pen for many cells, so this pays
+    /// the full `Style` derivation and intern once per run and compares the
+    /// raw style fields for the rest of it.
+    ///
+    /// # Safety
+    /// `dst` must have room for `cells.len()` words.
+    #[inline]
+    unsafe fn pack_ascii(
+        &mut self,
+        cells: &[Cell],
+        dst: *mut u64,
+    ) -> Result<(usize, usize), Misfit> {
+        let text = dst.cast::<u8>();
+        // SAFETY: per the contract.
+        let mut runs = unsafe { TextRuns::new::<u8>(dst, cells.len()) };
+        let mut i = 0;
+        while i < cells.len() {
             let anchor = &cells[i];
-            // The style memo lives in the table (`StyleTable::last`), so a
-            // pen held across runs — or across whole rows of bulk output —
-            // skips the hash lookup entirely.
-            let (id, is_new) = self.styles.intern(style_of(anchor));
-            if is_new {
-                delta += std::mem::size_of::<Style>();
+            let (id, _) = self.styles.intern(style_of(anchor));
+            // Unstyled text, most of what programs print, a block of cells at
+            // a time: every check is a tag compared with a constant, so a
+            // block costs one branch.
+            if id == StyleId(0) {
+                while let Some(block) = cells[i..].first_chunk::<PLAIN_BLOCK>() {
+                    if !block.iter().fold(true, |plain, cell| {
+                        plain & cell.ch.is_ascii() & is_plain(cell)
+                    }) {
+                        break;
+                    }
+                    // SAFETY: `i + PLAIN_BLOCK <= cells.len()` bytes fit.
+                    unsafe {
+                        text.add(i)
+                            .cast::<[u8; PLAIN_BLOCK]>()
+                            .write(std::array::from_fn(|k| block[k].ch as u8));
+                    }
+                    i += PLAIN_BLOCK;
+                }
             }
-            let flags = flags_of(anchor);
-            if let Some(grapheme) = anchor.grapheme {
-                // Rare (only combining-mark cells); keep the index arithmetic
-                // and the map insert off the common per-cell path.
-                delta += GRAPHEME_ENTRY_COST;
-                debug_assert!(
-                    self.graphemes
-                        .last()
-                        .is_none_or(|&(last, _)| last < (base + i) as u32)
-                );
-                self.graphemes.push(((base + i) as u32, grapheme));
-            }
-            // One aligned-width store (`ch` OR-ed into the run's constant
-            // style/flags word) rather than three sub-word writes.
-            let anchor_word = packed_word_base(id, flags) | anchor.ch as u32 as u64;
-            // SAFETY: `reserve(len)` guaranteed room for `base..base+len`;
-            // `i < len` and `self.cells` is untouched by the calls above, so
-            // `dst.add(base + i)` is an in-bounds packed-cell slot.
-            unsafe {
-                write_packed_word(dst.add(base + i), anchor_word);
-            }
-            let anchor_style_attrs = anchor.attrs.difference(layout);
-            i += 1;
-
-            // Run continuation: cells whose style fields match the anchor's.
-            while i < len {
-                let cell = &cells[i];
+            while let Some(cell) = cells.get(i) {
                 // Short-circuit `||`, deliberately: a fused bitwise-`|`
                 // divergence test was measured 24% slower (it forces all six
                 // loads/compares into one dependency chain per cell).
@@ -644,143 +784,340 @@ impl Page {
                     || cell.bg != anchor.bg
                     || cell.underline_color != anchor.underline_color
                     || cell.hyperlink != anchor.hyperlink
-                    || cell.attrs.difference(layout) != anchor_style_attrs
-                    || cell.grapheme.is_some()
+                    || cell.attrs != anchor.attrs
                 {
                     break;
                 }
-                // `flags_of` sans the grapheme check (proven `None` above).
-                let mut flags = PackedFlags::empty();
-                if cell.attrs.contains(CellAttrs::WIDE) {
-                    flags.insert(PackedFlags::WIDE);
+                if cell.grapheme.is_some() {
+                    return Err(Misfit::NotText);
                 }
-                if cell.attrs.contains(CellAttrs::WIDE_SPACER) {
-                    flags.insert(PackedFlags::WIDE_SPACER);
+                if !cell.ch.is_ascii() || cell.attrs.intersects(LAYOUT_ATTRS) {
+                    return Err(Misfit::NotAscii);
                 }
-                let word = packed_word_base(id, flags) | cell.ch as u32 as u64;
-                // SAFETY: same argument as the anchor write above; nothing in
-                // this loop touches `self.cells`.
+                // SAFETY: `i < cells.len()`.
                 unsafe {
-                    write_packed_word(dst.add(base + i), word);
+                    text.add(i).write(cell.ch as u8);
+                }
+                i += 1;
+            }
+            // SAFETY: a run holds a cell, so there are at most `cells.len()`.
+            unsafe { runs.push(i, id).ok_or(Misfit::NotText)? };
+        }
+        Ok(runs.finish())
+    }
+
+    /// [`Self::pack_ascii`] for [`RowForm::Utf16`].
+    ///
+    /// # Safety
+    /// `dst` must have room for `cells.len()` words.
+    unsafe fn pack_utf16(&mut self, cells: &[Cell], dst: *mut u64) -> Option<(usize, usize)> {
+        let text = dst.cast::<u16>();
+        // SAFETY: per the contract.
+        let mut runs = unsafe { TextRuns::new::<u16>(dst, cells.len()) };
+        let mut i = 0;
+        while i < cells.len() {
+            let anchor = &cells[i];
+            let (id, _) = self.styles.intern(style_of(anchor));
+            while let Some(cell) = cells.get(i) {
+                if !same_style(cell, anchor) {
+                    break;
+                }
+                if cell.grapheme.is_some() || cell.attrs.contains(CellAttrs::WIDE_SPACER) {
+                    return None;
+                }
+                if !cell.attrs.contains(CellAttrs::WIDE) {
+                    let unit = u16::try_from(cell.ch as u32).ok()?;
+                    // SAFETY: `i < cells.len()`.
+                    unsafe {
+                        text.add(i).write(unit);
+                    }
+                    i += 1;
+                    continue;
+                }
+                let spacer = cells.get(i + 1).filter(|spacer| {
+                    spacer.attrs & LAYOUT_ATTRS == CellAttrs::WIDE_SPACER
+                        && spacer.is_blank()
+                        && same_style(spacer, anchor)
+                });
+                spacer?;
+                let units = wide_units(cell.ch);
+                // SAFETY: `i + 1 < cells.len()`.
+                unsafe {
+                    text.add(i).write(units[0]);
+                    text.add(i + 1).write(units[1]);
+                }
+                i += 2;
+            }
+            // SAFETY: a run holds a cell, so there are at most `cells.len()`.
+            unsafe { runs.push(i, id)? };
+        }
+        Some(runs.finish())
+    }
+
+    /// Pack `cells` as [`RowForm::Words`] at word `base` of the arena.
+    ///
+    /// # Safety
+    /// `dst` must have room for `cells.len()` words.
+    unsafe fn pack_words(&mut self, cells: &[Cell], dst: *mut u64, base: usize) {
+        let mut i = 0;
+        while i < cells.len() {
+            let anchor = &cells[i];
+            let (id, _) = self.styles.intern(style_of(anchor));
+            while let Some(cell) = cells.get(i) {
+                if !same_style(cell, anchor) {
+                    break;
+                }
+                if let Some(grapheme) = cell.grapheme {
+                    self.graphemes.push(((base + i) as u32, grapheme));
+                }
+                // SAFETY: `i < cells.len()`.
+                unsafe {
+                    dst.add(i)
+                        .write(packed_word_base(id, flags_of(cell)) | cell.ch as u64);
                 }
                 i += 1;
             }
         }
-        // SAFETY: the loops above initialized exactly slots `base..base+len`.
-        unsafe {
-            self.cells.set_len(base + len);
-        }
-
-        self.rows.push(RowMeta {
-            offset,
-            len: len as u16,
-            wrapped: row.wrapped,
-        });
-        self.bytes += delta;
-        (delta, len)
     }
 
     /// [`Page::pack_row`] for a [`SpanRow`], packing straight from the text
-    /// bytes: byte-identical output (cells, styles, row meta, accounting) to
-    /// `pack_row` on the row [`SpanRow::materialize_into`] would build,
-    /// without that row ever existing. At most two styles per row (blank +
-    /// template), each interned once — no per-cell style derivation at all.
+    /// bytes.
     fn pack_span_row(&mut self, span: &SpanRow, arena: &[u8]) -> usize {
         let text = span.text(arena);
-        let col = span.col as usize;
-        let blank_default = pack_is_default_blank(&span.blank);
-        // The template stamped over a space byte is exactly the cell the
-        // trim compares against.
-        let template_default = pack_is_default_blank(&Cell {
-            ch: ' ',
-            ..span.template
-        });
-        // Mirror pack_row's trim from the materialized row's occupancy
-        // watermark: text spaces trim only under a pack-default template,
-        // and once the text region is gone the (default) lead blanks go too.
-        let mut len = if blank_default {
-            col + text.len()
-        } else {
-            span.cols as usize
-        };
-        if blank_default {
-            if template_default {
-                while len > col && text[len - col - 1] == b' ' {
-                    len -= 1;
-                }
-            }
-            if len == col {
-                len = 0;
-            }
-        }
-
-        let base = self.cells.len();
-        let offset = base as u32;
-        let mut delta = len * PACKED_CELL_SIZE + ROW_META_SIZE;
-        self.cells.reserve(len);
-        let dst = self.cells.as_mut_ptr();
-
-        let lead = col.min(len);
-        if lead > 0 || len > col + text.len() {
-            let (id, is_new) = self.styles.intern(style_of(&span.blank));
-            if is_new {
-                delta += std::mem::size_of::<Style>();
-            }
-            let packed = PackedCell {
-                ch: span.blank.ch,
-                style: id,
-                flags: PackedFlags::empty(),
-            };
-            for i in 0..lead {
-                // SAFETY: `reserve(len)` guaranteed room for `base..base+len`;
-                // `i < lead <= len` and nothing here touches `self.cells`.
-                unsafe {
-                    dst.add(base + i).write(packed);
-                }
-            }
-            for i in (col + text.len())..len {
-                // SAFETY: as above; styled-blank tail indices are `< len`.
-                unsafe {
-                    dst.add(base + i).write(packed);
-                }
-            }
-        }
-        let text_end = (col + text.len()).min(len);
-        if text_end > lead {
-            let (id, is_new) = self.styles.intern(style_of(&span.template));
-            if is_new {
-                delta += std::mem::size_of::<Style>();
-            }
-            // Every text cell shares one style (the line template) and empty
-            // flags, so the per-cell work is one `word_base | b` OR plus a
-            // single 8-byte store — this loop is the ASCII short-line flood's
-            // hottest (measured ~26% of whole-pipeline CPU). It is
-            // memory-bandwidth-bound: a paired 16-byte store was measured
-            // ~8% *slower* (the extra shift/OR to assemble the wide word costs
-            // more than the store count it saves), so keep the scalar store.
-            let word_base = packed_word_base(id, PackedFlags::empty());
-            for (k, &b) in text[..text_end - lead].iter().enumerate() {
-                // SAFETY: as above; `lead + k < text_end <= len`, so
-                // `dst.add(base + lead + k)` is an in-bounds packed-cell slot.
-                unsafe {
-                    write_packed_word(dst.add(base + lead + k), word_base | b as u64);
-                }
-            }
-        }
-        // SAFETY: the loops above initialized exactly slots `base..base+len`
-        // (lead blanks, text, styled-blank tail partition `0..len`).
-        unsafe {
-            self.cells.set_len(base + len);
-        }
-
-        self.rows.push(RowMeta {
-            offset,
-            len: len as u16,
+        self.pack_text_row(&TextRow {
+            text,
+            start: span.col as usize,
+            runs: &[(text.len(), span.template)],
+            offset: 0,
+            cols: span.cols,
             wrapped: span.wrapped,
-        });
+            blank: span.blank,
+        })
+    }
+
+    /// [`Page::pack_row`] for a [`TextRow`]: the same styles, row metadata
+    /// and accounting as `pack_row` on the row it describes, without that row
+    /// ever existing.
+    fn pack_text_row<U: TextUnit>(&mut self, row: &TextRow<U>) -> usize {
+        let mut text = row.text;
+        let blank_default = pack_is_default_blank(&row.blank);
+        // Mirror pack_row's trim: trailing spaces go while their pen is the
+        // default one, and once all the text is gone the lead blanks go too.
+        if blank_default {
+            let mut runs = row.runs_in(text.len()).rev();
+            while let Some((start, _, template)) = runs.next()
+                && pack_is_default_blank(template)
+            {
+                let kept = text[start..]
+                    .iter()
+                    .rposition(|&unit| unit != U::SPACE)
+                    .map_or(start, |last| start + last + 1);
+                text = &text[..kept];
+                if kept > start {
+                    break;
+                }
+            }
+        }
+        let text_end = row.start + text.len();
+        let len = match (blank_default, text.is_empty()) {
+            (true, true) => 0,
+            (true, false) => text_end,
+            (false, _) => row.cols as usize,
+        };
+        let lead = row.start.min(len);
+        debug_assert!(row.blank.ch == ' ' && row.blank.grapheme.is_none());
+
+        let base = self.arena.len();
+        self.arena.reserve(len);
+        let interned = self.styles.len();
+        // SAFETY: `base` is within the arena, which has room for `len` words
+        // behind it: more than the row's text and its at most `len` runs.
+        let (runs, words) = unsafe {
+            let dst = self.arena.as_mut_ptr().add(base);
+            let units = dst.cast::<U>();
+            let mut runs = TextRuns::new::<U>(dst, len);
+            // The caller bounds the runs, so no push gives up.
+            let mut push = |end: usize, id: StyleId| {
+                let pushed = runs.push(end, id);
+                debug_assert!(pushed.is_some());
+            };
+            if lead > 0 {
+                std::slice::from_raw_parts_mut(units, lead).fill(U::SPACE);
+                push(lead, self.styles.intern(style_of(&row.blank)).0);
+            }
+            if len > 0 {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), units.add(lead), text.len());
+                for (_, end, template) in row.runs_in(text.len()) {
+                    push(lead + end, self.styles.intern(style_of(template)).0);
+                }
+            }
+            if len > text_end {
+                std::slice::from_raw_parts_mut(units.add(text_end), len - text_end).fill(U::SPACE);
+                push(len, self.styles.intern(style_of(&row.blank)).0);
+            }
+            let (runs, words) = runs.finish();
+            self.arena.set_len(base + words);
+            (runs, words)
+        };
+        debug_assert!(words <= len);
+        self.has_text = self.has_text || text.iter().any(|&unit| unit != U::SPACE);
+        let delta = len * PACKED_CELL_SIZE
+            + ROW_META_SIZE
+            + (self.styles.len() - interned) * std::mem::size_of::<Style>();
+        self.cell_count += len;
+        self.rows
+            .push(RowMeta::new(base, len, row.wrapped, U::FORM, runs));
         self.bytes += delta;
         delta
     }
+}
+
+/// Write the cells `units` encode (see [`RowForm`]) in the style of `blank`.
+#[inline]
+pub(crate) fn write_units<U: TextUnit>(cells: &mut [Cell], units: &[U], blank: Cell) {
+    U::write(cells, units, blank);
+}
+
+/// A row printed on fresh cells, described by the text a line batch parsed:
+/// `start` blanks, then `text` in the styles of `runs`, then blanks. It packs
+/// without a `Cell` row ever existing.
+pub(crate) struct TextRow<'a, U> {
+    /// One unit per cell, encoded as in its [`RowForm`].
+    pub text: &'a [U],
+    /// Column the text starts at.
+    pub start: usize,
+    /// The style runs of the line `text` is a slice of: the unit each ends
+    /// before, and a blank carrying its style. At most [`MAX_TEXT_RUNS`].
+    pub runs: &'a [(usize, Cell)],
+    /// Where `text` starts within that line.
+    pub offset: usize,
+    pub cols: u16,
+    pub wrapped: bool,
+    /// The (possibly BCE-styled) blank around the text.
+    pub blank: Cell,
+}
+
+/// Most runs a [`TextRow`] may have: [`MAX_ROW_RUNS`] less the blanks before
+/// and behind the text.
+pub(crate) const MAX_TEXT_RUNS: usize = MAX_ROW_RUNS - 2;
+
+impl<'a, U> TextRow<'a, U> {
+    /// The runs within the first `len` units, as `(start, end, blank)`.
+    #[inline]
+    pub(crate) fn runs_in(
+        &self,
+        len: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, usize, &'a Cell)> + use<'a, U> {
+        let (runs, offset) = (self.runs, self.offset);
+        // A line's runs are few, and most lines are one row.
+        let first = runs.partition_point(|&(end, _)| end <= offset);
+        let last = runs.partition_point(|&(end, _)| end < offset + len);
+        let slice = if len == 0 { &[] } else { &runs[first..=last] };
+        slice.iter().enumerate().map(move |(i, (end, blank))| {
+            let start = if i == 0 { offset } else { slice[i - 1].0 };
+            (start - offset, (*end).min(offset + len) - offset, blank)
+        })
+    }
+}
+
+/// Why a row does not pack as [`RowForm::Ascii`].
+enum Misfit {
+    /// [`RowForm::Utf16`] may hold it.
+    NotAscii,
+    /// No text form holds it.
+    NotText,
+}
+
+/// Writes a text-form row's style runs behind its text.
+struct TextRuns {
+    start: *mut u32,
+    dst: *mut u64,
+    text_words: usize,
+    count: usize,
+}
+
+impl TextRuns {
+    /// The runs of a row of `len` cells, one `U` each, starting at `dst`.
+    /// Call it before writing the text: it zeroes the padding behind it.
+    ///
+    /// # Safety
+    /// `dst` must have room for `len` words.
+    #[inline]
+    unsafe fn new<U>(dst: *mut u64, len: usize) -> Self {
+        // Runs are 4 bytes, so a row's text and runs never outgrow the word
+        // per cell the page has room for: `4 * ceil(2n / 4) + 4n <= 8n`.
+        let text_words = (len * std::mem::size_of::<U>()).div_ceil(4);
+        let halves = dst.cast::<u32>();
+        if text_words > 0 {
+            // SAFETY: within the `len` words.
+            unsafe { halves.add(text_words - 1).write(0) };
+        }
+        TextRuns {
+            // SAFETY: as above; `text_words <= 2 * len`.
+            start: unsafe { halves.add(text_words) },
+            dst,
+            text_words,
+            count: 0,
+        }
+    }
+
+    /// Append a run, extending the last one if it has this style, or give up
+    /// past [`MAX_ROW_RUNS`].
+    ///
+    /// # Safety
+    /// The row's room must hold one more run.
+    #[inline]
+    unsafe fn push(&mut self, end: usize, style: StyleId) -> Option<()> {
+        if self.count > 0 {
+            // SAFETY: `count` runs are written.
+            let last = unsafe { &mut *self.start.add(self.count - 1) };
+            if *last >> 16 == u32::from(style.0) {
+                *last = run_word(end, style);
+                return Some(());
+            }
+        }
+        if self.count == MAX_ROW_RUNS {
+            return None;
+        }
+        // SAFETY: per the contract.
+        unsafe {
+            self.start.add(self.count).write(run_word(end, style));
+        }
+        self.count += 1;
+        Some(())
+    }
+
+    /// The run count and the words the row takes.
+    #[inline]
+    fn finish(self) -> (usize, usize) {
+        let halves = self.text_words + self.count;
+        if halves % 2 == 1 {
+            // SAFETY: the row's room is whole words.
+            unsafe {
+                self.dst.cast::<u32>().add(halves).write(0);
+            }
+        }
+        (self.count, halves.div_ceil(2))
+    }
+}
+
+/// The scalar of a unit that is no surrogate.
+#[inline]
+fn char_from_unit(unit: u16) -> char {
+    char::from_u32(unit as u32).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// Attributes describing a cell's place in a wide glyph, not its style.
+const LAYOUT_ATTRS: CellAttrs = CellAttrs::WIDE.union(CellAttrs::WIDE_SPACER);
+
+/// Whether two cells pack to the same [`Style`].
+#[inline]
+fn same_style(a: &Cell, b: &Cell) -> bool {
+    a.fg == b.fg
+        && a.bg == b.bg
+        && a.underline_color == b.underline_color
+        && a.hyperlink == b.hyperlink
+        && a.attrs.difference(LAYOUT_ATTRS) == b.attrs.difference(LAYOUT_ATTRS)
 }
 
 #[inline]
@@ -906,28 +1243,31 @@ impl DeferredRow {
     }
 }
 
-// ── Page cell memory ────────────────────────────────────────────────
+// ── Page row memory ────────────────────────────────────────────────
 
-/// A page's packed cells, in memory mapped straight from the OS rather than
+/// Bytes of an arena word.
+const ARENA_WORD_SIZE: usize = std::mem::size_of::<u64>();
+
+/// A page's packed rows as words, in memory mapped straight from the OS rather than
 /// malloc'd: macOS malloc keeps freed 64 KiB blocks resident (measured: a
 /// dropped 10 MB scrollback left its whole footprint behind), so compressing
 /// or evicting a page would free nothing. Unmapping returns it at once. The
 /// subset of `Vec` the packers use, with the same semantics.
-struct CellArena {
-    ptr: std::ptr::NonNull<PackedCell>,
+struct PageArena {
+    ptr: std::ptr::NonNull<u64>,
     len: usize,
-    /// Cells the mapping holds.
+    /// Words the mapping holds.
     cap: usize,
 }
 
 // SAFETY: the arena owns its mapping exclusively, like a `Vec`.
-unsafe impl Send for CellArena {}
-unsafe impl Sync for CellArena {}
+unsafe impl Send for PageArena {}
+unsafe impl Sync for PageArena {}
 
-impl CellArena {
-    fn with_capacity(cells: usize) -> Self {
-        let (ptr, cap) = arena_map(cells);
-        CellArena { ptr, len: 0, cap }
+impl PageArena {
+    fn with_capacity(words: usize) -> Self {
+        let (ptr, cap) = arena_map(words);
+        PageArena { ptr, len: 0, cap }
     }
 
     #[inline]
@@ -941,12 +1281,12 @@ impl CellArena {
     }
 
     #[inline]
-    fn as_mut_ptr(&mut self) -> *mut PackedCell {
+    fn as_mut_ptr(&mut self) -> *mut u64 {
         self.ptr.as_ptr()
     }
 
     /// # Safety
-    /// `len <= capacity()`, and the first `len` cells are initialized.
+    /// `len <= capacity()`, and the first `len` words are initialized.
     #[inline]
     unsafe fn set_len(&mut self, len: usize) {
         debug_assert!(len <= self.cap);
@@ -966,8 +1306,8 @@ impl CellArena {
 
     #[cold]
     fn grow(&mut self, needed: usize) {
-        let mut bigger = CellArena::with_capacity(needed.max(self.cap * 2));
-        // SAFETY: both hold at least `self.len` cells; the mappings differ.
+        let mut bigger = PageArena::with_capacity(needed.max(self.cap * 2));
+        // SAFETY: both hold at least `self.len` words; the mappings differ.
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), bigger.ptr.as_ptr(), self.len);
             bigger.set_len(self.len);
@@ -975,37 +1315,116 @@ impl CellArena {
         *self = bigger;
     }
 
-    fn push(&mut self, cell: PackedCell) {
+    fn push(&mut self, word: u64) {
         self.reserve(1);
         // SAFETY: `reserve` made room for one more.
         unsafe {
-            self.ptr.as_ptr().add(self.len).write(cell);
+            self.ptr.as_ptr().add(self.len).write(word);
         }
         self.len += 1;
     }
 }
 
-impl std::ops::Deref for CellArena {
-    type Target = [PackedCell];
+/// The unit a text-form row stores per cell: a plain integer, valid for any
+/// bits and aligned within a word.
+pub(crate) trait TextUnit: Copy + PartialEq {
+    const SPACE: Self;
+    const FORM: RowForm;
+    /// See [`write_units`].
+    fn write(cells: &mut [Cell], units: &[Self], blank: Cell);
+}
+
+impl TextUnit for u8 {
+    const SPACE: u8 = b' ';
+    const FORM: RowForm = RowForm::Ascii;
+
     #[inline]
-    fn deref(&self) -> &[PackedCell] {
-        // SAFETY: the first `len` cells are initialized.
+    fn write(cells: &mut [Cell], units: &[u8], blank: Cell) {
+        for (cell, &byte) in cells.iter_mut().zip(units) {
+            *cell = Cell {
+                ch: byte as char,
+                ..blank
+            };
+        }
+    }
+}
+
+impl TextUnit for u16 {
+    const SPACE: u16 = b' ' as u16;
+    const FORM: RowForm = RowForm::Utf16;
+
+    fn write(cells: &mut [Cell], units: &[u16], blank: Cell) {
+        let mut wide = blank;
+        wide.attrs.insert(CellAttrs::WIDE);
+        let mut spacer = blank;
+        spacer.attrs.insert(CellAttrs::WIDE_SPACER);
+        let mut cells = cells.iter_mut();
+        // Every wide glyph has its two units in one run.
+        let mut units = units.iter().copied().peekable();
+        while let (Some(unit), Some(cell)) = (units.next(), cells.next()) {
+            let low = units.next_if(|unit| (0xDC00..0xE000).contains(unit));
+            let Some(low) = low else {
+                *cell = Cell {
+                    ch: char_from_unit(unit),
+                    ..blank
+                };
+                continue;
+            };
+            let ch = if (0xD800..0xDC00).contains(&unit) {
+                let scalar = 0x10000 + ((unit as u32 - 0xD800) << 10 | (low as u32 - 0xDC00));
+                char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER)
+            } else {
+                char_from_unit(unit)
+            };
+            *cell = Cell { ch, ..wide };
+            if let Some(cell) = cells.next() {
+                *cell = spacer;
+            }
+        }
+    }
+}
+
+/// The two units of a wide glyph's two cells.
+#[inline]
+pub(crate) fn wide_units(ch: char) -> [u16; 2] {
+    let mut units = [0; 2];
+    if ch.encode_utf16(&mut units).len() == 1 {
+        units[1] = WIDE_SPACER_UNIT;
+    }
+    units
+}
+
+impl PageArena {
+    /// The text units and style runs of a text-form row starting at `word`.
+    #[inline]
+    fn text_row<U: TextUnit>(&self, word: usize, len: usize, runs: usize) -> (&[U], &[u32]) {
+        let text_halves = (len * std::mem::size_of::<U>()).div_ceil(4);
+        let words = &self[word..word + (text_halves + runs).div_ceil(2)];
+        let start = words.as_ptr();
+        // SAFETY: both slices lie within `words`, which is aligned for them,
+        // and are integers.
+        unsafe {
+            (
+                std::slice::from_raw_parts(start.cast::<U>(), len),
+                std::slice::from_raw_parts(start.cast::<u32>().add(text_halves), runs),
+            )
+        }
+    }
+}
+
+impl std::ops::Deref for PageArena {
+    type Target = [u64];
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        // SAFETY: the first `len` words are initialized.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl<'a> IntoIterator for &'a CellArena {
-    type Item = &'a PackedCell;
-    type IntoIter = std::slice::Iter<'a, PackedCell>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl Clone for CellArena {
+impl Clone for PageArena {
     fn clone(&self) -> Self {
-        let mut copy = CellArena::with_capacity(self.len);
-        // SAFETY: `copy` holds at least `self.len` cells.
+        let mut copy = PageArena::with_capacity(self.len);
+        // SAFETY: `copy` holds at least `self.len` words.
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), copy.ptr.as_ptr(), self.len);
             copy.set_len(self.len);
@@ -1014,9 +1433,9 @@ impl Clone for CellArena {
     }
 }
 
-impl Drop for CellArena {
+impl Drop for PageArena {
     fn drop(&mut self) {
-        let mapped = arena_round(self.cap * PACKED_CELL_SIZE);
+        let mapped = arena_round(self.cap * ARENA_WORD_SIZE);
         if mapped > 0 {
             arena_release(self.ptr.cast(), mapped);
         }
@@ -1068,10 +1487,10 @@ fn arena_round(bytes: usize) -> usize {
     bytes.div_ceil(arena_page_size()) * arena_page_size()
 }
 
-/// Map room for at least `cells` cells; returns the pointer and the cells the
-/// whole OS pages hold. Zero cells maps nothing.
-fn arena_map(cells: usize) -> (std::ptr::NonNull<PackedCell>, usize) {
-    let bytes = arena_round(cells * PACKED_CELL_SIZE);
+/// Map room for at least `words` words; returns the pointer and the words the
+/// whole OS pages hold. Zero words maps nothing.
+fn arena_map(words: usize) -> (std::ptr::NonNull<u64>, usize) {
+    let bytes = arena_round(words * ARENA_WORD_SIZE);
     if bytes == 0 {
         return (std::ptr::NonNull::dangling(), 0);
     }
@@ -1079,8 +1498,8 @@ fn arena_map(cells: usize) -> (std::ptr::NonNull<PackedCell>, usize) {
         let mut pool = arena_pool();
         if let Some(index) = pool.iter().position(|&(_, size)| size == bytes) {
             let (address, _) = pool.swap_remove(index);
-            let ptr = std::ptr::NonNull::new(address as *mut PackedCell).expect("pooled mapping");
-            return (ptr, bytes / PACKED_CELL_SIZE);
+            let ptr = std::ptr::NonNull::new(address as *mut u64).expect("pooled mapping");
+            return (ptr, bytes / ARENA_WORD_SIZE);
         }
     }
     // SAFETY: an anonymous private mapping with no address hint.
@@ -1100,7 +1519,7 @@ fn arena_map(cells: usize) -> (std::ptr::NonNull<PackedCell>, usize) {
         );
     }
     let ptr = std::ptr::NonNull::new(ptr.cast()).expect("mmap never returns null on success");
-    (ptr, bytes / PACKED_CELL_SIZE)
+    (ptr, bytes / ARENA_WORD_SIZE)
 }
 
 /// # Safety
@@ -1146,7 +1565,7 @@ impl PageSlot {
         PageSlot {
             cols: page.cols,
             rows: page.rows.len(),
-            has_text: page.cells.iter().any(PackedCell::has_text),
+            has_text: page.has_text,
             bytes: page.bytes,
             decompressed,
             body: Mutex::new(PageBody::Resident(Arc::new(page))),
@@ -1164,7 +1583,11 @@ impl PageSlot {
     fn resident(&self) -> Arc<Page> {
         let mut body = self.lock();
         if let PageBody::Compressed(compressed) = &*body {
-            *body = PageBody::Resident(Arc::new(compressed.decode(self.cols, self.bytes)));
+            *body = PageBody::Resident(Arc::new(compressed.decode(
+                self.cols,
+                self.has_text,
+                self.bytes,
+            )));
             // The page stays resident; the owner re-arms idle compression.
             self.decompressed.store(true, Ordering::Release);
         }
@@ -1185,7 +1608,9 @@ impl PageSlot {
         let body = self.lock().clone();
         match body {
             PageBody::Resident(page) => page,
-            PageBody::Compressed(compressed) => Arc::new(compressed.decode(self.cols, self.bytes)),
+            PageBody::Compressed(compressed) => {
+                Arc::new(compressed.decode(self.cols, self.has_text, self.bytes))
+            }
         }
     }
 
@@ -1240,25 +1665,24 @@ impl RawReader<'_> {
 }
 
 impl CompressedPage {
-    /// Serialize the page's cells (as their packed `u64` words), row
+    /// Serialize the page's arena words, row
     /// metadata, styles and grapheme table, then deflate. Fast deflate: it
     /// runs off-thread at idle, and decompression is what a scroll waits on.
     fn encode(page: &Page) -> Self {
         use std::io::Write as _;
         let mut raw = Vec::with_capacity(
-            16 + page.cells.len() * 8 + page.rows.len() * 7 + page.styles.styles.len() * 20,
+            16 + page.arena.len() * 8 + page.rows.len() * 8 + page.styles.styles.len() * 20,
         );
         let put = |raw: &mut Vec<u8>, v: u32| raw.extend_from_slice(&v.to_le_bytes());
-        put(&mut raw, page.cells.len() as u32);
-        for cell in page.cells.iter() {
-            let word = packed_word_base(cell.style, cell.flags) | cell.ch as u64;
+        put(&mut raw, page.arena.len() as u32);
+        for word in page.arena.iter() {
             raw.extend_from_slice(&word.to_le_bytes());
         }
         put(&mut raw, page.rows.len() as u32);
         for row in &page.rows {
             put(&mut raw, row.offset);
             raw.extend_from_slice(&row.len.to_le_bytes());
-            raw.push(u8::from(row.wrapped));
+            raw.extend_from_slice(&[row.bits, row.runs]);
         }
         put(&mut raw, page.styles.styles.len() as u32);
         for style in &page.styles.styles {
@@ -1283,7 +1707,7 @@ impl CompressedPage {
         CompressedPage { data }
     }
 
-    fn decode(&self, cols: u16, bytes: usize) -> Page {
+    fn decode(&self, cols: u16, has_text: bool, bytes: usize) -> Page {
         use std::io::Read as _;
         let mut raw = Vec::new();
         flate2::read::DeflateDecoder::new(&*self.data)
@@ -1291,25 +1715,21 @@ impl CompressedPage {
             .expect("a page deflated in-process inflates");
         let mut r = RawReader { raw: &raw, at: 0 };
         let n = r.u32() as usize;
-        let mut cells = CellArena::with_capacity(n);
+        let mut arena = PageArena::with_capacity(n);
         for _ in 0..n {
-            let word = u64::from_le_bytes(r.array());
-            cells.push(PackedCell {
-                ch: char::from_u32(word as u32).expect("a stored cell char"),
-                style: StyleId((word >> 32) as u16),
-                flags: PackedFlags::from_bits_retain((word >> 48) as u8),
-            });
+            arena.push(u64::from_le_bytes(r.array()));
         }
         let n = r.u32() as usize;
         let mut rows = Vec::with_capacity(n);
         for _ in 0..n {
             let offset = r.u32();
             let len = u16::from_le_bytes(r.array());
-            let [wrapped] = r.array();
+            let [bits, runs] = r.array();
             rows.push(RowMeta {
                 offset,
                 len,
-                wrapped: wrapped != 0,
+                bits,
+                runs,
             });
         }
         let n = r.u32() as usize;
@@ -1334,10 +1754,12 @@ impl CompressedPage {
         }
         Page {
             cols,
-            cells,
+            arena,
+            cell_count: rows.iter().map(|row| row.len as usize).sum(),
             rows,
             styles: StyleTable::from_styles(styles),
             graphemes,
+            has_text,
             bytes,
         }
     }
@@ -1771,6 +2193,25 @@ impl PagedScrollback {
         self.total_bytes += delta;
         self.total_rows += 1;
         self.evict_to_limit()
+    }
+
+    /// Pack a row described by a line batch's parsed text straight into a
+    /// page. The row must be the newest: any still-deferred rows settle
+    /// first, as in [`Self::push_row_immediate`].
+    pub(crate) fn push_text_row<U: TextUnit>(&mut self, row: &TextRow<U>) -> usize {
+        if self.disabled() {
+            return 1;
+        }
+        let mut evicted = if self.pending.is_empty() && self.sealing.is_none() {
+            0
+        } else {
+            self.flush_all()
+        };
+        let delta = self.ensure_page(row.cols).pack_text_row(row);
+        self.total_bytes += delta;
+        self.total_rows += 1;
+        evicted += self.evict_to_limit();
+        evicted
     }
 
     /// Pack a Cell row straight into a page (recycling its carcass), when the
@@ -2221,10 +2662,7 @@ impl PagedScrollback {
             DeferredRow::Span(span) => span.has_text(arena),
         };
         self.pages.iter().any(|slot| slot.has_text)
-            || self
-                .open
-                .as_ref()
-                .is_some_and(|page| page.cells.iter().any(PackedCell::has_text))
+            || self.open.as_ref().is_some_and(|page| page.has_text)
             || self.sealing.as_ref().is_some_and(|batch| {
                 batch
                     .rows
@@ -2363,7 +2801,7 @@ impl PagedScrollback {
             // Reuse a spare evicted page when its arena is big enough for
             // this width; otherwise build a fresh one.
             let page = match self.spares.pop() {
-                Some(mut spare) if spare.cells.capacity() >= PAGE_CELL_CAPACITY + cols as usize => {
+                Some(mut spare) if spare.arena.capacity() >= PAGE_CELL_CAPACITY + cols as usize => {
                     spare.reset(cols);
                     spare
                 }
@@ -2589,9 +3027,9 @@ fn pack_chunk(
 
 /// Re-blank a packed row's occupied prefix (the pack trim proved
 /// `row.cells[len..]` already equal `Cell::default()`) and reset the row
-/// flags a fresh blank row carries. A branchless POD pattern fill.
+/// flags a fresh blank row carries.
 fn clear_carcass_prefix(row: &mut Row, len: usize) {
-    row.cells[..len].fill(Cell::default());
+    fill_default(&mut row.cells[..len]);
     row.wrapped = false;
     row.dirty = true;
     // Prefix re-blanked + tail proven default by the pack trim = the whole
@@ -2805,6 +3243,21 @@ impl Drop for Packer {
     }
 }
 
+/// Cells [`Page::pack_ascii`] checks and packs at a time in a run of plain ones.
+const PLAIN_BLOCK: usize = 8;
+
+/// Whether `cell` differs from `Cell::default()` in its scalar at most, so it
+/// packs as [`StyleId`] 0 with no flags.
+#[inline]
+fn is_plain(cell: &Cell) -> bool {
+    cell.grapheme.is_none()
+        & (cell.fg == Color::Default)
+        & (cell.bg == Color::Default)
+        & cell.underline_color.is_none()
+        & cell.hyperlink.is_none()
+        & cell.attrs.is_empty()
+}
+
 /// `Cell`-level counterpart of [`PackedCell::is_default_blank`] used to trim a
 /// row's trailing blanks *before* packing (so a background-color-erase blank,
 /// whose style is non-default, is preserved).
@@ -2817,13 +3270,7 @@ fn pack_is_default_blank(cell: &Cell) -> bool {
     // (The *run-continuation* compare in `pack_row` is the opposite case:
     // fusing it was measured 24% slower, because its cells diverge and the
     // short-circuit usually exits on the first compare.)
-    (cell.ch == ' ')
-        & cell.grapheme.is_none()
-        & (cell.fg == Color::Default)
-        & (cell.bg == Color::Default)
-        & cell.underline_color.is_none()
-        & cell.hyperlink.is_none()
-        & cell.attrs.is_empty()
+    (cell.ch == ' ') & is_plain(cell)
 }
 
 #[cfg(test)]
@@ -2935,31 +3382,22 @@ mod tests {
     }
 
     #[test]
-    fn cell_arena_grows_and_clones() {
-        let cell = |i: u32| PackedCell {
-            ch: char::from_u32(0x41 + i % 26).unwrap(),
-            style: StyleId(i as u16),
-            flags: PackedFlags::empty(),
-        };
-        let mut arena = CellArena::with_capacity(4);
+    fn page_arena_grows_and_clones() {
+        let word = |i: u32| u64::from(i) << 32 | u64::from(0x41 + i % 26);
+        let mut arena = PageArena::with_capacity(4);
         let first_cap = arena.capacity();
         for i in 0..first_cap as u32 + 10 {
-            arena.push(cell(i));
+            arena.push(word(i));
         }
         assert!(arena.capacity() > first_cap, "pushing past capacity grows");
         assert!(
             arena
                 .iter()
                 .enumerate()
-                .all(|(i, c)| c.ch == cell(i as u32).ch)
+                .all(|(i, &stored)| stored == word(i as u32))
         );
         let copy = arena.clone();
-        assert_eq!(copy.len(), arena.len());
-        assert!(
-            copy.iter()
-                .zip(arena.iter())
-                .all(|(a, b)| a.ch == b.ch && a.style == b.style)
-        );
+        assert_eq!(copy[..], arena[..]);
         // Mapping reuse through the process-wide pool is not asserted here:
         // tests running in parallel share (and release) that pool.
     }
@@ -2991,6 +3429,113 @@ mod tests {
         row.cells[8].push_combining('\u{301}');
         row.wrapped = i.is_multiple_of(5);
         row
+    }
+
+    /// Rows of every [`RowForm`], and the cell patterns at their edges, read
+    /// back as pushed: from the page, and after a compression round trip.
+    #[test]
+    fn every_row_form_round_trips() {
+        const COLS: usize = 320;
+        let wide = |cells: &mut [Cell], x: usize, ch: char| {
+            cells[x].ch = ch;
+            cells[x].attrs.insert(CellAttrs::WIDE);
+            cells[x + 1].ch = ' ';
+            cells[x + 1].attrs.insert(CellAttrs::WIDE_SPACER);
+        };
+        let pens = |cells: &mut [Cell], run: usize| {
+            for (x, cell) in cells.iter_mut().enumerate() {
+                cell.fg = Color::Palette((x / run % 7) as u8);
+                cell.bg = match x / run % 3 {
+                    0 => Color::Default,
+                    1 => Color::Palette(4),
+                    _ => Color::Rgb(Rgb::new((x / run) as u8, 1, 2)),
+                };
+            }
+        };
+        // (form, what the row holds)
+        type Fill<'a> = &'a dyn Fn(&mut [Cell]);
+        let cases: &[(RowForm, Fill)] = &[
+            (RowForm::Ascii, &|_| {}),
+            (RowForm::Ascii, &|cells| cells[0].ch = 'x'),
+            (RowForm::Ascii, &|cells| cells[COLS - 1].ch = '~'),
+            (RowForm::Ascii, &|cells| cells[9].bg = Color::Palette(1)),
+            (RowForm::Ascii, &|cells| pens(cells, 2)),
+            (RowForm::Ascii, &|cells| {
+                cells[0].hyperlink = HyperlinkId::new(3);
+                cells[1].underline_color = Some(Color::Default);
+                cells[2].attrs = CellAttrs::BOLD | CellAttrs::ITALIC;
+            }),
+            // More runs than a text form holds.
+            (RowForm::Words, &|cells| pens(cells, 1)),
+            (RowForm::Utf16, &|cells| cells[17].ch = '─'),
+            (RowForm::Utf16, &|cells| {
+                wide(cells, 0, '漢');
+                wide(cells, 2, '😀');
+                // U+10000 and U+103FF: the low surrogate's own extremes, the
+                // first being `WIDE_SPACER_UNIT`.
+                wide(cells, 4, '\u{10000}');
+                wide(cells, 6, '\u{103FF}');
+                wide(cells, 8, '\u{FFFD}');
+                cells[10].ch = '\u{E000}';
+                cells[11].ch = '\u{D7FF}';
+                wide(cells, COLS - 2, '字');
+            }),
+            (RowForm::Utf16, &|cells| {
+                wide(cells, 6, '漢');
+                wide(cells, 100, '😀');
+                pens(cells, 4);
+            }),
+            // Astral but narrow, an orphaned half, a spacer of another pen,
+            // a spacer holding text, a lead at the edge, a combining mark.
+            (RowForm::Words, &|cells| cells[5].ch = '😀'),
+            (RowForm::Words, &|cells| {
+                cells[5].attrs.insert(CellAttrs::WIDE_SPACER)
+            }),
+            (RowForm::Words, &|cells| {
+                cells[5].ch = '漢';
+                cells[5].attrs.insert(CellAttrs::WIDE);
+            }),
+            (RowForm::Words, &|cells| {
+                wide(cells, 5, '漢');
+                cells[6].bg = Color::Palette(2);
+            }),
+            (RowForm::Words, &|cells| {
+                wide(cells, 5, '漢');
+                cells[6].ch = 'x';
+            }),
+            (RowForm::Words, &|cells| {
+                cells[COLS - 1].ch = '漢';
+                cells[COLS - 1].attrs.insert(CellAttrs::WIDE);
+            }),
+            (RowForm::Words, &|cells| {
+                cells[3].push_combining('\u{301}');
+                wide(cells, 40, '漢');
+            }),
+        ];
+        let mut sb = PagedScrollback::new(usize::MAX);
+        let mut expected = Vec::new();
+        for (i, (form, fill)) in cases.iter().cycle().take(400).enumerate() {
+            let mut row = text_row(["", "fn main() {}  "][i / cases.len() % 2], COLS);
+            fill(&mut row.cells);
+            row.wrapped = i % 3 == 0;
+            let row = Row::from_cells(row.cells, row.wrapped, false);
+            sb.push_row(&row);
+            let open = sb.open.as_ref().unwrap();
+            assert_eq!(open.rows.last().unwrap().form(), *form, "case {i}");
+            assert!(open.arena.len() <= open.cell_count);
+            expected.push((row.cells, row.wrapped));
+        }
+        assert!(sb.pages.len() > 2);
+        assert_eq!(all_rows(&mut sb), expected);
+        for slot in &sb.pages {
+            slot.compress();
+            assert!(slot.is_compressed());
+        }
+        assert_eq!(all_rows(&mut sb), expected);
+        for (y, (cells, wrapped)) in expected.iter().enumerate() {
+            let row = sb.row(y).unwrap();
+            assert_eq!((&row.cells, row.wrapped), (cells, *wrapped), "row {y}");
+        }
     }
 
     /// Every row's cells and wrap flag, for comparison.
@@ -3449,7 +3994,7 @@ mod tests {
         let resident: usize = sb
             .pages
             .iter()
-            .map(|s| s.with_page(|p| p.cells.len() * 8))
+            .map(|s| s.with_page(|p| p.cell_count * 8))
             .sum();
         for slot in &sb.pages {
             slot.compress();
@@ -3612,17 +4157,15 @@ mod tests {
             let (delta_row, _) = by_row.pack_row(&materialized);
             assert_eq!(delta_span, delta_row);
         }
-        assert_eq!(by_span.cells.len(), by_row.cells.len());
-        for (i, (a, b)) in by_span.cells.iter().zip(&by_row.cells).enumerate() {
-            assert_eq!(
-                (a.ch, a.style.0, a.flags.bits()),
-                (b.ch, b.style.0, b.flags.bits()),
-                "cell {i}"
-            );
-        }
+        assert_eq!(by_span.cell_count, by_row.cell_count);
+        assert_eq!(by_span.arena[..], by_row.arena[..]);
+        assert_eq!(by_span.has_text, by_row.has_text);
         assert_eq!(by_span.rows.len(), by_row.rows.len());
         for (a, b) in by_span.rows.iter().zip(&by_row.rows) {
-            assert_eq!((a.offset, a.len, a.wrapped), (b.offset, b.len, b.wrapped));
+            assert_eq!(
+                (a.offset, a.len, a.bits, a.runs),
+                (b.offset, b.len, b.bits, b.runs)
+            );
         }
         assert_eq!(by_span.bytes, by_row.bytes);
         // And the reads agree with the source row.
@@ -3836,9 +4379,7 @@ mod tests {
             1000,
             "every non-retained row is reported as evicted"
         );
-        assert!(
-            sb.bytes() <= PAGE_TARGET_BYTES + PAGE_HEADER_COST * 4 + sb.page(0).cells.len() * 8
-        );
+        assert!(sb.bytes() <= PAGE_TARGET_BYTES + PAGE_HEADER_COST * 4 + sb.page(0).cell_count * 8);
     }
 
     #[test]
@@ -4175,7 +4716,7 @@ mod tests {
         for _ in 0..n {
             let need_new = match pages.last() {
                 None => true,
-                Some(page) => page.cells.len() >= PAGE_CELL_CAPACITY,
+                Some(page) => page.cell_count >= PAGE_CELL_CAPACITY,
             };
             if need_new {
                 pages.push(Page::new(COLS as u16));
@@ -4293,7 +4834,7 @@ mod tests {
         for row in &rows {
             let need_new = pages
                 .last()
-                .is_none_or(|p| p.cells.len() >= PAGE_CELL_CAPACITY);
+                .is_none_or(|p| p.cell_count >= PAGE_CELL_CAPACITY);
             if need_new {
                 pages.push(Page::new(COLS as u16));
             }
@@ -4318,7 +4859,7 @@ mod tests {
         for row in &trimmed {
             let need_new = pages
                 .last()
-                .is_none_or(|p| p.cells.len() >= PAGE_CELL_CAPACITY);
+                .is_none_or(|p| p.cell_count >= PAGE_CELL_CAPACITY);
             if need_new {
                 pages.push(Page::new(COLS as u16));
             }

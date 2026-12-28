@@ -4814,7 +4814,12 @@ fn input_calls(event: &InputEvent) -> Vec<(&'static str, Value)> {
             if let Some(command) = command {
                 down["commands"] = json!([command]);
             }
-            vec![(KEY, down), (KEY, up)]
+            let take_focus_from_the_browser_window =
+                (key == "Tab").then(|| ("Page.bringToFront", json!({})));
+            take_focus_from_the_browser_window
+                .into_iter()
+                .chain([(KEY, down), (KEY, up)])
+                .collect()
         }
         InputEvent::Insert { text } => vec![("Input.insertText", json!({"text": text}))],
         InputEvent::Drop { x, y, files } => ["dragEnter", "dragOver", "drop"]
@@ -10427,6 +10432,26 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             assert_eq!(code(stage.ask(click(at, 9))), ErrorCode::InvalidRequest);
         });
         assert!(methods(&calls).iter().all(|m| !m.starts_with("Input.")));
+    }
+
+    #[test]
+    fn only_a_tab_first_takes_the_focus_from_the_browser_window() {
+        let stage = Stage::opened();
+        let calls_of = |name: &str| {
+            let key = crate::keys::parse(name).unwrap();
+            let calls = stage.calls_during(|| {
+                stage.ask(Request::Press { key }).unwrap();
+            });
+            let sent = methods(&calls).into_iter();
+            sent.filter(|m| m.starts_with("Input.") || *m == "Page.bringToFront")
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        const KEY: &str = "Input.dispatchKeyEvent";
+        for tab in ["Tab", "Shift+Tab"] {
+            assert_eq!(calls_of(tab), ["Page.bringToFront", KEY, KEY], "{tab}");
+        }
+        assert_eq!(calls_of("ArrowDown"), [KEY, KEY]);
     }
 
     #[test]

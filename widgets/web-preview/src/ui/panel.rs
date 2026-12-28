@@ -7,6 +7,7 @@ use web_preview::model::{
     Annotation, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame, NetworkEntry,
     PromptDraft, SessionView, Target,
 };
+use web_preview::proposal::Trial;
 use web_preview::steps::Steps;
 use web_preview::wire::{InputEvent, Request};
 
@@ -19,6 +20,7 @@ pub(crate) enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Side {
     Before,
+    Chosen,
     After,
 }
 
@@ -35,6 +37,8 @@ pub(crate) struct UiState {
     pub prompt: Option<Result<PromptDraft>>,
     pub selected: Option<u64>,
     pub still: Option<(u64, Side)>,
+    /// What the person wants on the page, until the host has put the last of it on.
+    pub wish: Option<Option<Trial>>,
     pub resized: Asked,
     pub added: Asked,
     pub inspected: Asked,
@@ -53,7 +57,16 @@ impl UiState {
         let annotation = self.chosen()?;
         match side {
             Side::Before => self.feedback.frame_of(annotation.id),
+            Side::Chosen => annotation.review.choice.as_ref()?.frame.as_ref(),
             Side::After => Some(&annotation.review.after.as_ref()?.frame),
+        }
+    }
+
+    pub fn trial(&self) -> Option<&Trial> {
+        let on_the_page = || self.view.as_ref()?.trial.as_ref();
+        match &self.wish {
+            Some(wish) => wish.as_ref(),
+            None => on_the_page(),
         }
     }
 
@@ -98,6 +111,7 @@ impl Asked {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Show(Option<Side>),
+    Try(Option<Trial>),
     Request(Request),
     FrameTaken(u64),
     SetMode(Mode),

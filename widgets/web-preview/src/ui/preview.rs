@@ -2657,6 +2657,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 still: None,
+                wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
@@ -3361,6 +3362,7 @@ mod tests {
             tabs: Vec::new(),
             agent_waits: None,
             steps: None,
+            trial: None,
         }
     }
 
@@ -3575,6 +3577,7 @@ mod tests {
                         frame: frame(4, after, (0.0, 90.0)),
                         errors: 0,
                         failed_requests: 0,
+                        comparison: None,
                     }),
                     ..Review::default()
                 },

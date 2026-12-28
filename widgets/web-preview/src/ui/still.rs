@@ -120,6 +120,7 @@ impl Still {
         let wanted = self.wanted.as_ref()?;
         let what = match wanted.side {
             Side::Before => "修正前（注釈を付けたときの画面）",
+            Side::Chosen => "選んだ案（ページで試して決めたときの画面）",
             Side::After => "修正後（エージェントが報告したときの画面）",
         };
         Some(match (&self.trouble, &self.loaded) {

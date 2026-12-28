@@ -15,6 +15,7 @@ pub mod narration;
 pub mod outbox;
 pub mod paths;
 pub mod policy;
+pub mod proposal;
 pub mod recordings;
 pub mod redact;
 pub mod review;

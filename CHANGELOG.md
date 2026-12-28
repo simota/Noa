@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and repeats the steps. `web-preview-control steps list`, `replay` and `stop` do
   the same for an agent, and an annotation handed over carries the steps to its
   picture. The text of password, card and one-time-code fields is not kept.
+- Web Preview: a question of an agent can carry up to four proposals
+  (`web-preview-control feedback ask --options`). The person switches between them on
+  the live page, adjusts their values with sliders and decides. The agent gets the
+  chosen CSS, and `feedback done` tells both which values of the page differ from it.
+
+### Fixed
+
+- Web Preview: 今のページ, 修正前 and 修正後 can be switched with the arrow keys while the
+  window keeps updating.
 
 ## [0.9.51] - 2026-12-28
 

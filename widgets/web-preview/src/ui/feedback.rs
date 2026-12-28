@@ -8,8 +8,8 @@ use noa_gpui_core::style::{
 };
 use noa_gpui_core::widgets::{
     Button, ButtonClicked, Container, ControlSize, Label, Pressable, RowSelectionChanged,
-    ScrollView, SelectionMode, TableColumn, TableData, TableView, TextArea, TextChanged, TextView,
-    Tone,
+    ScrollView, SegmentedControl, SelectionMode, TableColumn, TableData, TableView, TextArea,
+    TextChanged, TextView, Tone,
 };
 use noa_gpui_core::{Message, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
@@ -896,6 +896,15 @@ pub(super) fn pressed(message: &Message, button: WidgetId) -> bool {
     message.source == button && message.downcast_ref::<ButtonClicked>().is_some()
 }
 
+/// Leaves the keyboard on the segment it has reached while the selection stays the same.
+pub(super) fn select_segment(tree: &mut UiTree, control: WidgetId, segment: usize) {
+    tree.update::<SegmentedControl, _>(control, |control, cx| {
+        if control.selected().get(segment) == Some(&false) {
+            control.set_selected(cx, &[segment]);
+        }
+    });
+}
+
 pub(super) fn set_label(tree: &mut UiTree, label: WidgetId, text: impl Into<String>) {
     tree.update::<Label, _>(label, |label, cx| label.set_text(cx, text));
 }
@@ -939,6 +948,8 @@ mod tests {
     use web_preview::model::{
         Annotation, CssRect, ElementInfo, FrozenFrame, Load, Phase, SessionView, Viewport,
     };
+    use web_preview::proposal::{Change, Comparison, Difference, Trial};
+    use web_preview::review::After;
     use web_preview::review::{Said, Speaker};
     use web_preview::wire::Reply;
 
@@ -1006,6 +1017,7 @@ mod tests {
             tabs: Vec::new(),
             agent_waits: None,
             steps: None,
+            trial: None,
         }
     }
 
@@ -1110,6 +1122,7 @@ mod tests {
                 prompt: draft("本文"),
                 selected: None,
                 still: None,
+                wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
@@ -1453,6 +1466,168 @@ mod tests {
         bench.sync();
         assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "");
         assert!(bench.tree.is_hidden(accept));
+    }
+
+    fn offer(bench: &mut Bench, id: u64) {
+        put(bench, id, Progress::Asked, &[(Speaker::Agent, "どちら")]);
+        let written = r##"[{"name": "赤く", "css": "#a { color: red }"},
+            {"name": "広く", "css": "#a { gap: var(--g) }", "adjust": [
+              {"property": "--g", "label": "間隔", "min": 0, "max": 8, "step": 2, "value": 4}]}]"##;
+        let proposals = web_preview::proposal::read(written).unwrap();
+        bench.state.feedback.annotations[id as usize - 1]
+            .review
+            .proposals = proposals;
+        bench.sync();
+    }
+
+    fn trial(option: usize, values: &[f64]) -> Trial {
+        Trial {
+            annotation: 1,
+            option,
+            values: values.into(),
+        }
+    }
+
+    fn arrow(bench: &mut Bench, to: WidgetId, key: Key) -> Vec<Action> {
+        let modifiers = Default::default();
+        bench.input(to, Event::KeyDown { key, modifiers })
+    }
+
+    fn pick_with(bench: &mut Bench, options: WidgetId, arrow_key: Key) -> Vec<Action> {
+        assert_eq!(arrow(bench, options, arrow_key), []);
+        bench.press(options)
+    }
+
+    #[test]
+    fn a_proposal_is_tried_tuned_and_chosen_with_the_keyboard_alone() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        bench.state.mode = Mode::Browse;
+        bench.select(1);
+        let ways = |bench: &Bench| bench.panel.notes.conversation.ways().buttons();
+        let [choose, keep] = ways(&bench);
+        assert!(
+            bench
+                .tree
+                .is_hidden(bench.panel.notes.conversation.ways().section())
+        );
+        offer(&mut bench, 1);
+        assert!(
+            !bench
+                .tree
+                .is_hidden(bench.panel.notes.conversation.ways().section())
+        );
+        assert!(bench.tree.is_hidden(choose) && !bench.tree.is_hidden(keep));
+
+        let options = bench.panel.notes.conversation.ways().options();
+        let first = [Action::Show(None), Action::Try(Some(trial(1, &[])))];
+        assert_eq!(pick_with(&mut bench, options, Key::ArrowRight), first);
+        bench.state.wish = Some(Some(trial(1, &[])));
+        bench.sync();
+        assert!(bench.panel.notes.conversation.ways().sliders().is_empty());
+        assert!(!bench.tree.is_hidden(choose) && bench.tree.is_hidden(keep));
+        let second = Action::Try(Some(trial(2, &[4.0])));
+        assert_eq!(
+            pick_with(&mut bench, options, Key::ArrowRight).last(),
+            Some(&second)
+        );
+
+        bench.state.wish = Some(Some(trial(2, &[4.0])));
+        bench.sync();
+        let slider = bench.panel.notes.conversation.ways().sliders()[0];
+        let wider = Action::Try(Some(trial(2, &[6.0])));
+        assert_eq!(
+            arrow(&mut bench, slider, Key::ArrowRight).last(),
+            Some(&wider)
+        );
+
+        assert_eq!(pick_with(&mut bench, options, Key::ArrowLeft), first);
+        bench.state.wish = Some(Some(trial(1, &[])));
+        bench.sync();
+        let again = Action::Try(Some(trial(2, &[6.0])));
+        let went_on = pick_with(&mut bench, options, Key::ArrowRight);
+        assert_eq!(went_on.last(), Some(&again), "what was tuned is kept");
+
+        bench.state.wish = Some(Some(trial(2, &[6.0])));
+        bench.sync();
+        let [_, words, ..] = bench.panel.notes.conversation.widgets();
+        bench.input(words, Event::Text("これで".into()));
+        let seen = bench.state.feedback.annotations[0].seen();
+        let chosen = Request::FeedbackChoose {
+            seen,
+            option: Some(2),
+            values: vec![6.0],
+            words: "これで".into(),
+        };
+        assert_eq!(bench.press(choose), [Action::Request(chosen)]);
+        bench.input(words, Event::Text("長".repeat(MAX_COMMENT_CHARS)));
+        assert!(!bench.tree.is_enabled(choose));
+    }
+
+    #[test]
+    fn a_page_that_is_kept_is_an_answer_and_a_frozen_one_takes_none() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        offer(&mut bench, 1);
+        bench.select(1);
+        let [_, keep] = bench.panel.notes.conversation.ways().buttons();
+        assert!(bench.state.mode == Mode::Annotate && !bench.tree.is_enabled(keep));
+        bench.state.mode = Mode::Browse;
+        bench.sync();
+        let kept = Request::FeedbackChoose {
+            seen: bench.state.feedback.annotations[0].seen(),
+            option: None,
+            values: Vec::new(),
+            words: String::new(),
+        };
+        assert_eq!(bench.press(keep), [Action::Request(kept)]);
+    }
+
+    #[test]
+    fn a_report_tells_in_what_it_differs_from_the_choice() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        bench.state.mode = Mode::Browse;
+        put(
+            &mut bench,
+            1,
+            Progress::Reported,
+            &[(Speaker::Agent, "した")],
+        );
+        let differing = |count: usize| {
+            let difference = |number| Difference {
+                change: Change {
+                    selector: format!("#e{number}"),
+                    pseudo: None,
+                    property: "width".into(),
+                    was: "1px".into(),
+                    then: "2px".into(),
+                },
+                now: Some("3px".into()),
+            };
+            Some(Comparison {
+                same: 7,
+                differing: (1..=count).map(difference).collect(),
+            })
+        };
+        let frame = bench.state.feedback.frames[0].clone();
+        for (comparison, told, untold) in [
+            (None, "修正後", "選んだ案"),
+            (differing(0), "選んだ案のとおりです（7 項目が一致）", "違い"),
+            (differing(1), "#e1 の width: 案 2px、今 3px", "ほか"),
+            (differing(5), "ほか 2 項目", "#e4"),
+        ] {
+            let after = After {
+                frame: frame.clone(),
+                errors: 0,
+                failed_requests: 0,
+                comparison,
+            };
+            bench.state.feedback.annotations[0].review.after = Some(after);
+            bench.select(1);
+            let shown = bench.label(bench.panel.notes.conversation.evidence());
+            assert!(shown.contains(told) && !shown.contains(untold), "{shown}");
+        }
     }
 
     #[test]

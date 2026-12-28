@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::iter;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode, Stdio};
@@ -24,13 +25,14 @@ use crate::model::{
     Outline, Phase, Recording, SessionView, Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
+use crate::proposal;
 use crate::review::{Progress, Review, Speaker};
 use crate::service::Claim;
 use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
 use crate::steps_cli::{self, Listing};
 use crate::watch::{End, Until, Waited, Wanted, add_what_happened, dropped_before};
-use crate::wire::{Button, HistoryStep, KeyPress, Reply, Request, Shot, UploadTo};
+use crate::wire::{Button, HistoryStep, KeyPress, Offered, Reply, Request, Shot, UploadTo};
 use crate::{frame, jpeg, keys, movie, paths, recordings};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
@@ -64,7 +66,7 @@ Usage:
   web-preview-control feedback list [--prompt]
   web-preview-control feedback wait [--timeout-secs N]
   web-preview-control feedback start ID
-  web-preview-control feedback ask ID TEXT
+  web-preview-control feedback ask ID TEXT [--options FILE.json|-]
   web-preview-control feedback done ID TEXT [--no-picture]
   web-preview-control tab list
   web-preview-control tab new [URL] [--viewport ...] [--background] [--timeout-secs N] [--report]
@@ -178,7 +180,22 @@ over (\"why\": \"handed\"), has accepted everything (\"accepted\") or has taken
 everything away (\"cleared\"); it answers at once when that is so already. It
 gives up after 110 seconds unless --timeout-secs says otherwise, with the error
 \"timeout\" and nothing lost: run it again to go on waiting. The window shows
-the person that you wait. Of these, only done takes --tab.
+the person that you wait. Of these, only done and ask --options take --tab.
+
+ask --options puts up to 4 ways to do it beside the question. The person tries
+each on the live page, adjusts it, and chooses. The file is a JSON array of
+  {\"name\":\"Wide\",\"css\":\".card{padding:var(--pad)}\",
+   \"adjust\":[{\"property\":\"--pad\",\"label\":\"Padding\",\"min\":8,\"max\":40,
+              \"value\":24,\"step\":2,\"unit\":\"px\"}]}
+with up to 4 of \"adjust\", whose \"label\", \"step\" and \"unit\" may be left out.
+The CSS is added to the page of the tab, which must show what the annotation was
+made on; your files are not touched, and the page is as before afterwards. A way
+that matches nothing or changes nothing is refused and nothing is asked. The
+answer has a picture of each way for you to look at, and under \"page\" what it
+changes. What the person chose comes as \"choice\": \"option\" counts from 1 and is
+null for the page as it is, and \"css\" holds the adjusted values. Write it into
+the sources. done then compares the page with it: \"after\".\"comparison\" counts
+the values that are the \"same\" and the \"differing\" ones, listed under \"page\".
 
 click, type, press and upload answer once the browser has taken the input. With
 UNTIL they then wait, 10 seconds unless --timeout-secs says otherwise, in the
@@ -327,6 +344,7 @@ enum Command {
     FeedbackAsk {
         id: u64,
         text: Text,
+        options: Option<Text>,
     },
     FeedbackDone {
         id: u64,
@@ -400,6 +418,7 @@ const fn accepts(
 
 const REPO: &str = "--repo";
 const TAB: &str = "--tab";
+const OPTIONS: &str = "--options";
 const UNTIL_SELECTOR: &str = "--until-selector";
 const UNTIL_URL_PATH: &str = "--until-url-path";
 const WITHOUT_A_TAB: [&str; 4] = ["compare", "tab", "close", "serve"];
@@ -486,7 +505,7 @@ const COMMANDS: &[Accepted] = &[
     ),
     accepts(
         "feedback",
-        &["--timeout-secs"],
+        &["--timeout-secs", OPTIONS],
         &["--prompt", "--no-picture"],
     ),
     accepts(
@@ -555,7 +574,9 @@ impl Given {
                 Some(value) => value,
                 None => rest
                     .next()
-                    .filter(|value| !value.starts_with('-'))
+                    .filter(|value| {
+                        !value.starts_with('-') || (*option, value.as_str()) == (OPTIONS, "-")
+                    })
                     .ok_or_else(|| {
                         format!(
                             "{option} の値が必要です。- で始まる値は {option}=値 で指定してください"
@@ -775,6 +796,7 @@ impl Given {
         let belongs_to = |option: &str| match option {
             "--prompt" => "list",
             "--timeout-secs" => "wait",
+            OPTIONS => "ask",
             _ => "done",
         };
         let given = self.flags.iter().chain(self.values.keys());
@@ -794,6 +816,10 @@ impl Given {
             "ask" => Command::FeedbackAsk {
                 id: self.annotation_operand()?,
                 text: self.operand("TEXT")?,
+                options: self.values.remove(OPTIONS).map(|file| match file.as_str() {
+                    "-" => Text::Stdin,
+                    _ => Text::Given(file),
+                }),
             },
             "done" => Command::FeedbackDone {
                 id: self.annotation_operand()?,
@@ -1021,10 +1047,21 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
         Command::FeedbackList { .. }
             | Command::FeedbackWait(_)
             | Command::FeedbackStart(_)
-            | Command::FeedbackAsk { .. }
+            | Command::FeedbackAsk { options: None, .. }
     );
     if tab.is_some() && is_about_every_tab {
-        return Err("--tab は feedback done で指定してください".into());
+        return Err("--tab は feedback done か ask --options で指定してください".into());
+    }
+    let reads_twice = matches!(
+        command,
+        Command::FeedbackAsk {
+            text: Text::Stdin,
+            options: Some(Text::Stdin),
+            ..
+        }
+    );
+    if reads_twice {
+        return Err("TEXT と --options の両方を標準入力から読むことはできません".into());
     }
     if let Some(extra) = given.operands.pop_front() {
         return Err(match extra {
@@ -1128,6 +1165,7 @@ fn session_output(view: &SessionView) -> Output {
             })),
             "recording": view.recording,
             "tab": view.tab,
+            "trial": view.trial,
             "tabs": view.tabs.iter().map(|tab| json!({
                 "id": tab.id,
                 "active": tab.is_active,
@@ -1286,13 +1324,15 @@ fn feedback_output(feedback: &Feedback) -> Output {
             talk,
             earlier,
             after,
+            proposals,
+            choice,
             ..
         } = &annotation.review;
         let (kind, region) = match &annotation.mark {
             Mark::Element(_) => ("element", None),
             Mark::Region(region) => ("region", Some(region)),
         };
-        json!({
+        let mut told = json!({
             "id": annotation.id,
             "frame": annotation.frame,
             "comment": annotation.comment,
@@ -1306,7 +1346,30 @@ fn feedback_output(feedback: &Feedback) -> Output {
                 "errors": after.errors,
                 "failed_requests": after.failed_requests,
             })),
-        })
+        });
+        if !proposals.is_empty() {
+            let named = (1..).zip(proposals);
+            told["options"] = named
+                .map(|(option, proposal)| json!({ "option": option, "name": proposal.name }))
+                .collect();
+        }
+        if let Some(choice) = choice {
+            told["choice"] = json!({
+                "option": choice.option,
+                "values": choice.values,
+                "css": choice.css,
+                "changes": choice.changes.len(),
+                "left_out": choice.left_out,
+                "picture": choice.frame.as_ref().map(picture),
+            });
+        }
+        if let Some(comparison) = after.as_ref().and_then(|after| after.comparison.as_ref()) {
+            told["after"]["comparison"] = json!({
+                "same": comparison.same,
+                "differing": comparison.differing.len(),
+            });
+        }
+        told
     });
     let elements = feedback
         .annotations
@@ -1329,7 +1392,7 @@ fn feedback_output(feedback: &Feedback) -> Output {
         .iter()
         .chain(reported)
         .map(|frame| json!({ "frame": frame.id, "url": frame.url, "title": frame.title }));
-    Output {
+    let mut output = Output {
         result: json!({
             "revision": feedback.revision,
             "frames": frames.collect::<Vec<_>>(),
@@ -1339,7 +1402,32 @@ fn feedback_output(feedback: &Feedback) -> Output {
             "frames": addresses.collect::<Vec<_>>(),
             "elements": elements.collect::<Vec<_>>(),
         }),
+    };
+    for annotation in &feedback.annotations {
+        let Review { choice, after, .. } = &annotation.review;
+        let changes = choice.iter().flat_map(|choice| &choice.changes);
+        let changes: Vec<Value> = changes.map(|change| json!(change)).collect();
+        let differing = after.iter().filter_map(|after| after.comparison.as_ref());
+        let differing: Vec<Value> = differing
+            .flat_map(|comparison| &comparison.differing)
+            .map(|difference| {
+                let mut told = json!(difference.change);
+                told["now"] = json!(difference.now);
+                told
+            })
+            .collect();
+        for (part, told) in [("changes", changes), ("differing", differing)] {
+            if told.is_empty() {
+                continue;
+            }
+            let of_this_one = json!({ "annotation": annotation.id, part: told });
+            match output.page[part].as_array_mut() {
+                Some(listed) => listed.push(of_this_one),
+                None => output.page[part] = json!([of_this_one]),
+            }
+        }
     }
+    output
 }
 
 pub(crate) fn unexpected() -> Error {
@@ -2063,11 +2151,15 @@ fn screenshot(
         path,
         width,
         height,
+        trial,
     }) = ask(place, &Request::Screenshot { full_page })?
     else {
         return Err(unexpected());
     };
     let mut result = json!({ "width": width, "height": height });
+    if let Some(trial) = trial {
+        result["trial"] = json!(trial);
+    }
     let mut annotated_made = None;
     if let Some(before) = before {
         let made = annotated_picture(place, &path, &notes, &before)?;
@@ -2230,15 +2322,62 @@ fn step(place: &Place, request: &Request) -> Result<Output> {
     let Reply::Annotation(annotation) = ask(place, request).map_err(unless_too_old)? else {
         return Err(unexpected());
     };
+    Ok(annotation_output(*annotation))
+}
+
+fn annotation_output(annotation: Annotation) -> Output {
     let of_this_one = Feedback {
-        annotations: vec![*annotation],
+        annotations: vec![annotation],
         ..Feedback::default()
     };
     let Output { result, page } = feedback_output(&of_this_one);
-    Ok(Output {
+    Output {
         result: json!({ "annotation": result["annotations"][0] }),
-        page: json!({ "frames": page["frames"], "elements": page["elements"] }),
-    })
+        page,
+    }
+}
+
+fn offer(place: &Place, id: u64, text: String, options: Text) -> Result<Output> {
+    let options = match options {
+        Text::Given(file) => {
+            let path = PathBuf::from(file);
+            let written = File::open(&path).map_err(|error| not_read(&path, &error.to_string()))?;
+            text_in(written).map_err(|reason| not_read(&path, &reason))?
+        }
+        Text::Stdin => text_of(Text::Stdin)?,
+    };
+    let proposals = proposal::read(&options)?;
+    let names: Vec<String> = proposals.iter().map(|p| p.name.clone()).collect();
+    let request = Request::FeedbackOffer {
+        id,
+        text,
+        proposals,
+    };
+    let Reply::Offered(offered) = ask(place, &request).map_err(unless_too_old)? else {
+        return Err(unexpected());
+    };
+    Ok(offered_output(*offered, &names))
+}
+
+fn offered_output(Offered { annotation, tried }: Offered, names: &[String]) -> Output {
+    let mut output = annotation_output(annotation);
+    let numbered = || (1..).zip(iter::zip(names, &tried));
+    output.result["options"] = numbered()
+        .map(|(option, (name, tried))| {
+            json!({
+                "option": option,
+                "name": name,
+                "picture": tried.picture,
+                "changes": tried.changes.len(),
+                "only_in_states": tried.only_in_states,
+                "left_out": tried.left_out,
+            })
+        })
+        .collect();
+    output.page["options"] = numbered()
+        .map(|(option, (_, tried))| json!({ "option": option, "changes": tried.changes }))
+        .collect();
+    output
 }
 
 fn close(identity: &Path) -> Result<Output> {
@@ -2258,22 +2397,32 @@ fn text_of(text: Text) -> Result<String> {
     }
 }
 
-fn read_text(input: &mut impl Read) -> Result<String> {
-    let refused = |reason: String| {
-        Error::new(
-            ErrorCode::InvalidRequest,
-            format!("標準入力を読めません: {reason}"),
-        )
-    };
+fn text_in(input: impl Read) -> std::result::Result<String, String> {
     let mut bytes = Vec::new();
     input
         .take(MAX_CLIENT_JSON as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| refused(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     if bytes.len() > MAX_CLIENT_JSON {
-        return Err(refused(format!("上限は {MAX_CLIENT_JSON} バイトです")));
+        return Err(format!("上限は {MAX_CLIENT_JSON} バイトです"));
     }
-    String::from_utf8(bytes).map_err(|_| refused("UTF-8 ではありません".into()))
+    String::from_utf8(bytes).map_err(|_| "UTF-8 ではありません".into())
+}
+
+fn read_text(input: &mut impl Read) -> Result<String> {
+    text_in(input).map_err(|reason| {
+        Error::new(
+            ErrorCode::InvalidRequest,
+            format!("標準入力を読めません: {reason}"),
+        )
+    })
+}
+
+fn not_read(path: &Path, reason: &str) -> Error {
+    Error::new(
+        ErrorCode::InvalidRequest,
+        format!("{} を読めません: {reason}", path.display()),
+    )
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -2460,9 +2609,12 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
         Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(place)?)),
         Command::FeedbackWait(limit) => wait_for_feedback(place, limit),
         Command::FeedbackStart(id) => step(place, &Request::FeedbackStart { id }),
-        Command::FeedbackAsk { id, text } => {
+        Command::FeedbackAsk { id, text, options } => {
             let text = text_of(text)?;
-            step(place, &Request::FeedbackAsk { id, text })
+            match options {
+                Some(options) => offer(place, id, text, options),
+                None => step(place, &Request::FeedbackAsk { id, text }),
+            }
         }
         Command::FeedbackDone { id, text, picture } => {
             let text = text_of(text)?;
@@ -2743,6 +2895,15 @@ mod tests {
                 Command::FeedbackAsk {
                     id,
                     text: Text::Stdin,
+                    options: None,
+                },
+            ),
+            (
+                &["feedback", "ask", "7", "何色", "--options", "-"],
+                Command::FeedbackAsk {
+                    id,
+                    text: given("何色"),
+                    options: Some(Text::Stdin),
                 },
             ),
             (&["feedback", "done", "7", "直しました"], done(true)),
@@ -2755,6 +2916,8 @@ mod tests {
         }
         let invocation = parsed(&["feedback", "done", "7", "直しました", "--tab", "3"]);
         assert_eq!(invocation.unwrap().unwrap().tab, Some(3));
+        let line = ["feedback", "ask", "7", "何色", "--options", "a", "--tab=3"];
+        assert_eq!(parsed(&line).unwrap().unwrap().tab, Some(3));
         for (line, told) in [
             (&["feedback", "wait", "--tab", "3"][..], "feedback done"),
             (&["feedback", "start", "7", "--tab", "3"], "feedback done"),
@@ -2766,6 +2929,22 @@ mod tests {
             (
                 &["feedback", "ask", "7", "何色", "--no-picture"],
                 "feedback done",
+            ),
+            (
+                &["feedback", "done", "7", "済み", "--options", "a"],
+                "feedback ask",
+            ),
+            (
+                &["feedback", "ask", "7", "-", "--options=-"],
+                "標準入力から",
+            ),
+            (
+                &["feedback", "ask", "7", "a", "--options", "-x"],
+                "--options",
+            ),
+            (
+                &["feedback", "ask", "7", "何色", "--tab", "3"],
+                "ask --options",
             ),
             (&["feedback", "start"], "ID"),
             (&["feedback", "start", "一つ目"], "整数"),

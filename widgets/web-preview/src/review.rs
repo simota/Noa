@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_COMMENT_CHARS, MAX_TALK};
 use crate::model::{Annotation, Feedback, FrozenFrame};
+use crate::proposal::{self, Choice, Comparison, Proposal};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +48,8 @@ pub struct After {
     pub frame: FrozenFrame,
     pub errors: usize,
     pub failed_requests: usize,
+    #[serde(default)]
+    pub comparison: Option<Comparison>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -56,6 +59,19 @@ pub struct Review {
     pub earlier: usize,
     pub after: Option<After>,
     pub changed: u64,
+    #[serde(default)]
+    pub proposals: Vec<Proposal>,
+    #[serde(default)]
+    pub choice: Option<Choice>,
+}
+
+impl Review {
+    pub fn offered(&self) -> &[Proposal] {
+        match self.progress {
+            Progress::Asked => &self.proposals,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,9 +93,17 @@ impl Annotation {
 pub enum Step {
     Start,
     Ask(String),
+    Offer(String, Vec<Proposal>),
+    Choose {
+        changed: u64,
+        choice: Box<Choice>,
+        words: String,
+    },
     Report(String, Option<Box<After>>),
     Reply(String),
-    Accept { changed: u64 },
+    Accept {
+        changed: u64,
+    },
     Rewrite(String),
 }
 
@@ -103,6 +127,10 @@ fn accepted() -> Error {
 
 pub fn no_annotation(id: u64) -> Error {
     Error::new(ErrorCode::NotFound, format!("注釈 {id} はありません"))
+}
+
+pub fn no_proposal(number: usize) -> Error {
+    Error::new(ErrorCode::NotFound, format!("案 {number} はありません"))
 }
 
 pub fn checked_words(text: &str) -> Result<String> {
@@ -133,6 +161,31 @@ impl Review {
         match step {
             Step::Start if self.progress == Progress::Accepted => Err(accepted()),
             Step::Start | Step::Rewrite(_) => Ok(()),
+            Step::Offer(text, proposals) => {
+                checked_words(text)?;
+                proposal::check(proposals)?;
+                is_the_agents_turn(self.progress)
+            }
+            Step::Choose {
+                changed,
+                choice,
+                words,
+            } => {
+                if !words.trim().is_empty() {
+                    checked_words(words)?;
+                }
+                let is_offered = !self.offered().is_empty() && *changed == self.changed;
+                if !is_offered {
+                    return Err(conflict(
+                        "案が変わったか、もう答えています。今のやりとりを見てから、もう一度選んでください",
+                    ));
+                }
+                let number = choice.option.unwrap_or(1);
+                match (1..=self.proposals.len()).contains(&number) {
+                    true => Ok(()),
+                    false => Err(no_proposal(number)),
+                }
+            }
             Step::Ask(text) | Step::Report(text, _) => {
                 checked_words(text)?;
                 is_the_agents_turn(self.progress)
@@ -177,7 +230,26 @@ pub fn take(feedback: &mut Feedback, id: u64, step: Step) -> Result<Annotation> 
         Step::Start => review.progress = Progress::Working,
         Step::Ask(text) => {
             review.say(Speaker::Agent, checked_words(&text)?);
+            review.proposals.clear();
             review.progress = Progress::Asked;
+        }
+        Step::Offer(text, proposals) => {
+            let listed = proposal::listed(&proposals);
+            let text = checked_words(&text)?;
+            review.say(Speaker::Agent, format!("{text}\n{listed}"));
+            (review.proposals, review.choice) = (proposals, None);
+            review.progress = Progress::Asked;
+        }
+        Step::Choose { choice, words, .. } => {
+            let told = choice.told(&review.proposals);
+            let words = words.trim();
+            let told = match words.is_empty() {
+                true => told,
+                false => format!("{told}\n{words}"),
+            };
+            review.say(Speaker::Person, told);
+            review.choice = Some(*choice);
+            review.progress = Progress::Handed;
         }
         Step::Report(text, after) => {
             review.say(Speaker::Agent, checked_words(&text)?);
@@ -192,6 +264,7 @@ pub fn take(feedback: &mut Feedback, id: u64, step: Step) -> Result<Annotation> 
         Step::Rewrite(comment) => {
             if annotation.comment != comment {
                 annotation.comment = comment;
+                (review.proposals, review.choice) = (Vec::new(), None);
                 review.progress = Progress::Written;
             }
         }
@@ -319,6 +392,84 @@ mod tests {
         ] {
             assert_eq!(after_each(&step), expected, "{step:?}");
         }
+    }
+
+    fn proposed(names: &[&str]) -> Vec<Proposal> {
+        let proposal = |name: &&str| Proposal {
+            name: (*name).into(),
+            css: "b { color: red }".into(),
+            adjust: Vec::new(),
+        };
+        names.iter().map(proposal).collect()
+    }
+
+    fn chosen(changed: u64, option: Option<usize>, words: &str) -> Step {
+        let choice = Box::new(Choice {
+            option,
+            values: Vec::new(),
+            css: String::new(),
+            changes: Vec::new(),
+            left_out: 0,
+            frame: None,
+        });
+        Step::Choose {
+            changed,
+            choice,
+            words: words.into(),
+        }
+    }
+
+    #[test]
+    fn a_choice_answers_only_the_proposals_that_were_seen() {
+        let offer = |names: &[&str]| Step::Offer("どちら".into(), proposed(names));
+        for progress in [Progress::Written, Progress::Handed, Progress::Accepted] {
+            assert!(take(&mut feedback(progress), 1, offer(&["a"])).is_err());
+        }
+        let mut feedback = feedback(Progress::Working);
+        let seen = take(&mut feedback, 1, offer(&["赤"])).unwrap().review;
+        assert_eq!(seen.talk[0].text, "どちら\n案 1: 赤");
+        let newer = take(&mut feedback, 1, offer(&["赤", "青"])).unwrap().review;
+        assert_eq!(newer.offered().len(), 2);
+        let late = take(&mut feedback, 1, chosen(seen.changed, Some(1), ""));
+        assert_eq!(late.unwrap_err().code, ErrorCode::Conflict);
+        let changed = newer.changed;
+        for number in [0, 3] {
+            let none = take(&mut feedback, 1, chosen(changed, Some(number), ""));
+            assert_eq!(none.unwrap_err().code, ErrorCode::NotFound);
+        }
+        let step = chosen(changed, Some(2), " 濃く ");
+        let review = take(&mut feedback, 1, step.clone()).unwrap().review;
+        assert_eq!(review.progress, Progress::Handed);
+        assert_eq!(review.talk[2].text, "案 2「青」にする\n濃く");
+        assert!(review.offered().is_empty());
+        assert!(take(&mut feedback, 1, step).is_err());
+        let rewritten = take(&mut feedback, 1, Step::Rewrite("別の依頼".into()));
+        assert_eq!(rewritten.unwrap().review.choice, None);
+    }
+
+    #[test]
+    fn a_plain_question_or_an_answer_in_words_ends_the_proposals() {
+        for next in [Step::Ask("何色".into()), Step::Reply("どれも違う".into())] {
+            let mut feedback = feedback(Progress::Working);
+            let offer = Step::Offer("どちら".into(), proposed(&["赤"]));
+            take(&mut feedback, 1, offer).unwrap();
+            let review = take(&mut feedback, 1, next).unwrap().review;
+            assert!(review.offered().is_empty() && review.choice.is_none());
+            let late = take(&mut feedback, 1, chosen(review.changed, None, ""));
+            assert_eq!(late.unwrap_err().code, ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn a_review_from_before_there_were_proposals_is_still_read() {
+        let written = serde_json::to_value(Review::default()).unwrap();
+        let mut old = written.clone();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("proposals").is_some() && fields.remove("choice").is_some());
+        assert_eq!(
+            serde_json::from_value::<Review>(old).unwrap(),
+            Review::default()
+        );
     }
 
     #[test]

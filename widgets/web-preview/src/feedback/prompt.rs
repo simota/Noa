@@ -93,6 +93,10 @@ impl Control {
         let ways = [
             ("引き受ける", "feedback start ID"),
             ("分からないことを尋ねる", "feedback ask ID '質問'"),
+            (
+                "見た目の案を実際のページで試して選んでもらう",
+                "feedback ask ID '質問' --options FILE.json",
+            ),
             ("直したことを報告する", "feedback done ID '直したこと'"),
             ("人の返事か次の注釈を待つ", "feedback wait"),
         ];
@@ -275,7 +279,7 @@ fn render(sections: &[Section<'_>], told: &str, trails: Trails, room: Room) -> (
         body.push_str(&heading(section, &mut cuts));
         body.push_str(&trail_of(section, trails, &mut cuts));
         for (number, annotation) in &section.annotations {
-            body.push_str(&entry(annotation, *number, room, &mut cuts));
+            body.push_str(&entry(annotation, *number, trails, room, &mut cuts));
         }
     }
     let mut text = format!("{TASK}{told}");
@@ -371,7 +375,13 @@ fn named(by: Speaker) -> &'static str {
     }
 }
 
-fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) -> String {
+fn entry(
+    annotation: &Annotation,
+    number: usize,
+    trails: Trails,
+    room: Room,
+    cuts: &mut Cuts,
+) -> String {
     let rect = annotation.mark.rect();
     let comment = quoted(&visible(&annotation.comment));
     let place = format!(
@@ -379,9 +389,10 @@ fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) ->
         rect.x, rect.y, rect.width, rect.height
     );
     let mut entry = format!(
-        "\n### 注釈 {number}\n\nID: {}\n\n{comment}\n\n{}",
+        "\n### 注釈 {number}\n\nID: {}\n\n{comment}\n\n{}{}",
         annotation.id,
         talk_of(&annotation.review, cuts),
+        chosen_of(annotation, trails, cuts),
     );
     match &annotation.mark {
         Mark::Region(_) => entry.push_str(&format!("対象: 範囲 {place}\n")),
@@ -421,6 +432,27 @@ fn talk_of(review: &Review, cuts: &mut Cuts) -> String {
         told.push_str(&format!("\n前に報告した画面: {path}\n"));
     }
     told.push('\n');
+    told
+}
+
+fn chosen_of(annotation: &Annotation, trails: Trails, cuts: &mut Cuts) -> String {
+    let choice = annotation.review.choice.as_ref();
+    let Some(choice) = choice.filter(|choice| choice.option.is_some()) else {
+        return String::new();
+    };
+    let mut told = String::from(
+        "人が実際のページで試して選んだ案です。同じ見た目になるよう、ソースに書いてください（下の CSS は、もうページに当たっていません）。done で、ページがこの案のとおりか確かめられます。\n",
+    );
+    if let Some(frame) = &choice.frame {
+        told.push_str(&format!("選んだ案の画面: {}\n", frame.path.display()));
+    }
+    if trails == Trails::LeftOut {
+        cuts.note("案の CSS");
+        let id = annotation.id;
+        told.push_str(&format!("CSS: feedback start {id} の choice.css\n\n"));
+    } else {
+        told.push_str(&format!("CSS:\n{}\n", block("css", &choice.css)));
+    }
     told
 }
 
@@ -472,13 +504,17 @@ fn quoted(comment: &str) -> String {
 }
 
 fn fenced(page: &str) -> String {
+    format!("{PAGE_DATA}\n{}", block("text", page))
+}
+
+fn block(kind: &str, page: &str) -> String {
     let longest = page
         .split(|character| character != '`')
         .map(str::len)
         .max()
         .unwrap_or_default();
     let fence = "`".repeat((longest + 1).max(SHORTEST_FENCE));
-    format!("{PAGE_DATA}\n{fence}text\n{page}\n{fence}\n")
+    format!("{fence}{kind}\n{page}\n{fence}\n")
 }
 
 fn visible(text: &str) -> String {
@@ -778,6 +814,43 @@ mod tests {
         assert_eq!(draft.text.matches(&long).count(), 1);
         assert!(draft.shortened && draft.text.contains("短くした項目: やりとり"));
         assert_eq!(shell_word(Path::new("/it's")), r"'/it'\''s'");
+    }
+
+    fn with_a_choice(id: u64, css: &str) -> Annotation {
+        let mut annotation = reviewed(id, 1, Progress::Handed);
+        annotation.review.talk = vec![crate::review::Said {
+            by: Speaker::Person,
+            text: "案 1「広く」にする".into(),
+        }];
+        annotation.review.choice = Some(crate::proposal::Choice {
+            option: Some(1),
+            values: Vec::new(),
+            css: css.into(),
+            changes: Vec::new(),
+            left_out: 0,
+            frame: Some(frame(77)),
+        });
+        annotation
+    }
+
+    #[test]
+    fn what_the_person_chose_is_handed_over_whole_or_by_the_way_to_it() {
+        let css = ".a::before { content: '```' }";
+        let text = composed(vec![with_a_choice(31, css)]).text;
+        assert!(text.contains(&format!("````css\n{css}\n````")), "{text}");
+        assert!(text.contains("選んだ案の画面: /state/shots/77.png"));
+        assert!(text.contains("feedback ask ID '質問' --options FILE.json --repo"));
+
+        let mut kept = with_a_choice(32, css);
+        kept.review.choice.as_mut().unwrap().option = None;
+        assert!(!composed(vec![kept]).text.contains(css));
+
+        let long = "b{}".repeat(crate::limits::MAX_PROPOSAL_CSS_CHARS / 3);
+        let many = (0..MAX_ANNOTATIONS as u64).map(|id| with_a_choice(100 + id, &long));
+        let draft = composed(many.collect());
+        assert!(draft.text.len() <= MAX_PROMPT_BYTES && draft.shortened);
+        assert!(!draft.text.contains(&long));
+        assert!(draft.text.contains("CSS: feedback start 100 の choice.css"));
     }
 
     #[test]

@@ -671,6 +671,7 @@ mod tests {
                 prompt: None,
                 selected: None,
                 still: None,
+                wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,

@@ -315,6 +315,13 @@ impl Board {
         self.entries().feedback.clone()
     }
 
+    pub fn is_tried(&self, annotation: u64) -> bool {
+        let entries = self.entries();
+        let mut annotations = entries.feedback.annotations.iter();
+        !entries.windows.is_empty()
+            && annotations.any(|a| a.id == annotation && !a.review.offered().is_empty())
+    }
+
     pub fn feedback_revision(&self) -> u64 {
         self.entries().feedback.revision
     }

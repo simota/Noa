@@ -205,7 +205,12 @@ fn invalid_selector() -> Error {
 }
 
 impl Look {
-    async fn run_in(&self, frame: &str, function: &str, arguments: Value) -> Result<Value> {
+    pub(super) async fn run_in(
+        &self,
+        frame: &str,
+        function: &str,
+        arguments: Value,
+    ) -> Result<Value> {
         let world = self.world_in(&json!(frame)).await?;
         self.run_with(function, On::World(&world), arguments).await
     }

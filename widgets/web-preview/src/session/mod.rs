@@ -15,6 +15,7 @@ mod page;
 mod replay;
 mod steps;
 pub mod tabs;
+mod trial;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {

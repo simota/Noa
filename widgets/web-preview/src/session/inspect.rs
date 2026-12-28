@@ -129,8 +129,10 @@ const DESCRIBE: &str = function!(
 );
 
 mod outline;
+mod trial;
 
 pub(super) use outline::{STEPS, field_to_replace, outline_of, sight_of};
+pub(super) use trial::{Tried, put_on, try_each, values_now};
 
 const WHAT_IS_HIT: &str = function!(
     r#"

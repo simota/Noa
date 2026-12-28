@@ -15,6 +15,7 @@ use super::inspect::{
     keeping_cause,
 };
 use super::steps::Hands;
+use super::trial::{Task, Trials};
 use super::{Answer, Origin};
 use crate::browser::{BLANK, CallId, Cdp, CdpEvent, CdpSignal, Order, is_blank};
 use crate::error::{Error, ErrorCode, Result};
@@ -25,6 +26,7 @@ use crate::model::{
     FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, Outline, Sight, Sought, Target,
     Viewport,
 };
+use crate::proposal::{Choice, Comparison};
 use crate::review::{After, Speaker, Step as ReviewStep};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
@@ -177,6 +179,9 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::StepsReplay { .. }
         | Request::NoteAdd { .. }
         | Request::FeedbackReport { picture: true, .. }
+        | Request::FeedbackOffer { .. }
+        | Request::FeedbackTry { .. }
+        | Request::FeedbackChoose { .. }
         | Request::RecordStart
         | Request::Freeze => false,
         Request::At { request, .. } | Request::InTab { request, .. } => {
@@ -222,14 +227,14 @@ impl Cast {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WhenLate {
+pub(super) enum WhenLate {
     NotStarted,
     Unknown,
     Timeout,
     ShowSession,
 }
 
-struct Place;
+pub(super) struct Place;
 
 pub(super) struct Abandoned {
     pub begun: Error,
@@ -245,8 +250,8 @@ impl From<Error> for Abandoned {
     }
 }
 
-struct Job {
-    answer: Option<Answers>,
+pub(super) struct Job {
+    pub(super) answer: Option<Answers>,
     window: Option<u64>,
     outcome: Reply,
     confirm_to_accept: Option<String>,
@@ -258,7 +263,7 @@ struct Job {
     when_late: WhenLate,
 }
 
-enum Then {
+pub(super) enum Then {
     Nothing,
     Guarded(String),
     PopupGuarded(String),
@@ -297,6 +302,7 @@ enum Then {
     },
     Submit,
     Ask,
+    Try,
     Uploaded {
         chooser: Option<u64>,
     },
@@ -394,16 +400,17 @@ pub(super) struct Finding {
     pub id: u64,
     pub text: String,
     pub frame: FrozenFrame,
+    pub comparison: Option<Comparison>,
 }
 
-struct Giving {
+pub(super) struct Giving {
     session: String,
     node: Value,
     chooser: Option<u64>,
     files: Vec<PathBuf>,
 }
 
-struct Taker {
+pub(super) struct Taker {
     chooser: u64,
     session: String,
     names: Vec<String>,
@@ -754,13 +761,13 @@ struct ClosingPopup {
 pub(super) struct Page {
     cdp: Box<dyn Cdp>,
     limits: Limits,
-    session: String,
+    pub(super) session: String,
     target: String,
-    main_frame: String,
+    pub(super) main_frame: String,
     children: HashMap<String, Child>,
     steps: HashMap<CallId, Sent>,
     unsent: Vec<(Step, Error)>,
-    jobs: HashMap<u64, Job>,
+    pub(super) jobs: HashMap<u64, Job>,
     waiting: VecDeque<(u64, Request)>,
     typing: Option<u64>,
     acts_for_window: Option<u64>,
@@ -773,6 +780,7 @@ pub(super) struct Page {
     looking: Option<Looking>,
     searching: Option<Searching>,
     asking: HashMap<u64, Asking>,
+    pub(super) trials: Trials,
     in_picture: Option<InPicture>,
     navigation: Navigation,
     leaving: Option<Leaving>,
@@ -949,6 +957,7 @@ impl Page {
                 looking: None,
                 searching: None,
                 asking: HashMap::new(),
+                trials: Trials::default(),
                 in_picture: None,
                 navigation: Navigation::of_a_loaded_page(),
                 leaving: None,
@@ -1033,12 +1042,12 @@ impl Page {
         }
     }
 
-    fn send(&mut self, method: &str, params: Value, job: Option<u64>, then: Then) {
+    pub(super) fn send(&mut self, method: &str, params: Value, job: Option<u64>, then: Then) {
         let session = self.session.clone();
         self.send_to(Some(&session), method, params, Step { job, then });
     }
 
-    fn tell(&mut self, session: Option<&str>, method: &str, params: Value) {
+    pub(super) fn tell(&mut self, session: Option<&str>, method: &str, params: Value) {
         let step = Step {
             job: None,
             then: Then::Nothing,
@@ -1046,14 +1055,14 @@ impl Page {
         self.send_to(session, method, params, step);
     }
 
-    fn reserve<const JOBS: usize>(&self) -> Result<[Place; JOBS]> {
+    pub(super) fn reserve<const JOBS: usize>(&self) -> Result<[Place; JOBS]> {
         if self.jobs.len() + JOBS > MAX_JOBS {
             return Err(unavailable("ページが前の操作にまだ応答していません"));
         }
         Ok([const { Place }; JOBS])
     }
 
-    fn begin(
+    pub(super) fn begin(
         &mut self,
         _place: Place,
         answer: Option<Answers>,
@@ -1083,7 +1092,7 @@ impl Page {
         job
     }
 
-    fn finish(&mut self, job: u64, result: Result<Answer>) {
+    pub(super) fn finish(&mut self, job: u64, result: Result<Answer>) {
         if let Some(answer) = self.jobs.get_mut(&job).and_then(|job| job.answer.take()) {
             reply(answer, result);
         }
@@ -1095,16 +1104,22 @@ impl Page {
             .any(|Sent { step, .. }| step.job == Some(job) && matches!(step.then, Then::Evaluated))
     }
 
-    fn forget(&mut self, job: u64) {
+    pub(super) fn forget(&mut self, job: u64) {
         self.steps.retain(|_, sent| sent.step.job != Some(job));
         self.jobs.remove(&job);
+    }
+
+    pub(super) fn gets_more_time(&mut self, job: u64) {
+        if let Some(job) = self.jobs.get_mut(&job) {
+            job.until = Instant::now() + self.limits.answer;
+        }
     }
 
     pub(super) fn is_wanted(&self, job: u64) -> bool {
         self.jobs.get(&job).is_some_and(|job| job.answer.is_some())
     }
 
-    fn settle(&mut self, job: u64) {
+    pub(super) fn settle(&mut self, job: u64) {
         if self.jobs.get(&job).is_some_and(|job| job.unanswered == 0)
             && let Some(done) = self.jobs.remove(&job)
             && let Some(answer) = done.answer
@@ -2589,18 +2604,27 @@ impl Page {
 
     pub(super) fn photograph_a_finding(
         &mut self,
-        state: &State,
+        state: &mut State,
         finding: Finding,
+        choice: Option<Choice>,
         answer: Answers,
     ) {
-        if let Err(error) = shows_the_same(state, &finding.frame) {
+        if let Err(error) = may_report(state, &finding.frame) {
             return reply(answer, Err(error));
+        }
+        if choice.is_some() || state.trial.is_some() {
+            let finding = Box::new(finding);
+            return self.try_on(state, Task::Compare { finding, choice }, answer);
         }
         let place = match self.reserve() {
             Ok([place]) => place,
             Err(error) => return reply(answer, Err(error)),
         };
         let job = self.begin(place, Some(answer), true, WhenLate::Timeout);
+        self.photograph_what_was_found(job, finding);
+    }
+
+    pub(super) fn photograph_what_was_found(&mut self, job: u64, finding: Finding) {
         let (x, y) = finding.frame.scroll.unwrap_or_default();
         let then = Then::FindingScrolledTo(Box::new(finding));
         self.send("Runtime.evaluate", scroll_to(x, y), Some(job), then);
@@ -2684,6 +2708,9 @@ impl Page {
         }
         freezing.has_begun = true;
         freezing.is_taking = true;
+        if state.trial.is_some() {
+            self.take_the_trial_off(state);
+        }
         self.follow_watchers(state);
         self.hold_still(state);
     }
@@ -3149,6 +3176,7 @@ impl Page {
         }
         self.start_waiting(state);
         self.drop_late_look();
+        self.drop_a_late_trial(state);
         let is_wanted = |job| self.is_wanted(job);
         if self.searching.as_ref().is_some_and(|s| !is_wanted(s.job)) {
             self.searching = None;
@@ -3217,6 +3245,7 @@ impl Page {
             (Then::HearsOfLeaving, _) => self.leaving = None,
             (Then::Look, Some(job)) => self.on_look(state, job, answer),
             (Then::Search, Some(job)) => self.on_search(state, job, answer),
+            (Then::Try, Some(job)) => self.on_trial(state, job, answer),
             (Then::Ask, Some(job)) => {
                 if let Some(asking) = self.asking.remove(&job)
                     && self.is_wanted(job)
@@ -3373,6 +3402,7 @@ impl Page {
             | Then::Look
             | Then::Search
             | Then::Ask
+            | Then::Try
             | Then::Resized(_)
             | Then::CastStarted(_)
             | Then::BoxSeen { .. }
@@ -3807,6 +3837,7 @@ impl Page {
         }
         self.begin_the_next_live_stretch(state);
         self.photograph_the_new_document();
+        self.trials_end_with_their_document(state);
         self.give_up_the_findings_of_the_last_document();
     }
 
@@ -4237,6 +4268,7 @@ fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
             path,
             width: picture.width,
             height: picture.height,
+            trial: state.trial.clone(),
         }),
         blob: picture.png,
     })
@@ -4253,31 +4285,65 @@ fn scroll_to(x: f64, y: f64) -> Value {
     json!({ "expression": expression, "returnByValue": true })
 }
 
-fn shows_the_same(state: &State, frame: &FrozenFrame) -> Result<()> {
-    let conflict = |reason: String| {
-        let message = format!(
-            "{reason}。報告していません。合わせてからもう一度実行するか、--no-picture で言葉だけを伝えてください"
-        );
-        Err(Error::new(ErrorCode::Conflict, message))
-    };
-    if state.shown_load() != Load::Loaded {
-        return conflict("このタブのページは読み込みを終えていません".into());
-    }
+fn elsewhere(reason: String, outcome: &str) -> Error {
+    Error::new(ErrorCode::Conflict, format!("{reason}。{outcome}"))
+}
+
+pub(super) fn may_report(state: &State, frame: &FrozenFrame) -> Result<()> {
+    let outcome =
+        "報告していません。合わせてからもう一度実行するか、--no-picture で言葉だけを伝えてください";
+    shows_the_same(state, frame, Speaker::Agent, outcome)
+}
+
+pub(super) fn shows_the_same(
+    state: &State,
+    frame: &FrozenFrame,
+    by: Speaker,
+    outcome: &str,
+) -> Result<()> {
+    is_loaded(state, outcome)?;
     if state.viewport != frame.viewport {
-        return conflict(format!(
-            "注釈は画面サイズ {} に付いていますが、このタブは {} です（viewport {} で合わせられます）",
-            frame.viewport.name(),
+        let wanted = frame.viewport.name();
+        let way = match by {
+            Speaker::Agent => format!("（viewport {wanted} で合わせられます）"),
+            Speaker::Person => String::new(),
+        };
+        let reason = format!(
+            "注釈は画面サイズ {wanted} に付いていますが、このタブは {} です{way}",
             state.viewport.name(),
-            frame.viewport.name(),
-        ));
+        );
+        return Err(elsewhere(reason, outcome));
     }
+    shows_the_page(state, frame, by, outcome)
+}
+
+fn is_loaded(state: &State, outcome: &str) -> Result<()> {
+    if state.shown_load() == Load::Loaded {
+        return Ok(());
+    }
+    let reason = "このタブのページは読み込みを終えていません".into();
+    Err(elsewhere(reason, outcome))
+}
+
+pub(super) fn shows_the_page(
+    state: &State,
+    frame: &FrozenFrame,
+    by: Speaker,
+    outcome: &str,
+) -> Result<()> {
+    is_loaded(state, outcome)?;
     let (annotated, shown) = (path_in(&frame.url).to_owned(), state.shown_address());
     if annotated != path_in(&shown) {
-        return conflict(format!(
-            "注釈は {} に付いていますが、このタブは {} です（open で開くか、--tab で選べます）",
+        let way = match by {
+            Speaker::Agent => "（open で開くか、--tab で選べます）",
+            Speaker::Person => "",
+        };
+        let reason = format!(
+            "注釈は {} に付いていますが、このタブは {} です{way}",
             short(&annotated, MAX_NAME_CHARS),
             short(path_in(&shown), MAX_NAME_CHARS),
-        ));
+        );
+        return Err(elsewhere(reason, outcome));
     }
     Ok(())
 }
@@ -4288,7 +4354,12 @@ fn report(
     finding: Finding,
     scroll: Option<(f64, f64)>,
 ) -> Result<Answer> {
-    let Finding { id, text, .. } = finding;
+    let Finding {
+        id,
+        text,
+        comparison,
+        ..
+    } = finding;
     let shot = state.shots.next_id()?;
     let path = state.store_shot(shot, "after", &picture.png)?;
     let scale = f64::from(Viewport::SCALE);
@@ -4307,6 +4378,7 @@ fn report(
         },
         errors: observed.errors,
         failed_requests: observed.failed_requests,
+        comparison,
     };
     let step = ReviewStep::Report(text, Some(Box::new(after)));
     let annotation = state.take_a_step(id, step)?;
@@ -4544,17 +4616,17 @@ fn refusal(then: &Then, error: Error) -> Error {
 }
 
 #[derive(Debug)]
-struct Picture {
-    png: Vec<u8>,
-    width: u32,
-    height: u32,
+pub(super) struct Picture {
+    pub(super) png: Vec<u8>,
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 fn unreadable() -> Error {
     unavailable("ブラウザから画像を受け取れませんでした")
 }
 
-fn picture_in(answer: &Value) -> Result<Picture> {
+pub(super) fn picture_in(answer: &Value) -> Result<Picture> {
     let png = STANDARD.decode(text_of(answer, "data"));
     measured(png.map_err(|_| unreadable())?)
 }

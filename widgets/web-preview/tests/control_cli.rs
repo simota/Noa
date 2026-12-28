@@ -20,11 +20,12 @@ use web_preview::model::{
 };
 use web_preview::outbox::Outbox;
 use web_preview::paths;
+use web_preview::proposal::{Change, Choice, Comparison, Difference, Tried};
 use web_preview::review::{After, Progress, Said, Speaker};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
 use web_preview::steps::{Deed, Replay, ReplayState, Replayed, Span, Step, StepOutcome, Steps};
-use web_preview::wire::{self, Button, ClientMessage, Reply, Request, Shot};
+use web_preview::wire::{self, Button, ClientMessage, Offered, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
 const COMMANDS: [&str; 23] = [
@@ -91,6 +92,7 @@ fn view(load: Load) -> SessionView {
         tabs: Vec::new(),
         agent_waits: None,
         steps: None,
+        trial: None,
     }
 }
 
@@ -578,6 +580,7 @@ fn a_screenshot_is_a_path_and_never_replaces_a_file() {
                 path: path.clone(),
                 width: 780,
                 height: 1688,
+                trial: None,
             })))
         }
     });
@@ -1120,6 +1123,7 @@ fn a_report_names_its_tab_and_gives_back_the_annotation_with_its_picture() {
         frame: reported.frames.remove(0),
         errors: 2,
         failed_requests: 1,
+        comparison: None,
     });
     let preview = Preview::replying(Reply::Annotation(Box::new(annotation)));
     let line = ["feedback", "done", "8", "広げました", "--tab", "2"].as_slice();
@@ -1138,6 +1142,121 @@ fn a_report_names_its_tab_and_gives_back_the_annotation_with_its_picture() {
         picture: true,
     };
     assert_eq!(preview.last_request(), report.in_tab(2));
+}
+
+fn change(selector: &str) -> Change {
+    Change {
+        selector: selector.into(),
+        pseudo: None,
+        property: "width".into(),
+        was: "1px".into(),
+        then: "2px".into(),
+    }
+}
+
+#[test]
+fn proposals_are_read_from_a_file_and_what_they_change_is_told_as_of_the_page() {
+    let annotation = feedback_in(Progress::Asked).annotations.remove(0);
+    let tried = Tried {
+        picture: "/shots/3-option.png".into(),
+        changes: vec![change("#from-the-page")],
+        only_in_states: 1,
+        left_out: 0,
+    };
+    let preview = Preview::replying(Reply::Offered(Box::new(Offered {
+        annotation,
+        tried: vec![tried],
+    })));
+    let written = r##"[{"name": "広く", "css": "#a { width: 2px }"}]"##;
+    let file = preview.place.repo.join("ways.json");
+    std::fs::write(&file, written).unwrap();
+    let option = format!("--options={}", file.display());
+    let line = &["feedback", "ask", "8", "どちら", &option][..];
+    let (result, page) = preview.succeeds(line);
+    assert_eq!(result["annotation"]["state"], "asked");
+    assert_eq!(
+        result["options"],
+        json!([{"option": 1, "name": "広く", "picture": "/shots/3-option.png", "changes": 1,
+                "only_in_states": 1, "left_out": 0}])
+    );
+    assert!(!result.to_string().contains("from-the-page"));
+    assert_eq!(
+        page["options"][0]["changes"][0]["selector"],
+        "#from-the-page"
+    );
+    let proposals = web_preview::proposal::read(written).unwrap();
+    let asked = Request::FeedbackOffer {
+        id: 8,
+        text: "どちら".into(),
+        proposals,
+    };
+    assert_eq!(preview.last_request(), asked);
+}
+
+#[test]
+fn proposals_that_cannot_be_read_ask_nothing() {
+    let preview = Preview::replying(Reply::Done);
+    let file = preview.place.repo.join("ways.json");
+    let option = format!("--options={}", file.display());
+    let line = &["feedback", "ask", "8", "どちら", &option][..];
+    for (written, reason) in [
+        (None, "ways.json を読めません"),
+        (Some("{"), "JSON"),
+        (Some("[]"), "1〜4 件"),
+    ] {
+        if let Some(written) = written {
+            std::fs::write(&file, written).unwrap();
+        }
+        let error = failed(line, preview.place.run(line), 2);
+        assert_eq!(error["code"], "invalid_request");
+        assert!(
+            error["message"].as_str().unwrap().contains(reason),
+            "{error}"
+        );
+    }
+    assert!(preview.page.0.lock().unwrap().requests.is_empty());
+}
+
+#[test]
+fn a_choice_and_what_the_page_lacks_of_it_are_told() {
+    let mut reported = feedback_in(Progress::Reported);
+    let mut annotation = reported.annotations.remove(0);
+    let frame = reported.frames.remove(0);
+    annotation.review.choice = Some(Choice {
+        option: Some(2),
+        values: vec![24.0],
+        css: "#a { width: 2px }".into(),
+        changes: vec![change("#from-the-page"), change("#b")],
+        left_out: 0,
+        frame: Some(frame.clone()),
+    });
+    annotation.review.after = Some(After {
+        frame,
+        errors: 0,
+        failed_requests: 0,
+        comparison: Some(Comparison {
+            same: 1,
+            differing: vec![Difference {
+                change: change("#from-the-page"),
+                now: Some("3px".into()),
+            }],
+        }),
+    });
+    let preview = Preview::replying(Reply::Annotation(Box::new(annotation)));
+    let (result, page) = preview.succeeds(&["feedback", "done", "8", "広げた"]);
+    let told = &result["annotation"];
+    assert_eq!(told["choice"]["option"], 2);
+    assert_eq!(told["choice"]["values"], json!([24.0]));
+    assert_eq!(told["choice"]["css"], "#a { width: 2px }");
+    assert_eq!(
+        told["after"]["comparison"],
+        json!({"same": 1, "differing": 1})
+    );
+    assert!(!result.to_string().contains("from-the-page"));
+    let differing = &page["differing"][0];
+    assert_eq!(differing["annotation"], told["id"]);
+    assert_eq!(differing["differing"][0]["then"], "2px");
+    assert_eq!(differing["differing"][0]["now"], "3px");
 }
 
 #[test]
@@ -1499,6 +1618,7 @@ mod drawing {
                     path: shot.clone(),
                     width: 200,
                     height: 200,
+                    trial: None,
                 })),
                 Request::PageWidth => Ok(Reply::Value(json!(width()))),
                 Request::Inspect { .. } => inspected(),

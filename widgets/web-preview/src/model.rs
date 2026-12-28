@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::proposal::Trial;
 use crate::review::Review;
 use crate::steps::{StepsGlance, Trail};
 
@@ -494,6 +495,8 @@ pub struct SessionView {
     pub agent_waits: Option<bool>,
     #[serde(default)]
     pub steps: Option<StepsGlance>,
+    #[serde(default)]
+    pub trial: Option<Trial>,
 }
 
 impl SessionView {

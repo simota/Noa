@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.52] - 2026-12-28
+
+Web Preview keeps the steps taken in a page and repeats them, and a person can
+try an agent's proposals on the live page before deciding.
+
 ### Added
 
 - Web Preview keeps what a person and an agent do in a page as numbered steps. The
@@ -23,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Web Preview: 今のページ, 修正前 and 修正後 can be switched with the arrow keys while the
   window keeps updating.
+- Web Preview: Tab on the last element of a page moves the focus the same way each
+  time in Google Chrome, where it had alternated between the page and the browser
+  window. A replay of such a step had stopped at the key after it.
 
 ## [0.9.51] - 2026-12-28
 

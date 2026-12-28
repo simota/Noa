@@ -903,6 +903,18 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboard_goes_to_the_filter_when_the_rows_under_it_go() {
+        let mut bench = Bench::new();
+        let (table, search) = (bench.panel.console.table, bench.panel.console.search);
+        bench.key(table, Key::ArrowDown);
+        assert_eq!(bench.tree.focused(), Some(table));
+        bench.state.console.clear();
+        bench.sync();
+        assert!(bench.tree.is_hidden(table));
+        assert_eq!(bench.tree.focused(), Some(search));
+    }
+
+    #[test]
     fn requests_are_filtered_by_text_and_by_failure() {
         let mut bench = Bench::new();
         bench.show(1);

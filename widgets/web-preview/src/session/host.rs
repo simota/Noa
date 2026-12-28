@@ -2727,8 +2727,16 @@ pub(super) mod stage {
             }
         }
 
+        /// Eight rounds of the host, each of which has heard its browser out.
+        /// Answers alone show nothing: a busy host gives many in one round.
         pub fn settle(&self) {
             for _ in 0..8 {
+                if let Some(cdp) = self.launcher.last_launched() {
+                    let times = cdp.times_heard_out();
+                    while !cdp.is_heard_out_since(times, Duration::from_millis(50))
+                        && self.view().phase == Phase::Ready
+                    {}
+                }
                 self.view();
             }
         }

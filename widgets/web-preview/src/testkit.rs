@@ -141,6 +141,7 @@ struct CdpState {
     held: HashSet<String>,
     waiting: Vec<Call>,
     signals: VecDeque<CdpSignal>,
+    times_heard_out: u64,
     closed: Option<String>,
 }
 
@@ -275,6 +276,20 @@ impl FakeCdp {
         });
     }
 
+    pub fn times_heard_out(&self) -> u64 {
+        self.state().times_heard_out
+    }
+
+    /// Whether whoever listens has acted on every signal that was there when
+    /// `times_heard_out` was read: it asked for one more and there was none.
+    pub fn is_heard_out_since(&self, times: u64, timeout: Duration) -> bool {
+        let heard_out = |state: &mut CdpState| {
+            let nothing_will_come = state.closed.is_some() && state.signals.is_empty();
+            (state.times_heard_out > times || nothing_will_come).then_some(())
+        };
+        self.wait_until(timeout, heard_out).is_some()
+    }
+
     pub fn close(&self, reason: &str) {
         self.change(|state| {
             if state.closed.is_none() {
@@ -348,7 +363,14 @@ impl Cdp for FakeCdp {
     }
 
     fn next(&mut self, wait: Duration) -> Option<CdpSignal> {
-        self.wait_until(wait, |state| state.signals.pop_front())
+        let signal = self.wait_until(wait, |state| state.signals.pop_front());
+        signal.or_else(|| {
+            self.change(|state| {
+                let signal = state.signals.pop_front();
+                state.times_heard_out += u64::from(signal.is_none());
+                signal
+            })
+        })
     }
 
     fn share(&self) -> Box<dyn Cdp> {
@@ -406,6 +428,7 @@ pub struct FakeBrowser {
 struct LauncherState {
     next: VecDeque<Result<FakeBrowser>>,
     asked: Vec<Option<PathBuf>>,
+    last: Option<FakeCdp>,
 }
 
 #[derive(Clone, Default)]
@@ -426,6 +449,10 @@ impl FakeLauncher {
         self.0.lock().unwrap().next.push_back(Err(error));
     }
 
+    pub fn last_launched(&self) -> Option<FakeCdp> {
+        self.0.lock().unwrap().last.clone()
+    }
+
     pub fn asked(&self) -> Vec<Option<PathBuf>> {
         self.0.lock().unwrap().asked.clone()
     }
@@ -441,6 +468,7 @@ impl Launcher for FakeLauncher {
                 "no browser was added to FakeLauncher",
             ))
         })?;
+        state.last = Some(cdp.clone());
         Ok(Launched {
             cdp: Box::new(cdp),
             process: Box::new(process),

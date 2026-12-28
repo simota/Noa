@@ -12,6 +12,7 @@ type Color = [u8; 3];
 
 const LIGHT: Color = [255, 255, 255];
 const NOTED: Color = [190, 18, 60];
+const RAISED: Color = [15, 118, 110];
 const PICKING: Color = [29, 78, 216];
 
 const EDGE_CSS: f64 = 2.0;
@@ -80,6 +81,13 @@ impl Area {
     }
 }
 
+fn color_of(annotation: &Annotation) -> Color {
+    match annotation.review.is_raised_by_the_agent() {
+        true => RAISED,
+        false => NOTED,
+    }
+}
+
 pub fn draw(image: &mut Rgba, css_width: f64, overlay: &Overlay<'_>) {
     let scale = f64::from(image.width) / css_width;
     let pixels = |css: f64, (least, most): (f64, f64)| (css * scale).round().clamp(least, most);
@@ -89,7 +97,8 @@ pub fn draw(image: &mut Rgba, css_width: f64, overlay: &Overlay<'_>) {
     let mut numbered = Vec::new();
     for (annotation, number) in overlay.annotations.iter().zip(1..) {
         if let Some(area) = on_image(image, scale, annotation.mark.rect()) {
-            numbered.push((outline(image, area, edge, NOTED), number));
+            let color = color_of(annotation);
+            numbered.push((outline(image, area, edge, color), number, color));
         }
     }
     for rect in [overlay.hover, overlay.drag].into_iter().flatten() {
@@ -98,9 +107,9 @@ pub fn draw(image: &mut Rgba, css_width: f64, overlay: &Overlay<'_>) {
         }
     }
     let mut badges = Vec::new();
-    for (outlined, number) in numbered {
+    for (outlined, number, color) in numbered {
         let area = free_place(image, outlined, badge_size(number, dot), &badges);
-        badge(image, area, number, dot);
+        badge(image, area, number, dot, color);
         badges.push(area);
     }
 }
@@ -243,9 +252,9 @@ fn free_place(image: &Rgba, outlined: Area, (width, height): (u32, u32), taken: 
     .unwrap_or(first)
 }
 
-fn badge(image: &mut Rgba, area: Area, number: u32, dot: u32) {
+fn badge(image: &mut Rgba, area: Area, number: u32, dot: u32, color: Color) {
     fill(image, area, LIGHT);
-    fill(image, area.shrunk(dot), NOTED);
+    fill(image, area.shrunk(dot), color);
     let mut left = area.left + 2 * dot;
     for digit in digits(number) {
         for (row, bits) in (0..).zip(DIGITS[digit]) {
@@ -263,6 +272,7 @@ mod tests {
     use super::*;
     use crate::limits::MAX_ANNOTATIONS;
     use crate::model::Mark;
+    use crate::review::Review;
 
     const GREY: Color = [128, 128, 128];
 
@@ -422,6 +432,24 @@ mod tests {
             );
             let expected: Vec<[u8; 5]> = expected.into_iter().map(|digit| DIGITS[digit]).collect();
             assert_eq!(shown, expected, "{number}");
+        }
+    }
+
+    #[test]
+    fn a_mark_of_an_agent_has_a_colour_of_its_own() {
+        for (review, own, other) in [
+            (Review::default(), NOTED, RAISED),
+            (Review::raised(), RAISED, NOTED),
+        ] {
+            let mark = Annotation {
+                review,
+                ..region(rect(100.0, 60.0, 200.0, 40.0))
+            };
+            let mut picture = image(400, 200, GREY);
+            draw(&mut picture, 400.0, &noted(&[mark]));
+            assert_eq!(count(&picture, other), 0);
+            let edges = 2 * (200 + 40) * EDGE_CSS as usize;
+            assert!(count(&picture, own) > edges, "an outline and a badge");
         }
     }
 

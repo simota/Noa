@@ -331,6 +331,11 @@ impl Board {
         self.change_feedback(|feedback| review::take(feedback, id, step))
     }
 
+    pub fn withdraw(&self, id: u64) -> Result<()> {
+        review::withdraw(&mut self.feedback(), id)?;
+        self.change_feedback(|feedback| review::withdraw(feedback, id))
+    }
+
     pub fn change_feedback<T>(&self, change: impl FnOnce(&mut Feedback) -> T) -> T {
         let mut entries = self.entries();
         let feedback = &mut entries.feedback;

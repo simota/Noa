@@ -139,9 +139,12 @@ impl Request {
             | Request::FeedbackHand { .. }
             | Request::FeedbackReply { .. }
             | Request::FeedbackAccept { .. }
+            | Request::FeedbackDecide { .. }
+            | Request::FeedbackWithdraw { .. }
             | Request::FeedbackPutAway { .. } => (TheMarks, Settles, MayStandStill, GoesOn),
             Request::FeedbackReport { picture: true, .. }
             | Request::FeedbackOffer { .. }
+            | Request::FeedbackRaise { .. }
             | Request::FeedbackTry { trial: Some(_) }
             | Request::FeedbackChoose {
                 option: Some(_), ..

@@ -129,9 +129,11 @@ const DESCRIBE: &str = function!(
 );
 
 mod outline;
+mod raise;
 mod trial;
 
 pub(super) use outline::{STEPS, field_to_replace, outline_of, sight_of};
+pub(super) use raise::point_out;
 pub(super) use trial::{Tried, put_on, try_each, values_now};
 
 const WHAT_IS_HIT: &str = function!(
@@ -1150,6 +1152,12 @@ pub(super) fn aim_at(node: i64, spot: Option<Point>, frame: String) -> Inquiry<A
 pub(super) struct Looked {
     pub element: ElementInfo,
     pub place: Option<Place>,
+    pub taken: Option<Picture>,
+}
+
+pub(super) struct Picture {
+    pub metrics: Value,
+    pub picture: Value,
 }
 
 pub(super) struct Place {
@@ -1181,7 +1189,11 @@ pub(super) fn inquire_with_the_scroll(
                     scroll: (after.x, after.y),
                     node: described["node"]["backendNodeId"].as_i64(),
                 });
-                return Ok(Looked { element, place });
+                return Ok(Looked {
+                    element,
+                    place,
+                    taken: None,
+                });
             }
             before = after;
         }
@@ -1189,6 +1201,7 @@ pub(super) fn inquire_with_the_scroll(
         Ok(Looked {
             element,
             place: None,
+            taken: None,
         })
     })
 }
@@ -1203,6 +1216,7 @@ pub(super) fn inquire(
         Ok(Looked {
             element,
             place: None,
+            taken: None,
         })
     })
 }

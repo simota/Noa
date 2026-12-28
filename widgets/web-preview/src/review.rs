@@ -30,11 +30,29 @@ impl Progress {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Speaker {
+    #[default]
     Person,
     Agent,
+}
+
+/// What the person makes of an annotation that an agent has put on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Fix,
+    Keep,
+}
+
+impl Decision {
+    fn told(self) -> &'static str {
+        match self {
+            Decision::Fix => "直してください",
+            Decision::Keep => "このままでよいです",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,9 +81,40 @@ pub struct Review {
     pub proposals: Vec<Proposal>,
     #[serde(default)]
     pub choice: Option<Choice>,
+    #[serde(default)]
+    pub raised_by: Speaker,
+    #[serde(default)]
+    pub decision: Option<Decision>,
 }
 
 impl Review {
+    /// Of an annotation of an agent. It stands as a question until the person decides on it, so that
+    /// nothing an agent has written becomes work by itself.
+    pub fn raised() -> Self {
+        Self {
+            progress: Progress::Asked,
+            raised_by: Speaker::Agent,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_raised_by_the_agent(&self) -> bool {
+        self.raised_by == Speaker::Agent
+    }
+
+    pub fn awaits_a_decision(&self) -> bool {
+        self.is_raised_by_the_agent()
+            && self.progress == Progress::Asked
+            && self.proposals.is_empty()
+    }
+
+    fn was_answered(&self) -> bool {
+        self.decision.is_some()
+            || self.progress == Progress::Accepted
+            || self.earlier > 0
+            || self.talk.iter().any(|said| said.by == Speaker::Person)
+    }
+
     pub fn offered(&self) -> &[Proposal] {
         match self.progress {
             Progress::Asked => &self.proposals,
@@ -103,6 +152,11 @@ pub enum Step {
     Reply(String),
     Accept {
         changed: u64,
+    },
+    Decide {
+        changed: u64,
+        decision: Decision,
+        words: String,
     },
     Rewrite(String),
 }
@@ -157,9 +211,28 @@ impl Review {
         self.earlier += surplus;
     }
 
+    fn was_just_decided(&self, changed: u64, decision: Decision) -> bool {
+        self.decision == Some(decision)
+            && self.changed == changed + 1
+            && matches!(self.progress, Progress::Handed | Progress::Accepted)
+    }
+
+    fn decide(&mut self, decision: Decision) {
+        self.decision = Some(decision);
+        self.progress = match decision {
+            Decision::Fix => Progress::Handed,
+            Decision::Keep => Progress::Accepted,
+        };
+    }
+
     fn may_take(&self, step: &Step) -> Result<()> {
         match step {
             Step::Start if self.progress == Progress::Accepted => Err(accepted()),
+            Step::Start if self.is_raised_by_the_agent() && self.progress == Progress::Asked => {
+                Err(conflict(
+                    "エージェントが付けた注釈に、人がまだ答えていません。feedback wait で答えを待ってください",
+                ))
+            }
             Step::Start | Step::Rewrite(_) => Ok(()),
             Step::Offer(text, proposals) => {
                 checked_words(text)?;
@@ -197,6 +270,22 @@ impl Review {
                         "この注釈はまだ渡していません。コメントを編集してください",
                     )),
                     _ => Ok(()),
+                }
+            }
+            Step::Decide {
+                changed,
+                decision,
+                words,
+            } => {
+                if !words.trim().is_empty() {
+                    checked_words(words)?;
+                }
+                let is_open = self.awaits_a_decision() && *changed == self.changed;
+                match is_open || self.was_just_decided(*changed, *decision) {
+                    true => Ok(()),
+                    false => Err(conflict(
+                        "注釈の状態が変わりました。今のやりとりを見てから、もう一度選んでください",
+                    )),
                 }
             }
             Step::Accept { .. } if self.progress == Progress::Accepted => Ok(()),
@@ -248,8 +337,13 @@ pub fn take(feedback: &mut Feedback, id: u64, step: Step) -> Result<Annotation> 
                 false => format!("{told}\n{words}"),
             };
             review.say(Speaker::Person, told);
+            let keeps_the_page = choice.option.is_none();
             review.choice = Some(*choice);
-            review.progress = Progress::Handed;
+            match review.is_raised_by_the_agent() {
+                true if keeps_the_page => review.decide(Decision::Keep),
+                true => review.decide(Decision::Fix),
+                false => review.progress = Progress::Handed,
+            }
         }
         Step::Report(text, after) => {
             review.say(Speaker::Agent, checked_words(&text)?);
@@ -258,13 +352,26 @@ pub fn take(feedback: &mut Feedback, id: u64, step: Step) -> Result<Annotation> 
         }
         Step::Reply(text) => {
             review.say(Speaker::Person, checked_words(&text)?);
+            review.decision = review.decision.filter(|made| *made == Decision::Fix);
             review.progress = Progress::Handed;
+        }
+        Step::Decide { changed, .. } if changed != review.changed => {}
+        Step::Decide {
+            decision, words, ..
+        } => {
+            let told = match words.trim() {
+                "" => decision.told().to_owned(),
+                words => format!("{}\n{words}", decision.told()),
+            };
+            review.say(Speaker::Person, told);
+            review.decide(decision);
         }
         Step::Accept { .. } => review.progress = Progress::Accepted,
         Step::Rewrite(comment) => {
             if annotation.comment != comment {
                 annotation.comment = comment;
                 (review.proposals, review.choice) = (Vec::new(), None);
+                (review.raised_by, review.decision) = (Speaker::Person, None);
                 review.progress = Progress::Written;
             }
         }
@@ -273,6 +380,25 @@ pub fn take(feedback: &mut Feedback, id: u64, step: Step) -> Result<Annotation> 
         annotation.review.changed += 1;
     }
     Ok(annotation.clone())
+}
+
+/// Takes back what an agent has annotated, as long as no word of the person would go with it.
+pub fn withdraw(feedback: &mut Feedback, id: u64) -> Result<()> {
+    let found = feedback.annotations.iter().position(|a| a.id == id);
+    let place = found.ok_or_else(|| no_annotation(id))?;
+    let review = &feedback.annotations[place].review;
+    if !review.is_raised_by_the_agent() {
+        return Err(conflict(
+            "人の注釈は取り下げられません。取り下げられるのは、エージェントが付けた注釈だけです",
+        ));
+    }
+    if review.was_answered() {
+        return Err(conflict(
+            "人がもう答えているので、取り下げられません。feedback list で答えを読んでください",
+        ));
+    }
+    feedback.annotations.remove(place);
+    Ok(())
 }
 
 pub fn hand(feedback: &mut Feedback, seen: &[Seen]) {
@@ -470,6 +596,131 @@ mod tests {
             serde_json::from_value::<Review>(old).unwrap(),
             Review::default()
         );
+    }
+
+    fn raised() -> Feedback {
+        let mut feedback = feedback(Progress::Asked);
+        feedback.annotations[0].review = Review::raised();
+        feedback
+    }
+
+    fn decided(changed: u64, decision: Decision, words: &str) -> Step {
+        Step::Decide {
+            changed,
+            decision,
+            words: words.into(),
+        }
+    }
+
+    fn agent_begins(feedback: &Feedback) -> Result<Annotation> {
+        take(&mut feedback.clone(), 1, Step::Start)
+    }
+
+    #[test]
+    fn what_an_agent_raises_is_no_work_before_the_person_answers() {
+        assert_eq!(
+            agent_begins(&raised()).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        for (answer, progress, begins) in [
+            (decided(0, Decision::Fix, ""), Progress::Handed, true),
+            (decided(0, Decision::Keep, ""), Progress::Accepted, false),
+            (Step::Reply("少しだけ".into()), Progress::Handed, true),
+            (Step::Rewrite("別の依頼".into()), Progress::Written, true),
+        ] {
+            let mut feedback = raised();
+            let review = take(&mut feedback, 1, answer.clone()).unwrap().review;
+            assert_eq!(review.progress, progress, "{answer:?}");
+            assert!(!review.awaits_a_decision());
+            assert_eq!(agent_begins(&feedback).is_ok(), begins, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_decision_counts_only_for_what_was_seen_and_only_once() {
+        let mut feedback = raised();
+        take(&mut feedback, 1, Step::Ask("やはりどうしますか".into())).unwrap();
+        let unseen = take(&mut feedback, 1, decided(0, Decision::Fix, ""));
+        assert_eq!(unseen.unwrap_err().code, ErrorCode::Conflict);
+        let fix = decided(1, Decision::Fix, " 濃く ");
+        let once = take(&mut feedback, 1, fix.clone()).unwrap();
+        assert_eq!(once.review.decision, Some(Decision::Fix));
+        assert_eq!(once.review.talk[1].text, "直してください\n濃く");
+        assert_eq!(take(&mut feedback, 1, fix).unwrap(), once);
+        let other = take(&mut feedback, 1, decided(1, Decision::Keep, ""));
+        assert_eq!(other.unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(feedback.annotations[0], once);
+        for progress in ALL {
+            let theirs = &mut super::tests::feedback(progress);
+            assert!(take(theirs, 1, decided(0, Decision::Fix, "")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_choice_among_ways_decides_on_what_an_agent_raised() {
+        for (option, decision, progress) in [
+            (Some(1), Decision::Fix, Progress::Handed),
+            (None, Decision::Keep, Progress::Accepted),
+        ] {
+            let mut feedback = raised();
+            let offer = Step::Offer("どちら".into(), proposed(&["赤"]));
+            let offered = take(&mut feedback, 1, offer).unwrap().review;
+            assert!(
+                !offered.awaits_a_decision(),
+                "its ways are what to decide on"
+            );
+            assert!(agent_begins(&feedback).is_err());
+            let plain = take(&mut feedback, 1, decided(1, Decision::Fix, ""));
+            assert!(plain.is_err(), "which of the ways?");
+            let step = chosen(offered.changed, option, "");
+            let review = take(&mut feedback, 1, step).unwrap().review;
+            assert_eq!(
+                (review.decision, review.progress),
+                (Some(decision), progress)
+            );
+        }
+    }
+
+    #[test]
+    fn words_after_a_decision_to_keep_it_open_the_work_again() {
+        for (decision, left) in [(Decision::Keep, None), (Decision::Fix, Some(Decision::Fix))] {
+            let mut feedback = raised();
+            take(&mut feedback, 1, decided(0, decision, "")).unwrap();
+            let review = take(&mut feedback, 1, Step::Reply("もう少し".into())).unwrap();
+            assert_eq!(review.review.decision, left);
+            assert_eq!(review.review.progress, Progress::Handed);
+        }
+    }
+
+    #[test]
+    fn an_agent_takes_back_only_what_it_raised_and_nobody_answered() {
+        let mut feedback = raised();
+        take(&mut feedback, 1, Step::Ask("どうしますか".into())).unwrap();
+        withdraw(&mut feedback, 1).unwrap();
+        assert!(feedback.annotations.is_empty());
+        assert_eq!(
+            withdraw(&mut feedback, 1).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        let mut answered = raised();
+        take(&mut answered, 1, decided(0, Decision::Keep, "")).unwrap();
+        let mut told = raised();
+        take(&mut told, 1, Step::Reply("なぜ".into())).unwrap();
+        for mut kept in [super::tests::feedback(Progress::Asked), answered, told] {
+            let refused = withdraw(&mut kept, 1).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::Conflict);
+            assert_eq!(kept.annotations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_review_from_before_agents_annotated_is_of_the_person() {
+        let mut old = serde_json::to_value(Review::default()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("raised_by").is_some() && fields.remove("decision").is_some());
+        let read: Review = serde_json::from_value(old).unwrap();
+        assert_eq!(read, Review::default());
+        assert!(!read.is_raised_by_the_agent());
     }
 
     #[test]

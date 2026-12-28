@@ -24,7 +24,7 @@ use web_preview::model::{
 use web_preview::movie::Movie;
 use web_preview::paths;
 use web_preview::proposal::Trial;
-use web_preview::review::Seen;
+use web_preview::review::{Decision, Seen};
 use web_preview::wire::{
     Button, HistoryStep, InputEvent, MarkRequest, Mods, Reply, Request, UploadTo,
     replaced_by_another_open,
@@ -182,6 +182,11 @@ const SCENARIOS: &[Scenario] = &[
     ),
     ("before and after stand side by side", compares),
     ("a person and an agent carry a review to and fro", reviews),
+    ("an agent annotates and the person decides", raises),
+    (
+        "an agent annotates only a page it can show as it is",
+        raises_only_what_it_sees,
+    ),
     (
         "a person tries what an agent proposes and the page is held to the choice",
         offers_ways,
@@ -2933,6 +2938,185 @@ fn reviews(_: &World) {
     window.ask(Request::FeedbackAccept { seen }).unwrap();
     let ended = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
     assert_eq!(ended["result"]["why"], "accepted");
+}
+
+fn raised_page(session: &Session) -> PathBuf {
+    let page = session.repo.join("page.html");
+    let body = "<div style='height: 3000px'></div>\
+        <div id=near style='position: absolute; left: 40px; top: 60px; width: 200px; \
+        height: 100px; background: rgb(20, 90, 200)'></div>\
+        <div id=far style='position: absolute; left: 40px; top: 2000px; width: 200px; \
+        height: 100px; background: rgb(220, 30, 30)'></div>\
+        <div id=gone style='display: none'>x</div>";
+    fs::write(&page, document("Raised", body)).unwrap();
+    session.open(&file_url(&page));
+    page
+}
+
+fn annotations_of(window: &mut Window) -> Vec<Annotation> {
+    match window.ask(Request::FeedbackList) {
+        Ok(Reply::Feedback(feedback)) => feedback.annotations,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn decide(window: &mut Window, seen: Seen, decision: Decision, words: &str) -> Result<Reply> {
+    window.ask(Request::FeedbackDecide {
+        seen,
+        decision,
+        words: words.into(),
+    })
+}
+
+fn raises(_: &World) {
+    let session = &Session::in_a_worktree();
+    raised_page(session);
+    session.evaluate("scrollTo(0, 300)");
+    let add = |text: &str, selector: &str| {
+        session.ask(&["feedback", "add", text, "--selector", selector])["result"].clone()
+    };
+    let far = add("赤が強すぎます", "#far");
+    assert_eq!(
+        session.evaluate("scrollY"),
+        300,
+        "the page stays where it was"
+    );
+    assert_eq!(far["window"], false);
+    let annotation = &far["annotation"];
+    assert_eq!(annotation["raised_by"], "agent");
+    assert_eq!(annotation["state"], "asked");
+    let again = add("赤が強すぎます", "#far");
+    assert_eq!(again["was_there"], true);
+    assert_eq!(again["annotation"]["id"], annotation["id"]);
+
+    let mut window = Window::open(session);
+    let near = add("青が濃すぎます", "#near");
+    assert_eq!(near["window"], true);
+    let listed = annotations_of(&mut window);
+    assert_eq!(listed.len(), 2);
+    let picture = picture_in(path_in(&far["picture"], "path"));
+    let rect = listed[0].mark.rect();
+    let middle = (
+        (rect.x + rect.width / 2.0) * 2.0,
+        (rect.y + rect.height / 2.0) * 2.0,
+    );
+    assert!(shows_at(&picture, middle, RED), "{rect:?}");
+
+    let [far, near] = [0, 1].map(|at: usize| listed[at].seen());
+    let (far_name, near_name) = (far.id.to_string(), near.id.to_string());
+    let early = session.run(&["feedback", "start", &far_name]);
+    assert_eq!(error_code(&early), "conflict");
+    let handed = thread::scope(|scope| {
+        let wait = scope.spawn(|| session.ask(&["feedback", "wait", "--timeout-secs", "60"]));
+        window.until("an agent that waits", |window| {
+            (window.view().agent_waits == Some(true)).then_some(())
+        });
+        assert!(!wait.is_finished(), "what is undecided ends no wait");
+        decide(&mut window, far, Decision::Fix, "少しだけ").unwrap();
+        wait.join().unwrap()
+    });
+    assert_eq!(handed["result"]["why"], "handed");
+    let prompt = handed["page"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("赤が強すぎます") && prompt.contains("少しだけ"));
+    assert!(!prompt.contains("青が濃すぎます"), "{prompt}");
+    assert!(decide(&mut window, far, Decision::Fix, "").is_ok(), "twice");
+    let other = decide(&mut window, far, Decision::Keep, "");
+    assert_eq!(other.unwrap_err().code, ErrorCode::Conflict);
+    session.ask(&["feedback", "start", &far_name]);
+    session.ask(&["feedback", "done", &far_name, "薄くしました"]);
+    let reported = annotations_of(&mut window)[0].clone();
+    assert!(reported.review.after.is_some());
+    let seen = reported.seen();
+    window.ask(Request::FeedbackAccept { seen }).unwrap();
+
+    decide(&mut window, near, Decision::Keep, "").unwrap();
+    let kept = &session.ask(&["feedback", "list"])["result"]["annotations"][1];
+    assert_eq!(
+        (&kept["state"], &kept["decision"]),
+        (&json!("accepted"), &json!("keep"))
+    );
+    for line in [
+        ["feedback", "start", &near_name],
+        ["feedback", "withdraw", &near_name],
+    ] {
+        assert_eq!(error_code(&session.run(&line)), "conflict", "{line:?}");
+    }
+    let ended = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
+    assert_eq!(ended["result"]["why"], "accepted");
+
+    let ways = session.repo.join("ways.json");
+    let way = r##"[{"name": "緑", "css": "#near { background: rgb(20, 140, 60) !important }"}]"##;
+    fs::write(&ways, way).unwrap();
+    let id = add("緑にもできます", "#near")["annotation"]["id"].to_string();
+    let options = format!("--options={}", ways.display());
+    session.ask(&["feedback", "ask", &id, "緑にしますか", &options]);
+    let offered = annotations_of(&mut window).pop().unwrap();
+    assert_eq!(offered.review.offered().len(), 1);
+    let trial = Some(Trial {
+        annotation: offered.id,
+        option: 1,
+        values: Vec::new(),
+    });
+    window.ask(Request::FeedbackTry { trial }).unwrap();
+    let on_a_trial = session.run(&["feedback", "add", "別の指摘", "--selector", "#near"]);
+    assert_eq!(error_code(&on_a_trial), "conflict", "{}", on_a_trial.json);
+    window
+        .ask(Request::FeedbackChoose {
+            seen: offered.seen(),
+            option: Some(1),
+            values: Vec::new(),
+            words: String::new(),
+        })
+        .unwrap();
+    let started = session.ask(&["feedback", "start", &id]);
+    assert_eq!(started["result"]["annotation"]["decision"], "fix");
+}
+
+fn raises_only_what_it_sees(_: &World) {
+    let session = &Session::in_a_worktree();
+    raised_page(session);
+    let refused = |target: &[&str]| {
+        let line = [&["feedback", "add", "ここ"], target].concat();
+        let said = session.run(&line);
+        assert_ne!(said.code, 0, "{}", said.json);
+        error_code(&said).to_owned()
+    };
+    assert_eq!(refused(&["--selector", "#none"]), "not_found");
+    assert_eq!(refused(&["--selector", "#gone"]), "not_found");
+    session.evaluate(
+        "void (function turn(n) { near.style.left = n % 200 + 'px'; \
+         requestAnimationFrame(() => turn(n + 7)) })(0)",
+    );
+    assert_eq!(refused(&["--selector", "#near"]), "conflict");
+    session.ask(&["reload"]);
+
+    let mut window = Window::open(session);
+    let frame = window.freeze();
+    assert_eq!(refused(&["--selector", "#near"]), "conflict");
+    assert_eq!(annotations_of(&mut window), []);
+    let point = Target::Point { x: 100.0, y: 100.0 };
+    window.mark(frame.id, MarkRequest::Element(point.clone()));
+    window.ask(Request::Unfreeze).unwrap();
+
+    let mut frames = Vec::new();
+    for number in 0..10 {
+        let text = format!("指摘 {number}");
+        let added = session.ask(&["feedback", "add", &text, "--at", "100,100"]);
+        frames.push(added["result"]["picture"]["id"].clone());
+    }
+    frames.dedup();
+    assert_eq!(frames.len(), 1, "one picture of one screen");
+    assert_eq!(refused(&["--at", "100,100"]), "too_large");
+    let frame = window.freeze();
+    window.mark(frame.id, MarkRequest::Element(point));
+    window.ask(Request::Unfreeze).unwrap();
+    let of_the_agent = annotations_of(&mut window)[1].id.to_string();
+    session.ask(&["feedback", "withdraw", &of_the_agent]);
+    session.ask(&["feedback", "add", "空いた場所", "--at", "100,100"]);
+    let of_the_person = annotations_of(&mut window)[0].id.to_string();
+    let theirs = session.run(&["feedback", "withdraw", &of_the_person]);
+    assert_eq!(error_code(&theirs), "conflict");
+    window.ask(Request::FeedbackClear).unwrap();
 }
 
 const TWO_WAYS: &str = r##"[

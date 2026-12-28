@@ -98,7 +98,7 @@ impl Noted {
                 format!("{}-{}", screen + 1, frames[screen].1),
                 target,
                 comment.to_owned(),
-                look_of(annotation.review.progress).label.into_owned(),
+                look_of(&annotation.review).label.into_owned(),
             ]
         });
         Self {
@@ -259,7 +259,15 @@ impl Notes {
         let comment = draft.unwrap_or(&annotation.comment).clone();
         let length = comment.chars().count();
         let [number, target, ..] = &self.rows[row];
-        set_label(tree, editor.title, format!("注釈 {number}: {target}"));
+        let whose = match annotation.review.is_raised_by_the_agent() {
+            true => "（エージェントが付けたもの）",
+            false => "",
+        };
+        set_label(
+            tree,
+            editor.title,
+            format!("注釈 {number}{whose}: {target}"),
+        );
         let state_of_comment = if length > MAX_COMMENT_CHARS {
             format!(
                 "コメントが上限を {} 文字超えています",
@@ -270,6 +278,9 @@ impl Notes {
         } else {
             String::new()
         };
+        let is_the_agents = annotation.review.is_raised_by_the_agent();
+        tree.set_hidden(editor.area, is_the_agents);
+        tree.set_hidden(editor.save, is_the_agents);
         tree.set_hidden(editor.length, state_of_comment.is_empty());
         set_label(tree, editor.length, state_of_comment);
         tree.set_enabled(editor.save, draft.is_some() && length <= MAX_COMMENT_CHARS);
@@ -950,7 +961,7 @@ mod tests {
     };
     use web_preview::proposal::{Change, Comparison, Difference, Trial};
     use web_preview::review::After;
-    use web_preview::review::{Said, Speaker};
+    use web_preview::review::{Decision, Review, Said, Speaker};
     use web_preview::wire::Reply;
 
     use super::*;
@@ -1467,6 +1478,76 @@ mod tests {
         bench.sync();
         assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "");
         assert!(bench.tree.is_hidden(accept));
+    }
+
+    fn raise(bench: &mut Bench, id: u64) {
+        agent_waits(bench, Some(false));
+        bench.state.feedback.annotations[id as usize - 1].review = Review::raised();
+        bench.state.mode = Mode::Browse;
+        bench.select(id);
+    }
+
+    #[test]
+    fn the_person_decides_on_what_an_agent_raised_with_or_without_words() {
+        for (at, decision, told) in [
+            (0, Decision::Fix, "直してください"),
+            (1, Decision::Keep, "このままでよいです"),
+        ] {
+            let mut bench = Bench::new();
+            raise(&mut bench, 1);
+            let conversation = &bench.panel.notes.conversation;
+            let buttons = conversation.decisions();
+            let [section, words, accept, send] = conversation.widgets();
+            let editor = &bench.panel.notes.editor;
+            let (area, save) = (editor.area, editor.save);
+            assert!(!bench.tree.is_hidden(section) && bench.tree.is_hidden(accept));
+            assert!(bench.tree.is_hidden(area) && bench.tree.is_hidden(save));
+            assert!(!bench.tree.is_enabled(send));
+            let seen = bench.state.feedback.annotations[0].seen();
+            let decide = |words: &str| {
+                let words = words.to_owned();
+                let request = Request::FeedbackDecide {
+                    seen,
+                    decision,
+                    words,
+                };
+                [Action::Request(request), Action::Show(None)]
+            };
+            assert_eq!(bench.press(buttons[at]), decide(""));
+            bench.input(words, Event::Text("余白だけ".into()));
+            assert!(bench.tree.is_enabled(send), "words alone answer as well");
+            assert_eq!(bench.press(buttons[at]), decide("余白だけ"));
+
+            let text = format!("{told}\n余白だけ");
+            put(
+                &mut bench,
+                1,
+                Progress::Accepted,
+                &[(Speaker::Person, &text)],
+            );
+            bench.state.feedback.annotations[0].review.decision = Some(decision);
+            bench.sync();
+            assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "");
+            assert!(buttons.map(|b| bench.tree.is_hidden(b)) == [true; 2]);
+        }
+    }
+
+    #[test]
+    fn a_decision_is_not_taken_with_words_that_are_too_long() {
+        let mut bench = Bench::new();
+        raise(&mut bench, 1);
+        let conversation = &bench.panel.notes.conversation;
+        let buttons = conversation.decisions();
+        let [_, words, ..] = conversation.widgets();
+        let long = "あ".repeat(MAX_COMMENT_CHARS + 1);
+        bench.input(words, Event::Text(long));
+        for button in buttons {
+            assert!(!bench.tree.is_enabled(button));
+        }
+        bench.select(2);
+        for button in buttons {
+            assert!(bench.tree.is_hidden(button), "2 is of the person");
+        }
     }
 
     fn offer(bench: &mut Bench, id: u64) {

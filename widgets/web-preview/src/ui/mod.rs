@@ -45,7 +45,7 @@ mod ways;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
-use panel::{Action, Asked, Mode, Panel, UiState, reaches_the_panels_first};
+use panel::{Action, Asked, Mode, Panel, Side as StillSide, UiState, reaches_the_panels_first};
 use preview::Preview;
 use steps::StepsPanel;
 use tabs::TabStrip;
@@ -75,19 +75,21 @@ pub(crate) enum Demo {
     Review,
     Options,
     Steps,
+    Raised,
     Missing,
     Crashed,
     Failed,
 }
 
 impl Demo {
-    pub(crate) const ALL: [Demo; 9] = [
+    pub(crate) const ALL: [Demo; 10] = [
         Demo::Preview,
         Demo::Debug,
         Demo::Feedback,
         Demo::Review,
         Demo::Options,
         Demo::Steps,
+        Demo::Raised,
         Demo::Missing,
         Demo::Crashed,
         Demo::Failed,
@@ -101,6 +103,7 @@ impl Demo {
             Demo::Review => "review",
             Demo::Options => "options",
             Demo::Steps => "steps",
+            Demo::Raised => "raised",
             Demo::Missing => "missing",
             Demo::Crashed => "crashed",
             Demo::Failed => "failed",
@@ -507,7 +510,9 @@ impl WebPreview {
         if let Some((meta, picture)) = canned::frame(demo) {
             screen.panels.preview.frame(meta, picture);
         }
-        if matches!(demo, Demo::Review | Demo::Options) || screen.state.mode == Mode::Annotate {
+        if matches!(demo, Demo::Review | Demo::Options | Demo::Raised)
+            || screen.state.mode == Mode::Annotate
+        {
             screen.show_tab(FEEDBACK_TAB);
         } else if demo == Demo::Steps {
             screen.show_tab(STEPS_TAB);
@@ -734,12 +739,23 @@ impl WebPreview {
         let listed = &self.state.feedback;
         let news = listed.annotations.iter().filter(|new| {
             let known = before.annotations.iter().find(|a| a.id == new.id);
-            known.is_some_and(|old| old.review.changed < new.review.changed)
-                && new.review.progress.waits_for_the_person()
+            let is_new = match known {
+                Some(old) => old.review.changed < new.review.changed,
+                None => new.review.awaits_a_decision(),
+            };
+            is_new && new.review.progress.waits_for_the_person()
         });
         let news: Vec<_> = news.collect();
         let notice = match news.as_slice() {
             [] => return,
+            [annotation] if annotation.review.awaits_a_decision() => {
+                let number = feedback::number_of(listed, annotation.id).unwrap_or_default();
+                format!("エージェントが注釈 {number} を付けました。直すかどうかを選んでください")
+            }
+            several if several.iter().all(|a| a.review.awaits_a_decision()) => format!(
+                "エージェントが {} 件の注釈を付けました。直すかどうかを選んでください",
+                several.len()
+            ),
             [annotation] => {
                 let what = match annotation.review.progress {
                     Progress::Asked => "質問",
@@ -1197,6 +1213,7 @@ impl WebPreview {
                     | Request::FeedbackReply { .. }
                     | Request::FeedbackChoose { .. }
                     | Request::FeedbackAccept { .. }
+                    | Request::FeedbackDecide { .. }
                     | Request::FeedbackPutAway { .. } => Waiting::Review,
                     Request::FeedbackClear
                     | Request::TabNew { .. }
@@ -1215,7 +1232,15 @@ impl WebPreview {
             }
             Action::SetMode(mode) => self.set_mode(mode),
             Action::Select(annotation) => {
+                let is_another = self.state.selected != annotation;
                 self.state.selected = annotation;
+                let is_undecided = |a: &Annotation| a.review.awaits_a_decision();
+                if is_another
+                    && self.state.mode == Mode::Browse
+                    && self.state.chosen().is_some_and(is_undecided)
+                {
+                    self.state.still = annotation.map(|id| (id, StillSide::Before));
+                }
                 let of_another = |trial: &Trial| Some(trial.annotation) != annotation;
                 if self.state.trial().is_some_and(of_another) {
                     self.try_on(None);
@@ -1692,9 +1717,10 @@ mod canned {
                 | Demo::Review
                 | Demo::Options
                 | Demo::Steps
+                | Demo::Raised
         );
         let annotates = demo == Demo::Feedback;
-        let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options);
+        let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options | Demo::Raised);
         UiState {
             view: Some(view(demo)),
             lost: None,
@@ -1720,11 +1746,20 @@ mod canned {
                 Demo::Feedback => feedback(),
                 Demo::Review => reviewed(),
                 Demo::Options => offered(),
+                Demo::Raised => raised(),
                 _ => Feedback::default(),
             },
             prompt: is_annotated.then(|| Ok(prompt())),
-            selected: is_annotated.then_some(if demo == Demo::Options { 2 } else { 1 }),
-            still: (demo == Demo::Review).then_some((1, Side::After)),
+            selected: is_annotated.then_some(match demo {
+                Demo::Options => 2,
+                Demo::Raised => 4,
+                _ => 1,
+            }),
+            still: match demo {
+                Demo::Review => Some((1, Side::After)),
+                Demo::Raised => Some((4, Side::Before)),
+                _ => None,
+            },
             wish: None,
             resized: Asked::Never,
             added: Asked::Never,
@@ -1756,7 +1791,7 @@ mod canned {
         SessionView {
             now: None,
             load_since: None,
-            agent_waits: Some(matches!(demo, Demo::Review | Demo::Options)),
+            agent_waits: Some(matches!(demo, Demo::Review | Demo::Options | Demo::Raised)),
             steps: None,
             trial: (demo == Demo::Options).then(|| Trial {
                 annotation: 2,
@@ -1817,7 +1852,12 @@ mod canned {
                     "http://localhost:3001/",
                 ),
             ],
-            Demo::Debug | Demo::Feedback | Demo::Review | Demo::Options | Demo::Steps => {
+            Demo::Debug
+            | Demo::Feedback
+            | Demo::Review
+            | Demo::Options
+            | Demo::Steps
+            | Demo::Raised => {
                 vec![tab(1, TITLE, URL)]
             }
             Demo::Missing | Demo::Crashed | Demo::Failed => Vec::new(),
@@ -2082,6 +2122,29 @@ mod canned {
         feedback
     }
 
+    fn raised() -> Feedback {
+        let mut feedback = reviewed();
+        let link = CssRect {
+            x: 80.0,
+            y: 200.0,
+            width: 620.0,
+            height: 30.0,
+        };
+        feedback.annotations.push(Annotation {
+            id: 4,
+            mark: Mark::Element(Box::new(ElementInfo {
+                selector: "main > p".into(),
+                tag: "p".into(),
+                rect: link,
+                ..button()
+            })),
+            comment: "説明文の色が薄く、背景とのコントラストが 3.1:1 しかありません。4.5:1 以上になるように濃くしますか".into(),
+            review: Review::raised(),
+            ..feedback.annotations[0].clone()
+        });
+        feedback
+    }
+
     fn offered() -> Feedback {
         let adjustment = |property: &str, label: &str, max, value| Adjustment {
             property: property.into(),
@@ -2126,7 +2189,12 @@ mod canned {
 
     pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
         let frozen = match demo {
-            Demo::Preview | Demo::Debug | Demo::Review | Demo::Options | Demo::Steps => None,
+            Demo::Preview
+            | Demo::Debug
+            | Demo::Review
+            | Demo::Options
+            | Demo::Steps
+            | Demo::Raised => None,
             Demo::Feedback => Some(FROZEN),
             Demo::Missing | Demo::Crashed | Demo::Failed => return None,
         };
@@ -6568,6 +6636,43 @@ mod tests {
     }
 
     #[test]
+    fn what_an_agent_raised_is_announced_and_shown_on_its_own_picture() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Raised);
+        screen.sync(&mut text);
+        assert_eq!(screen.feedback_title, "フィードバック（3）");
+        let all = screen.state.feedback.clone();
+        let mut before = all.clone();
+        let raised = before.annotations.pop().unwrap();
+        screen.tell_what_the_agent_said(&before);
+        assert_eq!(
+            screen.notice,
+            "エージェントが注釈 1-4 を付けました。直すかどうかを選んでください"
+        );
+        let another = Annotation { id: 9, ..raised };
+        screen.state.feedback.annotations.push(another);
+        screen.tell_what_the_agent_said(&before);
+        assert_eq!(
+            screen.notice,
+            "エージェントが 2 件の注釈を付けました。直すかどうかを選んでください"
+        );
+        screen.notice.clear();
+        screen.tell_what_the_agent_said(&screen.state.feedback.clone());
+        assert_eq!(screen.notice, "");
+
+        screen.perform(Action::Select(Some(1)));
+        assert_eq!(screen.state.still, Some((4, StillSide::Before)));
+        screen.sync(&mut text);
+        assert_eq!(screen.state.still, None, "a report opens as it did");
+        screen.perform(Action::Select(Some(4)));
+        screen.sync(&mut text);
+        assert_eq!(screen.state.still, Some((4, StillSide::Before)));
+        screen.perform(Action::Show(None));
+        screen.perform(Action::Select(Some(4)));
+        assert_eq!(screen.state.still, None, "the person went back to the page");
+    }
+
+    #[test]
     fn every_demo_shows_its_own_state_without_a_link() {
         let mut text = TextStore::new(Default::default());
         for (demo, words) in [
@@ -6575,6 +6680,7 @@ mod tests {
             (Demo::Debug, "サンプルストア"),
             (Demo::Feedback, "注釈モード"),
             (Demo::Review, "サンプルストア"),
+            (Demo::Raised, "サンプルストア"),
             (Demo::Missing, "ブラウザが見つかりません"),
             (Demo::Crashed, "ブラウザが終了しました（シグナル 9）"),
             (Demo::Failed, "読み込めませんでした"),
@@ -6602,6 +6708,7 @@ mod tests {
                     | Demo::Review
                     | Demo::Options
                     | Demo::Steps
+                    | Demo::Raised
             );
             let frame = canned::frame(demo);
             assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");

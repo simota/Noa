@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview: an agent can annotate the page too (`web-preview-control feedback add`).
+  Its finding stands on the element it means, in the same list as the person's, with a
+  mark of another colour. The person presses 直してもらう or このままでよい, or answers in
+  words; before that an agent cannot take it up. `feedback withdraw` takes one back, and
+  `raised_by` and `decision` in `feedback list` tell whose an annotation is and what was
+  decided.
+
 ## [0.9.52] - 2026-12-28
 
 Web Preview keeps the steps taken in a page and repeats them, and a person can

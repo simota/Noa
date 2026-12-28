@@ -21,11 +21,11 @@ use web_preview::model::{
 use web_preview::outbox::Outbox;
 use web_preview::paths;
 use web_preview::proposal::{Change, Choice, Comparison, Difference, Tried};
-use web_preview::review::{After, Progress, Said, Speaker};
+use web_preview::review::{After, Progress, Review, Said, Speaker};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
 use web_preview::steps::{Deed, Replay, ReplayState, Replayed, Span, Step, StepOutcome, Steps};
-use web_preview::wire::{self, Button, ClientMessage, Offered, Reply, Request, Shot};
+use web_preview::wire::{self, Button, ClientMessage, Offered, Raised, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
 const COMMANDS: [&str; 23] = [
@@ -1194,6 +1194,44 @@ fn proposals_are_read_from_a_file_and_what_they_change_is_told_as_of_the_page() 
 }
 
 #[test]
+fn an_annotation_of_an_agent_is_told_with_its_picture_and_whose_it_is() {
+    let mut feedback = feedback();
+    let annotation = Annotation {
+        review: Review::raised(),
+        ..feedback.annotations.remove(0)
+    };
+    let frame = feedback.frames.remove(0);
+    let picture = frame.path.clone();
+    let preview = Preview::replying(Reply::Raised(Box::new(Raised {
+        annotation,
+        frame,
+        is_shown: false,
+        was_there: true,
+    })));
+    let line = &["feedback", "add", " 薄い ", "--selector", "#a"][..];
+    let (result, _) = preview.succeeds(line);
+    let told = &result["annotation"];
+    assert_eq!(told["raised_by"], "agent");
+    assert_eq!(
+        (&told["state"], &told["decision"]),
+        (&json!("asked"), &Value::Null)
+    );
+    assert_eq!(result["picture"]["path"], json!(picture));
+    assert_eq!(result["window"], false);
+    assert_eq!(result["was_there"], true);
+    let asked = Request::FeedbackRaise {
+        target: Target::Selector("#a".into()),
+        comment: " 薄い ".into(),
+    };
+    assert_eq!(preview.last_request(), asked);
+
+    let preview = Preview::replying(Reply::Done);
+    let (result, _) = preview.succeeds(&["feedback", "withdraw", "8"]);
+    assert_eq!(result, json!({"withdrawn": 8}));
+    assert_eq!(preview.last_request(), Request::FeedbackWithdraw { id: 8 });
+}
+
+#[test]
 fn proposals_that_cannot_be_read_ask_nothing() {
     let preview = Preview::replying(Reply::Done);
     let file = preview.place.repo.join("ways.json");
@@ -1265,7 +1303,12 @@ fn a_review_that_an_older_service_does_not_know_says_so() {
         let refused = "要求の形式が正しくありません: unknown variant `feedback_await`";
         Some(Err(Error::new(ErrorCode::InvalidRequest, refused)))
     });
-    for line in [&["feedback", "wait"][..], &["feedback", "start", "8"]] {
+    for line in [
+        &["feedback", "wait"][..],
+        &["feedback", "start", "8"],
+        &["feedback", "add", "薄い", "--at", "1,2"],
+        &["feedback", "withdraw", "8"],
+    ] {
         let error = failed(line, preview.place.run(line), 1);
         assert_eq!(error["code"], "unavailable");
         assert!(error["message"].as_str().unwrap().contains("古い版"));

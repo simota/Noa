@@ -207,7 +207,8 @@ pub(super) struct Conversation {
     send: WidgetId,
     drafts: HashMap<u64, String>,
     placeholder: &'static str,
-    brought_up: Option<u64>,
+    last_words: Option<WidgetId>,
+    brought_up: Option<(u64, u64)>,
 }
 
 fn place_switch(tree: &mut UiTree, parent: WidgetId, places: &[Option<Side>]) -> WidgetId {
@@ -359,27 +360,46 @@ impl Conversation {
             send,
             drafts: HashMap::new(),
             placeholder: "",
+            last_words: None,
             brought_up: None,
         }
     }
 
-    /// Scrolls to the talk about an annotation that was just chosen; true when it did.
+    /// Scrolls to an annotation that was just chosen or answered, down to what was said
+    /// last; true when it did.
     pub fn bring_up(&mut self, tree: &mut UiTree, view: WidgetId) -> bool {
-        let chosen = self.shown.as_ref().map(|(id, _)| *id);
-        if tree.is_hidden(self.section) || self.brought_up == chosen {
+        let news = self
+            .shown
+            .as_ref()
+            .map(|(id, review)| (*id, review.changed));
+        if tree.is_hidden(self.section) || self.brought_up == news {
             return false;
         }
-        let (Some(section), Some(view)) = (
-            tree.visible_rect(view).and(tree.layout(self.section)),
-            tree.layout(view),
-        ) else {
+        let Some(room) = tree.visible_rect(view).and(tree.layout(view)) else {
             return false;
         };
-        self.brought_up = chosen;
-        let height = section.rect.height.min(view.rect.height * BROUGHT_UP);
-        let part = Rect::new(0.0, 0.0, section.rect.width, height);
-        tree.reveal(self.section, part);
+        self.brought_up = news;
+        let most = room.rect.height * BROUGHT_UP;
+        let parts = [
+            Some(self.section),
+            Some(self.ways.section()),
+            self.last_words,
+        ];
+        for part in parts.into_iter().flatten() {
+            if tree.is_hidden(part) {
+                continue;
+            }
+            if let Some(size) = tree.layout(part).map(|layout| layout.rect) {
+                let height = size.height.min(most);
+                tree.reveal(part, Rect::new(0.0, 0.0, size.width, height));
+            }
+        }
         true
+    }
+
+    #[cfg(test)]
+    pub fn last_words(&self) -> Option<WidgetId> {
+        self.last_words
     }
 
     fn drop_what_was_said(&mut self, state: &UiState) {
@@ -498,13 +518,14 @@ impl Conversation {
         set_label(tree, self.length, note);
     }
 
-    fn show_the_talk(&self, tree: &mut UiTree, text: &mut TextStore, annotation: &Annotation) {
+    fn show_the_talk(&mut self, tree: &mut UiTree, text: &mut TextStore, annotation: &Annotation) {
         let review = &annotation.review;
         for parent in [self.mark, self.talk] {
             for child in tree.children(parent).to_vec() {
                 tree.remove(child, text);
             }
         }
+        self.last_words = None;
         state_mark(tree, self.mark, look_of(review));
         if !annotation.comment.trim().is_empty() {
             let by = match review.is_raised_by_the_agent() {
@@ -522,7 +543,7 @@ impl Conversation {
         }
     }
 
-    fn show_words(&self, tree: &mut UiTree, by: Speaker, words: &str) {
+    fn show_words(&mut self, tree: &mut UiTree, by: Speaker, words: &str) {
         let entry = tree.insert(
             Some(self.talk),
             Container::new(Style {
@@ -543,6 +564,7 @@ impl Conversation {
         tree.insert(Some(entry), Text::Note.label(by));
         let words = Text::Body.label(words);
         tree.insert(Some(entry), words.wrap(true).selectable(true));
+        self.last_words = Some(entry);
     }
 
     pub fn handle(&mut self, message: &Message, state: &UiState) -> Vec<Action> {

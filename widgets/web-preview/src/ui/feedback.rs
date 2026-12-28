@@ -878,6 +878,11 @@ impl FeedbackPanel {
 }
 
 impl FeedbackPanel {
+    #[cfg(test)]
+    pub fn last_words(&self) -> Option<WidgetId> {
+        self.notes.conversation.last_words()
+    }
+
     pub fn bring_up_the_talk(&mut self, tree: &mut UiTree) -> bool {
         self.notes.conversation.bring_up(tree, self.root)
     }

@@ -53,7 +53,6 @@ fn on_trial(state: &UiState, annotation: &Annotation) -> Option<Trial> {
 }
 
 impl Ways {
-    #[cfg(test)]
     pub fn section(&self) -> WidgetId {
         self.section
     }

@@ -2368,6 +2368,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
+    use web_preview::review::Said;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
     use noa_gpui_core::{Event, Key, Modifiers};
@@ -6727,6 +6728,27 @@ mod tests {
                     assert_eq!(seen, Some(whole), "{demo:?} {size:?} {label}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn what_was_said_last_is_in_sight_when_it_arrives() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.pane = Pane::Side;
+        screen.prepare(NARROW, &mut text);
+        for turn in 1..=6 {
+            let review = &mut screen.state.feedback.annotations[0].review;
+            review.changed += 1;
+            review.talk.push(Said {
+                by: Speaker::Agent,
+                text: format!("{turn} 回目の返事です"),
+            });
+            screen.sync(&mut text);
+            screen.prepare(NARROW, &mut text);
+            let last = screen.panels.feedback.last_words().unwrap();
+            let seen = screen.tree.visible_rect(last);
+            assert_eq!(seen, screen.tree.window_rect(last), "{turn}");
         }
     }
 

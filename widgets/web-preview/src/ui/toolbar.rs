@@ -1,7 +1,7 @@
 use noa_gpui_core::style::{AlignItems, FlexDirection, FlexWrap, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, SegmentMode, SegmentedControl, SelectionChanged,
-    TextChanged, TextField, TextSubmitted, parse_number,
+    Button, ButtonClicked, Container, ControlSize, SegmentMode, SegmentStyle, SegmentedControl,
+    SelectionChanged, TextChanged, TextField, TextSubmitted, parse_number,
 };
 use noa_gpui_core::{
     Event, Key, Length, Message, Shortcut, ShortcutPressed, Style, StylePatch, UiTree, WidgetId,
@@ -33,6 +33,7 @@ const STOP: &str = "中止";
 const APPLY: &str = "適用";
 const ANNOTATE: &str = "注釈";
 const RESUME: &str = "再開";
+const END: &str = "注釈を終える";
 const FROZEN: &str = "ページは注釈のために止まっています。注釈を終えてから操作してください";
 
 fn is_live(state: &UiState) -> bool {
@@ -78,8 +79,9 @@ impl Offer {
 
     fn label(self) -> &'static str {
         match self {
+            Offer::Annotate { .. } => ANNOTATE,
+            Offer::GiveUpTheFreeze | Offer::EndAnnotating { .. } => END,
             Offer::Resume { .. } => RESUME,
-            _ => ANNOTATE,
         }
     }
 
@@ -508,9 +510,15 @@ pub(super) fn full_width_field(
     field
 }
 
-impl Panel for Toolbar {
-    fn build(tree: &mut UiTree, parent: WidgetId, _state: &UiState) -> Self {
-        let bar = tree.insert(
+impl Toolbar {
+    /// The bar in `parent`, with the choice of a page size at the end of the row `sizes`.
+    pub fn build_with_sizes_in(tree: &mut UiTree, parent: WidgetId, sizes: WidgetId) -> Self {
+        let bar = Self::bar(tree, parent);
+        Self::fill(tree, bar, sizes)
+    }
+
+    fn bar(tree: &mut UiTree, parent: WidgetId) -> WidgetId {
+        tree.insert(
             Some(parent),
             Container::new(Style {
                 flex_direction: FlexDirection::Row,
@@ -525,7 +533,10 @@ impl Panel for Toolbar {
                 },
                 ..Default::default()
             }),
-        );
+        )
+    }
+
+    fn fill(tree: &mut UiTree, bar: WidgetId, sizes: WidgetId) -> Self {
         let button = |tree: &mut UiTree, parent, label: &str| {
             tree.insert(
                 Some(parent),
@@ -554,13 +565,13 @@ impl Panel for Toolbar {
         let address = full_width_field(tree, address_slot, "http://localhost:3000", "アドレス");
         let annotate = button(tree, bar, ANNOTATE);
 
-        let sizes = tree.insert(Some(bar), group().wrap(true));
         let viewports = tree.insert(
             Some(sizes),
             SegmentedControl::new(
                 PRESETS.map(|(label, _)| label).into_iter().chain([CUSTOM]),
                 SegmentMode::SelectOne,
             )
+            .style(SegmentStyle::Underline)
             .control_size(control_size(ControlSize::Small)),
         );
         tree.set_accessible_label(viewports, "画面サイズ");
@@ -609,6 +620,14 @@ impl Panel for Toolbar {
             reload_key: Offered::new(),
             address_on_show: Offered::new(),
         }
+    }
+}
+
+impl Panel for Toolbar {
+    fn build(tree: &mut UiTree, parent: WidgetId, _state: &UiState) -> Self {
+        let bar = Self::bar(tree, parent);
+        let sizes = tree.insert(Some(parent), group().wrap(true));
+        Self::fill(tree, bar, sizes)
     }
 
     fn sync(&mut self, tree: &mut UiTree, _text: &mut TextStore, state: &UiState) {

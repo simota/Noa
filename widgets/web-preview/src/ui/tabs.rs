@@ -1,6 +1,6 @@
 use noa_gpui_core::style::{AlignItems, FlexDirection, FlexWrap, Rect, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{Button, ButtonClicked, ButtonStyle, Container, ControlSize};
-use noa_gpui_core::{Event, Message, Shortcut, ShortcutPressed, Style, UiTree, WidgetId};
+use noa_gpui_core::{Event, Message, Role, Shortcut, ShortcutPressed, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::limits::MAX_TABS;
 use web_preview::model::{Load, TabView};
@@ -11,6 +11,7 @@ use super::preview::take_the_input_that_waits;
 
 const MOST_TITLE_CHARS: usize = 14;
 const GAP: f32 = 6.0;
+const TAB_RADIUS: f32 = 6.0;
 const MARGIN: f32 = 12.0;
 const BLANK: &str = "新しいタブ";
 const SHORTCUT_DIGITS: &str = "123456789";
@@ -109,7 +110,7 @@ impl Panel for TabStrip {
         };
         let slots: Vec<Slot> = (0..MAX_TABS)
             .map(|_| {
-                let group = tree.insert(Some(strip), Container::row());
+                let group = tree.insert(Some(strip), Container::row().radius(TAB_RADIUS));
                 let title = button(tree, group, "", ButtonStyle::Recessed);
                 let close = button(tree, group, "×", ButtonStyle::Recessed);
                 tree.set_hidden(group, true);
@@ -156,6 +157,8 @@ impl Panel for TabStrip {
                 button.set_label(cx, label_of(tab));
                 button.set_selected(cx, tab.is_active);
             });
+            let fill = tab.is_active.then_some(Role::SurfaceAlt.into());
+            tree.update::<Container, _>(slot.group, |group, cx| group.set_background(cx, fill));
             let name = name_of(tab);
             tree.set_accessible_label(slot.title, name);
             tree.set_accessible_label(slot.close, format!("{name} を閉じる"));

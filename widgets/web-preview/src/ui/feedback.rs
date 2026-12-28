@@ -28,9 +28,9 @@ use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::look::{Look, state_mark};
 use crate::chrome::text::Text;
 
-const ROW_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 40.0;
 const HEADER_HEIGHT: f32 = 30.0;
-const MOST_ROWS: usize = 6;
+const MOST_ROWS: usize = 5;
 const PROMPT_HEIGHT: f32 = 200.0;
 
 const HOW_TO_MARK: &str = "「注釈」を押すとページが止まります。要素をクリックするか、範囲をドラッグして注釈を付けてください";
@@ -65,16 +65,25 @@ impl Post for Courier {
 
 type StartPost = Box<dyn Fn(Wake) -> Box<dyn Post>>;
 
-struct Noted {
-    rows: Vec<[String; 4]>,
+#[derive(Clone, PartialEq)]
+struct Row {
+    number: String,
+    target: String,
+    comment: String,
+    look: Look,
 }
 
-const COLUMNS: [usize; 4] = [0, 3, 1, 2];
+struct Noted {
+    rows: Vec<Row>,
+}
+
+const STATE_COLUMN: usize = 1;
+const COMMENT_COLUMN: usize = 2;
+const NO_COMMENT: &str = "（コメントなし）";
 
 pub(super) fn number_of(feedback: &Feedback, id: u64) -> Option<String> {
     let row = feedback.annotations.iter().position(|a| a.id == id)?;
-    let [number, ..] = Noted::of(feedback).rows.swap_remove(row);
-    Some(number)
+    Some(Noted::of(feedback).rows.swap_remove(row).number)
 }
 
 impl Noted {
@@ -94,12 +103,12 @@ impl Noted {
                 Mark::Region(rect) => format!("範囲 {:.0}×{:.0}", rect.width, rect.height),
             };
             let comment = annotation.comment.lines().next().unwrap_or_default();
-            [
-                format!("{}-{}", screen + 1, frames[screen].1),
+            Row {
+                number: format!("{}-{}", screen + 1, frames[screen].1),
                 target,
-                comment.to_owned(),
-                look_of(&annotation.review).label.into_owned(),
-            ]
+                comment: comment.to_owned(),
+                look: look_of(&annotation.review),
+            }
         });
         Self {
             rows: rows.collect(),
@@ -113,7 +122,22 @@ impl TableData for Noted {
     }
 
     fn cell(&self, row: usize, column: usize) -> Cow<'_, str> {
-        self.rows[row][COLUMNS[column]].as_str().into()
+        let row = &self.rows[row];
+        match column {
+            STATE_COLUMN => row.look.label.as_ref().into(),
+            COMMENT_COLUMN if row.comment.trim().is_empty() => NO_COMMENT.into(),
+            COMMENT_COLUMN => row.comment.as_str().into(),
+            _ => row.number.as_str().into(),
+        }
+    }
+
+    fn cell_detail(&self, row: usize, column: usize) -> Option<Cow<'_, str>> {
+        (column == COMMENT_COLUMN).then(|| self.rows[row].target.as_str().into())
+    }
+
+    fn cell_dot(&self, row: usize, column: usize) -> Option<Tone> {
+        let tone = self.rows[row].look.tone;
+        (column == STATE_COLUMN && tone != Tone::Neutral).then_some(tone)
     }
 }
 
@@ -131,14 +155,14 @@ struct Editor {
 struct Notes {
     summary: WidgetId,
     table: WidgetId,
-    rows: Vec<[String; 4]>,
+    rows: Vec<Row>,
     editor: Editor,
     handing: Handing,
     conversation: Conversation,
 }
 
 impl Notes {
-    fn build(tree: &mut UiTree, parent: WidgetId) -> Self {
+    fn build(tree: &mut UiTree, parent: WidgetId, below: WidgetId) -> Self {
         let section = tree.insert(Some(parent), group());
         tree.insert(Some(section), Text::Heading.label("注釈"));
         let summary = tree.insert(Some(section), Text::Note.label("").wrap(true));
@@ -147,9 +171,8 @@ impl Notes {
             TableView::new(
                 vec![
                     TableColumn::new("番号", font(44.0)),
-                    TableColumn::new("状態", font(76.0)),
-                    TableColumn::new("対象", font(80.0)),
-                    TableColumn::new("コメント", font(100.0)).flex(1.0),
+                    TableColumn::new("状態", font(88.0)),
+                    TableColumn::new("コメントと対象", font(120.0)).flex(1.0),
                 ],
                 Noted { rows: Vec::new() },
             )
@@ -159,7 +182,7 @@ impl Notes {
         tree.set_accessible_label(table, "注釈の一覧");
         let handing = Handing::build(tree, section);
 
-        let conversation = Conversation::build(tree, parent);
+        let conversation = Conversation::build(tree, parent, below);
 
         let section = tree.insert(Some(parent), group());
         let title = tree.insert(Some(section), Text::Note.label(""));
@@ -204,10 +227,7 @@ impl Notes {
         let summary = match (count, state.mode) {
             (0, Mode::Browse) => HOW_TO_MARK.to_owned(),
             (0, Mode::Annotate) => HOW_TO_MARK_NOW.to_owned(),
-            _ => format!(
-                "{count} 件{}。番号の後ろは画像の枠の番号です",
-                counted(state)
-            ),
+            _ => format!("{count} 件{}。番号は「止めた画面-枠」です", counted(state)),
         };
         set_label(tree, self.summary, summary);
         tree.set_hidden(self.table, count == 0);
@@ -258,7 +278,7 @@ impl Notes {
         let draft = editor.drafts.get(&annotation.id);
         let comment = draft.unwrap_or(&annotation.comment).clone();
         let length = comment.chars().count();
-        let [number, target, ..] = &self.rows[row];
+        let Row { number, target, .. } = &self.rows[row];
         let whose = match annotation.review.is_raised_by_the_agent() {
             true => "（エージェントが付けたもの）",
             false => "",
@@ -821,8 +841,9 @@ pub(crate) struct FeedbackPanel {
 
 impl FeedbackPanel {
     fn with_post(tree: &mut UiTree, parent: WidgetId, state: &UiState, start: StartPost) -> Self {
+        let pane = tree.insert(Some(parent), Container::column().grow(1.0));
         let root = tree.insert(
-            Some(parent),
+            Some(pane),
             ScrollView::new(Style {
                 flex_direction: FlexDirection::Column,
                 flex_grow: 1.0,
@@ -837,17 +858,17 @@ impl FeedbackPanel {
                     height: auto(),
                 },
                 padding: LayoutRect {
-                    left: length(space(4.0)),
-                    right: length(space(4.0)),
-                    top: length(space(4.0)),
-                    bottom: length(space(4.0)),
+                    left: length(space(12.0)),
+                    right: length(space(12.0)),
+                    top: length(space(12.0)),
+                    bottom: length(space(12.0)),
                 },
                 ..Style::default()
             }),
         );
         Self {
             root,
-            notes: Notes::build(tree, root),
+            notes: Notes::build(tree, root, pane),
             prompt: Prompt::build(tree, root),
             delivery: Delivery::build(tree, root, start),
             on_screen: false,
@@ -857,6 +878,10 @@ impl FeedbackPanel {
 }
 
 impl FeedbackPanel {
+    pub fn bring_up_the_talk(&mut self, tree: &mut UiTree) -> bool {
+        self.notes.conversation.bring_up(tree, self.root)
+    }
+
     pub fn has_an_edited_prompt(&self, tree: &UiTree) -> bool {
         self.prompt.is_edited(tree)
     }
@@ -1222,10 +1247,10 @@ mod tests {
             .notes
             .rows
             .iter()
-            .map(|[number, ..]| number.as_str())
+            .map(|row| row.number.as_str())
             .collect();
         assert_eq!(numbers, ["1-1", "2-1", "1-2"]);
-        assert_eq!(bench.panel.notes.rows[1][1], "範囲 30×20");
+        assert_eq!(bench.panel.notes.rows[1].target, "範囲 30×20");
         assert!(bench.tree.is_hidden(bench.panel.notes.editor.section));
 
         bench.select(3);

@@ -2652,6 +2652,7 @@ mod tests {
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,
+                steps: Default::default(),
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
@@ -3359,6 +3360,7 @@ mod tests {
             turn: 0,
             tabs: Vec::new(),
             agent_waits: None,
+            steps: None,
         }
     }
 
@@ -3382,6 +3384,7 @@ mod tests {
             css_height: CSS.1,
             path: "/shots/1.png".into(),
             scroll: None,
+            trail: None,
         }
     }
 
@@ -3550,6 +3553,7 @@ mod tests {
         let frame = |id, path: &std::path::Path, scroll| FrozenFrame {
             path: path.to_owned(),
             scroll: Some(scroll),
+            trail: None,
             ..frozen(id)
         };
         Feedback {

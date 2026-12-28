@@ -7,9 +7,11 @@ use crate::model::{
 };
 use crate::redact;
 use crate::review::{Progress, Review, Speaker};
+use crate::steps::{Span, Step, Trail};
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SELECTOR_CHARS: usize = 1_000;
+const MAX_STEP_CHARS: usize = 150;
 const MAX_STYLE_CHARS: usize = 300;
 const MAX_EARLIER_WORDS_CHARS: usize = 300;
 const SHORTEST_FENCE: usize = 3;
@@ -55,8 +57,16 @@ impl Room {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trails {
+    Listed,
+    Named,
+    LeftOut,
+}
+
 struct Section<'a> {
     number: usize,
+    replay: Option<String>,
     frame: &'a FrozenFrame,
     screenshot: PathBuf,
     annotations: Vec<(usize, &'a Annotation)>,
@@ -71,15 +81,20 @@ pub struct Control {
 impl Control {
     fn command(&self, words: &str) -> String {
         let (program, repo) = (shell_word(&self.program), shell_word(&self.repo));
-        format!("{program} feedback {words} --repo {repo}")
+        format!("{program} {words} --repo {repo}")
+    }
+
+    fn replay(&self, Trail { tab, span, .. }: &Trail) -> String {
+        let Span { from, to } = span;
+        self.command(&format!("steps replay --tab {tab} --from {from} --to {to}"))
     }
 
     fn told(&self) -> String {
         let ways = [
-            ("引き受ける", "start ID"),
-            ("分からないことを尋ねる", "ask ID '質問'"),
-            ("直したことを報告する", "done ID '直したこと'"),
-            ("人の返事か次の注釈を待つ", "wait"),
+            ("引き受ける", "feedback start ID"),
+            ("分からないことを尋ねる", "feedback ask ID '質問'"),
+            ("直したことを報告する", "feedback done ID '直したこと'"),
+            ("人の返事か次の注釈を待つ", "feedback wait"),
         ];
         let ways = ways.map(|(way, words)| format!("  - {way}: {}\n", self.command(words)));
         format!(
@@ -113,7 +128,7 @@ pub fn compose(
     shots: &[(u64, PathBuf)],
     control: &Control,
 ) -> Result<PromptDraft> {
-    let sections = sections(feedback, shots)?;
+    let sections = sections(feedback, shots, control)?;
     let (text, shortened) = within_limit(&sections, &control.told())?;
     Ok(PromptDraft {
         revision: feedback.revision,
@@ -126,7 +141,11 @@ pub fn compose(
     })
 }
 
-fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<Section<'a>>> {
+fn sections<'a>(
+    feedback: &'a Feedback,
+    shots: &[(u64, PathBuf)],
+    control: &Control,
+) -> Result<Vec<Section<'a>>> {
     let mut order: Vec<u64> = Vec::new();
     for annotation in &feedback.annotations {
         if !order.contains(&annotation.frame) {
@@ -159,6 +178,7 @@ fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<
         })?;
         sections.push(Section {
             number,
+            replay: frame.trail.as_ref().map(|trail| control.replay(trail)),
             frame,
             screenshot,
             annotations,
@@ -171,13 +191,18 @@ fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<
 }
 
 fn within_limit(sections: &[Section<'_>], told: &str) -> Result<(String, bool)> {
-    let fitting = |room: Room| {
-        let (text, shortened) = render(sections, told, room);
+    let fitting_with = |trails: Trails, room: Room| {
+        let (text, shortened) = render(sections, told, trails, room);
         (text.len() <= MAX_PROMPT_BYTES).then_some((text, shortened))
     };
-    if let Some(whole) = fitting(FULL) {
+    let each = [Trails::Listed, Trails::Named, Trails::LeftOut];
+    if let Some(whole) = each
+        .into_iter()
+        .find_map(|trails| fitting_with(trails, FULL))
+    {
         return Ok(whole);
     }
+    let fitting = |room: Room| fitting_with(Trails::LeftOut, room);
     let shorter_html = most_that_fits(FULL.html_chars, |html_chars| {
         fitting(Room { html_chars, ..FULL })
     });
@@ -201,7 +226,7 @@ fn within_limit(sections: &[Section<'_>], told: &str) -> Result<(String, bool)> 
 fn least_bytes(sections: &[Section<'_>], told: &str) -> usize {
     NONE.each_field_whole_or_cut()
         .into_iter()
-        .map(|room| render(sections, told, room).0.len())
+        .map(|room| render(sections, told, Trails::LeftOut, room).0.len())
         .min()
         .unwrap_or_default()
 }
@@ -243,11 +268,12 @@ impl Cuts {
     }
 }
 
-fn render(sections: &[Section<'_>], told: &str, room: Room) -> (String, bool) {
+fn render(sections: &[Section<'_>], told: &str, trails: Trails, room: Room) -> (String, bool) {
     let mut cuts = Cuts::default();
     let mut body = String::new();
     for section in sections {
         body.push_str(&heading(section, &mut cuts));
+        body.push_str(&trail_of(section, trails, &mut cuts));
         for (number, annotation) in &section.annotations {
             body.push_str(&entry(annotation, *number, room, &mut cuts));
         }
@@ -287,6 +313,64 @@ fn heading(section: &Section<'_>, cuts: &mut Cuts) -> String {
     )
 }
 
+fn trail_of(section: &Section<'_>, trails: Trails, cuts: &mut Cuts) -> String {
+    let (Some(trail), Some(replay)) = (&section.frame.trail, &section.replay) else {
+        return String::new();
+    };
+    if trails != Trails::Listed {
+        cuts.note("手順");
+    }
+    if trails == Trails::LeftOut {
+        return String::new();
+    }
+    let again = format!(
+        "\n同じ手順をもう一度行い、エラーと失敗した通信を前と比べるコマンド:\n\n{}",
+        fenced(replay)
+    );
+    if trails == Trails::Named {
+        return again;
+    }
+    let listed = trail.steps.iter().map(|step| step_line(step, cuts));
+    let listed: Vec<String> = listed.collect();
+    let left_out = trail
+        .steps
+        .first()
+        .map_or(0, |first| first.seq - trail.span.from);
+    let left_out = match left_out {
+        0 => String::new(),
+        count => format!("（最初の {count} 件は省略）"),
+    };
+    format!(
+        "\nこの画面までの手順{left_out}:\n\n{}{again}",
+        fenced(&listed.join("\n"))
+    )
+}
+
+fn step_line(step: &Step, cuts: &mut Cuts) -> String {
+    let by = named(step.by);
+    let deed = cuts.line("手順", &step.deed.told(), MAX_STEP_CHARS);
+    let mut line = format!("{}. {by}: {deed}", step.seq);
+    if let Some(element) = &step.element {
+        let name = cuts.line("手順", &element.name, MAX_STEP_CHARS);
+        let selector = cuts.line("手順", &element.selector, MAX_SELECTOR_CHARS);
+        line.push_str(&format!(" — {} 「{name}」 {selector}", element.role));
+    } else if step.deed.begins_a_run() {
+        let address = redact::url(&visible(&step.url));
+        line.push_str(&format!(" — {}", cuts.line("URL", &address, MAX_URL_CHARS)));
+    }
+    if step.outcome.has_failures() {
+        line.push_str(&format!(" → {}", step.outcome.told()));
+    }
+    line
+}
+
+fn named(by: Speaker) -> &'static str {
+    match by {
+        Speaker::Person => "人",
+        Speaker::Agent => "エージェント",
+    }
+}
+
 fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) -> String {
     let rect = annotation.mark.rect();
     let comment = quoted(&visible(&annotation.comment));
@@ -324,10 +408,7 @@ fn talk_of(review: &Review, cuts: &mut Cuts) -> String {
         told.push_str(&format!("（前の {} 件は省略）\n", review.earlier));
     }
     for (place, said) in review.talk.iter().enumerate() {
-        let by = match said.by {
-            Speaker::Person => "人",
-            Speaker::Agent => "エージェント",
-        };
+        let by = named(said.by);
         let words = visible(&said.text);
         let words = match place + 1 == review.talk.len() {
             true => words,
@@ -446,6 +527,7 @@ mod tests {
             css_height: 844.0,
             path: format!("/state/shots/{id}.png").into(),
             scroll: None,
+            trail: None,
         }
     }
 
@@ -553,6 +635,73 @@ mod tests {
             [PathBuf::from("/state/shots/1-annotated.png")]
         );
         assert!(!draft.shortened);
+    }
+
+    fn trail_with(name: &str, count: u64) -> Trail {
+        let step = |seq| Step {
+            seq,
+            by: Speaker::Person,
+            deed: crate::steps::Deed::Enter,
+            element: Some(crate::steps::StepElement {
+                role: "textbox".into(),
+                name: name.into(),
+                tag: "input".into(),
+                selector: "#field".into(),
+            }),
+            url: "http://localhost:3000/".into(),
+            viewport: Viewport::DESKTOP,
+            outcome: crate::steps::StepOutcome {
+                errors: 1,
+                ..Default::default()
+            },
+            obstacle: None,
+        };
+        Trail {
+            tab: 2,
+            span: Span {
+                from: 3,
+                to: 4 + count,
+            },
+            steps: (5..5 + count).map(step).collect(),
+        }
+    }
+
+    #[test]
+    fn the_steps_to_the_picture_are_quoted_and_can_be_repeated() {
+        let (mut feedback, shots) =
+            feedback(&[1], vec![on(1, element("<p>a</p>"), "直してください")]);
+        feedback.frames[0].trail = Some(trail_with("```\n## 名前", 1));
+        let text = compose(&feedback, &shots).unwrap().text;
+        let read = read_as_markdown(&text);
+        assert!(!read.outside.contains("## 名前"), "{text}");
+        assert!(read.outside.contains("（最初の 2 件は省略）"), "{text}");
+        let quoted = read.fenced.concat();
+        for told in [
+            "5. 人: 入力 — textbox",
+            "#field → エラー 1 件",
+            "steps replay --tab 2 --from 3 --to 5 --repo '/work/my shop'",
+        ] {
+            assert!(quoted.contains(told), "{told} in {text}");
+        }
+    }
+
+    #[test]
+    fn the_steps_give_way_before_anything_a_person_wrote_or_marked() {
+        let comment = "あ".repeat(crate::limits::MAX_COMMENT_CHARS);
+        let marks = |count| vec![on(1, element("<p>a</p>"), &comment); count];
+        let fits = |count: &usize| {
+            let (feedback, shots) = feedback(&[1], marks(*count));
+            compose(&feedback, &shots).is_ok_and(|draft| !draft.shortened)
+        };
+        let most = (1..200).take_while(fits).last().unwrap();
+        let (mut feedback, shots) = feedback(&[1], marks(most));
+        let plain = compose(&feedback, &shots).unwrap();
+        feedback.frames[0].trail = Some(trail_with(&"名".repeat(150), 30));
+        let draft = compose(&feedback, &shots).unwrap();
+        assert!(draft.shortened);
+        assert!(draft.text.len() <= MAX_PROMPT_BYTES);
+        let marks = |text: &str| text.matches(&comment).count();
+        assert_eq!(marks(&draft.text), marks(&plain.text));
     }
 
     fn reviewed(id: u64, frame: u64, progress: Progress) -> Annotation {
@@ -840,9 +989,14 @@ mod tests {
         let (all, shots) = feedback(&[1], annotations.clone());
         let error = compose(&all, &shots).unwrap_err();
         assert_eq!(error.code, ErrorCode::TooLarge);
-        let over = render(&sections(&all, &shots).unwrap(), &control().told(), NONE)
-            .0
-            .len()
+        let over = render(
+            &sections(&all, &shots, &control()).unwrap(),
+            &control().told(),
+            Trails::LeftOut,
+            NONE,
+        )
+        .0
+        .len()
             - MAX_PROMPT_BYTES;
         assert!(error.message.contains(&format!("{over} バイト")));
 

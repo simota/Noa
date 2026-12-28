@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or an address with `--until-selector` and `--until-url-path`, and `wait` does so
   alone. They, `open` and `reload` count the errors and failed requests since, and
   `--report` lists them. An input whose condition does not come exits with 6.
+- Web Preview keeps what a person and an agent do in a page as numbered steps. The
+  new 操作 panel lists who did what and which errors and failed requests followed,
+  and repeats the steps. `web-preview-control steps list`, `replay` and `stop` do
+  the same for an agent, and an annotation handed over carries the steps to its
+  picture. The text of password, card and one-time-code fields is not kept.
 - `web-preview-control outline`, `press`, `reload` and `viewport`, `type --clear`,
   `click --accept-dialog`, and `--brief` for `console` and `network`, which also
   tell how much of the history is gone (`dropped_before`).

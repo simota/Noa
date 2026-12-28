@@ -14,6 +14,7 @@ use super::inspect::{
     Point, SELECTED_TEXT, Screen, Scrolled, SessionsOfFrames, Surroundings, Taken, Turn,
     keeping_cause,
 };
+use super::steps::Hands;
 use super::{Answer, Origin};
 use crate::browser::{BLANK, CallId, Cdp, CdpEvent, CdpSignal, Order, is_blank};
 use crate::error::{Error, ErrorCode, Result};
@@ -24,7 +25,7 @@ use crate::model::{
     FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, Outline, Sight, Sought, Target,
     Viewport,
 };
-use crate::review::{After, Step as ReviewStep};
+use crate::review::{After, Speaker, Step as ReviewStep};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
@@ -47,6 +48,7 @@ const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const SELECT_MENUS: &str = include_str!("select.js");
 const SELECT_WORLD: &str = "noa-select-menus";
+const STEP_BINDING: &str = "noaStep";
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -136,6 +138,9 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Inspect { .. }
         | Request::Observe { .. }
         | Request::Screenshot { full_page: false }
+        | Request::Steps
+        | Request::StepsStop
+        | Request::StepsClear
         | Request::Notes
         | Request::PageWidth
         | Request::NotesClear
@@ -169,6 +174,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Upload { .. }
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
+        | Request::StepsReplay { .. }
         | Request::NoteAdd { .. }
         | Request::FeedbackReport { picture: true, .. }
         | Request::RecordStart
@@ -275,6 +281,7 @@ enum Then {
     HearsOfLeaving,
     Click {
         node: i64,
+        spot: Option<Point>,
         button: Button,
         count: u32,
     },
@@ -432,6 +439,7 @@ enum Search {
 
 enum NodeFor {
     Click {
+        spot: Option<Point>,
         button: Button,
         count: u32,
     },
@@ -790,6 +798,7 @@ pub(super) struct Page {
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
+    hands: Hands,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
 }
@@ -811,12 +820,20 @@ fn auto_attach() -> Value {
     json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
 }
 
-fn events() -> [(&'static str, Value); 9] {
+fn events() -> [(&'static str, Value); 10] {
     [
         ("Page.enable", json!({})),
         (
+            "Runtime.addBinding",
+            json!({"name": STEP_BINDING, "executionContextName": SELECT_WORLD}),
+        ),
+        (
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source": SELECT_MENUS, "worldName": SELECT_WORLD, "runImmediately": true}),
+            json!({
+                "source": format!("{}\n{SELECT_MENUS}", inspect::STEPS),
+                "worldName": SELECT_WORLD,
+                "runImmediately": true,
+            }),
         ),
         ("Page.setLifecycleEventsEnabled", json!({"enabled": true})),
         (
@@ -957,6 +974,7 @@ impl Page {
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
+                hands: Hands::default(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
             }),
@@ -1176,6 +1194,7 @@ impl Page {
                     (Origin::Cli, HistoryStep::Reload) => state.acted(),
                     _ => Reply::Done,
                 };
+                state.begin_the_step();
                 let job = self.walk(state, place, step, answer);
                 if let Some(job) = self.jobs.get_mut(&job) {
                     job.outcome = outcome;
@@ -1222,7 +1241,7 @@ impl Page {
         let looks_up_an_element = matches!(
             request,
             Request::Click {
-                target: Target::Selector(_),
+                target: Target::Selector(_) | Target::Spot { .. },
                 ..
             } | Request::Type {
                 target: Some(_),
@@ -1440,7 +1459,24 @@ impl Page {
         }
     }
 
+    fn is_in_the_hands_of(&mut self, job: u64) {
+        if let Some(job) = self.jobs.get(&job) {
+            let by_a_person = job.window.is_some();
+            self.hands.by = Some(match by_a_person {
+                true => Speaker::Person,
+                false => Speaker::Agent,
+            });
+            self.hands.accept_dialog.clone_from(&job.confirm_to_accept);
+        }
+    }
+
     fn hand_over(&mut self, job: u64, event: &InputEvent) -> bool {
+        if !matches!(event, InputEvent::Move { .. } | InputEvent::Wheel { .. }) {
+            self.is_in_the_hands_of(job);
+        }
+        if let InputEvent::Drop { files, .. } = event {
+            self.hands.files.clone_from(files);
+        }
         let is_sent = input_calls(event).into_iter().all(|(method, params)| {
             self.send(method, params, Some(job), Then::Nothing);
             self.is_wanted(job)
@@ -1698,6 +1734,7 @@ impl Page {
         self.stop_acting(state, LEAVES);
         self.left_for_blank = false;
         self.await_a_picture_anew(state);
+        state.begin_the_step();
         state.begin_a_load();
         state.load = Load::Loading;
         state.url.clone_from(&url);
@@ -1890,6 +1927,10 @@ impl Page {
                 )),
             );
         }
+        let spot = match &target {
+            Target::Spot { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        };
         match target {
             Target::Point { x, y } => {
                 self.only_asks(job);
@@ -1904,10 +1945,14 @@ impl Page {
                     },
                 );
             }
-            Target::Selector(_) => self.search(
-                job,
-                Search::Node(inspect::node_of(target), NodeFor::Click { button, count }),
-            ),
+            Target::Selector(_) | Target::Spot { .. } => {
+                let purpose = NodeFor::Click {
+                    spot,
+                    button,
+                    count,
+                };
+                self.search(job, Search::Node(inspect::node_of(target), purpose));
+            }
         }
     }
 
@@ -1964,12 +2009,17 @@ impl Page {
 
     fn use_the_node(&mut self, job: u64, node: i64, purpose: NodeFor) {
         match purpose {
-            NodeFor::Click { button, count } => self.send(
+            NodeFor::Click {
+                spot,
+                button,
+                count,
+            } => self.send(
                 "DOM.scrollIntoViewIfNeeded",
                 json!({"nodeId": node}),
                 Some(job),
                 Then::Click {
                     node,
+                    spot,
                     button,
                     count,
                 },
@@ -2150,6 +2200,7 @@ impl Page {
             }
             return;
         }
+        self.is_in_the_hands_of(job);
         for (method, params) in input_calls(&InputEvent::Insert { text }) {
             let then = if submit { Then::Submit } else { Then::Nothing };
             self.send(method, params, Some(job), then);
@@ -2234,6 +2285,8 @@ impl Page {
         let backend = node["backendNodeId"].as_i64();
         let chooser = chooser.or(self.open_chooser_at(state, &session, backend));
         params["files"] = json!(files);
+        self.is_in_the_hands_of(job);
+        self.hands.files = files;
         if let Some(job) = self.jobs.get_mut(&job) {
             job.when_late = WhenLate::Unknown;
         }
@@ -3226,12 +3279,13 @@ impl Page {
             Then::Walk(step) => self.walk_to(state, job, step, answer),
             Then::Click {
                 node,
+                spot,
                 button,
                 count,
             } => self.search(
                 job,
                 Search::Aim(
-                    inspect::aim_at(node, self.main_frame.clone()),
+                    inspect::aim_at(node, spot, self.main_frame.clone()),
                     button,
                     count,
                 ),
@@ -3535,6 +3589,14 @@ impl Page {
                     self.on_running_cast(state);
                     show_frame(state, params);
                     self.look_at_the_boxes(state, Instant::now());
+                }
+                return None;
+            }
+            "Runtime.bindingCalled" => {
+                if params["name"] == STEP_BINDING
+                    && let Ok(heard) = serde_json::from_str(text_of(params, "payload"))
+                {
+                    state.hear_a_step(heard, &self.hands);
                 }
                 return None;
             }
@@ -4241,6 +4303,7 @@ fn report(
             css_height: f64::from(picture.height) / scale,
             path,
             scroll,
+            trail: None,
         },
         errors: observed.errors,
         failed_requests: observed.failed_requests,
@@ -4267,6 +4330,7 @@ fn store_frozen(
         css_height: f64::from(picture.height) / css_scale,
         path,
         scroll: Some(scroll),
+        trail: state.trail(),
     };
     state.freeze(frame, Arc::new(picture.png));
     Ok(())
@@ -6721,6 +6785,7 @@ mod tests {
                 css_height,
                 path: "/shots/7.png".into(),
                 scroll: None,
+                trail: None,
             };
             self.state.freeze(shown, Arc::default());
             self.page.follow_watchers(&self.state);

@@ -20,6 +20,8 @@ pub mod redact;
 pub mod review;
 pub mod service;
 pub mod session;
+pub mod steps;
+mod steps_cli;
 #[cfg(test)]
 pub mod testkit;
 mod watch;

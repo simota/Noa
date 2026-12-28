@@ -35,10 +35,11 @@ const DETAIL_HEIGHT: f32 = 190.0;
 const SEQ: usize = usize::MAX;
 const PENDING: &str = "通信中";
 
-trait Entry: Clone + PartialEq + 'static {
+pub(super) trait Entry: Clone + PartialEq + 'static {
     type Filter: Default + PartialEq;
 
     const EMPTY: &'static str;
+    const DETAIL_HEIGHT: f32 = DETAIL_HEIGHT;
 
     fn columns() -> Vec<TableColumn>;
     fn seq(&self) -> u64;
@@ -72,12 +73,12 @@ impl<E: Entry> TableData for Rows<E> {
     }
 }
 
-struct Log<E: Entry> {
+pub(super) struct Log<E: Entry> {
     page: WidgetId,
-    controls: WidgetId,
-    search: WidgetId,
+    pub controls: WidgetId,
+    pub search: WidgetId,
     count: WidgetId,
-    table: WidgetId,
+    pub table: WidgetId,
     detail: WidgetId,
     all: Vec<E>,
     shown: Rc<[E]>,
@@ -88,7 +89,7 @@ struct Log<E: Entry> {
 }
 
 impl<E: Entry> Log<E> {
-    fn build(tree: &mut UiTree, parent: WidgetId, name: &str) -> Self {
+    pub fn build(tree: &mut UiTree, parent: WidgetId, name: &str) -> Self {
         let page = tree.insert(Some(parent), page());
         let controls = tree.insert(Some(page), controls());
         let search = tree.insert(Some(controls), SearchField::new("絞り込み", FILTER_WIDTH));
@@ -102,10 +103,10 @@ impl<E: Entry> Log<E> {
                 .fill_height(),
         );
         tree.set_accessible_label(table, name);
-        let count = tree.insert(Some(page), Text::Note.label(E::EMPTY));
+        let count = tree.insert(Some(page), Text::Note.label(E::EMPTY).wrap(true));
         let detail = tree.insert(
             Some(page),
-            TextView::new(font(DETAIL_HEIGHT)).read_only(true),
+            TextView::new(font(E::DETAIL_HEIGHT)).read_only(true),
         );
         tree.set_accessible_label(detail, format!("選択した{name}の詳細"));
         tree.set_hidden(detail, true);
@@ -125,12 +126,12 @@ impl<E: Entry> Log<E> {
         }
     }
 
-    fn filter_by(&mut self, change: impl FnOnce(&mut E::Filter)) {
+    pub fn filter_by(&mut self, change: impl FnOnce(&mut E::Filter)) {
         change(&mut self.filter);
         self.filter_changed = true;
     }
 
-    fn sync(&mut self, tree: &mut UiTree, entries: &[E]) {
+    pub fn sync(&mut self, tree: &mut UiTree, entries: &[E]) {
         if self.all == entries && !self.filter_changed {
             return;
         }
@@ -191,7 +192,7 @@ impl<E: Entry> Log<E> {
         }
     }
 
-    fn on_selection(&mut self, tree: &mut UiTree) {
+    pub fn on_selection(&mut self, tree: &mut UiTree) {
         let row = tree
             .get::<TableView>(self.table)
             .and_then(|table| table.selected_rows().first().copied());
@@ -215,7 +216,7 @@ fn controls() -> Container {
     Container::wrapping_row(space(8.0), space(8.0)).align_items(AlignItems::CENTER)
 }
 
-fn typed(message: &Message) -> Option<&String> {
+pub(super) fn typed(message: &Message) -> Option<&String> {
     message
         .downcast_ref::<TextChanged>()
         .map(|TextChanged(text)| text)
@@ -226,7 +227,7 @@ fn typed(message: &Message) -> Option<&String> {
         })
 }
 
-fn wanted(text: &str) -> Option<String> {
+pub(super) fn wanted(text: &str) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
@@ -665,6 +666,7 @@ mod tests {
                     network(3, "/gone", None, Some("net::ERR_FAILED")),
                 ],
                 element: None,
+                steps: Default::default(),
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,

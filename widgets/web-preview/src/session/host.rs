@@ -16,8 +16,10 @@ use super::page::{
     Abandoned, Answers, Finding, Limits, Page, Purpose, Unprepared, held_for_annotating,
     held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
 };
+use super::replay::Course;
+use super::steps::{Hands, Heard, How, Place as PlaceOfAStep, StepBook};
 use super::{Answer, Config, Origin, Session};
-use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
+use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher, is_blank};
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate::{self, Overlay};
 use crate::feedback::prompt::{self, Control};
@@ -32,8 +34,9 @@ use crate::model::{
     Target, Viewport,
 };
 use crate::outbox::Outbox;
-use crate::review::{self, Review, Step, no_annotation};
-use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
+use crate::review::{self, Review, Speaker, Step, no_annotation};
+use crate::steps::Deed;
+use crate::wire::{HistoryStep, InputEvent, MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
 
 const QUEUE: usize = 64;
@@ -349,6 +352,9 @@ pub(super) struct State {
     pub(super) frozen: Option<FrozenFrame>,
     is_held: bool,
     pub(super) recorder: Recorder,
+    pub(super) steps: StepBook,
+    last_step_seen_at: Option<(Moment, String, u64)>,
+    step_to_begin: Option<(Speaker, Deed, How, PlaceOfAStep)>,
     pub(super) shots: Shots,
     pub(super) watchers: Vec<(u64, Arc<Outbox>)>,
     picture: Option<(FrameMeta, Arc<Vec<u8>>)>,
@@ -424,6 +430,9 @@ impl State {
             frozen: None,
             is_held: false,
             recorder: Recorder::new(),
+            steps: StepBook::default(),
+            last_step_seen_at: None,
+            step_to_begin: None,
             shots,
             watchers: Vec::new(),
             picture: None,
@@ -474,7 +483,50 @@ impl State {
         self.board.step(id, step)
     }
 
+    fn place_of_a_step(&self, url: &str, viewport: Viewport) -> PlaceOfAStep {
+        PlaceOfAStep {
+            url: url.to_owned(),
+            shown_url: shown_url(url),
+            viewport,
+            now: self.moment(),
+        }
+    }
+
+    pub(super) fn hear_a_step(&mut self, heard: Heard, hands: &Hands) {
+        if self.url.is_empty() || is_blank(&self.url) {
+            return;
+        }
+        self.see_what_the_last_step_led_to();
+        let place = self.place_of_a_step(&self.url, self.viewport);
+        self.steps.hear(heard, hands, place);
+    }
+
+    fn see_what_the_last_step_led_to(&mut self) {
+        let Some(since) = self.steps.moment_of_the_open_step() else {
+            return;
+        };
+        let seen_at = (self.moment(), self.shown_address(), since.console);
+        if self.last_step_seen_at.as_ref() == Some(&seen_at) {
+            return;
+        }
+        let (errors, failed_requests) = self.recorder.failures_since(since);
+        self.steps.see(errors, failed_requests, &seen_at.1);
+        self.last_step_seen_at = Some(seen_at);
+    }
+
+    pub(super) fn begin_the_step(&mut self) {
+        if let Some((by, deed, how, place)) = self.step_to_begin.take() {
+            self.steps.add(by, deed, how, place);
+        }
+    }
+
+    pub(super) fn trail(&mut self) -> Option<crate::steps::Trail> {
+        self.see_what_the_last_step_led_to();
+        self.steps.trail(self.tab)
+    }
+
     pub(super) fn view(&mut self) -> SessionView {
+        self.see_what_the_last_step_led_to();
         if self.frozen.is_none() && !self.addresses.can_tell_apart(&self.url) {
             self.begin_the_next_target();
             self.addresses.can_tell_apart(&self.url);
@@ -506,6 +558,7 @@ impl State {
             now: Some(self.moment()),
             load_since: Some(self.load_since),
             agent_waits: Some(self.board.has_an_agent_waiting_at(Instant::now())),
+            steps: Some(self.steps.glance()),
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -1028,6 +1081,7 @@ struct Worker {
     control: Control,
     behind_marks: Vec<PromptBehindMarks>,
     stopping: Option<Stopping>,
+    course: Option<Course>,
     lease: Duration,
     last_message: Instant,
     ended: Arc<Mutex<Option<Ended>>>,
@@ -1112,7 +1166,117 @@ pub(super) fn replaced_meanwhile() -> Error {
     )
 }
 
+fn speaker(origin: Origin) -> Speaker {
+    match origin {
+        Origin::Widget(_) => Speaker::Person,
+        Origin::Cli => Speaker::Agent,
+    }
+}
+
+fn interferes_with_a_replay(request: &Request) -> bool {
+    match request {
+        Request::Input { event, .. } => {
+            !matches!(event, InputEvent::Move { .. } | InputEvent::Wheel { .. })
+        }
+        Request::Open { .. }
+        | Request::History { .. }
+        | Request::SetViewport { .. }
+        | Request::Resize { .. }
+        | Request::Click { .. }
+        | Request::Type { .. }
+        | Request::Press { .. }
+        | Request::Upload { .. }
+        | Request::Freeze
+        | Request::StepsClear => true,
+        _ => false,
+    }
+}
+
+fn is_replaying() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "手順をたどっている途中です。終わるのを待つか、steps stop で止めてからもう一度実行してください",
+    )
+}
+
 impl Worker {
+    fn go_on_replaying(&mut self, now: Instant) {
+        let Some(mut course) = self.course.take() else {
+            return;
+        };
+        if self.live.is_none() || self.ending.is_some() {
+            let error = self.end_error();
+            return course.stop(&mut self.state, error);
+        }
+        if let Some(request) = course.go_on(&mut self.state, now) {
+            let (answer, answered) = mpsc::channel();
+            self.act(request, Origin::Cli, answer, false);
+            course.awaits(answered);
+        }
+        if self.state.steps.is_replaying() {
+            self.course = Some(course);
+        }
+    }
+
+    fn replay(&mut self, by: Speaker, from: Option<u64>, to: Option<u64>) -> Result<Reply> {
+        if self.live.is_none() {
+            return Err(not_ready(&self.state.phase));
+        }
+        self.state.see_what_the_last_step_led_to();
+        self.course = Some(Course::begin(&mut self.state, by, from, to)?);
+        Ok(self.listed_steps())
+    }
+
+    fn stop_the_replay(&mut self, reason: &str) {
+        if let Some(course) = self.course.take() {
+            course.stop(&mut self.state, Error::new(ErrorCode::Conflict, reason));
+        }
+    }
+
+    fn listed_steps(&mut self) -> Reply {
+        self.state.see_what_the_last_step_led_to();
+        Reply::Steps(Box::new(self.state.steps.listed()))
+    }
+
+    fn note_a_step(&mut self, request: &Request, origin: Origin) {
+        let stands_still = || {
+            self.state
+                .board
+                .stands_still_with_a_relative(self.state.tab)
+        };
+        if self.live.is_none() || self.ending.is_some() || stands_still() {
+            return;
+        }
+        let by = speaker(origin);
+        let on_show = self.state.url.clone();
+        let (deed, how) = match request {
+            Request::History { step } if !on_show.is_empty() => match step {
+                HistoryStep::Reload => (Deed::Reload, How::Reload(on_show.clone())),
+                HistoryStep::Back if self.state.can_go_back => (Deed::Back, How::Back),
+                HistoryStep::Forward if self.state.can_go_forward => (Deed::Forward, How::Forward),
+                _ => return,
+            },
+            _ => return,
+        };
+        self.state.see_what_the_last_step_led_to();
+        let place = self.state.place_of_a_step(&on_show, self.state.viewport);
+        self.state.step_to_begin = Some((by, deed, how, place));
+    }
+
+    fn note_an_open(&mut self, url: &Result<String>, viewport: Option<Viewport>, origin: Origin) {
+        let Ok(url) = url else {
+            return;
+        };
+        if is_blank(url) || matches!(self.state.phase, Phase::NoBrowser { .. }) {
+            return;
+        }
+        self.state.see_what_the_last_step_led_to();
+        let viewport = viewport.unwrap_or(self.state.viewport);
+        let place = self.state.place_of_a_step(url, viewport);
+        let how = How::Open(url.clone());
+        self.state.step_to_begin = Some((speaker(origin), Deed::Open, how, place));
+    }
+
     fn run(mut self, queue: Receiver<Message>) {
         loop {
             // Taken before listening: an answer that came in time is heard
@@ -1215,6 +1379,7 @@ impl Worker {
             self.start_the_browser_anew(None, Launching::default());
         }
         self.follow(restart);
+        self.go_on_replaying(now);
         if self.state.board.is_unused_at(now, self.lease) {
             self.end("使われていないため終了しました", None);
         }
@@ -1675,6 +1840,23 @@ impl Worker {
             request = *inside;
             is_aimed = true;
         }
+        if self.course.is_some() && interferes_with_a_replay(&request) {
+            match origin {
+                Origin::Cli => return reply(answer, Err(is_replaying())),
+                Origin::Widget(_) => {
+                    self.stop_the_replay("人がページを操作したため、手順をたどるのを止めました");
+                }
+            }
+        }
+        self.act(request, origin, answer, is_aimed);
+    }
+
+    fn act(&mut self, request: Request, origin: Origin, answer: Answers, is_aimed: bool) {
+        self.carry_out(request, origin, answer, is_aimed);
+        self.state.step_to_begin = None;
+    }
+
+    fn carry_out(&mut self, request: Request, origin: Origin, answer: Answers, is_aimed: bool) {
         let is_held = self
             .live
             .as_ref()
@@ -1682,6 +1864,7 @@ impl Worker {
         if is_held && !is_answered_while_frozen(&request) {
             return reply(answer, Err(held_for_annotating()));
         }
+        self.note_a_step(&request, origin);
         let result = match request {
             Request::Attach | Request::Status => Ok(Reply::Session(Box::new(self.state.view()))),
             Request::Console { filter } => Ok(Reply::Console(self.state.recorder.console(&filter))),
@@ -1692,6 +1875,15 @@ impl Worker {
             } => Ok(Reply::Observed(Box::new(
                 self.state.recorder.observe(since, with_entries),
             ))),
+            Request::Steps => Ok(self.listed_steps()),
+            Request::StepsStop => {
+                self.stop_the_replay("手順をたどるのを止めました");
+                Ok(self.listed_steps())
+            }
+            Request::StepsClear => {
+                self.state.steps.clear();
+                Ok(self.listed_steps())
+            }
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
             Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
             Request::FeedbackAwait if self.ending.is_none() => {
@@ -1751,6 +1943,8 @@ impl Worker {
                 Ok(Reply::Feedback(board.feedback()))
             }
             Request::Notes => Ok(self.state.listed_notes()),
+            Request::StepsReplay { .. } if self.course.is_some() => Err(is_replaying()),
+            Request::StepsReplay { from, to } => self.replay(speaker(origin), from, to),
             Request::NotesClear => {
                 self.state.clear_the_notes();
                 Ok(Reply::Done)
@@ -1765,10 +1959,12 @@ impl Worker {
                 let on_show = self.state.url.clone();
                 let file_root = self.state.file_root.as_deref();
                 let url = policy::check(&on_show, file_root).map(|()| on_show);
+                self.note_an_open(&url, viewport, origin);
                 return self.open(url, viewport, answer);
             }
             Request::Open { url, viewport } => {
                 let url = policy::normalize(&url, self.state.file_root.as_deref());
+                self.note_an_open(&url, viewport, origin);
                 return self.open(url, viewport, answer);
             }
             Request::SetViewport { viewport } => {
@@ -1847,6 +2043,7 @@ impl Worker {
         if let Some(viewport) = viewport {
             self.state.viewport = viewport;
         }
+        self.state.begin_the_step();
         self.state.url = url;
         self.state.load = Load::Loading;
         match &mut self.launching {
@@ -2098,6 +2295,7 @@ impl Host {
             },
             behind_marks: Vec::new(),
             stopping: None,
+            course: None,
             lease: config.lease,
             last_message: Instant::now(),
             ended: ended.clone(),
@@ -2516,6 +2714,29 @@ mod tests {
 
     fn code(reply: Result<Reply>) -> ErrorCode {
         reply.unwrap_err().code
+    }
+
+    fn deeds(stage: &Stage) -> Vec<Deed> {
+        match stage.ask(Request::Steps) {
+            Ok(Reply::Steps(steps)) => steps.steps.into_iter().map(|step| step.deed).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_an_open_that_is_taken_is_a_step() {
+        let stage = Stage::opened();
+        let open = |url: &str| Request::Open {
+            url: url.into(),
+            viewport: None,
+        };
+        assert!(stage.ask(open("javascript:1")).is_err());
+        let step = HistoryStep::Forward;
+        assert!(stage.ask(Request::History { step }).is_err());
+        assert_eq!(deeds(&stage), [Deed::Open]);
+        let step = HistoryStep::Reload;
+        stage.ask_from_shell(Request::History { step }).unwrap();
+        assert_eq!(deeds(&stage), [Deed::Open, Deed::Reload]);
     }
 
     #[test]

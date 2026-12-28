@@ -605,6 +605,26 @@ impl Recorder {
         (self.console_seq, self.network_seq)
     }
 
+    pub(super) fn unfinished(&self) -> usize {
+        self.unfinished.len()
+    }
+
+    pub(super) fn failures_since(&self, since: Moment) -> (usize, usize) {
+        // The browser asks for an icon that no page names only once, so that its
+        // failure would look like one that a second time no longer has.
+        let is_the_icon = |url: &str| {
+            let path = url.split(['?', '#']).next().unwrap_or_default();
+            path.ends_with("/favicon.ico")
+        };
+        let observed = self.observe(since, true);
+        let errors = observed.console.iter().filter_map(|e| e.url.as_deref());
+        let failures = observed.network.iter().map(|entry| entry.url.as_str());
+        (
+            observed.errors - errors.filter(|url| is_the_icon(url)).count(),
+            observed.failed_requests - failures.filter(|url| is_the_icon(url)).count(),
+        )
+    }
+
     pub(super) fn on_dialog(&mut self, kind: &str, raw_message: &str, accepted: bool) {
         let message = shown_text(raw_message);
         let done = if accepted && kind != "beforeunload" {
@@ -906,6 +926,30 @@ mod tests {
             method: method.into(),
             params,
         }
+    }
+
+    #[test]
+    fn an_icon_that_only_the_browser_asked_for_is_no_failure_of_a_step() {
+        let mut recorder = Recorder::new();
+        let since = Moment {
+            console: 0,
+            network: 0,
+            documents: 0,
+        };
+        for (id, url) in [("1", "http://h/favicon.ico"), ("2", "http://h/api")] {
+            let request = json!({
+                "requestId": id, "type": "Other", "timestamp": 1.0, "wallTime": 1.0,
+                "request": {"url": url, "method": "GET", "headers": {}},
+            });
+            recorder.on_event(&event("Network.requestWillBeSent", request));
+            let failure =
+                json!({"requestId": id, "timestamp": 2.0, "errorText": "net::ERR_FAILED"});
+            recorder.on_event(&event("Network.loadingFailed", failure));
+            let entry = json!({"entry": {"level": "error", "source": "network", "text": "failed", "url": url, "timestamp": 1.0}});
+            recorder.on_event(&event("Log.entryAdded", entry));
+        }
+        assert_eq!(recorder.observe(since, false).failed_requests, 2);
+        assert_eq!(recorder.failures_since(since), (1, 1));
     }
 
     fn log(recorder: &mut Recorder, kind: &str, args: Value) -> ConsoleEntry {

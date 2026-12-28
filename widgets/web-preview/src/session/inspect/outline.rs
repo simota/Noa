@@ -18,74 +18,10 @@ macro_rules! seeing {
     };
 }
 
-const SIGHT: &str = function!(
-    seeing!(),
-    r#"
-  const [selector] = arguments;
-  let found;
-  try { found = [...allIn(document, selector)]; } catch { return 'invalid'; }
-  if (!found.length) return 'absent';
-  const isVisible = (element) =>
-    isDrawn(element, { opacityProperty: true }) && hasSize(boxOf(element));
-  return found.some(isVisible) ? 'visible' : 'hidden';
-"#
-);
-
-const SELECT_THE_FIELD: &str = function!(
-    r#"
-  const nameOf = getter(Element, 'localName');
-  const activeIn = getter(Document, 'activeElement');
-  const activeInShadow = getter(ShadowRoot, 'activeElement');
-  const documentIn = getter(HTMLIFrameElement, 'contentDocument');
-  let within = document;
-  let at = activeIn(within);
-  while (at) {
-    const root = shadowRootOf(at);
-    const deeper = root && activeInShadow(root);
-    const framed = nameOf(at) === 'iframe' && documentIn(at);
-    if (deeper) at = deeper;
-    else if (framed) [within, at] = [framed, activeIn(framed)];
-    else break;
-  }
-  if (!at) return false;
-  const kind = nameOf(at);
-  if (kind === 'input' || kind === 'textarea') {
-    const type = kind === 'input' ? HTMLInputElement : HTMLTextAreaElement;
-    const texts = ['text', 'search', 'url', 'tel', 'email', 'password', 'number', 'textarea'];
-    if (!texts.includes(getter(type, 'type')(at)) || getter(type, 'readOnly')(at)) return false;
-    type.prototype.select.call(at);
-    return true;
-  }
-  if (!getter(HTMLElement, 'isContentEditable')(at)) return false;
-  Document.prototype.getSelection.call(within).selectAllChildren(at);
-  return true;
-"#
-);
-
-const OUTLINE: &str = function!(
-    naming!(),
-    seeing!(),
-    r#"
-  const [within, limit, longest] = arguments;
-  const closest = (element, selector) => Element.prototype.closest.call(element, selector);
+macro_rules! describing {
+    () => {
+        r#"
   const matches = (element, selector) => Element.prototype.matches.call(element, selector);
-  const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem',
-    'menuitemcheckbox', 'menuitemradio', 'option', 'combobox', 'textbox', 'searchbox', 'slider',
-    'spinbutton', 'treeitem', 'heading'];
-  const notices = ['alert', 'status', 'alertdialog', 'dialog'];
-  const byRole = (names) => names.map((name) => `[role="${name}"]`);
-  const notice = [...byRole(notices), 'dialog[open]', '[aria-live]:not([aria-live="off"])'].join();
-  const wanted = ['a[href]', 'button', 'input:not([type="hidden" i])', 'select', 'textarea',
-    'summary', '[contenteditable]:not([contenteditable="false" i])', '[onclick]',
-    '[tabindex]:not([tabindex^="-"])', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', ...byRole(roles),
-    notice].join();
-  let scopes;
-  try { scopes = within === null ? [document] : [...allIn(document, within)].slice(0, 1); }
-  catch { return 'invalid'; }
-  if (!scopes.length) return 'absent';
-  const inScope = (selector) => [...allIn(document, selector)].filter((element) =>
-    within === null || Node.prototype.contains.call(scopes[0], element));
-
   const entered =
     'textarea, select, script, style, template, noscript, [contenteditable]:not([contenteditable="false" i])';
   const wordsIn = (element) => {
@@ -142,6 +78,89 @@ const OUTLINE: &str = function!(
     }
     return ['button', 'summary', 'dialog'].includes(name) ? name : 'generic';
   };
+"#
+    };
+}
+
+const SIGHT: &str = function!(
+    seeing!(),
+    r#"
+  const [selector] = arguments;
+  let found;
+  try { found = [...allIn(document, selector)]; } catch { return 'invalid'; }
+  if (!found.length) return 'absent';
+  const isVisible = (element) =>
+    isDrawn(element, { opacityProperty: true }) && hasSize(boxOf(element));
+  return found.some(isVisible) ? 'visible' : 'hidden';
+"#
+);
+
+pub(in crate::session) const STEPS: &str = concat!(
+    "(",
+    function!(
+        naming!(),
+        seeing!(),
+        describing!(),
+        include_str!("../steps.js"),
+    ),
+    ")();"
+);
+
+const SELECT_THE_FIELD: &str = function!(
+    r#"
+  const nameOf = getter(Element, 'localName');
+  const activeIn = getter(Document, 'activeElement');
+  const activeInShadow = getter(ShadowRoot, 'activeElement');
+  const documentIn = getter(HTMLIFrameElement, 'contentDocument');
+  let within = document;
+  let at = activeIn(within);
+  while (at) {
+    const root = shadowRootOf(at);
+    const deeper = root && activeInShadow(root);
+    const framed = nameOf(at) === 'iframe' && documentIn(at);
+    if (deeper) at = deeper;
+    else if (framed) [within, at] = [framed, activeIn(framed)];
+    else break;
+  }
+  if (!at) return false;
+  const kind = nameOf(at);
+  if (kind === 'input' || kind === 'textarea') {
+    const type = kind === 'input' ? HTMLInputElement : HTMLTextAreaElement;
+    const texts = ['text', 'search', 'url', 'tel', 'email', 'password', 'number', 'textarea'];
+    if (!texts.includes(getter(type, 'type')(at)) || getter(type, 'readOnly')(at)) return false;
+    type.prototype.select.call(at);
+    return true;
+  }
+  if (!getter(HTMLElement, 'isContentEditable')(at)) return false;
+  Document.prototype.getSelection.call(within).selectAllChildren(at);
+  return true;
+"#
+);
+
+const OUTLINE: &str = function!(
+    naming!(),
+    seeing!(),
+    describing!(),
+    r#"
+  const [within, limit, longest] = arguments;
+  const closest = (element, selector) => Element.prototype.closest.call(element, selector);
+  const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem',
+    'menuitemcheckbox', 'menuitemradio', 'option', 'combobox', 'textbox', 'searchbox', 'slider',
+    'spinbutton', 'treeitem', 'heading'];
+  const notices = ['alert', 'status', 'alertdialog', 'dialog'];
+  const byRole = (names) => names.map((name) => `[role="${name}"]`);
+  const notice = [...byRole(notices), 'dialog[open]', '[aria-live]:not([aria-live="off"])'].join();
+  const wanted = ['a[href]', 'button', 'input:not([type="hidden" i])', 'select', 'textarea',
+    'summary', '[contenteditable]:not([contenteditable="false" i])', '[onclick]',
+    '[tabindex]:not([tabindex^="-"])', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', ...byRole(roles),
+    notice].join();
+  let scopes;
+  try { scopes = within === null ? [document] : [...allIn(document, within)].slice(0, 1); }
+  catch { return 'invalid'; }
+  if (!scopes.length) return 'absent';
+  const inScope = (selector) => [...allIn(document, selector)].filter((element) =>
+    within === null || Node.prototype.contains.call(scopes[0], element));
+
   const flag = (text) => (text === 'true' ? true : text === 'false' ? false : undefined);
   const describe = (element) => {
     const role = roleOf(element);

@@ -21,7 +21,8 @@ use web_preview::model::{
     Annotation, ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase,
     PromptDraft, SessionView,
 };
-use web_preview::review::Progress;
+use web_preview::review::{Progress, Speaker};
+use web_preview::steps::{Progress as Replayed, Steps};
 use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
@@ -34,6 +35,7 @@ mod geometry;
 pub(crate) mod panel;
 mod preview;
 mod review;
+mod steps;
 mod still;
 mod surface;
 mod tabs;
@@ -43,6 +45,7 @@ use debug::DebugPanel;
 use feedback::FeedbackPanel;
 use panel::{Action, Asked, Mode, Panel, UiState, reaches_the_panels_first};
 use preview::Preview;
+use steps::StepsPanel;
 use tabs::TabStrip;
 use toolbar::Toolbar;
 
@@ -57,6 +60,7 @@ const SIDE_WIDTH: f32 = 380.0;
 const HEADER_FIT_PASSES: usize = 4;
 const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
 const FEEDBACK_TAB: usize = 1;
+const STEPS_TAB: usize = 2;
 const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,17 +69,19 @@ pub(crate) enum Demo {
     Debug,
     Feedback,
     Review,
+    Steps,
     Missing,
     Crashed,
     Failed,
 }
 
 impl Demo {
-    pub(crate) const ALL: [Demo; 7] = [
+    pub(crate) const ALL: [Demo; 8] = [
         Demo::Preview,
         Demo::Debug,
         Demo::Feedback,
         Demo::Review,
+        Demo::Steps,
         Demo::Missing,
         Demo::Crashed,
         Demo::Failed,
@@ -87,6 +93,7 @@ impl Demo {
             Demo::Debug => "debug",
             Demo::Feedback => "feedback",
             Demo::Review => "review",
+            Demo::Steps => "steps",
             Demo::Missing => "missing",
             Demo::Crashed => "crashed",
             Demo::Failed => "failed",
@@ -146,6 +153,7 @@ enum Waiting {
     Element {
         is_of_a_selector: bool,
     },
+    Steps,
     Annotation {
         after: u64,
         editing: Option<u64>,
@@ -219,6 +227,7 @@ impl Pending {
                 Waiting::Console { .. }
                     | Waiting::Network { .. }
                     | Waiting::Element { .. }
+                    | Waiting::Steps
                     | Waiting::Freeze
                     | Waiting::Resize
                     | Waiting::TypedAddress
@@ -396,6 +405,7 @@ struct Counters {
     console: Counter,
     network: Counter,
     feedback: u64,
+    steps: u64,
 }
 
 struct Panels {
@@ -404,16 +414,18 @@ struct Panels {
     preview: Preview,
     debug: DebugPanel,
     feedback: FeedbackPanel,
+    steps: StepsPanel,
 }
 
 impl Panels {
-    fn each(&mut self) -> [&mut dyn Panel; 5] {
+    fn each(&mut self) -> [&mut dyn Panel; 6] {
         [
             &mut self.tabs,
             &mut self.toolbar,
             &mut self.preview,
             &mut self.debug,
             &mut self.feedback,
+            &mut self.steps,
         ]
     }
 }
@@ -462,6 +474,7 @@ impl WebPreview {
             console: Vec::new(),
             network: Vec::new(),
             element: None,
+            steps: Default::default(),
             feedback: Feedback::default(),
             prompt: None,
             selected: None,
@@ -484,6 +497,8 @@ impl WebPreview {
         }
         if demo == Demo::Review || screen.state.mode == Mode::Annotate {
             screen.show_tab(FEEDBACK_TAB);
+        } else if demo == Demo::Steps {
+            screen.show_tab(STEPS_TAB);
         }
         screen
     }
@@ -557,7 +572,10 @@ impl WebPreview {
         let page_pane = tree.insert(Some(split), column());
         let preview = Preview::build(&mut tree, page_pane, &state);
         let side_pane = tree.insert(Some(split), column());
-        let tabs = tree.insert(Some(side_pane), TabView::new(["デバッグ", FEEDBACK]));
+        let tabs = tree.insert(
+            Some(side_pane),
+            TabView::new(["デバッグ", FEEDBACK, "操作"]),
+        );
         let mut full_height = StylePatch::default();
         full_height.height = Some(Length::Percent(1.0));
         tree.set_inline_style(tabs, full_height);
@@ -565,6 +583,8 @@ impl WebPreview {
         let debug = DebugPanel::build(&mut tree, debug_page, &state);
         let feedback_page = tree.insert(Some(tabs), column());
         let feedback = FeedbackPanel::build(&mut tree, feedback_page, &state);
+        let steps_page = tree.insert(Some(tabs), column());
+        let steps = StepsPanel::build(&mut tree, steps_page, &state);
 
         let (status, _) = status_bar(&mut tree, root, PRESENCE_WIDTHS);
         Self {
@@ -582,6 +602,7 @@ impl WebPreview {
                 preview,
                 debug,
                 feedback,
+                steps,
             },
             state,
             link,
@@ -741,6 +762,7 @@ impl WebPreview {
         };
         let (console, network, feedback) =
             (view.console_seq, view.network_seq, view.feedback_revision);
+        let steps = view.steps.map_or(0, |glance| glance.revision);
         if self.counters.console.starts_asking(console) {
             let after = self.state.console.last().map(|entry| entry.seq);
             let filter = ConsoleFilter {
@@ -761,6 +783,10 @@ impl WebPreview {
             self.counters.feedback = feedback;
             self.ask(Request::FeedbackList, Waiting::Feedback);
         }
+        if steps > self.counters.steps && !self.pending.has(Waiting::Steps) {
+            self.counters.steps = steps;
+            self.ask(Request::Steps, Waiting::Steps);
+        }
     }
 
     fn on_link(&mut self, event: LinkEvent) {
@@ -780,6 +806,7 @@ impl WebPreview {
                 self.state.console.clear();
                 self.state.network.clear();
                 self.state.element = None;
+                self.state.steps = Steps::default();
                 let feedback = std::mem::take(&mut self.state.feedback);
                 let is_edited = self.panels.feedback.has_an_edited_prompt(&self.tree);
                 if let Some(Ok(draft)) = self.state.prompt.take().filter(|_| is_edited) {
@@ -849,9 +876,11 @@ impl WebPreview {
         self.pending.forget_the_tab_that_was_left(self.state.mode);
         self.counters.console = Counter::default();
         self.counters.network = Counter::default();
+        self.counters.steps = 0;
         self.state.console.clear();
         self.state.network.clear();
         self.state.element = None;
+        self.state.steps = Steps::default();
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.inspected = Asked::Never;
@@ -945,6 +974,7 @@ impl WebPreview {
                 self.unfreeze((frozen.tab, frozen.target), false)
             }
             (Waiting::FreezeGivenUp, _) => {}
+            (Waiting::Steps, Ok(Reply::Steps(steps))) => self.state.steps = *steps,
             (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
@@ -1130,6 +1160,10 @@ impl WebPreview {
                         was_outdated_once: false,
                     },
                     Request::Inspect { .. } => Waiting::Element { is_of_a_selector },
+                    Request::Steps
+                    | Request::StepsReplay { .. }
+                    | Request::StepsStop
+                    | Request::StepsClear => Waiting::Steps,
                     Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: newest_before,
@@ -1498,6 +1532,11 @@ fn what_the_page_does(state: &UiState) -> String {
     let Some(view) = &state.view else {
         return String::new();
     };
+    if view.phase == Phase::Ready
+        && let Some(Replayed { done, of }) = view.steps.and_then(|steps| steps.replaying)
+    {
+        return format!("手順をたどっています（{done}/{of}）。ページを操作すると止まります");
+    }
     match (&view.phase, &view.load) {
         (Phase::NoBrowser { searched }, _) => {
             format!(
@@ -1518,19 +1557,30 @@ fn what_the_page_does(state: &UiState) -> String {
         }
         (Phase::Ready, _) if state.mode == Mode::Annotate => "ページの停止を待っています".into(),
         (Phase::Ready, Load::Blank) => "アドレスを入力してください".into(),
-        (Phase::Ready, Load::Loaded) => view.title.clone(),
+        (Phase::Ready, Load::Loaded) => match state.steps.steps.last() {
+            Some(step) if step.by == Speaker::Agent && !step.deed.begins_a_run() => {
+                let what = [step.deed.told(), step.target()];
+                format!("エージェントの操作: {}", what.join(" ").trim_end())
+            }
+            _ => view.title.clone(),
+        },
     }
 }
 
 mod canned {
     use std::sync::Arc;
 
+    use web_preview::error::{Error, ErrorCode};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, Feedback, FrameMeta,
         FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
         SessionView, TabView, Viewport,
     };
     use web_preview::review::{After, Progress, Review, Said, Speaker};
+    use web_preview::steps::{
+        Deed, Obstacle, Replay, ReplayState, Replayed, Span, Step, StepElement, StepOutcome, Steps,
+    };
+    use web_preview::wire::Button;
 
     use super::Demo;
     use super::panel::{Asked, Mode, Side, UiState};
@@ -1555,7 +1605,7 @@ mod canned {
     pub(super) fn state(demo: Demo) -> UiState {
         let shows_a_page = matches!(
             demo,
-            Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review
+            Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps
         );
         let annotates = demo == Demo::Feedback;
         let is_annotated = annotates || demo == Demo::Review;
@@ -1575,6 +1625,10 @@ mod canned {
                 _ => Vec::new(),
             },
             element: (demo == Demo::Debug).then(button),
+            steps: match demo {
+                Demo::Steps => steps(),
+                _ => Steps::default(),
+            },
             feedback: match demo {
                 Demo::Feedback => feedback(),
                 Demo::Review => reviewed(),
@@ -1614,6 +1668,7 @@ mod canned {
             now: None,
             load_since: None,
             agent_waits: Some(demo == Demo::Review),
+            steps: None,
             revision: 1,
             identity: IDENTITY.into(),
             phase,
@@ -1668,7 +1723,7 @@ mod canned {
                     "http://localhost:3001/",
                 ),
             ],
-            Demo::Debug | Demo::Feedback | Demo::Review => vec![tab(1, TITLE, URL)],
+            Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps => vec![tab(1, TITLE, URL)],
             Demo::Missing | Demo::Crashed | Demo::Failed => Vec::new(),
         }
     }
@@ -1781,6 +1836,72 @@ mod canned {
         }
     }
 
+    fn steps() -> Steps {
+        let click = || Deed::Click {
+            button: Button::Left,
+            count: 1,
+        };
+        let step = |seq, by, deed, element: Option<(&str, &str, &str)>| Step {
+            seq,
+            by,
+            deed,
+            element: element.map(|(role, name, selector)| StepElement {
+                role: role.into(),
+                name: name.into(),
+                tag: "input".into(),
+                selector: selector.into(),
+            }),
+            url: URL.into(),
+            viewport: Viewport::DESKTOP,
+            outcome: StepOutcome::default(),
+            obstacle: None,
+        };
+        let (person, agent) = (Speaker::Person, Speaker::Agent);
+        let size = Deed::Choose { option: "L".into() };
+        let long = "この商品を選んだ色と大きさでカートに入れて、お支払いへ進む";
+        let mut steps = vec![
+            step(1, agent, Deed::Open, None),
+            step(2, person, size, Some(("combobox", "サイズ", "#size"))),
+            step(3, person, click(), Some(("button", long, "#buy"))),
+            step(4, person, click(), Some(("link", "ログイン", "#login"))),
+            step(
+                5,
+                person,
+                Deed::Enter,
+                Some(("textbox", "パスワード", "#pass")),
+            ),
+            step(6, person, click(), Some(("button", "送信", "#send"))),
+        ];
+        steps[2].outcome = StepOutcome {
+            errors: 1,
+            failed_requests: 1,
+            led_to: None,
+        };
+        steps[4].obstacle = Some(Obstacle::Secret);
+        let span = Span { from: 1, to: 6 };
+        let done = steps[..4].iter().map(|step| Replayed {
+            seq: step.seq,
+            before: step.outcome.clone(),
+            now: StepOutcome::default(),
+        });
+        let replay = Replay {
+            number: 1,
+            by: agent,
+            span,
+            state: ReplayState::Stopped {
+                at: 5,
+                go_on_from: Some(6),
+                reason: Error::new(ErrorCode::ConditionUnmet, Obstacle::Secret.told()),
+            },
+            steps: done.collect(),
+        };
+        Steps {
+            run: Some(span),
+            replay: Some(replay),
+            steps,
+        }
+    }
+
     fn frozen() -> FrozenFrame {
         FrozenFrame {
             id: FROZEN,
@@ -1791,6 +1912,7 @@ mod canned {
             css_height: f64::from(Viewport::DESKTOP.height),
             path: "/Users/demo/shots/1.png".into(),
             scroll: None,
+            trail: None,
         }
     }
 
@@ -1874,7 +1996,7 @@ mod canned {
 
     pub(super) fn frame(demo: Demo) -> Option<(FrameMeta, Vec<u8>)> {
         let frozen = match demo {
-            Demo::Preview | Demo::Debug | Demo::Review => None,
+            Demo::Preview | Demo::Debug | Demo::Review | Demo::Steps => None,
             Demo::Feedback => Some(FROZEN),
             Demo::Missing | Demo::Crashed | Demo::Failed => return None,
         };
@@ -2079,6 +2201,7 @@ mod tests {
             now: None,
             load_since: None,
             agent_waits: Some(false),
+            steps: None,
             revision,
             identity: "/repo".into(),
             phase: Phase::Ready,
@@ -2406,6 +2529,40 @@ mod tests {
         assert_eq!(window.screen.notice, "");
     }
 
+    fn stepped(revision: u64, steps: u64, replaying: Option<Replayed>) -> LinkEvent {
+        let glance = web_preview::steps::StepsGlance {
+            revision: steps,
+            replaying,
+        };
+        view(revision, |view| view.steps = Some(glance))
+    }
+
+    #[test]
+    fn the_steps_are_asked_for_when_they_changed_and_the_last_of_the_agent_is_told() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        assert!(!window.requests().contains(&Request::Steps));
+        window.receive([stepped(2, 1, None)]);
+        window.receive([stepped(3, 2, None)]);
+        let asked = |window: &Window| {
+            let requests = window.requests();
+            requests.iter().filter(|r| **r == Request::Steps).count()
+        };
+        assert_eq!(asked(&window), 1);
+        let mut steps = canned::state(Demo::Steps).steps;
+        steps.steps.truncate(3);
+        steps.steps[2].by = Speaker::Agent;
+        let listed = Reply::Steps(Box::new(steps.clone()));
+        window.answer(&Request::Steps, Ok(listed));
+        assert_eq!(asked(&window), 2);
+        assert_eq!(window.state().steps, steps);
+        assert!(what_the_page_does(window.state()).starts_with("エージェントの操作: クリック"));
+        window.receive([stepped(4, 3, Some(Replayed { done: 1, of: 3 }))]);
+        assert!(what_the_page_does(window.state()).contains("（1/3）"));
+        window.receive([in_tab(5, 9, &[4, 9])]);
+        assert_eq!(window.state().steps, Steps::default());
+    }
+
     #[test]
     fn the_only_tab_has_no_way_to_be_closed() {
         let mut window = Window::open();
@@ -2459,6 +2616,7 @@ mod tests {
             css_height: 800.0,
             path: "/shots/7.png".into(),
             scroll: None,
+            trail: None,
         }
     }
 
@@ -6306,7 +6464,7 @@ mod tests {
         for demo in Demo::ALL {
             let shows_a_page = matches!(
                 demo,
-                Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review
+                Demo::Preview | Demo::Debug | Demo::Feedback | Demo::Review | Demo::Steps
             );
             let frame = canned::frame(demo);
             assert_eq!(frame.is_some(), shows_a_page, "{demo:?}");

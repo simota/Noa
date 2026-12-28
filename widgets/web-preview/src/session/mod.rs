@@ -12,6 +12,8 @@ mod film;
 pub mod host;
 pub mod inspect;
 mod page;
+mod replay;
+mod steps;
 pub mod tabs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

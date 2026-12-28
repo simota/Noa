@@ -12,6 +12,7 @@ use crate::model::{
     Recording, SessionView, Sight, Sought, Target, Viewport,
 };
 use crate::review::Seen;
+use crate::steps::Steps;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +207,13 @@ pub enum Request {
         full_page: bool,
     },
     PageWidth,
+    Steps,
+    StepsReplay {
+        from: Option<u64>,
+        to: Option<u64>,
+    },
+    StepsStop,
+    StepsClear,
     Notes,
     NoteAdd {
         text: String,
@@ -349,6 +357,7 @@ pub enum Reply {
     Value(serde_json::Value),
     Copied(String),
     Shot(Shot),
+    Steps(Box<Steps>),
     Notes(Vec<Note>),
     Recording(Recording),
     Feedback(Feedback),

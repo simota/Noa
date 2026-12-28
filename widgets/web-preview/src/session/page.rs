@@ -46,6 +46,7 @@ const OVERTAKEN: &str =
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
+const CAPTURE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const SELECT_MENUS: &str = include_str!("select.js");
@@ -736,9 +737,24 @@ pub(super) struct Page {
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
+    missed_captures: Vec<MissedCapture>,
     hands: Hands,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
+}
+
+/// A screenshot that was asked of the browser between two documents. Its job
+/// still counts it as unanswered, so that it lasts until it is taken or late.
+struct MissedCapture {
+    job: u64,
+    full_page: bool,
+    again: Instant,
+}
+
+/// What the browser answers while one document has left the tab and the next
+/// has not taken its place. It can come before the news of the next document.
+fn is_between_two_documents(error: &Error) -> bool {
+    error.message.ends_with("Not attached to an active page")
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -913,6 +929,7 @@ impl Page {
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
+                missed_captures: Vec::new(),
                 hands: Hands::default(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
@@ -2579,6 +2596,22 @@ impl Page {
         }
     }
 
+    fn capture_what_was_missed(&mut self, now: Instant) {
+        let missed = std::mem::take(&mut self.missed_captures).into_iter();
+        let (due, later): (Vec<_>, Vec<_>) =
+            missed.partition(|missed| now >= missed.again || !self.is_wanted(missed.job));
+        self.missed_captures = later;
+        for MissedCapture { job, full_page, .. } in due {
+            if let Some(job) = self.jobs.get_mut(&job) {
+                job.unanswered -= 1;
+            }
+            if self.is_wanted(job) {
+                self.photograph(job, full_page);
+            }
+            self.settle(job);
+        }
+    }
+
     fn photograph_the_new_document(&mut self) {
         let photographs = |Sent { step, .. }: &Sent| {
             let full_page = match step.then {
@@ -3082,6 +3115,7 @@ impl Page {
             };
             self.fail_freeze(state, error);
         }
+        self.capture_what_was_missed(now);
         self.stop_waiting_for_a_frame(state, now);
         let is_wanted = |job| self.is_wanted(job);
         let is_late = self.dropping.as_ref().is_some_and(|d| !is_wanted(d.job));
@@ -3199,6 +3233,18 @@ impl Page {
             }
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
+            (then @ (Then::CaptureAll | Then::Captured { .. }), Some(job))
+                if answer.as_ref().is_err_and(is_between_two_documents) && self.is_wanted(job) =>
+            {
+                if let Some(job) = self.jobs.get_mut(&job) {
+                    job.unanswered += 1;
+                }
+                self.missed_captures.push(MissedCapture {
+                    job,
+                    full_page: !matches!(then, Then::Captured { full_page: false }),
+                    again: Instant::now() + CAPTURE_AGAIN_AFTER,
+                });
+            }
             (then, Some(job)) => match answer {
                 Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
                 Ok(_) => {}
@@ -11050,6 +11096,45 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             assert!(matches!(wait_for(&taken).unwrap().reply, Reply::Shot(_)));
             assert_eq!(cdp.calls_of("Page.captureScreenshot").len(), 2);
         }
+    }
+
+    fn between_two_documents(method: &str) -> Error {
+        unavailable(format!("{method}: Not attached to an active page"))
+    }
+
+    #[test]
+    fn a_screenshot_between_two_documents_waits_for_the_next_one() {
+        let measures = "Page.getLayoutMetrics";
+        let captures = "Page.captureScreenshot";
+        for (full_page, method) in [(false, captures), (true, captures), (true, measures)] {
+            let stage = Stage::opened();
+            let cdp = &stage.browser.cdp;
+            for _ in 0..3 {
+                cdp.answer_once(method, Err(between_two_documents(method)));
+            }
+            let taken = stage.ask(Request::Screenshot { full_page });
+            assert!(matches!(taken, Ok(Reply::Shot(_))), "{method}: {taken:?}");
+            assert_eq!(cdp.calls_of(method).len(), 4, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_a_page_that_never_comes_is_late_and_is_not_taken_any_more() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let method = "Page.captureScreenshot";
+        let cdp = &stage.browser.cdp;
+        cdp.answer(method, Err(between_two_documents(method)));
+        let taken = stage.ask(Request::Screenshot { full_page: false });
+        assert_eq!(code(taken), ErrorCode::Timeout);
+        let calls = stage.calls_during(|| std::thread::sleep(CAPTURE_AGAIN_AFTER * 3));
+        assert_eq!(calls, []);
     }
 
     #[test]

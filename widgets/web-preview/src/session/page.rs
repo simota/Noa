@@ -323,8 +323,19 @@ struct Freezing {
 
 pub(super) enum Purpose {
     Description,
-    Annotation { frame: u64, comment: String },
-    Note { text: String, selector: String },
+    Annotation {
+        frame: u64,
+        comment: String,
+    },
+    Note {
+        text: String,
+        selector: String,
+    },
+    /// `trials` tells whether a proposal was on the page while the picture was taken.
+    Raise {
+        comment: String,
+        trials: u64,
+    },
 }
 
 pub(super) struct Finding {
@@ -1578,6 +1589,46 @@ impl Page {
         self.start_looking(state);
     }
 
+    /// Annotates what an agent points at, on a picture of the page as it runs.
+    pub(super) fn raise(
+        &mut self,
+        state: &mut State,
+        target: Target,
+        comment: String,
+        answer: Answers,
+    ) {
+        let may_look = is_loaded(state, RAISED_NOTHING).and_then(|()| self.reserve());
+        let [place] = match may_look {
+            Ok(places) => places,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = self.begin(place, Some(answer), true, WhenLate::NotStarted);
+        let trials = self.trials.begun();
+        self.looks.push_back(Look {
+            job,
+            target,
+            purpose: Purpose::Raise { comment, trials },
+        });
+        self.start_looking(state);
+    }
+
+    fn raise_what_was_found(
+        &self,
+        state: &mut State,
+        comment: String,
+        trials: u64,
+        Looked { element, taken, .. }: Looked,
+    ) -> Result<Reply> {
+        if state.trial.is_some() || self.trials.begun() != trials {
+            let reason = "人がこのページで案を試しています".to_owned();
+            return Err(elsewhere(reason, RAISED_NOTHING));
+        }
+        let taken = taken.ok_or_else(unreadable)?;
+        let picture = picture_in(&taken.picture)?;
+        let frame = frame_of(state, &picture, &taken.metrics)?;
+        state.raise(frame, &picture.png, element, comment)
+    }
+
     pub(super) fn open_lookups_for_marks(&self) -> Vec<u64> {
         let waiting = self.looks.iter().map(|look| (look.job, &look.purpose));
         let begun = self.looking.iter().map(|look| (look.job, &look.purpose));
@@ -1609,6 +1660,9 @@ impl Page {
                 };
                 let inquiry = match purpose {
                     Purpose::Note { .. } => inspect::inquire_with_the_scroll(target, sessions),
+                    Purpose::Raise { .. } => {
+                        inspect::point_out(target, self.main_frame.clone(), sessions)
+                    }
                     _ => inspect::inquire(target, scrolled, sessions),
                 };
                 self.go_on_looking(
@@ -1634,17 +1688,23 @@ impl Page {
         let job = looking.job;
         let looked = match looking.inquiry.go_on(answer) {
             Turn::Asks(command) => {
+                if matches!(looking.purpose, Purpose::Raise { .. }) {
+                    self.gets_more_time(job);
+                }
                 self.looking = Some(looking);
                 return self.inquire(command, Some(job), Then::Look);
             }
             Turn::Ends(looked) => looked,
         };
-        let done = looked.and_then(|Looked { element, place }| match looking.purpose {
-            Purpose::Description => Ok(Reply::Element(Box::new(element))),
+        let done = looked.and_then(|looked| match looking.purpose {
+            Purpose::Description => Ok(Reply::Element(Box::new(looked.element))),
             Purpose::Annotation { frame, comment } => {
-                state.annotate(frame, Mark::Element(Box::new(element)), comment)
+                state.annotate(frame, Mark::Element(Box::new(looked.element)), comment)
             }
-            Purpose::Note { text, selector } => state.add_note(text, Some(selector), place),
+            Purpose::Note { text, selector } => state.add_note(text, Some(selector), looked.place),
+            Purpose::Raise { comment, trials } => {
+                self.raise_what_was_found(state, comment, trials, looked)
+            }
         });
         self.finish(job, done.map(plain));
     }
@@ -2889,10 +2949,9 @@ impl Page {
     }
 
     fn show_picture(&mut self, state: &mut State, taken: &Taken) {
-        let css_scale = f64::from(Viewport::SCALE) * page_scale_in(&taken.metrics);
         let scrolled = Scrolled::in_metrics(&taken.metrics);
         let stored = picture_in(&taken.picture)
-            .and_then(|picture| store_frozen(state, picture, css_scale, (scrolled.x, scrolled.y)));
+            .and_then(|picture| store_frozen(state, picture, &taken.metrics));
         if let Err(error) = stored {
             return self.fail_freeze(state, error);
         }
@@ -4234,6 +4293,8 @@ fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
     })
 }
 
+const RAISED_NOTHING: &str = "注釈を付けていません。あとでもう一度実行してください";
+
 fn scroll_to(x: f64, y: f64) -> Value {
     let expression = format!(
         "(() => {{
@@ -4345,24 +4406,29 @@ fn report(
     Ok(plain(Reply::Annotation(Box::new(annotation))))
 }
 
-fn store_frozen(
-    state: &mut State,
-    picture: Picture,
-    css_scale: f64,
-    scroll: (f64, f64),
-) -> Result<()> {
-    let id = state.shots.next_id()?;
-    let path = state.store_shot(id, "frozen", &picture.png)?;
-    let frame = FrozenFrame {
-        id,
+/// The screen that a picture shows, before the picture has its file and the screen its steps.
+fn frame_of(state: &State, picture: &Picture, metrics: &Value) -> Result<FrozenFrame> {
+    let css_scale = f64::from(Viewport::SCALE) * page_scale_in(metrics);
+    let scrolled = Scrolled::in_metrics(metrics);
+    Ok(FrozenFrame {
+        id: state.shots.next_id()?,
         url: state.shown_address(),
         title: state.title.clone(),
         viewport: state.viewport,
         css_width: f64::from(picture.width) / css_scale,
         css_height: f64::from(picture.height) / css_scale,
-        path,
-        scroll: Some(scroll),
+        path: PathBuf::new(),
+        scroll: Some((scrolled.x, scrolled.y)),
+        trail: None,
+    })
+}
+
+fn store_frozen(state: &mut State, picture: Picture, metrics: &Value) -> Result<()> {
+    let frame = frame_of(state, &picture, metrics)?;
+    let frame = FrozenFrame {
+        path: state.store_shot(frame.id, "frozen", &picture.png)?,
         trail: state.trail(),
+        ..frame
     };
     state.freeze(frame, Arc::new(picture.png));
     Ok(())

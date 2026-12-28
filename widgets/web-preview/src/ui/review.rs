@@ -11,7 +11,7 @@ use web_preview::limits::MAX_COMMENT_CHARS;
 use web_preview::model::Annotation;
 use web_preview::proposal::{Comparison, Difference};
 use web_preview::redact;
-use web_preview::review::{Progress, Review, Said, Seen, Speaker};
+use web_preview::review::{Decision, Progress, Review, Said, Seen, Speaker};
 use web_preview::wire::Request;
 
 use super::feedback::{actions, gap, group, pressed, select_segment, set_label};
@@ -45,8 +45,12 @@ fn name_of(place: Option<Side>) -> &'static str {
     }
 }
 
-pub(super) fn look_of(progress: Progress) -> Look {
-    let (tone, label) = match progress {
+pub(super) fn look_of(review: &Review) -> Look {
+    let (tone, label) = match review.progress {
+        _ if review.awaits_a_decision() => (Tone::Warning, "指摘"),
+        Progress::Accepted if review.decision == Some(Decision::Keep) => {
+            (Tone::Neutral, "対応なし")
+        }
         Progress::Written => (Tone::Neutral, "未送信"),
         Progress::Handed => (Tone::Neutral, "依頼済み"),
         Progress::Working => (Tone::Neutral, "対応中"),
@@ -60,20 +64,24 @@ pub(super) fn look_of(progress: Progress) -> Look {
 pub(super) fn counted(state: &UiState) -> String {
     let annotations = &state.feedback.annotations;
     let states = [
-        Progress::Reported,
-        Progress::Asked,
-        Progress::Working,
-        Progress::Handed,
-        Progress::Written,
-        Progress::Accepted,
+        "確認待ち",
+        "指摘",
+        "質問",
+        "対応中",
+        "依頼済み",
+        "未送信",
+        "完了",
+        "対応なし",
     ];
     let has_begun = annotations
         .iter()
         .any(|a| a.review.progress != Progress::Written);
     let counts = states.into_iter().filter_map(|state| {
-        let of_it = annotations.iter().filter(|a| a.review.progress == state);
+        let of_it = annotations
+            .iter()
+            .filter(|a| look_of(&a.review).label == state);
         let count = Some(of_it.count()).filter(|count| *count > 0)?;
-        Some(format!("{} {count}", look_of(state).label))
+        Some(format!("{state} {count}"))
     });
     match has_begun {
         true => format!("（{}）", counts.collect::<Vec<_>>().join("、")),
@@ -185,6 +193,8 @@ pub(super) struct Conversation {
     evidence: WidgetId,
     words: WidgetId,
     length: WidgetId,
+    fix: WidgetId,
+    keep: WidgetId,
     accept: WidgetId,
     send: WidgetId,
     drafts: HashMap<u64, String>,
@@ -247,6 +257,11 @@ impl Conversation {
     }
 
     #[cfg(test)]
+    pub fn decisions(&self) -> [WidgetId; 2] {
+        [self.fix, self.keep]
+    }
+
+    #[cfg(test)]
     pub fn ways(&self) -> &Ways {
         &self.ways
     }
@@ -267,6 +282,8 @@ impl Conversation {
         let words = tree.insert(Some(section), TextArea::new("").min_lines(2));
         tree.set_accessible_label(words, "エージェントへの返事");
         let row = tree.insert(Some(section), actions());
+        let fix = tree.insert(Some(row), button("直してもらう", Emphasis::Primary));
+        let keep = tree.insert(Some(row), button("このままでよい", Emphasis::Normal));
         let accept = tree.insert(Some(row), button("これでよい", Emphasis::Primary));
         let send = tree.insert(Some(row), button("差し戻す", Emphasis::Normal));
         let length = tree.insert(Some(section), Text::Note.label("").wrap(true));
@@ -280,6 +297,8 @@ impl Conversation {
             evidence,
             words,
             length,
+            fix,
+            keep,
             accept,
             send,
             drafts: HashMap::new(),
@@ -295,9 +314,10 @@ impl Conversation {
             annotations.find(|a| a.id == *id).is_some_and(|a| {
                 let was_said = |said: &Said| {
                     let with_a_choice = format!("\n{}", draft.trim());
+                    let has_chosen = a.review.choice.is_some() || a.review.decision.is_some();
                     said.by == Speaker::Person
                         && (said.text == draft.trim()
-                            || a.review.choice.is_some() && said.text.ends_with(&with_a_choice))
+                            || has_chosen && said.text.ends_with(&with_a_choice))
                 };
                 !draft.is_empty() && !a.review.talk.last().is_some_and(was_said)
             })
@@ -318,7 +338,7 @@ impl Conversation {
         let review = &annotation.review;
         let shown = (annotation.id, review.clone());
         if self.shown.as_ref() != Some(&shown) {
-            self.show_the_talk(tree, text, review);
+            self.show_the_talk(tree, text, annotation);
             self.shown = Some(shown);
         }
 
@@ -346,7 +366,9 @@ impl Conversation {
         tree.set_hidden(self.evidence, evidence.is_empty());
         set_label(tree, self.evidence, evidence);
 
+        let decides = review.awaits_a_decision();
         let (label, placeholder) = match review.progress {
+            Progress::Asked if decides => ("言葉で答える", "エージェントへの言葉"),
             Progress::Asked => ("回答する", "質問への回答"),
             Progress::Reported => ("差し戻す", "まだ違うところ"),
             Progress::Accepted => ("差し戻す", "やはり直してほしいところ"),
@@ -366,8 +388,15 @@ impl Conversation {
         tree.update::<TextArea, _>(self.words, |area, cx| area.set_text(cx, draft));
         tree.set_enabled(self.send, (1..=MAX_COMMENT_CHARS).contains(&length));
         tree.set_hidden(self.accept, review.progress != Progress::Reported);
+        for button in [self.fix, self.keep] {
+            tree.set_hidden(button, !decides);
+            tree.set_enabled(button, length <= MAX_COMMENT_CHARS);
+        }
         let note = if length > MAX_COMMENT_CHARS {
             format!("上限を {} 文字超えています", length - MAX_COMMENT_CHARS)
+        } else if length == 0 && decides {
+            "エージェントが付けた注釈です。選ぶまで、エージェントは直しません。言葉を添えることも、言葉だけで答えることもできます"
+                .into()
         } else if length == 0 && !review.offered().is_empty() {
             "案に添える言葉も書けます。どの案でもないときは、言葉だけで「回答する」を押せます"
                 .into()
@@ -380,39 +409,47 @@ impl Conversation {
         set_label(tree, self.length, note);
     }
 
-    fn show_the_talk(&self, tree: &mut UiTree, text: &mut TextStore, review: &Review) {
+    fn show_the_talk(&self, tree: &mut UiTree, text: &mut TextStore, annotation: &Annotation) {
+        let review = &annotation.review;
         for parent in [self.mark, self.talk] {
             for child in tree.children(parent).to_vec() {
                 tree.remove(child, text);
             }
         }
-        state_mark(tree, self.mark, look_of(review.progress));
+        state_mark(tree, self.mark, look_of(review));
+        if review.is_raised_by_the_agent() {
+            self.show_words(tree, Speaker::Agent, &annotation.comment);
+        }
         if review.earlier > 0 {
             let left_out = format!("前の {} 件は省略しました", review.earlier);
             tree.insert(Some(self.talk), Text::Note.label(left_out));
         }
         for said in &review.talk {
-            let entry = tree.insert(
-                Some(self.talk),
-                Container::new(Style {
-                    flex_direction: FlexDirection::Column,
-                    gap: gap(2.0),
-                    flex_shrink: 0.0,
-                    size: Size {
-                        width: percent(1.0),
-                        height: auto(),
-                    },
-                    ..Style::default()
-                }),
-            );
-            let by = match said.by {
-                Speaker::Person => "あなた",
-                Speaker::Agent => "エージェント",
-            };
-            tree.insert(Some(entry), Text::Note.label(by));
-            let words = Text::Body.label(said.text.as_str());
-            tree.insert(Some(entry), words.wrap(true).selectable(true));
+            self.show_words(tree, said.by, &said.text);
         }
+    }
+
+    fn show_words(&self, tree: &mut UiTree, by: Speaker, words: &str) {
+        let entry = tree.insert(
+            Some(self.talk),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                gap: gap(2.0),
+                flex_shrink: 0.0,
+                size: Size {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                ..Style::default()
+            }),
+        );
+        let by = match by {
+            Speaker::Person => "あなた",
+            Speaker::Agent => "エージェント",
+        };
+        tree.insert(Some(entry), Text::Note.label(by));
+        let words = Text::Body.label(words);
+        tree.insert(Some(entry), words.wrap(true).selectable(true));
     }
 
     pub fn handle(&mut self, message: &Message, state: &UiState) -> Vec<Action> {
@@ -433,6 +470,17 @@ impl Conversation {
             && let Some(text) = self.drafts.get(&id).cloned()
         {
             return vec![Action::Request(Request::FeedbackReply { id, text })];
+        } else if let Some((_, decision)) = [(self.fix, Decision::Fix), (self.keep, Decision::Keep)]
+            .into_iter()
+            .find(|(button, _)| pressed(message, *button))
+        {
+            let words = self.drafts.get(&id).cloned().unwrap_or_default();
+            let decide = Request::FeedbackDecide {
+                seen: annotation.seen(),
+                decision,
+                words,
+            };
+            return vec![Action::Request(decide), Action::Show(None)];
         } else if pressed(message, self.accept) {
             let seen = annotation.seen();
             return vec![Action::Request(Request::FeedbackAccept { seen })];

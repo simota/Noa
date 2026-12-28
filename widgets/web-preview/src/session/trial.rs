@@ -85,6 +85,14 @@ pub(super) struct Trials {
     sheet: Option<String>,
     waiting: VecDeque<(u64, Task)>,
     trying: Option<Trying>,
+    begun: u64,
+}
+
+impl Trials {
+    /// How many tasks have been on the page so far.
+    pub(super) fn begun(&self) -> u64 {
+        self.begun
+    }
 }
 
 fn refused(reason: &str) -> Error {
@@ -229,6 +237,7 @@ impl Page {
         if let Err(error) = is_there {
             return self.finish(job, Err(error));
         }
+        self.trials.begun += 1;
         let (frame, sheet) = (self.main_frame.clone(), self.trials.sheet.clone());
         let course = match &task {
             Task::Offer(offer) => {

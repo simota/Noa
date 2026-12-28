@@ -32,7 +32,7 @@ use crate::session::tabs::Tabs;
 use crate::session::{Config, Origin, Session};
 use crate::steps_cli::{self, Listing};
 use crate::watch::{End, Until, Waited, Wanted, add_what_happened, dropped_before};
-use crate::wire::{Button, HistoryStep, KeyPress, Offered, Reply, Request, Shot, UploadTo};
+use crate::wire::{Button, HistoryStep, KeyPress, Offered, Raised, Reply, Request, Shot, UploadTo};
 use crate::{frame, jpeg, keys, movie, paths, recordings};
 
 const HELP: &str = "web-preview-control — the page preview of a worktree, from the shell
@@ -64,6 +64,8 @@ Usage:
   web-preview-control steps replay [--from SEQ] [--to SEQ] [--timeout-secs N]
   web-preview-control steps stop
   web-preview-control feedback list [--prompt]
+  web-preview-control feedback add TEXT (--selector S | --at X,Y)
+  web-preview-control feedback withdraw ID
   web-preview-control feedback wait [--timeout-secs N]
   web-preview-control feedback start ID
   web-preview-control feedback ask ID TEXT [--options FILE.json|-]
@@ -164,7 +166,7 @@ over, on steps stop and after 110 seconds unless --timeout-secs says otherwise.
 \"stopped_at\" is the step it stopped at, and \"go_on_from\" the one for --from
 to go on with, once that is done by hand. Meanwhile other commands that act on the tab are refused.
 
-feedback list prints what a person annotated in the window; --prompt adds the
+feedback list prints what a person or an agent annotated; --prompt adds the
 prompt made from what is left for you to do. Each annotation has a \"state\":
 \"written\" (the person has not handed it over, or has rewritten it), \"handed\",
 \"working\", \"asked\", \"reported\" or \"accepted\", and a \"talk\". start takes an
@@ -180,7 +182,19 @@ over (\"why\": \"handed\"), has accepted everything (\"accepted\") or has taken
 everything away (\"cleared\"); it answers at once when that is so already. It
 gives up after 110 seconds unless --timeout-secs says otherwise, with the error
 \"timeout\" and nothing lost: run it again to go on waiting. The window shows
-the person that you wait. Of these, only done and ask --options take --tab.
+the person that you wait. Of these, only add, done and ask --options take --tab.
+
+feedback add puts an annotation of your own on the element, for the person to
+decide on: a defect you came across, or something only they can judge. It scrolls
+to the element, takes a picture for the person and scrolls back. \"window\" is
+false when no window is open to show it. \"raised_by\" tells whose an annotation
+is, \"person\" or \"agent\". Yours is \"asked\" until the person decides; it is no
+work until then, and start is refused. \"decision\" is \"fix\" (now \"handed\": go
+on as with theirs), \"keep\" (\"accepted\": change nothing) or null when they
+answered in words alone. ask --options may put ways to do it beside it, and done
+reports at once what you changed yourself. withdraw takes yours back until the
+person has answered. The same TEXT on the same element is put there once
+(\"was_there\"). Agents have up to 10 annotations at a time.
 
 ask --options puts up to 4 ways to do it beside the question. The person tries
 each on the live page, adjusts it, and chooses. The file is a JSON array of
@@ -339,6 +353,11 @@ enum Command {
     FeedbackList {
         prompt: bool,
     },
+    FeedbackAdd {
+        target: Target,
+        text: Text,
+    },
+    FeedbackWithdraw(u64),
     FeedbackWait(Duration),
     FeedbackStart(u64),
     FeedbackAsk {
@@ -505,7 +524,7 @@ const COMMANDS: &[Accepted] = &[
     ),
     accepts(
         "feedback",
-        &["--timeout-secs", OPTIONS],
+        &["--timeout-secs", OPTIONS, "--selector", "--at"],
         &["--prompt", "--no-picture"],
     ),
     accepts(
@@ -792,11 +811,12 @@ impl Given {
     }
 
     fn feedback_command(&mut self) -> Parsed<Command> {
-        let verb = self.plain_operand("list、wait、start、ask、done のどれか")?;
+        let verb = self.plain_operand("list、add、withdraw、wait、start、ask、done のどれか")?;
         let belongs_to = |option: &str| match option {
             "--prompt" => "list",
             "--timeout-secs" => "wait",
             OPTIONS => "ask",
+            "--selector" | "--at" => "add",
             _ => "done",
         };
         let given = self.flags.iter().chain(self.values.keys());
@@ -811,6 +831,11 @@ impl Given {
             "list" => Command::FeedbackList {
                 prompt: self.flag("--prompt"),
             },
+            "add" => Command::FeedbackAdd {
+                text: self.operand("TEXT")?,
+                target: self.required_target()?,
+            },
+            "withdraw" => Command::FeedbackWithdraw(self.annotation_operand()?),
             "wait" => Command::FeedbackWait(self.time_limit_or(DEFAULT_FEEDBACK_LIMIT)?),
             "start" => Command::FeedbackStart(self.annotation_operand()?),
             "ask" => Command::FeedbackAsk {
@@ -1047,10 +1072,13 @@ fn parse(arguments: Vec<String>) -> Parsed<Option<Invocation>> {
         Command::FeedbackList { .. }
             | Command::FeedbackWait(_)
             | Command::FeedbackStart(_)
+            | Command::FeedbackWithdraw(_)
             | Command::FeedbackAsk { options: None, .. }
     );
     if tab.is_some() && is_about_every_tab {
-        return Err("--tab は feedback done か ask --options で指定してください".into());
+        return Err(
+            "--tab は feedback add、feedback done か ask --options で指定してください".into(),
+        );
     }
     let reads_twice = matches!(
         command,
@@ -1326,6 +1354,8 @@ fn feedback_output(feedback: &Feedback) -> Output {
             after,
             proposals,
             choice,
+            raised_by,
+            decision,
             ..
         } = &annotation.review;
         let (kind, region) = match &annotation.mark {
@@ -1336,6 +1366,8 @@ fn feedback_output(feedback: &Feedback) -> Output {
             "id": annotation.id,
             "frame": annotation.frame,
             "comment": annotation.comment,
+            "raised_by": raised_by,
+            "decision": decision,
             "mark": kind,
             "region": region,
             "state": progress,
@@ -2325,6 +2357,42 @@ fn step(place: &Place, request: &Request) -> Result<Output> {
     Ok(annotation_output(*annotation))
 }
 
+fn raise(place: &Place, target: Target, comment: String) -> Result<Output> {
+    let request = Request::FeedbackRaise { target, comment };
+    let Reply::Raised(raised) = ask(place, &request).map_err(unless_too_old)? else {
+        return Err(unexpected());
+    };
+    let Raised {
+        annotation,
+        frame,
+        is_shown,
+        was_there,
+    } = *raised;
+    let Output { mut result, page } = feedback_output(&Feedback {
+        annotations: vec![annotation],
+        frames: vec![frame],
+        ..Feedback::default()
+    });
+    Ok(Output {
+        result: json!({
+            "annotation": result["annotations"][0].take(),
+            "picture": result["frames"][0].take(),
+            "window": is_shown,
+            "was_there": was_there,
+        }),
+        page,
+    })
+}
+
+fn withdraw(place: &Place, id: u64) -> Result<Output> {
+    let request = Request::FeedbackWithdraw { id };
+    ask(place, &request).map_err(unless_too_old)?;
+    Ok(Output {
+        result: json!({ "withdrawn": id }),
+        page: Value::Null,
+    })
+}
+
 fn annotation_output(annotation: Annotation) -> Output {
     let of_this_one = Feedback {
         annotations: vec![annotation],
@@ -2607,6 +2675,8 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
         }
         Command::FeedbackList { prompt: true } => feedback_with_prompt(place),
         Command::FeedbackList { prompt: false } => Ok(feedback_output(&feedback(place)?)),
+        Command::FeedbackAdd { target, text } => raise(place, target, text_of(text)?),
+        Command::FeedbackWithdraw(id) => withdraw(place, id),
         Command::FeedbackWait(limit) => wait_for_feedback(place, limit),
         Command::FeedbackStart(id) => step(place, &Request::FeedbackStart { id }),
         Command::FeedbackAsk { id, text, options } => {
@@ -2891,6 +2961,24 @@ mod tests {
             (&["feedback", "wait", "--timeout-secs", "5"], seconds(5)),
             (&["feedback", "start", "7"], Command::FeedbackStart(id)),
             (
+                &["feedback", "add", "薄い", "--selector", "#a"],
+                Command::FeedbackAdd {
+                    target: Target::Selector("#a".into()),
+                    text: given("薄い"),
+                },
+            ),
+            (
+                &["feedback", "add", "-", "--at", "3,4"],
+                Command::FeedbackAdd {
+                    target: Target::Point { x: 3.0, y: 4.0 },
+                    text: Text::Stdin,
+                },
+            ),
+            (
+                &["feedback", "withdraw", "7"],
+                Command::FeedbackWithdraw(id),
+            ),
+            (
                 &["feedback", "ask", "7", "-"],
                 Command::FeedbackAsk {
                     id,
@@ -2916,6 +3004,8 @@ mod tests {
         }
         let invocation = parsed(&["feedback", "done", "7", "直しました", "--tab", "3"]);
         assert_eq!(invocation.unwrap().unwrap().tab, Some(3));
+        let line = ["feedback", "add", "薄い", "--selector=#a", "--tab=3"];
+        assert_eq!(parsed(&line).unwrap().unwrap().tab, Some(3));
         let line = ["feedback", "ask", "7", "何色", "--options", "a", "--tab=3"];
         assert_eq!(parsed(&line).unwrap().unwrap().tab, Some(3));
         for (line, told) in [
@@ -2946,6 +3036,11 @@ mod tests {
                 &["feedback", "ask", "7", "何色", "--tab", "3"],
                 "ask --options",
             ),
+            (&["feedback", "add", "薄い"], "--selector"),
+            (&["feedback", "add", "--selector", "#a"], "TEXT"),
+            (&["feedback", "start", "7", "--at", "1,2"], "feedback add"),
+            (&["feedback", "withdraw", "7", "--tab", "3"], "feedback add"),
+            (&["feedback", "withdraw"], "ID"),
             (&["feedback", "start"], "ID"),
             (&["feedback", "start", "一つ目"], "整数"),
             (&["feedback", "done", "7"], "TEXT"),

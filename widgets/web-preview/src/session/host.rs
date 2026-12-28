@@ -26,20 +26,22 @@ use crate::feedback::annotate::{self, Overlay};
 use crate::feedback::prompt::{self, Control};
 use crate::frame::Rgba;
 use crate::limits::{
-    MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_FRAME_SIDE, MAX_NOTE_CHARS, MAX_NOTES, MAX_SHOTS,
-    MAX_STILLS, STOP_GRACE,
+    MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_FRAME_SIDE, MAX_NOTE_CHARS, MAX_NOTES, MAX_RAISED,
+    MAX_SHOTS, MAX_STILLS, STOP_GRACE,
 };
 use crate::model::{
-    Acted, Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level,
-    Load, Mark, Moment, Note, Observed, Phase, PromptDraft, Recording, SessionView, TabView,
-    Target, Viewport,
+    Acted, Annotation, CssRect, ElementInfo, Feedback, FileChooser, FrameMeta, FrozenFrame,
+    ImageFormat, Level, Load, Mark, Moment, Note, Observed, Phase, PromptDraft, Recording,
+    SessionView, TabView, Target, Viewport,
 };
 use crate::outbox::Outbox;
 use crate::proposal::{Choice, Proposal, Trial};
-use crate::review::{self, Progress, Review, Seen, Speaker, Step, no_annotation, no_proposal};
+use crate::review::{
+    self, Progress, Review, Seen, Speaker, Step, checked_words, no_annotation, no_proposal,
+};
 use crate::rules::Replay;
 use crate::steps::Deed;
-use crate::wire::{HistoryStep, MarkRequest, Reply, Request, replaced_by_another_open};
+use crate::wire::{HistoryStep, MarkRequest, Raised, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
 
 const QUEUE: usize = 64;
@@ -1038,6 +1040,98 @@ impl State {
         });
         Ok(Reply::Annotation(Box::new(annotation)))
     }
+
+    fn may_raise(&self) -> Result<()> {
+        let annotations = self.board.feedback().annotations;
+        let is_raised = |a: &&Annotation| a.review.is_raised_by_the_agent();
+        let raised = annotations.iter().filter(is_raised).count();
+        if raised < MAX_RAISED && annotations.len() < MAX_ANNOTATIONS {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::TooLarge,
+            format!(
+                "エージェントが付けられる注釈は {MAX_RAISED} 件まで、注釈は合わせて {MAX_ANNOTATIONS} 件までです。人の答えを待つか、いらない注釈を feedback withdraw で取り下げてください。完了した注釈は人が一覧から消せます"
+            ),
+        ))
+    }
+
+    /// The annotation of an agent that says the same of the same place and that nobody has answered:
+    /// an agent that does not know whether its command arrived repeats it.
+    fn raised_already(&self, frame: &FrozenFrame, mark: &Mark, comment: &str) -> Option<Raised> {
+        let feedback = self.board.feedback();
+        let selector_of = |mark: &Mark| match mark {
+            Mark::Element(element) => Some(element.selector.clone()),
+            Mark::Region(_) => None,
+        };
+        let is_the_same = |annotation: &&Annotation| {
+            let made_on = feedback.frames.iter().find(|f| f.id == annotation.frame);
+            annotation.review.awaits_a_decision()
+                && annotation.comment == comment
+                && selector_of(&annotation.mark) == selector_of(mark)
+                && made_on.is_some_and(|f| (&f.url, f.viewport) == (&frame.url, frame.viewport))
+        };
+        let annotation = feedback.annotations.iter().find(is_the_same)?.clone();
+        let frame = feedback.frame_of(annotation.id)?.clone();
+        Some(Raised {
+            annotation,
+            frame,
+            is_shown: self.board.has_a_window(),
+            was_there: true,
+        })
+    }
+
+    /// The screen that is already annotated, when the new picture shows nothing else.
+    fn annotated_screen_like(&self, frame: &FrozenFrame, png: &[u8]) -> Option<FrozenFrame> {
+        let frames = self.board.feedback().frames;
+        frames.into_iter().find(|known| {
+            (&known.url, known.viewport, known.scroll) == (&frame.url, frame.viewport, frame.scroll)
+                && std::fs::read(&known.path).is_ok_and(|known| known == png)
+        })
+    }
+
+    pub(super) fn raise(
+        &mut self,
+        frame: FrozenFrame,
+        png: &[u8],
+        element: ElementInfo,
+        comment: String,
+    ) -> Result<Reply> {
+        within(element.rect, &frame).map_err(|_| not_drawn())?;
+        let mark = Mark::Element(Box::new(element));
+        if let Some(raised) = self.raised_already(&frame, &mark, &comment) {
+            return Ok(Reply::Raised(Box::new(raised)));
+        }
+        self.may_raise()?;
+        let frame = match self.annotated_screen_like(&frame, png) {
+            Some(known) => known,
+            None => FrozenFrame {
+                path: self.store_shot(frame.id, "raised", png)?,
+                trail: self.trail(),
+                ..frame
+            },
+        };
+        let annotation = Annotation {
+            id: self.shots.next_id()?,
+            frame: frame.id,
+            mark,
+            comment,
+            review: Review::raised(),
+        };
+        let (added, shown) = (annotation.clone(), frame.clone());
+        self.board.change_feedback(move |feedback| {
+            if feedback.frames.iter().all(|known| known.id != shown.id) {
+                feedback.frames.push(shown);
+            }
+            feedback.annotations.push(added);
+        });
+        Ok(Reply::Raised(Box::new(Raised {
+            annotation,
+            frame,
+            is_shown: self.board.has_a_window(),
+            was_there: false,
+        })))
+    }
 }
 
 #[derive(Default)]
@@ -1154,6 +1248,13 @@ fn checked_comment(comment: String) -> Result<String> {
         ));
     }
     Ok(comment)
+}
+
+pub(super) fn not_drawn() -> Error {
+    Error::new(
+        ErrorCode::NotFound,
+        "この要素は画面に表示されていないため、注釈を付けていません",
+    )
 }
 
 fn within(region: CssRect, frame: &FrozenFrame) -> Result<CssRect> {
@@ -1908,6 +2009,10 @@ impl Worker {
                 mark,
                 comment,
             } => return self.add_annotation(frame, mark, comment, answer),
+            Request::FeedbackRaise { target, comment } => {
+                return self.raise_an_annotation(target, comment, answer);
+            }
+            Request::FeedbackWithdraw { id } => self.state.board.withdraw(id).map(|()| Reply::Done),
             Request::FeedbackEdit { id, comment } => checked_comment(comment)
                 .and_then(|comment| self.take_a_step(id, Step::Rewrite(comment))),
             Request::FeedbackDelete { id } => self.delete_annotation(id),
@@ -1946,6 +2051,18 @@ impl Worker {
             Request::FeedbackAccept { seen } => {
                 let changed = seen.changed;
                 self.take_a_step(seen.id, Step::Accept { changed })
+            }
+            Request::FeedbackDecide {
+                seen: Seen { id, changed },
+                decision,
+                words,
+            } => {
+                let step = Step::Decide {
+                    changed,
+                    decision,
+                    words,
+                };
+                self.take_a_step(id, step)
             }
             Request::FeedbackHand { seen } => {
                 let board = &self.state.board;
@@ -2101,6 +2218,16 @@ impl Worker {
         reply(answer, added.map(plain));
     }
 
+    fn raise_an_annotation(&mut self, target: Target, comment: String, answer: Answers) {
+        match (checked_words(&comment), &mut self.live) {
+            (Ok(comment), Some(live)) => {
+                live.page.raise(&mut self.state, target, comment, answer);
+            }
+            (Ok(_), None) => reply(answer, Err(not_ready(&self.state.phase))),
+            (Err(error), _) => reply(answer, Err(error)),
+        }
+    }
+
     fn add_note(&mut self, text: String, selector: Option<String>, answer: Answers) {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let length = text.chars().count();
@@ -2213,7 +2340,7 @@ impl Worker {
         };
         let review = &annotation.review;
         let is_chosen = |choice: &Choice| choice.is_the_same_as(option, &values);
-        if review.progress == Progress::Handed
+        if matches!(review.progress, Progress::Handed | Progress::Accepted)
             && review.changed == changed + 1
             && review.choice.as_ref().is_some_and(is_chosen)
         {
@@ -3221,7 +3348,11 @@ mod tests {
             count: 1,
             accept_dialog: None,
         };
-        for request in [click, offer, report(id, true)] {
+        let raise = Request::FeedbackRaise {
+            target: Target::Selector("#save".into()),
+            comment: "薄い".into(),
+        };
+        for request in [click, offer, report(id, true), raise] {
             let calls = stage.calls_during(|| {
                 let refused = stage.ask_from_shell(request.clone());
                 assert_eq!(refused, Err(is_replaying()), "{request:?}");
@@ -3235,6 +3366,29 @@ mod tests {
             assert!(answered.is_ok(), "{request:?}: {answered:?}");
             assert!(is_going_through_the_steps(&stage), "{request:?}");
         }
+    }
+
+    #[test]
+    fn an_annotation_of_an_agent_without_words_or_a_page_is_refused() {
+        let stage = Stage::opened();
+        let raise = |comment: &str| {
+            let request = Request::FeedbackRaise {
+                target: Target::Selector("#save".into()),
+                comment: comment.into(),
+            };
+            stage.ask_from_shell(request).unwrap_err().code
+        };
+        let calls = stage.calls_during(|| {
+            for comment in ["", " \n", &"あ".repeat(MAX_COMMENT_CHARS + 1)] {
+                assert_eq!(raise(comment), ErrorCode::InvalidRequest);
+            }
+        });
+        assert_eq!(calls, []);
+        assert_eq!(stage.feedback().annotations, []);
+        stage.emit(PAGE, "Page.frameStartedLoading", json!({"frameId": "main"}));
+        stage.until(|view| view.load != Load::Loaded);
+        assert_eq!(raise("薄い"), ErrorCode::Conflict);
+        assert_eq!(stage.feedback().annotations, []);
     }
 
     #[test]

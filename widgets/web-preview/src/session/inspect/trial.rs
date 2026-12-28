@@ -126,7 +126,7 @@ const READ: &str = function!(
 "#
 );
 
-const SCROLL: &str = "function (to) {
+pub(super) const SCROLL: &str = "function (to) {
   const from = [scrollX, scrollY];
   const isThere = Math.abs(from[0] - to[0]) < 1 && Math.abs(from[1] - to[1]) < 1;
   if (!isThere) scrollTo({ left: to[0], top: to[1], behavior: 'instant' });

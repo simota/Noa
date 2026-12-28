@@ -8,6 +8,7 @@ pub const MAX_REPORTED: usize = 20;
 pub const MAX_OUTLINED: usize = 300;
 pub const MAX_NAME_CHARS: usize = 120;
 pub const MAX_ANNOTATIONS: usize = 20;
+pub const MAX_RAISED: usize = 10;
 pub const MAX_COMMENT_CHARS: usize = 2_000;
 pub const MAX_TALK: usize = 10;
 pub const MAX_PROPOSALS: usize = 4;
@@ -41,4 +42,5 @@ pub const CLI_LEASE: Duration = Duration::from_secs(15 * 60);
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
 const _: () = assert!(MAX_PROMPT_BYTES < noa_ipc::MAX_SEND_TEXT_BYTES);
+const _: () = assert!(MAX_RAISED < MAX_ANNOTATIONS);
 const _: () = assert!(MAX_CLIENT_JSON < MAX_HOST_JSON);

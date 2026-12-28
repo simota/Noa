@@ -27,7 +27,7 @@ use web_preview::paths;
 
 use ui::{CAN_SHOW_PAGES, Demo, MIN_WINDOW, WebPreview};
 
-const USAGE: &str = "Usage: web-preview [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
+const USAGE: &str = "Usage: web-preview [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const LARGEST_SIZE: (u32, u32) = (3840, 2160);
 const SNAPSHOT_SCALE: f32 = 2.0;
@@ -213,6 +213,7 @@ mod tests {
             ("review", Demo::Review),
             ("options", Demo::Options),
             ("steps", Demo::Steps),
+            ("raised", Demo::Raised),
             ("missing", Demo::Missing),
             ("crashed", Demo::Crashed),
             ("failed", Demo::Failed),

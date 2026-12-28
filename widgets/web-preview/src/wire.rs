@@ -8,11 +8,11 @@ use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
     Acted, Annotation, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback,
-    FrameMeta, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline, PromptDraft,
-    Recording, SessionView, Sight, Sought, Target, Viewport,
+    FrameMeta, FrozenFrame, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline,
+    PromptDraft, Recording, SessionView, Sight, Sought, Target, Viewport,
 };
 use crate::proposal::{Proposal, Trial, Tried};
-use crate::review::Seen;
+use crate::review::{Decision, Seen};
 use crate::steps::Steps;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +234,13 @@ pub enum Request {
         mark: MarkRequest,
         comment: String,
     },
+    FeedbackRaise {
+        target: Target,
+        comment: String,
+    },
+    FeedbackWithdraw {
+        id: u64,
+    },
     FeedbackEdit {
         id: u64,
         comment: String,
@@ -279,6 +286,11 @@ pub enum Request {
     },
     FeedbackAccept {
         seen: Seen,
+    },
+    FeedbackDecide {
+        seen: Seen,
+        decision: Decision,
+        words: String,
     },
     FeedbackPutAway {
         seen: Vec<Seen>,
@@ -346,6 +358,15 @@ pub struct Shot {
     pub trial: Option<Trial>,
 }
 
+/// An annotation of an agent, the picture it was made on, and whether a window is open to show it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Raised {
+    pub annotation: Annotation,
+    pub frame: FrozenFrame,
+    pub is_shown: bool,
+    pub was_there: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offered {
     pub annotation: Annotation,
@@ -374,6 +395,7 @@ pub enum Reply {
     Feedback(Feedback),
     Annotation(Box<Annotation>),
     Offered(Box<Offered>),
+    Raised(Box<Raised>),
     Prompt(PromptDraft),
 }
 

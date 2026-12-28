@@ -327,7 +327,8 @@ exact command for each picture.
   `steps replay --from <result.go_on_from>`. Other reasons are a changed page
   (`not_found`), a step in a frame or shadow root, a drag, or a date or slider.
 - When a person acts on the page, the replay stops: do not start it again over
-  them. Your own input is refused as `conflict` while one runs.
+  them. Your own input, `feedback ask --options` and a `feedback done` with a picture are
+  refused as `conflict` while one runs: wait for it, or `steps stop`.
 - The list never shows what was entered. What `evaluate` changes is not in it.
 
 ## Beside other agents

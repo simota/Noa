@@ -19,6 +19,7 @@ pub mod proposal;
 pub mod recordings;
 pub mod redact;
 pub mod review;
+mod rules;
 pub mod service;
 pub mod session;
 pub mod steps;

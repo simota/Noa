@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use serde_json::{Value, json};
 
 use super::host::State;
-use super::inspect::{self, Command, Inquiry, Turn};
+use super::inspect::{self, Inquiry, Turn};
 use super::page::{Answers, reply};
 use super::page::{
     Finding, Page, Then, WhenLate, picture_in, plain, shows_the_page, shows_the_same,
@@ -268,11 +268,11 @@ impl Page {
             self.trials.sheet = Some(sheet.to_owned());
         }
         match trying.course.go_on(answer) {
-            Turn::Asks(Command { method, params, .. }) => {
+            Turn::Asks(command) => {
                 let job = trying.job;
                 self.trials.trying = Some(trying);
                 self.gets_more_time(job);
-                self.send(method, params, Some(job), Then::Try);
+                self.inquire(command, Some(job), Then::Try);
             }
             Turn::Ends(Ok(ended)) => self.has_tried(state, trying.job, trying.task, ended),
             Turn::Ends(Err(error)) => {

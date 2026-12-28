@@ -320,8 +320,11 @@ const SCENARIOS: &[Scenario] = &[
 
 fn main() -> ExitCode {
     let mut words = Vec::new();
-    for argument in std::env::args().skip(1) {
+    let mut skipped = Vec::new();
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--skip" => skipped.push(arguments.next().expect("--skip names a scenario")),
             "--list" => {
                 for (name, _) in SCENARIOS {
                     println!("{name}: test");
@@ -335,6 +338,7 @@ fn main() -> ExitCode {
     let chosen: Vec<&Scenario> = SCENARIOS
         .iter()
         .filter(|(name, _)| words.is_empty() || words.iter().any(|word| name.contains(word)))
+        .filter(|(name, _)| !skipped.iter().any(|word| name.contains(word)))
         .collect();
     if chosen.is_empty() {
         println!("e2e: no scenario is named like {words:?}");
@@ -1448,6 +1452,7 @@ fn loads(world: &World) {
 
 fn clicks(world: &World) {
     let session = &world.shared;
+    session.open(&world.site.url("/"));
     let mut window = Window::open(session);
     for (path, button, css_width) in [("/", "#save", 390.0), ("/wide.html", "#far", 1200.0)] {
         window.frames.clear();

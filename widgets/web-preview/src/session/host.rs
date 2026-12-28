@@ -14,7 +14,7 @@ use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recordin
 use super::inspect::Place;
 use super::page::{
     Abandoned, Answers, Finding, Limits, Page, Purpose, Unprepared, held_for_annotating,
-    held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
+    held_with_a_relative, plain, reply,
 };
 use super::replay::Course;
 use super::steps::{Hands, Heard, How, Place as PlaceOfAStep, StepBook};
@@ -37,8 +37,9 @@ use crate::model::{
 use crate::outbox::Outbox;
 use crate::proposal::{Choice, Proposal, Trial};
 use crate::review::{self, Progress, Review, Seen, Speaker, Step, no_annotation, no_proposal};
+use crate::rules::Replay;
 use crate::steps::Deed;
-use crate::wire::{HistoryStep, InputEvent, MarkRequest, Reply, Request, replaced_by_another_open};
+use crate::wire::{HistoryStep, MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
 
 const QUEUE: usize = 64;
@@ -1189,25 +1190,6 @@ fn speaker(origin: Origin) -> Speaker {
     }
 }
 
-fn interferes_with_a_replay(request: &Request) -> bool {
-    match request {
-        Request::Input { event, .. } => {
-            !matches!(event, InputEvent::Move { .. } | InputEvent::Wheel { .. })
-        }
-        Request::Open { .. }
-        | Request::History { .. }
-        | Request::SetViewport { .. }
-        | Request::Resize { .. }
-        | Request::Click { .. }
-        | Request::Type { .. }
-        | Request::Press { .. }
-        | Request::Upload { .. }
-        | Request::Freeze
-        | Request::StepsClear => true,
-        _ => false,
-    }
-}
-
 fn is_replaying() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -1861,7 +1843,7 @@ impl Worker {
             request = *inside;
             is_aimed = true;
         }
-        if self.course.is_some() && interferes_with_a_replay(&request) {
+        if self.course.is_some() && request.rules().replay == Replay::IsDisturbed {
             match origin {
                 Origin::Cli => return reply(answer, Err(is_replaying())),
                 Origin::Widget(_) => {
@@ -1882,7 +1864,7 @@ impl Worker {
             .live
             .as_ref()
             .is_some_and(|live| live.page.is_held(&self.state));
-        if is_held && !is_answered_while_frozen(&request) {
+        if is_held && !request.rules().is_answered_while_held() {
             return reply(answer, Err(held_for_annotating()));
         }
         self.note_a_step(&request, origin);
@@ -1913,7 +1895,7 @@ impl Worker {
             }
             _ if self.ending.is_some() => Err(self.end_error()),
             request
-                if needs_a_running_page(&request)
+                if request.rules().needs_a_running_page()
                     && self
                         .state
                         .board
@@ -2745,8 +2727,18 @@ pub(super) mod stage {
             }
         }
 
+        /// Eight rounds of the host, each of which has heard its browser out.
+        /// Answers alone show nothing: a busy host gives many in one round.
         pub fn settle(&self) {
             for _ in 0..8 {
+                let cdp = self.launcher.last_launched();
+                let cdp = cdp.unwrap_or_else(|| self.browser.cdp.clone());
+                let (times, until) = (cdp.times_heard_out(), Instant::now() + SOON);
+                while !cdp.is_heard_out_since(times, Duration::from_millis(50))
+                    && self.view().phase == Phase::Ready
+                {
+                    assert!(Instant::now() < until, "the host hears no browser");
+                }
                 self.view();
             }
         }
@@ -3181,6 +3173,94 @@ mod tests {
     fn report(id: u64, picture: bool) -> Request {
         let text = "余白を 16px にしました".into();
         Request::FeedbackReport { id, text, picture }
+    }
+
+    fn goes_through_the_steps(stage: &Stage) {
+        stage.browser.cdp.hold("Page.navigate");
+        let (from, to) = (Some(1), None);
+        stage.ask(Request::StepsReplay { from, to }).unwrap();
+        assert!(stage.view().steps.unwrap().replaying.is_some());
+    }
+
+    fn is_going_through_the_steps(stage: &Stage) -> bool {
+        stage.view().steps.unwrap().replaying.is_some()
+    }
+
+    fn a_proposal() -> Proposal {
+        Proposal {
+            name: "広め".into(),
+            css: "button { padding: 16px }".into(),
+            adjust: Vec::new(),
+        }
+    }
+
+    fn trial_of(id: u64) -> Option<Trial> {
+        Some(Trial {
+            annotation: id,
+            option: 0,
+            values: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_replay_is_not_disturbed_by_what_an_agent_does_to_the_page() {
+        let (stage, _, id) = marked();
+        stage
+            .ask(Request::FeedbackHand { seen: seen(&stage) })
+            .unwrap();
+        stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        goes_through_the_steps(&stage);
+        let offer = Request::FeedbackOffer {
+            id,
+            text: "どちらにしますか".into(),
+            proposals: vec![a_proposal()],
+        };
+        let click = Request::Click {
+            target: Target::Selector("#save".into()),
+            button: crate::wire::Button::Left,
+            count: 1,
+            accept_dialog: None,
+        };
+        for request in [click, offer, report(id, true)] {
+            let calls = stage.calls_during(|| {
+                let refused = stage.ask_from_shell(request.clone());
+                assert_eq!(refused, Err(is_replaying()), "{request:?}");
+            });
+            assert_eq!(calls, [], "{request:?}");
+            assert!(is_going_through_the_steps(&stage), "{request:?}");
+        }
+        assert_eq!(review_of(&stage, id).progress, Progress::Working);
+        for request in [Request::Status, report(id, false)] {
+            let answered = stage.ask_from_shell(request.clone());
+            assert!(answered.is_ok(), "{request:?}: {answered:?}");
+            assert!(is_going_through_the_steps(&stage), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_who_tries_or_chooses_a_proposal_ends_a_replay() {
+        let choose = |id, option| Request::FeedbackChoose {
+            seen: Seen { id, changed: 1 },
+            option,
+            values: Vec::new(),
+            words: String::new(),
+        };
+        let try_on = |trial| Request::FeedbackTry { trial };
+        for (request, ends) in [
+            (
+                &(|id| try_on(trial_of(id))) as &dyn Fn(u64) -> Request,
+                true,
+            ),
+            (&|id| choose(id, Some(1)), true),
+            (&|_| try_on(None), false),
+            (&|id| choose(id, None), false),
+        ] {
+            let (stage, _, id) = marked();
+            goes_through_the_steps(&stage);
+            let request = request(id);
+            drop(stage.ask(request.clone()));
+            assert_eq!(is_going_through_the_steps(&stage), !ends, "{request:?}");
+        }
     }
 
     fn seen(stage: &Stage) -> Vec<Seen> {

@@ -29,6 +29,9 @@ pub(crate) struct UiState {
     pub lost: Option<String>,
     pub mode: Mode,
     pub demo: bool,
+    /// Whether this platform can draw a live page into the window. Decided once,
+    /// by the surface, so that what is built on it runs and is tested everywhere.
+    pub can_show_pages: bool,
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetworkEntry>,
     pub element: Option<ElementInfo>,

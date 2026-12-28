@@ -46,6 +46,7 @@ const OVERTAKEN: &str =
 const STARTS_TAKE_AT_MOST: Duration = Duration::from_millis(100);
 const CLOSE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CAST_AGAIN_AFTER: Duration = Duration::from_millis(100);
+const CAPTURE_AGAIN_AFTER: Duration = Duration::from_millis(50);
 const CHOOSER_OBJECTS: &str = "noa-file-chooser";
 const DRAG_COPY_LINK_OR_MOVE: u32 = 1 | 2 | 16;
 const SELECT_MENUS: &str = include_str!("select.js");
@@ -114,81 +115,11 @@ pub(super) fn held_for_annotating() -> Error {
     )
 }
 
-pub(super) fn needs_a_running_page(request: &Request) -> bool {
-    let is_answered = matches!(
-        request.inside(),
-        Request::Evaluate { .. } | Request::Screenshot { .. }
-    );
-    !is_answered && !is_answered_while_frozen(request.inside())
-}
-
 pub(super) fn held_with_a_relative() -> Error {
     Error::new(
         ErrorCode::Conflict,
         "このタブとつながっているページが注釈のために固定されていて、このページも止まっています。注釈モードを終えてからもう一度実行してください",
     )
-}
-
-pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
-    match request {
-        Request::Attach
-        | Request::Status
-        | Request::Restart { .. }
-        | Request::Close
-        | Request::Console { .. }
-        | Request::Network { .. }
-        | Request::Inspect { .. }
-        | Request::Observe { .. }
-        | Request::Screenshot { full_page: false }
-        | Request::Steps
-        | Request::StepsStop
-        | Request::StepsClear
-        | Request::Notes
-        | Request::PageWidth
-        | Request::NotesClear
-        | Request::RecordStop { .. }
-        | Request::Unfreeze
-        | Request::DismissChooser { .. }
-        | Request::FeedbackList
-        | Request::FeedbackAdd { .. }
-        | Request::FeedbackEdit { .. }
-        | Request::FeedbackDelete { .. }
-        | Request::FeedbackClear
-        | Request::FeedbackPrompt
-        | Request::FeedbackAwait
-        | Request::FeedbackStart { .. }
-        | Request::FeedbackAsk { .. }
-        | Request::FeedbackReport { picture: false, .. }
-        | Request::FeedbackHand { .. }
-        | Request::FeedbackReply { .. }
-        | Request::FeedbackAccept { .. }
-        | Request::FeedbackPutAway { .. } => true,
-        Request::Open { .. }
-        | Request::History { .. }
-        | Request::SetViewport { .. }
-        | Request::Resize { .. }
-        | Request::Input { .. }
-        | Request::Click { .. }
-        | Request::Type { .. }
-        | Request::Press { .. }
-        | Request::Probe { .. }
-        | Request::Outline { .. }
-        | Request::Upload { .. }
-        | Request::Evaluate { .. }
-        | Request::Screenshot { full_page: true }
-        | Request::StepsReplay { .. }
-        | Request::NoteAdd { .. }
-        | Request::FeedbackReport { picture: true, .. }
-        | Request::FeedbackOffer { .. }
-        | Request::FeedbackTry { .. }
-        | Request::FeedbackChoose { .. }
-        | Request::RecordStart
-        | Request::Freeze => false,
-        Request::At { request, .. } | Request::InTab { request, .. } => {
-            is_answered_while_frozen(request)
-        }
-        Request::TabNew { .. } | Request::TabSelect { .. } | Request::TabClose { .. } => false,
-    }
 }
 
 fn is_input_of(stretch: u64, request: &Request) -> bool {
@@ -806,9 +737,24 @@ pub(super) struct Page {
     newest_cast: u64,
     awaited_picture: Option<AwaitedPicture>,
     clicked: Vec<Point>,
+    missed_captures: Vec<MissedCapture>,
     hands: Hands,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
+}
+
+/// A screenshot that was asked of the browser between two documents. Its job
+/// still counts it as unanswered, so that it lasts until it is taken or late.
+struct MissedCapture {
+    job: u64,
+    full_page: bool,
+    again: Instant,
+}
+
+/// What the browser answers while one document has left the tab and the next
+/// has not taken its place. It can come before the news of the next document.
+fn is_between_two_documents(error: &Error) -> bool {
+    error.message.ends_with("Not attached to an active page")
 }
 
 fn guards() -> [(&'static str, Value); 2] {
@@ -983,6 +929,7 @@ impl Page {
                 newest_cast: 0,
                 awaited_picture: None,
                 clicked: Vec::new(),
+                missed_captures: Vec::new(),
                 hands: Hands::default(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
@@ -1044,6 +991,17 @@ impl Page {
 
     pub(super) fn send(&mut self, method: &str, params: Value, job: Option<u64>, then: Then) {
         let session = self.session.clone();
+        self.send_to(Some(&session), method, params, Step { job, then });
+    }
+
+    /// Asks what an inquiry wants to know, in the frame it asks about.
+    pub(super) fn inquire(&mut self, command: Command, job: Option<u64>, then: Then) {
+        let Command {
+            session,
+            method,
+            params,
+        } = command;
+        let session = session.unwrap_or_else(|| self.session.clone());
         self.send_to(Some(&session), method, params, Step { job, then });
     }
 
@@ -1530,7 +1488,7 @@ impl Page {
         }
         let waiting = std::mem::take(&mut self.waiting).into_iter();
         let (acts, evaluations): (VecDeque<_>, VecDeque<_>) =
-            waiting.partition(|(_, request)| needs_a_running_page(request));
+            waiting.partition(|(_, request)| request.rules().needs_a_running_page());
         self.waiting = acts;
         self.stop_acting(state, "つながっているページが注釈のために固定されたため");
         self.waiting = evaluations;
@@ -1675,18 +1633,9 @@ impl Page {
     ) {
         let job = looking.job;
         let looked = match looking.inquiry.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
+            Turn::Asks(command) => {
                 self.looking = Some(looking);
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: Some(job),
-                    then: Then::Look,
-                };
-                return self.send_to(Some(&session), method, params, step);
+                return self.inquire(command, Some(job), Then::Look);
             }
             Turn::Ends(looked) => looked,
         };
@@ -2006,8 +1955,7 @@ impl Page {
             },
         };
         self.searching = Some(Searching { job, search });
-        let Command { method, params, .. } = command;
-        self.send(method, params, Some(job), Then::Search);
+        self.inquire(command, Some(job), Then::Search);
     }
 
     fn only_asks(&mut self, job: u64) {
@@ -2103,9 +2051,9 @@ impl Page {
         };
         match ended {
             Ok(result) => self.finish(job, result.map(plain)),
-            Err(Command { method, params, .. }) => {
+            Err(command) => {
                 self.asking.insert(job, asking);
-                self.send(method, params, Some(job), Then::Ask);
+                self.inquire(command, Some(job), Then::Ask);
             }
         }
     }
@@ -2334,18 +2282,9 @@ impl Page {
             return self.give_the_drop_up(dropping);
         }
         match dropping.inquiry.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
+            Turn::Asks(command) => {
                 self.dropping = Some(dropping);
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: Some(job),
-                    then: Then::DropPlace,
-                };
-                self.send_to(Some(&session), method, params, step);
+                self.inquire(command, Some(job), Then::DropPlace);
             }
             Turn::Ends(landing) => {
                 let watches_in = dropping
@@ -2657,6 +2596,22 @@ impl Page {
         }
     }
 
+    fn capture_what_was_missed(&mut self, now: Instant) {
+        let missed = std::mem::take(&mut self.missed_captures).into_iter();
+        let (due, later): (Vec<_>, Vec<_>) =
+            missed.partition(|missed| now >= missed.again || !self.is_wanted(missed.job));
+        self.missed_captures = later;
+        for MissedCapture { job, full_page, .. } in due {
+            if let Some(job) = self.jobs.get_mut(&job) {
+                job.unanswered -= 1;
+            }
+            if self.is_wanted(job) {
+                self.photograph(job, full_page);
+            }
+            self.settle(job);
+        }
+    }
+
     fn photograph_the_new_document(&mut self) {
         let photographs = |Sent { step, .. }: &Sent| {
             let full_page = match step.then {
@@ -2802,21 +2757,13 @@ impl Page {
         };
         let awaited = hold.awaited_child.take();
         match hold.course.go_on(answer) {
-            Turn::Asks(Command {
-                session,
-                method,
-                params,
-            }) => {
-                hold.awaited_child = session.clone().map(|child| match awaited {
+            Turn::Asks(command) => {
+                hold.awaited_child = command.session.clone().map(|child| match awaited {
                     Some((before, until)) if before == child => (child, until),
                     _ => (child, Instant::now() + self.limits.frame),
                 });
-                let session = session.unwrap_or_else(|| self.session.clone());
-                let step = Step {
-                    job: self.freezing.as_ref().map(|freezing| freezing.job),
-                    then: Then::Hold(number),
-                };
-                self.send_to(Some(&session), method, params, step);
+                let job = self.freezing.as_ref().map(|freezing| freezing.job);
+                self.inquire(command, job, Then::Hold(number));
             }
             Turn::Ends(Ok(taken)) => self.show_picture(state, &taken),
             Turn::Ends(Err(error)) => {
@@ -3168,6 +3115,7 @@ impl Page {
             };
             self.fail_freeze(state, error);
         }
+        self.capture_what_was_missed(now);
         self.stop_waiting_for_a_frame(state, now);
         let is_wanted = |job| self.is_wanted(job);
         let is_late = self.dropping.as_ref().is_some_and(|d| !is_wanted(d.job));
@@ -3285,6 +3233,18 @@ impl Page {
             }
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
+            (then @ (Then::CaptureAll | Then::Captured { .. }), Some(job))
+                if answer.as_ref().is_err_and(is_between_two_documents) && self.is_wanted(job) =>
+            {
+                if let Some(job) = self.jobs.get_mut(&job) {
+                    job.unanswered += 1;
+                }
+                self.missed_captures.push(MissedCapture {
+                    job,
+                    full_page: !matches!(then, Then::Captured { full_page: false }),
+                    again: Instant::now() + CAPTURE_AGAIN_AFTER,
+                });
+            }
             (then, Some(job)) => match answer {
                 Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
                 Ok(_) => {}
@@ -5767,13 +5727,14 @@ mod tests {
             (Request::Unfreeze, true),
         ] {
             for request in [request.clone(), request.at(3)] {
-                let answered = is_answered_while_frozen(&request);
+                let answered = request.rules().is_answered_while_held();
                 assert_eq!(answered, is_answered, "{request:?}");
             }
         }
     }
 
     fn refuses_as_replaced(stage: &Stage, request: Request) {
+        stage.settle();
         let seen = stage.view();
         let calls = stage.calls_during(|| {
             let refused = Error::new(ErrorCode::Conflict, REPLACED);
@@ -11162,6 +11123,45 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         }
     }
 
+    fn between_two_documents(method: &str) -> Error {
+        unavailable(format!("{method}: Not attached to an active page"))
+    }
+
+    #[test]
+    fn a_screenshot_between_two_documents_waits_for_the_next_one() {
+        let measures = "Page.getLayoutMetrics";
+        let captures = "Page.captureScreenshot";
+        for (full_page, method) in [(false, captures), (true, captures), (true, measures)] {
+            let stage = Stage::opened();
+            let cdp = &stage.browser.cdp;
+            for _ in 0..3 {
+                cdp.answer_once(method, Err(between_two_documents(method)));
+            }
+            let taken = stage.ask(Request::Screenshot { full_page });
+            assert!(matches!(taken, Ok(Reply::Shot(_))), "{method}: {taken:?}");
+            assert_eq!(cdp.calls_of(method).len(), 4, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_screenshot_of_a_page_that_never_comes_is_late_and_is_not_taken_any_more() {
+        let stage = Stage::set(Setting {
+            limits: Limits {
+                answer: Duration::from_millis(200),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        stage.open(HOME);
+        let method = "Page.captureScreenshot";
+        let cdp = &stage.browser.cdp;
+        cdp.answer(method, Err(between_two_documents(method)));
+        let taken = stage.ask(Request::Screenshot { full_page: false });
+        assert_eq!(code(taken), ErrorCode::Timeout);
+        let calls = stage.calls_during(|| std::thread::sleep(CAPTURE_AGAIN_AFTER * 3));
+        assert_eq!(calls, []);
+    }
+
     #[test]
     fn a_search_for_an_element_holds_back_no_navigation_and_ends_with_it() {
         let requests = [
@@ -11905,6 +11905,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         for (session, frame, arrives) in arrivals {
             let stage = Stage::opened();
             arrives(&stage);
+            stage.settle();
             let freeze = stage.later(Request::Freeze);
             stage.settle();
             assert_eq!(holds(&stage), [""; 0], "{frame}");
@@ -11917,6 +11918,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let frame = json!({"id": "main", "loaderId": "back", "url": HOME});
         let restored = json!({"type": "BackForwardCacheRestore", "frame": frame});
         stage.emit(PAGE, "Page.frameNavigated", restored);
+        stage.settle();
         let begun = Instant::now();
         stage.freeze();
         assert!(begun.elapsed() < Limits::default().frame);
@@ -11927,6 +11929,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
         let stage = waiting_shortly_for_frames();
         stage.browser.cdp.hold("Page.captureScreenshot");
         shows_another_document(&stage, "page", "frame-3");
+        stage.settle();
         let freeze = stage.later(Request::Freeze);
         stage.wait_for_calls("Page.captureScreenshot", 1);
         shows_another_document(&stage, "page", "frame-3");

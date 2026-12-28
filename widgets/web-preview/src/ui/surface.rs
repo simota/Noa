@@ -2,6 +2,8 @@ use noa_gpui_scene::{Point, Rect};
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
 
+pub(crate) const CAN_SHOW_PAGES: bool = native::CAN_SHOW_PAGES;
+
 pub(crate) struct Surface {
     placed: Option<Rect>,
     native: native::Layer,
@@ -70,6 +72,7 @@ mod native {
     use objc2_quartz_core::{CALayer, CATransaction};
     use web_preview::frame::Rgba;
 
+    pub const CAN_SHOW_PAGES: bool = true;
     const ABOVE_THE_WINDOW_CONTENT: f64 = 1.0;
     const BITS_PER_CHANNEL: usize = 8;
     const BYTES_PER_PIXEL: usize = 4;
@@ -213,6 +216,8 @@ mod native {
 mod native {
     use noa_gpui_scene::{Point, Rect};
     use web_preview::frame::Rgba;
+
+    pub const CAN_SHOW_PAGES: bool = false;
 
     #[derive(Default)]
     pub struct Layer;

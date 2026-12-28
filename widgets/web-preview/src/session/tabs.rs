@@ -7,7 +7,7 @@ use std::time::Instant;
 use super::board::Board;
 use super::devtools::now_ms;
 use super::host::{Host, Shots, TabPlace, checked_viewport, ended_error, replaced_meanwhile};
-use super::page::{Limits, held_for_annotating, held_with_a_relative, needs_a_running_page, reply};
+use super::page::{Limits, held_for_annotating, held_with_a_relative, reply};
 use super::{Answer, Config, Origin, Session};
 use crate::browser::Launcher;
 use crate::browser::shared::{Popup, Seat, SharedBrowser, TabKeeper};
@@ -16,8 +16,8 @@ use crate::limits::MAX_TABS;
 use crate::model::{TabView, Viewport};
 use crate::outbox::Outbox;
 use crate::policy;
-use crate::service::may_change_the_session;
-use crate::wire::{Request, UploadTo};
+use crate::rules::{About, Effect};
+use crate::wire::Request;
 
 type Answered = Receiver<Result<Answer>>;
 
@@ -45,41 +45,6 @@ fn too_many_tabs() -> Error {
         ErrorCode::TooLarge,
         format!("タブは {MAX_TABS} 個までです。不要なタブを閉じてください"),
     )
-}
-
-fn is_about_the_marks_of_every_tab(request: &Request) -> bool {
-    matches!(
-        request.inside(),
-        Request::FeedbackList
-            | Request::FeedbackEdit { .. }
-            | Request::FeedbackDelete { .. }
-            | Request::FeedbackClear
-            | Request::FeedbackPrompt
-            | Request::FeedbackAwait
-            | Request::FeedbackStart { .. }
-            | Request::FeedbackAsk { .. }
-            | Request::FeedbackHand { .. }
-            | Request::FeedbackReply { .. }
-            | Request::FeedbackAccept { .. }
-            | Request::FeedbackPutAway { .. }
-    )
-}
-
-fn acts_on_the_page(request: &Request) -> bool {
-    may_change_the_session(request)
-        && !matches!(
-            request.inside(),
-            Request::Close
-                | Request::Unfreeze
-                | Request::DismissChooser { .. }
-                | Request::Upload {
-                    to: UploadTo::Chooser(_),
-                    ..
-                }
-                | Request::FeedbackAdd { .. }
-                | Request::StepsStop
-                | Request::StepsClear
-        )
 }
 
 fn the_last_tab() -> Error {
@@ -263,7 +228,8 @@ impl Tabs {
             Request::TabClose { tab } => self.close_from(tab, origin),
             request => {
                 let desk = self.desk();
-                let named = tab.filter(|_| !is_about_the_marks_of_every_tab(&request));
+                let rules = request.rules();
+                let named = tab.filter(|_| rules.about != About::TheMarks);
                 let tab = named.unwrap_or_else(|| self.board.active());
                 let host = desk.hosts.get(&tab).or_else(|| {
                     let asks_for_its_recording =
@@ -273,10 +239,10 @@ impl Tabs {
                 });
                 let host = host.ok_or_else(|| no_tab(tab))?;
                 let is_left = origin != Origin::Cli && tab != self.board.active();
-                if is_left && acts_on_the_page(&request) {
+                if is_left && rules.effect == Effect::Acts {
                     return Err(replaced_meanwhile());
                 }
-                if self.board.stands_still_with_a_relative(tab) && needs_a_running_page(&request) {
+                if self.board.stands_still_with_a_relative(tab) && rules.needs_a_running_page() {
                     return Err(held_with_a_relative());
                 }
                 if matches!(request.inside(), Request::Freeze) {
@@ -954,6 +920,13 @@ mod tests {
             let answered = stage.ask(request.clone().in_tab(9), Origin::Widget(1));
             assert!(answered.is_ok(), "{request:?}: {answered:?}");
         }
+        let report = Request::FeedbackReport {
+            id: 5,
+            text: "直しました".into(),
+            picture: false,
+        };
+        let answered = stage.ask(report.in_tab(9), Origin::Cli);
+        assert_eq!(answered, Err(crate::review::no_annotation(5)));
     }
 
     #[test]

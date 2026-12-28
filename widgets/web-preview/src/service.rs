@@ -33,27 +33,6 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const POLL_AT_REST: Duration = Duration::from_millis(25);
 const POLL_WITH_A_REPLY_DUE: Duration = Duration::from_millis(2);
 
-pub(crate) fn may_change_the_session(request: &Request) -> bool {
-    !matches!(
-        request.inside(),
-        Request::Attach
-            | Request::Status
-            | Request::Console { .. }
-            | Request::Network { .. }
-            | Request::Inspect { .. }
-            | Request::Probe { .. }
-            | Request::Observe { .. }
-            | Request::Outline { .. }
-            | Request::Screenshot { .. }
-            | Request::Steps
-            | Request::Notes
-            | Request::PageWidth
-            | Request::FeedbackList
-            | Request::FeedbackPrompt
-            | Request::FeedbackAwait
-    )
-}
-
 pub(crate) fn unanswered(request_may_have_changed_something: bool) -> Error {
     if request_may_have_changed_something {
         Error::new(
@@ -601,7 +580,7 @@ impl Peer {
                     };
                     Due::Reply {
                         id,
-                        may_have_changed: may_change_the_session(&request),
+                        may_have_changed: request.rules().may_change_the_session(),
                         answered: self.session.submit(request, origin),
                     }
                 }

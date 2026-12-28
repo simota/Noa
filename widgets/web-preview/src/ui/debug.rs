@@ -654,6 +654,7 @@ mod tests {
                 lost: None,
                 mode: Mode::Browse,
                 demo: false,
+                can_show_pages: true,
                 console: vec![
                     console(1, Level::Debug, "cache hit"),
                     console(2, Level::Info, "loaded"),

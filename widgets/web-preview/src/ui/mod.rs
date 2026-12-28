@@ -51,6 +51,8 @@ use steps::StepsPanel;
 use tabs::TabStrip;
 use toolbar::Toolbar;
 
+pub(crate) use surface::CAN_SHOW_PAGES;
+
 pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
 
 const SCREEN_NAME: &str = "Web Preview";
@@ -471,6 +473,7 @@ impl WebPreview {
     pub(crate) fn live(
         identity: &Path,
         link: Box<dyn HostLink>,
+        can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let state = UiState {
@@ -478,6 +481,7 @@ impl WebPreview {
             lost: None,
             mode: Mode::Browse,
             demo: false,
+            can_show_pages,
             console: Vec::new(),
             network: Vec::new(),
             element: None,
@@ -1700,6 +1704,7 @@ mod canned {
                 Mode::Browse
             },
             demo: true,
+            can_show_pages: true,
             console: if shows_a_page { console() } else { Vec::new() },
             network: match demo {
                 Demo::Failed => vec![refused_page()],
@@ -2270,6 +2275,7 @@ mod tests {
                 screen: WebPreview::live(
                     Path::new("/repo"),
                     Box::new(FakeLink(peer.clone())),
+                    true,
                     Arc::new(|| {}),
                 ),
                 peer,

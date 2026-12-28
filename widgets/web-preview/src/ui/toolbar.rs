@@ -874,6 +874,7 @@ mod tests {
                 lost: None,
                 mode: Mode::Browse,
                 demo: false,
+                can_show_pages: true,
                 console: Vec::new(),
                 network: Vec::new(),
                 element: None,

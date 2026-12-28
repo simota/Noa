@@ -179,6 +179,7 @@ const SCENARIOS: &[Scenario] = &[
         annotated_screenshot,
     ),
     ("before and after stand side by side", compares),
+    ("a person and an agent carry a review to and fro", reviews),
     ("a large page is recorded in full", records_a_large_page),
     (
         "a box stays on a page that never stands still",
@@ -2810,6 +2811,89 @@ fn picks(world: &World) {
     assert_ne!(annotated, picture);
     window.ask(Request::FeedbackClear).unwrap();
     window.ask(Request::Unfreeze).unwrap();
+}
+
+fn reviews(_: &World) {
+    let session = &Session::in_a_worktree();
+    let page = session.repo.join("page.html");
+    let write = |colour: &str| {
+        let body = format!(
+            "<div style='height: 3000px'></div><div id=late style='position: absolute;\
+             left: 40px; top: 1500px; width: 200px; height: 100px; background: {colour}'></div>"
+        );
+        fs::write(&page, document("Review", &body)).unwrap();
+    };
+    write("rgb(220, 30, 30)");
+    session.open(&file_url(&page));
+    session.evaluate("scrollTo(0, 1200)");
+    let mut window = Window::open(session);
+    let frame = window.freeze();
+    let scrolled = frame.scroll.unwrap();
+    assert_eq!(scrolled, (0.0, 1200.0));
+    let point = Target::Point { x: 100.0, y: 350.0 };
+    let mark = window.mark(frame.id, MarkRequest::Element(point));
+    let (id, name) = (mark.id, mark.id.to_string());
+
+    let handed = thread::scope(|scope| {
+        let wait = scope.spawn(|| session.ask(&["feedback", "wait", "--timeout-secs", "60"]));
+        window.until("an agent that waits", |window| {
+            (window.view().agent_waits == Some(true)).then_some(())
+        });
+        assert!(!wait.is_finished(), "what is not handed over ends no wait");
+        let seen = vec![mark.seen()];
+        window.ask(Request::FeedbackHand { seen }).unwrap();
+        window.ask(Request::Unfreeze).unwrap();
+        wait.join().unwrap()
+    });
+    assert_eq!(handed["result"]["why"], "handed");
+    assert!(
+        handed["page"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("ここを直す")
+    );
+
+    let early = session.run(&["feedback", "done", &name, "読まずに報告"]);
+    assert_eq!((early.code, error_code(&early)), (1, "conflict"));
+    session.ask(&["feedback", "start", &name]);
+    write("rgb(20, 90, 200)");
+    session.ask(&["viewport", "desktop"]);
+    session.ask(&["reload"]);
+    let another_size = session.run(&["feedback", "done", &name, "青にした"]);
+    assert_eq!(error_code(&another_size), "conflict");
+    session.ask(&["viewport", "mobile"]);
+    session.evaluate("scrollTo(0, 0)");
+    session.ask(&["feedback", "done", &name, "青にした"]);
+    assert_eq!(session.evaluate("scrollY"), json!(1200));
+
+    let Ok(Reply::Feedback(feedback)) = window.ask(Request::FeedbackList) else {
+        panic!("no list");
+    };
+    let reported = feedback.annotations[0].clone();
+    let after = reported.review.after.as_ref().unwrap();
+    let place = (100.0 * 2.0, 350.0 * 2.0);
+    let (before, now) = (picture_in(&frame.path), picture_in(&after.frame.path));
+    assert_eq!((before.width, before.height), (now.width, now.height));
+    assert!(shows_at(&before, place, RED) && shows_at(&now, place, BLUE));
+
+    let text = "もう少し濃く".to_owned();
+    window.ask(Request::FeedbackReply { id, text }).unwrap();
+    let again = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
+    let prompt = again["page"]["prompt"].as_str().unwrap();
+    assert!(prompt.contains("もう少し濃く") && prompt.contains("青にした"));
+    session.ask(&["feedback", "start", &name]);
+    session.ask(&["feedback", "done", &name, "濃くした", "--no-picture"]);
+    let late = window.ask(Request::FeedbackAccept {
+        seen: reported.seen(),
+    });
+    assert_eq!(late.unwrap_err().code, ErrorCode::Conflict);
+    let Ok(Reply::Feedback(feedback)) = window.ask(Request::FeedbackList) else {
+        panic!("no list");
+    };
+    let seen = feedback.annotations[0].seen();
+    window.ask(Request::FeedbackAccept { seen }).unwrap();
+    let ended = session.ask(&["feedback", "wait", "--timeout-secs", "60"]);
+    assert_eq!(ended["result"]["why"], "accepted");
 }
 
 fn refuses_files(world: &World) {

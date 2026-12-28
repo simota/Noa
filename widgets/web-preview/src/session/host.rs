@@ -13,14 +13,14 @@ use super::devtools::{Recorder, shown_text, shown_url};
 use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recording};
 use super::inspect::Place;
 use super::page::{
-    Abandoned, Answers, Limits, Page, Purpose, Unprepared, held_for_annotating,
+    Abandoned, Answers, Finding, Limits, Page, Purpose, Unprepared, held_for_annotating,
     held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
 };
 use super::{Answer, Config, Origin, Session};
 use crate::browser::{BrowserProcess, Cdp, CdpSignal, Launched, Launcher};
 use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate::{self, Overlay};
-use crate::feedback::prompt;
+use crate::feedback::prompt::{self, Control};
 use crate::frame::Rgba;
 use crate::limits::{
     MAX_ANNOTATIONS, MAX_COMMENT_CHARS, MAX_FRAME_SIDE, MAX_NOTE_CHARS, MAX_NOTES, MAX_SHOTS,
@@ -28,10 +28,11 @@ use crate::limits::{
 };
 use crate::model::{
     Acted, Annotation, CssRect, Feedback, FileChooser, FrameMeta, FrozenFrame, ImageFormat, Level,
-    Load, Mark, Moment, Note, Phase, PromptDraft, Recording, SessionView, TabView, Target,
-    Viewport,
+    Load, Mark, Moment, Note, Observed, Phase, PromptDraft, Recording, SessionView, TabView,
+    Target, Viewport,
 };
 use crate::outbox::Outbox;
+use crate::review::{self, Review, Step, no_annotation};
 use crate::wire::{MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
 
@@ -46,6 +47,7 @@ const EXIT_LOOK_INTERVAL: Duration = Duration::from_millis(20);
 const MOST_BOX_LOOKS: usize = 64;
 const A_BOX_RETURNS_AFTER: Duration = Duration::from_millis(100);
 const TIME_FOR_THE_LAST_LOOK: Duration = Duration::from_millis(500);
+const CONTROL: &str = "web-preview-control";
 const PNG: &str = "png";
 const SHOTS: &str = "shots";
 const LAST_ID: &str = "last-id";
@@ -154,6 +156,7 @@ fn retire(mut cdp: Box<dyn Cdp>, mut process: Box<dyn BrowserProcess>) -> Result
 
 struct PromptOrder {
     feedback: Feedback,
+    control: Control,
     shots: Vec<(FrozenFrame, PathBuf)>,
     answer: Answers,
 }
@@ -161,11 +164,17 @@ struct PromptOrder {
 fn write_prompts(orders: Receiver<PromptOrder>) {
     for PromptOrder {
         feedback,
+        control,
         shots,
         answer,
     } in orders
     {
-        let draft = write_prompt(&feedback, &shots, prompt::compose, annotated);
+        let draft = write_prompt(
+            &feedback,
+            &shots,
+            |feedback, shots| prompt::compose(feedback, shots, &control),
+            annotated,
+        );
         reply(answer, draft.map(|draft| plain(Reply::Prompt(draft))));
     }
 }
@@ -457,6 +466,14 @@ impl State {
         })
     }
 
+    pub(super) fn observed_since_the_load(&self) -> Observed {
+        self.recorder.observe(self.load_since, false)
+    }
+
+    pub(super) fn take_a_step(&self, id: u64, step: Step) -> Result<Annotation> {
+        self.board.step(id, step)
+    }
+
     pub(super) fn view(&mut self) -> SessionView {
         if self.frozen.is_none() && !self.addresses.can_tell_apart(&self.url) {
             self.begin_the_next_target();
@@ -488,6 +505,7 @@ impl State {
             tabs: self.tabs(),
             now: Some(self.moment()),
             load_since: Some(self.load_since),
+            agent_waits: Some(self.board.has_an_agent_waiting_at(Instant::now())),
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -905,10 +923,16 @@ impl State {
 
     fn tidy_shots(&self) -> Result<()> {
         let mut needed = self.board.frozen_pictures();
-        let marked = self.board.feedback().frames;
+        let Feedback {
+            frames,
+            annotations,
+            ..
+        } = self.board.feedback();
+        let reported = annotations.into_iter().filter_map(|a| a.review.after);
         needed.extend(
-            marked
+            frames
                 .into_iter()
+                .chain(reported.map(|after| after.frame))
                 .chain(self.frozen.clone())
                 .map(|f| f.path),
         );
@@ -939,6 +963,7 @@ impl State {
             frame,
             mark,
             comment,
+            review: Review::default(),
         };
         let added = annotation.clone();
         self.board.change_feedback(move |feedback| {
@@ -1000,6 +1025,7 @@ struct Worker {
     own_restart: Option<u64>,
     keeper: Sender<Errand>,
     prompts: Sender<PromptOrder>,
+    control: Control,
     behind_marks: Vec<PromptBehindMarks>,
     stopping: Option<Stopping>,
     lease: Duration,
@@ -1084,10 +1110,6 @@ pub(super) fn replaced_meanwhile() -> Error {
         ErrorCode::Conflict,
         "その間にページが別のものに替わったため、この操作は実行しませんでした。今のページでもう一度操作してください",
     )
-}
-
-fn no_annotation(id: u64) -> Error {
-    Error::new(ErrorCode::NotFound, format!("注釈 {id} はありません"))
 }
 
 impl Worker {
@@ -1672,6 +1694,10 @@ impl Worker {
             ))),
             Request::Close => return self.end("閉じる操作で終了しました", Some(answer)),
             Request::FeedbackList => Ok(Reply::Feedback(self.state.board.feedback())),
+            Request::FeedbackAwait if self.ending.is_none() => {
+                self.state.board.an_agent_waits_at(Instant::now());
+                Ok(Reply::Feedback(self.state.board.feedback()))
+            }
             _ if self.ending.is_some() => Err(self.end_error()),
             request
                 if needs_a_running_page(&request)
@@ -1687,7 +1713,8 @@ impl Worker {
                 mark,
                 comment,
             } => return self.add_annotation(frame, mark, comment, answer),
-            Request::FeedbackEdit { id, comment } => self.edit_annotation(id, comment),
+            Request::FeedbackEdit { id, comment } => checked_comment(comment)
+                .and_then(|comment| self.take_a_step(id, Step::Rewrite(comment))),
             Request::FeedbackDelete { id } => self.delete_annotation(id),
             Request::FeedbackClear => {
                 if !self.state.board.feedback().annotations.is_empty() {
@@ -1698,6 +1725,31 @@ impl Worker {
                 Ok(Reply::Done)
             }
             Request::FeedbackPrompt => return self.order_prompt(answer),
+            Request::FeedbackStart { id } => self.take_a_step(id, Step::Start),
+            Request::FeedbackAsk { id, text } => self.take_a_step(id, Step::Ask(text)),
+            Request::FeedbackReport {
+                id,
+                text,
+                picture: false,
+            } => self.take_a_step(id, Step::Report(text, None)),
+            Request::FeedbackReport { id, text, .. } => {
+                return self.report_with_a_picture(id, text, answer);
+            }
+            Request::FeedbackReply { id, text } => self.take_a_step(id, Step::Reply(text)),
+            Request::FeedbackAccept { seen } => {
+                let changed = seen.changed;
+                self.take_a_step(seen.id, Step::Accept { changed })
+            }
+            Request::FeedbackHand { seen } => {
+                let board = &self.state.board;
+                board.change_feedback(|feedback| review::hand(feedback, &seen));
+                Ok(Reply::Feedback(board.feedback()))
+            }
+            Request::FeedbackPutAway { seen } => {
+                let board = &self.state.board;
+                board.change_feedback(|feedback| review::drop_the_accepted(feedback, &seen));
+                Ok(Reply::Feedback(board.feedback()))
+            }
             Request::Notes => Ok(self.state.listed_notes()),
             Request::NotesClear => {
                 self.state.clear_the_notes();
@@ -1859,22 +1911,24 @@ impl Worker {
         reply(answer, added.map(plain));
     }
 
-    fn edit_annotation(&mut self, id: u64, comment: String) -> Result<Reply> {
-        let comment = checked_comment(comment)?;
-        let board = &self.state.board;
-        let is_there = |a: &Annotation| a.id == id;
-        if !board.feedback().annotations.iter().any(is_there) {
-            return Err(no_annotation(id));
+    fn take_a_step(&mut self, id: u64, step: Step) -> Result<Reply> {
+        let annotation = self.state.take_a_step(id, step)?;
+        Ok(Reply::Annotation(Box::new(annotation)))
+    }
+
+    fn report_with_a_picture(&mut self, id: u64, text: String, answer: Answers) {
+        let feedback = self.state.board.feedback();
+        let may_report = review::check(&feedback, id, &Step::Report(text.clone(), None));
+        let frame = feedback.frame_of(id).cloned();
+        let frame = may_report.and_then(|()| frame.ok_or_else(|| no_annotation(id)));
+        match (frame, &mut self.live) {
+            (Ok(frame), Some(live)) => {
+                let finding = Finding { id, text, frame };
+                live.page.photograph_a_finding(&self.state, finding, answer);
+            }
+            (Ok(_), None) => reply(answer, Err(not_ready(&self.state.phase))),
+            (Err(error), _) => reply(answer, Err(error)),
         }
-        let edited = board.change_feedback(|feedback| {
-            let annotation = feedback.annotations.iter_mut().find(|a| a.id == id);
-            annotation.map(|annotation| {
-                annotation.comment = comment;
-                annotation.clone()
-            })
-        });
-        let edited = edited.ok_or_else(|| no_annotation(id))?;
-        Ok(Reply::Annotation(Box::new(edited)))
     }
 
     fn delete_annotation(&mut self, id: u64) -> Result<Reply> {
@@ -1910,14 +1964,18 @@ impl Worker {
 
     fn compose_prompt(&mut self, answer: Answers) {
         let feedback = self.state.board.feedback();
-        if feedback.annotations.is_empty() {
-            let error = Error::new(ErrorCode::NotFound, "注釈がありません");
-            return reply(answer, Err(error));
+        let is_open = |a: &Annotation| a.review.progress.waits_for_the_agent();
+        if !feedback.annotations.iter().any(is_open) {
+            return reply(answer, Err(prompt::nothing_to_hand_over(&feedback)));
         }
         if let Err(error) = self.state.tidy_shots() {
             return reply(answer, Err(error));
         }
-        let named = feedback.frames.iter().map(|frame| {
+        let is_needed = |frame: &&FrozenFrame| {
+            let mut marks = feedback.annotations.iter();
+            marks.any(|a| a.frame == frame.id && is_open(a))
+        };
+        let named = feedback.frames.iter().filter(is_needed).map(|frame| {
             let id = self.state.shots.next_id()?;
             Ok((frame.clone(), self.state.shots.path(id, "annotated")))
         });
@@ -1928,6 +1986,7 @@ impl Worker {
         self.prompts
             .send(PromptOrder {
                 feedback,
+                control: self.control.clone(),
                 shots,
                 answer,
             })
@@ -2033,6 +2092,10 @@ impl Host {
             own_restart: None,
             keeper,
             prompts,
+            control: Control {
+                program: std::env::current_exe().unwrap_or_else(|_| CONTROL.into()),
+                repo: config.identity.clone(),
+            },
             behind_marks: Vec::new(),
             stopping: None,
             lease: config.lease,
@@ -2420,6 +2483,7 @@ mod tests {
     use crate::limits::{MAX_HOST_JSON, PROTOCOL_VERSION};
     use crate::model::Target;
     use crate::outbox::Outgoing;
+    use crate::review::{Progress, Seen};
     use crate::service::Server;
     use crate::testkit::{FakeBrowser, FakeCdp, FakeLauncher, scratch, short_scratch};
     use crate::wire::{
@@ -2734,6 +2798,158 @@ mod tests {
         assert_eq!(stage.feedback().annotations.len(), MAX_ANNOTATIONS);
         stage.ask(Request::FeedbackClear).unwrap();
         assert!(stage.feedback().annotations.is_empty());
+    }
+
+    fn marked() -> (Stage, FrozenFrame, u64) {
+        let stage = Stage::opened();
+        let frame = stage.freeze();
+        let id = mark_id(&stage, frame.id);
+        stage.ask(Request::Unfreeze).unwrap();
+        (stage, frame, id)
+    }
+
+    fn review_of(stage: &Stage, id: u64) -> Review {
+        let feedback = stage.feedback();
+        let annotation = feedback.annotations.into_iter().find(|a| a.id == id);
+        annotation.expect("the annotation is there").review
+    }
+
+    fn report(id: u64, picture: bool) -> Request {
+        let text = "余白を 16px にしました".into();
+        Request::FeedbackReport { id, text, picture }
+    }
+
+    fn seen(stage: &Stage) -> Vec<Seen> {
+        let annotations = stage.feedback().annotations;
+        annotations.iter().map(Annotation::seen).collect()
+    }
+
+    #[test]
+    fn an_annotation_goes_to_the_agent_and_back_until_the_person_accepts_it() {
+        let (stage, frame, id) = marked();
+        assert_eq!(stage.view().agent_waits, Some(false));
+        let waiting = stage.ask_from_shell(Request::FeedbackAwait);
+        assert!(matches!(waiting, Ok(Reply::Feedback(_))), "{waiting:?}");
+        assert_eq!(stage.view().agent_waits, Some(true));
+
+        let hand = Request::FeedbackHand { seen: seen(&stage) };
+        stage.ask(hand).unwrap();
+        assert_eq!(review_of(&stage, id).progress, Progress::Handed);
+        stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        assert_eq!(review_of(&stage, id).progress, Progress::Working);
+
+        let data = STANDARD.encode(written_as_png(&white(800, 600)));
+        let taken = Ok(json!({ "data": data }));
+        stage.browser.cdp.answer("Page.captureScreenshot", taken);
+        let scrolled = Ok(json!({ "result": { "value": [0, 120.5] } }));
+        stage.browser.cdp.answer("Runtime.evaluate", scrolled);
+        let reported = annotation(stage.ask_from_shell(report(id, true)));
+        let after = reported.review.after.clone().unwrap();
+        assert_eq!(reported.review.progress, Progress::Reported);
+        assert_eq!(after.frame.viewport, frame.viewport);
+        assert_eq!(after.frame.scroll, Some((0.0, 120.5)));
+        assert_eq!(
+            (after.frame.css_width, after.frame.css_height),
+            (400.0, 300.0)
+        );
+        assert_eq!(read_from_png(&after.frame.path).width, 800);
+        assert!(stage.view().frozen.is_none());
+
+        let text = "まだ狭いです".into();
+        stage.ask(Request::FeedbackReply { id, text }).unwrap();
+        assert_eq!(review_of(&stage, id).progress, Progress::Handed);
+        let old = reported.seen();
+        let accept = |seen| Request::FeedbackAccept { seen };
+        assert_eq!(code(stage.ask(accept(old))), ErrorCode::Conflict);
+        let unread = stage.ask_from_shell(report(id, false));
+        assert_eq!(code(unread), ErrorCode::Conflict);
+        stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        let again = annotation(stage.ask_from_shell(report(id, false)));
+        assert_eq!(again.review.after, None);
+        assert_eq!(again.review.talk.len(), 3);
+        stage.ask(accept(again.seen())).unwrap();
+        assert_eq!(review_of(&stage, id).progress, Progress::Accepted);
+        assert_eq!(
+            code(stage.ask_from_shell(Request::FeedbackStart { id })),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            code(stage.ask(Request::FeedbackPrompt)),
+            ErrorCode::NotFound
+        );
+        let put_away = Request::FeedbackPutAway { seen: seen(&stage) };
+        stage.ask(put_away).unwrap();
+        assert!(stage.feedback().frames.is_empty());
+    }
+
+    #[test]
+    fn a_finding_on_another_screen_or_page_is_refused_and_reports_nothing() {
+        let (stage, _, id) = marked();
+        stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        let before = review_of(&stage, id);
+        let refused = |told: &str| {
+            let calls = stage.calls_during(|| {
+                let error = stage.ask_from_shell(report(id, true)).unwrap_err();
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(error.message.contains(told), "{error}");
+            });
+            assert!(!methods(&calls).contains(&"Page.captureScreenshot"));
+            assert_eq!(review_of(&stage, id), before);
+        };
+        let resize = |viewport| Request::SetViewport { viewport };
+        let annotated = stage.view().viewport;
+        let other = Viewport::custom(1111, 700).unwrap();
+        stage.ask(resize(other)).unwrap();
+        refused(&format!("viewport {}", annotated.name()));
+        stage.ask(resize(annotated)).unwrap();
+        stage.open("http://localhost:3000/other");
+        refused("/other");
+        stage.open(HOME);
+        stage.freeze();
+        refused("固定");
+        assert_eq!(
+            annotation(stage.ask_from_shell(report(id, false)))
+                .review
+                .progress,
+            Progress::Reported
+        );
+    }
+
+    #[test]
+    fn a_finding_is_not_reported_when_the_comment_or_the_page_changes_meanwhile() {
+        let (stage, _, id) = marked();
+        let start = || stage.ask_from_shell(Request::FeedbackStart { id }).unwrap();
+        start();
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let count = stage.browser.cdp.calls_of("Page.captureScreenshot").len();
+        let late = stage.later(report(id, true));
+        stage.wait_for_calls("Page.captureScreenshot", count + 1);
+        let comment = "やはり色を変える".to_owned();
+        stage.ask(Request::FeedbackEdit { id, comment }).unwrap();
+        stage.browser.cdp.release("Page.captureScreenshot");
+        let refused = wait_for(&late).map(|answer| answer.reply);
+        assert_eq!(code(refused), ErrorCode::Conflict);
+        assert_eq!(review_of(&stage, id).progress, Progress::Written);
+
+        start();
+        stage.browser.cdp.hold("Page.captureScreenshot");
+        let count = stage.browser.cdp.calls_of("Page.captureScreenshot").len();
+        let late = stage.later(report(id, true));
+        stage.wait_for_calls("Page.captureScreenshot", count + 1);
+        stage.commit(HOME);
+        let refused = wait_for(&late).map(|answer| answer.reply);
+        assert_eq!(code(refused), ErrorCode::Conflict);
+        assert_eq!(review_of(&stage, id).progress, Progress::Working);
+    }
+
+    #[test]
+    fn a_wait_is_no_longer_shown_once_the_agent_is_gone() {
+        let board = Board::new(1, None);
+        let now = Instant::now();
+        assert!(!board.has_an_agent_waiting_at(now));
+        board.an_agent_waits_at(now);
+        assert!(board.has_an_agent_waiting_at(now + Duration::from_secs(1)));
+        assert!(!board.has_an_agent_waiting_at(now + Duration::from_secs(4)));
     }
 
     fn started_at(now_ms: u64, files: TempDir) -> Stage {
@@ -3062,10 +3278,14 @@ mod tests {
 
         let annotated = directory.path().join("annotated.png");
         let shots = [(frozen.clone(), annotated.clone())];
+        let control = Control {
+            program: CONTROL.into(),
+            repo: "/work".into(),
+        };
         let draft = write_prompt(
             &stage.feedback(),
             &shots,
-            prompt::compose,
+            |feedback, shots| prompt::compose(feedback, shots, &control),
             |frame, marks| {
                 let mut image = read_from_png(&frame.path);
                 draw_marks(&mut image, frame, marks);

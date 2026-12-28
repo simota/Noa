@@ -4,7 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::model::{Feedback, TabView};
+use crate::error::Result;
+use crate::model::{Annotation, Feedback, TabView};
+use crate::review::{self, Step};
+
+const A_WAIT_IS_SHOWN_FOR: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Count {
@@ -32,6 +36,7 @@ struct Entries {
     windows: BTreeSet<u64>,
     last_window: u64,
     last_cli: Option<Instant>,
+    last_wait: Option<Instant>,
     over: Option<String>,
     feedback: Feedback,
     browser: Option<PathBuf>,
@@ -65,6 +70,7 @@ impl Board {
                 windows: BTreeSet::new(),
                 last_window: 0,
                 last_cli: None,
+                last_wait: None,
                 over: None,
                 feedback: Feedback::default(),
                 browser,
@@ -276,6 +282,15 @@ impl Board {
         last.is_some_and(|used| used.elapsed() < lease)
     }
 
+    pub fn an_agent_waits_at(&self, now: Instant) {
+        self.entries().last_wait = Some(now);
+    }
+
+    pub fn has_an_agent_waiting_at(&self, now: Instant) -> bool {
+        let last = self.entries().last_wait;
+        last.is_some_and(|last| now.duration_since(last) < A_WAIT_IS_SHOWN_FOR)
+    }
+
     pub fn is_unused_at(&self, now: Instant, lease: Duration) -> bool {
         let entries = self.entries();
         let used = entries.last_cli.unwrap_or(self.started);
@@ -302,6 +317,11 @@ impl Board {
 
     pub fn feedback_revision(&self) -> u64 {
         self.entries().feedback.revision
+    }
+
+    pub fn step(&self, id: u64, step: Step) -> Result<Annotation> {
+        review::check(&self.feedback(), id, &step)?;
+        self.change_feedback(|feedback| review::take(feedback, id, step))
     }
 
     pub fn change_feedback<T>(&self, change: impl FnOnce(&mut Feedback) -> T) -> T {

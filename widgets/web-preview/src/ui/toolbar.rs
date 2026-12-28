@@ -880,6 +880,7 @@ mod tests {
                 feedback: Feedback::default(),
                 prompt: None,
                 selected: None,
+                still: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
@@ -1128,6 +1129,7 @@ mod tests {
             tab: 0,
             turn: 0,
             tabs: Vec::new(),
+            agent_waits: None,
         }
     }
 
@@ -1140,6 +1142,7 @@ mod tests {
             css_width: 1280.0,
             css_height: 800.0,
             path: "/shots/1.png".into(),
+            scroll: None,
         }
     }
 

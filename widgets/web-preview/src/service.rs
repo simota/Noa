@@ -49,6 +49,7 @@ pub(crate) fn may_change_the_session(request: &Request) -> bool {
             | Request::PageWidth
             | Request::FeedbackList
             | Request::FeedbackPrompt
+            | Request::FeedbackAwait
     )
 }
 

@@ -16,10 +16,12 @@ use noa_gpui_text::TextStore;
 use web_preview::error::{ErrorCode, Result};
 use web_preview::feedback::send::{AgentPane, Courier, CourierEvent};
 use web_preview::limits::{MAX_COMMENT_CHARS, MAX_PROMPT_BYTES};
-use web_preview::model::{Annotation, Feedback, Mark, PromptDraft};
+use web_preview::model::{Feedback, Mark, PromptDraft};
+use web_preview::review::{Progress, Seen};
 use web_preview::wire::Request;
 
 use super::panel::{Action, Mode, Panel, UiState};
+use super::review::{Conversation, Handing, counted, look_of, not_handed_over};
 use crate::appearance::{font, space};
 use crate::chrome::destructive;
 use crate::chrome::emphasis::{Emphasis, button};
@@ -64,7 +66,15 @@ impl Post for Courier {
 type StartPost = Box<dyn Fn(Wake) -> Box<dyn Post>>;
 
 struct Noted {
-    rows: Vec<[String; 3]>,
+    rows: Vec<[String; 4]>,
+}
+
+const COLUMNS: [usize; 4] = [0, 3, 1, 2];
+
+pub(super) fn number_of(feedback: &Feedback, id: u64) -> Option<String> {
+    let row = feedback.annotations.iter().position(|a| a.id == id)?;
+    let [number, ..] = Noted::of(feedback).rows.swap_remove(row);
+    Some(number)
 }
 
 impl Noted {
@@ -88,6 +98,7 @@ impl Noted {
                 format!("{}-{}", screen + 1, frames[screen].1),
                 target,
                 comment.to_owned(),
+                look_of(annotation.review.progress).label.into_owned(),
             ]
         });
         Self {
@@ -102,7 +113,7 @@ impl TableData for Noted {
     }
 
     fn cell(&self, row: usize, column: usize) -> Cow<'_, str> {
-        self.rows[row][column].as_str().into()
+        self.rows[row][COLUMNS[column]].as_str().into()
     }
 }
 
@@ -120,13 +131,10 @@ struct Editor {
 struct Notes {
     summary: WidgetId,
     table: WidgetId,
-    rows: Vec<[String; 3]>,
+    rows: Vec<[String; 4]>,
     editor: Editor,
-}
-
-fn selected(state: &UiState) -> Option<&Annotation> {
-    let id = state.selected?;
-    state.feedback.annotations.iter().find(|a| a.id == id)
+    handing: Handing,
+    conversation: Conversation,
 }
 
 impl Notes {
@@ -138,9 +146,10 @@ impl Notes {
             Some(section),
             TableView::new(
                 vec![
-                    TableColumn::new("番号", font(48.0)),
-                    TableColumn::new("対象", font(104.0)),
-                    TableColumn::new("コメント", font(120.0)).flex(1.0),
+                    TableColumn::new("番号", font(44.0)),
+                    TableColumn::new("状態", font(76.0)),
+                    TableColumn::new("対象", font(80.0)),
+                    TableColumn::new("コメント", font(100.0)).flex(1.0),
                 ],
                 Noted { rows: Vec::new() },
             )
@@ -148,6 +157,9 @@ impl Notes {
             .row_height(font(ROW_HEIGHT)),
         );
         tree.set_accessible_label(table, "注釈の一覧");
+        let handing = Handing::build(tree, section);
+
+        let conversation = Conversation::build(tree, parent);
 
         let section = tree.insert(Some(parent), group());
         let title = tree.insert(Some(section), Text::Note.label(""));
@@ -171,6 +183,8 @@ impl Notes {
             summary,
             table,
             rows: Vec::new(),
+            handing,
+            conversation,
             editor: Editor {
                 section,
                 title,
@@ -184,13 +198,16 @@ impl Notes {
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, state: &UiState) {
+    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
         let annotations = &state.feedback.annotations;
         let count = annotations.len();
         let summary = match (count, state.mode) {
             (0, Mode::Browse) => HOW_TO_MARK.to_owned(),
             (0, Mode::Annotate) => HOW_TO_MARK_NOW.to_owned(),
-            _ => format!("{count} 件。番号の後ろは画像の枠の番号です"),
+            _ => format!(
+                "{count} 件{}。番号の後ろは画像の枠の番号です",
+                counted(state)
+            ),
         };
         set_label(tree, self.summary, summary);
         tree.set_hidden(self.table, count == 0);
@@ -214,6 +231,11 @@ impl Notes {
             }
         });
         self.sync_editor(tree, state, chosen);
+        let has_unsaved = annotations.iter().any(|a| {
+            a.review.progress == Progress::Written && self.editor.drafts.contains_key(&a.id)
+        });
+        self.handing.sync(tree, state, has_unsaved);
+        self.conversation.sync(tree, text, state);
     }
 
     fn sync_editor(&mut self, tree: &mut UiTree, state: &UiState, row: Option<usize>) {
@@ -224,7 +246,7 @@ impl Notes {
                 annotations.any(|a| a.id == *id && a.comment != *draft)
             });
         }
-        let annotation = selected(state);
+        let annotation = state.chosen();
         if editor.armed != annotation.map(|a| a.id) {
             editor.armed = None;
         }
@@ -236,7 +258,7 @@ impl Notes {
         let draft = editor.drafts.get(&annotation.id);
         let comment = draft.unwrap_or(&annotation.comment).clone();
         let length = comment.chars().count();
-        let [number, target, _] = &self.rows[row];
+        let [number, target, ..] = &self.rows[row];
         set_label(tree, editor.title, format!("注釈 {number}: {target}"));
         let state_of_comment = if length > MAX_COMMENT_CHARS {
             format!(
@@ -255,6 +277,11 @@ impl Notes {
     }
 
     fn handle(&mut self, message: &Message, tree: &UiTree, state: &UiState) -> Vec<Action> {
+        let mut reviewed = self.handing.handle(message, state);
+        reviewed.extend(self.conversation.handle(message, state));
+        if !reviewed.is_empty() {
+            return reviewed;
+        }
         let editor = &mut self.editor;
         let source = message.source;
         if source == self.table && message.downcast_ref::<RowSelectionChanged>().is_some() {
@@ -266,7 +293,7 @@ impl Notes {
                 .map(|a| a.id);
             return vec![Action::Select(id)];
         }
-        let Some(annotation) = selected(state) else {
+        let Some(annotation) = state.chosen() else {
             return Vec::new();
         };
         let id = annotation.id;
@@ -309,6 +336,7 @@ struct Prompt {
     about: WidgetId,
     again: WidgetId,
     composed: Option<PromptDraft>,
+    put_aside: Option<(PromptDraft, String)>,
     awaits_the_list: bool,
     asked_for: Option<u64>,
 }
@@ -332,12 +360,14 @@ impl Prompt {
             about,
             again,
             composed: None,
+            put_aside: None,
             awaits_the_list: false,
             asked_for: None,
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, state: &UiState) {
+    fn sync(&mut self, tree: &mut UiTree, state: &UiState) -> bool {
+        let mut says_something_new = false;
         let draft = match &state.prompt {
             Some(Ok(draft)) => Some(draft),
             _ => None,
@@ -345,8 +375,19 @@ impl Prompt {
         self.awaits_the_list =
             draft.is_none() && state.feedback.revision == 0 && self.is_edited(tree);
         if self.composed.as_ref() != draft && !self.awaits_the_list {
+            if let Some(composed) = self.composed.take() {
+                self.put_aside = Some((composed, self.text(tree).to_owned()));
+            }
             self.composed = draft.cloned();
-            let text = draft.map(|draft| draft.text.clone()).unwrap_or_default();
+            let text = match draft {
+                Some(draft) => {
+                    let last = self.put_aside.take();
+                    let kept = last.and_then(|(last, text)| rewritten_for(&last, text, draft));
+                    says_something_new = kept.is_none();
+                    kept.unwrap_or_else(|| draft.text.clone())
+                }
+                None => String::new(),
+            };
             tree.update::<TextView, _>(self.view, |view, cx| {
                 view.set_text(cx, text);
                 view.select(cx, 0..0);
@@ -354,6 +395,9 @@ impl Prompt {
         }
         let reason = match &state.prompt {
             Some(Ok(_)) => None,
+            _ if !state.feedback.annotations.is_empty() && !has_something_to_send(state) => Some(
+                "渡す注釈はありません。すべてあなたの返事を待っているか、完了しています".to_owned(),
+            ),
             _ if state.feedback.annotations.is_empty() => {
                 Some("注釈を付けると、ここにプロンプトができます".to_owned())
             }
@@ -362,7 +406,7 @@ impl Prompt {
             None => Some(COMPOSING.into()),
         };
         let failed = matches!(&state.prompt, Some(Err(error)) if error.code != ErrorCode::TooLarge);
-        tree.set_hidden(self.again, !failed || state.feedback.annotations.is_empty());
+        tree.set_hidden(self.again, !failed || !has_something_to_send(state));
         tree.set_hidden(self.reason, reason.is_none());
         tree.set_hidden(self.view, reason.is_some());
         tree.set_hidden(self.about, reason.is_some());
@@ -371,6 +415,7 @@ impl Prompt {
             let about = about_prompt(self.text(tree).len(), draft);
             set_label(tree, self.about, about);
         }
+        says_something_new
     }
 
     fn text<'a>(&self, tree: &'a UiTree) -> &'a str {
@@ -419,8 +464,28 @@ impl Prompt {
     }
 }
 
+fn rewritten_for(last: &PromptDraft, text: String, next: &PromptDraft) -> Option<String> {
+    let rewritten = |text: String| {
+        let pictures = last.screenshots.iter().zip(&next.screenshots);
+        pictures.fold(text, |text, (last, next)| {
+            text.replace(
+                last.to_string_lossy().as_ref(),
+                next.to_string_lossy().as_ref(),
+            )
+        })
+    };
+    let says_the_same = last.screenshots.len() == next.screenshots.len()
+        && rewritten(last.text.clone()) == next.text;
+    says_the_same.then(|| rewritten(text))
+}
+
+fn has_something_to_send(state: &UiState) -> bool {
+    let mut annotations = state.feedback.annotations.iter();
+    annotations.any(|a| a.review.progress.waits_for_the_agent())
+}
+
 fn has_a_list(state: &UiState) -> bool {
-    state.lost.is_none() && !state.feedback.annotations.is_empty()
+    state.lost.is_none() && has_something_to_send(state)
 }
 
 fn about_prompt(bytes: usize, draft: &PromptDraft) -> String {
@@ -455,7 +520,7 @@ struct Delivery {
     hint: WidgetId,
     outcome: WidgetId,
     chosen: Option<AgentPane>,
-    sending: Option<AgentPane>,
+    sending: Option<(AgentPane, Vec<Seen>)>,
     result: Option<Look>,
     start: StartPost,
     post: Option<Box<dyn Post>>,
@@ -515,7 +580,7 @@ impl Delivery {
             sendable && self.usable_pane().is_some() && self.sending.is_none(),
         );
         let refusal = self.chosen.as_ref().and_then(|pane| pane.refusal.as_ref());
-        let hint = if let Some(pane) = &self.sending {
+        let hint = if let Some((pane, _)) = &self.sending {
             format!("{}へ送信しています…", title_of(pane))
         } else if let Some(refusal) = refusal {
             format!("送信できません: {refusal}。ペインの一覧を開くと調べ直します")
@@ -602,7 +667,7 @@ impl Delivery {
                 (&self.post, self.usable_pane(), prompt.to_send(tree))
         {
             post.send(pane, text);
-            self.sending = Some(pane.clone());
+            self.sending = Some((pane.clone(), not_handed_over(state)));
             self.result = None;
         }
         Vec::new()
@@ -649,12 +714,16 @@ impl Delivery {
                     self.show(Listing::Failed(error.message));
                 }
                 CourierEvent::Sent { pane, result } => {
-                    let Some(sent) = self.sending.take_if(|sent| sent.id == pane) else {
+                    let Some((sent, seen)) = self.sending.take_if(|(sent, _)| sent.id == pane)
+                    else {
                         continue;
                     };
                     let title = title_of(&sent);
                     if result.is_ok() {
                         actions.push(Action::Notice(format!("{title}へプロンプトを送信しました")));
+                        if !seen.is_empty() {
+                            actions.push(Action::Request(Request::FeedbackHand { seen }));
+                        }
                     }
                     self.result = Some(outcome(&title, &result));
                 }
@@ -789,10 +858,8 @@ impl Panel for FeedbackPanel {
     }
 
     fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, state: &UiState) {
-        self.notes.sync(tree, state);
-        let composed_before = self.prompt.composed.clone();
-        self.prompt.sync(tree, state);
-        if self.prompt.composed.is_some() && self.prompt.composed != composed_before {
+        self.notes.sync(tree, text, state);
+        if self.prompt.sync(tree, state) {
             self.delivery.result = None;
         }
         self.delivery.sync(tree, text, &self.prompt);
@@ -825,22 +892,22 @@ impl Panel for FeedbackPanel {
     }
 }
 
-fn pressed(message: &Message, button: WidgetId) -> bool {
+pub(super) fn pressed(message: &Message, button: WidgetId) -> bool {
     message.source == button && message.downcast_ref::<ButtonClicked>().is_some()
 }
 
-fn set_label(tree: &mut UiTree, label: WidgetId, text: impl Into<String>) {
+pub(super) fn set_label(tree: &mut UiTree, label: WidgetId, text: impl Into<String>) {
     tree.update::<Label, _>(label, |label, cx| label.set_text(cx, text));
 }
 
-fn gap(points: f32) -> LayoutSize<noa_gpui_core::style::LengthPercentage> {
+pub(super) fn gap(points: f32) -> LayoutSize<noa_gpui_core::style::LengthPercentage> {
     LayoutSize {
         width: length(space(points)),
         height: length(space(points)),
     }
 }
 
-fn group() -> Container {
+pub(super) fn group() -> Container {
     Container::new(Style {
         flex_direction: FlexDirection::Column,
         gap: gap(8.0),
@@ -853,7 +920,7 @@ fn group() -> Container {
     })
 }
 
-fn actions() -> Container {
+pub(super) fn actions() -> Container {
     Container::wrapping_row(space(8.0), space(8.0)).align_items(AlignItems::CENTER)
 }
 
@@ -870,8 +937,9 @@ mod tests {
     use web_preview::error::Error;
     use web_preview::link::{HostLink, LinkEvent};
     use web_preview::model::{
-        CssRect, ElementInfo, FrozenFrame, Load, Phase, SessionView, Viewport,
+        Annotation, CssRect, ElementInfo, FrozenFrame, Load, Phase, SessionView, Viewport,
     };
+    use web_preview::review::{Said, Speaker};
     use web_preview::wire::Reply;
 
     use super::*;
@@ -936,6 +1004,7 @@ mod tests {
             tab: 0,
             turn: 0,
             tabs: Vec::new(),
+            agent_waits: None,
         }
     }
 
@@ -963,6 +1032,7 @@ mod tests {
             frame,
             mark,
             comment: comment.into(),
+            review: Default::default(),
         }
     }
 
@@ -975,6 +1045,7 @@ mod tests {
             css_width: 1280.0,
             css_height: 800.0,
             path: PathBuf::new(),
+            scroll: None,
         };
         Feedback {
             revision: 1,
@@ -1035,6 +1106,7 @@ mod tests {
                 feedback: feedback(),
                 prompt: draft("本文"),
                 selected: None,
+                still: None,
                 resized: Asked::Never,
                 added: Asked::Never,
                 inspected: Asked::Never,
@@ -1256,6 +1328,166 @@ mod tests {
         bench.state.prompt = draft("新しい本文");
         bench.sync();
         assert_eq!(bench.panel.prompt.text(&bench.tree), "新しい本文");
+    }
+
+    #[test]
+    fn an_edit_survives_a_prompt_that_only_names_new_pictures() {
+        let mut bench = Bench::new();
+        let with_picture = |path: &str, text: &str| {
+            Some(Ok(PromptDraft {
+                revision: 1,
+                text: format!("{text}\n画像: {path}"),
+                screenshots: vec![path.into()],
+                shortened: false,
+            }))
+        };
+        bench.state.prompt = with_picture("/s/1-2.png", "本文");
+        bench.sync();
+        bench.input(bench.panel.prompt.view, Event::Text("先に".into()));
+        bench.state.prompt = None;
+        bench.sync();
+        assert_eq!(bench.panel.prompt.text(&bench.tree), "");
+        bench.state.prompt = with_picture("/s/1-3.png", "本文");
+        bench.sync();
+        let text = bench.panel.prompt.text(&bench.tree);
+        assert_eq!(text, "先に本文\n画像: /s/1-3.png");
+
+        bench.state.prompt = with_picture("/s/1-4.png", "別の本文");
+        bench.sync();
+        let text = bench.panel.prompt.text(&bench.tree);
+        assert_eq!(text, "別の本文\n画像: /s/1-4.png");
+    }
+
+    fn put(bench: &mut Bench, id: u64, progress: Progress, talk: &[(Speaker, &str)]) {
+        let annotation = &mut bench.state.feedback.annotations[id as usize - 1];
+        annotation.review.changed += 1;
+        annotation.review.progress = progress;
+        annotation.review.talk = talk
+            .iter()
+            .map(|(by, text)| Said {
+                by: *by,
+                text: (*text).into(),
+            })
+            .collect();
+    }
+
+    fn agent_waits(bench: &mut Bench, waits: Option<bool>) {
+        bench.state.view.as_mut().unwrap().agent_waits = waits;
+        bench.sync();
+    }
+
+    #[test]
+    fn a_waiting_agent_is_handed_exactly_the_annotations_on_show() {
+        let mut bench = Bench::new();
+        let hand = bench.panel.notes.handing.hand();
+        assert!(bench.tree.is_hidden(hand), "the service is too old");
+        agent_waits(&mut bench, Some(false));
+        assert!(bench.tree.is_hidden(hand), "nothing was ever handed over");
+        put(&mut bench, 2, Progress::Accepted, &[]);
+        agent_waits(&mut bench, Some(true));
+        assert!(!bench.tree.is_hidden(hand));
+        let seen = [0, 2].map(|at: usize| bench.state.feedback.annotations[at].seen());
+        assert_eq!(
+            bench.press(hand),
+            [
+                Action::Request(Request::FeedbackHand { seen: seen.into() }),
+                Action::SetMode(Mode::Browse),
+            ]
+        );
+        for id in [1, 3] {
+            put(&mut bench, id, Progress::Handed, &[]);
+        }
+        bench.sync();
+        assert!(bench.tree.is_hidden(hand), "it cannot be handed over twice");
+    }
+
+    #[test]
+    fn an_unsaved_comment_keeps_the_annotations_from_being_handed_over() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(true));
+        bench.select(1);
+        let hand = bench.panel.notes.handing.hand();
+        assert!(bench.tree.is_enabled(hand));
+        bench.input(bench.panel.notes.editor.area, Event::Text("追記".into()));
+        assert!(!bench.tree.is_enabled(hand));
+    }
+
+    #[test]
+    fn a_report_is_accepted_or_sent_back_with_words() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        bench.select(1);
+        let [section, words, accept, send] = bench.panel.notes.conversation.widgets();
+        assert!(bench.tree.is_hidden(section));
+        put(
+            &mut bench,
+            1,
+            Progress::Reported,
+            &[(Speaker::Agent, "直した")],
+        );
+        bench.sync();
+        assert!(!bench.tree.is_hidden(section));
+        assert!(!bench.tree.is_enabled(send));
+        let seen = bench.state.feedback.annotations[0].seen();
+        assert_eq!(
+            bench.press(accept),
+            [Action::Request(Request::FeedbackAccept { seen })]
+        );
+
+        bench.input(words, Event::Text("まだ低い".into()));
+        assert!(bench.tree.is_enabled(send));
+        let reply = Request::FeedbackReply {
+            id: 1,
+            text: "まだ低い".into(),
+        };
+        assert_eq!(bench.press(send), [Action::Request(reply)]);
+        assert_eq!(
+            bench.tree.get::<TextArea>(words).unwrap().text(),
+            "まだ低い"
+        );
+        let talk = [(Speaker::Agent, "直した"), (Speaker::Person, "まだ低い")];
+        put(&mut bench, 1, Progress::Handed, &talk);
+        bench.sync();
+        assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "");
+        assert!(bench.tree.is_hidden(accept));
+    }
+
+    #[test]
+    fn a_reply_under_way_stays_with_its_annotation() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        for id in [1, 2] {
+            put(
+                &mut bench,
+                id,
+                Progress::Asked,
+                &[(Speaker::Agent, "どちら")],
+            );
+        }
+        bench.select(1);
+        let [_, words, ..] = bench.panel.notes.conversation.widgets();
+        bench.input(words, Event::Text("左".into()));
+        bench.select(2);
+        assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "");
+        bench.select(1);
+        assert_eq!(bench.tree.get::<TextArea>(words).unwrap().text(), "左");
+    }
+
+    #[test]
+    fn what_was_pasted_into_a_pane_counts_as_handed_over() {
+        let mut bench = Bench::new();
+        agent_waits(&mut bench, Some(false));
+        bench.choose(vec![pane(1, None)], 0);
+        bench.press(bench.panel.delivery.send);
+        let annotations = bench.state.feedback.annotations.iter();
+        let seen: Vec<_> = annotations.map(Annotation::seen).collect();
+        let actions = bench.receive(CourierEvent::Sent {
+            pane: 1,
+            result: Ok(()),
+        });
+        let handed = Action::Request(Request::FeedbackHand { seen });
+        assert_eq!(actions.last(), Some(&handed));
+        assert_eq!(actions.len(), 2);
     }
 
     #[test]

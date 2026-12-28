@@ -42,6 +42,7 @@ fn draw_boxes(image: &mut Rgba, css_width: f64, notes: &[Note]) {
             frame: 0,
             mark: Mark::Region(note.rect.unwrap_or(nowhere)),
             comment: String::new(),
+            review: Default::default(),
         })
         .collect();
     let overlay = Overlay {

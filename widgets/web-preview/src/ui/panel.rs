@@ -4,7 +4,8 @@ use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
-    ConsoleEntry, ElementInfo, Feedback, FrameMeta, NetworkEntry, PromptDraft, SessionView, Target,
+    Annotation, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame, NetworkEntry,
+    PromptDraft, SessionView, Target,
 };
 use web_preview::wire::{InputEvent, Request};
 
@@ -12,6 +13,12 @@ use web_preview::wire::{InputEvent, Request};
 pub(crate) enum Mode {
     Browse,
     Annotate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Before,
+    After,
 }
 
 pub(crate) struct UiState {
@@ -25,12 +32,47 @@ pub(crate) struct UiState {
     pub feedback: Feedback,
     pub prompt: Option<Result<PromptDraft>>,
     pub selected: Option<u64>,
+    pub still: Option<(u64, Side)>,
     pub resized: Asked,
     pub added: Asked,
     pub inspected: Asked,
     pub frozen: Asked,
     pub opened: Asked,
     pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl UiState {
+    pub fn chosen(&self) -> Option<&Annotation> {
+        let id = self.selected?;
+        self.feedback.annotations.iter().find(|a| a.id == id)
+    }
+
+    pub fn frame_of(&self, side: Side) -> Option<&FrozenFrame> {
+        let annotation = self.chosen()?;
+        match side {
+            Side::Before => self.feedback.frame_of(annotation.id),
+            Side::After => Some(&annotation.review.after.as_ref()?.frame),
+        }
+    }
+
+    pub fn takes_reviews(&self) -> bool {
+        let view = self.view.as_ref();
+        self.lost.is_none() && view.is_some_and(|view| view.agent_waits.is_some())
+    }
+
+    pub fn has_a_waiting_agent(&self) -> bool {
+        let view = self.view.as_ref();
+        self.lost.is_none() && view.is_some_and(|view| view.agent_waits == Some(true))
+    }
+
+    pub fn forget_a_still_that_is_gone(&mut self) {
+        let is_there = |(id, side): &(u64, Side)| {
+            self.mode == Mode::Browse
+                && self.selected == Some(*id)
+                && self.frame_of(*side).is_some()
+        };
+        self.still = self.still.filter(is_there);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +95,7 @@ impl Asked {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
+    Show(Option<Side>),
     Request(Request),
     FrameTaken(u64),
     SetMode(Mode),

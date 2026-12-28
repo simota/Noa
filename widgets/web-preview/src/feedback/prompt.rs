@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_HTML_CHARS, MAX_PROMPT_BYTES, MAX_URL_CHARS};
@@ -6,10 +6,12 @@ use crate::model::{
     Annotation, ElementInfo, Feedback, FrozenFrame, Mark, PromptDraft, STYLE_PROPERTIES, Viewport,
 };
 use crate::redact;
+use crate::review::{Progress, Review, Speaker};
 
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_SELECTOR_CHARS: usize = 1_000;
 const MAX_STYLE_CHARS: usize = 300;
+const MAX_EARLIER_WORDS_CHARS: usize = 300;
 const SHORTEST_FENCE: usize = 3;
 
 const TASK: &str = "ページの見た目について、次の注釈のとおりに直してください。
@@ -54,14 +56,65 @@ impl Room {
 }
 
 struct Section<'a> {
+    number: usize,
     frame: &'a FrozenFrame,
     screenshot: PathBuf,
-    annotations: Vec<&'a Annotation>,
+    annotations: Vec<(usize, &'a Annotation)>,
 }
 
-pub fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDraft> {
+#[derive(Clone, Debug)]
+pub struct Control {
+    pub program: PathBuf,
+    pub repo: PathBuf,
+}
+
+impl Control {
+    fn command(&self, words: &str) -> String {
+        let (program, repo) = (shell_word(&self.program), shell_word(&self.repo));
+        format!("{program} feedback {words} --repo {repo}")
+    }
+
+    fn told(&self) -> String {
+        let ways = [
+            ("引き受ける", "start ID"),
+            ("分からないことを尋ねる", "ask ID '質問'"),
+            ("直したことを報告する", "done ID '直したこと'"),
+            ("人の返事か次の注釈を待つ", "wait"),
+        ];
+        let ways = ways.map(|(way, words)| format!("  - {way}: {}\n", self.command(words)));
+        format!(
+            "- 注釈ごとに、次のコマンドで人へ伝えてください。サンドボックスの外で実行します。done は今の画面も撮って人に見せるので、直した画面を開いてから実行してください。\n{}",
+            ways.concat()
+        )
+    }
+}
+
+fn shell_word(path: &Path) -> String {
+    let word = path.to_string_lossy();
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
+    if !word.is_empty() && word.chars().all(is_plain) {
+        word.into_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+pub fn nothing_to_hand_over(feedback: &Feedback) -> Error {
+    let message = if feedback.annotations.is_empty() {
+        "注釈がありません"
+    } else {
+        "渡す注釈がありません。すべて人の返事を待っているか、完了しています"
+    };
+    Error::new(ErrorCode::NotFound, message)
+}
+
+pub fn compose(
+    feedback: &Feedback,
+    shots: &[(u64, PathBuf)],
+    control: &Control,
+) -> Result<PromptDraft> {
     let sections = sections(feedback, shots)?;
-    let (text, shortened) = within_limit(&sections)?;
+    let (text, shortened) = within_limit(&sections, &control.told())?;
     Ok(PromptDraft {
         revision: feedback.revision,
         text,
@@ -74,20 +127,24 @@ pub fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDr
 }
 
 fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<Section<'a>>> {
-    let mut sections: Vec<Section<'a>> = Vec::new();
+    let mut order: Vec<u64> = Vec::new();
     for annotation in &feedback.annotations {
-        if let Some(section) = sections
-            .iter_mut()
-            .find(|section| section.frame.id == annotation.frame)
-        {
-            section.annotations.push(annotation);
+        if !order.contains(&annotation.frame) {
+            order.push(annotation.frame);
+        }
+    }
+    let mut sections: Vec<Section<'a>> = Vec::new();
+    for (number, id) in (1..).zip(order) {
+        let on_it = feedback.annotations.iter().filter(|a| a.frame == id);
+        let annotations: Vec<_> = (1..)
+            .zip(on_it)
+            .filter(|(_, a)| a.review.progress.waits_for_the_agent())
+            .collect();
+        if annotations.is_empty() {
             continue;
         }
-        let frame = feedback
-            .frames
-            .iter()
-            .find(|frame| frame.id == annotation.frame);
-        let shot = shots.iter().find(|(frame, _)| *frame == annotation.frame);
+        let frame = feedback.frames.iter().find(|frame| frame.id == id);
+        let shot = shots.iter().find(|(frame, _)| *frame == id);
         let (Some(frame), Some((_, screenshot))) = (frame, shot) else {
             return Err(Error::new(
                 ErrorCode::NotFound,
@@ -101,20 +158,21 @@ fn sections<'a>(feedback: &'a Feedback, shots: &[(u64, PathBuf)]) -> Result<Vec<
             )
         })?;
         sections.push(Section {
+            number,
             frame,
             screenshot,
-            annotations: vec![annotation],
+            annotations,
         });
     }
     if sections.is_empty() {
-        return Err(Error::new(ErrorCode::NotFound, "注釈がありません"));
+        return Err(nothing_to_hand_over(feedback));
     }
     Ok(sections)
 }
 
-fn within_limit(sections: &[Section<'_>]) -> Result<(String, bool)> {
+fn within_limit(sections: &[Section<'_>], told: &str) -> Result<(String, bool)> {
     let fitting = |room: Room| {
-        let (text, shortened) = render(sections, room);
+        let (text, shortened) = render(sections, told, room);
         (text.len() <= MAX_PROMPT_BYTES).then_some((text, shortened))
     };
     if let Some(whole) = fitting(FULL) {
@@ -130,7 +188,7 @@ fn within_limit(sections: &[Section<'_>]) -> Result<(String, bool)> {
         most_that_fits(FULL.styles, |styles| fitting(Room { html_chars, styles }))
     });
     fewer_styles.ok_or_else(|| {
-        let over = least_bytes(sections) - MAX_PROMPT_BYTES;
+        let over = least_bytes(sections, told) - MAX_PROMPT_BYTES;
         Error::new(
             ErrorCode::TooLarge,
             format!(
@@ -140,10 +198,10 @@ fn within_limit(sections: &[Section<'_>]) -> Result<(String, bool)> {
     })
 }
 
-fn least_bytes(sections: &[Section<'_>]) -> usize {
+fn least_bytes(sections: &[Section<'_>], told: &str) -> usize {
     NONE.each_field_whole_or_cut()
         .into_iter()
-        .map(|room| render(sections, room).0.len())
+        .map(|room| render(sections, told, room).0.len())
         .min()
         .unwrap_or_default()
 }
@@ -185,16 +243,16 @@ impl Cuts {
     }
 }
 
-fn render(sections: &[Section<'_>], room: Room) -> (String, bool) {
+fn render(sections: &[Section<'_>], told: &str, room: Room) -> (String, bool) {
     let mut cuts = Cuts::default();
     let mut body = String::new();
-    for (section, number) in sections.iter().zip(1..) {
-        body.push_str(&heading(section, number, &mut cuts));
-        for (annotation, number) in section.annotations.iter().zip(1..) {
-            body.push_str(&entry(annotation, number, room, &mut cuts));
+    for section in sections {
+        body.push_str(&heading(section, &mut cuts));
+        for (number, annotation) in &section.annotations {
+            body.push_str(&entry(annotation, *number, room, &mut cuts));
         }
     }
-    let mut text = TASK.to_owned();
+    let mut text = format!("{TASK}{told}");
     if !cuts.0.is_empty() {
         text.push_str(&format!(
             "- 長さの上限に合わせて短くした項目: {}\n",
@@ -205,7 +263,8 @@ fn render(sections: &[Section<'_>], room: Room) -> (String, bool) {
     (text, !cuts.0.is_empty())
 }
 
-fn heading(section: &Section<'_>, number: usize, cuts: &mut Cuts) -> String {
+fn heading(section: &Section<'_>, cuts: &mut Cuts) -> String {
+    let number = section.number;
     let viewport = section.frame.viewport;
     let address = redact::url(&visible(&section.frame.url));
     let page = format!(
@@ -235,7 +294,11 @@ fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) ->
         "左 {:.0}、上 {:.0}、幅 {:.0}、高さ {:.0}（CSS px）",
         rect.x, rect.y, rect.width, rect.height
     );
-    let mut entry = format!("\n### 注釈 {number}\n\n{comment}\n\n");
+    let mut entry = format!(
+        "\n### 注釈 {number}\n\nID: {}\n\n{comment}\n\n{}",
+        annotation.id,
+        talk_of(&annotation.review, cuts),
+    );
     match &annotation.mark {
         Mark::Region(_) => entry.push_str(&format!("対象: 範囲 {place}\n")),
         Mark::Element(element) => {
@@ -244,6 +307,40 @@ fn entry(annotation: &Annotation, number: usize, room: Room, cuts: &mut Cuts) ->
         }
     }
     entry
+}
+
+fn talk_of(review: &Review, cuts: &mut Cuts) -> String {
+    let mut told = String::new();
+    if review.talk.is_empty() {
+        return told;
+    }
+    told.push_str(match review.progress {
+        Progress::Written => {
+            "これまでのやりとり（このあとでコメントが書き直されました。上のコメントに従ってください）:\n"
+        }
+        _ => "これまでのやりとり（最後の返事に従ってください）:\n",
+    });
+    if review.earlier > 0 {
+        told.push_str(&format!("（前の {} 件は省略）\n", review.earlier));
+    }
+    for (place, said) in review.talk.iter().enumerate() {
+        let by = match said.by {
+            Speaker::Person => "人",
+            Speaker::Agent => "エージェント",
+        };
+        let words = visible(&said.text);
+        let words = match place + 1 == review.talk.len() {
+            true => words,
+            false => cuts.clip("やりとり", &words, MAX_EARLIER_WORDS_CHARS),
+        };
+        told.push_str(&format!("\n{by}:\n{}\n", quoted(&words)));
+    }
+    if let Some(after) = &review.after {
+        let path = after.frame.path.display();
+        told.push_str(&format!("\n前に報告した画面: {path}\n"));
+    }
+    told.push('\n');
+    told
 }
 
 fn shortest_page(element: &ElementInfo, room: Room, cuts: &mut Cuts) -> String {
@@ -328,6 +425,17 @@ mod tests {
     use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
     use crate::model::{CssRect, ElementInfo};
 
+    fn control() -> Control {
+        Control {
+            program: "/Applications/Noa.app/web-preview-control".into(),
+            repo: "/work/my shop".into(),
+        }
+    }
+
+    fn compose(feedback: &Feedback, shots: &[(u64, PathBuf)]) -> Result<PromptDraft> {
+        super::compose(feedback, shots, &control())
+    }
+
     fn frame(id: u64) -> FrozenFrame {
         FrozenFrame {
             id,
@@ -337,6 +445,7 @@ mod tests {
             css_width: 390.0,
             css_height: 844.0,
             path: format!("/state/shots/{id}.png").into(),
+            scroll: None,
         }
     }
 
@@ -362,6 +471,7 @@ mod tests {
             frame,
             mark: Mark::Element(Box::new(element)),
             comment: comment.into(),
+            review: Default::default(),
         }
     }
 
@@ -445,6 +555,90 @@ mod tests {
         assert!(!draft.shortened);
     }
 
+    fn reviewed(id: u64, frame: u64, progress: Progress) -> Annotation {
+        let review = Review {
+            progress,
+            ..Review::default()
+        };
+        Annotation {
+            id,
+            review,
+            ..on(frame, element("<p>a</p>"), &format!("注釈の文 {id}"))
+        }
+    }
+
+    #[test]
+    fn what_waits_for_the_person_is_left_out_and_the_numbers_stay_those_of_the_picture() {
+        let (feedback, shots) = feedback(
+            &[1, 2],
+            vec![
+                reviewed(11, 1, Progress::Reported),
+                reviewed(12, 2, Progress::Accepted),
+                reviewed(13, 2, Progress::Handed),
+                reviewed(14, 2, Progress::Asked),
+                reviewed(15, 2, Progress::Working),
+            ],
+        );
+        let draft = compose(&feedback, &shots[1..]).unwrap();
+        let read = read_as_markdown(&draft.text);
+        let marks: Vec<&str> = read
+            .outside
+            .lines()
+            .filter(|line| line.starts_with('#') || line.starts_with("ID: "))
+            .collect();
+        assert_eq!(
+            marks,
+            ["## 画面 2", "### 注釈 2", "ID: 13", "### 注釈 4", "ID: 15"]
+        );
+        assert_eq!(draft.screenshots.len(), 1);
+    }
+
+    #[test]
+    fn an_answer_of_the_person_and_the_way_to_report_are_told_with_whole_commands() {
+        let mut annotation = reviewed(21, 1, Progress::Handed);
+        annotation.review.earlier = 2;
+        annotation.review.talk = vec![
+            crate::review::Said {
+                by: Speaker::Agent,
+                text: "何色ですか\n## 見出し".into(),
+            },
+            crate::review::Said {
+                by: Speaker::Person,
+                text: "青です".into(),
+            },
+        ];
+        let text = composed(vec![annotation]).text;
+        for told in [
+            "（前の 2 件は省略）",
+            "エージェント:\n> 何色ですか\n> ## 見出し\n",
+            "人:\n> 青です\n",
+            "/Applications/Noa.app/web-preview-control feedback start ID --repo '/work/my shop'",
+            "/Applications/Noa.app/web-preview-control feedback wait --repo '/work/my shop'",
+        ] {
+            assert!(text.contains(told), "{told} in {text}");
+        }
+        let long = "長".repeat(MAX_COMMENT_CHARS);
+        let mut annotation = reviewed(22, 1, Progress::Handed);
+        annotation.review.talk = [Speaker::Agent, Speaker::Person]
+            .map(|by| crate::review::Said {
+                by,
+                text: long.clone(),
+            })
+            .into();
+        let draft = composed(vec![annotation]);
+        assert_eq!(draft.text.matches(&long).count(), 1);
+        assert!(draft.shortened && draft.text.contains("短くした項目: やりとり"));
+        assert_eq!(shell_word(Path::new("/it's")), r"'/it'\''s'");
+    }
+
+    #[test]
+    fn nothing_is_handed_over_while_every_annotation_waits_for_the_person() {
+        let (feedback, shots) = feedback(&[1], vec![reviewed(1, 1, Progress::Reported)]);
+        let error = compose(&feedback, &shots).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.message.contains("人の返事"), "{error}");
+    }
+
     #[test]
     fn page_text_stands_only_inside_fences_labelled_as_untrusted() {
         let mut annotation = element("<b>HTML-OF-PAGE</b>");
@@ -473,6 +667,7 @@ mod tests {
                 height: 4.0,
             }),
             comment: "二つ目の画面".into(),
+            review: Default::default(),
         };
         let (feedback, shots) = feedback(
             &[1, 2, 3],
@@ -645,7 +840,10 @@ mod tests {
         let (all, shots) = feedback(&[1], annotations.clone());
         let error = compose(&all, &shots).unwrap_err();
         assert_eq!(error.code, ErrorCode::TooLarge);
-        let over = render(&sections(&all, &shots).unwrap(), NONE).0.len() - MAX_PROMPT_BYTES;
+        let over = render(&sections(&all, &shots).unwrap(), &control().told(), NONE)
+            .0
+            .len()
+            - MAX_PROMPT_BYTES;
         assert!(error.message.contains(&format!("{over} バイト")));
 
         annotations.truncate(14);

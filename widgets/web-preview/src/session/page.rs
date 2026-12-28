@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::devtools::{ABORTED, path_in, shown_exception, shown_title, shown_url, text_of};
+use super::devtools::{ABORTED, path_in, short, shown_exception, shown_title, shown_url, text_of};
 use super::host::State;
 use super::inspect::{
     self, Aim, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput,
@@ -17,11 +17,14 @@ use super::inspect::{
 use super::{Answer, Origin};
 use crate::browser::{BLANK, CallId, Cdp, CdpEvent, CdpSignal, Order, is_blank};
 use crate::error::{Error, ErrorCode, Result};
-use crate::limits::{MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE};
+use crate::limits::{
+    MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE, MAX_NAME_CHARS,
+};
 use crate::model::{
     FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, Outline, Sight, Sought, Target,
     Viewport,
 };
+use crate::review::{After, Step as ReviewStep};
 use crate::wire::{
     Button, HistoryStep, InputEvent, Mods, Reply, Request, Shot, UploadTo, replaced_by_another_open,
 };
@@ -144,7 +147,15 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::FeedbackEdit { .. }
         | Request::FeedbackDelete { .. }
         | Request::FeedbackClear
-        | Request::FeedbackPrompt => true,
+        | Request::FeedbackPrompt
+        | Request::FeedbackAwait
+        | Request::FeedbackStart { .. }
+        | Request::FeedbackAsk { .. }
+        | Request::FeedbackReport { picture: false, .. }
+        | Request::FeedbackHand { .. }
+        | Request::FeedbackReply { .. }
+        | Request::FeedbackAccept { .. }
+        | Request::FeedbackPutAway { .. } => true,
         Request::Open { .. }
         | Request::History { .. }
         | Request::SetViewport { .. }
@@ -159,6 +170,7 @@ pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
         | Request::Evaluate { .. }
         | Request::Screenshot { full_page: true }
         | Request::NoteAdd { .. }
+        | Request::FeedbackReport { picture: true, .. }
         | Request::RecordStart
         | Request::Freeze => false,
         Request::At { request, .. } | Request::InTab { request, .. } => {
@@ -297,6 +309,11 @@ enum Then {
     Captured {
         full_page: bool,
     },
+    FindingScrolledTo(Box<Finding>),
+    FindingCaptured {
+        finding: Box<Finding>,
+        scroll: Option<(f64, f64)>,
+    },
     Stopped {
         begun: u64,
         child: Option<String>,
@@ -364,6 +381,12 @@ pub(super) enum Purpose {
     Description,
     Annotation { frame: u64, comment: String },
     Note { text: String, selector: String },
+}
+
+pub(super) struct Finding {
+    pub id: u64,
+    pub text: String,
+    pub frame: FrozenFrame,
 }
 
 struct Giving {
@@ -2511,6 +2534,38 @@ impl Page {
         job
     }
 
+    pub(super) fn photograph_a_finding(
+        &mut self,
+        state: &State,
+        finding: Finding,
+        answer: Answers,
+    ) {
+        if let Err(error) = shows_the_same(state, &finding.frame) {
+            return reply(answer, Err(error));
+        }
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return reply(answer, Err(error)),
+        };
+        let job = self.begin(place, Some(answer), true, WhenLate::Timeout);
+        let (x, y) = finding.frame.scroll.unwrap_or_default();
+        let then = Then::FindingScrolledTo(Box::new(finding));
+        self.send("Runtime.evaluate", scroll_to(x, y), Some(job), then);
+    }
+
+    fn give_up_the_findings_of_the_last_document(&mut self) {
+        let is_of_a_finding = |Sent { step, .. }: &Sent| match step.then {
+            Then::FindingScrolledTo(_) | Then::FindingCaptured { .. } => step.job,
+            _ => None,
+        };
+        let lost: Vec<u64> = self.steps.values().filter_map(is_of_a_finding).collect();
+        for job in lost {
+            let moved = "撮影中にページが移動しました。報告していません。読み込みが終わってからもう一度実行してください";
+            self.finish(job, Err(Error::new(ErrorCode::Conflict, moved)));
+            self.forget(job);
+        }
+    }
+
     fn photograph(&mut self, job: u64, full_page: bool) {
         if full_page {
             self.send(
@@ -2808,8 +2863,9 @@ impl Page {
 
     fn show_picture(&mut self, state: &mut State, taken: &Taken) {
         let css_scale = f64::from(Viewport::SCALE) * page_scale_in(&taken.metrics);
-        let stored =
-            picture_in(&taken.picture).and_then(|picture| store_frozen(state, picture, css_scale));
+        let scrolled = Scrolled::in_metrics(&taken.metrics);
+        let stored = picture_in(&taken.picture)
+            .and_then(|picture| store_frozen(state, picture, css_scale, (scrolled.x, scrolled.y)));
         if let Err(error) = stored {
             return self.fail_freeze(state, error);
         }
@@ -2818,10 +2874,7 @@ impl Page {
             let runs_on = |hold: &Hold| hold.not_stopped.contains(session);
             taken.held_sessions.contains(session) && !self.hold.as_ref().is_some_and(runs_on)
         });
-        self.in_picture = Some(InPicture {
-            scrolled: Scrolled::in_metrics(&taken.metrics),
-            sessions,
-        });
+        self.in_picture = Some(InPicture { scrolled, sessions });
         if let Some(freezing) = self.freezing.take() {
             let frozen = Box::new(state.view());
             reply(freezing.answer, Ok(plain(Reply::Session(frozen))));
@@ -3233,6 +3286,17 @@ impl Page {
             Then::Captured { .. } => {
                 let shot = picture_in(answer).and_then(|picture| shot_of(state, picture));
                 self.finish(job, shot);
+            }
+            Then::FindingScrolledTo(finding) => {
+                let scroll = &answer["result"]["value"];
+                let scroll = scroll[0].as_f64().zip(scroll[1].as_f64());
+                let then = Then::FindingCaptured { finding, scroll };
+                self.capture(json!({"format": "png"}), Some(job), then);
+            }
+            Then::FindingCaptured { finding, scroll } => {
+                let reported =
+                    picture_in(answer).and_then(|picture| report(state, picture, *finding, scroll));
+                self.finish(job, reported);
             }
             Then::Nothing
             | Then::Uploaded { .. }
@@ -3681,6 +3745,7 @@ impl Page {
         }
         self.begin_the_next_live_stretch(state);
         self.photograph_the_new_document();
+        self.give_up_the_findings_of_the_last_document();
     }
 
     fn show_arrival(&mut self, state: &mut State, arrival: Option<Arrival>) {
@@ -4115,7 +4180,82 @@ fn shot_of(state: &mut State, picture: Picture) -> Result<Answer> {
     })
 }
 
-fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<()> {
+fn scroll_to(x: f64, y: f64) -> Value {
+    let expression = format!(
+        "(() => {{
+            const isThere = Math.abs(scrollX - {x}) < 1 && Math.abs(scrollY - {y}) < 1;
+            if (!isThere) scrollTo({{ left: {x}, top: {y}, behavior: 'instant' }});
+            return [scrollX, scrollY];
+        }})()"
+    );
+    json!({ "expression": expression, "returnByValue": true })
+}
+
+fn shows_the_same(state: &State, frame: &FrozenFrame) -> Result<()> {
+    let conflict = |reason: String| {
+        let message = format!(
+            "{reason}。報告していません。合わせてからもう一度実行するか、--no-picture で言葉だけを伝えてください"
+        );
+        Err(Error::new(ErrorCode::Conflict, message))
+    };
+    if state.shown_load() != Load::Loaded {
+        return conflict("このタブのページは読み込みを終えていません".into());
+    }
+    if state.viewport != frame.viewport {
+        return conflict(format!(
+            "注釈は画面サイズ {} に付いていますが、このタブは {} です（viewport {} で合わせられます）",
+            frame.viewport.name(),
+            state.viewport.name(),
+            frame.viewport.name(),
+        ));
+    }
+    let (annotated, shown) = (path_in(&frame.url).to_owned(), state.shown_address());
+    if annotated != path_in(&shown) {
+        return conflict(format!(
+            "注釈は {} に付いていますが、このタブは {} です（open で開くか、--tab で選べます）",
+            short(&annotated, MAX_NAME_CHARS),
+            short(path_in(&shown), MAX_NAME_CHARS),
+        ));
+    }
+    Ok(())
+}
+
+fn report(
+    state: &mut State,
+    picture: Picture,
+    finding: Finding,
+    scroll: Option<(f64, f64)>,
+) -> Result<Answer> {
+    let Finding { id, text, .. } = finding;
+    let shot = state.shots.next_id()?;
+    let path = state.store_shot(shot, "after", &picture.png)?;
+    let scale = f64::from(Viewport::SCALE);
+    let observed = state.observed_since_the_load();
+    let after = After {
+        frame: FrozenFrame {
+            id: shot,
+            url: state.shown_address(),
+            title: state.title.clone(),
+            viewport: state.viewport,
+            css_width: f64::from(picture.width) / scale,
+            css_height: f64::from(picture.height) / scale,
+            path,
+            scroll,
+        },
+        errors: observed.errors,
+        failed_requests: observed.failed_requests,
+    };
+    let step = ReviewStep::Report(text, Some(Box::new(after)));
+    let annotation = state.take_a_step(id, step)?;
+    Ok(plain(Reply::Annotation(Box::new(annotation))))
+}
+
+fn store_frozen(
+    state: &mut State,
+    picture: Picture,
+    css_scale: f64,
+    scroll: (f64, f64),
+) -> Result<()> {
     let id = state.shots.next_id()?;
     let path = state.store_shot(id, "frozen", &picture.png)?;
     let frame = FrozenFrame {
@@ -4126,6 +4266,7 @@ fn store_frozen(state: &mut State, picture: Picture, css_scale: f64) -> Result<(
         css_width: f64::from(picture.width) / css_scale,
         css_height: f64::from(picture.height) / css_scale,
         path,
+        scroll: Some(scroll),
     };
     state.freeze(frame, Arc::new(picture.png));
     Ok(())
@@ -4326,9 +4467,10 @@ fn refusal(then: &Then, error: Error) -> Error {
             ErrorCode::InvalidRequest,
             "ファイルを渡せませんでした。ファイル選択の input 要素を指定してください",
         ),
-        Then::CaptureAll | Then::Captured { .. } => {
-            (ErrorCode::Unavailable, "画面を撮影できませんでした")
-        }
+        Then::CaptureAll
+        | Then::Captured { .. }
+        | Then::FindingScrolledTo(_)
+        | Then::FindingCaptured { .. } => (ErrorCode::Unavailable, "画面を撮影できませんでした"),
         _ => (
             ErrorCode::Unavailable,
             "ブラウザが操作を受け付けませんでした",
@@ -6578,6 +6720,7 @@ mod tests {
                 css_width,
                 css_height,
                 path: "/shots/7.png".into(),
+                scroll: None,
             };
             self.state.freeze(shown, Arc::default());
             self.page.follow_watchers(&self.state);

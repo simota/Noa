@@ -11,6 +11,7 @@ use crate::model::{
     FrameMeta, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline, PromptDraft,
     Recording, SessionView, Sight, Sought, Target, Viewport,
 };
+use crate::review::Seen;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,6 +234,32 @@ pub enum Request {
     },
     FeedbackClear,
     FeedbackPrompt,
+    FeedbackAwait,
+    FeedbackStart {
+        id: u64,
+    },
+    FeedbackAsk {
+        id: u64,
+        text: String,
+    },
+    FeedbackReport {
+        id: u64,
+        text: String,
+        picture: bool,
+    },
+    FeedbackHand {
+        seen: Vec<Seen>,
+    },
+    FeedbackReply {
+        id: u64,
+        text: String,
+    },
+    FeedbackAccept {
+        seen: Seen,
+    },
+    FeedbackPutAway {
+        seen: Vec<Seen>,
+    },
     At {
         target: u64,
         request: Box<Request>,

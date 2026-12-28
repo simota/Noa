@@ -14,7 +14,8 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{MAX_CLIENT_JSON, MAX_HOST_JSON, PROTOCOL_VERSION};
 use crate::link::{HostLink, LinkEvent};
 use crate::paths;
-use crate::service::{self, ReadBefore, may_change_the_session, unanswered};
+use crate::rules::About;
+use crate::service::{self, ReadBefore, unanswered};
 use crate::session::Answer;
 use crate::wire::{self, ClientMessage, Event, Reply, Request, ServerMessage};
 
@@ -151,7 +152,7 @@ impl Client {
         self.last_id += 1;
         let id = self.last_id;
         send(&self.stream, &request_message(id, request))?;
-        let may_have_changed = may_change_the_session(request);
+        let may_have_changed = request.rules().may_change_the_session();
         match self.read_until(deadline, |message, blob| match message {
             ServerMessage::Reply {
                 id: answered,
@@ -314,7 +315,8 @@ impl HostLink for Link {
         let id = next_id(&self.last_id);
         let request = match self.shown_tab.load(Ordering::Relaxed) {
             0 => request,
-            _ if request.is_about_the_tabs() => request,
+            _ if request.rules().about == About::TheTabs => request,
+            _ if matches!(request, Request::InTab { .. }) => request,
             tab => request.in_tab(tab),
         };
         self.order(Order::Request { id, request });

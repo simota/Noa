@@ -321,18 +321,6 @@ impl Request {
         let request = Box::new(self);
         Request::InTab { tab, request }
     }
-
-    pub fn is_about_the_tabs(&self) -> bool {
-        matches!(
-            self,
-            Request::Attach
-                | Request::Close
-                | Request::InTab { .. }
-                | Request::TabNew { .. }
-                | Request::TabSelect { .. }
-                | Request::TabClose { .. }
-        )
-    }
 }
 
 pub fn replaced_by_another_open() -> Error {

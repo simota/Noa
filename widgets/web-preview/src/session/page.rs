@@ -114,81 +114,11 @@ pub(super) fn held_for_annotating() -> Error {
     )
 }
 
-pub(super) fn needs_a_running_page(request: &Request) -> bool {
-    let is_answered = matches!(
-        request.inside(),
-        Request::Evaluate { .. } | Request::Screenshot { .. }
-    );
-    !is_answered && !is_answered_while_frozen(request.inside())
-}
-
 pub(super) fn held_with_a_relative() -> Error {
     Error::new(
         ErrorCode::Conflict,
         "このタブとつながっているページが注釈のために固定されていて、このページも止まっています。注釈モードを終えてからもう一度実行してください",
     )
-}
-
-pub(super) fn is_answered_while_frozen(request: &Request) -> bool {
-    match request {
-        Request::Attach
-        | Request::Status
-        | Request::Restart { .. }
-        | Request::Close
-        | Request::Console { .. }
-        | Request::Network { .. }
-        | Request::Inspect { .. }
-        | Request::Observe { .. }
-        | Request::Screenshot { full_page: false }
-        | Request::Steps
-        | Request::StepsStop
-        | Request::StepsClear
-        | Request::Notes
-        | Request::PageWidth
-        | Request::NotesClear
-        | Request::RecordStop { .. }
-        | Request::Unfreeze
-        | Request::DismissChooser { .. }
-        | Request::FeedbackList
-        | Request::FeedbackAdd { .. }
-        | Request::FeedbackEdit { .. }
-        | Request::FeedbackDelete { .. }
-        | Request::FeedbackClear
-        | Request::FeedbackPrompt
-        | Request::FeedbackAwait
-        | Request::FeedbackStart { .. }
-        | Request::FeedbackAsk { .. }
-        | Request::FeedbackReport { picture: false, .. }
-        | Request::FeedbackHand { .. }
-        | Request::FeedbackReply { .. }
-        | Request::FeedbackAccept { .. }
-        | Request::FeedbackPutAway { .. } => true,
-        Request::Open { .. }
-        | Request::History { .. }
-        | Request::SetViewport { .. }
-        | Request::Resize { .. }
-        | Request::Input { .. }
-        | Request::Click { .. }
-        | Request::Type { .. }
-        | Request::Press { .. }
-        | Request::Probe { .. }
-        | Request::Outline { .. }
-        | Request::Upload { .. }
-        | Request::Evaluate { .. }
-        | Request::Screenshot { full_page: true }
-        | Request::StepsReplay { .. }
-        | Request::NoteAdd { .. }
-        | Request::FeedbackReport { picture: true, .. }
-        | Request::FeedbackOffer { .. }
-        | Request::FeedbackTry { .. }
-        | Request::FeedbackChoose { .. }
-        | Request::RecordStart
-        | Request::Freeze => false,
-        Request::At { request, .. } | Request::InTab { request, .. } => {
-            is_answered_while_frozen(request)
-        }
-        Request::TabNew { .. } | Request::TabSelect { .. } | Request::TabClose { .. } => false,
-    }
 }
 
 fn is_input_of(stretch: u64, request: &Request) -> bool {
@@ -1530,7 +1460,7 @@ impl Page {
         }
         let waiting = std::mem::take(&mut self.waiting).into_iter();
         let (acts, evaluations): (VecDeque<_>, VecDeque<_>) =
-            waiting.partition(|(_, request)| needs_a_running_page(request));
+            waiting.partition(|(_, request)| request.rules().needs_a_running_page());
         self.waiting = acts;
         self.stop_acting(state, "つながっているページが注釈のために固定されたため");
         self.waiting = evaluations;
@@ -5762,7 +5692,7 @@ mod tests {
             (Request::Unfreeze, true),
         ] {
             for request in [request.clone(), request.at(3)] {
-                let answered = is_answered_while_frozen(&request);
+                let answered = request.rules().is_answered_while_held();
                 assert_eq!(answered, is_answered, "{request:?}");
             }
         }

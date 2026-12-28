@@ -14,7 +14,7 @@ use super::film::{Film, PlacedNote, Shown, Sight, already_recording, no_recordin
 use super::inspect::Place;
 use super::page::{
     Abandoned, Answers, Finding, Limits, Page, Purpose, Unprepared, held_for_annotating,
-    held_with_a_relative, is_answered_while_frozen, needs_a_running_page, plain, reply,
+    held_with_a_relative, plain, reply,
 };
 use super::replay::Course;
 use super::steps::{Hands, Heard, How, Place as PlaceOfAStep, StepBook};
@@ -37,8 +37,9 @@ use crate::model::{
 use crate::outbox::Outbox;
 use crate::proposal::{Choice, Proposal, Trial};
 use crate::review::{self, Progress, Review, Seen, Speaker, Step, no_annotation, no_proposal};
+use crate::rules::Replay;
 use crate::steps::Deed;
-use crate::wire::{HistoryStep, InputEvent, MarkRequest, Reply, Request, replaced_by_another_open};
+use crate::wire::{HistoryStep, MarkRequest, Reply, Request, replaced_by_another_open};
 use crate::{frame, paths, policy, recordings};
 
 const QUEUE: usize = 64;
@@ -1189,25 +1190,6 @@ fn speaker(origin: Origin) -> Speaker {
     }
 }
 
-fn interferes_with_a_replay(request: &Request) -> bool {
-    match request {
-        Request::Input { event, .. } => {
-            !matches!(event, InputEvent::Move { .. } | InputEvent::Wheel { .. })
-        }
-        Request::Open { .. }
-        | Request::History { .. }
-        | Request::SetViewport { .. }
-        | Request::Resize { .. }
-        | Request::Click { .. }
-        | Request::Type { .. }
-        | Request::Press { .. }
-        | Request::Upload { .. }
-        | Request::Freeze
-        | Request::StepsClear => true,
-        _ => false,
-    }
-}
-
 fn is_replaying() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -1861,7 +1843,7 @@ impl Worker {
             request = *inside;
             is_aimed = true;
         }
-        if self.course.is_some() && interferes_with_a_replay(&request) {
+        if self.course.is_some() && request.rules().replay == Replay::IsDisturbed {
             match origin {
                 Origin::Cli => return reply(answer, Err(is_replaying())),
                 Origin::Widget(_) => {
@@ -1882,7 +1864,7 @@ impl Worker {
             .live
             .as_ref()
             .is_some_and(|live| live.page.is_held(&self.state));
-        if is_held && !is_answered_while_frozen(&request) {
+        if is_held && !request.rules().is_answered_while_held() {
             return reply(answer, Err(held_for_annotating()));
         }
         self.note_a_step(&request, origin);
@@ -1913,7 +1895,7 @@ impl Worker {
             }
             _ if self.ending.is_some() => Err(self.end_error()),
             request
-                if needs_a_running_page(&request)
+                if request.rules().needs_a_running_page()
                     && self
                         .state
                         .board

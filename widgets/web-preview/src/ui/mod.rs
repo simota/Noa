@@ -9,7 +9,10 @@ use noa_gpui_core::widgets::{
     Container, ControlSize, SegmentMode, SegmentStyle, SegmentedControl, SelectionChanged,
     SplitPane, SplitView, TextArea, TextField, TextView, Tone,
 };
-use noa_gpui_core::{Appearance, DragData, Event, Message, Role, Style, Theme, UiTree, WidgetId};
+use noa_gpui_core::{
+    Appearance, DragData, Event, Key, Message, Modifiers, Role, Style, Theme, UiTree, Widget,
+    WidgetId,
+};
 use noa_gpui_platform::{FileDialogRequest, FileDialogResult, Screen};
 use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
@@ -473,6 +476,7 @@ pub(crate) struct WebPreview {
     before_the_loss: Option<(Feedback, PromptDraft)>,
     awaits_a_new_tab: bool,
     waiting: usize,
+    is_pressed: bool,
 }
 
 /// The two panes a narrow window switches between; the panel's says how many annotations wait.
@@ -688,6 +692,7 @@ impl WebPreview {
             before_the_loss: None,
             awaits_a_new_tab: false,
             waiting: 0,
+            is_pressed: false,
         };
         screen.show_the_chosen_page();
         screen
@@ -695,7 +700,7 @@ impl WebPreview {
 
     fn sync(&mut self, text: &mut TextStore) {
         self.state.forget_a_still_that_is_gone();
-        self.show_how_many_wait_for_the_person();
+        self.show_how_many_wait_for_the_person(text);
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
         }
@@ -750,6 +755,8 @@ impl WebPreview {
             .set_hidden(self.side_pane, !layout.shows(Pane::Side));
         self.tree
             .set_hidden(self.pane_switch, layout == Layout::Both);
+        let toolbar = &self.panels.toolbar;
+        toolbar.offer_sizes(&mut self.tree, layout.shows(Pane::Page));
         let chosen = usize::from(self.pane == Pane::Side);
         self.tree
             .update::<SegmentedControl, _>(self.pane_switch, |switch, cx| {
@@ -764,6 +771,20 @@ impl WebPreview {
         self.tree
             .ancestors(id)
             .any(|ancestor| self.tree.is_hidden(ancestor))
+    }
+
+    /// The arrow keys turn the tabs at once, as they do in a tab view.
+    fn turns_a_tab(&self, event: &Event) -> bool {
+        let focused = self.tree.focused();
+        let is_tab = [self.tabs, self.pane_switch].map(Some).contains(&focused);
+        is_tab
+            && matches!(
+                event,
+                Event::KeyDown {
+                    key: Key::ArrowLeft | Key::ArrowRight,
+                    modifiers,
+                } if *modifiers == Modifiers::default()
+            )
     }
 
     fn show_tab(&mut self, tab: usize) {
@@ -781,11 +802,12 @@ impl WebPreview {
         }
     }
 
-    fn show_how_many_wait_for_the_person(&mut self) {
+    fn show_how_many_wait_for_the_person(&mut self, text: &mut TextStore) {
         let waits = |a: &&Annotation| a.review.progress.waits_for_the_person();
         let annotations = &self.state.feedback.annotations;
         let waiting = annotations.iter().filter(waits).count();
-        if self.waiting == waiting {
+        // A press on a tab would be lost with the control it began on.
+        if self.waiting == waiting || self.is_pressed {
             return;
         }
         self.waiting = waiting;
@@ -793,6 +815,7 @@ impl WebPreview {
         let switch = pane_switch(waiting, self.pane);
         for (id, control) in [(self.tabs, tabs), (self.pane_switch, switch)] {
             self.tree.update::<SegmentedControl, _>(id, |shown, cx| {
+                shown.removed(text);
                 *shown = control;
                 cx.request_layout();
             });
@@ -1556,9 +1579,26 @@ impl Screen for WebPreview {
             self.carry_out(actions);
             self.sync(text);
         }
+        match event {
+            Event::KeyDown { .. } => self.panels.feedback.by_keyboard = true,
+            Event::PointerDown { .. } => {
+                self.panels.feedback.by_keyboard = false;
+                self.is_pressed = true;
+            }
+            Event::PointerUp { .. } => self.is_pressed = false,
+            _ => {}
+        }
+        let turns_a_tab = self.turns_a_tab(&event);
         self.tree.dispatch(event, text);
+        if turns_a_tab {
+            let (key, modifiers) = (Key::Space, Modifiers::default());
+            self.tree.dispatch(Event::KeyDown { key, modifiers }, text);
+        }
         self.handle_messages(text);
         self.after_input();
+        if !self.is_pressed {
+            self.show_how_many_wait_for_the_person(text);
+        }
         self.follow_the_end_of_a_composition();
     }
 
@@ -1608,6 +1648,9 @@ impl Screen for WebPreview {
             changed |= self.lay_out(viewport, text);
         }
         if self.panels.preview.tell_the_scale(&mut self.tree) {
+            changed |= self.lay_out(viewport, text);
+        }
+        if self.panels.feedback.fit(&mut self.tree) {
             changed |= self.lay_out(viewport, text);
         }
         if self.panels.feedback.bring_up_the_talk(&mut self.tree) {
@@ -2371,7 +2414,6 @@ mod tests {
     use web_preview::review::Said;
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
-    use noa_gpui_core::{Event, Key, Modifiers};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
         PromptDraft, Target, Viewport,
@@ -2379,7 +2421,7 @@ mod tests {
     use web_preview::wire::{Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods};
 
     use super::*;
-    use noa_gpui_core::{PointerButton, Widget};
+    use noa_gpui_core::PointerButton;
     use noa_gpui_scene::Point;
 
     const WIDE: Size = Size::new(1280.0, 860.0);
@@ -6750,6 +6792,128 @@ mod tests {
             let seen = screen.tree.visible_rect(last);
             assert_eq!(seen, screen.tree.window_rect(last), "{turn}");
         }
+    }
+
+    fn a_review(size: Size, text: &mut TextStore) -> WebPreview {
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.pane = Pane::Side;
+        screen.prepare(size, text);
+        screen
+    }
+
+    fn the_agent_says(screen: &mut WebPreview, words: &str, size: Size, text: &mut TextStore) {
+        let selected = screen.state.selected;
+        let annotations = &mut screen.state.feedback.annotations;
+        let chosen = annotations.iter_mut().find(|a| Some(a.id) == selected);
+        let review = &mut chosen.unwrap().review;
+        review.changed += 1;
+        review.progress = Progress::Reported;
+        review.talk.push(Said {
+            by: Speaker::Agent,
+            text: words.into(),
+        });
+        screen.sync(text);
+        screen.prepare(size, text);
+    }
+
+    #[test]
+    fn a_long_answer_leaves_its_buttons_in_sight_in_the_smallest_window() {
+        let smallest = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(smallest, &mut text);
+        let [_, words, _, send] = screen.panels.feedback.conversation_widgets();
+        screen.tree.set_focus(Some(words));
+        let long = "とても長い返事です。".repeat(60);
+        screen.dispatch(Event::Text(long), &mut text);
+        screen.prepare(smallest, &mut text);
+        let whole = screen.tree.window_rect(send);
+        assert!(whole.is_some());
+        assert_eq!(screen.tree.visible_rect(send), whole);
+    }
+
+    #[test]
+    fn words_being_written_stay_as_they_are_when_the_agent_reports() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(NARROW, &mut text);
+        let selected = screen.state.selected;
+        let annotations = &mut screen.state.feedback.annotations;
+        let chosen = annotations.iter_mut().find(|a| Some(a.id) == selected);
+        chosen.unwrap().review.progress = Progress::Working;
+        screen.sync(&mut text);
+        screen.prepare(NARROW, &mut text);
+        let [_, words, ..] = screen.panels.feedback.conversation_widgets();
+        screen.tree.set_focus(Some(words));
+        screen.dispatch(Event::Text("角も".into()), &mut text);
+        screen.dispatch(key(Key::ArrowLeft), &mut text);
+        let composition = Event::Composition {
+            text: "まる".into(),
+            cursor: None,
+        };
+        screen.dispatch(composition, &mut text);
+        let written = |screen: &WebPreview| {
+            let area = screen.tree.get::<TextArea>(words).unwrap();
+            let composed = area.composition().to_owned();
+            (area.text().to_owned(), area.caret(), composed)
+        };
+        let before = written(&screen);
+        assert_eq!(before.2, "まる");
+        the_agent_says(&mut screen, "直しました", NARROW, &mut text);
+        assert_eq!(written(&screen), before);
+    }
+
+    #[test]
+    fn the_view_stays_where_the_keyboard_works_in_it() {
+        let short = Size::new(NARROW.width, 500.0);
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(short, &mut text);
+        let table = screen.panels.feedback.list();
+        screen.tree.set_focus(Some(table));
+        for turn in [Key::ArrowDown, Key::ArrowUp, Key::ArrowDown] {
+            screen.dispatch(key(turn), &mut text);
+            screen.prepare(short, &mut text);
+            assert!(screen.tree.visible_rect(table).is_some(), "{turn:?}");
+        }
+        let before = screen.tree.window_rect(table);
+        the_agent_says(&mut screen, "直しました", short, &mut text);
+        assert_eq!(screen.tree.window_rect(table), before);
+    }
+
+    #[test]
+    fn the_arrow_keys_turn_the_tabs_at_once() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = a_review(NARROW, &mut text);
+        screen.tree.set_focus(Some(screen.tabs));
+        screen.dispatch(key(Key::ArrowRight), &mut text);
+        assert_eq!(chosen_in(&screen.tree, screen.tabs), STEPS_TAB);
+        let hidden = screen.side_pages.map(|page| screen.tree.is_hidden(page));
+        assert_eq!(hidden, [true, true, false]);
+    }
+
+    #[test]
+    fn a_press_on_a_tab_counts_when_the_count_changes_under_it() {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = WebPreview::demo(Demo::Review);
+        screen.prepare(NARROW, &mut text);
+        let place = screen.tree.window_rect(screen.pane_switch).unwrap();
+        let pos = Point::new(place.x + place.width - 12.0, place.y + place.height / 2.0);
+        let button = PointerButton::Primary;
+        screen.dispatch(Event::PointerDown { pos, button }, &mut text);
+        for annotation in &mut screen.state.feedback.annotations {
+            annotation.review.progress = Progress::Accepted;
+        }
+        screen.sync(&mut text);
+        screen.dispatch(Event::PointerUp { pos, button }, &mut text);
+        screen.prepare(NARROW, &mut text);
+        assert_eq!(shown(&screen), [false, true]);
+        assert_eq!(title(&screen, screen.pane_switch, 1), "パネル");
+    }
+
+    #[test]
+    fn a_narrow_window_on_the_panel_keeps_its_name() {
+        let smallest = Size::new(MIN_WINDOW.0 as f32, MIN_WINDOW.1 as f32);
+        let mut text = TextStore::new(Default::default());
+        let screen = a_review(smallest, &mut text);
+        assert!(!screen.tree.is_hidden(screen.header.title));
     }
 
     #[test]

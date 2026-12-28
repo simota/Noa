@@ -831,6 +831,8 @@ fn pane_row(tree: &mut UiTree, parent: WidgetId, pane: &AgentPane, chosen: bool)
 }
 
 pub(crate) struct FeedbackPanel {
+    /// Whether the last key or press came from the keyboard.
+    pub by_keyboard: bool,
     root: WidgetId,
     notes: Notes,
     prompt: Prompt,
@@ -867,6 +869,7 @@ impl FeedbackPanel {
             }),
         );
         Self {
+            by_keyboard: false,
             root,
             notes: Notes::build(tree, root, pane),
             prompt: Prompt::build(tree, root),
@@ -879,12 +882,30 @@ impl FeedbackPanel {
 
 impl FeedbackPanel {
     #[cfg(test)]
+    pub fn conversation_widgets(&self) -> [WidgetId; 4] {
+        self.notes.conversation.widgets()
+    }
+
+    #[cfg(test)]
+    pub fn list(&self) -> WidgetId {
+        self.notes.table
+    }
+
+    #[cfg(test)]
     pub fn last_words(&self) -> Option<WidgetId> {
         self.notes.conversation.last_words()
     }
 
+    pub fn fit(&mut self, tree: &mut UiTree) -> bool {
+        let Some(column) = tree.parent(self.root) else {
+            return false;
+        };
+        self.notes.conversation.fit(tree, column)
+    }
+
     pub fn bring_up_the_talk(&mut self, tree: &mut UiTree) -> bool {
-        self.notes.conversation.bring_up(tree, self.root)
+        let conversation = &mut self.notes.conversation;
+        conversation.bring_up(tree, self.root, self.by_keyboard)
     }
 
     pub fn has_an_edited_prompt(&self, tree: &UiTree) -> bool {
@@ -930,6 +951,7 @@ impl Panel for FeedbackPanel {
             (self.wake)();
         }
         self.on_screen = on_screen;
+        self.notes.conversation.placed(tree);
     }
 }
 

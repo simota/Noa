@@ -330,6 +330,13 @@ impl Toolbar {
         }
     }
 
+    /// The sizes are the page's: where only the panel shows, they leave the header's line to
+    /// its name, unless a size is being typed there.
+    pub fn offer_sizes(&self, tree: &mut UiTree, shows_the_page: bool) {
+        let offers = shows_the_page || !tree.is_hidden(self.sides);
+        tree.set_hidden(self.viewports, !offers);
+    }
+
     fn both_sides(&mut self) -> [&mut Side; 2] {
         [&mut self.width, &mut self.height]
     }

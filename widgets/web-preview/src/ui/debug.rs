@@ -173,6 +173,14 @@ impl<E: Entry> Log<E> {
         self.show_rows(tree);
         self.show_detail(tree);
         let (shown, all) = (self.shown.len(), self.all.len());
+        let goes = if shown == 0 {
+            self.table
+        } else {
+            self.unfilter
+        };
+        if tree.focused() == Some(goes) && !tree.is_hidden(self.controls) {
+            tree.set_focus(Some(self.search));
+        }
         tree.set_hidden(self.table, shown == 0);
         tree.set_hidden(self.empty, shown > 0);
         tree.set_hidden(self.unfilter, all == 0);

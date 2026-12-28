@@ -711,7 +711,7 @@ cmd_make_definition() {
         | if $rules[$kind] then .instruction = ([.instruction // "", $rules[$kind]] | map(select(. != "")) | join("\n\n")) else . end
         | if ($agents[$kind] // "") != "" then .agent = ($agents[$kind] | split(":") | {provider: .[0], effort: .[1]}) else . end)
     | .edges |= map(select([.from, .to] - $removed | length == 2))
-    | .nodes |= map(({implement: 120, review: 60, verify: 90, approval: 480}[.kind] // 0) * 60000 as $least
+    | .nodes |= map((({implement: 120, review: 60, verify: 90, approval: 480}[.kind] // 0) * 60000) as $least
         | if (.timeout_ms // 0) < $least then .timeout_ms = $least else . end)
     | (if (.limits.max_duration_ms // 0) < 28800000 then .limits.max_duration_ms = 28800000 else . end)
     | if $plan then . else .edges = (.edges + [{from: $task, to: $implement_id, artifact: "task"}] | unique) end

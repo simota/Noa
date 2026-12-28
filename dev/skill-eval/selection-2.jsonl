@@ -1,0 +1,36 @@
+{"id": "f01", "prompt": "今月に入ってからClaudeに金額換算でいくら分くらい食わせてるか知りたい。モデル別の内訳もあると助かる", "expect": "noa-agent-usage", "accept": ["noa-agent-usage"]}
+{"id": "f02", "prompt": "I've got a long codex session planned this afternoon. Am I close to hitting the 5-hour cap, and when does it reset?", "expect": "noa-agent-usage", "accept": ["noa-agent-usage"]}
+{"id": "f03", "prompt": "READMEの冒頭の紹介文がどうもしっくりこない。claudeとcodexとagyにそれぞれ別々に書かせて、点数をつけて一番出来のいいやつをREADMEに反映してほしい", "expect": "noa-competition", "accept": ["noa-competition"]}
+{"id": "f04", "prompt": "Get three agents to each write their own version of the parser in src/config.rs independently, have a judge score them, and keep whichever one wins.", "expect": "noa-competition", "accept": ["noa-competition"]}
+{"id": "f05", "prompt": "設定ファイルをTOMLのままにするかYAMLに乗り換えるか決めかねてる。claudeとcodexに賛成側と反対側に分かれてもらって、何往復か意見をぶつけたうえで結論を出して。コードはまだ触らなくていい", "expect": "noa-discussion", "accept": ["noa-discussion"]}
+{"id": "f06", "prompt": "Before anyone writes code, I'd like a few agents to talk through whether config reload should be push or poll, argue it out over a couple of rounds, and come back with one recommendation plus the open disagreements.", "expect": "noa-discussion", "accept": ["noa-discussion"]}
+{"id": "f07", "prompt": "今から寝るので、docs/spec.mdに書いてある機能を朝までに全部形にしておいて。細かい判断は任せる。いくつかに分けて、設計、実装、レビュー、動作確認まで通ったものからローカルの統合ブランチにまとめていって。pushもPRもしないで", "expect": "noa-factory", "accept": ["noa-factory"]}
+{"id": "f08", "prompt": "I'm offline until Monday. Take the whole config rewrite in docs/spec.md from design to checked, working code on your own, looping until every criterion holds. Collect the finished pieces on a local branch and don't open any PRs.", "expect": "noa-factory", "accept": ["noa-factory"]}
+{"id": "f09", "prompt": "昨日の夜から放置で進めてもらってる件、統合ブランチにはどこまで入った？まだのユニットは続きをそのまま進めて、全部の基準を満たすまで止まらなくていいよ", "expect": "noa-factory", "accept": ["noa-factory"]}
+{"id": "f10", "prompt": "src/config.rsのテスト追加はcodexに、docs/spec.mdの誤字直しは安いモデルのclaudeに振って、同時に進めておいて。終わったら結果をまとめて教えて", "expect": "noa-orchestration", "accept": ["noa-orchestration"]}
+{"id": "f11", "prompt": "This is boilerplate, no need to burn your own context on it: have a cheap, fast model in another pane write doc comments for every pub fn in src/config.rs while we keep talking here.", "expect": "noa-orchestration", "accept": ["noa-orchestration"]}
+{"id": "f12", "prompt": "worktreeが4つに増えてきた。同じファイルを触っちゃってるところがないか、mainに入れるときにぶつかりそうなのはどれか、マージはせずに調べて", "expect": "noa-repo-browser", "accept": ["noa-repo-browser"]}
+{"id": "f13", "prompt": "For every worktree in this repo, tell me the branch, how far it's ahead or behind main, whether it has uncommitted files, and which agent pane is sitting in it.", "expect": "noa-repo-browser", "accept": ["noa-repo-browser"]}
+{"id": "f14", "prompt": "feature/config-reloadブランチ、マージ前に見てほしい。claudeには正しさ、codexにはセキュリティの観点で別々に読ませて、指摘をひとつのレポートに統合して", "expect": "noa-review", "accept": ["noa-review"]}
+{"id": "f15", "prompt": "I don't trust a single pair of eyes on this one. Have several agents read docs/spec.md, each from a different angle, and merge their objections into one verdict on whether the plan is sound.", "expect": "noa-review", "accept": ["noa-review"]}
+{"id": "f16", "prompt": "来週新しい人が入るんだけど、このリポジトリって導入手順とかCIとか一通り揃ってる？抜けてるものがあれば根拠のファイルと一緒に挙げて", "expect": "noa-scaffold", "accept": ["noa-scaffold"]}
+{"id": "f17", "prompt": "先月から試しで使ってるscripts/check.sh、評価の段階に進めることにした。理由は「3週間誤検知なし」で、開発資産の台帳に残しておいて", "expect": "noa-scaffold", "accept": ["noa-scaffold"]}
+{"id": "f18", "prompt": "src/config.rsのエラーメッセージが不親切なのに気づいた。今は直さなくていいから、忘れないようにこのリポジトリのやることリストに入れておいて", "expect": "noa-tasks", "accept": ["noa-tasks"]}
+{"id": "f19", "prompt": "What's still open on this repo? Include both the stuff we noted locally and the GitHub issues, then close the local one about the README typo, that's done.", "expect": "noa-tasks", "accept": ["noa-tasks"]}
+{"id": "f20", "prompt": "設定の再読み込みを実装し終えたつもり。docs/spec.mdの各項目を本当に満たしてるか、複数のエージェントに実際にコマンドを叩いて確認させて、項目ごとに合否と実行ログを残して", "expect": "noa-verify", "accept": ["noa-verify"]}
+{"id": "f21", "prompt": "The empty-config crash is supposedly fixed on this branch. Get independent agents to try to break it by actually running it, and give me a pass/fail per criterion with the command output saved as proof.", "expect": "noa-verify", "accept": ["noa-verify"]}
+{"id": "f22", "prompt": "npm run devで3000番に立ち上げてあるんだけど、設定ページの保存ボタンを押しても何も起きない。実際に押してみて、どのリクエストがこけてるか見てくれる？", "expect": "noa-web-preview", "accept": ["noa-web-preview"]}
+{"id": "f23", "prompt": "ログインページのボタンの色を青から緑に変えて。スマホ幅で変更前と変更後がどう違うか、並べた画像も欲しい", "expect": "noa-web-preview", "accept": ["noa-web-preview"]}
+{"id": "f24", "prompt": "ベンチマークの結果を表とステータスで見せるNoa用のパネル定義を、チームのみんなが使えるようにこのリポジトリに置きたい。データの形から考えて作って", "expect": "noa-widget-creator", "accept": ["noa-widget-creator"]}
+{"id": "f25", "prompt": "Our release-status widget under .noa-widgets needs an extra column for the owner. Update its schema and view, plus the sample data, and check that it still validates.", "expect": "noa-widget-creator", "accept": ["noa-widget-creator"]}
+{"id": "f26", "prompt": ".noa-widgetsにもうtest-resultsがあるから、それをNoaで開いて、これから流すcargo testの結果を終わったものから順に反映していって", "expect": "noa-widgets", "accept": ["noa-widgets"]}
+{"id": "f27", "prompt": "さっき開いてもらったデプロイ状況のウィジェットで「再実行」ボタンを押したんだけど反応がない。イベントを受け取って処理して、終わったらウィジェットは閉じておいて", "expect": "noa-widgets", "accept": ["noa-widgets"]}
+{"id": "f28", "prompt": "docs/spec.mdのタイムアウト設定の件、NoaのWorkflowに乗せて、計画からドラフトPRが出るところまで進めて。途中の承認も任せる", "expect": "noa-workflow", "accept": ["noa-workflow"]}
+{"id": "f29", "prompt": "Workflowのrunが実装ステージで失敗して止まってるみたい。原因を見て、そのステージだけもう一回走らせて", "expect": "noa-workflow", "accept": ["noa-workflow"]}
+{"id": "f30", "prompt": "Pause the Workflow run that's going on this repo right now, I need the machine for a bit. Also tell me which stage it had reached.", "expect": "noa-workflow", "accept": ["noa-workflow"]}
+{"id": "f31", "prompt": "src/config.rsのload関数、ファイルがないときpanicするのでデフォルト値を返すように直して", "expect": "none", "accept": ["none"]}
+{"id": "f32", "prompt": "今の変更をコミットして。メッセージは英語で一行、変更内容がわかるように", "expect": "none", "accept": ["none"]}
+{"id": "f33", "prompt": "READMEのインストール手順のコマンドが古いので、cargo install --path . に書き換えて", "expect": "none", "accept": ["none"]}
+{"id": "f34", "prompt": "cargo testを流して、落ちたテストがあれば名前だけ教えて", "expect": "none", "accept": ["none"]}
+{"id": "f35", "prompt": "Rename the field `timeout` to `timeout_ms` in src/config.rs and update docs/spec.md to match.", "expect": "none", "accept": ["none"]}
+{"id": "f36", "prompt": "このブランチをmainにrebaseしたらsrc/config.rsでコンフリクトした。両方の変更を残す形で解消してrebaseを続けて", "expect": "none", "accept": ["none"]}

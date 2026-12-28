@@ -12,29 +12,36 @@ Commands (all read-only; --repo DIR defaults to the current directory):
                                              master, then origin/HEAD. Prints "<ref>\t<sha>".
   worktrees  [--base REF]                    TSV: path, branch, head7, dirty files,
                                              ahead, behind (vs base), pane labels.
-  changes    [--worktree P] [--mode unstaged|staged|base] [--base REF]
+  changes    [--worktree P] [--mode all|unstaged|staged|base] [--base REF]
                                              TSV: added, deleted, path (untracked: ?\t?\tpath).
   diff       [--worktree P] [--mode …] [--base REF] [-- PATH…]
   commits    [--worktree P] [--base REF]     Up to 50 commits in the worktree not in base.
   show       [--worktree P] SHA              One commit with its patch.
-  overlap    [--committed] [--base REF]      Files edited in two or more worktrees
-                                             (同時編集). TSV: path, worktrees (comma).
-  conflicts  [--base REF] [--pairs]          Predicted merge conflicts of each worktree's
-                                             HEAD into base (git >= 2.38). --pairs also
-                                             checks every pair of worktree HEADs.
+  overlap    [--uncommitted] [--base REF]    Files edited in two or more worktrees
+                                             (同時編集): commits not in the base and
+                                             uncommitted edits. --uncommitted leaves
+                                             the commits out, as the widget's tag does.
+                                             TSV: path, worktrees (comma).
+  conflicts  [--heads] [--base REF]          Predicted merge conflicts (git >= 2.38) of
+                                             each worktree with the base and with every
+                                             other worktree, uncommitted and untracked
+                                             files included; such a side is marked
+                                             "+uncommitted". --heads: commits only.
                                              TSV: target, into, status, path.
   quote      --path F --lines A[-B] [--worktree P] [--mode …] [--base REF] [--no-lead]
                                              The widget's quote block for a review prompt.
 
-Modes: unstaged = working tree vs index (plus untracked), staged = index vs HEAD,
-base = merge-base(base, HEAD)...HEAD (committed changes; default for diff/quote).
+Modes: all (default) = everything the worktree has that the base has not: its
+commits, staged, unstaged and untracked changes. unstaged = working tree vs index
+(plus untracked), staged = index vs HEAD, base = merge-base(base, HEAD)...HEAD
+(commits only, as the widget's branch view).
 USAGE
 }
 
 die() { printf 'repo.sh: %s\n' "$*" >&2; exit 1; }
 
-repo=. worktree="" mode="" base_ref="" committed=0 pairs=0 path="" lines="" lead=1 rest=()
-g() { git --no-optional-locks -c diff.autoRefreshIndex=false -C "$1" "${@:2}"; }
+repo=. worktree="" mode="" base_ref="" committed=1 heads_only=0 path="" lines="" lead=1 rest=()
+g() { git --no-optional-locks -c diff.autoRefreshIndex=false -c core.quotePath=false -C "$1" "${@:2}"; }
 
 parse() {
   while [ $# -gt 0 ]; do
@@ -43,8 +50,9 @@ parse() {
       --worktree) worktree=${2:?}; shift 2 ;;
       --mode) mode=${2:?}; shift 2 ;;
       --base) base_ref=${2:?}; shift 2 ;;
-      --committed) committed=1; shift ;;
-      --pairs) pairs=1; shift ;;
+      --uncommitted) committed=0; shift ;;
+      --heads) heads_only=1; shift ;;
+      --committed | --pairs) shift ;;          # the default now; kept for older callers
       --path) path=${2:?}; shift 2 ;;
       --lines) lines=${2:?}; shift 2 ;;
       --no-lead) lead=0; shift ;;
@@ -53,9 +61,9 @@ parse() {
       *) rest+=("$1"); shift ;;
     esac
   done
-  case $mode in ""|unstaged|staged|base) ;; *) die "--mode must be unstaged, staged or base" ;; esac
+  case ${mode:=all} in all|unstaged|staged|base) ;; *) die "--mode must be all, unstaged, staged or base" ;; esac
   g "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $repo"
-  [ -n "$worktree" ] || worktree=$(g "$repo" rev-parse --show-toplevel)
+  worktree=$(g "${worktree:-$repo}" rev-parse --show-toplevel) || die "not a worktree: $worktree"
 }
 
 # Prints "<ref>\t<sha>" of the comparison base.
@@ -109,32 +117,42 @@ cmd_worktrees() {
   done < <(worktree_paths)
 }
 
-# Sets RANGE to the `git diff` arguments of the chosen mode (default: $1).
+# Sets RANGE to the `git diff` arguments of the chosen mode.
 RANGE=()
 set_range() {
-  local m=${mode:-$1} b mb
+  local b mb
   RANGE=()
-  case $m in
+  case $mode in
     unstaged) ;;
     staged) RANGE=(--cached) ;;
-    base)
+    all|base)
       b=$(resolve_base "$worktree")
       mb=$(g "$worktree" merge-base "${b#*$'\t'}" HEAD) || die "no merge base with ${b%%$'\t'*}"
-      RANGE=("$mb" HEAD) ;;
+      RANGE=("$mb"); [ "$mode" = all ] || RANGE+=(HEAD) ;;
+  esac
+}
+
+# NUL-separated untracked files, for the modes that include them.
+untracked() {
+  case $mode in
+    all|unstaged) g "$worktree" --literal-pathspecs ls-files --others --exclude-standard -z --full-name -- "$@" ;;
   esac
 }
 
 cmd_changes() {
-  set_range unstaged
+  local f
+  set_range
   g "$worktree" --literal-pathspecs diff --no-ext-diff --no-textconv --no-color --numstat ${RANGE[@]+"${RANGE[@]}"}
-  if [ "${mode:-unstaged}" = unstaged ]; then
-    g "$worktree" ls-files --others --exclude-standard | awk '{print "?\t?\t" $0}'
-  fi
+  while IFS= read -r -d '' f; do printf '?\t?\t%s\n' "$f"; done < <(untracked)
 }
 
 cmd_diff() {
-  set_range base
+  local f
+  set_range
   g "$worktree" --literal-pathspecs diff --no-ext-diff --no-textconv --no-color ${RANGE[@]+"${RANGE[@]}"} -- ${rest[@]+"${rest[@]}"}
+  while IFS= read -r -d '' f; do
+    g "$worktree" diff --no-ext-diff --no-textconv --no-color --no-index -- /dev/null "$f" || [ $? -eq 1 ]
+  done < <(untracked ${rest[@]+"${rest[@]}"})
 }
 
 cmd_commits() {
@@ -149,17 +167,16 @@ cmd_show() {
   g "$worktree" show --format=fuller --patch --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv --no-color "${rest[0]}" --
 }
 
-# Changed paths of one worktree, one per line.
+# Changed paths of one worktree, one per line; a rename counts for both names.
 edited_paths() {
   local wt=$1 mb
   {
-    g "$wt" status --porcelain=v1 -z --untracked-files=all | tr '\0' '\n' |
-      awk 'length($0) > 3 && substr($0,3,1) == " " {print substr($0,4); next} {print}' |
-      grep -v '^$' || true
+    g "$wt" status --porcelain=v1 -z --untracked-files=all | tr '\0' '\n'
     if [ "$committed" = 1 ] && mb=$(g "$wt" merge-base "$base_sha" HEAD 2>/dev/null); then
-      g "$wt" diff --name-only "$mb" HEAD
+      # The same records as status prints, so that one reader takes both.
+      g "$wt" diff -z --no-renames --name-only "$mb" HEAD | tr '\0' '\n' | sed 's/^/M  /'
     fi
-  } | sort -u
+  } | awk 'from { print; from = 0; next } { print substr($0, 4); from = /^[RC]|^.[RC]/ }' | sort -u
 }
 
 cmd_overlap() {
@@ -194,39 +211,63 @@ merge_check() {
   esac
 }
 
+# snapshot WT: a commit of the worktree as it is now, uncommitted and untracked
+# files included, or HEAD when it is clean. Its objects go to the temporary store
+# that cmd_conflicts exports; the worktree, its index and every ref stay as they are.
+snapshot() {
+  local wt=$1 head index
+  head=$(g "$wt" rev-parse HEAD) || return 1
+  if [ "$heads_only" = 1 ] || [ -z "$(g "$wt" status --porcelain | head -c 1)" ]; then printf '%s\n' "$head"; return; fi
+  index=$(g "$wt" rev-parse --path-format=absolute --git-path index)
+  (
+    export GIT_INDEX_FILE="$store/index"
+    rm -f "$GIT_INDEX_FILE"
+    [ ! -f "$index" ] || cp "$index" "$GIT_INDEX_FILE"
+    g "$wt" add -A -- ":/" 2>/dev/null || exit 1
+    tree=$(g "$wt" write-tree) || exit 1
+    GIT_AUTHOR_NAME=noa GIT_AUTHOR_EMAIL=noa GIT_COMMITTER_NAME=noa GIT_COMMITTER_EMAIL=noa \
+      g "$wt" commit-tree -p "$head" -m snapshot "$tree"
+  )
+}
+
 cmd_conflicts() {
   git_has_merge_tree || die "conflict prediction needs git >= 2.38 ($(git --version))"
-  local b base_name base_sha wt heads=() names=() i j h
+  local b base_name wt shas=() names=() i j h name objects
   b=$(resolve_base "$repo"); base_name=${b%%$'\t'*}; base_sha=${b#*$'\t'}
+  objects=$(g "$repo" rev-parse --path-format=absolute --git-path objects)
+  store=$(mktemp -d); trap 'rm -rf "$store"' EXIT
+  export GIT_OBJECT_DIRECTORY="$store" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects"
   while IFS= read -r wt; do
     [ -d "$wt" ] || continue
-    h=$(g "$wt" rev-parse HEAD 2>/dev/null) || continue
-    heads+=("$h"); names+=("$(branch_of "$wt")@$wt")
+    name="$(branch_of "$wt")@$wt"
+    g "$wt" rev-parse --verify --quiet HEAD >/dev/null || continue
+    if ! h=$(snapshot "$wt"); then
+      echo "repo.sh: the uncommitted changes of $wt could not be read; only its commits are compared" >&2
+      h=$(g "$wt" rev-parse HEAD)
+    fi
+    [ "$h" != "$base_sha" ] || continue
+    [ "$h" = "$(g "$wt" rev-parse HEAD)" ] || name="$name+uncommitted"
+    shas+=("$h"); names+=("$name")
   done < <(worktree_paths)
   printf 'target\tinto\tstatus\tpath\n'
-  [ "${#heads[@]}" -gt 0 ] || return 0
-  for i in "${!heads[@]}"; do
-    [ "${heads[$i]}" = "$base_sha" ] && continue
-    merge_check "$base_name" "$base_sha" "${names[$i]}" "${heads[$i]}"
+  [ "${#shas[@]}" -gt 0 ] || return 0
+  for i in "${!shas[@]}"; do
+    merge_check "$base_name" "$base_sha" "${names[$i]}" "${shas[$i]}"
   done
-  if [ "$pairs" = 1 ]; then
-    for i in "${!heads[@]}"; do
-      for ((j = i + 1; j < ${#heads[@]}; j++)); do
-        [ "${heads[$i]}" = "${heads[$j]}" ] && continue
-        { [ "${heads[$i]}" = "$base_sha" ] || [ "${heads[$j]}" = "$base_sha" ]; } && continue
-        merge_check "${names[$i]}" "${heads[$i]}" "${names[$j]}" "${heads[$j]}"
-      done
+  for i in "${!shas[@]}"; do
+    for ((j = i + 1; j < ${#shas[@]}; j++)); do
+      [ "${shas[$i]}" = "${shas[$j]}" ] || merge_check "${names[$i]}" "${shas[$i]}" "${names[$j]}" "${shas[$j]}"
     done
-  fi
+  done
 }
 
 cmd_quote() {
   [ -n "$path" ] && [ -n "$lines" ] || die "quote needs --path and --lines"
-  local from=${lines%-*} to=${lines#*-} m=${mode:-base} b="" snippet range header fence='```diff'
+  local from=${lines%-*} to=${lines#*-} b="" snippet range header fence='```diff'
   case "$from$to" in *[!0-9]*|"") die "--lines must be A or A-B" ;; esac
   [ "$from" -le "$to" ] || die "--lines: start after end"
-  set_range base
-  if [ "$m" = base ]; then b=$(resolve_base "$worktree"); fi
+  set_range
+  case $mode in all|base) b=$(resolve_base "$worktree") ;; esac
   # Diff lines whose new-side line number lies in the range; deletions just
   # before such a line count too.
   snippet=$(g "$worktree" --literal-pathspecs diff --no-ext-diff --no-textconv --no-color ${RANGE[@]+"${RANGE[@]}"} -- "$path" |
@@ -256,7 +297,7 @@ cmd_quote() {
 cmd=$1; shift
 case $cmd in -h|--help|help) usage; exit 0 ;; esac
 parse "$@"
-base_sha=""
+base_sha="" store=""
 case $cmd in
   base) resolve_base "$worktree" ;;
   worktrees) cmd_worktrees ;;

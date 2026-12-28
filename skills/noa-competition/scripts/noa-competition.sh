@@ -42,6 +42,35 @@ die() { printf 'noa-competition: %s\n' "$*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 need jq
 
+# Linux takes at most 128 KiB in one argument, which the replies of a panel
+# exceed: values that could reach it go to jq through files.
+jq() {
+  local v tmp='' lead='' filter='' rc=0
+  local -a out=()
+  for v in "$@"; do [ "${#v}" -le 30000 ] || { tmp=$(mktemp -d) || return; break; }; done
+  [ -n "$tmp" ] || { command jq "$@"; return; }
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arg | --argjson)
+        if [ "${#3}" -le 30000 ]; then
+          out+=("$1" "$2" "$3")
+        else
+          printf '%s' "$3" >"$tmp/$2"
+          if [ "$1" = --arg ]; then out+=(--rawfile "$2" "$tmp/$2")
+          else out+=(--slurpfile "$2" "$tmp/$2"); lead="$lead\$$2[0] as \$$2 | "; fi
+        fi
+        shift 3 ;;
+      --slurpfile | --rawfile) out+=("$1" "$2" "$3"); shift 3 ;;
+      -*) out+=("$1"); shift ;;
+      *) if [ -z "$filter" ]; then filter=${#out[@]}; fi; out+=("$1"); shift ;;
+    esac
+  done
+  out[filter]="$lead${out[filter]}"
+  command jq "${out[@]}" || rc=$?
+  rm -r "$tmp"
+  return "$rc"
+}
+
 sess_json() { [ -f "$1/session.json" ] || die "$1 is not a competition session"; cat "$1/session.json"; }
 
 # Ids in widget style: kind, kind-2, ... per kind.

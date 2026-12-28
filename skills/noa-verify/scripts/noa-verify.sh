@@ -56,6 +56,35 @@ die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required"; }
 need jq; need git
 
+# Linux takes at most 128 KiB in one argument, which the replies of a panel
+# exceed: values that could reach it go to jq through files.
+jq() {
+  local v tmp='' lead='' filter='' rc=0
+  local -a out=()
+  for v in "$@"; do [ "${#v}" -le 30000 ] || { tmp=$(mktemp -d) || return; break; }; done
+  [ -n "$tmp" ] || { command jq "$@"; return; }
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arg | --argjson)
+        if [ "${#3}" -le 30000 ]; then
+          out+=("$1" "$2" "$3")
+        else
+          printf '%s' "$3" >"$tmp/$2"
+          if [ "$1" = --arg ]; then out+=(--rawfile "$2" "$tmp/$2")
+          else out+=(--slurpfile "$2" "$tmp/$2"); lead="$lead\$$2[0] as \$$2 | "; fi
+        fi
+        shift 3 ;;
+      --slurpfile | --rawfile) out+=("$1" "$2" "$3"); shift 3 ;;
+      -*) out+=("$1"); shift ;;
+      *) if [ -z "$filter" ]; then filter=${#out[@]}; fi; out+=("$1"); shift ;;
+    esac
+  done
+  out[filter]="$lead${out[filter]}"
+  command jq "${out[@]}" || rc=$?
+  rm -r "$tmp"
+  return "$rc"
+}
+
 sha256() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
   else sha256sum "$1" | cut -d' ' -f1; fi
@@ -162,7 +191,7 @@ cmd_init() {
   ms=$(now_ms); sid_="skill-$ms"
   while ! mkdir "$root/$sid_" 2>/dev/null; do k=$((k + 1)); sid_="skill-$ms-$k"; done
   sdir="$root/$sid_"
-  trap 'rm -r "$sdir"' EXIT
+  trap "rm -r $(printf %q "$sdir")" EXIT
   mkdir -p "$sdir/target/files" "$sdir/target/untracked" "$sdir/briefs" "$sdir/c" "$sdir/evidence"
 
   local files='[]' omitted='[]' total=0 base_sha='' head_sha='' mb='' uncommitted=false label
@@ -256,11 +285,11 @@ cmd_init() {
     reused=$(jq -c '{session:.id, criteria:(.criteria // error("that session has no frozen criteria"))}' "$reuse/session.json") || die "--reuse-criteria: that session has no frozen criteria"
   fi
 
-  jq -n --arg label "$label" --arg repo "$top" --arg base "$base" --arg base_sha "$base_sha" \
+  jq -n --arg name "$label" --arg repo "$top" --arg base "$base" --arg base_sha "$base_sha" \
     --arg head "$head" --arg head_sha "$head_sha" --arg mb "$mb" --argjson files "$files" \
     --argjson omitted "$omitted" --argjson diffb "$(fsize "$sdir/target/diff.patch")" \
     --argjson unc "$uncommitted" --argjson at "$(now_ms)" --arg kind "$kind" \
-    '{label:$label, repo:$repo, kind:$kind, head_sha:$head_sha, files:$files, omitted:$omitted, diff_bytes:$diffb, captured_at:$at}
+    '{label:$name, repo:$repo, kind:$kind, head_sha:$head_sha, files:$files, omitted:$omitted, diff_bytes:$diffb, captured_at:$at}
      + (if $base != "" then {base_ref:$base, base_sha:$base_sha, merge_base:$mb} else {} end)
      + (if $head != "" then {head_ref:$head} else {} end)
      + (if $unc then {uncommitted:true} else {} end)' > "$sdir/target/manifest.json"

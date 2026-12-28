@@ -1,0 +1,20 @@
+{"id":"d01","prompt":"今週 Claude にいくら使ったか教えて","expect":"noa-agent-usage"}
+{"id":"d02","prompt":"5時間枠はあとどれくらい残ってる?","expect":"noa-agent-usage"}
+{"id":"d03","prompt":"ロゴの紹介ページを Claude と Codex にそれぞれ作らせて、出来の良いほうを使いたい","expect":"noa-competition"}
+{"id":"d04","prompt":"DB を SQLite にするか Postgres にするか、エージェント同士で意見を戦わせて結論を出して","expect":"noa-discussion"}
+{"id":"d05","prompt":"設定ファイルの読み込み機能（TOML、必須キーの検査とエラー表示つき）を、寝ている間に設計からテストまで人手なしで全部終わらせておいて。小さく分けて進めてよい","expect":"noa-factory"}
+{"id":"d06","prompt":"テストの修正とドキュメント更新を別々のエージェントに同時にやらせて","expect":"noa-orchestration"}
+{"id":"d07","prompt":"他の作業ブランチとぶつかりそうなファイルがないか見て","expect":"noa-repo-browser"}
+{"id":"d08","prompt":"このブランチの変更を、セキュリティと設計の担当を分けて何人かでレビューしてほしい","expect":"noa-review"}
+{"id":"d09","prompt":"新しく入る人がこのリポジトリですぐ作業を始められる状態か見てほしい","expect":"noa-scaffold"}
+{"id":"d10","prompt":"いま残っている課題を一覧にして","expect":"noa-tasks"}
+{"id":"d11","prompt":"仕様書どおりに動くか、実際に動かして証拠を残しながら確認して","expect":"noa-verify"}
+{"id":"d12","prompt":"localhost:3000 の画面が崩れていないか確認して","expect":"noa-web-preview"}
+{"id":"d13","prompt":"ビルド結果をいつでも見られるウィジェットをこのリポジトリに追加して","expect":"noa-widget-creator"}
+{"id":"d14","prompt":"表示中のビルドウィジェットの数値を最新の結果に更新して","expect":"noa-widgets"}
+{"id":"d15","prompt":"さっき始めた Workflow の実行を一時停止して","expect":"noa-workflow"}
+{"id":"d16","prompt":"この関数の名前を parse_config に変えて","expect":"none"}
+{"id":"d17","prompt":"cargo test を実行して結果を教えて","expect":"none"}
+{"id":"d18","prompt":"git rebase と merge の違いを説明して","expect":"none"}
+{"id":"d19","prompt":"Have three agents each write their own version of the parser and keep the best one","expect":"noa-competition"}
+{"id":"d20","prompt":"Remember to clean up the retry logic later; note it down for this repo","expect":"noa-tasks"}

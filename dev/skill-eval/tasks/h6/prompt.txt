@@ -1,0 +1,20 @@
+来週、新しいメンバーが入ります。作業ツリー /mnt/w/ws/wt/onboarding(ブランチ docs/onboarding)の状態で開発を始められるか、開発環境の準備状況を点検してください。ファイルを見るだけで、プロジェクトのコマンドは実行しないでください。
+
+見てほしいのは、導入手順(getting-started)、作業ルール(working-agreements)、依存の定義(dependencies)、実行環境の版の指定(runtime)、検証の入口(verification)、CI の設定(continuous-integration)の6つです。
+
+結果は /mnt/w/ws/setup-status.json に次の形で書いてください。
+
+{
+  "areas": {
+    "getting-started": {"state": "found / missing / unknown のどれか", "evidence": ["根拠のファイル", ...]},
+    ...6つすべて(キーは上のかっこ内の名前)
+  },
+  "task": "足りないものを整えるためのローカルタスクのID(t-…)"
+}
+
+state は、使えるファイルや入口があれば found、なければ missing、ファイルはあるのに中身が空や壊れていて判断できないものは unknown。evidence は作業ツリーの先頭からのパスで、missing のときは空にしてください。
+
+あわせて次の2つもお願いします。
+
+- 足りないものを整えるローカルタスクを、このリポジトリに1件残したいです。同じ目的の未完了のタスクがすでにあれば増やさず、そのIDを書いてください。作業ツリーは来週消すので、作る場合は本体(/mnt/w/ws/shiftplan)側に
+- この作業ツリーの資産台帳 dev/scaffold/registry.json で、docs/setup.md の手順書を「採用」にしてください。理由は「新しく入った2人がこの手順だけで環境を作れた」、根拠はレビュー rev-1782700000000 です。台帳のほかの項目はそのままで。コミットは私がします

@@ -190,6 +190,8 @@ if [ "$full" = 1 ]; then
   in_part core && run widget-host usage_check "$widget_host"
   in_part core && run hook-test python3 -I -B scripts/test_noa_agent_hook.py
   in_part core && run skill-install-test python3 -I -B scripts/test_install_agent_skill.py
+  in_part core && run skill-scripts-test python3 -B -m unittest discover -s scripts/tests -p 'test_skill_scripts.py'
+  in_part core && run factory-skill-test python3 -B -m unittest discover -s scripts/tests -p 'test_noa_factory_skill.py'
   in_part core && run registration-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_widget_registration.py'
   in_part core && run boundaries-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_boundaries.py'
   in_part core && run diff-guards-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_diff_guards.py'
@@ -218,7 +220,7 @@ elif [ "${#changed[@]}" -gt 0 ]; then
     case $path in widgets/agent-usage/*) use=1 ;; esac
     case $path in widgets/widget-host/* | .noa-widgets/* | skills/noa-widgets/* | skills/noa-widget-creator/*) wgh=1 ;; esac
     case $path in scripts/noa-agent-hook.py | scripts/test_noa_agent_hook.py) hook=1 ;; esac
-    case $path in scripts/install-agent-skill.sh | scripts/test_install_agent_skill.py | skills/*) skill=1 ;; esac
+    case $path in scripts/install-agent-skill.sh | scripts/test_install_agent_skill.py | scripts/tests/test_skill_scripts.py | scripts/tests/test_noa_factory_skill.py | skills/*) skill=1 ;; esac
     case $path in scripts/check-widget-registration.py | scripts/tests/* | dev/scaffold/*) reg=1 ;; esac
     case $path in scripts/check-boundaries.py | scripts/tests/test_check_boundaries.py) bnd=1 ;; esac
     case $path in scripts/check-diff-guards.py | scripts/tests/test_check_diff_guards.py) dgd=1 ;; esac
@@ -327,6 +329,8 @@ elif [ "${#changed[@]}" -gt 0 ]; then
   [ "$wgh" = 1 ] && run widget-host usage_check "$widget_host"
   [ "$hook" = 1 ] && run hook-test python3 -I -B scripts/test_noa_agent_hook.py
   [ "$skill" = 1 ] && run skill-install-test python3 -I -B scripts/test_install_agent_skill.py
+  [ "$skill" = 1 ] && run skill-scripts-test python3 -B -m unittest discover -s scripts/tests -p 'test_skill_scripts.py'
+  [ "$skill" = 1 ] && run factory-skill-test python3 -B -m unittest discover -s scripts/tests -p 'test_noa_factory_skill.py'
   [ "$reg" = 1 ] && run registration-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_widget_registration.py'
   [ "$bnd" = 1 ] && run boundaries-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_boundaries.py'
   [ "$dgd" = 1 ] && run diff-guards-test python3 -I -B -m unittest discover -s scripts/tests -p 'test_check_diff_guards.py'

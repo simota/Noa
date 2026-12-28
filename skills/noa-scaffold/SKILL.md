@@ -22,7 +22,7 @@ s="<skill-dir>/scripts/scaffold.sh"
 "$s" register                   # preview unregistered assets; --yes writes them as candidate
 "$s" decide --id ID --to trial --reason "…"                       # lifecycle decision
 "$s" decide --id ID --to adopted --reason "…" --evidence review:rev-1790000000000
-"$s" task-exists                # exit 0 + path if an open setup task already exists
+"$s" task-exists                # exit 0 + path if an open setup task exists here or in the main worktree
 "$s" task-body                  # body for the setup task
 ```
 

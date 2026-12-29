@@ -1057,6 +1057,7 @@ mod tests {
         SessionView {
             now: None,
             load_since: None,
+            connection: Default::default(),
             revision: 1,
             identity: "/repo".into(),
             phase: Phase::Ready,
@@ -1186,6 +1187,8 @@ mod tests {
                 prompt: draft("本文"),
                 selected: None,
                 still: None,
+                body: None,
+                connecting: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,

@@ -36,7 +36,7 @@ const RESUME: &str = "再開";
 const END: &str = "注釈を終える";
 const FROZEN: &str = "ページは注釈のために止まっています。注釈を終えてから操作してください";
 
-fn is_live(state: &UiState) -> bool {
+pub(super) fn is_live(state: &UiState) -> bool {
     state.mode == Mode::Browse
         && state.lost.is_none()
         && state
@@ -909,6 +909,8 @@ mod tests {
                 prompt: None,
                 selected: None,
                 still: None,
+                body: None,
+                connecting: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
@@ -1137,6 +1139,7 @@ mod tests {
         SessionView {
             now: None,
             load_since: None,
+            connection: Default::default(),
             revision: 1,
             identity: "/repo".into(),
             phase: Phase::Ready,

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Web Preview: the body of an answer can be read, in デバッグ → ネットワーク → 応答の本文
+  and with `web-preview-control response SEQ`. It is read when it is asked for and
+  kept nowhere, and values under names such as token or password are hidden.
+- Web Preview: a tab can be used over 低速 4G, 3G or オフライン, chosen beside the
+  network list or with `web-preview-control connection`. The status line and
+  `status` say so while it lasts.
+
+### Fixed
+
+- Web Preview: in a low window, the end of a console entry's or request's detail can
+  be scrolled into sight.
+
 ## [0.9.54] - 2026-12-29
 
 Colored and Japanese output is taken in faster and its history needs less memory,

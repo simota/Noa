@@ -7,9 +7,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::browser::CdpEvent;
+use crate::error::{Error, ErrorCode, Result};
 use crate::limits::{
-    MAX_CONSOLE, MAX_DIALOGS, MAX_HOST_JSON, MAX_NETWORK, MAX_REPORTED, MAX_TEXT_CHARS,
-    MAX_URL_CHARS,
+    MAX_BODY_CHARS, MAX_CONSOLE, MAX_DIALOGS, MAX_HOST_JSON, MAX_NETWORK, MAX_REPORTED,
+    MAX_TEXT_CHARS, MAX_URL_CHARS,
 };
 use crate::model::{
     ConsoleEntry, ConsoleFilter, ConsoleSource, Dialog, Level, Moment, NetworkEntry, NetworkFilter,
@@ -25,6 +26,9 @@ pub(super) const ABORTED: &str = "net::ERR_ABORTED";
 // v8/src/inspector/value-mirror.cc, abbreviateString: the first 50 units, an ellipsis, the last 49.
 const V8_ABBREVIATED_UNITS: usize = 100;
 const V8_UNITS_BEFORE_ELLIPSIS: usize = 50;
+pub(super) const BODY_IS_ON_ITS_WAY: &str =
+    "まだ受信しています。終わってからもう一度実行してください";
+pub(super) const BODY_IS_GONE: &str = "応答の本文は残っていません。ページを移動すると消え、大きすぎる本文は残りません。読むにはもう一度通信してください";
 const CUT: char = '…';
 const NAMES_OF_SECRETS: [&str; 9] = [
     "authorization",
@@ -121,6 +125,27 @@ pub(super) fn shown_text(raw: &str) -> String {
 pub(super) fn shown_title(raw: &str) -> String {
     let (raw, is_cut) = redact::clip(raw, READ_AHEAD * MAX_TEXT_CHARS);
     short(&with_shown_urls(&raw, is_cut), MAX_TEXT_CHARS)
+}
+
+/// A body as it may be shown, and whether it was cut and whether something in it is hidden.
+pub(super) fn shown_body(raw: &str, mime: &str) -> (String, bool, bool) {
+    let (ahead, is_cut_ahead) = redact::clip(raw, READ_AHEAD * MAX_BODY_CHARS);
+    let body = redact::body(&ahead, mime);
+    let shown = if redact::is_code(mime) {
+        let is_an_address = |part: &str| part.contains("://") || part.starts_with(['/', '?', '.']);
+        let parts = body.split_inclusive(['"', '\'', '`']);
+        parts
+            .map(|part| match is_an_address(part) {
+                true => Cow::Owned(with_shown_urls(part, false)),
+                false => Cow::Borrowed(part),
+            })
+            .collect()
+    } else {
+        with_shown_urls(&body, is_cut_ahead)
+    };
+    let is_redacted = shown != ahead;
+    let (text, is_cut) = redact::clip(&shown, MAX_BODY_CHARS);
+    (text, is_cut || is_cut_ahead, is_redacted)
 }
 
 fn hidden_as(name: &str) -> String {
@@ -525,6 +550,14 @@ struct Unfinished {
     since: f64,
 }
 
+/// Where the browser keeps the body of a request. Another session, as that of a
+/// frame of another site, does not know it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BodyPlace {
+    pub session: Option<String>,
+    pub request: String,
+}
+
 struct Failure {
     at: u64,
     is_abort: bool,
@@ -542,6 +575,7 @@ pub struct Recorder {
     console_seq: u64,
     network_seq: u64,
     unfinished: HashMap<String, Unfinished>,
+    bodies: BTreeMap<u64, BodyPlace>,
     courses: BTreeMap<u64, Course>,
     lost_changes_until: u64,
     dialogs: VecDeque<(u64, Dialog)>,
@@ -561,6 +595,7 @@ impl Recorder {
             console_seq: 0,
             network_seq: 0,
             unfinished: HashMap::new(),
+            bodies: BTreeMap::new(),
             courses: BTreeMap::new(),
             lost_changes_until: 0,
             dialogs: VecDeque::new(),
@@ -573,7 +608,7 @@ impl Recorder {
             "Runtime.consoleAPICalled" => self.on_console_call(params),
             "Runtime.exceptionThrown" => self.on_exception(params),
             "Log.entryAdded" => self.on_log(&params["entry"]),
-            "Network.requestWillBeSent" => self.on_request(params),
+            "Network.requestWillBeSent" => self.on_request(event.session.as_deref(), params),
             "Network.responseReceived" => self.on_response(params),
             "Network.loadingFinished" => self.on_finished(params),
             "Network.loadingFailed" => self.on_failed(params),
@@ -699,6 +734,35 @@ impl Recorder {
         }
         let oldest = self.network.oldest();
         self.unfinished.retain(|_, open| open.seq >= oldest);
+        self.bodies = self.bodies.split_off(&oldest);
+    }
+
+    /// The entry a body is asked for, and where the browser keeps the body.
+    pub(super) fn body_of(&self, seq: u64) -> Result<(NetworkEntry, BodyPlace)> {
+        let not_found = |message: String| Err(Error::new(ErrorCode::NotFound, message));
+        let mut entries = self.network.entries.iter().map(|(entry, _)| entry);
+        let Some(entry) = entries.find(|entry| entry.seq == seq) else {
+            return not_found(format!(
+                "番号 {seq} の通信はありません。network で番号を確かめてください"
+            ));
+        };
+        if !entry.has_an_answer() {
+            return Err(Error::new(ErrorCode::Conflict, BODY_IS_ON_ITS_WAY));
+        }
+        if let (None, Some(failure)) = (entry.status, &entry.failure) {
+            return not_found(format!("応答を受け取っていません: {failure}"));
+        }
+        if matches!(entry.status, Some(300..=399)) && !self.bodies.contains_key(&seq) {
+            return not_found("別のアドレスへ転送する応答の本文は読めません".into());
+        }
+        match self.bodies.get(&seq) {
+            Some(place) => Ok((entry.clone(), place.clone())),
+            None => not_found(BODY_IS_GONE.into()),
+        }
+    }
+
+    pub(super) fn forget_the_bodies(&mut self) {
+        self.bodies.clear();
     }
 
     pub(super) fn abandon_requests(&mut self, reason: &str) {
@@ -803,7 +867,7 @@ impl Recorder {
         changed
     }
 
-    fn on_request(&mut self, params: &Value) -> bool {
+    fn on_request(&mut self, session: Option<&str>, params: &Value) -> bool {
         let id = text_of(params, "requestId");
         let since = params["timestamp"].as_f64().unwrap_or_default();
         let redirect = &params["redirectResponse"];
@@ -812,6 +876,7 @@ impl Recorder {
                 self.unfinished.insert(id.to_owned(), earlier);
                 return false;
             }
+            self.bodies.remove(&earlier.seq);
             self.change_request(earlier.seq, false, |entry| {
                 add_response(entry, redirect);
                 finish(entry, earlier.since, since, &redirect["encodedDataLength"]);
@@ -843,6 +908,11 @@ impl Recorder {
             failure: None,
         };
         self.courses.insert(self.network_seq, course);
+        let place = BodyPlace {
+            session: session.map(str::to_owned),
+            request: id.to_owned(),
+        };
+        self.bodies.insert(self.network_seq, place);
         self.forget_the_dropped();
         self.unfinished.insert(
             id.to_owned(),

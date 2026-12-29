@@ -26,6 +26,7 @@ pub const MAX_URL_CHARS: usize = 2_048;
 pub const MAX_HTML_CHARS: usize = 4_000;
 pub const MAX_PROMPT_BYTES: usize = 120 * 1024;
 pub const MAX_EVALUATION_BYTES: usize = 64 * 1024;
+pub const MAX_BODY_CHARS: usize = 64 * 1024;
 pub const MAX_CLIENT_JSON: usize = 1024 * 1024;
 pub const MAX_HOST_JSON: usize = 4 * 1024 * 1024;
 pub const MAX_BLOB: usize = 32 * 1024 * 1024;

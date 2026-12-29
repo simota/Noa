@@ -30,9 +30,9 @@ use crate::limits::{
     MAX_SHOTS, MAX_STILLS, STOP_GRACE,
 };
 use crate::model::{
-    Acted, Annotation, CssRect, ElementInfo, Feedback, FileChooser, FrameMeta, FrozenFrame,
-    ImageFormat, Level, Load, Mark, Moment, Note, Observed, Phase, PromptDraft, Recording,
-    SessionView, TabView, Target, Viewport,
+    Acted, Annotation, Connection, CssRect, ElementInfo, Feedback, FileChooser, FrameMeta,
+    FrozenFrame, ImageFormat, Level, Load, Mark, Moment, Note, Observed, Phase, PromptDraft,
+    Recording, SessionView, TabView, Target, Viewport,
 };
 use crate::outbox::Outbox;
 use crate::proposal::{Choice, Proposal, Trial};
@@ -94,6 +94,7 @@ enum Errand {
     Launch {
         browser: Option<PathBuf>,
         viewport: Viewport,
+        connection: Connection,
     },
     Retire {
         cdp: Box<dyn Cdp>,
@@ -111,9 +112,11 @@ impl Keeper {
     fn run(mut self, errands: Receiver<Errand>) {
         for errand in errands {
             let message = match errand {
-                Errand::Launch { browser, viewport } => {
-                    Message::Launched(self.launch(browser, viewport))
-                }
+                Errand::Launch {
+                    browser,
+                    viewport,
+                    connection,
+                } => Message::Launched(self.launch(browser, viewport, connection)),
                 Errand::Retire { cdp, process } => Message::Retired(retire(cdp, process)),
             };
             if self.host.send(message).is_err() {
@@ -122,13 +125,18 @@ impl Keeper {
         }
     }
 
-    fn launch(&mut self, browser: Option<PathBuf>, viewport: Viewport) -> Result<Box<Live>> {
+    fn launch(
+        &mut self,
+        browser: Option<PathBuf>,
+        viewport: Viewport,
+        connection: Connection,
+    ) -> Result<Box<Live>> {
         let Launched {
             cdp,
             process,
             product,
         } = self.launcher.launch(browser.as_deref())?;
-        match Page::attach(cdp, viewport, self.limits) {
+        match Page::attach(cdp, viewport, connection, self.limits) {
             Ok(page) => Ok(Box::new(Live {
                 page,
                 process,
@@ -354,6 +362,7 @@ pub(super) struct State {
     pub(super) can_go_back: bool,
     pub(super) can_go_forward: bool,
     pub(super) viewport: Viewport,
+    pub(super) connection: Connection,
     pub(super) frozen: Option<FrozenFrame>,
     is_held: bool,
     pub(super) recorder: Recorder,
@@ -402,6 +411,7 @@ impl State {
             board,
             opener,
             viewport,
+            connection,
         } = place;
         let tab = board.add_a_tab(
             family,
@@ -415,6 +425,7 @@ impl State {
                 title: String::new(),
                 load: Load::Blank,
                 viewport,
+                connection,
             },
         );
         Self {
@@ -433,6 +444,7 @@ impl State {
             can_go_back: false,
             can_go_forward: false,
             viewport,
+            connection,
             frozen: None,
             is_held: false,
             recorder: Recorder::new(),
@@ -567,6 +579,7 @@ impl State {
             agent_waits: Some(self.board.has_an_agent_waiting_at(Instant::now())),
             steps: Some(self.steps.glance()),
             trial: self.trial.clone(),
+            connection: self.connection,
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -612,6 +625,7 @@ impl State {
             title: self.title.clone(),
             load: self.shown_load(),
             viewport: self.viewport,
+            connection: self.connection,
         };
         self.board.show(view, frozen);
         self.board.tabs()
@@ -974,6 +988,7 @@ impl State {
             };
         }
         self.recorder.abandon_requests(reason);
+        self.recorder.forget_the_bodies();
     }
 
     pub(super) fn store_shot(&mut self, id: u64, kind: &str, png: &[u8]) -> Result<PathBuf> {
@@ -1687,6 +1702,7 @@ impl Worker {
         self.send_errand(Errand::Launch {
             browser: self.state.board.browser(),
             viewport: self.state.viewport,
+            connection: self.state.connection,
         });
     }
 
@@ -1735,6 +1751,7 @@ impl Worker {
         };
         self.state.browser = Some(live.product.clone());
         live.page.keep_viewport(&mut self.state);
+        live.page.keep_connection(&mut self.state);
         live.page.follow_watchers(&self.state);
         let last_address = self.state.url.clone();
         if !last_address.is_empty() {
@@ -2102,6 +2119,7 @@ impl Worker {
             Request::SetViewport { viewport } => {
                 return self.resize(checked_viewport(viewport), answer);
             }
+            Request::SetConnection { connection } => return self.connect(connection, answer),
             Request::Resize { width, height } => {
                 let last = match &self.live {
                     Some(live) => live.page.asked_viewport(),
@@ -2131,6 +2149,16 @@ impl Worker {
             return live.page.set_viewport(state, viewport, Some(answer));
         }
         self.state.viewport = viewport;
+        let view = Box::new(self.state.view());
+        reply(answer, Ok(plain(Reply::Session(view))));
+    }
+
+    fn connect(&mut self, connection: Connection, answer: Answers) {
+        if let Some(live) = &mut self.live {
+            let state = &mut self.state;
+            return live.page.set_connection(state, connection, Some(answer));
+        }
+        self.state.connection = connection;
         let view = Box::new(self.state.view());
         reply(answer, Ok(plain(Reply::Session(view))));
     }
@@ -2453,6 +2481,7 @@ pub(super) struct TabPlace {
     pub board: Arc<Board>,
     pub opener: Option<u64>,
     pub viewport: Viewport,
+    pub connection: Connection,
 }
 
 pub(super) struct Host {
@@ -2490,6 +2519,7 @@ impl Host {
             board: Board::new(now_ms, config.browser.clone()),
             opener: None,
             viewport: Viewport::DESKTOP,
+            connection: Connection::Online,
         };
         Self::start_in(place, &config, shots, |_| launcher, limits)
     }
@@ -2706,6 +2736,7 @@ pub(super) mod stage {
             board: Board::new(1_000, None),
             opener: None,
             viewport: Viewport::DESKTOP,
+            connection: Connection::Online,
         };
         State::new(&config, shots, place)
     }

@@ -20,9 +20,9 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate;
 use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_OUTLINED, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
-    Acted, Annotation, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback,
-    FrozenFrame, ImageFormat, Level, Load, Mark, Moment, NetworkEntry, NetworkFilter, Note,
-    Outline, Phase, Recording, SessionView, Sought, Story, Target, Viewport,
+    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo,
+    Feedback, FrozenFrame, ImageFormat, Level, Load, Mark, Moment, NetworkEntry, NetworkFilter,
+    Note, Outline, Phase, Recording, ResponseBody, SessionView, Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
 use crate::proposal;
@@ -41,6 +41,7 @@ Usage:
   web-preview-control open URL [--viewport mobile|tablet|desktop|WxH] [--timeout-secs N] [--report]
   web-preview-control reload [--timeout-secs N] [--report]
   web-preview-control viewport (mobile|tablet|desktop|WxH)
+  web-preview-control connection (online|slow-4g|3g|offline)
   web-preview-control status
   web-preview-control screenshot [--full-page | --annotated] [--out FILE.png]
   web-preview-control record start
@@ -50,6 +51,7 @@ Usage:
   web-preview-control compare BEFORE AFTER --out FILE.png|FILE.mp4|FILE.mov
   web-preview-control console [--level debug|info|warning|error] [--text T] [--after SEQ] [--limit N] [--brief]
   web-preview-control network [--failed] [--text T] [--after SEQ] [--limit N] [--brief]
+  web-preview-control response SEQ
   web-preview-control inspect (--selector S | --at X,Y)
   web-preview-control outline [--within S] [--limit N]
   web-preview-control click (--selector S | --at X,Y) [--button left|middle|right] [--count N]
@@ -88,7 +90,7 @@ which becomes the active one when its opener was. Every command that looks at
 or acts on a page goes to the active tab, the one the window shows, or to the
 one --tab ID names, without making it active. tab list and status print the
 tabs; \"opener\" is the tab whose page opened it. Each tab has its own viewport,
-console, network, notes and recording; annotations are listed for all of them.
+connection, console, network, notes and recording; annotations are listed for all of them.
 tab new opens URL like open does, and --background leaves the active tab as it
 is. The last tab cannot be closed: close ends the session.
 
@@ -130,6 +132,25 @@ console and network list what follows --after; pass
 finished, so that it is listed again. \"dropped_before\" is the last number that is no longer kept, null when it is not
 known. --brief leaves out what \"omitted\" names, and in console joins equal
 entries in a row, counted as \"repeat\".
+
+response prints the body of the answer to the request that network numbers SEQ,
+as \"body\" under \"page\". \"text\" is false, and \"body\" null, for a picture or
+another file; \"bytes\" is the size of the whole, unless \"finished\" is false: the page
+has not read the answer to its end, as one that looks only at the status, and
+this is what has arrived. \"cut\" says that only the first
+65536 characters are there, \"redacted\" that values were replaced by [非表示]:
+those under names such as token, password or session, and bearer and JSON Web
+Tokens. The browser keeps a body until its page is left, and none of a request
+that was redirected or got no answer. One that still loads is refused.
+
+connection makes the tab reach the network as over a slow line, or not at all,
+until connection online: slow-4g waits 563 ms for each request and loads 180 KB a
+second, 3g 2 seconds and 50 KB. With offline every request fails, also that of an
+open, and navigator.onLine is false. What the browser has in its cache still
+loads. It holds for the tab, its frames and the popups it opens, not for its
+workers, and it lasts over a load and a restart of the browser. \"connection\" in
+status tells it, and so does the window. It is refused while the page is frozen
+or steps are replayed.
 
 outline lists what can be operated on, the headings and the notices of the page,
 each with a selector that the other commands take. It leaves out what is in the
@@ -298,6 +319,7 @@ enum Command {
         is_reported: bool,
     },
     Viewport(Viewport),
+    Connection(Connection),
     Status,
     Screenshot {
         full_page: bool,
@@ -328,6 +350,7 @@ enum Command {
         filter: NetworkFilter,
         is_brief: bool,
     },
+    Response(u64),
     Inspect(Target),
     Outline {
         within: Option<String>,
@@ -445,6 +468,7 @@ const COMMANDS: &[Accepted] = &[
     accepts("open", &["--viewport", "--timeout-secs"], &["--report"]),
     accepts("reload", &["--timeout-secs"], &["--report"]),
     accepts("viewport", &[], &[]),
+    accepts("connection", &[], &[]),
     accepts("status", &[], &[]),
     accepts("screenshot", &["--out"], &["--full-page", "--annotated"]),
     accepts("record", &["--out", "--stills"], &["--annotated"]),
@@ -460,6 +484,7 @@ const COMMANDS: &[Accepted] = &[
         &["--text", "--after", "--limit"],
         &["--failed", "--brief"],
     ),
+    accepts("response", &[], &[]),
     accepts("inspect", &["--selector", "--at"], &[]),
     accepts("outline", &["--within", "--limit"], &[]),
     accepts(
@@ -883,6 +908,17 @@ impl Given {
                 let size = self.plain_operand("画面サイズ")?;
                 Command::Viewport(Viewport::parse(&size).map_err(|error| error.message)?)
             }
+            "connection" => {
+                let name = self.plain_operand("回線")?;
+                Command::Connection(Connection::parse(&name).map_err(|error| error.message)?)
+            }
+            "response" => {
+                let seq = self.plain_operand("通信の番号")?;
+                let number = seq.parse();
+                Command::Response(
+                    number.map_err(|_| format!("通信の番号には整数が必要です: {seq}"))?,
+                )
+            }
             "status" => Command::Status,
             "screenshot" if self.flag("--full-page") && self.flag("--annotated") => {
                 return Err("--full-page と --annotated は同時に指定できません".into());
@@ -1180,6 +1216,7 @@ fn session_output(view: &SessionView) -> Output {
             "can_go_back": view.can_go_back,
             "can_go_forward": view.can_go_forward,
             "viewport": view.viewport,
+            "connection": view.connection,
             "frozen": frozen.map(|frame| json!({
                 "id": frame.id,
                 "viewport": frame.viewport,
@@ -1200,6 +1237,7 @@ fn session_output(view: &SessionView) -> Output {
                 "opener": tab.opener,
                 "load": state_only(&tab.load),
                 "viewport": tab.viewport,
+                "connection": tab.connection,
                 "frozen": tab.is_frozen,
                 "crashed": tab.is_down,
             })).collect::<Vec<_>>(),
@@ -1280,9 +1318,7 @@ fn console_output(entries: &[ConsoleEntry], is_brief: bool) -> Output {
 }
 
 fn network_output(entries: &[NetworkEntry], is_brief: bool) -> Output {
-    let unfinished = entries
-        .iter()
-        .find(|entry| entry.duration_ms.is_none() && entry.failure.is_none());
+    let unfinished = entries.iter().find(|entry| !entry.is_finished());
     let last_seq = match unfinished {
         Some(entry) => Some(entry.seq.saturating_sub(1)),
         None => entries.last().map(|entry| entry.seq),
@@ -1296,6 +1332,26 @@ fn network_output(entries: &[NetworkEntry], is_brief: bool) -> Output {
         output.page["network"] = network_brief(entries);
     }
     output
+}
+
+fn body_output(body: &ResponseBody) -> Output {
+    Output {
+        result: json!({
+            "seq": body.seq,
+            "status": body.status,
+            "text": body.text.is_some(),
+            "bytes": body.bytes,
+            "finished": body.is_finished,
+            "cut": body.is_cut,
+            "redacted": body.is_redacted,
+        }),
+        page: json!({
+            "method": body.method,
+            "url": body.url,
+            "mime": body.mime,
+            "body": body.text,
+        }),
+    }
 }
 
 fn outline_output(outline: &Outline) -> Output {
@@ -1639,8 +1695,8 @@ fn wait(place: &Place, until: &Until, is_reported: bool) -> std::result::Result<
     Err(Failure { error, output })
 }
 
-fn viewport(place: &Place, viewport: Viewport) -> Result<Output> {
-    match ask(place, &Request::SetViewport { viewport })? {
+fn view_after(place: &Place, change: &Request) -> Result<Output> {
+    match ask(place, change)? {
         Reply::Session(view) => Ok(session_output(&view)),
         _ => Err(unexpected()),
     }
@@ -2613,7 +2669,16 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
             is_reported,
         } => open(place, &Request::Open { url, viewport }, limit, is_reported),
         Command::Reload { limit, is_reported } => reload(place, limit, is_reported),
-        Command::Viewport(size) => viewport(place, size),
+        Command::Viewport(viewport) => view_after(place, &Request::SetViewport { viewport }),
+        Command::Connection(connection) => {
+            view_after(place, &Request::SetConnection { connection }).map_err(unless_too_old)
+        }
+        Command::Response(seq) => {
+            match ask(place, &Request::ResponseBody { seq }).map_err(unless_too_old)? {
+                Reply::ResponseBody(body) => Ok(body_output(&body)),
+                _ => Err(unexpected()),
+            }
+        }
         Command::Status => status(place),
         Command::Screenshot {
             full_page,
@@ -3276,6 +3341,14 @@ mod tests {
             &["console", "--after", "-1"],
             &["console", "--failed"],
             &["inspect"],
+            &["response"],
+            &["response", "first"],
+            &["response", "-1"],
+            &["response", "1", "2"],
+            &["connection"],
+            &["connection", "2g"],
+            &["connection", "Offline"],
+            &["connection", "3g", "offline"],
             &["inspect", "--at", "1"],
             &["inspect", "--at", "NaN,1"],
             &["inspect", "--at=1,1", "--selector=a"],

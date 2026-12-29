@@ -21,8 +21,8 @@ use web_preview::frame::Rgba;
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    Annotation, ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry, NetworkFilter, Phase,
-    PromptDraft, SessionView,
+    Annotation, Connection, ConsoleFilter, Feedback, FileChooser, Load, NetworkEntry,
+    NetworkFilter, Phase, PromptDraft, SessionView,
 };
 use web_preview::proposal::Trial;
 use web_preview::review::{Progress, Speaker};
@@ -48,7 +48,9 @@ mod ways;
 
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
-use panel::{Action, Asked, Mode, Panel, Side as StillSide, UiState, reaches_the_panels_first};
+use panel::{
+    Action, Asked, BodyOnShow, Mode, Panel, Side as StillSide, UiState, reaches_the_panels_first,
+};
 use preview::Preview;
 use steps::StepsPanel;
 use tabs::TabStrip;
@@ -169,6 +171,11 @@ enum Waiting {
         is_of_a_selector: bool,
     },
     Steps,
+    Body {
+        seq: u64,
+        is_finished: bool,
+    },
+    Connection,
     Annotation {
         after: u64,
         editing: Option<u64>,
@@ -244,6 +251,8 @@ impl Pending {
                     | Waiting::Network { .. }
                     | Waiting::Element { .. }
                     | Waiting::Steps
+                    | Waiting::Body { .. }
+                    | Waiting::Connection
                     | Waiting::Freeze
                     | Waiting::Resize
                     | Waiting::TypedAddress
@@ -533,6 +542,8 @@ impl WebPreview {
             prompt: None,
             selected: None,
             still: None,
+            body: None,
+            connecting: None,
             wish: None,
             resized: Asked::Never,
             added: Asked::Never,
@@ -709,10 +720,45 @@ impl WebPreview {
         } else {
             self.notice.clone()
         };
+        self.read_the_body_on_show(text);
         let presence = presence(&self.state);
         show_status(&mut self.tree, &self.status, Some(&presence), &notice);
         self.synced = true;
         self.awaits_a_layout = true;
+    }
+
+    /// Asks once for the body that the panel shows, and forgets the one it left.
+    fn read_the_body_on_show(&mut self, text: &mut TextStore) {
+        let wanted = self.panels.debug.wants_the_body_of();
+        let held = self.state.body.as_ref();
+        let held = held.map(|body| (body.seq, body.is_finished));
+        if wanted == held || (self.state.lost.is_some() && wanted.is_some()) {
+            return;
+        }
+        self.state.body = wanted.map(|(seq, is_finished)| BodyOnShow {
+            seq,
+            is_finished,
+            read: None,
+        });
+        if let Some((seq, is_finished)) = wanted {
+            let tab = self.state.view.as_ref().map_or(0, |view| view.tab);
+            let request = Request::ResponseBody { seq };
+            let request = if tab == 0 {
+                request
+            } else {
+                request.in_tab(tab)
+            };
+            if !self.ask(request, Waiting::Body { seq, is_finished }) {
+                let read = Some(canned::body(seq));
+                self.state.body = Some(BodyOnShow {
+                    seq,
+                    is_finished,
+                    read,
+                });
+            }
+        }
+        let debug = &mut self.panels.debug;
+        debug.sync(&mut self.tree, text, &self.state);
     }
 
     fn adapt_layout(&mut self, viewport: Size) {
@@ -920,6 +966,7 @@ impl WebPreview {
                 self.state.lost = None;
                 self.state.console.clear();
                 self.state.network.clear();
+                self.state.body = None;
                 self.state.element = None;
                 self.state.steps = Steps::default();
                 let feedback = std::mem::take(&mut self.state.feedback);
@@ -954,6 +1001,9 @@ impl WebPreview {
         self.chooser_to_show = None;
         self.last_choosers.clear();
         self.awaits_a_new_tab = false;
+        let is_read = |body: &mut BodyOnShow| body.read.is_some();
+        self.state.body = self.state.body.take_if(is_read);
+        self.state.connecting = None;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
@@ -995,6 +1045,8 @@ impl WebPreview {
         self.counters.steps = 0;
         self.state.console.clear();
         self.state.network.clear();
+        self.state.body = None;
+        self.state.connecting = None;
         self.state.element = None;
         self.state.steps = Steps::default();
         self.state.mode = Mode::Browse;
@@ -1042,6 +1094,7 @@ impl WebPreview {
         match waiting {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
+            Waiting::Connection if !self.pending.has(waiting) => self.state.connecting = None,
             Waiting::OfTheSession if result.is_err() => self.awaits_a_new_tab = false,
             _ => {}
         }
@@ -1093,6 +1146,17 @@ impl WebPreview {
             }
             (Waiting::FreezeGivenUp, _) => {}
             (Waiting::Steps, Ok(Reply::Steps(steps))) => self.state.steps = *steps,
+            (Waiting::Body { seq, is_finished }, result) => {
+                let is_it = |body: &&mut BodyOnShow| {
+                    (body.seq, body.is_finished) == (seq, is_finished) && body.read.is_none()
+                };
+                if let Some(body) = self.state.body.as_mut().filter(is_it) {
+                    body.read = Some(result.and_then(|reply| match reply {
+                        Reply::ResponseBody(read) => Ok(*read),
+                        _ => Err(Error::new(ErrorCode::Unavailable, "応答の形式が違います")),
+                    }));
+                }
+            }
             (Waiting::Element { .. }, Ok(Reply::Element(element))) => {
                 self.state.element = Some(*element);
             }
@@ -1282,6 +1346,10 @@ impl WebPreview {
                     | Request::StepsReplay { .. }
                     | Request::StepsStop
                     | Request::StepsClear => Waiting::Steps,
+                    Request::SetConnection { connection } => {
+                        self.state.connecting = Some(*connection);
+                        Waiting::Connection
+                    }
                     Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: newest_before,
@@ -1309,6 +1377,7 @@ impl WebPreview {
                     _ => Waiting::Other { is_deliberate },
                 };
                 if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
+                    self.state.connecting = None;
                     self.say(SENT_NOTHING_IN_A_DEMO.into());
                 }
             }
@@ -1735,7 +1804,12 @@ fn presence(state: &UiState) -> Presence {
     let browser = view.browser.as_deref().unwrap_or_default();
     match &view.phase {
         Phase::Starting => Presence::new("起動中…", Tone::Neutral, browser),
-        Phase::Ready => Presence::new("プレビュー中", Tone::Neutral, browser),
+        Phase::Ready => match view.connection {
+            Connection::Online => Presence::new("プレビュー中", Tone::Neutral, browser),
+            Connection::Slow4g => Presence::new("低速 4G を再現中", Tone::Warning, browser),
+            Connection::Slow3g => Presence::new("3G を再現中", Tone::Warning, browser),
+            Connection::Offline => Presence::new("オフラインを再現中", Tone::Warning, browser),
+        },
         Phase::NoBrowser { .. } => Presence::new("ブラウザなし", Tone::Warning, ""),
         Phase::Crashed { .. } => Presence::new("異常終了", Tone::Critical, browser),
         Phase::Closed { .. } => Presence::new("終了", Tone::Neutral, ""),
@@ -1807,11 +1881,11 @@ fn what_the_page_does(state: &UiState) -> String {
 mod canned {
     use std::sync::Arc;
 
-    use web_preview::error::{Error, ErrorCode};
+    use web_preview::error::{Error, ErrorCode, Result};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, Feedback, FrameMeta,
         FrozenFrame, Header, ImageFormat, Level, Load, Mark, NetworkEntry, Phase, PromptDraft,
-        SessionView, TabView, Viewport,
+        ResponseBody, SessionView, TabView, Viewport,
     };
     use web_preview::proposal::{Adjustment, Proposal, Trial};
     use web_preview::review::{After, Progress, Review, Said, Speaker};
@@ -1892,6 +1966,8 @@ mod canned {
                 Demo::Raised => Some((4, Side::Before)),
                 _ => None,
             },
+            body: None,
+            connecting: None,
             wish: None,
             resized: Asked::Never,
             added: Asked::Never,
@@ -1923,6 +1999,7 @@ mod canned {
         SessionView {
             now: None,
             load_since: None,
+            connection: Default::default(),
             agent_waits: Some(matches!(demo, Demo::Review | Demo::Options | Demo::Raised)),
             steps: None,
             trial: (demo == Demo::Options).then(|| Trial {
@@ -1973,6 +2050,7 @@ mod canned {
             title: title.into(),
             load: Load::Loaded,
             viewport: Viewport::DESKTOP,
+            connection: Default::default(),
         };
         match demo {
             Demo::Preview => vec![
@@ -2072,6 +2150,31 @@ mod canned {
             request(3, "/api/items", "Fetch", "application/json", 200),
             request(4, "/api/recommendations", "Fetch", "application/json", 500),
         ]
+    }
+
+    pub(super) fn body(seq: u64) -> Result<ResponseBody> {
+        let entry = network().into_iter().find(|entry| entry.seq == seq);
+        let entry = entry.ok_or_else(|| Error::new(ErrorCode::NotFound, "通信はありません"))?;
+        let text = match seq {
+            1 => "<!doctype html>\n<html lang=\"ja\">\n  <title>サンプルストア</title>\n</html>\n",
+            2 => "document.querySelector('#buy').addEventListener('click', add);\n",
+            3 => r#"{"items":[{"id":1,"name":"マグカップ","price":1800}],"total":1}"#,
+            _ => {
+                r#"{"error":{"code":"upstream_timeout","message":"おすすめ商品を取得できませんでした","retryable":true},"session_token":"[非表示]"}"#
+            }
+        };
+        Ok(ResponseBody {
+            seq,
+            method: entry.method,
+            url: entry.url,
+            status: entry.status,
+            mime: entry.mime,
+            bytes: text.len() as u64,
+            is_finished: true,
+            text: Some(text.into()),
+            is_cut: false,
+            is_redacted: seq == 4,
+        })
     }
 
     fn refused_page() -> NetworkEntry {
@@ -2416,7 +2519,7 @@ mod tests {
     use noa_gpui_core::widgets::{Button, PopUpButton};
     use web_preview::model::{
         Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
-        PromptDraft, Target, Viewport,
+        PromptDraft, ResponseBody, Target, Viewport,
     };
     use web_preview::wire::{Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods};
 
@@ -2531,6 +2634,7 @@ mod tests {
         let mut view = SessionView {
             now: None,
             load_since: None,
+            connection: Default::default(),
             agent_waits: Some(false),
             steps: None,
             trial: None,
@@ -2560,6 +2664,179 @@ mod tests {
         LinkEvent::Session(Box::new(view))
     }
 
+    pub(super) fn plain_view() -> SessionView {
+        match view(1, |_| {}) {
+            LinkEvent::Session(view) => *view,
+            _ => unreachable!(),
+        }
+    }
+
+    fn body(seq: u64, text: &str) -> Result<Reply> {
+        Ok(Reply::ResponseBody(Box::new(ResponseBody {
+            seq,
+            method: "GET".into(),
+            url: String::new(),
+            status: Some(500),
+            mime: None,
+            text: Some(text.into()),
+            bytes: text.len() as u64,
+            is_finished: true,
+            is_cut: false,
+            is_redacted: false,
+        })))
+    }
+
+    fn asked_for_the_body_of(seq: u64) -> Request {
+        Request::ResponseBody { seq }
+    }
+
+    /// A window on the body of the first of two requests, which was not answered yet.
+    fn on_the_body_of_a_request() -> Window {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.network_seq = 2)]);
+        let both = vec![network(1, Some(5.0)), network(2, Some(5.0))];
+        window.answer(&requests_after(None), Ok(Reply::Network(both)));
+        window
+            .screen
+            .panels
+            .debug
+            .choose_the_body_of(&mut window.screen.tree, 0);
+        window.screen.sync(&mut window.text);
+        assert_eq!(window.requests().last(), Some(&asked_for_the_body_of(1)));
+        window
+    }
+
+    fn read(window: &Window) -> Option<(u64, Option<String>)> {
+        let body = window.state().body.as_ref()?;
+        let read = body.read.as_ref();
+        let text = read.map(|read| match read {
+            Ok(read) => read.text.clone().unwrap_or_default(),
+            Err(error) => error.message.clone(),
+        });
+        Some((body.seq, text))
+    }
+
+    #[test]
+    fn a_body_is_asked_for_once_and_a_late_one_of_another_request_is_dropped() {
+        let mut window = on_the_body_of_a_request();
+        let asked = window.requests().len();
+        window.receive([view(2, |view| view.network_seq = 2)]);
+        assert_eq!(window.requests().len(), asked);
+
+        window
+            .screen
+            .panels
+            .debug
+            .choose_the_body_of(&mut window.screen.tree, 1);
+        window.screen.sync(&mut window.text);
+        window.answer(&asked_for_the_body_of(1), body(1, "late"));
+        assert_eq!(read(&window), Some((2, None)));
+        window.answer(&asked_for_the_body_of(2), body(2, "own"));
+        assert_eq!(read(&window), Some((2, Some("own".into()))));
+        assert_eq!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn a_body_that_was_still_loading_is_asked_for_again_at_its_end() {
+        let mut window = Window::open();
+        window.receive([view(1, |view| view.network_seq = 1)]);
+        let loads = NetworkEntry {
+            status: Some(200),
+            ..network(1, None)
+        };
+        window.answer(&requests_after(None), Ok(Reply::Network(vec![loads])));
+        let debug = &mut window.screen.panels.debug;
+        debug.choose_the_body_of(&mut window.screen.tree, 0);
+        window.screen.sync(&mut window.text);
+        window.answer(&asked_for_the_body_of(1), Err(refusal(ErrorCode::Conflict)));
+
+        window.receive([view(2, |view| view.network_seq = 2)]);
+        let ended = network(1, Some(9.0));
+        window.answer(&requests_after(None), Ok(Reply::Network(vec![ended])));
+        assert_eq!(read(&window), Some((1, None)));
+        window.answer(&asked_for_the_body_of(1), body(1, "all of it"));
+        assert_eq!(read(&window), Some((1, Some("all of it".into()))));
+    }
+
+    #[test]
+    fn a_body_that_could_not_be_read_says_why_in_its_place() {
+        let mut window = on_the_body_of_a_request();
+        window.answer(&asked_for_the_body_of(1), Err(refusal(ErrorCode::NotFound)));
+        let refused = refusal(ErrorCode::NotFound).message;
+        assert_eq!(read(&window), Some((1, Some(refused))));
+        assert_eq!(window.screen.notice, "");
+    }
+
+    #[test]
+    fn a_body_does_not_outlive_its_tab_or_its_session() {
+        let mut window = on_the_body_of_a_request();
+        window.answer(&asked_for_the_body_of(1), body(1, "kept"));
+        window.receive([LinkEvent::Lost {
+            reason: "gone".into(),
+        }]);
+        assert_eq!(read(&window), Some((1, Some("kept".into()))));
+        window.receive([LinkEvent::Connected]);
+        assert_eq!(read(&window), None);
+
+        let mut window = on_the_body_of_a_request();
+        window.receive([in_tab(2, 9, &[4, 9])]);
+        window.answer(&asked_for_the_body_of(1), body(1, "of the first tab"));
+        assert_eq!(read(&window), None);
+    }
+
+    #[test]
+    fn a_body_that_was_lost_on_its_way_is_asked_for_by_nobody_until_there_is_a_host() {
+        let mut window = on_the_body_of_a_request();
+        window.receive([LinkEvent::Lost {
+            reason: "gone".into(),
+        }]);
+        let asked = window.requests().len();
+        window.screen.sync(&mut window.text);
+        assert_eq!(read(&window), None);
+        assert_eq!(window.requests().len(), asked);
+    }
+
+    fn connect(window: &mut Window, connection: Connection) -> u64 {
+        let request = Request::SetConnection { connection };
+        window.screen.carry_out(vec![Action::Request(request)]);
+        window.last_id()
+    }
+
+    #[test]
+    fn a_connection_is_shown_as_chosen_until_the_answer_to_the_last_choice() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        let first = connect(&mut window, Connection::Slow3g);
+        let last = connect(&mut window, Connection::Offline);
+        assert_eq!(window.state().connection(), Connection::Offline);
+        let answered = |revision, connection| match view(revision, |v| v.connection = connection) {
+            LinkEvent::Session(view) => Ok(Reply::Session(view)),
+            _ => unreachable!(),
+        };
+        window.reply(first, answered(2, Connection::Slow3g));
+        assert_eq!(window.state().connection(), Connection::Offline);
+        window.reply(last, answered(3, Connection::Offline));
+        assert_eq!(window.state().connecting, None);
+        assert_eq!(window.state().connection(), Connection::Offline);
+        assert_eq!(presence(window.state()).word, "オフラインを再現中");
+
+        let refused = connect(&mut window, Connection::Online);
+        window.reply(refused, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().connection(), Connection::Offline);
+        assert_eq!(window.screen.notice, refusal(ErrorCode::Conflict).message);
+    }
+
+    #[test]
+    fn a_connection_that_was_chosen_does_not_go_over_to_another_tab() {
+        let mut window = Window::open();
+        window.receive([in_tab(1, 4, &[4, 9])]);
+        connect(&mut window, Connection::Offline);
+        window.receive([in_tab(2, 9, &[4, 9])]);
+        assert_eq!(window.state().connection(), Connection::Online);
+        let shown = "プレビュー中";
+        assert_eq!(presence(window.state()).word, shown);
+    }
+
     fn tab_view(id: u64, active: u64, title: &str) -> web_preview::model::TabView {
         web_preview::model::TabView {
             id,
@@ -2570,6 +2847,7 @@ mod tests {
             url: format!("http://localhost:3000/{id}"),
             title: title.into(),
             load: Load::Loaded,
+            connection: Connection::Online,
             viewport: Viewport::DESKTOP,
         }
     }

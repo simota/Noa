@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.55] - 2026-12-30
+
+Web Preview shows why a request failed, and lets a page be tried over a slow or
+missing connection, in dark or light colors and with reduced motion.
+
 ### Added
 
 - Web Preview: the body of an answer can be read, in デバッグ → ネットワーク → 応答の本文

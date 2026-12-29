@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.54] - 2026-12-29
+
+Colored and Japanese output is taken in faster and its history needs less memory,
+and the helper scripts of the agent skills work with older jq, large sessions and
+uncommitted work.
+
+### Changed
+
+- Scrollback is stored as text with style runs instead of 8 bytes per cell.
+  `scrollback-limit` keeps the same rows in less memory, and copying or searching a
+  long history is faster.
+- Lines with colors inside their text, or with Japanese and other non-ASCII text,
+  scroll in batches as plain ASCII did. `docs/performance-measurements.md` has the
+  numbers, and the case of one flooded window that measured slower on a Linux VM.
+- Skills: `noa-repo-browser` shows uncommitted and untracked work in its diffs,
+  overlaps and predicted conflicts by default. `--mode base`, `overlap --uncommitted`
+  and `conflicts --heads` narrow them.
+
+### Fixed
+
+- Skills: `noa-factory` and `noa-workflow` could not make a definition with jq before
+  1.8, and `noa-review` and `noa-verify` could not start with jq 1.6. The scripts need
+  jq 1.6 or later.
+- Skills: a large review, verify, competition or discussion session no longer ends in
+  "Argument list too long" on Linux.
+- Skills: a discussion update that fails leaves the discussion's state as it was, and a
+  long Japanese task title is no longer cut inside a character.
+- Skills: `noa-repo-browser` finds a file that is committed in one worktree and edited
+  in another, and prints Japanese paths as they are.
+- Skills: `noa-scaffold` finds a setup task of the main worktree from a linked one.
+
 ## [0.9.53] - 2026-12-28
 
 An agent can annotate a page in Web Preview and the person decides what becomes

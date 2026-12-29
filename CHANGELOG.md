@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Web Preview: a tab can be used over 低速 4G, 3G or オフライン, chosen beside the
   network list or with `web-preview-control connection`. The status line and
   `status` say so while it lasts.
+- Web Preview: a page can be looked at in its dark or light colors and with reduced
+  motion, chosen in デバッグ → 表示 or with `web-preview-control appearance`, without
+  changing the system's settings. An annotation keeps the appearance it was made in, and
+  a report on it is taken in the same one.
 
 ### Fixed
 

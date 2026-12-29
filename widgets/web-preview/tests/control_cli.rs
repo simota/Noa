@@ -14,10 +14,10 @@ use tempfile::TempDir;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::limits::MAX_CLIENT_JSON;
 use web_preview::model::{
-    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, ConsoleSource, Cover, CssRect,
-    Dialog, ElementInfo, Feedback, FrozenFrame, Hit, Level, Load, Mark, Moment, NetworkEntry,
-    NetworkFilter, Observed, Phase, PromptDraft, ResponseBody, SessionView, Sight, Sought, Target,
-    Viewport,
+    Acted, Annotation, Appearance, Colors, Connection, ConsoleEntry, ConsoleFilter, ConsoleSource,
+    Cover, CssRect, Dialog, ElementInfo, Feedback, FrozenFrame, Hit, Level, Load, Mark, Moment,
+    Motion, NetworkEntry, NetworkFilter, Observed, Phase, PromptDraft, ResponseBody, SessionView,
+    Sight, Sought, Target, Viewport,
 };
 use web_preview::outbox::Outbox;
 use web_preview::paths;
@@ -29,7 +29,8 @@ use web_preview::steps::{Deed, Replay, ReplayState, Replayed, Span, Step, StepOu
 use web_preview::wire::{self, Button, ClientMessage, Offered, Raised, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 25] = [
+const COMMANDS: [&str; 26] = [
+    "appearance",
     "connection",
     "response",
     "open",
@@ -70,6 +71,7 @@ fn skill() -> PathBuf {
 
 fn view(load: Load) -> SessionView {
     SessionView {
+        appearance: Default::default(),
         now: Some(BEFORE),
         load_since: None,
         connection: Default::default(),
@@ -120,6 +122,7 @@ fn feedback() -> Feedback {
     Feedback {
         revision: 1,
         frames: vec![FrozenFrame {
+            appearance: Default::default(),
             id: 5,
             url: "http://localhost:3000/".into(),
             title: "Fixture".into(),
@@ -748,6 +751,31 @@ fn a_connection_is_set_and_told_with_the_session() {
 }
 
 #[test]
+fn an_appearance_is_set_in_part_and_told_with_the_session() {
+    let preview = Preview::replying(Reply::Session(Box::new(SessionView {
+        appearance: Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Reduced,
+        },
+        ..view(Load::Loaded)
+    })));
+    let (result, _) = preview.succeeds(&["appearance", "--colors", "dark"]);
+    let both = json!({"colors": "dark", "motion": "reduced"});
+    assert_eq!(result["appearance"], both);
+    let of_the_colors = Request::SetAppearance {
+        colors: Some(Colors::Dark),
+        motion: None,
+    };
+    assert_eq!(preview.last_request(), of_the_colors);
+    preview.succeeds(&["appearance", "--motion", "full", "--tab", "4"]);
+    let of_the_motion = Request::SetAppearance {
+        colors: None,
+        motion: Some(Motion::Full),
+    };
+    assert_eq!(preview.last_request(), of_the_motion.in_tab(4));
+}
+
+#[test]
 fn inspect_prints_the_element_under_page() {
     let preview = Preview::replying(Reply::Element(Box::new(element())));
     let (result, page) = preview.succeeds(&["inspect", "--at", "12,3.5"]);
@@ -1365,6 +1393,7 @@ fn what_an_older_service_does_not_know_says_so() {
         &["feedback", "withdraw", "8"],
         &["response", "1"],
         &["connection", "3g"],
+        &["appearance", "--colors", "dark"],
     ] {
         let error = failed(line, preview.place.run(line), 1);
         assert_eq!(error["code"], "unavailable");

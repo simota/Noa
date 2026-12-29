@@ -18,8 +18,8 @@ use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::{Rgba, decode, encode_png};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    Annotation, Connection, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView,
-    Target, Viewport,
+    Annotation, Appearance, Colors, Connection, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load,
+    Mark, Motion, SessionView, Target, Viewport,
 };
 use web_preview::movie::Movie;
 use web_preview::paths;
@@ -35,6 +35,9 @@ const ROOTS: &str = "NOA_WEB_PREVIEW_E2E_ROOTS";
 const INDEX: &str = include_str!("fixture/index.html");
 const WIDE: &str = include_str!("fixture/wide.html");
 const INLINE: &str = include_str!("fixture/inline.html");
+const TELLS_CONDITIONS: &str = "const conditions = () =>\
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') + '/' +\
+    (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'less' : 'full');";
 const LOCAL_FILE: &str = "/etc/hosts";
 const LONG: Duration = Duration::from_secs(30);
 const GONE_LIMIT: Duration = Duration::from_secs(10);
@@ -72,6 +75,10 @@ const SCENARIOS: &[Scenario] = &[
     (
         "a slow or missing connection holds for all of a tab",
         imitates_connections,
+    ),
+    (
+        "colours and motion are told to all of a tab",
+        tells_an_appearance,
     ),
     ("chosen and dropped pictures reach the page", uploads),
     (
@@ -546,6 +553,28 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
             "<script>onmessage = async event => { const status = await fetch('/api/failing?frame')\
              .then(r => r.status, () => 'failed');\
              event.source.postMessage(navigator.onLine + ' ' + status, '*'); }</script>",
+        ),
+        "/conditions" => named(
+            "Conditions",
+            &format!(
+                "<style>body {{ background: rgb(220, 30, 30) }}\
+                 @media (prefers-color-scheme: dark) {{ body {{ background: rgb(20, 90, 200) }} }}\
+                 </style><button id=open style='width: 100px; height: 40px'\
+                 onclick=\"window.open('/conditions')\">open</button>\
+                 <iframe src='http://localhost:{port}/conditions-frame'></iframe>\
+                 <script>{TELLS_CONDITIONS} const first = conditions(); const heard = [];\
+                 matchMedia('(prefers-color-scheme: dark)').onchange = () => heard.push(conditions());\
+                 const ofTheFrame = () => new Promise(done => {{\
+                 onmessage = event => done(event.data); frames[0].postMessage('', '*'); }});</script>"
+            ),
+        ),
+        "/conditions-frame" => named(
+            "Frame",
+            &format!(
+                "<script>{TELLS_CONDITIONS} const first = conditions();\
+                 onmessage = event => event.source.postMessage(first + ' ' + conditions(), '*')\
+                 </script>"
+            ),
         ),
         "/api/failing" | "/api/failing?frame" => {
             let mut page = html(format!(
@@ -1798,6 +1827,107 @@ fn imitates_connections(world: &World) {
     session.ask(&["connection", "online", "--tab", &opener]);
     let quick = session.ask(&["evaluate", took, "--tab", &opener]);
     assert!(quick["page"]["value"].as_f64().unwrap() < 1_900.0);
+}
+
+fn tells_an_appearance(world: &World) {
+    let session = &Session::in_a_worktree();
+    let url = world.site.url("/conditions");
+    let opened = session.open(&url);
+    let untouched = json!({"colors": "auto", "motion": "auto"});
+    assert_eq!(opened["result"]["appearance"], untouched);
+    let of_the_browser = session.evaluate("conditions()");
+    let of_the_page = |script: &str| session.evaluate(script).as_str().unwrap().to_owned();
+    let place = (300.0, 700.0);
+    let colour = || {
+        let taken = session.ask(&["screenshot"]);
+        let picture = picture_in(Path::new(taken["result"]["path"].as_str().unwrap()));
+        colour_at(&picture, place.0, place.1)
+    };
+
+    session.ask(&["appearance", "--colors", "light", "--motion", "full"]);
+    assert_eq!(of_the_page("conditions()"), "light/full");
+    assert!(is_like(colour(), RED));
+    let mut window = Window::open(session);
+    window.live_picture("the light page", |_, picture| shows_at(picture, place, RED));
+
+    let set = session.ask(&["appearance", "--colors", "dark"]);
+    let dark = json!({"colors": "dark", "motion": "full"});
+    assert_eq!(set["result"]["appearance"], dark);
+    window.live_picture("the dark page", |_, picture| shows_at(picture, place, BLUE));
+    assert_eq!(window.view().appearance.colors, Colors::Dark);
+    assert_eq!(session.evaluate("heard"), json!(["dark/full"]));
+    assert!(of_the_page("ofTheFrame()").ends_with(" dark/full"));
+    assert!(is_like(colour(), BLUE));
+
+    session.ask(&["appearance", "--motion", "reduced"]);
+    assert_eq!(of_the_page("conditions()"), "dark/less");
+    assert_eq!(
+        of_the_page("ofTheFrame()").split(' ').nth(1),
+        Some("dark/less")
+    );
+
+    // From the start of the next document, and of its frame, also in another process.
+    session.open(&url.replace("127.0.0.1", "localhost"));
+    assert_eq!(of_the_page("first"), "dark/less");
+    session.open(&url);
+    assert_eq!(of_the_page("first"), "dark/less");
+    assert_eq!(of_the_page("ofTheFrame()"), "dark/less dark/less");
+
+    let (opener, popup) = opened_by_a_click(session, "#open");
+    assert_eq!(of_the_page("first"), "dark/less");
+    session.ask(&["appearance", "--colors", "light", "--tab", &popup]);
+    session.ask(&["tab", "new"]);
+    let status = session.status();
+    let tabs = status["result"]["tabs"].as_array().unwrap().iter();
+    let colours: Vec<&Value> = tabs.map(|tab| &tab["appearance"]["colors"]).collect();
+    assert_eq!(colours, ["dark", "light", "auto"]);
+    session.ask(&["tab", "select", &opener]);
+
+    kill(session.running().browser);
+    session.status_when("the end of the browser", |status| {
+        status["result"]["phase"]["state"] == "crashed"
+    });
+    session.open(&url);
+    assert_eq!(of_the_page("first"), "dark/less");
+
+    // An annotation belongs to what it was made on.
+    window.until("the restarted page in the window", |window| {
+        let view = window.view();
+        (view.tab.to_string() == opener && view.load == Load::Loaded).then_some(())
+    });
+    let frame = window.freeze();
+    assert_eq!(
+        frame.appearance,
+        Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Reduced,
+        }
+    );
+    let held = session.run(&["appearance", "--colors", "light"]);
+    assert_eq!(error_code(&held), "conflict");
+    let target = Target::Selector("#open".into());
+    let mark = window.mark(frame.id, MarkRequest::Element(target));
+    let name = mark.id.to_string();
+    let seen = vec![mark.seen()];
+    window.ask(Request::FeedbackHand { seen }).unwrap();
+    window.ask(Request::Unfreeze).unwrap();
+    let handed = session.ask(&["feedback", "wait", "--timeout-secs", "10"]);
+    let command = "appearance --colors dark --motion reduced";
+    assert!(handed["page"]["prompt"].as_str().unwrap().contains(command));
+    session.ask(&["feedback", "start", &name]);
+    session.ask(&["appearance", "--colors", "light"]);
+    let elsewhere = session.run(&["feedback", "done", &name, "濃くした"]);
+    assert_eq!(error_code(&elsewhere), "conflict");
+    let told = elsewhere.json["error"]["message"].as_str().unwrap();
+    assert!(told.contains(command), "{told}");
+    session.ask(&command.split(' ').collect::<Vec<_>>());
+    let done = session.ask(&["feedback", "done", &name, "濃くした"]);
+    let after = &done["result"]["annotation"]["after"]["picture"]["path"];
+    let after = picture_in(Path::new(after.as_str().unwrap()));
+    assert!(shows_at(&after, place, BLUE));
+
+    session.ask(&["appearance", "--colors", "auto", "--motion", "auto"]);
+    assert_eq!(session.evaluate("conditions()"), of_the_browser);
 }
 
 fn uploads(world: &World) {

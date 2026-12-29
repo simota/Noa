@@ -20,9 +20,10 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::feedback::annotate;
 use crate::limits::{CLI_LEASE, MAX_CLIENT_JSON, MAX_OUTLINED, MAX_STILLS, PROTOCOL_VERSION};
 use crate::model::{
-    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo,
-    Feedback, FrozenFrame, ImageFormat, Level, Load, Mark, Moment, NetworkEntry, NetworkFilter,
-    Note, Outline, Phase, Recording, ResponseBody, SessionView, Sought, Story, Target, Viewport,
+    Acted, Annotation, Colors, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect,
+    ElementInfo, Feedback, FrozenFrame, ImageFormat, Level, Load, Mark, Moment, Motion,
+    NetworkEntry, NetworkFilter, Note, Outline, Phase, Recording, ResponseBody, SessionView,
+    Sought, Story, Target, Viewport,
 };
 use crate::narration::{self, Narration};
 use crate::proposal;
@@ -42,6 +43,7 @@ Usage:
   web-preview-control reload [--timeout-secs N] [--report]
   web-preview-control viewport (mobile|tablet|desktop|WxH)
   web-preview-control connection (online|slow-4g|3g|offline)
+  web-preview-control appearance [--colors auto|light|dark] [--motion auto|full|reduced]
   web-preview-control status
   web-preview-control screenshot [--full-page | --annotated] [--out FILE.png]
   web-preview-control record start
@@ -90,7 +92,7 @@ which becomes the active one when its opener was. Every command that looks at
 or acts on a page goes to the active tab, the one the window shows, or to the
 one --tab ID names, without making it active. tab list and status print the
 tabs; \"opener\" is the tab whose page opened it. Each tab has its own viewport,
-connection, console, network, notes and recording; annotations are listed for all of them.
+connection, appearance, console, network, notes and recording; annotations are listed for all of them.
 tab new opens URL like open does, and --background leaves the active tab as it
 is. The last tab cannot be closed: close ends the session.
 
@@ -152,6 +154,14 @@ workers, and it lasts over a load and a restart of the browser. \"connection\" i
 status tells it, and so does the window. It is refused while the page is frozen
 or steps are replayed.
 
+appearance sets what the tab tells its pages of the system: --colors the dark or
+light colours that prefers-color-scheme asks for, --motion whether
+prefers-reduced-motion asks for less of it. What is not given stays as it is, and
+auto leaves it to the browser. The page is not loaded again. It holds for the tab, its
+frames and the popups it opens, and it lasts over a load and a restart of the browser.
+A page that does not ask looks the same. \"appearance\" in status tells it, and so
+does the window. It is refused while the page is frozen or steps are replayed.
+
 outline lists what can be operated on, the headings and the notices of the page,
 each with a selector that the other commands take. It leaves out what is in the
 frames and shadow roots that \"not_listed\" counts, and names no entered value.
@@ -195,7 +205,7 @@ annotation up and prints it; ask and done are refused until then, and again
 after the person has said something new. ask puts a question to the person. done
 reports what was changed and shows the person a picture of the tab, scrolled to
 where the annotation was made, beside the one it was made on; the tab must show
-the same path at the same viewport, or nothing is reported. --no-picture reports
+the same path at the same viewport and appearance, or nothing is reported. --no-picture reports
 the words alone.
 Only the person accepts an annotation, or sends it back with an answer. wait
 answers with the list and the prompt as soon as the person has handed something
@@ -320,6 +330,10 @@ enum Command {
     },
     Viewport(Viewport),
     Connection(Connection),
+    Appearance {
+        colors: Option<Colors>,
+        motion: Option<Motion>,
+    },
     Status,
     Screenshot {
         full_page: bool,
@@ -469,6 +483,7 @@ const COMMANDS: &[Accepted] = &[
     accepts("reload", &["--timeout-secs"], &["--report"]),
     accepts("viewport", &[], &[]),
     accepts("connection", &[], &[]),
+    accepts("appearance", &["--colors", "--motion"], &[]),
     accepts("status", &[], &[]),
     accepts("screenshot", &["--out"], &["--full-page", "--annotated"]),
     accepts("record", &["--out", "--stills"], &["--annotated"]),
@@ -912,6 +927,14 @@ impl Given {
                 let name = self.plain_operand("回線")?;
                 Command::Connection(Connection::parse(&name).map_err(|error| error.message)?)
             }
+            "appearance" => {
+                let colors = self.choice("--colors", "auto、light、dark")?;
+                let motion = self.choice("--motion", "auto、full、reduced")?;
+                if colors.is_none() && motion.is_none() {
+                    return Err("--colors か --motion を指定してください".into());
+                }
+                Command::Appearance { colors, motion }
+            }
             "response" => {
                 let seq = self.plain_operand("通信の番号")?;
                 let number = seq.parse();
@@ -1217,9 +1240,11 @@ fn session_output(view: &SessionView) -> Output {
             "can_go_forward": view.can_go_forward,
             "viewport": view.viewport,
             "connection": view.connection,
+            "appearance": view.appearance,
             "frozen": frozen.map(|frame| json!({
                 "id": frame.id,
                 "viewport": frame.viewport,
+                "appearance": frame.appearance,
                 "path": frame.path,
             })),
             "console_seq": view.console_seq,
@@ -1238,6 +1263,7 @@ fn session_output(view: &SessionView) -> Output {
                 "load": state_only(&tab.load),
                 "viewport": tab.viewport,
                 "connection": tab.connection,
+                "appearance": tab.appearance,
                 "frozen": tab.is_frozen,
                 "crashed": tab.is_down,
             })).collect::<Vec<_>>(),
@@ -1394,6 +1420,7 @@ fn feedback_output(feedback: &Feedback) -> Output {
         json!({
             "id": frame.id,
             "viewport": frame.viewport,
+            "appearance": frame.appearance,
             "css_width": frame.css_width,
             "css_height": frame.css_height,
             "path": frame.path,
@@ -2670,6 +2697,10 @@ fn execute(Invocation { command, repo, tab }: Invocation) -> std::result::Result
         } => open(place, &Request::Open { url, viewport }, limit, is_reported),
         Command::Reload { limit, is_reported } => reload(place, limit, is_reported),
         Command::Viewport(viewport) => view_after(place, &Request::SetViewport { viewport }),
+        Command::Appearance { colors, motion } => {
+            let request = Request::SetAppearance { colors, motion };
+            view_after(place, &request).map_err(unless_too_old)
+        }
         Command::Connection(connection) => {
             view_after(place, &Request::SetConnection { connection }).map_err(unless_too_old)
         }
@@ -3349,6 +3380,10 @@ mod tests {
             &["connection", "2g"],
             &["connection", "Offline"],
             &["connection", "3g", "offline"],
+            &["appearance"],
+            &["appearance", "dark"],
+            &["appearance", "--colors", "sepia"],
+            &["appearance", "--motion", "none"],
             &["inspect", "--at", "1"],
             &["inspect", "--at", "NaN,1"],
             &["inspect", "--at=1,1", "--selector=a"],
@@ -3431,6 +3466,7 @@ mod tests {
 
     fn frame(title: &str) -> FrozenFrame {
         FrozenFrame {
+            appearance: Default::default(),
             id: 5,
             url: "http://localhost:3000/".into(),
             title: title.into(),

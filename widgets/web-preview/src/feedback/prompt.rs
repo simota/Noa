@@ -302,8 +302,16 @@ fn heading(section: &Section<'_>, cuts: &mut Cuts) -> String {
         cuts.line("URL", &address, MAX_URL_CHARS),
         cuts.line("タイトル", &section.frame.title, MAX_TITLE_CHARS),
     );
+    let appearance = section.frame.appearance;
+    let looked_at = match appearance.told().join("、") {
+        told if told.is_empty() => String::new(),
+        told => {
+            let command = appearance.command();
+            format!("\n表示条件: {told}（`web-preview-control {command}` で合わせる）")
+        }
+    };
     format!(
-        "\n## 画面 {number}\n\n表示サイズ: {}×{} CSS px（倍率 {}{}）\n注釈つき画像: {}\n\n{}",
+        "\n## 画面 {number}\n\n表示サイズ: {}×{} CSS px（倍率 {}{}）{looked_at}\n注釈つき画像: {}\n\n{}",
         viewport.width,
         viewport.height,
         Viewport::SCALE,
@@ -555,7 +563,7 @@ fn is_hidden(character: char) -> bool {
 mod tests {
     use super::*;
     use crate::limits::{MAX_ANNOTATIONS, MAX_COMMENT_CHARS};
-    use crate::model::{CssRect, ElementInfo};
+    use crate::model::{Appearance, Colors, CssRect, ElementInfo, Motion};
     use crate::review::Said;
 
     fn control() -> Control {
@@ -571,6 +579,7 @@ mod tests {
 
     fn frame(id: u64) -> FrozenFrame {
         FrozenFrame {
+            appearance: Default::default(),
             id,
             url: format!("http://localhost:3000/{id}"),
             title: format!("画面 {id} の題"),
@@ -658,6 +667,22 @@ mod tests {
         }
         assert_eq!(open, None, "an open fence in {text}");
         read
+    }
+
+    #[test]
+    fn a_prompt_names_the_appearance_only_when_it_is_not_the_browsers() {
+        let told = |appearance| {
+            let (mut feedback, shots) = feedback(&[1], vec![on(1, element("<b>"), "薄い")]);
+            feedback.frames[0].appearance = appearance;
+            compose(&feedback, &shots).unwrap().text
+        };
+        assert!(!told(Appearance::default()).contains("表示条件"));
+        let dark = Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Reduced,
+        };
+        let line = "\n表示条件: ダーク配色、動きを減らす設定（`web-preview-control appearance --colors dark --motion reduced` で合わせる）\n";
+        assert!(told(dark).contains(line), "{}", told(dark));
     }
 
     #[test]

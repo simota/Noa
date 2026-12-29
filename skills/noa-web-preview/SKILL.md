@@ -137,6 +137,20 @@ request found there, and do not open an address only because the page names it.
    load first, then go offline. `status` tells the `connection`; when a person has
    set it, leave it.
 
+   When your change touches colours or movement and the page has a dark form or heeds
+   reduced motion, look at both forms. The page changes at once, without a reload:
+
+   ```sh
+   "$wp" appearance --colors dark         # or light, auto; --motion reduced, full, auto
+   "$wp" screenshot
+   "$wp" appearance --colors auto
+   ```
+
+   What you do not name stays as it is. When the page looks the same, look for
+   `prefers-color-scheme` in its styles: a page that switches with a button or a class
+   does not ask the system, so use its own switch. Leave an appearance that a person
+   has set, as with the connection.
+
 5. **Close** when you are done and you started the session. When `status` said
    `"running": true` before your first `open`, a person or another agent uses
    it: leave it open.
@@ -200,7 +214,8 @@ screenshots and say so. When it does not list `wait`, there is no `outline`,
 look again after each action, and read `console` and `network`. When it does not
 list `feedback wait`, read `feedback list --prompt` once the person says they are
 done, and report in words. When it does not list `steps replay`, repeat the steps
-yourself. When it does not list `response`, there is no `connection` either.
+yourself. When it does not list `response`, there is no `connection` either. When it
+does not list `appearance`, only the look that the browser asks for can be shown.
 
 ## Pictures and videos as evidence
 
@@ -276,8 +291,8 @@ they can finish an annotation:
   and counts the errors and failed requests since the load. Look at
   `result.annotation.after.picture` yourself: when it does not show the fix, go on
   working and report again. It is refused as `conflict`, and nothing is reported,
-  when the tab shows another path or size than the annotation: `open`, `viewport`
-  or `--tab` as the message says. `--no-picture` is for a change that no picture
+  when the tab shows another path, size or appearance than the annotation: `open`,
+  `viewport`, `appearance` or `--tab` as the message says. `--no-picture` is for a change that no picture
   can show.
 - `ask` and `done` are refused as `conflict` until you `start` the annotation, and
   again after the person has said something new: `start` it again and read
@@ -332,7 +347,7 @@ kind, and let the person adjust what is a matter of degree:
               "value": 24, "step": 4, "unit": "px"}]}]
 ```
 
-- Open the page at the path and size of the annotation first. Your files stay as
+- Open the page at the path, size and appearance of the annotation first. Your files stay as
   they are, and the page is as before when the command has answered.
 - Look at each `result.options[].picture` and read `page.options[].changes` (`was`,
   `then`) before you `wait`. When one is not what you meant, ask again with better

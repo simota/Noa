@@ -1,18 +1,20 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use noa_gpui_core::style::{AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, length};
+use noa_gpui_core::style::{
+    AlignItems, FlexDirection, JustifyContent, Rect as LayoutRect, Size as LayoutSize, length,
+};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, ColumnAlign, Container, ControlSize,
-    Label, PopUpButton, RowSelectionChanged, SearchField, SearchSubmitted, SegmentMode,
+    Label, PopUpButton, RowSelectionChanged, ScrollView, SearchField, SearchSubmitted, SegmentMode,
     SegmentedControl, SelectionChanged, SelectionMode, TableColumn, TableData, TableView,
     TextChanged, TextField, TextSubmitted, TextView, Tone, Truncation,
 };
 use noa_gpui_core::{Message, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::model::{
-    Connection, ConsoleEntry, ConsoleFilter, ConsoleSource, ElementInfo, Header, Level,
-    NetworkEntry, NetworkFilter, ResponseBody, Target,
+    Colors, Connection, ConsoleEntry, ConsoleFilter, ConsoleSource, ElementInfo, Header, Level,
+    Motion, NetworkEntry, NetworkFilter, ResponseBody, Target,
 };
 use web_preview::wire::Request;
 
@@ -24,7 +26,7 @@ use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::look::Look;
 use crate::chrome::text::Text;
 
-const VIEWS: [&str; 3] = ["コンソール", "ネットワーク", "要素"];
+const VIEWS: [&str; 4] = ["コンソール", "ネットワーク", "要素", "表示"];
 const LEVELS: [(&str, Option<Level>); 4] = [
     ("すべて", None),
     ("情報以上", Some(Level::Info)),
@@ -32,7 +34,11 @@ const LEVELS: [(&str, Option<Level>); 4] = [
     ("エラーのみ", Some(Level::Error)),
 ];
 const CONNECTIONS: [&str; Connection::ALL.len()] = ["通常の回線", "低速 4G", "3G", "オフライン"];
+const COLORS: [&str; Colors::ALL.len()] = ["自動", "ライト", "ダーク"];
+const MOTIONS: [&str; Motion::ALL.len()] = ["自動", "減らさない", "減らす"];
+const ABOUT_THE_CONDITIONS: &str = "このタブのページに、システムの設定として伝えます。自動は、ブラウザの設定のままです。prefers-color-scheme や prefers-reduced-motion を使わないページの見た目は変わりません";
 const BODY: usize = 1;
+const FOCUS_RING: f32 = 3.0;
 const INDENT: &str = "  ";
 /// How many times longer than its text an indented body may be.
 const MAX_GROWTH: usize = 4;
@@ -463,10 +469,9 @@ fn size_of(bytes: u64) -> String {
     }
 }
 
-fn place_of(connection: Connection) -> usize {
-    let mut all = Connection::ALL.iter();
-    all.position(|known| *known == connection)
-        .unwrap_or_default()
+fn place_of<T: PartialEq>(chosen: T, all: &[T]) -> usize {
+    let mut all = all.iter();
+    all.position(|known| *known == chosen).unwrap_or_default()
 }
 
 /// What the side of the body says about a request, whatever became of its body.
@@ -749,6 +754,88 @@ impl Inspector {
     }
 }
 
+/// The system settings that the page is told.
+struct Conditions {
+    page: WidgetId,
+    colors: WidgetId,
+    motion: WidgetId,
+}
+
+impl Conditions {
+    fn build(tree: &mut UiTree, parent: WidgetId) -> Self {
+        let page = tree.insert(
+            Some(parent),
+            ScrollView::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: length(0.0),
+                min_size: LayoutSize::length(0.0),
+                gap: LayoutSize::length(space(8.0)),
+                // What scrolls is clipped: the ring of a focused choice needs its room.
+                padding: LayoutRect::length(FOCUS_RING),
+                margin: LayoutRect {
+                    left: length(-FOCUS_RING),
+                    right: length(-FOCUS_RING),
+                    ..LayoutRect::zero()
+                },
+                ..Style::default()
+            }),
+        );
+        let choice = |tree: &mut UiTree, name: &str, ways: [&'static str; 3]| {
+            let group = tree.insert(Some(page), Container::column().gap(space(6.0)));
+            tree.insert(Some(group), Text::Body.label(name));
+            let row = tree.insert(Some(group), Container::row());
+            let choice = tree.insert(
+                Some(row),
+                SegmentedControl::new(ways, SegmentMode::SelectOne)
+                    .control_size(control_size(ControlSize::Small)),
+            );
+            tree.set_accessible_label(choice, name);
+            choice
+        };
+        let colors = choice(tree, "配色", COLORS);
+        let motion = choice(tree, "動きを減らす設定", MOTIONS);
+        tree.insert(
+            Some(page),
+            Text::Note.label(ABOUT_THE_CONDITIONS).wrap(true),
+        );
+        Self {
+            page,
+            colors,
+            motion,
+        }
+    }
+
+    fn sync(&self, tree: &mut UiTree, state: &UiState) {
+        let shown = state.appearance();
+        for (choice, place) in [
+            (self.colors, place_of(shown.colors, &Colors::ALL)),
+            (self.motion, place_of(shown.motion, &Motion::ALL)),
+        ] {
+            tree.update::<SegmentedControl, _>(choice, |choice, cx| {
+                if !choice.selected()[place] {
+                    choice.set_selected(cx, &[place]);
+                }
+            });
+            tree.set_enabled(choice, is_live(state));
+        }
+    }
+
+    fn choose(&self, source: WidgetId, place: usize, state: &UiState) -> Option<Action> {
+        let shown = state.appearance();
+        let (colors, motion) = if source == self.colors {
+            (Some(Colors::ALL[place]), None)
+        } else if source == self.motion {
+            (None, Some(Motion::ALL[place]))
+        } else {
+            return None;
+        };
+        let is_another = shown.with(colors, motion) != shown;
+        is_another.then_some(Action::Request(Request::SetAppearance { colors, motion }))
+    }
+}
+
 fn about_element(element: &ElementInfo) -> String {
     let rect = element.rect;
     let styles: Vec<String> = element
@@ -793,6 +880,7 @@ pub(crate) struct DebugPanel {
     failed_only: WidgetId,
     connection: WidgetId,
     inspector: Inspector,
+    conditions: Conditions,
 }
 
 impl DebugPanel {
@@ -822,7 +910,12 @@ impl DebugPanel {
     }
 
     fn show_view(&self, tree: &mut UiTree, view: usize) {
-        let pages = [self.console.page, self.network.page, self.inspector.page];
+        let pages = [
+            self.console.page,
+            self.network.page,
+            self.inspector.page,
+            self.conditions.page,
+        ];
         for (index, page) in pages.into_iter().enumerate() {
             tree.set_hidden(page, index != view);
         }
@@ -876,6 +969,7 @@ impl Panel for DebugPanel {
             failed_only,
             connection,
             inspector: Inspector::build(tree, root),
+            conditions: Conditions::build(tree, root),
         };
         panel.show_view(tree, 0);
         panel
@@ -892,12 +986,13 @@ impl Panel for DebugPanel {
         self.console.sync(tree, &state.console);
         self.network.sync(tree, &state.network);
         self.write_the_body(tree, state);
-        let connection = place_of(state.connection());
+        let connection = place_of(state.connection(), &Connection::ALL);
         tree.update::<PopUpButton, _>(self.connection, |popup, cx| {
             popup.set_selected(cx, connection);
         });
         tree.set_enabled(self.connection, is_live(state));
         self.inspector.sync(tree, state.element.as_ref());
+        self.conditions.sync(tree, state);
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -928,6 +1023,9 @@ impl Panel for DebugPanel {
                 self.network.side = chosen;
                 self.network.show_detail(tree);
                 self.write_the_body(tree, state);
+            } else {
+                let change = self.conditions.choose(source, chosen, state);
+                return change.into_iter().collect();
             }
         } else if let Some(&CheckboxChanged(checked)) = message.downcast_ref::<CheckboxChanged>() {
             if source == self.failed_only {
@@ -959,7 +1057,7 @@ mod tests {
     use noa_gpui_core::{Event, Key};
     use noa_gpui_scene::Size;
     use web_preview::error::{Error, ErrorCode};
-    use web_preview::model::{CssRect, Feedback};
+    use web_preview::model::{Appearance, CssRect, Feedback};
 
     use super::super::panel::{Asked, Mode};
     use super::*;
@@ -1004,6 +1102,7 @@ mod tests {
                 still: None,
                 body: None,
                 connecting: None,
+                appearing: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
@@ -1437,8 +1536,48 @@ mod tests {
         bench.sync();
         assert_eq!(selected(&bench), 3);
         for connection in Connection::ALL {
-            assert_eq!(Connection::ALL[place_of(connection)], connection);
+            assert_eq!(
+                Connection::ALL[place_of(connection, &Connection::ALL)],
+                connection
+            );
         }
+    }
+
+    #[test]
+    fn the_conditions_follow_the_tab_and_are_changed_one_at_a_time() {
+        let mut bench = Bench::new();
+        bench.show(3);
+        assert!(!bench.tree.is_hidden(bench.panel.conditions.page));
+        assert!(bench.tree.is_hidden(bench.panel.console.page));
+        let (colors, motion) = (bench.panel.conditions.colors, bench.panel.conditions.motion);
+        assert!(!bench.tree.is_enabled(colors) && !bench.tree.is_enabled(motion));
+        let appearance = Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Auto,
+        };
+        bench.state.view = Some(web_preview::model::SessionView {
+            appearance,
+            ..super::super::tests::plain_view()
+        });
+        bench.sync();
+        assert!(bench.tree.is_enabled(colors) && bench.tree.is_enabled(motion));
+        let selected = |bench: &Bench, choice| {
+            let choice = bench.tree.get::<SegmentedControl>(choice).unwrap();
+            choice.selected().iter().position(|is| *is)
+        };
+        assert_eq!(selected(&bench, colors), Some(2));
+        assert_eq!(selected(&bench, motion), Some(0));
+
+        bench.key(motion, Key::ArrowRight);
+        let asked = bench.key(motion, Key::Space);
+        let request = Request::SetAppearance {
+            colors: None,
+            motion: Some(Motion::Full),
+        };
+        assert_eq!(asked, [Action::Request(request)]);
+        // Nothing answered here, so the choice did not hold.
+        assert_eq!(selected(&bench, motion), Some(0));
+        assert_eq!(selected(&bench, colors), Some(2));
     }
 
     #[test]

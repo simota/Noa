@@ -13,7 +13,7 @@ use crate::browser::Launcher;
 use crate::browser::shared::{Popup, Seat, SharedBrowser, TabKeeper};
 use crate::error::{Error, ErrorCode, Result};
 use crate::limits::MAX_TABS;
-use crate::model::{Connection, TabView, Viewport};
+use crate::model::{Appearance, Connection, TabView, Viewport};
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::rules::{About, Effect};
@@ -108,6 +108,7 @@ impl Tabs {
             opener: None,
             viewport,
             connection: Connection::Online,
+            appearance: Appearance::default(),
         }
     }
 
@@ -315,6 +316,7 @@ impl TabKeeper for Tabs {
             is_a_blank_popup: is_blank,
             opener: Some(opener),
             connection: opened_by.connection,
+            appearance: opened_by.appearance,
             ..self.place(viewport)
         };
         let host = self.add(&mut desk, place, Some(seat));

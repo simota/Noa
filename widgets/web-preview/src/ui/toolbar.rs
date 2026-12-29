@@ -911,6 +911,7 @@ mod tests {
                 still: None,
                 body: None,
                 connecting: None,
+                appearing: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
@@ -1137,6 +1138,7 @@ mod tests {
 
     fn view() -> SessionView {
         SessionView {
+            appearance: Default::default(),
             now: None,
             load_since: None,
             connection: Default::default(),
@@ -1169,6 +1171,7 @@ mod tests {
 
     fn frozen() -> FrozenFrame {
         FrozenFrame {
+            appearance: Default::default(),
             id: 1,
             url: String::new(),
             title: String::new(),

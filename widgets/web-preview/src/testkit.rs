@@ -93,6 +93,7 @@ impl NotAWorktree {
 
 pub fn session_view() -> SessionView {
     SessionView {
+        appearance: Default::default(),
         now: None,
         load_since: None,
         revision: 1,

@@ -4,8 +4,8 @@ use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
-    Annotation, Connection, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame,
-    NetworkEntry, PromptDraft, ResponseBody, SessionView, Target,
+    Annotation, Appearance, Connection, ConsoleEntry, ElementInfo, Feedback, FrameMeta,
+    FrozenFrame, NetworkEntry, PromptDraft, ResponseBody, SessionView, Target,
 };
 use web_preview::proposal::Trial;
 use web_preview::steps::Steps;
@@ -47,6 +47,8 @@ pub(crate) struct UiState {
     pub body: Option<BodyOnShow>,
     /// The connection that was chosen, until the host has answered.
     pub connecting: Option<Connection>,
+    /// The appearance that was chosen, until the host has answered.
+    pub appearing: Option<Appearance>,
     pub element: Option<ElementInfo>,
     pub steps: Steps,
     pub feedback: Feedback,
@@ -89,6 +91,11 @@ impl UiState {
     pub fn connection(&self) -> Connection {
         let of_the_tab = || self.view.as_ref().map(|view| view.connection);
         self.connecting.or_else(of_the_tab).unwrap_or_default()
+    }
+
+    pub fn appearance(&self) -> Appearance {
+        let of_the_tab = || self.view.as_ref().map(|view| view.appearance);
+        self.appearing.or_else(of_the_tab).unwrap_or_default()
     }
 
     pub fn takes_reviews(&self) -> bool {

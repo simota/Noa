@@ -99,6 +99,7 @@ impl Request {
             | Request::SetViewport { .. }
             | Request::Resize { .. }
             | Request::SetConnection { .. }
+            | Request::SetAppearance { .. }
             | Request::Click { .. }
             | Request::Type { .. }
             | Request::Press { .. } => (ATab, Acts, Runs, IsDisturbed),

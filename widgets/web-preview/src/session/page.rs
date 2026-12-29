@@ -26,8 +26,8 @@ use crate::limits::{
     MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE, MAX_NAME_CHARS,
 };
 use crate::model::{
-    Connection, FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, NetworkEntry,
-    Outline, ResponseBody, Sight, Sought, Target, Viewport,
+    Appearance, Colors, Connection, FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark,
+    Motion, NetworkEntry, Outline, ResponseBody, Sight, Sought, Target, Viewport,
 };
 use crate::proposal::{Choice, Comparison};
 use crate::review::{After, Speaker, Step as ReviewStep};
@@ -271,6 +271,7 @@ pub(super) enum Then {
     Search,
     Resized(Viewport),
     Connected(Connection),
+    Appeared(Appearance),
     BodyRead(Box<BodyRead>),
     CastStarted(u64),
     CastStopped,
@@ -766,6 +767,7 @@ pub(super) struct Page {
     newest_taken_resize: (u64, Viewport),
     /// What was asked for last: a frame that comes gets it too.
     connection: Connection,
+    appearance: Appearance,
 }
 
 /// A screenshot that was asked of the browser between two documents. Its job
@@ -869,7 +871,33 @@ fn conditions_of(connection: Connection) -> Value {
     })
 }
 
-fn prepare(cdp: &mut dyn Cdp, viewport: Viewport, connection: Connection) -> Result<Prepared> {
+const PRETENDS: &str = "Emulation.setEmulatedMedia";
+
+/// Names every feature each time: the browser forgets those that a later call leaves
+/// out. An empty value gives a feature back to it.
+fn features_of(appearance: Appearance) -> Value {
+    let colors = match appearance.colors {
+        Colors::Auto => "",
+        Colors::Light => "light",
+        Colors::Dark => "dark",
+    };
+    let motion = match appearance.motion {
+        Motion::Auto => "",
+        Motion::Full => "no-preference",
+        Motion::Reduced => "reduce",
+    };
+    json!({"features": [
+        {"name": "prefers-color-scheme", "value": colors},
+        {"name": "prefers-reduced-motion", "value": motion},
+    ]})
+}
+
+fn prepare(
+    cdp: &mut dyn Cdp,
+    viewport: Viewport,
+    connection: Connection,
+    appearance: Appearance,
+) -> Result<Prepared> {
     let until = Instant::now() + TIME_TO_PREPARE;
     let mut call = |session: Option<&str>, method: &str, params: Value| {
         let left = until.saturating_duration_since(Instant::now());
@@ -920,6 +948,9 @@ fn prepare(cdp: &mut dyn Cdp, viewport: Viewport, connection: Connection) -> Res
     if connection != Connection::Online {
         calls.push((IMITATES, conditions_of(connection)));
     }
+    if appearance != Appearance::default() {
+        calls.push((PRETENDS, features_of(appearance)));
+    }
     let left = until.saturating_duration_since(Instant::now());
     cdp.call_all(Some(&session), calls, left)?;
     Ok(Prepared { session, target })
@@ -930,9 +961,10 @@ impl Page {
         mut cdp: Box<dyn Cdp>,
         viewport: Viewport,
         connection: Connection,
+        appearance: Appearance,
         limits: Limits,
     ) -> std::result::Result<Page, Unprepared> {
-        match prepare(cdp.as_mut(), viewport, connection) {
+        match prepare(cdp.as_mut(), viewport, connection, appearance) {
             Ok(Prepared { session, target }) => Ok(Page {
                 cdp,
                 limits,
@@ -986,6 +1018,7 @@ impl Page {
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
                 connection,
+                appearance,
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -1950,7 +1983,7 @@ impl Page {
         let job = self.begin(place, answer, true, WhenLate::Unknown);
         self.connection = connection;
         let conditions = conditions_of(connection);
-        self.connect_the_frames(&conditions);
+        self.tell_the_frames(IMITATES, &conditions);
         self.send(IMITATES, conditions, Some(job), Then::Connected(connection));
         self.settle(job);
     }
@@ -1969,11 +2002,11 @@ impl Page {
         self.send_to(session.as_deref(), method, params, step);
     }
 
-    /// The browser imitates a connection for one process, so that a frame of another site needs its own.
-    fn connect_the_frames(&mut self, conditions: &Value) {
+    /// The browser imitates for one process, so that a frame of another site needs to be told too.
+    fn tell_the_frames(&mut self, method: &str, params: &Value) {
         let frames: Vec<String> = self.children.keys().cloned().collect();
         for frame in frames {
-            self.tell(Some(&frame), IMITATES, conditions.clone());
+            self.tell(Some(&frame), method, params.clone());
         }
     }
 
@@ -2000,9 +2033,66 @@ impl Page {
             Err(error) => {
                 if self.connection == connection {
                     self.connection = state.connection;
-                    self.connect_the_frames(&conditions_of(state.connection));
+                    self.tell_the_frames(IMITATES, &conditions_of(state.connection));
                 }
                 let failed = "回線を切り替えられませんでした";
+                let error = keeping_cause(error, ErrorCode::Unavailable, failed);
+                match self.is_wanted(job) {
+                    true => self.finish(job, Err(error)),
+                    false => state.recorder.note(Level::Error, &error.message),
+                }
+            }
+        }
+    }
+
+    pub(super) fn asked_appearance(&self) -> Appearance {
+        self.appearance
+    }
+
+    pub(super) fn set_appearance(
+        &mut self,
+        state: &mut State,
+        appearance: Appearance,
+        answer: Option<Answers>,
+    ) {
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return refuse(state, answer, error),
+        };
+        let job = self.begin(place, answer, true, WhenLate::Unknown);
+        self.appearance = appearance;
+        let features = features_of(appearance);
+        self.tell_the_frames(PRETENDS, &features);
+        self.send(PRETENDS, features, Some(job), Then::Appeared(appearance));
+        self.settle(job);
+    }
+
+    pub(super) fn keep_appearance(&mut self, state: &mut State) {
+        if state.appearance != self.appearance {
+            let wanted = std::mem::replace(&mut state.appearance, self.appearance);
+            self.set_appearance(state, wanted, None);
+        }
+    }
+
+    fn on_appeared(
+        &mut self,
+        state: &mut State,
+        job: u64,
+        appearance: Appearance,
+        answer: Result<Value>,
+    ) {
+        match answer {
+            Ok(_) => {
+                state.appearance = appearance;
+                let view = Box::new(state.view());
+                self.finish(job, Ok(plain(Reply::Session(view))));
+            }
+            Err(error) => {
+                if self.appearance == appearance {
+                    self.appearance = state.appearance;
+                    self.tell_the_frames(PRETENDS, &features_of(state.appearance));
+                }
+                let failed = "表示条件を切り替えられませんでした";
                 let error = keeping_cause(error, ErrorCode::Unavailable, failed);
                 match self.is_wanted(job) {
                     true => self.finish(job, Err(error)),
@@ -3426,6 +3516,9 @@ impl Page {
             (Then::Connected(connection), Some(job)) => {
                 self.on_connected(state, job, connection, answer);
             }
+            (Then::Appeared(appearance), Some(job)) => {
+                self.on_appeared(state, job, appearance, answer);
+            }
             (then @ (Then::CaptureAll | Then::Captured { .. }), Some(job))
                 if answer.as_ref().is_err_and(is_between_two_documents) && self.is_wanted(job) =>
             {
@@ -3571,6 +3664,7 @@ impl Page {
             | Then::Try
             | Then::Resized(_)
             | Then::Connected(_)
+            | Then::Appeared(_)
             | Then::CastStarted(_)
             | Then::BoxSeen { .. }
             | Then::CastStopped => {}
@@ -4372,6 +4466,10 @@ impl Page {
                     let conditions = conditions_of(self.connection);
                     self.tell(Some(session), IMITATES, conditions);
                 }
+                if self.appearance != Appearance::default() {
+                    let features = features_of(self.appearance);
+                    self.tell(Some(session), PRETENDS, features);
+                }
             }
             "page" => {
                 let guards = guards();
@@ -4487,6 +4585,22 @@ pub(super) fn shows_the_same(
         );
         return Err(elsewhere(reason, outcome));
     }
+    if state.appearance != frame.appearance {
+        let told = |appearance: Appearance| match appearance.told().join("、") {
+            told if told.is_empty() => "ブラウザの設定のまま".into(),
+            told => told,
+        };
+        let way = match by {
+            Speaker::Agent => format!("（{} で合わせられます）", frame.appearance.command()),
+            Speaker::Person => String::new(),
+        };
+        let reason = format!(
+            "注釈の画面の表示条件は「{}」ですが、このタブは「{}」です{way}",
+            told(frame.appearance),
+            told(state.appearance),
+        );
+        return Err(elsewhere(reason, outcome));
+    }
     shows_the_page(state, frame, by, outcome)
 }
 
@@ -4543,6 +4657,7 @@ fn report(
             url: state.shown_address(),
             title: state.title.clone(),
             viewport: state.viewport,
+            appearance: state.appearance,
             css_width: f64::from(picture.width) / scale,
             css_height: f64::from(picture.height) / scale,
             path,
@@ -4567,6 +4682,7 @@ fn frame_of(state: &State, picture: &Picture, metrics: &Value) -> Result<FrozenF
         url: state.shown_address(),
         title: state.title.clone(),
         viewport: state.viewport,
+        appearance: state.appearance,
         css_width: f64::from(picture.width) / css_scale,
         css_height: f64::from(picture.height) / css_scale,
         path: PathBuf::new(),
@@ -6905,8 +7021,13 @@ mod tests {
                 show_a_page(&browser);
                 let cdp = Box::new(browser.cdp.clone());
                 let limits = Limits::default();
-                let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Connection::Online, limits)
-                else {
+                let Ok(mut page) = Page::attach(
+                    cdp,
+                    Viewport::DESKTOP,
+                    Connection::Online,
+                    Appearance::default(),
+                    limits,
+                ) else {
                     panic!("the page is not attached")
                 };
                 let mut state = state_of("/repo");
@@ -6955,6 +7076,7 @@ mod tests {
             cdp,
             Viewport::DESKTOP,
             Connection::Online,
+            Appearance::default(),
             Limits::default(),
         ) else {
             panic!("the page is not attached")
@@ -6994,8 +7116,13 @@ mod tests {
             show_a_page(&browser);
             let cdp = Box::new(browser.cdp.clone());
             let limits = Limits::default();
-            let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Connection::Online, limits)
-            else {
+            let Ok(mut page) = Page::attach(
+                cdp,
+                Viewport::DESKTOP,
+                Connection::Online,
+                Appearance::default(),
+                limits,
+            ) else {
                 panic!("the page is not attached")
             };
             for method in [START, STOP, RESIZE, "Page.captureScreenshot"] {
@@ -7098,6 +7225,7 @@ mod tests {
         fn show_a_frozen_picture(&mut self) {
             let (css_width, css_height) = (1280.0, 800.0);
             let shown = FrozenFrame {
+                appearance: Default::default(),
                 id: 7,
                 url: HOME.into(),
                 title: String::new(),
@@ -9010,7 +9138,13 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
             let browser = FakeBrowser::default();
             show_a_page(&browser);
             let cdp = Box::new(browser.cdp.clone());
-            let attached = Page::attach(cdp, Viewport::DESKTOP, connection, Limits::default());
+            let attached = Page::attach(
+                cdp,
+                Viewport::DESKTOP,
+                connection,
+                Appearance::default(),
+                Limits::default(),
+            );
             assert!(attached.is_ok());
             let calls = browser.cdp.calls();
             let told = conditions(&calls);
@@ -9019,6 +9153,137 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
                 Connection::Slow4g => assert_eq!(told, [(PAGE, false, 562.5)]),
                 Connection::Slow3g => assert_eq!(told, [(PAGE, false, 2_000.0)]),
                 Connection::Offline => assert_eq!(told, [(PAGE, true, 0.0)]),
+            }
+        }
+    }
+
+    fn features(calls: &[Call]) -> Vec<(Option<&str>, &str, &str)> {
+        let calls = calls.iter().filter(|call| call.method == PRETENDS);
+        calls
+            .map(|call| {
+                let features = call.params["features"].as_array().unwrap();
+                let names: Vec<&str> = features.iter().map(|f| text_of(f, "name")).collect();
+                assert_eq!(names, ["prefers-color-scheme", "prefers-reduced-motion"]);
+                let value = |place: usize| text_of(&features[place], "value");
+                (call.session.as_deref(), value(0), value(1))
+            })
+            .collect()
+    }
+
+    fn appear(colors: Option<Colors>, motion: Option<Motion>) -> Request {
+        Request::SetAppearance { colors, motion }
+    }
+
+    const DARK: Option<Colors> = Some(Colors::Dark);
+    const REDUCED: Option<Motion> = Some(Motion::Reduced);
+
+    #[test]
+    fn an_appearance_reaches_every_frame_also_the_one_that_comes_later() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("first", "frame-1"));
+        stage.settle();
+        assert!(stage.browser.cdp.calls_of(PRETENDS).is_empty());
+
+        let calls = stage.calls_during(|| {
+            stage.ask(appear(DARK, None)).unwrap();
+        });
+        let mut told = features(&calls);
+        told.sort_by_key(|(session, ..)| *session == PAGE);
+        assert_eq!(told, [(Some("first"), "dark", ""), (PAGE, "dark", "")]);
+        assert_eq!(stage.view().appearance.colors, Colors::Dark);
+        assert_eq!(stage.view().tabs[0].appearance, stage.view().appearance);
+
+        let calls = stage.calls_during(|| {
+            stage.emit(PAGE, "Target.attachedToTarget", child("later", "frame-2"));
+        });
+        assert_eq!(features(&calls), [(Some("later"), "dark", "")]);
+        let of_the_frame = on("later", &calls);
+        let place = |method: &str| of_the_frame.iter().position(|known| known == method);
+        assert!(place(PRETENDS).unwrap() < place("Runtime.runIfWaitingForDebugger").unwrap());
+
+        let calls = stage.calls_during(|| {
+            stage.ask(appear(Some(Colors::Auto), None)).unwrap();
+        });
+        let told = features(&calls);
+        assert_eq!(told.len(), 3);
+        assert!(told.iter().all(|told| (told.1, told.2) == ("", "")));
+    }
+
+    #[test]
+    fn two_changes_that_overtake_their_answers_are_both_kept() {
+        let stage = Stage::opened();
+        stage.browser.cdp.hold(PRETENDS);
+        let first = stage.later(appear(DARK, None));
+        let second = stage.later(appear(None, REDUCED));
+        stage.wait_for_calls(PRETENDS, 2);
+        stage.browser.cdp.release(PRETENDS);
+        wait_for(&first).unwrap();
+        wait_for(&second).unwrap();
+        let both = Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Reduced,
+        };
+        assert_eq!(stage.view().appearance, both);
+        let calls = stage.browser.cdp.calls_of(PRETENDS);
+        assert_eq!(features(&calls).last(), Some(&(PAGE, "dark", "reduce")));
+    }
+
+    #[test]
+    fn a_refused_appearance_leaves_the_last_one_to_the_page_and_its_frames() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        stage.ask(appear(None, REDUCED)).unwrap();
+        let refusal = Error::new(ErrorCode::Unavailable, "no");
+        stage.browser.cdp.answer_once(PRETENDS, Ok(json!({})));
+        stage.browser.cdp.answer_once(PRETENDS, Err(refusal));
+        let calls = stage.calls_during(|| {
+            let error = stage.ask(appear(DARK, None)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+        });
+        let left = stage.view().appearance;
+        assert_eq!((left.colors, left.motion), (Colors::Auto, Motion::Reduced));
+        let last = features(&calls).pop().unwrap();
+        assert_eq!(last, (Some("inner"), "", "reduce"));
+    }
+
+    #[test]
+    fn a_held_page_keeps_its_appearance() {
+        let stage = Stage::opened();
+        stage.freeze();
+        let calls = stage.calls_during(|| {
+            let error = stage.ask(appear(DARK, None)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+        });
+        assert_eq!(features(&calls), []);
+        assert_eq!(stage.view().appearance, Appearance::default());
+    }
+
+    #[test]
+    fn a_page_begins_with_the_appearance_it_is_given() {
+        for (colors, name) in [
+            ("", Colors::Auto),
+            ("light", Colors::Light),
+            ("dark", Colors::Dark),
+        ]
+        .map(|(name, colors)| (colors, name))
+        {
+            for (motion, value) in [
+                (Motion::Auto, ""),
+                (Motion::Full, "no-preference"),
+                (Motion::Reduced, "reduce"),
+            ] {
+                let browser = FakeBrowser::default();
+                show_a_page(&browser);
+                let cdp = Box::new(browser.cdp.clone());
+                let appearance = Appearance { colors, motion };
+                let (size, online) = (Viewport::DESKTOP, Connection::Online);
+                let attached = Page::attach(cdp, size, online, appearance, Limits::default());
+                assert!(attached.is_ok());
+                let calls = browser.cdp.calls();
+                match appearance == Appearance::default() {
+                    true => assert_eq!(features(&calls), []),
+                    false => assert_eq!(features(&calls), [(PAGE, name, value)]),
+                }
             }
         }
     }
@@ -9769,6 +10034,7 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
                 cdp,
                 Viewport::DESKTOP,
                 Connection::Online,
+                Appearance::default(),
                 Limits::default(),
             ) else {
                 panic!("the page is not attached")

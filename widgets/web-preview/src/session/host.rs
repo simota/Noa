@@ -30,9 +30,9 @@ use crate::limits::{
     MAX_SHOTS, MAX_STILLS, STOP_GRACE,
 };
 use crate::model::{
-    Acted, Annotation, Connection, CssRect, ElementInfo, Feedback, FileChooser, FrameMeta,
-    FrozenFrame, ImageFormat, Level, Load, Mark, Moment, Note, Observed, Phase, PromptDraft,
-    Recording, SessionView, TabView, Target, Viewport,
+    Acted, Annotation, Appearance, Connection, CssRect, ElementInfo, Feedback, FileChooser,
+    FrameMeta, FrozenFrame, ImageFormat, Level, Load, Mark, Moment, Note, Observed, Phase,
+    PromptDraft, Recording, SessionView, TabView, Target, Viewport,
 };
 use crate::outbox::Outbox;
 use crate::proposal::{Choice, Proposal, Trial};
@@ -95,6 +95,7 @@ enum Errand {
         browser: Option<PathBuf>,
         viewport: Viewport,
         connection: Connection,
+        appearance: Appearance,
     },
     Retire {
         cdp: Box<dyn Cdp>,
@@ -116,7 +117,8 @@ impl Keeper {
                     browser,
                     viewport,
                     connection,
-                } => Message::Launched(self.launch(browser, viewport, connection)),
+                    appearance,
+                } => Message::Launched(self.launch(browser, viewport, connection, appearance)),
                 Errand::Retire { cdp, process } => Message::Retired(retire(cdp, process)),
             };
             if self.host.send(message).is_err() {
@@ -130,13 +132,14 @@ impl Keeper {
         browser: Option<PathBuf>,
         viewport: Viewport,
         connection: Connection,
+        appearance: Appearance,
     ) -> Result<Box<Live>> {
         let Launched {
             cdp,
             process,
             product,
         } = self.launcher.launch(browser.as_deref())?;
-        match Page::attach(cdp, viewport, connection, self.limits) {
+        match Page::attach(cdp, viewport, connection, appearance, self.limits) {
             Ok(page) => Ok(Box::new(Live {
                 page,
                 process,
@@ -363,6 +366,7 @@ pub(super) struct State {
     pub(super) can_go_forward: bool,
     pub(super) viewport: Viewport,
     pub(super) connection: Connection,
+    pub(super) appearance: Appearance,
     pub(super) frozen: Option<FrozenFrame>,
     is_held: bool,
     pub(super) recorder: Recorder,
@@ -412,6 +416,7 @@ impl State {
             opener,
             viewport,
             connection,
+            appearance,
         } = place;
         let tab = board.add_a_tab(
             family,
@@ -426,6 +431,7 @@ impl State {
                 load: Load::Blank,
                 viewport,
                 connection,
+                appearance,
             },
         );
         Self {
@@ -445,6 +451,7 @@ impl State {
             can_go_forward: false,
             viewport,
             connection,
+            appearance,
             frozen: None,
             is_held: false,
             recorder: Recorder::new(),
@@ -580,6 +587,7 @@ impl State {
             steps: Some(self.steps.glance()),
             trial: self.trial.clone(),
             connection: self.connection,
+            appearance: self.appearance,
         };
         if self.published.as_ref() != Some(&view) {
             view.revision = self.board.count(Count::Revision);
@@ -626,6 +634,7 @@ impl State {
             load: self.shown_load(),
             viewport: self.viewport,
             connection: self.connection,
+            appearance: self.appearance,
         };
         self.board.show(view, frozen);
         self.board.tabs()
@@ -1084,7 +1093,10 @@ impl State {
             annotation.review.awaits_a_decision()
                 && annotation.comment == comment
                 && selector_of(&annotation.mark) == selector_of(mark)
-                && made_on.is_some_and(|f| (&f.url, f.viewport) == (&frame.url, frame.viewport))
+                && made_on.is_some_and(|f| {
+                    (&f.url, f.viewport, f.appearance)
+                        == (&frame.url, frame.viewport, frame.appearance)
+                })
         };
         let annotation = feedback.annotations.iter().find(is_the_same)?.clone();
         let frame = feedback.frame_of(annotation.id)?.clone();
@@ -1101,6 +1113,7 @@ impl State {
         let frames = self.board.feedback().frames;
         frames.into_iter().find(|known| {
             (&known.url, known.viewport, known.scroll) == (&frame.url, frame.viewport, frame.scroll)
+                && known.appearance == frame.appearance
                 && std::fs::read(&known.path).is_ok_and(|known| known == png)
         })
     }
@@ -1703,6 +1716,7 @@ impl Worker {
             browser: self.state.board.browser(),
             viewport: self.state.viewport,
             connection: self.state.connection,
+            appearance: self.state.appearance,
         });
     }
 
@@ -1752,6 +1766,7 @@ impl Worker {
         self.state.browser = Some(live.product.clone());
         live.page.keep_viewport(&mut self.state);
         live.page.keep_connection(&mut self.state);
+        live.page.keep_appearance(&mut self.state);
         live.page.follow_watchers(&self.state);
         let last_address = self.state.url.clone();
         if !last_address.is_empty() {
@@ -2120,6 +2135,13 @@ impl Worker {
                 return self.resize(checked_viewport(viewport), answer);
             }
             Request::SetConnection { connection } => return self.connect(connection, answer),
+            Request::SetAppearance { colors, motion } => {
+                let last = match &self.live {
+                    Some(live) => live.page.asked_appearance(),
+                    None => self.state.appearance,
+                };
+                return self.appear(last.with(colors, motion), answer);
+            }
             Request::Resize { width, height } => {
                 let last = match &self.live {
                     Some(live) => live.page.asked_viewport(),
@@ -2159,6 +2181,16 @@ impl Worker {
             return live.page.set_connection(state, connection, Some(answer));
         }
         self.state.connection = connection;
+        let view = Box::new(self.state.view());
+        reply(answer, Ok(plain(Reply::Session(view))));
+    }
+
+    fn appear(&mut self, appearance: Appearance, answer: Answers) {
+        if let Some(live) = &mut self.live {
+            let state = &mut self.state;
+            return live.page.set_appearance(state, appearance, Some(answer));
+        }
+        self.state.appearance = appearance;
         let view = Box::new(self.state.view());
         reply(answer, Ok(plain(Reply::Session(view))));
     }
@@ -2482,6 +2514,7 @@ pub(super) struct TabPlace {
     pub opener: Option<u64>,
     pub viewport: Viewport,
     pub connection: Connection,
+    pub appearance: Appearance,
 }
 
 pub(super) struct Host {
@@ -2520,6 +2553,7 @@ impl Host {
             opener: None,
             viewport: Viewport::DESKTOP,
             connection: Connection::Online,
+            appearance: Appearance::default(),
         };
         Self::start_in(place, &config, shots, |_| launcher, limits)
     }
@@ -2737,6 +2771,7 @@ pub(super) mod stage {
             opener: None,
             viewport: Viewport::DESKTOP,
             connection: Connection::Online,
+            appearance: Appearance::default(),
         };
         State::new(&config, shots, place)
     }
@@ -2972,7 +3007,7 @@ mod tests {
     use super::*;
     use crate::browser::CallId;
     use crate::limits::{MAX_HOST_JSON, PROTOCOL_VERSION};
-    use crate::model::Target;
+    use crate::model::{Colors, Target};
     use crate::outbox::Outgoing;
     use crate::review::{Progress, Seen};
     use crate::service::Server;
@@ -3531,6 +3566,13 @@ mod tests {
         stage.ask(resize(other)).unwrap();
         refused(&format!("viewport {}", annotated.name()));
         stage.ask(resize(annotated)).unwrap();
+        let colors = |colors| Request::SetAppearance {
+            colors: Some(colors),
+            motion: None,
+        };
+        stage.ask(colors(Colors::Dark)).unwrap();
+        refused("appearance --colors auto --motion auto");
+        stage.ask(colors(Colors::Auto)).unwrap();
         stage.open("http://localhost:3000/other");
         refused("/other");
         stage.open(HOME);

@@ -172,6 +172,7 @@ fn choose(state: &mut State, choosing: Choosing, tried: inspect::Tried) -> Resul
         url: state.shown_address(),
         title: state.title.clone(),
         viewport: state.viewport,
+        appearance: state.appearance,
         css_width: f64::from(picture.width) / scale,
         css_height: f64::from(picture.height) / scale,
         path,

@@ -136,6 +136,81 @@ impl Connection {
     }
 }
 
+/// The system settings that a tab tells its pages, in place of those of the browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Appearance {
+    pub colors: Colors,
+    pub motion: Motion,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Colors {
+    /// As the browser has it, which may follow the system.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    /// As the browser has it, which may follow the system.
+    #[default]
+    Auto,
+    Full,
+    Reduced,
+}
+
+impl Colors {
+    pub const ALL: [Colors; 3] = [Colors::Auto, Colors::Light, Colors::Dark];
+}
+
+impl Motion {
+    pub const ALL: [Motion; 3] = [Motion::Auto, Motion::Full, Motion::Reduced];
+}
+
+impl Appearance {
+    /// This one with what is given changed, and the rest as it is.
+    pub fn with(self, colors: Option<Colors>, motion: Option<Motion>) -> Appearance {
+        Appearance {
+            colors: colors.unwrap_or(self.colors),
+            motion: motion.unwrap_or(self.motion),
+        }
+    }
+
+    /// The settings that are not the browser's own, for a person.
+    pub fn told(self) -> Vec<&'static str> {
+        let colors = match self.colors {
+            Colors::Auto => None,
+            Colors::Light => Some("ライト配色"),
+            Colors::Dark => Some("ダーク配色"),
+        };
+        let motion = match self.motion {
+            Motion::Auto => None,
+            Motion::Full => Some("動きを減らさない設定"),
+            Motion::Reduced => Some("動きを減らす設定"),
+        };
+        colors.into_iter().chain(motion).collect()
+    }
+
+    /// The command that gives a tab this appearance.
+    pub fn command(self) -> String {
+        let colors = match self.colors {
+            Colors::Auto => "auto",
+            Colors::Light => "light",
+            Colors::Dark => "dark",
+        };
+        let motion = match self.motion {
+            Motion::Auto => "auto",
+            Motion::Full => "full",
+            Motion::Reduced => "reduced",
+        };
+        format!("appearance --colors {colors} --motion {motion}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Phase {
@@ -471,6 +546,8 @@ pub struct FrozenFrame {
     pub url: String,
     pub title: String,
     pub viewport: Viewport,
+    #[serde(default)]
+    pub appearance: Appearance,
     pub css_width: f64,
     pub css_height: f64,
     pub path: PathBuf,
@@ -569,6 +646,8 @@ pub struct SessionView {
     pub trial: Option<Trial>,
     #[serde(default)]
     pub connection: Connection,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
 
 impl SessionView {
@@ -590,6 +669,8 @@ pub struct TabView {
     pub viewport: Viewport,
     #[serde(default)]
     pub connection: Connection,
+    #[serde(default)]
+    pub appearance: Appearance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -176,6 +176,7 @@ enum Waiting {
         is_finished: bool,
     },
     Connection,
+    Appearance,
     Annotation {
         after: u64,
         editing: Option<u64>,
@@ -253,6 +254,7 @@ impl Pending {
                     | Waiting::Steps
                     | Waiting::Body { .. }
                     | Waiting::Connection
+                    | Waiting::Appearance
                     | Waiting::Freeze
                     | Waiting::Resize
                     | Waiting::TypedAddress
@@ -544,6 +546,7 @@ impl WebPreview {
             still: None,
             body: None,
             connecting: None,
+            appearing: None,
             wish: None,
             resized: Asked::Never,
             added: Asked::Never,
@@ -1004,6 +1007,7 @@ impl WebPreview {
         let is_read = |body: &mut BodyOnShow| body.read.is_some();
         self.state.body = self.state.body.take_if(is_read);
         self.state.connecting = None;
+        self.state.appearing = None;
         self.state.mode = Mode::Browse;
         self.state.resized = Asked::Never;
         self.state.added = Asked::Never;
@@ -1047,6 +1051,7 @@ impl WebPreview {
         self.state.network.clear();
         self.state.body = None;
         self.state.connecting = None;
+        self.state.appearing = None;
         self.state.element = None;
         self.state.steps = Steps::default();
         self.state.mode = Mode::Browse;
@@ -1095,6 +1100,7 @@ impl WebPreview {
             Waiting::Console { .. } => self.counters.console.asking = false,
             Waiting::Network { .. } => self.counters.network.asking = false,
             Waiting::Connection if !self.pending.has(waiting) => self.state.connecting = None,
+            Waiting::Appearance if !self.pending.has(waiting) => self.state.appearing = None,
             Waiting::OfTheSession if result.is_err() => self.awaits_a_new_tab = false,
             _ => {}
         }
@@ -1350,6 +1356,11 @@ impl WebPreview {
                         self.state.connecting = Some(*connection);
                         Waiting::Connection
                     }
+                    Request::SetAppearance { colors, motion } => {
+                        let last = self.state.appearance();
+                        self.state.appearing = Some(last.with(*colors, *motion));
+                        Waiting::Appearance
+                    }
                     Request::SetViewport { .. } | Request::Resize { .. } => Waiting::Resize,
                     Request::FeedbackAdd { .. } => Waiting::Annotation {
                         after: newest_before,
@@ -1378,6 +1389,7 @@ impl WebPreview {
                 };
                 if !self.ask(request, waiting) && (is_deliberate || is_of_a_selector) {
                     self.state.connecting = None;
+                    self.state.appearing = None;
                     self.say(SENT_NOTHING_IN_A_DEMO.into());
                 }
             }
@@ -1804,16 +1816,32 @@ fn presence(state: &UiState) -> Presence {
     let browser = view.browser.as_deref().unwrap_or_default();
     match &view.phase {
         Phase::Starting => Presence::new("起動中…", Tone::Neutral, browser),
-        Phase::Ready => match view.connection {
-            Connection::Online => Presence::new("プレビュー中", Tone::Neutral, browser),
-            Connection::Slow4g => Presence::new("低速 4G を再現中", Tone::Warning, browser),
-            Connection::Slow3g => Presence::new("3G を再現中", Tone::Warning, browser),
-            Connection::Offline => Presence::new("オフラインを再現中", Tone::Warning, browser),
-        },
+        Phase::Ready => presence_of_a_page(view),
         Phase::NoBrowser { .. } => Presence::new("ブラウザなし", Tone::Warning, ""),
         Phase::Crashed { .. } => Presence::new("異常終了", Tone::Critical, browser),
         Phase::Closed { .. } => Presence::new("終了", Tone::Neutral, ""),
     }
+}
+
+fn presence_of_a_page(view: &SessionView) -> Presence {
+    let connection = match view.connection {
+        Connection::Online => None,
+        Connection::Slow4g => Some(("低速 4G を再現中", "低速 4G")),
+        Connection::Slow3g => Some(("3G を再現中", "3G")),
+        Connection::Offline => Some(("オフラインを再現中", "オフライン")),
+    };
+    let mut told = view.appearance.told();
+    let word = match connection {
+        Some((word, _)) if told.is_empty() => word,
+        Some(_) => "回線と表示条件を再現中",
+        None if told.is_empty() => {
+            let browser = view.browser.as_deref().unwrap_or_default();
+            return Presence::new("プレビュー中", Tone::Neutral, browser);
+        }
+        None => "表示条件を再現中",
+    };
+    told.extend(connection.map(|(_, name)| name));
+    Presence::new(word, Tone::Warning, told.join("、"))
 }
 
 fn gives_a_freeze_up(state: &UiState) -> bool {
@@ -1968,6 +1996,7 @@ mod canned {
             },
             body: None,
             connecting: None,
+            appearing: None,
             wish: None,
             resized: Asked::Never,
             added: Asked::Never,
@@ -1997,6 +2026,7 @@ mod canned {
         };
         let missing = demo == Demo::Missing;
         SessionView {
+            appearance: Default::default(),
             now: None,
             load_since: None,
             connection: Default::default(),
@@ -2041,6 +2071,7 @@ mod canned {
 
     fn tabs(demo: Demo) -> Vec<TabView> {
         let tab = |id: u64, title: &str, url: &str| TabView {
+            appearance: Default::default(),
             id,
             opener: (id > 1).then_some(1),
             is_active: id == 1,
@@ -2275,6 +2306,7 @@ mod canned {
 
     fn frozen() -> FrozenFrame {
         FrozenFrame {
+            appearance: Default::default(),
             id: FROZEN,
             url: URL.into(),
             title: TITLE.into(),
@@ -2518,8 +2550,8 @@ mod tests {
 
     use noa_gpui_core::widgets::{Button, PopUpButton};
     use web_preview::model::{
-        Annotation, ConsoleEntry, ConsoleSource, CssRect, ElementInfo, FrozenFrame, Level, Mark,
-        PromptDraft, ResponseBody, Target, Viewport,
+        Annotation, Appearance, Colors, ConsoleEntry, ConsoleSource, CssRect, ElementInfo,
+        FrozenFrame, Level, Mark, Motion, PromptDraft, ResponseBody, Target, Viewport,
     };
     use web_preview::wire::{Button as MouseButton, HistoryStep, InputEvent, MarkRequest, Mods};
 
@@ -2632,6 +2664,7 @@ mod tests {
 
     fn view(revision: u64, change: impl FnOnce(&mut SessionView)) -> LinkEvent {
         let mut view = SessionView {
+            appearance: Default::default(),
             now: None,
             load_since: None,
             connection: Default::default(),
@@ -2837,8 +2870,58 @@ mod tests {
         assert_eq!(presence(window.state()).word, shown);
     }
 
+    #[test]
+    fn an_appearance_is_shown_as_chosen_and_named_with_the_connection() {
+        let mut window = Window::open();
+        window.receive([view(1, |_| {})]);
+        let choose = |window: &mut Window, colors, motion| {
+            let request = Request::SetAppearance { colors, motion };
+            window.screen.carry_out(vec![Action::Request(request)]);
+            window.last_id()
+        };
+        let dark = Appearance {
+            colors: Colors::Dark,
+            motion: Motion::Auto,
+        };
+        let both = Appearance {
+            motion: Motion::Reduced,
+            ..dark
+        };
+        let first = choose(&mut window, Some(Colors::Dark), None);
+        let last = choose(&mut window, None, Some(Motion::Reduced));
+        assert_eq!(window.state().appearance(), both);
+        let answered = |revision, appearance| match view(revision, |v| v.appearance = appearance) {
+            LinkEvent::Session(view) => Ok(Reply::Session(view)),
+            _ => unreachable!(),
+        };
+        window.reply(first, answered(2, dark));
+        assert_eq!(window.state().appearance(), both);
+        window.reply(last, answered(3, both));
+        assert_eq!(window.state().appearing, None);
+        let told = presence(window.state());
+        assert_eq!(told.word, "表示条件を再現中");
+        assert_eq!(told.sentence, "ダーク配色、動きを減らす設定");
+
+        let refused = choose(&mut window, Some(Colors::Light), None);
+        window.reply(refused, Err(refusal(ErrorCode::Conflict)));
+        assert_eq!(window.state().appearance(), both);
+
+        window.receive([view(4, |v| {
+            v.appearance = dark;
+            v.connection = Connection::Offline;
+        })]);
+        let told = presence(window.state());
+        assert_eq!(told.word, "回線と表示条件を再現中");
+        assert_eq!(told.sentence, "ダーク配色、オフライン");
+
+        choose(&mut window, Some(Colors::Light), None);
+        window.receive([in_tab(5, 9, &[4, 9])]);
+        assert_eq!(window.state().appearance(), Appearance::default());
+    }
+
     fn tab_view(id: u64, active: u64, title: &str) -> web_preview::model::TabView {
         web_preview::model::TabView {
+            appearance: Default::default(),
             id,
             opener: None,
             is_active: id == active,
@@ -3218,6 +3301,7 @@ mod tests {
 
     fn frozen() -> FrozenFrame {
         FrozenFrame {
+            appearance: Default::default(),
             id: 7,
             url: "http://localhost:3000/".into(),
             title: "Fixture".into(),

@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
-    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo,
-    Feedback, FrameMeta, FrozenFrame, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline,
-    PromptDraft, Recording, ResponseBody, SessionView, Sight, Sought, Target, Viewport,
+    Acted, Annotation, Colors, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect,
+    ElementInfo, Feedback, FrameMeta, FrozenFrame, Moment, Motion, NetworkEntry, NetworkFilter,
+    Note, Observed, Outline, PromptDraft, Recording, ResponseBody, SessionView, Sight, Sought,
+    Target, Viewport,
 };
 use crate::proposal::{Proposal, Trial, Tried};
 use crate::review::{Decision, Seen};
@@ -151,6 +152,11 @@ pub enum Request {
     },
     SetConnection {
         connection: Connection,
+    },
+    /// What is not given stays as it is.
+    SetAppearance {
+        colors: Option<Colors>,
+        motion: Option<Motion>,
     },
     Restart {
         browser: Option<PathBuf>,

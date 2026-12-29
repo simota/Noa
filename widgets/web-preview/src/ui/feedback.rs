@@ -1055,6 +1055,7 @@ mod tests {
 
     fn view() -> SessionView {
         SessionView {
+            appearance: Default::default(),
             now: None,
             load_since: None,
             connection: Default::default(),
@@ -1115,6 +1116,7 @@ mod tests {
 
     fn feedback() -> Feedback {
         let frame = |id| FrozenFrame {
+            appearance: Default::default(),
             id,
             url: String::new(),
             title: String::new(),
@@ -1189,6 +1191,7 @@ mod tests {
                 still: None,
                 body: None,
                 connecting: None,
+                appearing: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,

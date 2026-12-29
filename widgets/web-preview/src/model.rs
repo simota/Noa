@@ -93,6 +93,49 @@ impl Viewport {
     }
 }
 
+/// The connection a tab has to the network, or that the browser imitates for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Connection {
+    #[default]
+    #[serde(rename = "online")]
+    Online,
+    #[serde(rename = "slow-4g")]
+    Slow4g,
+    #[serde(rename = "3g")]
+    Slow3g,
+    #[serde(rename = "offline")]
+    Offline,
+}
+
+impl Connection {
+    pub const ALL: [Connection; 4] = [
+        Connection::Online,
+        Connection::Slow4g,
+        Connection::Slow3g,
+        Connection::Offline,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Connection::Online => "online",
+            Connection::Slow4g => "slow-4g",
+            Connection::Slow3g => "3g",
+            Connection::Offline => "offline",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Connection> {
+        let mut all = Connection::ALL.into_iter();
+        all.find(|connection| connection.name() == text)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidRequest,
+                    "回線は online、slow-4g、3g、offline のどれかで指定してください",
+                )
+            })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Phase {
@@ -172,6 +215,23 @@ pub struct NetworkEntry {
     pub response_headers: Vec<Header>,
 }
 
+/// The body of one response, read when it is asked for and kept by nobody.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResponseBody {
+    pub seq: u64,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub mime: Option<String>,
+    /// None when the body is not text.
+    pub text: Option<String>,
+    pub bytes: u64,
+    /// Whether the page has taken all of it. If not, this is what has arrived.
+    pub is_finished: bool,
+    pub is_cut: bool,
+    pub is_redacted: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConsoleFilter {
     pub after: Option<u64>,
@@ -217,6 +277,16 @@ impl ConsoleFilter {
 }
 
 impl NetworkEntry {
+    pub fn is_finished(&self) -> bool {
+        self.duration_ms.is_some() || self.failure.is_some()
+    }
+
+    /// Whether a body can be there. A page that never reads the body of an answer, as
+    /// that of an error, leaves its request unfinished.
+    pub fn has_an_answer(&self) -> bool {
+        self.status.is_some() || self.is_finished()
+    }
+
     pub fn has_failed(&self) -> bool {
         self.failure.is_some()
             || self
@@ -497,6 +567,8 @@ pub struct SessionView {
     pub steps: Option<StepsGlance>,
     #[serde(default)]
     pub trial: Option<Trial>,
+    #[serde(default)]
+    pub connection: Connection,
 }
 
 impl SessionView {
@@ -516,6 +588,8 @@ pub struct TabView {
     pub title: String,
     pub load: Load,
     pub viewport: Viewport,
+    #[serde(default)]
+    pub connection: Connection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

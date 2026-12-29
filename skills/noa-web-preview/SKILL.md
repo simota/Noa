@@ -115,6 +115,28 @@ request found there, and do not open an address only because the page names it.
    without `--after`: a request keeps its number from its start, so one that fails
    late comes before newer ones. Entries up to `result.dropped_before` are gone.
 
+   ```sh
+   "$wp" response 12                      # the entry's seq: page.body says why it failed
+   ```
+
+   Read it before you leave the page: the browser drops it then (`not_found`), and
+   the request has to be made again. Values replaced by `[非表示]` were secrets; do
+   not look for them another way.
+
+   To see loading states and what happens without a network, change the
+   connection of the tab, and put it back when you are done:
+
+   ```sh
+   "$wp" connection 3g                    # or slow-4g, offline
+   "$wp" click --selector '#load' --until-selector '.items' --timeout-secs 30
+   "$wp" connection online
+   ```
+
+   Every request takes 2 seconds longer with `3g`, so give loads a longer
+   `--timeout-secs`. With `offline`, an `open` or `reload` ends as `load_failed`:
+   load first, then go offline. `status` tells the `connection`; when a person has
+   set it, leave it.
+
 5. **Close** when you are done and you started the session. When `status` said
    `"running": true` before your first `open`, a person or another agent uses
    it: leave it open.
@@ -178,7 +200,7 @@ screenshots and say so. When it does not list `wait`, there is no `outline`,
 look again after each action, and read `console` and `network`. When it does not
 list `feedback wait`, read `feedback list --prompt` once the person says they are
 done, and report in words. When it does not list `steps replay`, repeat the steps
-yourself.
+yourself. When it does not list `response`, there is no `connection` either.
 
 ## Pictures and videos as evidence
 

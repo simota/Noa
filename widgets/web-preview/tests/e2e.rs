@@ -18,8 +18,8 @@ use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::{Rgba, decode, encode_png};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
-    Annotation, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView, Target,
-    Viewport,
+    Annotation, Connection, CssRect, FrameMeta, FrozenFrame, ImageFormat, Load, Mark, SessionView,
+    Target, Viewport,
 };
 use web_preview::movie::Movie;
 use web_preview::paths;
@@ -43,6 +43,7 @@ const POLL: Duration = Duration::from_millis(10);
 const LOOK_AT_PROCESSES: Duration = Duration::from_millis(100);
 const DAY_IN_MS: u64 = 24 * 60 * 60 * 1_000;
 const COOKIE_SECRET: &str = "e2e-cookie-4f1d9c";
+const BODY_SECRET: &str = "e2e-body-55d0ce";
 const LOGGED_SECRETS: [&str; 2] = ["e2e-array-81b2e7", "e2e-argument-c07a35"];
 const WHITE: [u8; 3] = [255, 255, 255];
 const RED: [u8; 3] = [200, 30, 30];
@@ -64,6 +65,14 @@ const SCENARIOS: &[Scenario] = &[
         freezes_beside_a_promise,
     ),
     ("Japanese text is typed into a field", types),
+    (
+        "the body of an answer is read without its secrets",
+        reads_bodies,
+    ),
+    (
+        "a slow or missing connection holds for all of a tab",
+        imitates_connections,
+    ),
     ("chosen and dropped pictures reach the page", uploads),
     (
         "pictures reach a drop zone of every effect and no folder does",
@@ -521,6 +530,40 @@ fn page_at(path: &str, port: u16) -> Option<Page> {
              height: 70px; background: rgb(20, 90, 200)'></div>\
              <script>console.log('the inner frame is ready')</script>",
         ),
+        "/traffic" => named(
+            "Traffic",
+            &format!(
+                "<iframe src='http://localhost:{port}/traffic-frame'></iframe>\
+                 <button id=open style='width: 100px; height: 40px'\
+                 onclick=\"window.open('/')\">open</button>\
+                 <script>const ask = path => fetch(path).then(r => r.status, () => 'failed');\
+                 const askTheFrame = () => new Promise(done => {{\
+                 onmessage = event => done(event.data); frames[0].postMessage('', '*'); }});</script>"
+            ),
+        ),
+        "/traffic-frame" => named(
+            "Frame",
+            "<script>onmessage = async event => { const status = await fetch('/api/failing?frame')\
+             .then(r => r.status, () => 'failed');\
+             event.source.postMessage(navigator.onLine + ' ' + status, '*'); }</script>",
+        ),
+        "/api/failing" | "/api/failing?frame" => {
+            let mut page = html(format!(
+                r#"{{"error":"在庫サービスが応答しません","session":"{BODY_SECRET}","path":"{path}"}}"#
+            ))?;
+            page.kind = "application/json";
+            Some(page)
+        }
+        "/api/long" => {
+            let mut page = html("0123456789".repeat(10_000))?;
+            page.kind = "text/plain";
+            Some(page)
+        }
+        "/api/picture" => {
+            let mut page = html("\u{1}\0\u{2}")?;
+            page.kind = "image/png";
+            Some(page)
+        }
         "/secrets" => {
             let [array, argument] = LOGGED_SECRETS;
             named(
@@ -987,6 +1030,7 @@ fn answer(stream: TcpStream, port: u16, hits: &Mutex<Vec<Hit>>) -> Option<()> {
         return None;
     }
     let (status, page) = match page_at(&path, port) {
+        Some(page) if path.starts_with("/api/failing") => ("500 Internal Server Error", page),
         Some(page) => ("200 OK", page),
         None => ("404 Not Found", html("")?),
     };
@@ -1622,6 +1666,138 @@ fn types(world: &World) {
     session.ask(&["type", "日本語", "--selector", "#name"]);
     let typed = session.evaluate("document.getElementById('name').value");
     assert_eq!(typed, "日本語");
+}
+
+fn seq_of(session: &Session, path: &str) -> String {
+    let is_it = |entry: &Value| {
+        entry["url"].as_str().unwrap().ends_with(path) && !entry["status"].is_null()
+    };
+    let entry = session.entry_when("network", path, is_it);
+    entry["seq"].to_string()
+}
+
+/// The page reads none of these bodies, as one that only looks at the status.
+fn reads_bodies(world: &World) {
+    let session = &Session::in_a_worktree();
+    session.open(&world.site.url("/traffic"));
+    for path in ["/api/failing", "/api/long", "/api/picture"] {
+        let status = if path == "/api/failing" { 500 } else { 200 };
+        assert_eq!(session.evaluate(&format!("ask('{path}')")), status);
+    }
+    assert_eq!(session.evaluate("askTheFrame()"), "true 500");
+
+    for path in ["/api/failing", "/api/failing?frame"] {
+        let read = session.ask(&["response", &seq_of(session, path)]);
+        let body: Value = serde_json::from_str(read["page"]["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["error"], "在庫サービスが応答しません", "{path}");
+        assert_eq!(
+            (&body["session"], &body["path"]),
+            (&json!("[非表示]"), &json!(path))
+        );
+        assert_eq!(read["result"]["redacted"], true);
+        assert_eq!(read["result"]["status"], 500);
+        assert_eq!(read["result"]["finished"], false);
+    }
+    let long = session.ask(&["response", &seq_of(session, "/api/long")]);
+    assert_eq!(long["page"]["body"].as_str().unwrap().len(), 65_536);
+    assert_eq!(
+        (&long["result"]["cut"], &long["result"]["bytes"]),
+        (&json!(true), &json!(100_000))
+    );
+    let picture = session.ask(&["response", &seq_of(session, "/api/picture")]);
+    assert_eq!(picture["page"]["body"], Value::Null);
+    assert_eq!(
+        (&picture["result"]["text"], &picture["result"]["bytes"]),
+        (&json!(false), &json!(3))
+    );
+
+    let failing = seq_of(session, "/api/failing");
+    let request = Request::ResponseBody {
+        seq: failing.parse().unwrap(),
+    };
+    let mut window = Window::open(session);
+    window.freeze();
+    let Ok(Reply::ResponseBody(read)) = window.ask(request.clone()) else {
+        panic!("no body beside a frozen page");
+    };
+    assert!(read.text.unwrap().contains("在庫サービス"));
+    window.ask(Request::Unfreeze).unwrap();
+
+    session.open(&world.site.url("/"));
+    let gone = session.run(&["response", &failing]);
+    assert_eq!(error_code(&gone), "not_found", "{}", gone.json);
+    assert!(
+        gone.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("もう一度")
+    );
+    let unknown = session.run(&["response", "999999"]);
+    assert_eq!(error_code(&unknown), "not_found");
+    assert!(window.ask(request).is_err());
+}
+
+fn imitates_connections(world: &World) {
+    let session = &Session::in_a_worktree();
+    let url = world.site.url("/traffic");
+    let opened = session.open(&url);
+    assert_eq!(opened["result"]["connection"], "online");
+    let mut window = Window::open(session);
+    let ask = "ask('/api/failing')";
+
+    let set = session.ask(&["connection", "offline"]);
+    assert_eq!(set["result"]["connection"], "offline");
+    window.until("the connection in the window", |window| {
+        (window.view().connection == Connection::Offline).then_some(())
+    });
+    assert_eq!(session.evaluate("navigator.onLine"), false);
+    assert_eq!(session.evaluate(ask), "failed");
+    assert_eq!(session.evaluate("askTheFrame()"), "false failed");
+    let failed = session.entry_when("network", "the request without a connection", |entry| {
+        entry["failure"] == "net::ERR_INTERNET_DISCONNECTED"
+    });
+    let unread = session.run(&["response", &failed["seq"].to_string()]);
+    assert_eq!(error_code(&unread), "not_found");
+
+    let hits = world.site.hits("/traffic").len();
+    let refused = session.run(&["open", &url]);
+    assert_eq!((refused.code, error_code(&refused)), (5, "load_failed"));
+    assert_eq!(world.site.hits("/traffic").len(), hits);
+
+    kill(session.running().browser);
+    session.status_when("the end of the browser", |status| {
+        status["result"]["phase"]["state"] == "crashed"
+    });
+    let refused = session.run(&["open", &url]);
+    assert_eq!(refused.code, 5, "{}", refused.json);
+    assert_eq!(session.status()["result"]["connection"], "offline");
+
+    let connection = Connection::Online;
+    window.ask(Request::SetConnection { connection }).unwrap();
+    session.open(&url);
+    assert_eq!(session.evaluate(ask), 500);
+    assert_eq!(session.evaluate("askTheFrame()"), "true 500");
+
+    session.ask(&["connection", "3g"]);
+    let took = "(async () => { const began = performance.now(); await ask('/api/failing');\
+                return performance.now() - began; })()";
+    let slow = session.evaluate(took).as_f64().unwrap();
+    assert!((1_900.0..10_000.0).contains(&slow), "{slow} ms");
+    let (opener, popup) = opened_by_a_click(session, "#open");
+    let connections = |status: &Value| -> Vec<Value> {
+        let tabs = status["result"]["tabs"].as_array().unwrap().iter();
+        tabs.map(|tab| tab["connection"].clone()).collect()
+    };
+    assert_eq!(connections(&session.status()), ["3g", "3g"]);
+    let loaded = "performance.getEntriesByType('navigation')[0].duration";
+    let slow = session.evaluate(loaded).as_f64().unwrap();
+    assert!(slow > 1_900.0, "the popup loaded in {slow} ms");
+    session.ask(&["connection", "online", "--tab", &popup]);
+    session.ask(&["tab", "new"]);
+    assert_eq!(connections(&session.status()), ["3g", "online", "online"]);
+    session.ask(&["connection", "online", "--tab", &opener]);
+    let quick = session.ask(&["evaluate", took, "--tab", &opener]);
+    assert!(quick["page"]["value"].as_f64().unwrap() < 1_900.0);
 }
 
 fn uploads(world: &World) {

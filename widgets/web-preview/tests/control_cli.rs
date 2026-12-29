@@ -14,9 +14,10 @@ use tempfile::TempDir;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::limits::MAX_CLIENT_JSON;
 use web_preview::model::{
-    Acted, Annotation, ConsoleEntry, ConsoleFilter, ConsoleSource, Cover, CssRect, Dialog,
-    ElementInfo, Feedback, FrozenFrame, Hit, Level, Load, Mark, Moment, NetworkEntry,
-    NetworkFilter, Observed, Phase, PromptDraft, SessionView, Sight, Sought, Target, Viewport,
+    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, ConsoleSource, Cover, CssRect,
+    Dialog, ElementInfo, Feedback, FrozenFrame, Hit, Level, Load, Mark, Moment, NetworkEntry,
+    NetworkFilter, Observed, Phase, PromptDraft, ResponseBody, SessionView, Sight, Sought, Target,
+    Viewport,
 };
 use web_preview::outbox::Outbox;
 use web_preview::paths;
@@ -28,7 +29,9 @@ use web_preview::steps::{Deed, Replay, ReplayState, Replayed, Span, Step, StepOu
 use web_preview::wire::{self, Button, ClientMessage, Offered, Raised, Reply, Request, Shot};
 
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
-const COMMANDS: [&str; 23] = [
+const COMMANDS: [&str; 25] = [
+    "connection",
+    "response",
     "open",
     "reload",
     "viewport",
@@ -69,6 +72,7 @@ fn view(load: Load) -> SessionView {
     SessionView {
         now: Some(BEFORE),
         load_since: None,
+        connection: Default::default(),
         revision: 4,
         identity: "/repo".into(),
         phase: Phase::Ready,
@@ -693,6 +697,57 @@ fn console_and_network_pass_their_filters_and_list_under_page() {
 }
 
 #[test]
+fn a_response_prints_its_body_under_page_and_what_is_known_of_it_under_result() {
+    let body = ResponseBody {
+        seq: 7,
+        method: "GET".into(),
+        url: "http://localhost:3000/api".into(),
+        status: Some(500),
+        mime: Some("application/json".into()),
+        text: Some(r#"{"error":"在庫がありません"}"#.into()),
+        bytes: 90_000,
+        is_finished: true,
+        is_cut: true,
+        is_redacted: false,
+    };
+    let picture = ResponseBody {
+        text: None,
+        ..body.clone()
+    };
+    let preview = Preview::replying(Reply::ResponseBody(Box::new(body)));
+    let (result, page) = preview.succeeds(&["response", "7", "--tab", "4"]);
+    let known = json!({"seq": 7, "status": 500, "text": true, "bytes": 90_000, "finished": true, "cut": true,
+        "redacted": false});
+    assert_eq!(result, known);
+    assert_eq!(page["body"], r#"{"error":"在庫がありません"}"#);
+    assert_eq!(page["mime"], "application/json");
+    let asked = Request::ResponseBody { seq: 7 };
+    assert_eq!(preview.last_request(), asked.in_tab(4));
+
+    let preview = Preview::replying(Reply::ResponseBody(Box::new(picture)));
+    let (result, page) = preview.succeeds(&["response", "7"]);
+    assert_eq!(
+        (&result["text"], &page["body"]),
+        (&json!(false), &Value::Null)
+    );
+}
+
+#[test]
+fn a_connection_is_set_and_told_with_the_session() {
+    let preview = Preview::replying(Reply::Session(Box::new(SessionView {
+        connection: Connection::Slow3g,
+        ..view(Load::Loaded)
+    })));
+    let (result, _) = preview.succeeds(&["connection", "3g"]);
+    assert_eq!(result["connection"], "3g");
+    let connection = Connection::Slow3g;
+    assert_eq!(
+        preview.last_request(),
+        Request::SetConnection { connection }
+    );
+}
+
+#[test]
 fn inspect_prints_the_element_under_page() {
     let preview = Preview::replying(Reply::Element(Box::new(element())));
     let (result, page) = preview.succeeds(&["inspect", "--at", "12,3.5"]);
@@ -1298,7 +1353,7 @@ fn a_choice_and_what_the_page_lacks_of_it_are_told() {
 }
 
 #[test]
-fn a_review_that_an_older_service_does_not_know_says_so() {
+fn what_an_older_service_does_not_know_says_so() {
     let preview = Place::new().preview(|_| {
         let refused = "要求の形式が正しくありません: unknown variant `feedback_await`";
         Some(Err(Error::new(ErrorCode::InvalidRequest, refused)))
@@ -1308,6 +1363,8 @@ fn a_review_that_an_older_service_does_not_know_says_so() {
         &["feedback", "start", "8"],
         &["feedback", "add", "薄い", "--at", "1,2"],
         &["feedback", "withdraw", "8"],
+        &["response", "1"],
+        &["connection", "3g"],
     ] {
         let error = failed(line, preview.place.run(line), 1);
         assert_eq!(error["code"], "unavailable");

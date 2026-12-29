@@ -83,6 +83,7 @@ impl Request {
             Request::Status
             | Request::Console { .. }
             | Request::Network { .. }
+            | Request::ResponseBody { .. }
             | Request::Inspect { .. }
             | Request::Observe { .. }
             | Request::PageWidth
@@ -97,6 +98,7 @@ impl Request {
             | Request::History { .. }
             | Request::SetViewport { .. }
             | Request::Resize { .. }
+            | Request::SetConnection { .. }
             | Request::Click { .. }
             | Request::Type { .. }
             | Request::Press { .. } => (ATab, Acts, Runs, IsDisturbed),

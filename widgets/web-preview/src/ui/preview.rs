@@ -2688,6 +2688,8 @@ mod tests {
                 prompt: None,
                 selected: None,
                 still: None,
+                body: None,
+                connecting: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
@@ -3370,6 +3372,7 @@ mod tests {
         SessionView {
             now: None,
             load_since: None,
+            connection: Default::default(),
             revision: 1,
             identity: "/repo".into(),
             phase: Phase::Ready,
@@ -8354,7 +8357,10 @@ mod tests {
             window.rest(pointer);
             window.answer(PAGE);
             window.switch_by_keys(Pane::Side);
-            let level = window.find(|tree, id| tree.get::<PopUpButton>(id).is_some());
+            let level = window.find(|tree, id| {
+                tree.get::<PopUpButton>(id).is_some()
+                    && tree.accessible_label(id) == Some("表示するレベル")
+            });
             window.screen.tree.set_focus(Some(level));
             window.press_key(Key::Space);
             assert_eq!(window.screen.tree.overlays().count(), 1);

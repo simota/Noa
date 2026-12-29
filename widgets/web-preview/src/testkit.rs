@@ -119,6 +119,7 @@ pub fn session_view() -> SessionView {
         agent_waits: None,
         steps: None,
         trial: None,
+        connection: Default::default(),
     }
 }
 

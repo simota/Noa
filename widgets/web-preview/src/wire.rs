@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, ErrorCode};
 use crate::limits::{MAX_BLOB, MAX_HOST_JSON};
 use crate::model::{
-    Acted, Annotation, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo, Feedback,
-    FrameMeta, FrozenFrame, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline,
-    PromptDraft, Recording, SessionView, Sight, Sought, Target, Viewport,
+    Acted, Annotation, Connection, ConsoleEntry, ConsoleFilter, Cover, CssRect, ElementInfo,
+    Feedback, FrameMeta, FrozenFrame, Moment, NetworkEntry, NetworkFilter, Note, Observed, Outline,
+    PromptDraft, Recording, ResponseBody, SessionView, Sight, Sought, Target, Viewport,
 };
 use crate::proposal::{Proposal, Trial, Tried};
 use crate::review::{Decision, Seen};
@@ -149,6 +149,9 @@ pub enum Request {
         width: Option<u32>,
         height: Option<u32>,
     },
+    SetConnection {
+        connection: Connection,
+    },
     Restart {
         browser: Option<PathBuf>,
     },
@@ -190,6 +193,9 @@ pub enum Request {
     },
     Network {
         filter: NetworkFilter,
+    },
+    ResponseBody {
+        seq: u64,
     },
     Inspect {
         target: Target,
@@ -385,6 +391,7 @@ pub enum Reply {
     Session(Box<SessionView>),
     Console(Vec<ConsoleEntry>),
     Network(Vec<NetworkEntry>),
+    ResponseBody(Box<ResponseBody>),
     Element(Box<ElementInfo>),
     Value(serde_json::Value),
     Copied(String),

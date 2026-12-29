@@ -1,22 +1,23 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use noa_gpui_core::style::{AlignItems, JustifyContent};
+use noa_gpui_core::style::{AlignItems, FlexDirection, JustifyContent, Size as LayoutSize, length};
 use noa_gpui_core::widgets::{
     ButtonClicked, CheckState, Checkbox, CheckboxChanged, ColumnAlign, Container, ControlSize,
     Label, PopUpButton, RowSelectionChanged, SearchField, SearchSubmitted, SegmentMode,
     SegmentedControl, SelectionChanged, SelectionMode, TableColumn, TableData, TableView,
     TextChanged, TextField, TextSubmitted, TextView, Tone, Truncation,
 };
-use noa_gpui_core::{Message, UiTree, WidgetId};
+use noa_gpui_core::{Message, Style, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::model::{
-    ConsoleEntry, ConsoleFilter, ConsoleSource, ElementInfo, Header, Level, NetworkEntry,
-    NetworkFilter, Target,
+    Connection, ConsoleEntry, ConsoleFilter, ConsoleSource, ElementInfo, Header, Level,
+    NetworkEntry, NetworkFilter, ResponseBody, Target,
 };
 use web_preview::wire::Request;
 
-use super::panel::{Action, Panel, UiState};
+use super::panel::{Action, BodyOnShow, Panel, UiState};
+use super::toolbar::is_live;
 use crate::appearance::{font, space};
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
@@ -30,6 +31,11 @@ const LEVELS: [(&str, Option<Level>); 4] = [
     ("警告以上", Some(Level::Warning)),
     ("エラーのみ", Some(Level::Error)),
 ];
+const CONNECTIONS: [&str; Connection::ALL.len()] = ["通常の回線", "低速 4G", "3G", "オフライン"];
+const BODY: usize = 1;
+const INDENT: &str = "  ";
+/// How many times longer than its text an indented body may be.
+const MAX_GROWTH: usize = 4;
 const FILTER_WIDTH: f32 = 180.0;
 const ROW_HEIGHT: f32 = 40.0;
 const DETAIL_HEIGHT: f32 = 190.0;
@@ -42,6 +48,9 @@ pub(super) trait Entry: Clone + PartialEq + 'static {
 
     const EMPTY: &'static str;
     const DETAIL_HEIGHT: f32 = DETAIL_HEIGHT;
+    /// What the detail can be turned to. The first is `detail`, and the owner of the
+    /// log writes the others.
+    const SIDES: &'static [&'static str] = &[];
 
     fn columns() -> Vec<TableColumn>;
     fn seq(&self) -> u64;
@@ -84,12 +93,16 @@ pub(super) struct Log<E: Entry> {
     empty: WidgetId,
     nothing: WidgetId,
     pub unfilter: WidgetId,
+    sides: Option<WidgetId>,
+    room: WidgetId,
     detail: WidgetId,
     all: Vec<E>,
     shown: Rc<[E]>,
     filter: E::Filter,
     filter_changed: bool,
     selected: Option<u64>,
+    side: usize,
+    written: String,
     detail_shown: String,
 }
 
@@ -118,9 +131,24 @@ impl<E: Entry> Log<E> {
         tree.set_hidden(table, true);
         tree.set_hidden(unfilter, true);
         tree.set_hidden(count, true);
+        let sides = (!E::SIDES.is_empty()).then(|| {
+            let row = tree.insert(Some(page), Container::row());
+            let sides = tree.insert(
+                Some(row),
+                SegmentedControl::new(E::SIDES.iter().copied(), SegmentMode::SelectOne)
+                    .control_size(control_size(ControlSize::Small)),
+            );
+            tree.set_accessible_label(sides, format!("選択した{name}の表示"));
+            tree.set_hidden(row, true);
+            sides
+        });
+        let room = tree.insert(Some(page), room_for_a_detail(font(E::DETAIL_HEIGHT)));
+        tree.set_hidden(room, true);
         let detail = tree.insert(
-            Some(page),
-            TextView::new(font(E::DETAIL_HEIGHT)).read_only(true),
+            Some(room),
+            TextView::new(font(E::DETAIL_HEIGHT))
+                .read_only(true)
+                .fill_height(),
         );
         tree.set_accessible_label(detail, format!("選択した{name}の詳細"));
         tree.set_hidden(detail, true);
@@ -133,12 +161,16 @@ impl<E: Entry> Log<E> {
             empty,
             nothing,
             unfilter,
+            sides,
+            room,
             detail,
             all: Vec::new(),
             shown,
             filter: E::Filter::default(),
             filter_changed: false,
             selected: None,
+            side: 0,
+            written: String::new(),
             detail_shown: String::new(),
         }
     }
@@ -217,10 +249,31 @@ impl<E: Entry> Log<E> {
         self.shown.iter().position(|entry| entry.seq() == seq)
     }
 
+    fn chosen(&self) -> Option<&E> {
+        let row = self.selected.and_then(|seq| self.row_of(seq))?;
+        Some(&self.shown[row])
+    }
+
+    /// Says what the side shows that is not the entry's own detail.
+    fn write(&mut self, tree: &mut UiTree, text: String) {
+        self.written = text;
+        self.show_detail(tree);
+    }
+
     fn show_detail(&mut self, tree: &mut UiTree) {
-        let selected = self.selected.and_then(|seq| self.row_of(seq));
-        let detail = selected.map(|row| self.shown[row].detail());
+        let detail = self.chosen().map(|entry| match self.side {
+            0 => entry.detail(),
+            _ => self.written.clone(),
+        });
         tree.set_hidden(self.detail, detail.is_none());
+        tree.set_hidden(self.room, detail.is_none());
+        if let Some(sides) = self.sides {
+            if detail.is_none() && tree.focused() == Some(sides) {
+                tree.set_focus(Some(self.search));
+            }
+            let row = tree.parent(sides).unwrap_or(sides);
+            tree.set_hidden(row, detail.is_none());
+        }
         let detail = detail.unwrap_or_default();
         if detail != self.detail_shown {
             show_text(tree, self.detail, &detail);
@@ -245,7 +298,31 @@ fn show_text(tree: &mut UiTree, view: WidgetId, text: &str) {
 }
 
 fn page() -> Container {
-    Container::column().gap(space(8.0)).grow(1.0)
+    within_its_parent(space(8.0))
+}
+
+/// A column no higher than its parent has left, so that its last child is not cut off.
+fn within_its_parent(gap: f32) -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        flex_shrink: 1.0,
+        flex_basis: length(0.0),
+        min_size: LayoutSize::length(0.0),
+        gap: LayoutSize::length(gap),
+        ..Style::default()
+    })
+}
+
+/// The height a detail has unless the window is too low for it.
+fn room_for_a_detail(height: f32) -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_shrink: 1.0,
+        flex_basis: length(height),
+        min_size: LayoutSize::length(0.0),
+        ..Style::default()
+    })
 }
 
 fn nothing_to_list() -> Container {
@@ -374,13 +451,137 @@ fn duration(entry: &NetworkEntry) -> String {
 }
 
 fn size(entry: &NetworkEntry) -> String {
+    entry.size.map_or_else(|| "—".into(), size_of)
+}
+
+fn size_of(bytes: u64) -> String {
     const KIB: f64 = 1_024.0;
-    match entry.size.map(|size| (size, size as f64 / KIB)) {
-        None => "—".into(),
-        Some((size, kib)) if kib < 1.0 => format!("{size} B"),
-        Some((_, kib)) if kib < KIB => format!("{kib:.1} KB"),
-        Some((_, kib)) => format!("{:.1} MB", kib / KIB),
+    match bytes as f64 / KIB {
+        kib if kib < 1.0 => format!("{bytes} B"),
+        kib if kib < KIB => format!("{kib:.1} KB"),
+        kib => format!("{:.1} MB", kib / KIB),
     }
+}
+
+fn place_of(connection: Connection) -> usize {
+    let mut all = Connection::ALL.iter();
+    all.position(|known| *known == connection)
+        .unwrap_or_default()
+}
+
+/// What the side of the body says about a request, whatever became of its body.
+fn told_of_the_body(entry: &NetworkEntry, body: Option<&BodyOnShow>, is_lost: bool) -> String {
+    if !entry.has_an_answer() {
+        return "応答を待っています。届くと応答の本文を表示します".into();
+    }
+    match body.filter(|body| body.seq == entry.seq) {
+        Some(BodyOnShow {
+            read: Some(Ok(body)),
+            ..
+        }) => written(body),
+        Some(BodyOnShow {
+            read: Some(Err(error)),
+            ..
+        }) => format!("応答の本文を読めませんでした\n\n{}", error.message),
+        _ if is_lost => "接続が切れているため、応答の本文を読めません".into(),
+        _ => "応答の本文を読み込んでいます".into(),
+    }
+}
+
+fn written(body: &ResponseBody) -> String {
+    let size = size_of(body.bytes);
+    let Some(text) = &body.text else {
+        let mime = body.mime.as_deref().filter(|mime| !mime.is_empty());
+        let mime = mime.unwrap_or("種類不明");
+        return format!("文字ではない応答のため、本文は表示しません（{mime}、{size}）");
+    };
+    if text.is_empty() {
+        return "応答の本文は空です".into();
+    }
+    let mut told = String::new();
+    if !body.is_finished {
+        told.push_str("ページが最後まで読んでいない応答です。届いた分を表示しています\n");
+    }
+    if body.is_cut {
+        told.push_str(&format!("全体（{size}）のうち、先頭だけを表示しています\n"));
+    }
+    if body.is_redacted {
+        told.push_str("機密の可能性がある値は [非表示] に置き換えています\n");
+    }
+    if !told.is_empty() {
+        told.push('\n');
+    }
+    told + &laid_out(text)
+}
+
+/// JSON that was sent on one line, with a line for each value. It may end anywhere,
+/// as a body that was cut does, and anything else stays as it was sent.
+fn laid_out(text: &str) -> Cow<'_, str> {
+    let sent = text.trim();
+    if !sent.starts_with(['{', '[']) || sent.contains('\n') {
+        return text.into();
+    }
+    let mut laid = String::new();
+    let mut depth = 0_usize;
+    let mut chars = sent.chars().peekable();
+    let (mut is_quoted, mut is_escaped) = (false, false);
+    while let Some(char) = chars.next() {
+        if laid.len() > sent.len() * MAX_GROWTH {
+            return text.into();
+        }
+        if is_quoted {
+            laid.push(char);
+            is_quoted = is_escaped || char != '"';
+            is_escaped = !is_escaped && char == '\\';
+            continue;
+        }
+        let begins_a_line = match char {
+            '"' => {
+                is_quoted = true;
+                laid.push(char);
+                false
+            }
+            ':' => {
+                laid.push_str(": ");
+                false
+            }
+            ',' => {
+                laid.push(char);
+                true
+            }
+            '{' | '[' => {
+                laid.push(char);
+                while chars.next_if(|next| next.is_whitespace()).is_some() {}
+                match chars.next_if(|next| matches!(next, '}' | ']')) {
+                    Some(end) => {
+                        laid.push(end);
+                        false
+                    }
+                    None => {
+                        depth += 1;
+                        true
+                    }
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                laid.push('\n');
+                laid.push_str(&INDENT.repeat(depth));
+                laid.push(char);
+                false
+            }
+            char if char.is_whitespace() => false,
+            char => {
+                laid.push(char);
+                false
+            }
+        };
+        if begins_a_line {
+            laid.push('\n');
+            laid.push_str(&INDENT.repeat(depth));
+        }
+    }
+    laid.into()
 }
 
 fn status(entry: &NetworkEntry) -> String {
@@ -407,6 +608,7 @@ impl Entry for NetworkEntry {
     type Filter = NetworkFilter;
 
     const EMPTY: &'static str = "通信はありません";
+    const SIDES: &'static [&'static str] = &["概要", "応答の本文"];
 
     fn columns() -> Vec<TableColumn> {
         vec![
@@ -589,10 +791,36 @@ pub(crate) struct DebugPanel {
     level: WidgetId,
     network: Log<NetworkEntry>,
     failed_only: WidgetId,
+    connection: WidgetId,
     inspector: Inspector,
 }
 
 impl DebugPanel {
+    /// The request whose body is on show, and whether it has ended.
+    pub fn wants_the_body_of(&self) -> Option<(u64, bool)> {
+        let chosen = self.network.chosen()?;
+        let is_on_show = self.network.side == BODY && chosen.has_an_answer();
+        is_on_show.then_some((chosen.seq, chosen.is_finished()))
+    }
+
+    #[cfg(test)]
+    pub fn choose_the_body_of(&mut self, tree: &mut UiTree, row: usize) {
+        self.network.side = BODY;
+        let table = self.network.table;
+        tree.update::<TableView, _>(table, |table, cx| table.select_rows(cx, [row]));
+        self.network.on_selection(tree);
+    }
+
+    fn write_the_body(&mut self, tree: &mut UiTree, state: &UiState) {
+        if self.network.side != BODY {
+            return;
+        }
+        let chosen = self.network.chosen();
+        let is_lost = state.lost.is_some();
+        let told = chosen.map(|entry| told_of_the_body(entry, state.body.as_ref(), is_lost));
+        self.network.write(tree, told.unwrap_or_default());
+    }
+
     fn show_view(&self, tree: &mut UiTree, view: usize) {
         let pages = [self.console.page, self.network.page, self.inspector.page];
         for (index, page) in pages.into_iter().enumerate() {
@@ -605,10 +833,8 @@ impl Panel for DebugPanel {
     fn build(tree: &mut UiTree, parent: WidgetId, _state: &UiState) -> Self {
         let root = tree.insert(
             Some(parent),
-            Container::column()
+            within_its_parent(space(10.0))
                 .padding(space(12.0))
-                .gap(space(10.0))
-                .grow(1.0)
                 .clip(true),
         );
         let switch = tree.insert(Some(root), Container::row());
@@ -635,6 +861,11 @@ impl Panel for DebugPanel {
             Some(network.controls),
             Checkbox::new("失敗のみ").control_size(control_size(ControlSize::Small)),
         );
+        let connection = tree.insert(
+            Some(network.controls),
+            PopUpButton::new(CONNECTIONS).control_size(control_size(ControlSize::Small)),
+        );
+        tree.set_accessible_label(connection, "再現する回線");
 
         let panel = Self {
             troubles,
@@ -643,6 +874,7 @@ impl Panel for DebugPanel {
             level,
             network,
             failed_only,
+            connection,
             inspector: Inspector::build(tree, root),
         };
         panel.show_view(tree, 0);
@@ -659,10 +891,16 @@ impl Panel for DebugPanel {
         });
         self.console.sync(tree, &state.console);
         self.network.sync(tree, &state.network);
+        self.write_the_body(tree, state);
+        let connection = place_of(state.connection());
+        tree.update::<PopUpButton, _>(self.connection, |popup, cx| {
+            popup.set_selected(cx, connection);
+        });
+        tree.set_enabled(self.connection, is_live(state));
         self.inspector.sync(tree, state.element.as_ref());
     }
 
-    fn handle(&mut self, message: &Message, tree: &mut UiTree, _state: &UiState) -> Vec<Action> {
+    fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
         let source = message.source;
         if message.downcast_ref::<ButtonClicked>().is_some() {
             if source == self.console.unfilter {
@@ -680,6 +918,16 @@ impl Panel for DebugPanel {
             } else if source == self.level {
                 self.console
                     .filter_by(|filter| filter.min_level = LEVELS[chosen].1);
+            } else if source == self.connection {
+                let connection = Connection::ALL[chosen];
+                if connection != state.connection() {
+                    let change = Request::SetConnection { connection };
+                    return vec![Action::Request(change)];
+                }
+            } else if Some(source) == self.network.sides {
+                self.network.side = chosen;
+                self.network.show_detail(tree);
+                self.write_the_body(tree, state);
             }
         } else if let Some(&CheckboxChanged(checked)) = message.downcast_ref::<CheckboxChanged>() {
             if source == self.failed_only {
@@ -708,8 +956,9 @@ mod tests {
     use std::sync::Arc;
 
     use noa_gpui_core::style::percent;
-    use noa_gpui_core::{Event, Key, Style};
+    use noa_gpui_core::{Event, Key};
     use noa_gpui_scene::Size;
+    use web_preview::error::{Error, ErrorCode};
     use web_preview::model::{CssRect, Feedback};
 
     use super::super::panel::{Asked, Mode};
@@ -728,6 +977,7 @@ mod tests {
             let mut style = Style::default();
             style.size.width = percent(1.0);
             style.size.height = percent(1.0);
+            style.flex_direction = FlexDirection::Column;
             let window = tree.insert(None, Container::new(style));
             let state = UiState {
                 view: None,
@@ -752,6 +1002,8 @@ mod tests {
                 prompt: None,
                 selected: None,
                 still: None,
+                body: None,
+                connecting: None,
                 wish: None,
                 resized: Asked::Never,
                 added: Asked::Never,
@@ -1004,6 +1256,188 @@ mod tests {
             "要求ヘッダー\nAccept: */*",
         ] {
             assert!(detail.contains(told), "{told} in {detail}");
+        }
+    }
+
+    fn body(seq: u64, text: Option<&str>) -> BodyOnShow {
+        let read = ResponseBody {
+            seq,
+            method: "POST".into(),
+            url: "http://localhost:3000/api".into(),
+            status: Some(500),
+            mime: Some("application/json".into()),
+            text: text.map(str::to_owned),
+            bytes: 2_048,
+            is_finished: true,
+            is_cut: false,
+            is_redacted: false,
+        };
+        BodyOnShow {
+            seq,
+            is_finished: true,
+            read: Some(Ok(read)),
+        }
+    }
+
+    fn turn_to_the_body(bench: &mut Bench) {
+        let sides = bench.panel.network.sides.unwrap();
+        bench.key(sides, Key::ArrowRight);
+        bench.key(sides, Key::Space);
+    }
+
+    #[test]
+    fn the_body_of_the_chosen_request_is_wanted_only_while_it_is_on_show() {
+        let mut bench = Bench::new();
+        bench.state.network[2].duration_ms = None;
+        bench.state.network[2].failure = None;
+        bench.state.network[1].duration_ms = None;
+        bench.sync();
+        bench.show(1);
+        let sides = bench.panel.network.sides.unwrap();
+        let row = bench.tree.parent(sides).unwrap();
+        assert!(bench.tree.is_hidden(row));
+        let table = bench.panel.network.table;
+        bench.key(table, Key::ArrowDown);
+        assert!(!bench.tree.is_hidden(row));
+        assert_eq!(bench.panel.wants_the_body_of(), None);
+
+        turn_to_the_body(&mut bench);
+        assert_eq!(bench.panel.wants_the_body_of(), Some((1, true)));
+        let detail = bench.panel.network.detail;
+        assert_eq!(bench.view_text(detail), "応答の本文を読み込んでいます");
+
+        bench.state.body = Some(body(1, Some("first")));
+        bench.sync();
+        assert_eq!(bench.view_text(detail), "first");
+        bench.key(table, Key::ArrowDown);
+        assert_eq!(bench.panel.wants_the_body_of(), Some((2, false)));
+        assert_eq!(bench.view_text(detail), "応答の本文を読み込んでいます");
+
+        bench.key(table, Key::ArrowDown);
+        assert_eq!(bench.panel.wants_the_body_of(), None);
+        assert!(bench.view_text(detail).starts_with("応答を待っています"));
+
+        bench.key(bench.panel.failed_only, Key::Space);
+        assert_eq!(bench.panel.wants_the_body_of(), None);
+        assert!(bench.tree.is_hidden(row) && bench.tree.is_hidden(detail));
+    }
+
+    #[test]
+    fn the_keyboard_goes_to_the_filter_when_the_request_beside_its_sides_goes() {
+        let mut bench = Bench::new();
+        bench.show(1);
+        bench.key(bench.panel.network.table, Key::ArrowDown);
+        turn_to_the_body(&mut bench);
+        assert_eq!(bench.tree.focused(), bench.panel.network.sides);
+        bench.state.network.remove(0);
+        bench.sync();
+        assert_eq!(bench.tree.focused(), Some(bench.panel.network.search));
+    }
+
+    #[test]
+    fn a_detail_ends_inside_a_window_that_is_too_low_for_all_of_it() {
+        let mut bench = Bench::new();
+        bench.show(1);
+        bench.key(bench.panel.network.table, Key::ArrowDown);
+        turn_to_the_body(&mut bench);
+        let detail = bench.panel.network.detail;
+        for (height, expected) in [(700.0, Some(font(DETAIL_HEIGHT))), (330.0, None)] {
+            let size = Size::new(560.0, height);
+            bench.tree.prepare(size, &mut bench.text);
+            let place = bench.tree.window_rect(detail).unwrap();
+            assert!(place.y + place.height <= height, "{place:?} in {height}");
+            assert!(place.height > 40.0, "{place:?} in {height}");
+            assert!(
+                expected.is_none_or(|expected| place.height == expected),
+                "{place:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_tells_what_is_missing_or_hidden_in_it() {
+        let entry = network(1, "/api", Some(500), None);
+        let told = |body: &BodyOnShow| told_of_the_body(&entry, Some(body), false);
+        assert_eq!(told(&body(1, Some(""))), "応答の本文は空です");
+        let picture = told(&body(1, None));
+        assert!(picture.contains("application/json、2.0 KB"), "{picture}");
+
+        let mut part = body(1, Some(r#"{"token":"[非表示]","list":[1"#));
+        if let Some(Ok(read)) = &mut part.read {
+            (read.is_cut, read.is_redacted, read.is_finished) = (true, true, false);
+        }
+        let told_of_a_part = told(&part);
+        for line in [
+            "ページが最後まで読んでいない応答です。届いた分を表示しています",
+            "全体（2.0 KB）のうち、先頭だけを表示しています",
+            "機密の可能性がある値は [非表示] に置き換えています",
+            "  \"token\": \"[非表示]\",",
+        ] {
+            assert!(
+                told_of_a_part.lines().any(|told| told == line),
+                "{told_of_a_part}"
+            );
+        }
+
+        let error = Error::new(ErrorCode::NotFound, "本文は残っていません");
+        let refused = BodyOnShow {
+            seq: 1,
+            is_finished: true,
+            read: Some(Err(error)),
+        };
+        assert_eq!(
+            told(&refused),
+            "応答の本文を読めませんでした\n\n本文は残っていません"
+        );
+        let lost = told_of_the_body(&entry, None, true);
+        assert!(lost.contains("接続が切れている"), "{lost}");
+    }
+
+    #[test]
+    fn json_on_one_line_is_laid_out_and_nothing_else_is_changed() {
+        assert_eq!(
+            laid_out(r#"{"a":[1,"x, {\"y\"}: z"], "b":{},"c":[ ]}"#),
+            "{\n  \"a\": [\n    1,\n    \"x, {\\\"y\\\"}: z\"\n  ],\n  \"b\": {},\n  \"c\": []\n}"
+        );
+        assert_eq!(
+            laid_out(r#"{"a":{"b":"cu"#),
+            "{\n  \"a\": {\n    \"b\": \"cu"
+        );
+        let deep = "[".repeat(60_000);
+        for text in ["<p>{\"a\":1}</p>", "{\n\"a\":1}", "plain, text", "", &deep] {
+            assert_eq!(laid_out(text), text);
+        }
+        assert_eq!(laid_out("}]"), "}]");
+    }
+
+    #[test]
+    fn the_connection_follows_the_tab_and_is_changed_only_while_the_page_is_there() {
+        let mut bench = Bench::new();
+        bench.show(1);
+        let popup = bench.panel.connection;
+        assert!(!bench.tree.is_enabled(popup));
+        let view = |connection| web_preview::model::SessionView {
+            connection,
+            ..super::super::tests::plain_view()
+        };
+        bench.state.view = Some(view(Connection::Online));
+        bench.sync();
+        assert!(bench.tree.is_enabled(popup));
+        let asked = Action::Request(Request::SetConnection {
+            connection: Connection::Slow4g,
+        });
+        assert_eq!(bench.key(popup, Key::ArrowDown), [asked]);
+        let selected = |bench: &Bench| {
+            let popup = bench.tree.get::<PopUpButton>(popup).unwrap();
+            popup.selected()
+        };
+        // Nothing answered here, so the choice did not hold.
+        assert_eq!(selected(&bench), 0);
+        bench.state.view = Some(view(Connection::Offline));
+        bench.sync();
+        assert_eq!(selected(&bench), 3);
+        for connection in Connection::ALL {
+            assert_eq!(Connection::ALL[place_of(connection)], connection);
         }
     }
 

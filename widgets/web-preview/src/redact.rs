@@ -499,6 +499,207 @@ pub fn html(raw: &str) -> String {
     shown
 }
 
+const HIDDEN_VALUE: &str = "\"[非表示]\"";
+const SCRIPTS: &[&str] = &["javascript", "ecmascript", "css", "html", "xml", "svg"];
+const LEAST_BEARER: usize = 20;
+
+/// Whether a body of this type is written in a language where a bare word after
+/// `token =` is a name and no value.
+pub fn is_code(mime: &str) -> bool {
+    let mime = mime.to_ascii_lowercase();
+    SCRIPTS.iter().any(|kind| mime.contains(kind))
+}
+
+/// The body of a response without the values that its names call secret, and
+/// without what looks like a bearer or a JSON Web Token under any name. It works
+/// on the text as it stands, so that a body that is cut or no valid JSON is
+/// covered too, and all else keeps its order and its spelling.
+pub fn body(raw: &str, mime: &str) -> String {
+    let markup = is_code(mime) && !mime.to_ascii_lowercase().contains("script");
+    let text = if markup { html(raw) } else { raw.to_owned() };
+    let is_code = is_code(mime);
+    let is_json =
+        mime.to_ascii_lowercase().contains("json") || text.trim_start().starts_with(['{', '[']);
+    let mut found = tokens(&text);
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !in_a_name(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let end = skip(bytes, at, in_a_name);
+        if is_sensitive(&text[at..end]) {
+            found.extend(value_after(bytes, at, end, is_code, is_json));
+        }
+        at = end;
+    }
+    found.retain(|(place, _)| !place.is_empty());
+    found.sort_by_key(|(place, _)| place.start);
+    let mut shown = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (place, instead) in found {
+        if place.start >= copied {
+            shown.push_str(&text[copied..place.start]);
+            shown.push_str(instead);
+        }
+        copied = copied.max(place.end);
+    }
+    shown.push_str(&text[copied..]);
+    shown
+}
+
+type Hiding = (Range<usize>, &'static str);
+
+fn in_a_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'$')
+}
+
+fn skip(bytes: &[u8], from: usize, goes_on: impl Fn(u8) -> bool) -> usize {
+    let rest = &bytes[from.min(bytes.len())..];
+    let length = rest.iter().position(|&byte| !goes_on(byte));
+    from + length.unwrap_or(rest.len())
+}
+
+fn skip_space(bytes: &[u8], from: usize) -> usize {
+    skip(bytes, from, |byte| byte.is_ascii_whitespace())
+}
+
+/// A quote, how many backslashes stand before it, and where it ends: a JSON text
+/// within a JSON string writes its own quotes as `\"`.
+fn quote(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
+    let mark = skip(bytes, at, |byte| byte == b'\\');
+    let &byte = bytes.get(mark)?;
+    matches!(byte, b'"' | b'\'' | b'`').then_some((byte, mark - at, mark + 1))
+}
+
+/// Where the text after an opening quote ends, before the backslashes of the closing one.
+fn end_of_quoted(bytes: &[u8], from: usize, mark: u8, slashes: usize) -> usize {
+    let mut before = 0;
+    for (at, &byte) in bytes.iter().enumerate().skip(from) {
+        if byte == b'\\' {
+            before += 1;
+            continue;
+        }
+        let closes = match slashes {
+            0 => before % 2 == 0,
+            _ => before <= slashes,
+        };
+        if byte == mark && closes {
+            return at - before.min(slashes);
+        }
+        before = 0;
+    }
+    bytes.len()
+}
+
+fn end_of_brackets(bytes: &[u8], from: usize, slashes: usize) -> usize {
+    let (mut depth, mut at) = (0_usize, from);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            b'"' => at = end_of_quoted(bytes, at + 1, b'"', slashes) + slashes,
+            _ => {}
+        }
+        at += 1;
+    }
+    bytes.len()
+}
+
+fn value_after(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    is_code: bool,
+    is_json: bool,
+) -> Option<Hiding> {
+    // A key such as "Session ID" goes on after its first word.
+    let name_end = skip(bytes, end, |byte| in_a_name(byte) || byte == b' ');
+    if let Some((_, slashes, after)) = quote(bytes, name_end) {
+        let next = skip_space(bytes, after);
+        return match bytes.get(next)? {
+            b':' => value_of_a_key(bytes, skip_space(bytes, next + 1), slashes),
+            _ if after > next || !is_code => None,
+            _ => value_of_an_attribute(bytes, next),
+        };
+    }
+    let sign = skip_space(bytes, end);
+    let &separator = bytes.get(sign)?;
+    if !matches!(separator, b'=' | b':') || matches!(bytes.get(sign + 1), Some(b'=' | b'>' | b':'))
+    {
+        return None;
+    }
+    let value = skip_space(bytes, sign + 1);
+    if let Some((mark, slashes, from)) = quote(bytes, value) {
+        // In JSON a quote after `token:` ends the text that says so.
+        let is_the_end_of_a_text = is_json && (separator, mark, value) == (b':', b'"', sign + 1);
+        return (!is_the_end_of_a_text)
+            .then(|| (from..end_of_quoted(bytes, from, mark, slashes), HIDDEN));
+    }
+    if is_code {
+        return None;
+    }
+    let ends_a_word = |byte: u8| {
+        byte.is_ascii_whitespace()
+            || matches!(byte, b'&' | b';' | b',' | b'<' | b'"' | b'\'' | b'\\')
+    };
+    if separator == b'=' {
+        return Some((value..skip(bytes, value, |byte| !ends_a_word(byte)), HIDDEN));
+    }
+    let line = bytes[..start].iter().rposition(|&byte| byte == b'\n');
+    let before = &bytes[line.map_or(0, |at| at + 1)..start];
+    let begins_the_line = before.iter().all(|&b| b.is_ascii_whitespace() || b == b'-');
+    (begins_the_line && !is_json).then(|| (value..skip(bytes, value, |byte| byte != b'\n'), HIDDEN))
+}
+
+fn value_of_a_key(bytes: &[u8], at: usize, slashes: usize) -> Option<Hiding> {
+    if let Some((mark, slashes, from)) = quote(bytes, at) {
+        return Some((from..end_of_quoted(bytes, from, mark, slashes), HIDDEN));
+    }
+    match bytes.get(at)? {
+        b'{' | b'[' => Some((at..end_of_brackets(bytes, at, slashes), HIDDEN_VALUE)),
+        b'0'..=b'9' | b'-' => Some((at..skip(bytes, at, in_a_name), HIDDEN_VALUE)),
+        // null, true and false tell no secret.
+        _ => None,
+    }
+}
+
+/// As in `<meta name="csrf-token" content="…">`.
+fn value_of_an_attribute(bytes: &[u8], at: usize) -> Option<Hiding> {
+    let name = ["content", "value"]
+        .into_iter()
+        .find(|name| bytes[at..].starts_with(name.as_bytes()))?;
+    let sign = skip_space(bytes, at + name.len());
+    let value = skip_space(bytes, sign + 1);
+    let (mark, slashes, from) = quote(bytes, value).filter(|_| bytes.get(sign) == Some(&b'='))?;
+    Some((from..end_of_quoted(bytes, from, mark, slashes), HIDDEN))
+}
+
+fn tokens(text: &str) -> Vec<Hiding> {
+    const JWT: &str = "eyJ";
+    const BEARER: &str = "bearer ";
+    let bytes = text.as_bytes();
+    let in_a_token = |byte: u8| in_a_name(byte) || matches!(byte, b'~' | b'+' | b'/' | b'=');
+    let web_tokens = text.match_indices(JWT).filter_map(|(at, _)| {
+        let end = skip(bytes, at, in_a_name);
+        let is_one = text[at..end].bytes().filter(|&byte| byte == b'.').count() >= 2;
+        is_one.then_some((at..end, HIDDEN))
+    });
+    let lower = text.to_ascii_lowercase();
+    let bearers = lower.match_indices(BEARER).filter_map(|(at, _)| {
+        let start = at + BEARER.len();
+        let end = skip(bytes, start, in_a_token);
+        (end - start >= LEAST_BEARER).then_some((start..end, HIDDEN))
+    });
+    web_tokens.chain(bearers).collect()
+}
+
 pub fn clip(text: &str, max_chars: usize) -> (String, bool) {
     match text.char_indices().nth(max_chars) {
         Some((end, _)) => (text[..end].to_owned(), true),
@@ -929,5 +1130,108 @@ mod tests {
         assert_eq!(clip("日本語", 2), ("日本".into(), true));
         assert_eq!(clip("日本語", 3), ("日本語".into(), false));
         assert_eq!(clip("", 0), (String::new(), false));
+    }
+
+    #[test]
+    fn a_body_hides_the_values_that_its_names_call_secret_and_keeps_the_rest_as_written() {
+        const JSON: &str = "application/json";
+        let long = "abcdefghij0123456789";
+        let jwt = "eyJhbGciOiJ.eyJzdWIi.c2ln";
+        for (mime, raw, shown) in [
+            (
+                JSON,
+                r#"{"z":1.50,"token":"a\"b","a":"日本"}"#,
+                r#"{"z":1.50,"token":"[非表示]","a":"日本"}"#,
+            ),
+            (
+                JSON,
+                r#"{"Session ID" : 42, "ok": true}"#,
+                r#"{"Session ID" : "[非表示]", "ok": true}"#,
+            ),
+            (
+                JSON,
+                r#"{"session":{"id":"}","x":[1]},"n":2}"#,
+                r#"{"session":"[非表示]","n":2}"#,
+            ),
+            (
+                JSON,
+                r#"{"password":null,"has_token":false,"secret":""}"#,
+                r#"{"password":null,"has_token":false,"secret":""}"#,
+            ),
+            (
+                JSON,
+                r#"{"message":"Invalid token: expired","code":"session"}"#,
+                r#"{"message":"Invalid token: expired","code":"session"}"#,
+            ),
+            (
+                JSON,
+                r#"{"message":"Missing token:","a":1}"#,
+                r#"{"message":"Missing token:","a":1}"#,
+            ),
+            (
+                JSON,
+                r#"{"inner":"{\"api_key\":\"k\",\"b\":1}"}"#,
+                r#"{"inner":"{\"api_key\":\"[非表示]\",\"b\":1}"}"#,
+            ),
+            (JSON, r#"{"token":"cut he"#, r#"{"token":"[非表示]"#),
+            ("", r#"[{"csrf":"x"}]"#, r#"[{"csrf":"[非表示]"}]"#),
+            (
+                "application/x-www-form-urlencoded",
+                "a=1&access_token=x&b=2",
+                "a=1&access_token=[非表示]&b=2",
+            ),
+            (
+                "text/plain",
+                "Cookie: a=1; b=2\nHost: x",
+                "Cookie: [非表示]\nHost: x",
+            ),
+            (
+                "text/html",
+                r#"<meta name="csrf-token" content="x"><input type=hidden name=a value=y>"#,
+                r#"<meta name="csrf-token" content="[非表示]"><input type=hidden name=a value=[非表示]>"#,
+            ),
+            (
+                "text/html",
+                "<p>Your session = over</p>",
+                "<p>Your session = over</p>",
+            ),
+            (
+                "text/javascript",
+                "const token = read(); let secret = 'x';",
+                "const token = read(); let secret = '[非表示]';",
+            ),
+        ] {
+            assert_eq!(body(raw, mime), shown, "{mime}: {raw}");
+        }
+        let shown = body(
+            &format!(r#"{{"access":"{jwt}","h":"Bearer {long}","p":"bearer of news"}}"#),
+            JSON,
+        );
+        assert_eq!(
+            shown,
+            r#"{"access":"[非表示]","h":"Bearer [非表示]","p":"bearer of news"}"#
+        );
+    }
+
+    #[test]
+    fn a_body_of_any_shape_is_read_to_its_end() {
+        let parts = [
+            "\"", "'", "\\", "{", "}", "[", "]", ":", "=", "token", " ", "日", "eyJ", ".",
+            "bearer ", "content",
+        ];
+        for first in parts {
+            for second in parts {
+                for third in parts {
+                    for fourth in parts {
+                        for mime in ["application/json", "text/html", "text/plain"] {
+                            body(
+                                &[first, second, third, fourth, "token", second].concat(),
+                                mime,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

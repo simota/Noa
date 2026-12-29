@@ -4,8 +4,8 @@ use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
 use web_preview::model::{
-    Annotation, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame, NetworkEntry,
-    PromptDraft, SessionView, Target,
+    Annotation, Connection, ConsoleEntry, ElementInfo, Feedback, FrameMeta, FrozenFrame,
+    NetworkEntry, PromptDraft, ResponseBody, SessionView, Target,
 };
 use web_preview::proposal::Trial;
 use web_preview::steps::Steps;
@@ -24,6 +24,16 @@ pub(crate) enum Side {
     After,
 }
 
+/// The body of the response on show, and nothing of it once another is chosen.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BodyOnShow {
+    pub seq: u64,
+    /// Whether the request had ended when it was asked for. If not, it is asked for again.
+    pub is_finished: bool,
+    /// None until its answer is here.
+    pub read: Option<Result<ResponseBody>>,
+}
+
 pub(crate) struct UiState {
     pub view: Option<SessionView>,
     pub lost: Option<String>,
@@ -34,6 +44,9 @@ pub(crate) struct UiState {
     pub can_show_pages: bool,
     pub console: Vec<ConsoleEntry>,
     pub network: Vec<NetworkEntry>,
+    pub body: Option<BodyOnShow>,
+    /// The connection that was chosen, until the host has answered.
+    pub connecting: Option<Connection>,
     pub element: Option<ElementInfo>,
     pub steps: Steps,
     pub feedback: Feedback,
@@ -71,6 +84,11 @@ impl UiState {
             Some(wish) => wish.as_ref(),
             None => on_the_page(),
         }
+    }
+
+    pub fn connection(&self) -> Connection {
+        let of_the_tab = || self.view.as_ref().map(|view| view.connection);
+        self.connecting.or_else(of_the_tab).unwrap_or_default()
     }
 
     pub fn takes_reviews(&self) -> bool {

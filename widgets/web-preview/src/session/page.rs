@@ -7,7 +7,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::devtools::{ABORTED, path_in, short, shown_exception, shown_title, shown_url, text_of};
+use super::devtools::{
+    ABORTED, BODY_IS_GONE, BODY_IS_ON_ITS_WAY, BodyPlace, path_in, short, shown_body,
+    shown_exception, shown_title, shown_url, text_of,
+};
 use super::host::State;
 use super::inspect::{
     self, Aim, Command, DROP_OBJECTS, HAS_TAKEN_FILES, Held, Inquiry, Landing, Looked, OpenInput,
@@ -23,8 +26,8 @@ use crate::limits::{
     MAX_BLOB, MAX_EVALUATION_BYTES, MAX_FRAME_SIDE, MAX_IMAGE_SIDE, MAX_NAME_CHARS,
 };
 use crate::model::{
-    FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, Outline, Sight, Sought, Target,
-    Viewport,
+    Connection, FileChooser, FrozenFrame, Hit, ImageFormat, Level, Load, Mark, NetworkEntry,
+    Outline, ResponseBody, Sight, Sought, Target, Viewport,
 };
 use crate::proposal::{Choice, Comparison};
 use crate::review::{After, Speaker, Step as ReviewStep};
@@ -267,8 +270,17 @@ pub(super) enum Then {
     Look,
     Search,
     Resized(Viewport),
+    Connected(Connection),
+    BodyRead(Box<BodyRead>),
     CastStarted(u64),
     CastStopped,
+}
+
+pub(super) struct BodyRead {
+    entry: NetworkEntry,
+    place: BodyPlace,
+    /// Whether this is what has arrived of a body that its page has not read to the end.
+    is_so_far: bool,
 }
 
 struct Step {
@@ -752,6 +764,8 @@ pub(super) struct Page {
     hands: Hands,
     unanswered_resizes: BTreeMap<u64, Viewport>,
     newest_taken_resize: (u64, Viewport),
+    /// What was asked for last: a frame that comes gets it too.
+    connection: Connection,
 }
 
 /// A screenshot that was asked of the browser between two documents. Its job
@@ -832,7 +846,30 @@ struct Prepared {
     target: String,
 }
 
-fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
+/// What Chrome answers once the page of a request is left.
+const KNOW_NO_BODY: [&str; 2] = [
+    "No resource with given identifier",
+    "Request with the provided ID does not exist",
+];
+const IMITATES: &str = "Network.emulateNetworkConditions";
+
+/// The figures of the presets in Chrome's DevTools: in ms, and in bytes a second.
+/// https://chromium.googlesource.com/devtools/devtools-frontend/+/main/front_end/core/sdk/NetworkManager.ts
+fn conditions_of(connection: Connection) -> Value {
+    let (latency, download, upload) = match connection {
+        Connection::Online | Connection::Offline => (0.0, -1.0, -1.0),
+        Connection::Slow4g => (562.5, 180_000.0, 84_375.0),
+        Connection::Slow3g => (2_000.0, 50_000.0, 50_000.0),
+    };
+    json!({
+        "offline": connection == Connection::Offline,
+        "latency": latency,
+        "downloadThroughput": download,
+        "uploadThroughput": upload,
+    })
+}
+
+fn prepare(cdp: &mut dyn Cdp, viewport: Viewport, connection: Connection) -> Result<Prepared> {
     let until = Instant::now() + TIME_TO_PREPARE;
     let mut call = |session: Option<&str>, method: &str, params: Value| {
         let left = until.saturating_duration_since(Instant::now());
@@ -880,6 +917,9 @@ fn prepare(cdp: &mut dyn Cdp, viewport: Viewport) -> Result<Prepared> {
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled": true}),
     ));
+    if connection != Connection::Online {
+        calls.push((IMITATES, conditions_of(connection)));
+    }
     let left = until.saturating_duration_since(Instant::now());
     cdp.call_all(Some(&session), calls, left)?;
     Ok(Prepared { session, target })
@@ -889,9 +929,10 @@ impl Page {
     pub(super) fn attach(
         mut cdp: Box<dyn Cdp>,
         viewport: Viewport,
+        connection: Connection,
         limits: Limits,
     ) -> std::result::Result<Page, Unprepared> {
-        match prepare(cdp.as_mut(), viewport) {
+        match prepare(cdp.as_mut(), viewport, connection) {
             Ok(Prepared { session, target }) => Ok(Page {
                 cdp,
                 limits,
@@ -944,6 +985,7 @@ impl Page {
                 hands: Hands::default(),
                 unanswered_resizes: BTreeMap::new(),
                 newest_taken_resize: (0, viewport),
+                connection,
             }),
             Err(error) => Err(Unprepared { cdp, error }),
         }
@@ -1194,6 +1236,20 @@ impl Page {
             Request::Outline { within, limit } => {
                 let outline = inspect::outline_of(within, limit, self.main_frame.clone());
                 self.ask_the_page(place, Asking::Outline(outline), answer)
+            }
+            Request::ResponseBody { seq } => {
+                let (entry, kept) = match state.recorder.body_of(seq) {
+                    Ok(found) => found,
+                    Err(error) => return reply(answer, Err(error)),
+                };
+                let job = self.begin(place, Some(answer), false, WhenLate::Timeout);
+                let read = BodyRead {
+                    entry,
+                    place: kept,
+                    is_so_far: false,
+                };
+                self.read_a_body(job, read);
+                job
             }
             Request::Screenshot { full_page } => self.screenshot(place, full_page, answer),
             Request::PageWidth => {
@@ -1879,6 +1935,81 @@ impl Page {
             Then::Resized(viewport),
         );
         self.settle(job);
+    }
+
+    pub(super) fn set_connection(
+        &mut self,
+        state: &mut State,
+        connection: Connection,
+        answer: Option<Answers>,
+    ) {
+        let place = match self.reserve() {
+            Ok([place]) => place,
+            Err(error) => return refuse(state, answer, error),
+        };
+        let job = self.begin(place, answer, true, WhenLate::Unknown);
+        self.connection = connection;
+        let conditions = conditions_of(connection);
+        self.connect_the_frames(&conditions);
+        self.send(IMITATES, conditions, Some(job), Then::Connected(connection));
+        self.settle(job);
+    }
+
+    fn read_a_body(&mut self, job: u64, read: BodyRead) {
+        let method = match read.is_so_far {
+            false => "Network.getResponseBody",
+            true => "Network.streamResourceContent",
+        };
+        let BodyPlace { session, request } = read.place.clone();
+        let step = Step {
+            job: Some(job),
+            then: Then::BodyRead(Box::new(read)),
+        };
+        let params = json!({"requestId": request});
+        self.send_to(session.as_deref(), method, params, step);
+    }
+
+    /// The browser imitates a connection for one process, so that a frame of another site needs its own.
+    fn connect_the_frames(&mut self, conditions: &Value) {
+        let frames: Vec<String> = self.children.keys().cloned().collect();
+        for frame in frames {
+            self.tell(Some(&frame), IMITATES, conditions.clone());
+        }
+    }
+
+    pub(super) fn keep_connection(&mut self, state: &mut State) {
+        if state.connection != self.connection {
+            let wanted = std::mem::replace(&mut state.connection, self.connection);
+            self.set_connection(state, wanted, None);
+        }
+    }
+
+    fn on_connected(
+        &mut self,
+        state: &mut State,
+        job: u64,
+        connection: Connection,
+        answer: Result<Value>,
+    ) {
+        match answer {
+            Ok(_) => {
+                state.connection = connection;
+                let view = Box::new(state.view());
+                self.finish(job, Ok(plain(Reply::Session(view))));
+            }
+            Err(error) => {
+                if self.connection == connection {
+                    self.connection = state.connection;
+                    self.connect_the_frames(&conditions_of(state.connection));
+                }
+                let failed = "回線を切り替えられませんでした";
+                let error = keeping_cause(error, ErrorCode::Unavailable, failed);
+                match self.is_wanted(job) {
+                    true => self.finish(job, Err(error)),
+                    false => state.recorder.note(Level::Error, &error.message),
+                }
+            }
+        }
     }
 
     pub(super) fn keep_viewport(&mut self, state: &mut State) {
@@ -3292,6 +3423,9 @@ impl Page {
             }
             (Then::Navigated(request), job) => self.on_navigated(state, job, request, answer),
             (Then::Resized(viewport), Some(job)) => self.on_resized(state, job, viewport, answer),
+            (Then::Connected(connection), Some(job)) => {
+                self.on_connected(state, job, connection, answer);
+            }
             (then @ (Then::CaptureAll | Then::Captured { .. }), Some(job))
                 if answer.as_ref().is_err_and(is_between_two_documents) && self.is_wanted(job) =>
             {
@@ -3303,6 +3437,18 @@ impl Page {
                     full_page: !matches!(then, Then::Captured { full_page: false }),
                     again: Instant::now() + CAPTURE_AGAIN_AFTER,
                 });
+            }
+            (Then::BodyRead(read), Some(job))
+                if answer.is_err()
+                    && !read.is_so_far
+                    && !read.entry.is_finished()
+                    && self.is_wanted(job) =>
+            {
+                let read = BodyRead {
+                    is_so_far: true,
+                    ..*read
+                };
+                self.read_a_body(job, read);
             }
             (then, Some(job)) => match answer {
                 Ok(answer) if self.is_wanted(job) => self.go_on(state, job, then, &answer),
@@ -3385,6 +3531,7 @@ impl Page {
                 });
                 self.capture(params, Some(job), Then::Captured { full_page: true });
             }
+            Then::BodyRead(read) => self.finish(job, body_in(answer, *read)),
             Then::Captured { .. } => {
                 let shot = picture_in(answer).and_then(|picture| shot_of(state, picture));
                 self.finish(job, shot);
@@ -3423,6 +3570,7 @@ impl Page {
             | Then::Ask
             | Then::Try
             | Then::Resized(_)
+            | Then::Connected(_)
             | Then::CastStarted(_)
             | Then::BoxSeen { .. }
             | Then::CastStopped => {}
@@ -4220,6 +4368,10 @@ impl Page {
                 for (method, params) in events() {
                     self.tell(Some(session), method, params);
                 }
+                if self.connection != Connection::Online {
+                    let conditions = conditions_of(self.connection);
+                    self.tell(Some(session), IMITATES, conditions);
+                }
             }
             "page" => {
                 let guards = guards();
@@ -4497,6 +4649,57 @@ fn evaluated(answer: &Value) -> Result<Answer> {
     Ok(plain(Reply::Value(value)))
 }
 
+fn is_text(text: &str) -> bool {
+    let is_binary =
+        |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}' | '\u{1b}');
+    !text.contains(is_binary)
+}
+
+/// The browser sends what it does not take for text in Base64, also JSON without a content type.
+fn body_in(answer: &Value, read: BodyRead) -> Result<Answer> {
+    let BodyRead {
+        entry, is_so_far, ..
+    } = read;
+    let sent = text_of(answer, if is_so_far { "bufferedData" } else { "body" });
+    if is_so_far && sent.is_empty() {
+        return Err(Error::new(ErrorCode::Conflict, BODY_IS_ON_ITS_WAY));
+    }
+    let (text, bytes) = if is_so_far || answer["base64Encoded"] == true {
+        let failed = "ブラウザから応答の本文を受け取れませんでした";
+        let mut body = STANDARD.decode(sent).map_err(|_| unavailable(failed))?;
+        let bytes = body.len();
+        if is_so_far
+            && let Err(error) = std::str::from_utf8(&body)
+            && error.error_len().is_none()
+        {
+            body.truncate(error.valid_up_to());
+        }
+        (String::from_utf8(body).ok(), bytes)
+    } else {
+        (Some(sent.to_owned()), sent.len())
+    };
+    let mime = entry.mime.as_deref().unwrap_or_default();
+    let shown = text
+        .filter(|text| is_text(text))
+        .map(|text| shown_body(&text, mime));
+    let (text, is_cut, is_redacted) = match shown {
+        Some((text, is_cut, is_redacted)) => (Some(text), is_cut, is_redacted),
+        None => (None, false, false),
+    };
+    Ok(plain(Reply::ResponseBody(Box::new(ResponseBody {
+        seq: entry.seq,
+        method: entry.method,
+        url: entry.url,
+        status: entry.status,
+        mime: entry.mime,
+        text,
+        bytes: bytes as u64,
+        is_finished: !is_so_far,
+        is_cut,
+        is_redacted,
+    }))))
+}
+
 fn not_held(error: Error) -> Error {
     let failed = "ページを固定できませんでした";
     keeping_cause(error, ErrorCode::Unavailable, failed)
@@ -4621,6 +4824,13 @@ fn refusal(then: &Then, error: Error) -> Error {
             "要素が表示されていないため、操作できません",
         ),
         Then::Insert { .. } => (ErrorCode::NotFound, "要素にフォーカスできません"),
+        Then::BodyRead(read)
+            if !read.entry.is_finished()
+                && !KNOW_NO_BODY.iter().any(|told| error.message.contains(told)) =>
+        {
+            (ErrorCode::Conflict, BODY_IS_ON_ITS_WAY)
+        }
+        Then::BodyRead(_) => (ErrorCode::NotFound, BODY_IS_GONE),
         Then::Submit => (
             ErrorCode::Unavailable,
             "文字を入力できませんでした。Enter は送っていません",
@@ -6695,7 +6905,8 @@ mod tests {
                 show_a_page(&browser);
                 let cdp = Box::new(browser.cdp.clone());
                 let limits = Limits::default();
-                let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, limits) else {
+                let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Connection::Online, limits)
+                else {
                     panic!("the page is not attached")
                 };
                 let mut state = state_of("/repo");
@@ -6740,7 +6951,12 @@ mod tests {
         let browser = FakeBrowser::default();
         show_a_page(&browser);
         let cdp = Box::new(browser.cdp.clone());
-        let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Limits::default()) else {
+        let Ok(mut page) = Page::attach(
+            cdp,
+            Viewport::DESKTOP,
+            Connection::Online,
+            Limits::default(),
+        ) else {
             panic!("the page is not attached")
         };
         let mut state = state_of("/repo");
@@ -6778,7 +6994,8 @@ mod tests {
             show_a_page(&browser);
             let cdp = Box::new(browser.cdp.clone());
             let limits = Limits::default();
-            let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, limits) else {
+            let Ok(mut page) = Page::attach(cdp, Viewport::DESKTOP, Connection::Online, limits)
+            else {
                 panic!("the page is not attached")
             };
             for method in [START, STOP, RESIZE, "Page.captureScreenshot"] {
@@ -8534,6 +8751,277 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
     }
 
     const GUARDS: [&str; 2] = ["Fetch.enable", "Target.setAutoAttach"];
+    const READS: &str = "Network.getResponseBody";
+
+    fn ask_for_a_body(stage: &Stage, seq: u64) -> Result<ResponseBody> {
+        match stage.ask(Request::ResponseBody { seq })? {
+            Reply::ResponseBody(body) => Ok(*body),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The number of the newest request. Each change of a request takes one, too.
+    fn sends(stage: &Stage, session: Option<&str>, id: &str) -> u64 {
+        let request = json!({"requestId": id, "type": "Fetch", "timestamp": 1.0, "wallTime": 1.0,
+            "request": {"url": format!("{HOME}api"), "method": "GET", "headers": {}}});
+        stage.emit(session, "Network.requestWillBeSent", request);
+        stage.settle();
+        newest(stage)
+    }
+
+    fn newest(stage: &Stage) -> u64 {
+        let filter = Default::default();
+        match stage.ask(Request::Network { filter }) {
+            Ok(Reply::Network(entries)) => entries.last().unwrap().seq,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn answers(stage: &Stage, session: Option<&str>, id: &str, mime: &str) {
+        let response = json!({"requestId": id, "timestamp": 1.1,
+            "response": {"status": 500, "mimeType": mime, "headers": {}}});
+        stage.emit(session, "Network.responseReceived", response);
+        let finished = json!({"requestId": id, "timestamp": 1.2, "encodedDataLength": 10});
+        stage.emit(session, "Network.loadingFinished", finished);
+        stage.settle();
+    }
+
+    #[test]
+    fn a_body_is_read_where_its_request_was_made_and_only_when_it_is_asked_for() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        let requests = [(PAGE, "1"), (Some("inner"), "2")].map(|(session, id)| {
+            let seq = sends(&stage, session, id);
+            answers(&stage, session, id, "application/json");
+            (seq, session, id)
+        });
+        assert!(stage.browser.cdp.calls_of(READS).is_empty());
+        let sent =
+            json!({"body": r#"{"error":"none left","token":"t0p"}"#, "base64Encoded": false});
+        stage.browser.cdp.answer(READS, Ok(sent));
+        for (seq, session, id) in requests {
+            let body = ask_for_a_body(&stage, seq).unwrap();
+            let shown = r#"{"error":"none left","token":"[非表示]"}"#;
+            assert_eq!(body.text.as_deref(), Some(shown));
+            assert_eq!((body.status, body.is_redacted), (Some(500), true));
+            let read = stage.browser.cdp.calls_of(READS).pop().unwrap();
+            assert_eq!(read.session.as_deref(), session);
+            assert_eq!(read.params["requestId"], id);
+        }
+    }
+
+    #[test]
+    fn a_body_is_text_only_if_it_reads_as_text() {
+        let stage = Stage::opened();
+        let long = "あ".repeat(crate::limits::MAX_BODY_CHARS + 1);
+        let cases = [
+            (
+                "image/png",
+                STANDARD.encode([0x89, b'P', 0, 0xff]),
+                true,
+                None,
+                false,
+            ),
+            (
+                "",
+                STANDARD.encode("{\"a\":1}"),
+                true,
+                Some("{\"a\":1}".into()),
+                false,
+            ),
+            (
+                "text/plain",
+                String::new(),
+                false,
+                Some(String::new()),
+                false,
+            ),
+            (
+                "text/plain",
+                long.clone(),
+                false,
+                Some(long[3..].to_owned()),
+                true,
+            ),
+        ];
+        for (n, (mime, body, encoded, text, is_cut)) in cases.into_iter().enumerate() {
+            let id = n.to_string();
+            let seq = sends(&stage, PAGE, &id);
+            answers(&stage, PAGE, &id, mime);
+            let sent = json!({"body": body, "base64Encoded": encoded});
+            stage.browser.cdp.answer(READS, Ok(sent));
+            let read = ask_for_a_body(&stage, seq).unwrap();
+            assert_eq!((read.text, read.is_cut), (text, is_cut), "{mime}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_is_not_there_is_refused_with_its_cause() {
+        let stage = Stage::opened();
+        let refused = |seq| ask_for_a_body(&stage, seq).unwrap_err();
+        assert_eq!(refused(9).code, ErrorCode::NotFound);
+
+        let first = sends(&stage, PAGE, "1");
+        assert_eq!(refused(first).code, ErrorCode::Conflict);
+        let failed = json!({"requestId": "1", "timestamp": 2.0, "errorText": "net::ERR_FAILED"});
+        stage.emit(PAGE, "Network.loadingFailed", failed);
+        stage.settle();
+        let error = refused(first);
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.message.contains("net::ERR_FAILED"), "{error}");
+
+        let second = sends(&stage, PAGE, "2");
+        let moved = json!({"requestId": "2", "type": "Fetch", "timestamp": 2.0, "wallTime": 2.0,
+            "request": {"url": format!("{HOME}moved"), "method": "GET", "headers": {}},
+            "redirectResponse": {"status": 302, "mimeType": "", "headers": {}}});
+        stage.emit(PAGE, "Network.requestWillBeSent", moved);
+        answers(&stage, PAGE, "2", "text/plain");
+        assert!(refused(second).message.contains("転送"));
+        assert!(stage.browser.cdp.calls_of(READS).is_empty());
+
+        let gone = Error::new(
+            ErrorCode::Unavailable,
+            "No resource with given identifier found",
+        );
+        stage.browser.cdp.answer(READS, Err(gone));
+        let error = refused(newest(&stage));
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(error.message.starts_with(BODY_IS_GONE), "{error}");
+    }
+
+    #[test]
+    fn a_body_that_its_page_never_read_is_read_although_the_request_does_not_finish() {
+        let stage = Stage::opened();
+        let seq = sends(&stage, PAGE, "1");
+        let response = json!({"requestId": "1", "timestamp": 1.1,
+            "response": {"status": 500, "mimeType": "text/plain", "headers": {}}});
+        stage.emit(PAGE, "Network.responseReceived", response);
+        stage.settle();
+        let on_its_way = Error::new(ErrorCode::Unavailable, "No data found for resource");
+        stage.browser.cdp.answer(READS, Err(on_its_way));
+        let method = "Network.streamResourceContent";
+        for told in KNOW_NO_BODY {
+            let left = Error::new(ErrorCode::Unavailable, told);
+            stage.browser.cdp.answer_once(method, Err(left));
+            let error = ask_for_a_body(&stage, seq).unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound);
+        }
+        let split = &"在庫".as_bytes()[..5];
+        for (arrived, shown) in [(&b""[..], None), (split, Some("在")), (&[0, 255], None)] {
+            let sent = json!({"bufferedData": STANDARD.encode(arrived)});
+            stage.browser.cdp.answer(method, Ok(sent));
+            match ask_for_a_body(&stage, seq) {
+                Ok(body) => {
+                    assert_eq!((body.text.as_deref(), body.is_finished), (shown, false));
+                    assert_eq!(body.bytes, arrived.len() as u64);
+                }
+                Err(error) => {
+                    assert!(arrived.is_empty());
+                    assert_eq!(error.code, ErrorCode::Conflict);
+                }
+            }
+        }
+    }
+
+    fn conditions(calls: &[Call]) -> Vec<(Option<&str>, bool, f64)> {
+        let calls = calls.iter().filter(|call| call.method == IMITATES);
+        calls
+            .map(|call| {
+                let latency = call.params["latency"].as_f64().unwrap();
+                (
+                    call.session.as_deref(),
+                    call.params["offline"] == true,
+                    latency,
+                )
+            })
+            .collect()
+    }
+
+    fn connect(stage: &Stage, connection: Connection) -> Result<SessionView> {
+        match stage.ask(Request::SetConnection { connection })? {
+            Reply::Session(view) => Ok(*view),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_connection_reaches_every_frame_also_the_one_that_comes_later() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("first", "frame-1"));
+        stage.settle();
+        assert!(stage.browser.cdp.calls_of(IMITATES).is_empty());
+
+        let calls = stage.calls_during(|| {
+            let view = connect(&stage, Connection::Offline).unwrap();
+            assert_eq!(view.connection, Connection::Offline);
+        });
+        let mut told = conditions(&calls);
+        told.sort_by_key(|(session, ..)| *session == PAGE);
+        assert_eq!(told, [(Some("first"), true, 0.0), (PAGE, true, 0.0)]);
+
+        let calls = stage.calls_during(|| {
+            stage.emit(PAGE, "Target.attachedToTarget", child("later", "frame-2"));
+        });
+        assert_eq!(conditions(&calls), [(Some("later"), true, 0.0)]);
+        let of_the_frame = on("later", &calls);
+        let place = |method: &str| of_the_frame.iter().position(|known| known == method);
+        assert!(place(IMITATES).unwrap() < place("Runtime.runIfWaitingForDebugger").unwrap());
+
+        let calls = stage.calls_during(|| {
+            connect(&stage, Connection::Online).unwrap();
+        });
+        let told = conditions(&calls);
+        assert_eq!(told.len(), 3);
+        assert!(told.iter().all(|(_, offline, _)| !offline));
+    }
+
+    #[test]
+    fn a_refused_connection_leaves_the_last_one_to_the_page_and_its_frames() {
+        let stage = Stage::opened();
+        stage.emit(PAGE, "Target.attachedToTarget", child("inner", "frame-1"));
+        connect(&stage, Connection::Slow3g).unwrap();
+        let refusal = Error::new(ErrorCode::Unavailable, "no");
+        stage.browser.cdp.answer_once(IMITATES, Ok(json!({})));
+        stage.browser.cdp.answer_once(IMITATES, Err(refusal));
+        let calls = stage.calls_during(|| {
+            let error = connect(&stage, Connection::Offline).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+        });
+        assert_eq!(stage.view().connection, Connection::Slow3g);
+        let last = conditions(&calls).pop().unwrap();
+        assert_eq!(last, (Some("inner"), false, 2_000.0));
+    }
+
+    #[test]
+    fn a_held_page_keeps_its_connection() {
+        let stage = Stage::opened();
+        stage.freeze();
+        let calls = stage.calls_during(|| {
+            let error = connect(&stage, Connection::Offline).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+        });
+        assert_eq!(conditions(&calls), []);
+        assert_eq!(stage.view().connection, Connection::Online);
+    }
+
+    #[test]
+    fn a_page_begins_with_the_connection_it_is_given() {
+        for connection in Connection::ALL {
+            let browser = FakeBrowser::default();
+            show_a_page(&browser);
+            let cdp = Box::new(browser.cdp.clone());
+            let attached = Page::attach(cdp, Viewport::DESKTOP, connection, Limits::default());
+            assert!(attached.is_ok());
+            let calls = browser.cdp.calls();
+            let told = conditions(&calls);
+            match connection {
+                Connection::Online => assert_eq!(told, []),
+                Connection::Slow4g => assert_eq!(told, [(PAGE, false, 562.5)]),
+                Connection::Slow3g => assert_eq!(told, [(PAGE, false, 2_000.0)]),
+                Connection::Offline => assert_eq!(told, [(PAGE, true, 0.0)]),
+            }
+        }
+    }
 
     fn resumed(stage: &Stage) -> Vec<String> {
         stage
@@ -9277,7 +9765,12 @@ widget goes, next comes Off anew            Stopping anew       Stopping anew   
                 browser.cdp.hold(method);
             }
             let cdp = Box::new(browser.cdp.clone());
-            let Ok(page) = Page::attach(cdp, Viewport::DESKTOP, Limits::default()) else {
+            let Ok(page) = Page::attach(
+                cdp,
+                Viewport::DESKTOP,
+                Connection::Online,
+                Limits::default(),
+            ) else {
                 panic!("the page is not attached")
             };
             Self {

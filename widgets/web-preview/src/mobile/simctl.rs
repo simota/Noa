@@ -39,6 +39,12 @@ struct Listed {
     data_path: PathBuf,
 }
 
+pub fn is_installed() -> bool {
+    let mut find = Command::new("/usr/bin/xcrun");
+    let found = output(find.args(["--find", "simctl"]), QUICK);
+    !found.is_err_and(|error| error.code == crate::error::ErrorCode::Unavailable)
+}
+
 pub fn devices() -> Result<Vec<Device>> {
     if !cfg!(target_os = "macos") {
         return Err(unavailable("iOS シミュレーターは macOS だけで使えます"));

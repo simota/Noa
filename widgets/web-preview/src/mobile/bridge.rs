@@ -12,7 +12,7 @@ use objc2::{define_class, msg_send};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
-use super::phone::{Button, Element, Key, Phone, Touch, check_upright, on_screen};
+use super::phone::{Button, Element, Key, Phone, Touch, check_upright, on_screen, outcome_unknown};
 use super::{simctl, unavailable};
 use crate::error::{Error, ErrorCode, Result};
 use crate::frame::Rgba;
@@ -145,6 +145,8 @@ unsafe impl Sync for Exchange {}
 unsafe impl Send for Answers {}
 
 static EXCHANGES: Mutex<Vec<&'static Exchange>> = Mutex::new(Vec::new());
+static IDLE_EXCHANGES: Mutex<Vec<&'static Exchange>> = Mutex::new(Vec::new());
+static IDLE_DELIVERIES: Mutex<Vec<&'static Delivery>> = Mutex::new(Vec::new());
 
 fn unpoisoned<T>(locked: std::sync::LockResult<T>) -> T {
     locked.unwrap_or_else(PoisonError::into_inner)
@@ -152,6 +154,12 @@ fn unpoisoned<T>(locked: std::sync::LockResult<T>) -> T {
 
 impl Exchange {
     fn open(device: Retained<AnyObject>) -> &'static Exchange {
+        let mut idle = unpoisoned(IDLE_EXCHANGES.lock());
+        let is_of_it = |idle: &&Exchange| std::ptr::eq(&*idle.device, &*device);
+        if let Some(at) = idle.iter().position(is_of_it) {
+            return idle.swap_remove(at);
+        }
+        drop(idle);
         // SAFETY: the function takes any priority and flags and returns a queue that
         // is never released.
         let queue = unsafe { dispatch_get_global_queue(0, 0) };
@@ -169,6 +177,12 @@ impl Exchange {
         let exchange: &'static Exchange = exchange;
         unpoisoned(EXCHANGES.lock()).push(exchange);
         exchange
+    }
+
+    fn close(&'static self) {
+        if !self.is_spoiled() {
+            unpoisoned(IDLE_EXCHANGES.lock()).push(self);
+        }
     }
 
     fn token(&'static self) -> Retained<NSString> {
@@ -250,20 +264,29 @@ unsafe extern "C-unwind" fn take_the_answer(block: *const Block, answer: *mut An
 
 struct Delivery {
     handler: Block,
-    taken: Mutex<u64>,
+    notices: Mutex<Notices>,
     changed: Condvar,
 }
 
-// SAFETY: the block is never changed once made, and the count is behind the mutex.
+#[derive(Default)]
+struct Notices {
+    taken: u64,
+    refusal: Option<Error>,
+}
+
+// SAFETY: the block is never changed once made, and the notices are behind the mutex.
 unsafe impl Send for Delivery {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Delivery {}
 
 impl Delivery {
     fn open() -> &'static Delivery {
+        if let Some(idle) = unpoisoned(IDLE_DELIVERIES.lock()).pop() {
+            return idle;
+        }
         let delivery: &'static mut Delivery = Box::leak(Box::new(Delivery {
             handler: global_block(count_a_taken_message as *const c_void, null()),
-            taken: Mutex::new(0),
+            notices: Mutex::default(),
             changed: Condvar::new(),
         }));
         let itself: *const Delivery = delivery;
@@ -272,17 +295,18 @@ impl Delivery {
     }
 
     fn taken(&self) -> u64 {
-        *unpoisoned(self.taken.lock())
+        unpoisoned(self.notices.lock()).taken
     }
 
     fn wait_past(&self, before: u64, limit: Duration) -> Result<()> {
-        let taken = unpoisoned(self.taken.lock());
-        let (taken, _) = unpoisoned(
-            self.changed
-                .wait_timeout_while(taken, limit, |taken| *taken <= before),
-        );
-        if *taken > before {
-            return Ok(());
+        let notices = unpoisoned(self.notices.lock());
+        let (mut notices, _) = unpoisoned(self.changed.wait_timeout_while(
+            notices,
+            limit,
+            |notices| notices.taken <= before,
+        ));
+        if notices.taken > before {
+            return notices.refusal.take().map_or(Ok(()), Err);
         }
         Err(Error::new(
             ErrorCode::OutcomeUnknown,
@@ -291,10 +315,53 @@ impl Delivery {
     }
 }
 
-unsafe extern "C-unwind" fn count_a_taken_message(block: *const Block, _error: *mut AnyObject) {
+fn hand_over(
+    delivery: &Cell<&'static Delivery>,
+    limit: Duration,
+    send: impl FnOnce(&'static Block),
+) -> Result<()> {
+    let asked = delivery.get();
+    let before = asked.taken();
+    send(&asked.handler);
+    let answered = asked.wait_past(before, limit);
+    if let Err(Error {
+        code: ErrorCode::OutcomeUnknown,
+        ..
+    }) = answered
+    {
+        delivery.set(Delivery::open());
+    }
+    answered
+}
+
+fn stroke(
+    mut turn: impl FnMut(c_int, c_int) -> Result<()>,
+    usage: c_int,
+    held: Option<c_int>,
+) -> Result<()> {
+    let mut has_begun = false;
+    let mut turn = |usage, way| {
+        let turned = turn(usage, way);
+        let turned = match has_begun {
+            true => turned.map_err(outcome_unknown),
+            false => turned,
+        };
+        has_begun |= turned.is_ok();
+        turned
+    };
+    let holding = held.map_or(Ok(()), |held| turn(held, DOWN));
+    let pressed = holding.and_then(|()| turn(usage, DOWN).and(turn(usage, UP)));
+    pressed.and(held.map_or(Ok(()), |held| turn(held, UP)))
+}
+
+unsafe extern "C-unwind" fn count_a_taken_message(block: *const Block, error: *mut AnyObject) {
     // SAFETY: the block is the `handler` of a delivery, which is never freed.
     let delivery = unsafe { &*(*block).context.cast::<Delivery>() };
-    *unpoisoned(delivery.taken.lock()) += 1;
+    let refusal = (!error.is_null()).then(|| failed("入力を送れません", error));
+    let mut notices = unpoisoned(delivery.notices.lock());
+    notices.taken += 1;
+    notices.refusal = refusal;
+    drop(notices);
     delivery.changed.notify_all();
 }
 
@@ -422,8 +489,15 @@ pub struct Simulator {
     shown: Cell<Option<(usize, u32)>>,
     moved: Cell<Instant>,
     exchange: &'static Exchange,
-    delivery: &'static Delivery,
+    delivery: Cell<&'static Delivery>,
     translator: Option<Retained<AnyObject>>,
+}
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        self.exchange.close();
+        unpoisoned(IDLE_DELIVERIES.lock()).push(self.delivery.get());
+    }
 }
 
 impl Simulator {
@@ -453,7 +527,7 @@ impl Simulator {
                 id: id.into(),
                 display: main_display(&device)?,
                 exchange: Exchange::open(device.clone()),
-                delivery: Delivery::open(),
+                delivery: Cell::new(Delivery::open()),
                 device,
                 input,
                 touch_message: std::mem::transmute::<NonNull<c_void>, TouchMessage>(
@@ -491,20 +565,20 @@ impl Simulator {
         if message.is_null() {
             return Ok(());
         }
-        let before = self.delivery.taken();
-        // SAFETY: the message was made by SimulatorKit with malloc, and the client
-        // frees it after sending. The block lives as long as the program.
-        unsafe {
-            let handler: *mut AnyObject = (&raw const self.delivery.handler).cast_mut().cast();
-            let () = msg_send![
-                &*self.input,
-                sendWithMessage: message,
-                freeWhenDone: true,
-                completionQueue: self.exchange.queue,
-                completion: handler
-            ];
-        }
-        self.delivery.wait_past(before, ANSWER_LIMIT)
+        hand_over(&self.delivery, ANSWER_LIMIT, |handler| {
+            // SAFETY: the message was made by SimulatorKit with malloc, and the client
+            // frees it after sending. The block lives as long as the program.
+            unsafe {
+                let handler: *mut AnyObject = (&raw const *handler).cast_mut().cast();
+                let () = msg_send![
+                    &*self.input,
+                    sendWithMessage: message,
+                    freeWhenDone: true,
+                    completionQueue: self.exchange.queue,
+                    completion: handler
+                ];
+            }
+        })
     }
 
     fn turn_key(&self, usage: c_int, way: c_int) -> Result<()> {
@@ -515,15 +589,7 @@ impl Simulator {
     }
 
     fn stroke(&self, usage: c_int, held: Option<c_int>) -> Result<()> {
-        if let Some(held) = held {
-            self.turn_key(held, DOWN)?;
-        }
-        self.turn_key(usage, DOWN)?;
-        self.turn_key(usage, UP)?;
-        match held {
-            Some(held) => self.turn_key(held, UP),
-            None => Ok(()),
-        }
+        stroke(|usage, way| self.turn_key(usage, way), usage, held)
     }
 
     fn copy(&self, seen: Option<(usize, u32)>) -> Result<Option<Rgba>> {
@@ -685,10 +751,11 @@ impl Phone for Simulator {
             }
         };
         // SAFETY: the function takes any button, direction and target.
-        self.send(unsafe { (self.button_message)(source, DOWN, HARDWARE) })?;
+        let down = self.send(unsafe { (self.button_message)(source, DOWN, HARDWARE) });
         thread::sleep(PRESS);
         // SAFETY: as above.
-        self.send(unsafe { (self.button_message)(source, UP, HARDWARE) })
+        let up = self.send(unsafe { (self.button_message)(source, UP, HARDWARE) });
+        down.and(up.map_err(outcome_unknown))
     }
 
     fn key(&mut self, key: Key) -> Result<()> {
@@ -706,14 +773,18 @@ impl Phone for Simulator {
     }
 
     fn type_keys(&mut self, text: &str) -> Result<()> {
-        for typed in text.chars() {
+        for (at, typed) in text.chars().enumerate() {
             let (usage, is_shifted) = key_of(typed).ok_or_else(|| {
                 Error::new(
                     ErrorCode::InvalidRequest,
                     format!("キーにない文字です: {typed}"),
                 )
             })?;
-            self.stroke(usage, is_shifted.then_some(LEFT_SHIFT))?;
+            let struck = self.stroke(usage, is_shifted.then_some(LEFT_SHIFT));
+            match at {
+                0 => struck?,
+                _ => struck.map_err(outcome_unknown)?,
+            }
         }
         Ok(())
     }
@@ -745,9 +816,9 @@ impl Phone for Simulator {
                 let () = msg_send![&*front, setBridgeDelegateToken: &*token];
                 let root: Option<Retained<AnyObject>> =
                     msg_send![&*translator, macPlatformElementFromTranslation: &*front];
-                read(&*root?, &token, 0, &mut elements);
+                let is_whole = read(&*root?, &token, 0, &mut elements);
+                Some((elements, is_whole))
             }
-            Some(elements)
         });
         if self.exchange.is_spoiled() {
             return Err(Error::new(
@@ -755,9 +826,15 @@ impl Phone for Simulator {
                 "アプリが要素の問い合わせに答えませんでした",
             ));
         }
-        let elements = elements
-            .filter(|elements| !elements.is_empty())
+        let (elements, is_whole) = elements
+            .filter(|(elements, _)| !elements.is_empty())
             .ok_or_else(|| unavailable("前面にあるアプリの要素を読めません"))?;
+        if !is_whole {
+            return Err(Error::new(
+                ErrorCode::TooLarge,
+                format!("画面の要素が多すぎます（{MAX_ELEMENTS} 個、深さ {MAX_DEPTH} まで）"),
+            ));
+        }
         check_upright(elements.first(), self.size)?;
         Ok(on_screen(elements, self.size))
     }
@@ -765,9 +842,15 @@ impl Phone for Simulator {
 
 /// # Safety
 /// `element` is an AXPMacPlatformElement.
-unsafe fn read(element: &AnyObject, token: &NSString, depth: usize, into: &mut Vec<Element>) {
+#[must_use]
+unsafe fn read(
+    element: &AnyObject,
+    token: &NSString,
+    depth: usize,
+    into: &mut Vec<Element>,
+) -> bool {
     if depth > MAX_DEPTH || into.len() >= MAX_ELEMENTS {
-        return;
+        return false;
     }
     let told = |text: Option<Retained<NSString>>| {
         text.map(|text| text.to_string())
@@ -799,14 +882,16 @@ unsafe fn read(element: &AnyObject, token: &NSString, depth: usize, into: &mut V
         });
         msg_send![element, accessibilityChildren]
     };
-    let Some(children) = children else { return };
+    let Some(children) = children else {
+        return true;
+    };
     // SAFETY: the children are an array of elements of the same class.
     unsafe {
         let count: usize = msg_send![&*children, count];
-        for at in 0..count {
+        (0..count).fold(true, |is_whole, at| {
             let child: Retained<AnyObject> = msg_send![&*children, objectAtIndex: at];
-            read(&child, token, depth + 1, into);
-        }
+            read(&child, token, depth + 1, into) && is_whole
+        })
     }
 }
 
@@ -907,5 +992,156 @@ mod tests {
         assert_eq!(delivery.wait_past(before, Duration::from_secs(20)), Ok(()));
         taker.join().unwrap();
         assert!(delivery.wait_past(before, Duration::ZERO).is_ok());
+    }
+
+    fn answer(handler: &Block, error: *mut AnyObject) {
+        // SAFETY: the block is a delivery's own and the error is nil or an NSError.
+        unsafe { count_a_taken_message(handler, error) };
+    }
+
+    #[test]
+    fn a_message_that_the_simulator_refuses_is_not_sent() {
+        let domain = NSString::from_str("the port is gone");
+        // SAFETY: the selector is NSError's and takes nil for no details.
+        let error: Retained<AnyObject> = unsafe {
+            msg_send![
+                class(c"NSError").unwrap(),
+                errorWithDomain: &*domain,
+                code: 5isize,
+                userInfo: null::<AnyObject>()
+            ]
+        };
+        let delivery = Cell::new(Delivery::open());
+        let limit = Duration::from_millis(20);
+        let sent = hand_over(&delivery, limit, |handler| {
+            answer(handler, Retained::as_ptr(&error).cast_mut());
+        });
+        let refusal = sent.unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::Unavailable);
+        assert!(refusal.message.contains("the port is gone"), "{refusal}");
+        let next = hand_over(&delivery, limit, |handler| answer(handler, null_mut()));
+        assert_eq!(next, Ok(()));
+    }
+
+    #[test]
+    fn a_late_notice_is_not_that_of_the_next_message() {
+        let delivery = Cell::new(Delivery::open());
+        let limit = Duration::from_millis(20);
+        let mut first = None;
+        let sent = hand_over(&delivery, limit, |handler| first = Some(handler));
+        assert_eq!(sent.unwrap_err().code, ErrorCode::OutcomeUnknown);
+        let second = hand_over(&delivery, limit, |_| answer(first.unwrap(), null_mut()));
+        assert_eq!(second.unwrap_err().code, ErrorCode::OutcomeUnknown);
+    }
+
+    #[test]
+    fn every_key_is_let_go_when_a_stroke_fails() {
+        for failing in 1..=4 {
+            let mut turned = Vec::new();
+            let turn = |usage, way| {
+                turned.push((usage, way));
+                match turned.len() == failing {
+                    true => Err(unavailable("refused")),
+                    false => Ok(()),
+                }
+            };
+            assert!(stroke(turn, LETTER_V, Some(LEFT_COMMAND)).is_err());
+            for key in [LETTER_V, LEFT_COMMAND] {
+                let ways = |way| turned.iter().filter(|turn| **turn == (key, way)).count();
+                assert_eq!(ways(DOWN), ways(UP), "{failing}: {turned:?}");
+            }
+        }
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no rules for subclasses, and this one has no state.
+        #[unsafe(super(NSObject))]
+        #[name = "NoaElementInItself"]
+        struct ElementInItself;
+
+        impl ElementInItself {
+            #[unsafe(method(translation))]
+            fn translation(&self) -> *mut AnyObject {
+                null_mut()
+            }
+            #[unsafe(method(accessibilityRole))]
+            fn role(&self) -> *mut AnyObject {
+                null_mut()
+            }
+            #[unsafe(method(accessibilityValue))]
+            fn value(&self) -> *mut AnyObject {
+                null_mut()
+            }
+            #[unsafe(method(accessibilityLabel))]
+            fn label(&self) -> *mut AnyObject {
+                null_mut()
+            }
+            #[unsafe(method(accessibilityIdentifier))]
+            fn identifier(&self) -> *mut AnyObject {
+                null_mut()
+            }
+            #[unsafe(method(accessibilityFrame))]
+            fn frame(&self) -> CGRect {
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0))
+            }
+            #[unsafe(method(isAccessibilityEnabled))]
+            fn enabled(&self) -> bool {
+                true
+            }
+            #[unsafe(method(accessibilityChildren))]
+            fn children(&self) -> *mut AnyObject {
+                // SAFETY: the selector is NSArray's and takes an object.
+                let children: Retained<AnyObject> =
+                    unsafe { msg_send![class(c"NSArray").unwrap(), arrayWithObject: self] };
+                Retained::autorelease_return(children)
+            }
+        }
+    );
+
+    #[test]
+    fn elements_beyond_the_limit_are_told_to_be_missing() {
+        // SAFETY: `new` is NSObject's.
+        let element: Retained<ElementInItself> =
+            unsafe { msg_send![<ElementInItself as objc2::ClassType>::class(), new] };
+        let mut elements = Vec::new();
+        let token = NSString::from_str("0x0");
+        // SAFETY: the class answers to every selector that `read` sends.
+        let is_whole = unsafe { read(&element, &token, 0, &mut elements) };
+        assert_eq!(elements.len(), MAX_DEPTH + 1);
+        assert!(!is_whole);
+    }
+
+    #[test]
+    fn a_new_connection_takes_over_what_the_last_one_left() {
+        let device: Retained<AnyObject> = NSString::from_str("reconnected device").into();
+        let first = Exchange::open(device.clone());
+        let beside = Exchange::open(device.clone());
+        assert!(!std::ptr::eq(first, beside));
+        first.close();
+        assert!(std::ptr::eq(first, Exchange::open(device.clone())));
+        unpoisoned(first.state.lock()).is_spoiled = true;
+        first.close();
+        assert!(!std::ptr::eq(first, Exchange::open(device)));
+    }
+
+    #[test]
+    fn a_refusal_needs_no_new_delivery() {
+        let delivery = Cell::new(Delivery::open());
+        let first = delivery.get();
+        // SAFETY: the selector is NSError's and takes nil for no details.
+        let error: Retained<AnyObject> = unsafe {
+            msg_send![
+                class(c"NSError").unwrap(),
+                errorWithDomain: &*NSString::from_str("refused"),
+                code: 5isize,
+                userInfo: null::<AnyObject>()
+            ]
+        };
+        let limit = Duration::from_millis(20);
+        let sent = hand_over(&delivery, limit, |handler| {
+            answer(handler, Retained::as_ptr(&error).cast_mut());
+        });
+        assert!(sent.is_err());
+        assert!(std::ptr::eq(first, delivery.get()));
     }
 }

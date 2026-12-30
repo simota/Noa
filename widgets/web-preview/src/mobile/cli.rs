@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::phone::{Sought, find};
-use super::{Button, Device, Element, Key, LogQuery, Phone, Platform, choose, shots};
+use super::{Button, Device, Element, Key, LogQuery, Phone, Platform, shots};
 use crate::error::{Error, ErrorCode, Result};
 use crate::frame::encode_png;
 use crate::limits::MAX_TEXT_CHARS;
@@ -282,10 +282,7 @@ fn parse(args: Vec<String>) -> Result<Invocation> {
     } else {
         let command = words.command()?;
         words.check_all_was_used()?;
-        let names_its_object = matches!(
-            command,
-            Command::Devices | Command::Boot(_) | Command::ShutDown(_)
-        );
+        let names_its_object = matches!(command, Command::Boot(_) | Command::ShutDown(_));
         if device.is_some() && names_its_object {
             return Err(wrong("このコマンドに --device は使えません"));
         }
@@ -380,8 +377,10 @@ fn is_text_of(element: &Element, wanted: &str) -> bool {
 
 fn wait(phone: &mut dyn Phone, sought: &Sought, gone: bool, limit: Duration) -> Result<Answer> {
     let started = Instant::now();
+    let mut has_looked = false;
     loop {
         let looked = phone.elements();
+        has_looked |= looked.is_ok();
         let is_there = looked
             .as_ref()
             .is_ok_and(|elements| elements.iter().any(|element| element.is(sought)));
@@ -395,7 +394,9 @@ fn wait(phone: &mut dyn Phone, sought: &Sought, gone: bool, limit: Duration) -> 
         let left = limit.saturating_sub(started.elapsed());
         thread::sleep(left.min(LOOK_INTERVAL));
         if started.elapsed() >= limit {
-            looked?;
+            if !has_looked {
+                looked?;
+            }
             let state = if gone {
                 "消えません"
             } else {
@@ -515,7 +516,11 @@ fn on(device: &Device, repo: &Path, command: Command) -> Result<Answer> {
         Command::Terminate(app) => device.terminate(&app).map(done),
         Command::OpenUrl(url) => device.open_url(&url).map(done),
         Command::Logs(query) => logs(device, &query),
-        Command::Help | Command::Devices | Command::Boot(_) | Command::ShutDown(_) => {
+        Command::Help
+        | Command::Devices
+        | Command::Boot(_)
+        | Command::ShutDown(_)
+        | Command::TypeStdin => {
             unreachable!("these commands need no running device")
         }
         Command::Screenshot { out } => screenshot(&mut *device.connect()?, repo, out),
@@ -537,10 +542,6 @@ fn on(device: &Device, repo: &Path, command: Command) -> Result<Answer> {
             phone.swipe(from, to, SWIPE).map(done)
         }
         Command::Type(text) => type_in(&mut *device.connect()?, &text),
-        Command::TypeStdin => {
-            let text = read_stdin()?;
-            type_in(&mut *device.connect()?, &text)
-        }
         Command::Press(press) => {
             let mut phone = device.connect()?;
             match press {
@@ -563,23 +564,18 @@ fn execute(invocation: Invocation) -> Result<Answer> {
         repo,
         command,
     } = invocation;
-    let found = super::devices();
-    let pick = |wanted: Option<&str>| {
-        choose(&found.devices, wanted).map_err(|error| {
-            if found.missing.is_empty() || error.code != ErrorCode::NotFound {
-                return error;
-            }
-            let missing = found.missing.join(" / ");
-            Error::new(error.code, format!("{}（{missing}）", error.message))
-        })
+    let command = match command {
+        Command::TypeStdin => Command::Type(read_stdin()?),
+        command => command,
     };
+    let found = super::devices();
     match command {
         Command::Devices => Ok(Answer {
             result: json!({ "devices": found.devices, "missing": found.missing }),
             ..Answer::default()
         }),
         Command::Boot(wanted) => {
-            let device = pick(Some(&wanted))?;
+            let device = found.choose(Some(&wanted))?;
             device.boot()?;
             Ok(Answer {
                 result: json!({ "device": device.id }),
@@ -587,7 +583,7 @@ fn execute(invocation: Invocation) -> Result<Answer> {
             })
         }
         Command::ShutDown(wanted) => {
-            let device = pick(Some(&wanted))?;
+            let device = found.choose(Some(&wanted))?;
             device.shut_down()?;
             Ok(Answer {
                 result: json!({ "device": device.id }),
@@ -595,7 +591,7 @@ fn execute(invocation: Invocation) -> Result<Answer> {
             })
         }
         command => {
-            let device = pick(device.as_deref())?;
+            let device = found.choose(device.as_deref())?;
             let mut answer = on(&device, &repo, command)?;
             answer.result["device"] = json!(device.id);
             Ok(answer)
@@ -767,5 +763,27 @@ mod tests {
     #[test]
     fn a_dash_after_the_end_of_the_options_is_a_dash() {
         assert_eq!(command(&["type", "--", "-"]), Command::Type("-".into()));
+    }
+
+    #[test]
+    fn a_wait_whose_last_look_fails_has_still_run_out() {
+        let looking = |looks| FakePhone {
+            looks_that_succeed: Some(looks),
+            ..FakePhone::default()
+        };
+        let sought = Sought::Id("save".into());
+        let limit = LOOK_INTERVAL + Duration::from_millis(100);
+        let code = |looks| {
+            let waited = wait(&mut looking(looks), &sought, false, limit);
+            waited.err().unwrap().code
+        };
+        assert_eq!(code(1), ErrorCode::ConditionUnmet);
+        assert_eq!(code(0), ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn the_list_of_devices_does_not_mind_a_device() {
+        let asked = parsed(&["--device", "A", "devices"]).unwrap();
+        assert_eq!(asked.command, Command::Devices);
     }
 }

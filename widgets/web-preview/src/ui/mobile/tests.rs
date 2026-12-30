@@ -719,3 +719,130 @@ fn a_place_of_the_last_still_is_not_noted_while_the_next_is_taken() {
     window.click(window.screen.ids.add);
     assert!(window.screen.notes.is_empty());
 }
+
+#[test]
+fn the_log_of_an_emulator_goes_when_its_avd_runs_anew() {
+    let mut window = Window::open();
+    let first = found(vec![emulator("Pixel_9", "emulator-5554")]);
+    window.screen.listed(first, &mut window.text);
+    let asked = window.screen.expect_logs();
+    window.screen.logs_came(asked, Ok(vec![entry("old")]));
+    let late = window.screen.expect_logs();
+    let anew = found(vec![emulator("Pixel_9", "emulator-5556")]);
+    window.screen.listed(anew, &mut window.text);
+    assert!(window.logged().is_empty());
+    window.screen.logs_came(late, Ok(vec![entry("late")]));
+    assert!(window.logged().is_empty());
+}
+
+#[test]
+fn the_log_of_an_emulator_outlasts_its_end() {
+    let mut window = Window::open();
+    let on = found(vec![emulator("Pixel_9", "emulator-5554")]);
+    window.screen.listed(on, &mut window.text);
+    let asked = window.screen.expect_logs();
+    window.screen.logs_came(asked, Ok(vec![entry("last")]));
+    let off = found(vec![Device {
+        power: Power::Off,
+        handle: Handle::Emulator { serial: None },
+        ..emulator("Pixel_9", "")
+    }]);
+    window.screen.listed(off, &mut window.text);
+    assert_eq!(window.logged(), ["13:00:00 Shop: last"]);
+}
+
+#[test]
+fn a_wheel_moves_nothing_more_once_the_screen_is_being_stopped() {
+    let mut window = Window::open();
+    let pos = window.on_the_screen((200.0, 600.0));
+    let lower = window.on_the_screen((200.0, 700.0));
+    let wheel = Event::Wheel {
+        pos,
+        delta: Point::new(0.0, pos.y - lower.y),
+        glide: false,
+    };
+    window.screen.tree.set_now(1.0);
+    window.send(wheel.clone());
+    window.screen.mode = Mode::Freezing;
+    window.send(wheel);
+    window.screen.animate(2.0, &mut window.text);
+    window.was_given(&["Down 200,600", "Move 200,500", "Up 200,500"]);
+}
+
+#[test]
+fn two_emulators_of_one_avd_are_told_apart_in_the_choice() {
+    let names = ["emulator-5554", "emulator-5556"].map(|serial| name_of(&emulator(serial, serial)));
+    assert!(names[0].contains("emulator-5554"), "{names:?}");
+    assert!(names[1].contains("emulator-5556"), "{names:?}");
+    let alone = name_of(&emulator("Pixel_9", "emulator-5554"));
+    assert_eq!(alone, "● Pixel_9（Android）");
+}
+
+#[test]
+fn a_finger_is_lifted_before_the_screen_is_stopped() {
+    let mut window = Window::open();
+    let pos = window.on_the_screen((200.0, 600.0));
+    let lower = window.on_the_screen((200.0, 700.0));
+    window.screen.tree.set_now(1.0);
+    window.send(Event::Wheel {
+        pos,
+        delta: Point::new(0.0, pos.y - lower.y),
+        glide: false,
+    });
+    window.annotate();
+    assert_eq!(
+        *window.given.lock().unwrap(),
+        ["Down 200,600", "Move 200,500", "Up 200,500"]
+    );
+}
+
+#[test]
+fn asking_a_device_that_has_ended_for_its_log_keeps_what_is_there() {
+    let mut window = Window::open();
+    let on = found(vec![emulator("Pixel_9", "emulator-5554")]);
+    window.screen.listed(on, &mut window.text);
+    let asked = window.screen.expect_logs();
+    window.screen.logs_came(asked, Ok(vec![entry("last")]));
+    let off = found(vec![Device {
+        power: Power::Off,
+        handle: Handle::Emulator { serial: None },
+        ..emulator("Pixel_9", "")
+    }]);
+    window.screen.listed(off, &mut window.text);
+    let wake: Wake = Arc::new(|| {});
+    window.screen.live = Some(Live {
+        desk: Desk::new(wake.clone()),
+        courier: Courier::start(wake.clone()),
+        wake,
+        identity: "/nowhere".into(),
+    });
+    window.screen.show_page(LOG_PAGE);
+    window.screen.sync();
+    window.screen.prepare(VIEWPORT, &mut window.text);
+    window.screen.tree.set_focus(Some(window.screen.ids.app));
+    window.press(WindowKey::Enter);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        window.screen.woken(&mut window.text);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(window.logged(), ["13:00:00 Shop: last"]);
+}
+
+#[test]
+fn an_emulator_that_is_being_ended_still_is_when_its_id_changes() {
+    let mut window = Window::open();
+    let one = found(vec![emulator("Pixel_9", "emulator-5556")]);
+    window.screen.listed(one, &mut window.text);
+    window.screen.begun(Task::ShutDown);
+    let two = vec![
+        emulator("emulator-5554", "emulator-5554"),
+        emulator("emulator-5556", "emulator-5556"),
+    ];
+    window.screen.listed(found(two), &mut window.text);
+    assert_eq!(window.screen.task(), Some(Task::ShutDown));
+    window
+        .screen
+        .on_choice(window.screen.ids.devices, 0, &mut window.text);
+    assert_eq!(window.screen.task(), None);
+}

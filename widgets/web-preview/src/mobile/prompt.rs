@@ -106,7 +106,7 @@ pub fn compose(
          直した後はアプリをビルドし、次のコマンドで入れ直して確かめてください（サンドボックスの外で実行）。\n\n\
          ```sh\nmp='{control}'\n\"$mp\" --device {id} install <ビルドした .app または .apk>\n\"$mp\" --device {id} launch <アプリの ID>\n\"$mp\" --device {id} screenshot\n```\n",
         control = control.replace('\'', r"'\''"),
-        id = shell_word(&device.id),
+        id = shell_word(&device.instance()),
     ));
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(Error::new(
@@ -204,5 +204,23 @@ mod tests {
             let said = String::from_utf8(said.unwrap().stdout).unwrap();
             assert_eq!(said, format!("--device {id} screenshot\n"));
         }
+    }
+
+    #[test]
+    fn the_commands_of_a_prompt_mean_the_emulator_that_was_noted() {
+        let phone = Device {
+            platform: super::super::Platform::Android,
+            handle: super::super::Handle::Emulator {
+                serial: Some("emulator-5554".into()),
+            },
+            ..device("Pixel_9", "Pixel_9", Power::On)
+        };
+        let notes = [note("a", "b")];
+        let prompt = compose(&phone, "/mp", Path::new("/1.png"), None, &notes).unwrap();
+        assert_eq!(
+            prompt.matches("--device 'Pixel_9@emulator-5554' ").count(),
+            3,
+            "{prompt}"
+        );
     }
 }

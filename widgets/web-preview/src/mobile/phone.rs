@@ -47,6 +47,10 @@ pub struct Element {
 const TAP: Duration = Duration::from_millis(60);
 const SWIPE_STEPS: u32 = 16;
 
+pub(crate) fn outcome_unknown(error: Error) -> Error {
+    Error::new(ErrorCode::OutcomeUnknown, error.message)
+}
+
 pub trait Phone {
     fn size(&self) -> (f64, f64);
 
@@ -69,20 +73,25 @@ pub trait Phone {
     fn elements(&mut self) -> Result<Vec<Element>>;
 
     fn tap(&mut self, at: (f64, f64)) -> Result<()> {
-        self.touch(Touch::Down, at)?;
+        let down = self.touch(Touch::Down, at);
         thread::sleep(TAP);
-        self.touch(Touch::Up, at)
+        down.and(self.touch(Touch::Up, at).map_err(outcome_unknown))
     }
 
     fn swipe(&mut self, from: (f64, f64), to: (f64, f64), time: Duration) -> Result<()> {
-        self.touch(Touch::Down, from)?;
+        let mut moved = self.touch(Touch::Down, from);
+        let mut at = from;
         for step in 1..=SWIPE_STEPS {
+            if moved.is_err() {
+                break;
+            }
             thread::sleep(time / SWIPE_STEPS);
             let part = f64::from(step) / f64::from(SWIPE_STEPS);
             let along = |from: f64, to: f64| from + (to - from) * part;
-            self.touch(Touch::Move, (along(from.0, to.0), along(from.1, to.1)))?;
+            at = (along(from.0, to.0), along(from.1, to.1));
+            moved = self.touch(Touch::Move, at).map_err(outcome_unknown);
         }
-        self.touch(Touch::Up, to)
+        moved.and(self.touch(Touch::Up, at).map_err(outcome_unknown))
     }
 
     fn check_on_screen(&self, (x, y): (f64, f64)) -> Result<()> {
@@ -293,5 +302,31 @@ mod tests {
         let shown = on_screen(elements, (400.0, 800.0));
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].label.as_deref(), Some("small"));
+    }
+
+    fn refusing(nth: usize) -> FakePhone {
+        FakePhone {
+            refused: Some(nth),
+            ..FakePhone::default()
+        }
+    }
+
+    #[test]
+    fn a_finger_is_lifted_even_when_putting_it_down_failed() {
+        let mut phone = refusing(1);
+        assert!(phone.tap((1.0, 2.0)).is_err());
+        assert_eq!(*phone.given.lock().unwrap(), ["Down 1,2", "Up 1,2"]);
+    }
+
+    #[test]
+    fn a_swipe_that_breaks_off_lifts_the_finger_where_it_was() {
+        let mut phone = refusing(3);
+        let time = Duration::from_millis(16);
+        let error = phone.swipe((0.0, 0.0), (16.0, 32.0), time).unwrap_err();
+        assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+        assert_eq!(
+            *phone.given.lock().unwrap(),
+            ["Down 0,0", "Move 1,2", "Move 2,4", "Up 2,4"]
+        );
     }
 }

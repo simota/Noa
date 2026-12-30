@@ -206,7 +206,15 @@ fn name_of(device: &Device) -> String {
         Power::Starting | Power::Ending => "◌ ",
         Power::Off => "",
     };
-    format!("{running}{}（{}）", device.name, device.os)
+    format!("{running}{}", full_name_of(device))
+}
+
+fn full_name_of(device: &Device) -> String {
+    let Device { id, name, os, .. } = device;
+    match device.platform {
+        Platform::Android if id != name => format!("{name}（{os}、{id}）"),
+        _ => format!("{name}（{os}）"),
+    }
 }
 
 impl Widgets {
@@ -460,9 +468,10 @@ impl MobilePreview {
     }
 
     fn task(&self) -> Option<Task> {
-        let chosen = self.chosen.as_ref()?;
+        let device = self.device()?;
         let mut tasks = self.tasks.iter();
-        tasks.find(|(id, _)| id == chosen).map(|(_, task)| *task)
+        let of_it = tasks.find(|(instance, _)| device.is_still(instance));
+        of_it.map(|(_, task)| *task)
     }
 
     fn is_connected(&self) -> bool {
@@ -491,12 +500,7 @@ impl MobilePreview {
             .position(is_the_same)
             .or_else(|| devices.iter().position(is_called_the_same))
             .or((!devices.is_empty()).then_some(0));
-        let chosen = at.map(|at| devices[at].id.clone());
-        let is_renamed = at.is_some_and(|at| is_the_same(&devices[at]));
-        if is_renamed && self.asked_logs_of == self.chosen {
-            self.asked_logs_of.clone_from(&chosen);
-        }
-        self.chosen = chosen;
+        self.chosen = at.map(|at| devices[at].id.clone());
         self.tree.remove(self.ids.devices, text);
         let popup = PopUpButton::new(found.devices.iter().map(name_of))
             .control_size(control_size(ControlSize::Small))
@@ -510,7 +514,7 @@ impl MobilePreview {
     fn follow_the_choice(&mut self, text: &mut TextStore) {
         let device = self.device().filter(|device| device.power == Power::On);
         let device = device.filter(|_| self.task() != Some(Task::Boot)).cloned();
-        if self.asked_logs_of.is_some() && self.asked_logs_of != self.chosen {
+        if self.asked_logs_of.is_some() && !self.has_the_logs_of_the_choice() {
             self.forget_the_logs();
         }
         let wanted = device.as_ref().map(Device::instance);
@@ -545,16 +549,22 @@ impl MobilePreview {
         let (Some(device), Some(live)) = (self.device().cloned(), &self.live) else {
             return;
         };
-        self.tasks.push((device.id.clone(), task));
         live.desk.run(match task {
             Task::Boot => Errand::Boot(device),
             Task::ShutDown => Errand::ShutDown(device),
         });
+        self.begun(task);
     }
 
-    fn finished(&mut self, id: &str, task: Task, result: Result<()>) {
+    fn begun(&mut self, task: Task) {
+        if let Some(device) = self.device() {
+            self.tasks.push((device.instance(), task));
+        }
+    }
+
+    fn finished(&mut self, instance: &str, task: Task, result: Result<()>) {
         self.tasks
-            .retain(|(of, running)| (of.as_str(), *running) != (id, task));
+            .retain(|(of, running)| (of.as_str(), *running) != (instance, task));
         if let Err(error) = result {
             self.say(error.message);
         }
@@ -585,8 +595,8 @@ impl MobilePreview {
         for done in done.into_iter().flatten() {
             match done {
                 Done::Listed(asked, found) => self.devices_came(asked, found, text),
-                Done::Booted(id, result) => self.finished(&id, Task::Boot, result),
-                Done::ShutDown(id, result) => self.finished(&id, Task::ShutDown, result),
+                Done::Booted(of, result) => self.finished(&of, Task::Boot, result),
+                Done::ShutDown(of, result) => self.finished(&of, Task::ShutDown, result),
                 Done::Logs(asked, logs) => self.logs_came(asked, logs),
             }
         }
@@ -708,6 +718,9 @@ impl MobilePreview {
     }
 
     fn ask_for_logs(&mut self) {
+        if !self.is_connected() {
+            return;
+        }
         let (Some(device), Some(live)) = (self.device().cloned(), &self.live) else {
             return;
         };
@@ -725,8 +738,13 @@ impl MobilePreview {
         set_label(&mut self.tree, self.ids.logs_state, "取得しています…");
     }
 
+    fn has_the_logs_of_the_choice(&self) -> bool {
+        let both = self.device().zip(self.asked_logs_of.as_ref());
+        both.is_some_and(|(device, asked)| device.is_still(asked))
+    }
+
     fn expect_logs(&mut self) -> u64 {
-        self.asked_logs_of = self.chosen.clone();
+        self.asked_logs_of = self.device().map(Device::instance);
         self.last_asked_logs += 1;
         self.last_asked_logs
     }
@@ -815,6 +833,9 @@ impl MobilePreview {
             return;
         }
         if let Some(shown) = &self.shown {
+            if let Some(at) = self.touched_at.take() {
+                shown.viewer.input(Input::Touch(Touch::Up, at));
+            }
             shown.viewer.freeze();
             self.mode = Mode::Freezing;
         }
@@ -909,14 +930,13 @@ impl MobilePreview {
     }
 
     fn on_area(&mut self, news: AreaNews) {
-        let is_the_rest = matches!(news, AreaNews::Touch(Touch::Move | Touch::Up, _));
-        match self.mode {
-            _ if is_the_rest && self.touched_at.is_some() => {}
-            Mode::Use if is_the_rest => return,
-            Mode::Use => {}
-            Mode::Freezing => return,
-            Mode::Annotate => return self.mark(news),
-        }
+        let news = match (self.mode, self.touched_at, news) {
+            (Mode::Use, None, AreaNews::Touch(Touch::Move | Touch::Up, _)) => return,
+            (Mode::Use, _, news) => news,
+            (_, Some(last), AreaNews::Touch(Touch::Up, _)) => AreaNews::Touch(Touch::Up, last),
+            (Mode::Freezing, ..) => return,
+            (Mode::Annotate, _, news) => return self.mark(news),
+        };
         if let AreaNews::Touch(touch, at) = news {
             self.touched_at = Some(at).filter(|_| touch != Touch::Up);
         }
@@ -1096,11 +1116,9 @@ impl MobilePreview {
         let trouble = self.shown.as_ref().and_then(|shown| shown.trouble.as_ref());
         match (self.device(), trouble) {
             (_, Some(_)) => Presence::new("接続が切れました", Tone::Critical, ""),
-            (Some(device), None) if self.is_connected() => Presence::new(
-                "接続中",
-                Tone::Success,
-                format!("{}（{}）", device.name, device.os),
-            ),
+            (Some(device), None) if self.is_connected() => {
+                Presence::new("接続中", Tone::Success, full_name_of(device))
+            }
             _ => Presence::new("未接続", Tone::Neutral, ""),
         }
     }
@@ -1210,7 +1228,7 @@ impl MobilePreview {
             self.follow_the_choice(text);
         } else if source == self.ids.pages {
             self.page = at;
-            if at == LOG_PAGE && self.asked_logs_of != self.chosen && self.is_connected() {
+            if at == LOG_PAGE && !self.has_the_logs_of_the_choice() && self.is_connected() {
                 self.ask_for_logs();
             }
         } else if source == self.ids.level && self.is_connected() {

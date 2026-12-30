@@ -82,6 +82,7 @@ pub struct Found {
     pub devices: Vec<Device>,
     pub missing: Vec<String>,
     pub unlisted: Vec<Platform>,
+    pub silent: Vec<String>,
 }
 
 impl Found {
@@ -105,26 +106,99 @@ impl Found {
                 });
             }
         }
+        let silent = std::mem::take(&mut self.silent);
+        for device in &mut self.devices {
+            let is_silent = |serial| silent.iter().any(|silent| silent == serial);
+            let was = before
+                .iter()
+                .find(|was| was.instance() == device.instance());
+            if let (Some(was), Some(true)) = (was, device.serial().map(is_silent)) {
+                device.power = was.power;
+            }
+        }
+        tell_apart(&mut self.devices);
         self
+    }
+
+    pub fn choose(&self, wanted: Option<&str>) -> Result<Device> {
+        let chosen = choose(&self.devices, wanted);
+        let is_unsure = !self.unlisted.is_empty() || !self.silent.is_empty();
+        if chosen.is_ok() && wanted.is_none() && is_unsure {
+            let unread: Vec<&str> = self
+                .missing
+                .iter()
+                .chain(&self.silent)
+                .map(String::as_str)
+                .collect();
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!(
+                    "状態を読めないデバイスがあるため、1 つに決められません。--device に ID を指定してください（{}）",
+                    unread.join(" / ")
+                ),
+            ));
+        }
+        chosen.map_err(|error| {
+            if self.missing.is_empty() || error.code != ErrorCode::NotFound {
+                return error;
+            }
+            let missing = self.missing.join(" / ");
+            Error::new(error.code, format!("{}（{missing}）", error.message))
+        })
     }
 }
 
 pub fn devices() -> Found {
     let mut found = Found::default();
+    let simulators = simctl::devices().map(|devices| Found {
+        devices,
+        ..Found::default()
+    });
     let listed = [
-        (Platform::Ios, simctl::devices()),
+        (Platform::Ios, simulators),
         (Platform::Android, adb::devices()),
     ];
     for (platform, listed) in listed {
         match listed {
-            Ok(devices) => found.devices.extend(devices),
+            Ok(listed) => {
+                found.devices.extend(listed.devices);
+                found.silent.extend(listed.silent);
+            }
             Err(error) => {
                 found.missing.push(error.message);
-                found.unlisted.push(platform);
+                let is_installed = match platform {
+                    Platform::Ios => simctl::is_installed(),
+                    Platform::Android => adb::is_installed(),
+                };
+                if is_installed {
+                    found.unlisted.push(platform);
+                }
             }
         }
     }
     found
+}
+
+fn tell_apart(devices: &mut [Device]) {
+    let running = devices.iter().filter(|device| device.serial().is_some());
+    let names: Vec<String> = running.map(|device| device.name.clone()).collect();
+    for device in &mut *devices {
+        let Some(serial) = device.serial() else {
+            continue;
+        };
+        let namesakes = names.iter().filter(|name| **name == device.name);
+        device.id = match namesakes.count() {
+            1 => device.name.clone(),
+            _ => serial.to_owned(),
+        };
+    }
+    let ids: Vec<String> = devices.iter().map(|device| device.id.clone()).collect();
+    for device in devices {
+        let is_shared = ids.iter().filter(|id| **id == device.id).count() > 1;
+        if is_shared && device.serial().is_some() {
+            device.id = device.instance();
+        }
+    }
 }
 
 impl Device {
@@ -140,6 +214,14 @@ impl Device {
             Some(serial) => format!("{}@{serial}", self.name),
             None => self.id.clone(),
         }
+    }
+
+    pub fn is_still(&self, instance: &str) -> bool {
+        let name = instance.split_once('@').map_or(instance, |(name, _)| name);
+        let has_ended = self.serial().is_none();
+        let had_not_started = name == instance;
+        let is_the_avd = self.platform == Platform::Android && self.name == name;
+        self.instance() == instance || (is_the_avd && (has_ended || had_not_started))
     }
 
     pub fn boot(&self) -> Result<()> {
@@ -259,12 +341,16 @@ fn check_app_id(app: &str) -> Result<()> {
     ))
 }
 
-pub fn choose(devices: &[Device], wanted: Option<&str>) -> Result<Device> {
-    if let Some(named) = devices.iter().find(|device| Some(&*device.id) == wanted) {
-        return Ok(named.clone());
-    }
+fn choose(devices: &[Device], wanted: Option<&str>) -> Result<Device> {
     let mut running = devices.iter().filter(|device| device.serial().is_some());
     if let Some(named) = running.find(|device| device.serial() == wanted) {
+        return Ok(named.clone());
+    }
+    let is_named = |device: &&Device| {
+        let instance = device.instance();
+        [instance.as_str(), &device.id].map(Some).contains(&wanted)
+    };
+    if let Some(named) = devices.iter().find(is_named) {
         return Ok(named.clone());
     }
     let fits = |device: &&Device| match wanted {
@@ -272,11 +358,11 @@ pub fn choose(devices: &[Device], wanted: Option<&str>) -> Result<Device> {
         None => device.power == Power::On,
     };
     let fitting: Vec<&Device> = devices.iter().filter(fits).collect();
-    let running = |device: &&&Device| device.power == Power::On;
-    let running: Vec<&&Device> = fitting.iter().filter(running).collect();
-    match (&fitting[..], &running[..]) {
+    let awake = fitting.iter().filter(|device| device.power != Power::Off);
+    let awake: Vec<&&Device> = awake.collect();
+    match (&fitting[..], &awake[..]) {
         ([only], _) => Ok((*only).clone()),
-        (_, [only]) => Ok((**only).clone()),
+        (_, [only]) if only.power == Power::On => Ok((**only).clone()),
         ([], _) => Err(Error::new(
             ErrorCode::NotFound,
             match wanted {
@@ -406,6 +492,7 @@ mod tests {
             devices: vec![device("a", "iPhone 17", Power::Off)],
             missing: vec!["adb".into()],
             unlisted: vec![Platform::Android],
+            ..Found::default()
         };
         let told: Vec<_> = now.after(Some(&before)).devices;
         let told: Vec<_> = told.iter().map(|d| (d.id.as_str(), d.power)).collect();
@@ -428,5 +515,100 @@ mod tests {
             ..Found::default()
         };
         assert_eq!(now.after(Some(&before)).devices, before.devices);
+    }
+
+    #[test]
+    fn no_device_is_taken_unasked_while_others_could_not_be_listed() {
+        let found = Found {
+            devices: vec![device("a", "iPhone 17", Power::On)],
+            missing: vec!["adb が失敗しました".into()],
+            unlisted: vec![Platform::Android],
+            ..Found::default()
+        };
+        let error = found.choose(None).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("adb が失敗しました"), "{error}");
+        assert_eq!(found.choose(Some("a")).unwrap().id, "a");
+        let without_an_sdk = Found {
+            unlisted: Vec::new(),
+            ..found
+        };
+        assert_eq!(without_an_sdk.choose(None).unwrap().id, "a");
+    }
+
+    #[test]
+    fn a_name_that_two_emulators_share_means_neither() {
+        let mut devices = [
+            emulator("emulator-5554", "emulator-5554"),
+            emulator("emulator-5556", "emulator-5556"),
+        ];
+        devices[1].power = Power::Starting;
+        let error = choose(&devices, Some("Pixel_9")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(choose(&devices, None).unwrap().id, "emulator-5554");
+    }
+
+    #[test]
+    fn a_serial_is_no_name_of_another_emulator() {
+        let mut misleading = emulator("emulator-5554", "emulator-5556");
+        misleading.name = "emulator-5554".into();
+        let devices = [misleading, emulator("Pixel_9", "emulator-5554")];
+        let chosen = |wanted| choose(&devices, Some(wanted)).unwrap().id;
+        assert_eq!(chosen("emulator-5554"), "Pixel_9");
+        assert_eq!(chosen("emulator-5556"), "emulator-5554");
+    }
+
+    #[test]
+    fn an_emulator_known_from_before_keeps_no_id_that_another_has() {
+        let before = Found {
+            devices: vec![emulator("Pixel_9", "emulator-5554")],
+            ..Found::default()
+        };
+        let mut unnamed = emulator("emulator-5554", "emulator-5554");
+        unnamed.name = "emulator-5554".into();
+        let now = Found {
+            devices: vec![unnamed, emulator("Pixel_9", "emulator-5556")],
+            ..Found::default()
+        };
+        let devices = now.after(Some(&before)).devices;
+        let ids: Vec<_> = devices.iter().map(|device| device.id.as_str()).collect();
+        assert_eq!(ids, ["emulator-5554", "emulator-5556"]);
+    }
+
+    #[test]
+    fn no_two_devices_share_an_id_whatever_an_avd_is_called() {
+        let mut misleading = emulator("emulator-5554", "emulator-5558");
+        misleading.name = "emulator-5554".into();
+        let mut off = misleading.clone();
+        off.power = Power::Off;
+        off.handle = Handle::Emulator { serial: None };
+        for confusing in [misleading, off] {
+            let found = Found {
+                devices: vec![
+                    emulator("Pixel_9", "emulator-5554"),
+                    emulator("Pixel_9", "emulator-5556"),
+                    confusing,
+                ],
+                ..Found::default()
+            };
+            let devices = found.after(None).devices;
+            let ids: std::collections::BTreeSet<_> = devices.iter().map(|d| &d.id).collect();
+            assert_eq!(ids.len(), 3, "{ids:?}");
+            for device in &devices[..2] {
+                assert_eq!(choose(&devices, Some(&device.id)).unwrap(), *device);
+            }
+        }
+    }
+
+    #[test]
+    fn an_emulator_is_named_together_with_its_serial() {
+        let devices = [
+            emulator("Pixel_9", "emulator-5554"),
+            emulator("Tablet", "emulator-5556"),
+        ];
+        let named = devices[0].instance();
+        assert_eq!(choose(&devices, Some(&named)).unwrap(), devices[0]);
+        let gone = choose(&devices[1..], Some(&named)).unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
     }
 }

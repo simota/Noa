@@ -6,6 +6,8 @@ use super::{Button, Device, Element, Found, Key, LogEntry, LogQuery, Phone, Touc
 use crate::error::Result;
 use crate::frame::Rgba;
 
+const MOST_FREEZES: usize = 3;
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +116,19 @@ fn watch(
     tell: &impl Fn(ViewerNews),
     show: &impl Fn(Rgba, (f64, f64)),
 ) -> Result<()> {
+    let mut finger = None;
+    let ended = follow(phone, ordered, tell, show, &mut finger);
+    let lifted = finger.map_or(Ok(()), |at| phone.touch(Touch::Up, at));
+    ended.and(lifted)
+}
+
+fn follow(
+    phone: &mut dyn Phone,
+    ordered: &mpsc::Receiver<Order>,
+    tell: &impl Fn(ViewerNews),
+    show: &impl Fn(Rgba, (f64, f64)),
+    finger: &mut Option<(f64, f64)>,
+) -> Result<()> {
     loop {
         if let Some(image) = phone.new_picture()? {
             show(image, phone.size());
@@ -126,24 +141,51 @@ fn watch(
         for order in joined([first].into_iter().chain(ordered.try_iter())) {
             match order {
                 Order::Input(input) => {
+                    match input {
+                        Input::Touch(Touch::Down, at) => *finger = Some(at),
+                        Input::Touch(Touch::Move, at) if finger.is_some() => *finger = Some(at),
+                        Input::Touch(Touch::Up, _) => *finger = None,
+                        _ => {}
+                    }
                     if let Err(error) = give(phone, input) {
                         tell(ViewerNews::Refused(error));
                     }
                 }
                 Order::Freeze => {
-                    let frozen = phone.picture().map(|image| {
-                        let size = phone.size();
-                        show(image.clone(), size);
-                        Frozen {
-                            image,
-                            size,
-                            elements: phone.elements(),
-                        }
-                    });
+                    let frozen = freeze(phone);
+                    if let Ok(frozen) = &frozen {
+                        show(frozen.image.clone(), frozen.size);
+                    }
                     tell(ViewerNews::Frozen(frozen));
                 }
             }
         }
+    }
+}
+
+fn freeze(phone: &mut dyn Phone) -> Result<Frozen> {
+    let is_wide = |(width, height): (f64, f64)| width > height;
+    let mut tries = 1..=MOST_FREEZES;
+    loop {
+        let is_the_last = tries.next() == Some(MOST_FREEZES);
+        let image = phone.picture()?;
+        let size = phone.size();
+        let elements = phone.elements();
+        let has_turned = is_wide(size) != is_wide(phone.size());
+        if has_turned && !is_the_last {
+            continue;
+        }
+        let elements = match has_turned {
+            true => Err(super::unavailable(
+                "画面が回転しているため、要素を読めません",
+            )),
+            false => elements,
+        };
+        return Ok(Frozen {
+            image,
+            size,
+            elements,
+        });
     }
 }
 
@@ -155,13 +197,20 @@ fn joined(orders: impl Iterator<Item = Order>) -> Vec<Order> {
                 Some(Order::Input(Input::Touch(Touch::Move, last))),
                 Order::Input(Input::Touch(Touch::Move, at)),
             ) => *last = at,
-            (Some(Order::Input(Input::Text(text))), Order::Input(Input::Text(more))) => {
+            (Some(Order::Input(Input::Text(text))), Order::Input(Input::Text(more)))
+                if has_keys(text) == has_keys(&more) =>
+            {
                 text.push_str(&more);
             }
             (_, order) => joined.push(order),
         }
     }
     joined
+}
+
+fn has_keys(text: &str) -> bool {
+    let has_a_key = |c: char| matches!(c, ' '..='~' | '\n' | '\t');
+    text.replace("\r\n", "\n").chars().all(has_a_key)
 }
 
 fn give(phone: &mut dyn Phone, input: Input) -> Result<()> {
@@ -171,8 +220,7 @@ fn give(phone: &mut dyn Phone, input: Input) -> Result<()> {
         Input::Key(key) => phone.key(key),
         Input::Text(text) => {
             let text = text.replace("\r\n", "\n");
-            let has_a_key = |c: char| matches!(c, ' '..='~' | '\n' | '\t');
-            match text.chars().all(has_a_key) {
+            match has_keys(&text) {
                 true => phone.type_keys(&text),
                 false => phone.insert(&text),
             }
@@ -211,8 +259,8 @@ impl Desk {
         thread::spawn(move || {
             let done = match errand {
                 Errand::List(asked) => Done::Listed(asked, super::devices()),
-                Errand::Boot(device) => Done::Booted(device.id.clone(), device.boot()),
-                Errand::ShutDown(device) => Done::ShutDown(device.id.clone(), device.shut_down()),
+                Errand::Boot(device) => Done::Booted(device.instance(), device.boot()),
+                Errand::ShutDown(device) => Done::ShutDown(device.instance(), device.shut_down()),
                 Errand::Logs(asked, device, query) => Done::Logs(asked, device.logs(&query)),
             };
             if teller.send(done).is_ok() {
@@ -457,5 +505,96 @@ mod tests {
             *given,
             ["keys \"a\\nb\"", "insert \"a\\rb\"", "insert \"a\\u{1b}b\""]
         );
+    }
+
+    #[test]
+    fn letters_with_a_key_are_not_joined_to_those_without() {
+        let text = |text: &str| Order::Input(Input::Text(text.into()));
+        let orders = [text("a"), text("b"), text("あ"), text("い"), text("c")];
+        let joined: Vec<_> = joined(orders.into_iter())
+            .into_iter()
+            .filter_map(|order| match order {
+                Order::Input(Input::Text(text)) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(joined, ["ab", "あい", "c"]);
+    }
+
+    #[test]
+    fn a_finger_is_lifted_when_the_screen_can_no_longer_be_read() {
+        let mut phone = FakePhone {
+            pictures_that_succeed: Some(1),
+            ..FakePhone::default()
+        };
+        let (order, orders) = mpsc::channel();
+        order
+            .send(Order::Input(Input::Touch(Touch::Down, (1.0, 2.0))))
+            .unwrap();
+        let ended = watch(&mut phone, &orders, &|_| {}, &|_, _| {});
+        assert_eq!(ended.unwrap_err().message, "no picture");
+        assert_eq!(*phone.given.lock().unwrap(), ["Down 1,2", "Up 1,2"]);
+    }
+
+    struct Turning {
+        is_wide: bool,
+        turns: usize,
+    }
+
+    impl Phone for Turning {
+        fn size(&self) -> (f64, f64) {
+            match self.is_wide {
+                true => (800.0, 400.0),
+                false => (400.0, 800.0),
+            }
+        }
+        fn picture(&mut self) -> Result<Rgba> {
+            let (width, height) = if self.is_wide { (2, 1) } else { (1, 2) };
+            Ok(Rgba {
+                width,
+                height,
+                pixels: vec![0; 8],
+            })
+        }
+        fn new_picture(&mut self) -> Result<Option<Rgba>> {
+            Ok(None)
+        }
+        fn pause(&self) -> Duration {
+            Duration::ZERO
+        }
+        fn touch(&mut self, _: Touch, _: (f64, f64)) -> Result<()> {
+            Ok(())
+        }
+        fn press(&mut self, _: Button) -> Result<()> {
+            Ok(())
+        }
+        fn key(&mut self, _: Key) -> Result<()> {
+            Ok(())
+        }
+        fn type_keys(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn insert(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn elements(&mut self) -> Result<Vec<Element>> {
+            if self.turns > 0 {
+                self.turns -= 1;
+                self.is_wide = !self.is_wide;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_still_and_its_elements_are_of_the_same_turn() {
+        let turning = |turns| Turning {
+            is_wide: false,
+            turns,
+        };
+        let frozen = freeze(&mut turning(1)).unwrap();
+        assert_eq!((frozen.image.width, frozen.size), (2, (800.0, 400.0)));
+        assert!(frozen.elements.is_ok());
+        assert!(freeze(&mut turning(99)).unwrap().elements.is_err());
     }
 }

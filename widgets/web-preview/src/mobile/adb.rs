@@ -7,9 +7,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::phone::{Button, Element, Key, Phone, Touch, on_screen};
+use super::phone::{Button, Element, Key, Phone, Touch, on_screen, outcome_unknown};
 use super::program::output;
-use super::{App, Device, Handle, LogEntry, LogQuery, Platform, Power, unavailable};
+use super::{
+    App, Device, Found, Handle, LogEntry, LogQuery, Platform, Power, tell_apart, unavailable,
+};
 use crate::error::{Error, ErrorCode, Result};
 use crate::frame::Rgba;
 use crate::limits::MAX_IMAGE_SIDE;
@@ -18,11 +20,16 @@ use crate::model::{CssRect, Level};
 const QUICK: Duration = Duration::from_secs(30);
 const SLOW: Duration = Duration::from_secs(180);
 const BOOT_LOOK_INTERVAL: Duration = Duration::from_millis(500);
+/// The default of https://developer.android.com/reference/android/view/ViewConfiguration
+const LONG_PRESS: Duration = Duration::from_millis(400);
 const PICTURE_PAUSE: Duration = Duration::from_millis(100);
 /// Android draws one point as one pixel at this density.
 const POINTS_PER_INCH: f64 = 160.0;
 const BYTES_PER_PIXEL: usize = 4;
 const MOST_SAID: usize = 600;
+/// https://docs.kernel.org/admin-guide/sysctl/kernel.html#random
+const BOOT_ID: &str = "cat /proc/sys/kernel/random/boot_id 2>/dev/null";
+const REPLACED: &str = "noa-another-emulator";
 const HEADER: usize = 16;
 const RGBA_8888: u32 = 1;
 
@@ -36,6 +43,7 @@ fn tools() -> Result<Tools> {
     let usual = ["Library/Android/sdk", "Android/Sdk"];
     let usual = usual.map(|place| dirs::home_dir().map(|home| home.join(place)));
     let sdks = named.into_iter().flatten().map(PathBuf::from);
+    let sdks = sdks.filter(|sdk| sdk.is_absolute());
     for sdk in sdks.chain(usual.into_iter().flatten()) {
         let tools = Tools {
             adb: sdk.join("platform-tools/adb"),
@@ -62,20 +70,51 @@ fn text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub fn devices() -> Result<Vec<Device>> {
+pub fn is_installed() -> bool {
+    tools().is_ok()
+}
+
+pub fn devices() -> Result<Found> {
     let tools = tools()?;
     let known = output(Command::new(&tools.emulator).arg("-list-avds"), QUICK)?;
     let attached = text(output(Command::new(&tools.adb).arg("devices"), QUICK)?);
-    let name_of =
-        |serial: &str| output(&mut tools.on(serial, &["emu", "avd", "name"]), QUICK).map(text);
-    let running = running_in(&attached, name_of, |serial| has_booted(&tools, serial));
-    Ok(listing(&text(known), &running))
+    let name_of = |serial: &str| name_told_by(&tools, serial);
+    Ok(found_in(&text(known), &attached, name_of, |serial| {
+        has_booted(&tools, serial)
+    }))
+}
+
+fn name_told_by(tools: &Tools, serial: &str) -> Result<String> {
+    output(&mut tools.on(serial, &["emu", "avd", "name"]), QUICK).map(text)
+}
+
+fn replaced() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "別のエミュレーターに入れ替わりました。devices で確かめてください",
+    )
+}
+
+fn found_in(
+    known: &str,
+    attached: &str,
+    name_of: impl Fn(&str) -> Result<String>,
+    has_booted: impl Fn(&str) -> Result<bool>,
+) -> Found {
+    let running = running_in(attached, name_of, has_booted);
+    let silent = running.iter().filter(|emulator| emulator.is_silent);
+    Found {
+        devices: listing(known, &running),
+        silent: silent.map(|emulator| emulator.serial.clone()).collect(),
+        ..Found::default()
+    }
 }
 
 struct Running {
     serial: String,
     name: String,
     is_on: bool,
+    is_silent: bool,
 }
 
 fn running_in(
@@ -87,10 +126,12 @@ fn running_in(
     for (serial, is_ready) in emulators_in(attached) {
         let named = name_of(serial).ok();
         let name = named.as_deref().and_then(|named| named.lines().next());
+        let booted = (is_ready && name.is_some()).then(|| has_booted(serial));
         running.push(Running {
             serial: serial.to_owned(),
             name: name.unwrap_or(serial).trim().to_owned(),
-            is_on: name.is_some() && is_ready && has_booted(serial).unwrap_or(false),
+            is_silent: !matches!(booted, Some(Ok(_))),
+            is_on: matches!(booted, Some(Ok(true))),
         });
     }
     running
@@ -107,29 +148,22 @@ fn listing(known: &str, running: &[Running]) -> Vec<Device> {
         power: Power::Off,
         handle: Handle::Emulator { serial: None },
     });
-    let on = running.iter().map(|emulator| {
-        let Running {
-            serial,
-            name,
-            is_on,
-        } = emulator;
-        let namesakes = running.iter().filter(|other| other.name == *name);
-        let id = match namesakes.count() {
-            1 => name,
-            _ => serial,
-        };
-        Device {
-            id: id.clone(),
-            name: name.clone(),
-            os: "Android".into(),
-            platform: Platform::Android,
-            power: if *is_on { Power::On } else { Power::Starting },
-            handle: Handle::Emulator {
-                serial: Some(serial.clone()),
-            },
-        }
+    let on = running.iter().map(|emulator| Device {
+        id: emulator.name.clone(),
+        name: emulator.name.clone(),
+        os: "Android".into(),
+        platform: Platform::Android,
+        power: match emulator.is_on {
+            true => Power::On,
+            false => Power::Starting,
+        },
+        handle: Handle::Emulator {
+            serial: Some(emulator.serial.clone()),
+        },
     });
-    off.chain(on).collect()
+    let mut devices: Vec<Device> = off.chain(on).collect();
+    tell_apart(&mut devices);
+    devices
 }
 
 /// The emulator mixes its own messages, such as `INFO | …`, into the list.
@@ -163,8 +197,16 @@ pub fn boot(device: &Device) -> Result<()> {
 }
 
 fn is_on(device: &Device) -> Result<bool> {
-    let found = devices()?.into_iter().find(|found| found.id == device.id);
-    Ok(found.is_some_and(|found| found.power == Power::On))
+    let found = devices()?.devices.into_iter();
+    let mut same = found.filter(|found| is_the_same(device, found));
+    Ok(same.any(|found| found.power == Power::On))
+}
+
+fn is_the_same(device: &Device, found: &Device) -> bool {
+    match device.serial() {
+        Some(serial) => found.serial() == Some(serial),
+        None => found.name == device.name,
+    }
 }
 
 fn start_and_wait(
@@ -308,11 +350,20 @@ fn launcher_in<'a>(found: &'a str, app: &str) -> Option<&'a str> {
 }
 
 fn start(device: &Device, script: &str) -> Result<()> {
-    let said = shell(device, script, QUICK)?;
-    match said.lines().find(|line| line.starts_with("Error")) {
-        Some(reason) => Err(unavailable(format!("起動できません: {reason}"))),
-        None => Ok(()),
+    started(&shell(device, script, QUICK)?)
+}
+
+fn started(said: &str) -> Result<()> {
+    if let Some(reason) = said.lines().find(|line| line.starts_with("Error")) {
+        return Err(unavailable(format!("起動できません: {reason}")));
     }
+    if said.lines().any(|line| line == "Status: timeout") {
+        return Err(Error::new(
+            ErrorCode::Timeout,
+            "アプリの起動が時間内に終わりませんでした",
+        ));
+    }
+    Ok(())
 }
 
 pub fn terminate(device: &Device, app: &str) -> Result<()> {
@@ -394,16 +445,33 @@ fn entries_in(logged: &str) -> Vec<LogEntry> {
 }
 
 pub fn connect(device: &Device) -> Result<Box<dyn Phone>> {
-    let density = shell(device, "wm density", QUICK)?;
-    let density = last_number(&density).ok_or_else(|| unavailable("画面の密度を読めません"))?;
-    let mut phone = Emulator {
-        device: device.clone(),
-        scale: density / POINTS_PER_INCH,
-        size: (0.0, 0.0),
-        shown: None,
+    let (tools, serial) = (tools()?, serial(device)?.to_owned());
+    let has_a_name = device.name != serial;
+    if has_a_name
+        && name_told_by(&tools, &serial)?.lines().next().map(str::trim) != Some(&device.name)
+    {
+        return Err(replaced());
+    }
+    let adb = move |words: &[&str]| output(&mut tools.on(&serial, words), QUICK);
+    Ok(Box::new(connected(adb)?))
+}
+
+fn connected(adb: impl Fn(&[&str]) -> Result<Vec<u8>>) -> Result<impl Phone> {
+    let said = text(adb(&["shell", &format!("{BOOT_ID}; wm density")])?);
+    let density = last_number(&said).ok_or_else(|| unavailable("画面の密度を読めません"))?;
+    let boot = said.lines().next().filter(|line| !line.contains(' '));
+    let boot = boot.unwrap_or_default().to_owned();
+    let on_the_same_boot = move |words: &[&str]| {
+        let script = words[1..].join(" ");
+        let script =
+            format!("if [ \"$({BOOT_ID})\" = '{boot}' ]; then {script}; else echo {REPLACED}; fi");
+        let said = adb(&[words[0], &script])?;
+        match said.starts_with(REPLACED.as_bytes()) {
+            true => Err(replaced()),
+            false => Ok(said),
+        }
     };
-    phone.picture()?;
-    Ok(Box::new(phone))
+    Emulator::over(on_the_same_boot, density / POINTS_PER_INCH)
 }
 
 /// `wm density` prints the physical density and then an override, which holds.
@@ -412,16 +480,33 @@ fn last_number(said: &str) -> Option<f64> {
     number.parse().ok().filter(|number| *number > 0.0)
 }
 
-struct Emulator {
-    device: Device,
+struct Emulator<A> {
+    adb: A,
     scale: f64,
     size: (f64, f64),
     shown: Option<Rgba>,
+    pressed: Option<Instant>,
 }
 
-impl Emulator {
+impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Emulator<A> {
+    fn over(adb: A, scale: f64) -> Result<Emulator<A>> {
+        let mut phone = Emulator {
+            adb,
+            scale,
+            size: (0.0, 0.0),
+            shown: None,
+            pressed: None,
+        };
+        phone.take()?;
+        Ok(phone)
+    }
+
     fn input(&self, words: &str) -> Result<()> {
-        shell(&self.device, &format!("input {words}"), QUICK).map(drop)
+        let given = (self.adb)(&["shell", &format!("input {words}")]);
+        given.map(drop).map_err(|error| match error.code {
+            ErrorCode::Conflict => error,
+            _ => outcome_unknown(error),
+        })
     }
 
     fn pixels(&self, (x, y): (f64, f64)) -> String {
@@ -433,8 +518,7 @@ impl Emulator {
     }
 
     fn take(&mut self) -> Result<Rgba> {
-        let command = &mut tools()?.on(serial(&self.device)?, &["exec-out", "screencap"]);
-        let image = picture_in(output(command, QUICK)?)?;
+        let image = picture_in((self.adb)(&["exec-out", "screencap"])?)?;
         let points = |pixels: u32| f64::from(pixels) / self.scale;
         self.size = (points(image.width), points(image.height));
         Ok(image)
@@ -463,16 +547,22 @@ fn picture_in(mut raw: Vec<u8>) -> Result<Rgba> {
     })
 }
 
-impl Phone for Emulator {
+impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Phone for Emulator<A> {
     fn size(&self) -> (f64, f64) {
         self.size
     }
 
     fn picture(&mut self) -> Result<Rgba> {
-        self.take()
+        let image = self.take()?;
+        self.shown = Some(image.clone());
+        Ok(image)
     }
 
     fn new_picture(&mut self) -> Result<Option<Rgba>> {
+        let is_short = |pressed: Instant| pressed.elapsed() < LONG_PRESS;
+        if self.pressed.is_some_and(is_short) {
+            return Ok(None);
+        }
         let image = self.take()?;
         if self.shown.as_ref() == Some(&image) {
             return Ok(None);
@@ -491,7 +581,13 @@ impl Phone for Emulator {
             Touch::Move => "MOVE",
             Touch::Up => "UP",
         };
-        self.input(&format!("motionevent {action} {}", self.pixels(at)))
+        let given = self.input(&format!("motionevent {action} {}", self.pixels(at)));
+        match touch {
+            Touch::Down => self.pressed = Some(Instant::now()),
+            Touch::Move => {}
+            Touch::Up => self.pressed = None,
+        }
+        given
     }
 
     fn tap(&mut self, at: (f64, f64)) -> Result<()> {
@@ -539,11 +635,31 @@ impl Phone for Emulator {
     }
 
     fn elements(&mut self) -> Result<Vec<Element>> {
-        let mut command = tools()?.on(
-            serial(&self.device)?,
-            &["exec-out", "uiautomator", "dump", "/dev/tty"],
-        );
-        elements_shown(&text(output(&mut command, QUICK)?), self.scale, self.size)
+        let said = (self.adb)(&["exec-out", "wm size; uiautomator dump /dev/tty"])?;
+        let said = text(said);
+        let (width, height) = turned_size(&said).ok_or_else(|| unread(&said))?;
+        self.size = (width / self.scale, height / self.scale);
+        elements_shown(&said, self.scale, self.size)
+    }
+}
+
+fn unread(said: &str) -> Error {
+    let said: String = said.trim().chars().take(200).collect();
+    unavailable(format!("画面の要素を読めません: {said}"))
+}
+
+/// `wm size` prints the physical size and then an override, which holds, both of the
+/// screen upright. The dump after it tells the rotation in quarter turns.
+fn turned_size(said: &str) -> Option<(f64, f64)> {
+    let (sizes, dump) = said.split_once("<hierarchy rotation=\"")?;
+    let mut sizes = sizes.lines().rev();
+    let size = sizes.find_map(|line| line.split_once(" size: "))?.1;
+    let (width, height) = size.trim().split_once('x')?;
+    let (width, height) = (width.parse().ok()?, height.parse().ok()?);
+    let quarters: u32 = dump.split('"').next()?.parse().ok()?;
+    match quarters % 2 {
+        0 => Some((width, height)),
+        _ => Some((height, width)),
     }
 }
 
@@ -599,9 +715,13 @@ fn words_for_input(line: &str) -> Vec<String> {
 }
 
 fn elements_in(dump: &str, scale: f64) -> Result<Vec<Element>> {
-    if !dump.contains("<hierarchy") {
-        let said: String = dump.trim().chars().take(200).collect();
-        return Err(unavailable(format!("画面の要素を読めません: {said}")));
+    let tree = dump.split_once("<hierarchy").map(|(_, tree)| tree);
+    let is_whole = |tree: &str| {
+        let root = tree.split('>').next().unwrap_or_default();
+        root.ends_with('/') || tree.contains("</hierarchy>")
+    };
+    if !tree.is_some_and(is_whole) {
+        return Err(unread(dump));
     }
     let mut elements = Vec::new();
     let mut depth = 0;
@@ -887,5 +1007,192 @@ mod tests {
         let devices = listing("", &running_in(TWO, name, |_| Ok(true)));
         let ids: Vec<_> = devices.iter().map(|device| device.id.as_str()).collect();
         assert_eq!(ids, ["emulator-5554", "Tablet"]);
+    }
+
+    fn picture_of(width: u32, height: u32, shade: u8) -> Vec<u8> {
+        let header = [width, height, RGBA_8888, 1].map(u32::to_le_bytes).concat();
+        let pixels = vec![shade; width as usize * height as usize * BYTES_PER_PIXEL];
+        [header, pixels].concat()
+    }
+
+    #[test]
+    fn an_input_that_may_have_arrived_has_an_unknown_outcome() {
+        for code in [ErrorCode::Timeout, ErrorCode::Unavailable] {
+            let adb = |words: &[&str]| match words {
+                ["shell", _] => Err(Error::new(code, "closed")),
+                _ => Ok(picture_of(1, 2, 0)),
+            };
+            let mut phone = Emulator::over(adb, 1.0).unwrap();
+            let refused = [
+                phone.tap((0.0, 0.0)),
+                phone.key(Key::Enter),
+                phone.type_keys("a\nb"),
+            ];
+            for refused in refused {
+                let error = refused.unwrap_err();
+                assert_eq!(error.code, ErrorCode::OutcomeUnknown);
+                assert_eq!(error.message, "closed");
+            }
+        }
+    }
+
+    #[test]
+    fn an_emulator_that_does_not_say_whether_it_runs_still_does() {
+        let name = |_: &str| Ok("Pixel_9\nOK\n".into());
+        let one = "emulator-5554\tdevice\n";
+        let before = found_in("", one, name, |_| Ok(true));
+        let silent = found_in("", one, name, |_| Err(unavailable("closed")));
+        assert_eq!(silent.after(Some(&before)).devices[0].power, Power::On);
+        let restarted = found_in("", one, name, |_| Ok(false));
+        let restarted = restarted.after(Some(&before));
+        assert_eq!(restarted.devices[0].power, Power::Starting);
+    }
+
+    #[test]
+    fn a_starting_emulator_is_the_same_once_it_tells_its_name() {
+        let silent = |_: &str| Err(unavailable("closed"));
+        let named = |_: &str| Ok("Pixel_9\nOK\n".into());
+        let one = "emulator-5554\tdevice\n";
+        let early = found_in("Pixel_9\n", one, silent, |_| Ok(false)).devices;
+        let late = found_in("Pixel_9\n", one, named, |_| Ok(true)).devices;
+        let starting = early.iter().find(|device| device.serial().is_some());
+        assert!(is_the_same(starting.unwrap(), &late[0]));
+        let two = found_in("", TWO, named, |_| Ok(true)).devices;
+        assert!(is_the_same(&late[0], &two[0]));
+        assert!(!is_the_same(&late[0], &two[1]));
+        let off = &listing("Pixel_9\n", &[])[0];
+        assert!(is_the_same(off, &late[0]));
+    }
+
+    #[test]
+    fn elements_are_told_on_the_screen_as_it_is_turned_now() {
+        let dump = r#"<hierarchy rotation="1"><node index="0" class="android.widget.Button" text="right" bounds="[2000,100][2300,200]" /><node index="1" class="android.widget.Button" text="under" bounds="[0,1200][300,1300]" /></hierarchy>"#;
+        let adb = |words: &[&str]| match words.concat().contains("uiautomator") {
+            true => Ok(format!("Physical size: 1080x2400\n{dump}").into_bytes()),
+            false => Ok(picture_of(1080, 2400, 0)),
+        };
+        let mut phone = Emulator::over(adb, 1.0).unwrap();
+        let elements = phone.elements().unwrap();
+        let labels: Vec<_> = elements.iter().filter_map(|e| e.label.as_deref()).collect();
+        assert_eq!(labels, ["right"]);
+        assert_eq!(phone.size(), (2400.0, 1080.0));
+    }
+
+    #[test]
+    fn no_picture_is_waited_for_while_a_press_is_short() {
+        let shades = std::cell::Cell::new(0);
+        let adb = |words: &[&str]| match words {
+            ["exec-out", "screencap"] => {
+                shades.set(shades.get() + 1);
+                Ok(picture_of(1, 2, shades.get()))
+            }
+            _ => Ok(Vec::new()),
+        };
+        let mut phone = Emulator::over(adb, 1.0).unwrap();
+        phone.touch(Touch::Down, (0.0, 0.0)).unwrap();
+        assert!(phone.new_picture().unwrap().is_none());
+        assert_eq!(shades.get(), 1);
+        phone.touch(Touch::Up, (0.0, 0.0)).unwrap();
+        assert!(phone.new_picture().unwrap().is_some());
+        phone.touch(Touch::Down, (0.0, 0.0)).unwrap();
+        thread::sleep(Duration::from_millis(450));
+        assert!(phone.new_picture().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_screen_that_returns_to_what_it_was_before_a_still_is_new() {
+        let shades = std::cell::Cell::new(1);
+        let adb = |_: &[&str]| Ok(picture_of(1, 2, shades.get()));
+        let mut phone = Emulator::over(adb, 1.0).unwrap();
+        assert!(phone.new_picture().unwrap().is_some());
+        shades.set(2);
+        phone.picture().unwrap();
+        shades.set(1);
+        assert!(phone.new_picture().unwrap().is_some());
+    }
+
+    #[test]
+    fn no_other_device_is_taken_while_an_emulator_does_not_say_how_it_is() {
+        let name = |serial: &str| Ok(format!("avd-of-{serial}\nOK\n"));
+        let nameless = |serial: &str| match serial {
+            "emulator-5554" => Err(unavailable("closed")),
+            _ => name(serial),
+        };
+        let first_is = |answer: Result<bool>| {
+            move |serial: &str| match serial {
+                "emulator-5554" => answer.clone(),
+                _ => Ok(true),
+            }
+        };
+        let offline = TWO.replacen("device", "offline", 1);
+        let unknown = [
+            found_in("", TWO, name, first_is(Err(unavailable("closed")))),
+            found_in("", TWO, nameless, first_is(Ok(true))),
+            found_in("", &offline, name, first_is(Ok(true))),
+        ];
+        for found in unknown {
+            let error = found.choose(None).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.message.contains("emulator-5554"), "{error}");
+            assert!(found.choose(Some("emulator-5556")).is_ok());
+        }
+        let starting = found_in("", TWO, name, first_is(Ok(false)));
+        assert_eq!(starting.choose(None).unwrap().id, "avd-of-emulator-5556");
+    }
+
+    #[test]
+    fn an_emulator_whose_connection_drops_for_a_while_still_runs() {
+        let name = |_: &str| Ok("Pixel_9\nOK\n".into());
+        let before = found_in("", "emulator-5554\tdevice\n", name, |_| Ok(true));
+        let offline = found_in("", "emulator-5554\toffline\n", name, |_| Ok(true));
+        assert_eq!(offline.after(Some(&before)).devices[0].power, Power::On);
+    }
+
+    #[test]
+    fn an_emulator_that_took_the_serial_of_another_gets_no_input() {
+        let boot = std::cell::Cell::new("first");
+        let inputs = std::cell::Cell::new(0);
+        let adb = |words: &[&str]| {
+            let device = format!(
+                r"cat() {{ echo {}; }}
+wm() {{ echo 'Physical density: 160'; }}
+screencap() {{ printf '\1\0\0\0\1\0\0\0\1\0\0\0\1\0\0\0abcd'; }}
+input() {{ echo arrived; }}
+{}",
+                boot.get(),
+                words[1..].join(" ")
+            );
+            let said = output(Command::new("/bin/sh").args(["-c", &device]), QUICK)?;
+            inputs.set(inputs.get() + usize::from(said == b"arrived\n"));
+            Ok(said)
+        };
+        let mut phone = connected(adb).unwrap();
+        phone.tap((0.0, 0.0)).unwrap();
+        assert_eq!(inputs.get(), 1);
+        boot.set("second");
+        assert_eq!(phone.tap((0.0, 0.0)).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(inputs.get(), 1);
+        assert_eq!(phone.new_picture().unwrap_err().code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn an_app_that_does_not_come_up_in_time_has_not_started() {
+        let said = "Starting: Intent { act=android.intent.action.VIEW dat=slow://x/... }\nStatus: timeout\nLaunchState: UNKNOWN (-1)\nActivity: com.example.droid/.Slow\nWaitTime: 10009\nComplete\n";
+        assert_eq!(started(said).unwrap_err().code, ErrorCode::Timeout);
+        assert!(started(&said.replace("timeout", "ok")).is_ok());
+    }
+
+    #[test]
+    fn a_dump_that_breaks_off_is_no_list_of_elements() {
+        let whole = r#"<hierarchy rotation="0"><node index="0" class="android.widget.FrameLayout" bounds="[0,0][10,10]"><node index="0" class="android.widget.Button" bounds="[0,0][5,5]" /></node></hierarchy>"#;
+        assert_eq!(elements_in(whole, 1.0).unwrap().len(), 2);
+        for end in ["</node></hierarchy>", "</hierarchy>"] {
+            let broken = whole.strip_suffix(end).unwrap();
+            assert!(elements_in(broken, 1.0).is_err(), "{broken}");
+        }
+        assert_eq!(
+            elements_in(r#"<hierarchy rotation="0" />"#, 1.0),
+            Ok(Vec::new())
+        );
     }
 }

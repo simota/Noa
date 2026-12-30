@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use web_preview::frame::Rgba;
 use web_preview::mobile::prompt::{Note, Place};
 use web_preview::mobile::{Device, Element, Found, Handle, Platform, Power};
@@ -52,7 +54,7 @@ pub(super) const BOOT_FAILURE: &str = "simctl が失敗しました（exit statu
 
 pub(super) fn still() -> Still {
     Still {
-        image: picture(),
+        image: Arc::new(picture()),
         size: SIZE,
         elements: elements(),
         trouble: None,

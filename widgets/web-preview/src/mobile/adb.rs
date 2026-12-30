@@ -4,9 +4,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::camera::Camera;
+use super::live::Shot;
 use super::phone::{Button, Element, Key, Phone, Touch, on_screen, outcome_unknown};
 use super::program::output;
 use super::{
@@ -21,7 +24,7 @@ const QUICK: Duration = Duration::from_secs(30);
 const SLOW: Duration = Duration::from_secs(180);
 const BOOT_LOOK_INTERVAL: Duration = Duration::from_millis(500);
 /// The default of https://developer.android.com/reference/android/view/ViewConfiguration
-const LONG_PRESS: Duration = Duration::from_millis(400);
+pub(super) const LONG_PRESS: Duration = Duration::from_millis(400);
 const PICTURE_PAUSE: Duration = Duration::from_millis(100);
 /// Android draws one point as one pixel at this density.
 const POINTS_PER_INCH: f64 = 160.0;
@@ -33,6 +36,7 @@ const REPLACED: &str = "noa-another-emulator";
 const HEADER: usize = 16;
 const RGBA_8888: u32 = 1;
 
+#[derive(Clone)]
 struct Tools {
     adb: PathBuf,
     emulator: PathBuf,
@@ -453,10 +457,20 @@ pub fn connect(device: &Device) -> Result<Box<dyn Phone>> {
         return Err(replaced());
     }
     let adb = move |words: &[&str]| output(&mut tools.on(&serial, words), QUICK);
-    Ok(Box::new(connected(adb)?))
+    let mut phone = connected(adb)?;
+    phone.camera = Some(Arc::new(Screen {
+        adb: phone.adb.clone(),
+        scale: phone.scale,
+        size: phone.size.clone(),
+    }));
+    Ok(Box::new(phone))
 }
 
-fn connected(adb: impl Fn(&[&str]) -> Result<Vec<u8>>) -> Result<impl Phone> {
+/// Runs adb with the words for the emulator and gives what it printed.
+trait Adb: Fn(&[&str]) -> Result<Vec<u8>> {}
+impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Adb for A {}
+
+fn connected<A: Adb + Clone>(adb: A) -> Result<Emulator<impl Adb + Clone + use<A>>> {
     let said = text(adb(&["shell", &format!("{BOOT_ID}; wm density")])?);
     let density = last_number(&said).ok_or_else(|| unavailable("画面の密度を読めません"))?;
     let boot = said.lines().next().filter(|line| !line.contains(' '));
@@ -480,22 +494,59 @@ fn last_number(said: &str) -> Option<f64> {
     number.parse().ok().filter(|number| *number > 0.0)
 }
 
+type SharedSize = Arc<Mutex<(f64, f64)>>;
+
+fn locked(size: &SharedSize) -> MutexGuard<'_, (f64, f64)> {
+    size.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Emulator<A> {
     adb: A,
     scale: f64,
-    size: (f64, f64),
+    size: SharedSize,
     shown: Option<Rgba>,
     pressed: Option<Instant>,
+    camera: Option<Arc<dyn Camera>>,
 }
 
-impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Emulator<A> {
+struct Screen<A> {
+    adb: A,
+    scale: f64,
+    size: SharedSize,
+}
+
+impl<A: Adb + Send + Sync> Camera for Screen<A> {
+    fn take(&self) -> Result<Shot> {
+        let image = captured(&self.adb)?;
+        Ok(Shot {
+            size: size_of(&image, self.scale),
+            image: Arc::new(image),
+        })
+    }
+
+    fn is_newest(&self, shot: &Shot) {
+        *locked(&self.size) = shot.size;
+    }
+}
+
+fn captured(adb: &impl Adb) -> Result<Rgba> {
+    picture_in(adb(&["exec-out", "screencap"])?)
+}
+
+fn size_of(image: &Rgba, scale: f64) -> (f64, f64) {
+    let points = |pixels: u32| f64::from(pixels) / scale;
+    (points(image.width), points(image.height))
+}
+
+impl<A: Adb> Emulator<A> {
     fn over(adb: A, scale: f64) -> Result<Emulator<A>> {
         let mut phone = Emulator {
             adb,
             scale,
-            size: (0.0, 0.0),
+            size: SharedSize::default(),
             shown: None,
             pressed: None,
+            camera: None,
         };
         phone.take()?;
         Ok(phone)
@@ -514,13 +565,13 @@ impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Emulator<A> {
             let last = (side * self.scale).round() - 1.0;
             (at * self.scale).floor().clamp(0.0, last)
         };
-        format!("{} {}", pixel(x, self.size.0), pixel(y, self.size.1))
+        let (width, height) = self.size();
+        format!("{} {}", pixel(x, width), pixel(y, height))
     }
 
     fn take(&mut self) -> Result<Rgba> {
-        let image = picture_in((self.adb)(&["exec-out", "screencap"])?)?;
-        let points = |pixels: u32| f64::from(pixels) / self.scale;
-        self.size = (points(image.width), points(image.height));
+        let image = captured(&self.adb)?;
+        *locked(&self.size) = size_of(&image, self.scale);
         Ok(image)
     }
 }
@@ -547,9 +598,9 @@ fn picture_in(mut raw: Vec<u8>) -> Result<Rgba> {
     })
 }
 
-impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Phone for Emulator<A> {
+impl<A: Adb> Phone for Emulator<A> {
     fn size(&self) -> (f64, f64) {
-        self.size
+        *locked(&self.size)
     }
 
     fn picture(&mut self) -> Result<Rgba> {
@@ -638,8 +689,13 @@ impl<A: Fn(&[&str]) -> Result<Vec<u8>>> Phone for Emulator<A> {
         let said = (self.adb)(&["exec-out", "wm size; uiautomator dump /dev/tty"])?;
         let said = text(said);
         let (width, height) = turned_size(&said).ok_or_else(|| unread(&said))?;
-        self.size = (width / self.scale, height / self.scale);
-        elements_shown(&said, self.scale, self.size)
+        let size = (width / self.scale, height / self.scale);
+        *locked(&self.size) = size;
+        elements_shown(&said, self.scale, size)
+    }
+
+    fn camera(&self) -> Option<Arc<dyn Camera>> {
+        self.camera.clone()
     }
 }
 
@@ -1097,6 +1153,31 @@ mod tests {
         phone.touch(Touch::Down, (0.0, 0.0)).unwrap();
         thread::sleep(Duration::from_millis(450));
         assert!(phone.new_picture().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_tap_fits_the_newest_picture_taken_beside_it() {
+        let taps = Mutex::new(Vec::new());
+        let adb = |words: &[&str]| {
+            if words[0] == "shell" {
+                taps.lock().unwrap().push(words[1].to_owned());
+            }
+            Ok(picture_of(1, 2, 0))
+        };
+        let mut phone = Emulator::over(adb, 1.0).unwrap();
+        let turned = Screen {
+            adb: |_: &[&str]| Ok(picture_of(4, 2, 0)),
+            scale: 2.0,
+            size: phone.size.clone(),
+        };
+        let shot = turned.take().unwrap();
+        assert_eq!((shot.size, phone.size()), ((2.0, 1.0), (1.0, 2.0)));
+        phone.tap((3.0, 1.0)).unwrap();
+        turned.is_newest(&shot);
+        assert_eq!(phone.size(), (2.0, 1.0));
+        phone.scale = 2.0;
+        phone.tap((1.5, 0.5)).unwrap();
+        assert_eq!(*taps.lock().unwrap(), ["input tap 0 1", "input tap 3 1"]);
     }
 
     #[test]

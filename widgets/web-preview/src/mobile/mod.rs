@@ -1,6 +1,7 @@
 pub mod adb;
 #[cfg(all(target_os = "macos", feature = "native"))]
 mod bridge;
+pub mod camera;
 pub mod cli;
 pub mod live;
 pub mod phone;

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::camera::Camera;
 use super::{Button, Device, Element, Handle, Key, Phone, Platform, Power, Touch};
 use crate::error::{Error, ErrorCode, Result};
 use crate::frame::Rgba;
@@ -44,6 +45,7 @@ pub struct FakePhone {
     pub refused: Option<usize>,
     pub looks_that_succeed: Option<usize>,
     pub pictures_that_succeed: Option<usize>,
+    pub camera: Option<Arc<dyn Camera>>,
 }
 
 impl FakePhone {
@@ -93,6 +95,9 @@ impl Phone for FakePhone {
     }
     fn insert(&mut self, text: &str) -> Result<()> {
         self.note(format!("insert {text:?}"))
+    }
+    fn camera(&self) -> Option<Arc<dyn Camera>> {
+        self.camera.clone()
     }
     fn elements(&mut self) -> Result<Vec<Element>> {
         match &mut self.looks_that_succeed {

@@ -4,7 +4,7 @@
 
 - slug: copy-mode
 - title: Keyboard-Only Copy Mode
-- status: locked (2026-07-13)
+- status: locked (2026-07-13); motions added (2026-12-30, see "Increment 2")
 - owner: shingo.imota
 - build-path: apex (recommended for the record; execution requires separate instructions)
 
@@ -118,7 +118,7 @@ All lower layers already exist. The implementation extends those layers without 
 
 In scope: Direct shift+Arrow gesture entry / `copy_mode` action entry / Arrow movement + x clamping + automatic edge scrolling + boundary no-op / Shift selection extension (editor semantics) / Enter to copy + return to live view / two-stage Esc / exit-and-passthrough for unbound keys / normal execution of keybind chords / fixed viewport against pty output / eviction tracking + clamping / exit on resize, mouse action, or focus switch / alt-screen guard (gesture passthrough; action entry only) / hollow-block cursor + shell-cursor suppression / overlay exclusion / reassignment and unbinding of default bindings through config.
 
-Out of scope (v1): Word/line motions (`w`/`b`/`e`, `0`/`$`/`V`, etc.) / page or boundary jumps (in-mode keys such as PageUp/`g`/`G`) / search integration (`/`, `n`, `N`) / remain in mode after yank (`y`) / configurable in-mode keys (sequential bindings) / selection remapping across reflow (preserving selection across resize) / rectangular selection / sticky column / mode indicator UI / changes to writing through OSC 52.
+Out of scope (v1; Increment 2 below adds the word, line, page and boundary motions, on editor keys): Word/line motions (`w`/`b`/`e`, `0`/`$`/`V`, etc.) / page or boundary jumps (in-mode keys such as PageUp/`g`/`G`) / search integration (`/`, `n`, `N`) / remain in mode after yank (`y`) / configurable in-mode keys (sequential bindings) / selection remapping across reflow (preserving selection across resize) / rectangular selection / sticky column / mode indicator UI / changes to writing through OSC 52.
 
 ## Considered but Rejected
 
@@ -133,7 +133,19 @@ Out of scope (v1): Word/line motions (`w`/`b`/`e`, `0`/`$`/`V`, etc.) / page or 
 ## Open Questions / Deferred Decisions
 
 - None (all 11 findings from the Spec Quality Gate have been resolved; zero items were parked).
-- The order for revisiting future increments (out-of-scope items) will be decided separately at build time: word/line motions → search integration → selection remapping across reflow.
+- The order for revisiting future increments (out-of-scope items) will be decided separately at build time: word/line motions (done, Increment 2) → search integration → selection remapping across reflow.
+
+## Increment 2 — Motions and Line Selection (2026-12-30)
+
+The keys are listed in `docs/KEYBINDINGS.md` ("Copy Mode"). Decisions:
+
+- Editor keys, not vim letters. FR-10 (a typed character exits and reaches the shell) stays as it is, so no printable key acts in the mode. Selecting a line takes a chord: ⌘L on macOS; Alt+L elsewhere, because Ctrl+L is the shell's clear and Ctrl+Shift+L opens the Session Overview.
+- Shift extends and an unshifted motion clears the selection first, as FR-3/FR-4 say for arrows. A motion with nowhere to go moves neither cursor nor viewport.
+- Word motions stop on a word's first cell going back and on its last going forward: the selection is inclusive, so extending from a word's start selects exactly the word. Word cells are those of a double-click (`selection-word-chars`), and a word goes on across a soft wrap.
+- Row start and end are those of the screen row. The line selection covers the logical line (the wrap chain) at full width, as a triple click does; repeated, it grows by one line in the direction the selection was made.
+- PageDown, the end of the output and the line selection stop at the last row with content: the blank rows below it would be copied as newlines.
+- Input priority: the new keys take the place of a `scroll.*` binding (⇧Home, ⇧End, ⇧PageUp and ⇧PageDown by default) while the mode is active, and give way to a key bound to any other command.
+- `copy_mode:line` has no default chord. Outside the mode it enters with the cursor's line selected. Being an explicit action like `copy_mode`, it also works on the alternate screen.
 
 ## Build-Path Decision
 

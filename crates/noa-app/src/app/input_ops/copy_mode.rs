@@ -3,7 +3,8 @@ use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyModeFixedKey {
-    Move(noa_grid::CopyDirection, bool),
+    Move(noa_grid::CopyMotion, bool),
+    SelectLine,
     CopyAndExit,
     Cancel,
 }
@@ -35,7 +36,10 @@ fn copy_mode_should_suppress_repeat(repeat: bool, exit_press_consumed: bool) -> 
 }
 
 fn copy_mode_fixed_key_blocks_repeat(key: CopyModeFixedKey) -> bool {
-    !matches!(key, CopyModeFixedKey::Move(..))
+    matches!(
+        key,
+        CopyModeFixedKey::CopyAndExit | CopyModeFixedKey::Cancel
+    )
 }
 
 pub(in crate::app) fn copy_mode_should_exit_for_pty_bytes(
@@ -110,30 +114,82 @@ fn repair_and_capture_copy_mode_selection(
     terminal.active().selection_snapshot()
 }
 
-fn copy_mode_fixed_key(key: &Key, modifiers: ModifiersState) -> Option<CopyModeFixedKey> {
-    let extend = modifiers == ModifiersState::SHIFT;
-    if !modifiers.is_empty() && !extend {
-        return None;
-    }
-    match key {
-        Key::Named(NamedKey::ArrowLeft) => Some(CopyModeFixedKey::Move(
-            noa_grid::CopyDirection::Left,
-            extend,
-        )),
-        Key::Named(NamedKey::ArrowRight) => Some(CopyModeFixedKey::Move(
-            noa_grid::CopyDirection::Right,
-            extend,
-        )),
-        Key::Named(NamedKey::ArrowUp) => {
-            Some(CopyModeFixedKey::Move(noa_grid::CopyDirection::Up, extend))
+/// The keys copy mode acts on: the arrow, Home, End and Page keys as a text
+/// editor on the platform reads them, Shift extending the selection.
+/// Printable keys stay out of it (spec copy-mode FR-10: typing leaves the
+/// mode and reaches the shell), so selecting a line takes a chord.
+fn copy_mode_fixed_key(
+    key: &Key,
+    modifiers: ModifiersState,
+    macos: bool,
+) -> Option<CopyModeFixedKey> {
+    use noa_grid::{CopyDirection, CopyMotion};
+
+    let (word, buffer, line) = if macos {
+        (
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+            ModifiersState::SUPER,
+        )
+    } else {
+        // Not Ctrl+L: that is the shell's clear.
+        (
+            ModifiersState::CONTROL,
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+        )
+    };
+    let extend = modifiers.shift_key();
+    let chord = modifiers - ModifiersState::SHIFT;
+    let motion = match key {
+        Key::Character(text) if modifiers == line && text.eq_ignore_ascii_case("l") => {
+            return Some(CopyModeFixedKey::SelectLine);
         }
-        Key::Named(NamedKey::ArrowDown) => Some(CopyModeFixedKey::Move(
-            noa_grid::CopyDirection::Down,
-            extend,
-        )),
-        Key::Named(NamedKey::Enter) if modifiers.is_empty() => Some(CopyModeFixedKey::CopyAndExit),
-        Key::Named(NamedKey::Escape) if modifiers.is_empty() => Some(CopyModeFixedKey::Cancel),
-        _ => None,
+        Key::Named(NamedKey::Enter) if modifiers.is_empty() => {
+            return Some(CopyModeFixedKey::CopyAndExit);
+        }
+        Key::Named(NamedKey::Escape) if modifiers.is_empty() => {
+            return Some(CopyModeFixedKey::Cancel);
+        }
+        Key::Named(named) if chord.is_empty() => match named {
+            NamedKey::ArrowLeft => CopyMotion::Cell(CopyDirection::Left),
+            NamedKey::ArrowRight => CopyMotion::Cell(CopyDirection::Right),
+            NamedKey::ArrowUp => CopyMotion::Cell(CopyDirection::Up),
+            NamedKey::ArrowDown => CopyMotion::Cell(CopyDirection::Down),
+            NamedKey::Home => CopyMotion::RowStart,
+            NamedKey::End => CopyMotion::RowEnd,
+            NamedKey::PageUp => CopyMotion::PageUp,
+            NamedKey::PageDown => CopyMotion::PageDown,
+            _ => return None,
+        },
+        Key::Named(NamedKey::ArrowLeft) if chord == word => CopyMotion::WordStart,
+        Key::Named(NamedKey::ArrowRight) if chord == word => CopyMotion::WordEnd,
+        Key::Named(NamedKey::Home) if chord == buffer => CopyMotion::BufferStart,
+        Key::Named(NamedKey::End) if chord == buffer => CopyMotion::BufferEnd,
+        // A Mac laptop has Home and End only behind Fn.
+        Key::Named(NamedKey::ArrowLeft) if macos && chord == ModifiersState::SUPER => {
+            CopyMotion::RowStart
+        }
+        Key::Named(NamedKey::ArrowRight) if macos && chord == ModifiersState::SUPER => {
+            CopyMotion::RowEnd
+        }
+        _ => return None,
+    };
+    Some(CopyModeFixedKey::Move(motion, extend))
+}
+
+/// Whether `fixed` gives way to `bound`, the command its chord has outside
+/// copy mode. Arrow, Enter and Escape never do. The other keys take over only
+/// viewport scrolling (Shift+Home and the like), whose place their motions
+/// take; a chord the user bound to anything else keeps its command.
+fn copy_mode_fixed_key_yields(fixed: CopyModeFixedKey, bound: Option<AppCommand>) -> bool {
+    match fixed {
+        CopyModeFixedKey::Move(noa_grid::CopyMotion::Cell(_), _)
+        | CopyModeFixedKey::CopyAndExit
+        | CopyModeFixedKey::Cancel => false,
+        CopyModeFixedKey::Move(..) | CopyModeFixedKey::SelectLine => {
+            bound.is_some_and(|command| !matches!(command, AppCommand::ScrollViewport(_)))
+        }
     }
 }
 
@@ -152,8 +208,14 @@ fn copy_mode_state_for_start(
         return None;
     }
     let mut state = noa_grid::CopyModeState::enter(terminal)?;
-    if let CopyModeAction::Extend(direction) = action {
-        state.move_cursor(terminal, direction, true);
+    match action {
+        CopyModeAction::CursorOnly => {}
+        CopyModeAction::Extend(direction) => {
+            state.move_cursor(terminal, direction, true);
+        }
+        CopyModeAction::SelectLine => {
+            state.select_line(terminal);
+        }
     }
     Some(state)
 }
@@ -278,6 +340,48 @@ impl App {
         if modal_opened {
             self.end_copy_mode();
         }
+    }
+
+    /// Run a copy-mode command: enter the mode, or, when `window_id` is in it
+    /// already, take in the line. The other actions only enter.
+    pub(in crate::app) fn run_copy_mode_action(
+        &mut self,
+        window_id: WindowId,
+        action: CopyModeAction,
+    ) {
+        if self
+            .copy_mode
+            .as_ref()
+            .is_none_or(|session| session.window_id != window_id)
+        {
+            self.start_copy_mode(window_id, action);
+        } else if action == CopyModeAction::SelectLine {
+            self.update_copy_mode(|state, terminal| {
+                state.select_line(terminal);
+            });
+        }
+    }
+
+    /// Change the active session's state under its terminal's lock, then
+    /// redraw, dropping a held frame if the change scrolled the viewport.
+    fn update_copy_mode(
+        &mut self,
+        update: impl FnOnce(&mut noa_grid::CopyModeState, &mut Terminal),
+    ) {
+        let Some(session) = self.copy_mode.as_mut() else {
+            return;
+        };
+        let (window_id, pane_id) = (session.window_id, session.pane_id);
+        let viewport_changed = {
+            let mut terminal = session.terminal.lock();
+            let viewport_before = terminal.viewport_offset();
+            update(&mut session.state, &mut terminal);
+            terminal.viewport_offset() != viewport_before
+        };
+        if viewport_changed {
+            self.invalidate_copy_mode_held_snapshot(window_id, pane_id);
+        }
+        self.request_window_redraw(window_id);
     }
 
     /// Returns `false` when the command was rejected. Keyboard callers use
@@ -496,27 +600,27 @@ impl App {
             return false;
         }
 
-        if let Some(fixed) = copy_mode_fixed_key(&event.logical_key, self.modifiers) {
+        let bound = self.keybinds.resolve(&event.logical_key, self.modifiers);
+        let fixed = copy_mode_fixed_key(
+            &event.logical_key,
+            self.modifiers,
+            cfg!(target_os = "macos"),
+        )
+        .filter(|&fixed| !copy_mode_fixed_key_yields(fixed, bound));
+        if let Some(fixed) = fixed {
             self.copy_mode_suppressed_releases
                 .insert(event.physical_key);
             if copy_mode_fixed_key_blocks_repeat(fixed) {
                 self.copy_mode_suppressed_repeats.insert(event.physical_key);
             }
             match fixed {
-                CopyModeFixedKey::Move(direction, extend) => {
-                    let viewport_changed = self.copy_mode.as_mut().is_some_and(|session| {
-                        let mut terminal = session.terminal.lock();
-                        let viewport_before = terminal.viewport_offset();
-                        session.state.move_cursor(&mut terminal, direction, extend);
-                        terminal.viewport_offset() != viewport_before
+                CopyModeFixedKey::Move(motion, extend) => {
+                    self.update_copy_mode(|state, terminal| {
+                        state.apply_motion(terminal, motion, extend);
                     });
-                    if viewport_changed
-                        && let Some(pane_id) =
-                            self.copy_mode.as_ref().map(|session| session.pane_id)
-                    {
-                        self.invalidate_copy_mode_held_snapshot(window_id, pane_id);
-                    }
-                    self.request_window_redraw(window_id);
+                }
+                CopyModeFixedKey::SelectLine => {
+                    self.run_copy_mode_action(window_id, CopyModeAction::SelectLine);
                 }
                 CopyModeFixedKey::CopyAndExit => {
                     let selected_text = self.copy_mode.as_mut().and_then(|session| {
@@ -543,10 +647,11 @@ impl App {
             return true;
         }
 
-        if let Some(command) = self.keybinds.resolve(&event.logical_key, self.modifiers) {
+        if let Some(command) = bound {
             self.copy_mode_suppressed_releases
                 .insert(event.physical_key);
-            if matches!(command, AppCommand::CopyMode(_)) {
+            if let AppCommand::CopyMode(action) = command {
+                self.run_copy_mode_action(window_id, action);
                 return true;
             }
             self.handle_app_command(event_loop, command, CommandOrigin::TerminalWindow);
@@ -587,34 +692,146 @@ impl App {
 mod tests {
     use super::*;
 
+    use noa_grid::{CopyDirection, CopyMotion};
+
     #[test]
     fn fixed_keys_use_only_each_events_shift_bit() {
+        for macos in [false, true] {
+            let arrow_right = Key::Named(NamedKey::ArrowRight);
+            assert_eq!(
+                copy_mode_fixed_key(&arrow_right, ModifiersState::SHIFT, macos),
+                Some(CopyModeFixedKey::Move(
+                    CopyMotion::Cell(CopyDirection::Right),
+                    true
+                ))
+            );
+            assert_eq!(
+                copy_mode_fixed_key(&arrow_right, ModifiersState::empty(), macos),
+                Some(CopyModeFixedKey::Move(
+                    CopyMotion::Cell(CopyDirection::Right),
+                    false
+                ))
+            );
+            assert_eq!(
+                copy_mode_fixed_key(
+                    &arrow_right,
+                    ModifiersState::SHIFT | ModifiersState::SUPER | ModifiersState::ALT,
+                    macos
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn motion_chords_follow_the_platform_and_shift_extends() {
+        const NONE: ModifiersState = ModifiersState::empty();
+        const CTRL: ModifiersState = ModifiersState::CONTROL;
+        const ALT: ModifiersState = ModifiersState::ALT;
+        const CMD: ModifiersState = ModifiersState::SUPER;
+        // (key, modifiers off macOS, modifiers on macOS, motion)
+        for (key, linux, macos, motion) in [
+            (NamedKey::Home, NONE, NONE, CopyMotion::RowStart),
+            (NamedKey::End, NONE, NONE, CopyMotion::RowEnd),
+            (NamedKey::PageUp, NONE, NONE, CopyMotion::PageUp),
+            (NamedKey::PageDown, NONE, NONE, CopyMotion::PageDown),
+            (NamedKey::ArrowLeft, CTRL, ALT, CopyMotion::WordStart),
+            (NamedKey::ArrowRight, CTRL, ALT, CopyMotion::WordEnd),
+            (NamedKey::Home, CTRL, CMD, CopyMotion::BufferStart),
+            (NamedKey::End, CTRL, CMD, CopyMotion::BufferEnd),
+        ] {
+            for (on_macos, modifiers) in [(false, linux), (true, macos)] {
+                for extend in [false, true] {
+                    let shift = if extend { ModifiersState::SHIFT } else { NONE };
+                    assert_eq!(
+                        copy_mode_fixed_key(&Key::Named(key), modifiers | shift, on_macos),
+                        Some(CopyModeFixedKey::Move(motion, extend)),
+                        "{key:?} macos={on_macos}"
+                    );
+                }
+            }
+        }
+        let left = Key::Named(NamedKey::ArrowLeft);
         assert_eq!(
-            copy_mode_fixed_key(&Key::Named(NamedKey::ArrowRight), ModifiersState::SHIFT),
-            Some(CopyModeFixedKey::Move(noa_grid::CopyDirection::Right, true))
+            copy_mode_fixed_key(&left, CMD, true),
+            Some(CopyModeFixedKey::Move(CopyMotion::RowStart, false))
+        );
+        assert_eq!(copy_mode_fixed_key(&left, CMD, false), None);
+        assert_eq!(copy_mode_fixed_key(&left, CTRL, true), None);
+    }
+
+    #[test]
+    fn typed_characters_and_shell_chords_are_not_fixed_keys() {
+        let l = Key::Character("l".into());
+        assert_eq!(
+            copy_mode_fixed_key(&l, ModifiersState::ALT, false),
+            Some(CopyModeFixedKey::SelectLine)
         );
         assert_eq!(
-            copy_mode_fixed_key(&Key::Named(NamedKey::ArrowRight), ModifiersState::empty()),
-            Some(CopyModeFixedKey::Move(
-                noa_grid::CopyDirection::Right,
-                false
-            ))
+            copy_mode_fixed_key(&l, ModifiersState::SUPER, true),
+            Some(CopyModeFixedKey::SelectLine)
         );
-        assert_eq!(
-            copy_mode_fixed_key(
-                &Key::Named(NamedKey::ArrowRight),
-                ModifiersState::SHIFT | ModifiersState::SUPER
-            ),
-            None
-        );
+        for macos in [false, true] {
+            for modifiers in [
+                ModifiersState::empty(),
+                ModifiersState::SHIFT,
+                ModifiersState::CONTROL,
+            ] {
+                assert_eq!(copy_mode_fixed_key(&l, modifiers, macos), None);
+            }
+            for key in ["w", "b", "0", "$", "g", " "] {
+                assert_eq!(
+                    copy_mode_fixed_key(
+                        &Key::Character(key.into()),
+                        ModifiersState::empty(),
+                        macos
+                    ),
+                    None
+                );
+            }
+            assert_eq!(
+                copy_mode_fixed_key(&Key::Named(NamedKey::Enter), ModifiersState::SHIFT, macos),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn motions_replace_scroll_bindings_but_not_other_commands() {
+        let row_start = CopyModeFixedKey::Move(CopyMotion::RowStart, true);
+        let scroll = Some(AppCommand::ScrollViewport(ViewportScroll::Top));
+        let bound = Some(AppCommand::NewTab);
+        for fixed in [row_start, CopyModeFixedKey::SelectLine] {
+            assert!(!copy_mode_fixed_key_yields(fixed, None));
+            assert!(!copy_mode_fixed_key_yields(fixed, scroll));
+            assert!(copy_mode_fixed_key_yields(fixed, bound));
+        }
+        for fixed in [
+            CopyModeFixedKey::Move(CopyMotion::Cell(CopyDirection::Left), true),
+            CopyModeFixedKey::CopyAndExit,
+            CopyModeFixedKey::Cancel,
+        ] {
+            assert!(!copy_mode_fixed_key_yields(fixed, bound));
+        }
+    }
+
+    #[test]
+    fn select_line_starts_with_the_cursor_line_selected() {
+        let mut terminal = Terminal::new(GridSize::new(8, 3));
+        Stream::new().feed(b"one\r\ntwo words", &mut terminal);
+        copy_mode_state_for_start(&mut terminal, CopyModeAction::SelectLine).expect("copy mode");
+        assert_eq!(terminal.selected_text().as_deref(), Some("two words"));
     }
 
     #[test]
     fn only_exit_fixed_keys_block_repeat_until_release() {
         assert!(!copy_mode_fixed_key_blocks_repeat(CopyModeFixedKey::Move(
-            noa_grid::CopyDirection::Right,
+            CopyMotion::Cell(CopyDirection::Right),
             false
         )));
+        assert!(!copy_mode_fixed_key_blocks_repeat(
+            CopyModeFixedKey::SelectLine
+        ));
         assert!(copy_mode_fixed_key_blocks_repeat(
             CopyModeFixedKey::CopyAndExit
         ));

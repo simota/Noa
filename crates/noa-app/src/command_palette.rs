@@ -75,6 +75,7 @@ pub(crate) fn command_palette_title(command: AppCommand) -> &'static str {
         AppCommand::CopyMode(crate::commands::CopyModeAction::Extend(
             noa_grid::CopyDirection::Down,
         )) => "Select Down in Copy Mode",
+        AppCommand::CopyMode(CopyModeAction::SelectLine) => "Select Line in Copy Mode",
         AppCommand::NewTab => "New Tab",
         AppCommand::NewWindow => "New Window",
         AppCommand::NewSplitLeft => "Add Pane Left",
@@ -218,6 +219,9 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         }
         AppCommand::CopyMode(CopyModeAction::Extend(_)) => {
             "Enter copy mode and extend the selection by one cell."
+        }
+        AppCommand::CopyMode(CopyModeAction::SelectLine) => {
+            "Enter copy mode and select the cursor's whole line."
         }
         AppCommand::NewTab => "Open a new tab.",
         AppCommand::NewWindow => "Open a new window.",
@@ -383,6 +387,7 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::ScrollViewport(ViewportScroll::NextPrompt) => "プロンプト 次 移動",
         AppCommand::CopyMode(CopyModeAction::CursorOnly) => "コピーモード 選択 キーボード",
         AppCommand::CopyMode(CopyModeAction::Extend(_)) => "コピーモード 選択 広げる",
+        AppCommand::CopyMode(CopyModeAction::SelectLine) => "コピーモード 選択 行",
         AppCommand::NewTab => "タブ 新規 新しいタブ",
         AppCommand::NewWindow => "ウィンドウ 新規 新しいウィンドウ",
         AppCommand::NewSplitLeft => "分割 ペイン 左",
@@ -511,6 +516,7 @@ pub(crate) fn command_palette_entries() -> &'static [AppCommand] {
         AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Right)),
         AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Up)),
         AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Down)),
+        AppCommand::CopyMode(CopyModeAction::SelectLine),
         AppCommand::NewTab,
         AppCommand::NewWindow,
         AppCommand::NewSplitLeft,
@@ -1384,6 +1390,7 @@ mod tests {
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Right)),
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Up)),
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Down)),
+            AppCommand::CopyMode(CopyModeAction::SelectLine),
             AppCommand::NewTab,
             AppCommand::NewWindow,
             AppCommand::NewSplitLeft,
@@ -1538,6 +1545,7 @@ mod tests {
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Right)),
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Up)),
             AppCommand::CopyMode(CopyModeAction::Extend(noa_grid::CopyDirection::Down)),
+            AppCommand::CopyMode(CopyModeAction::SelectLine),
         ];
         for command in copy_mode_commands {
             assert!(command_palette_entries().contains(&command));

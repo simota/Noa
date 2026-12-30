@@ -47,7 +47,9 @@ right-click menu.
 | `Ctrl+Shift+M` | Send selection to pane |
 | `Shift+←` / `→` / `↑` / `↓` | Enter copy mode and extend the selection |
 
-In copy mode: arrows move, `Shift`+arrows extend, `Enter` copies and exits,
+In copy mode: arrows, `Ctrl+←` / `→` (word), `Home` / `End` (row), `PageUp` /
+`PageDown` and `Ctrl+Home` / `End` (all output) move, and extend the selection
+with `Shift`. `Alt+L` selects the line, then the next. `Enter` copies and exits,
 `Escape` clears the selection, then exits. The `Shift`+arrow gestures pass
 through to the running program on the alternate screen.
 

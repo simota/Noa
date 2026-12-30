@@ -178,6 +178,8 @@ pub enum AppCommand {
 pub enum CopyModeAction {
     CursorOnly,
     Extend(CopyDirection),
+    /// Select the cursor's line; repeated in copy mode, one more line.
+    SelectLine,
 }
 
 /// Floating-pane commands (`docs/specs/floating-panes.md` L2.2).
@@ -599,6 +601,7 @@ impl AppCommand {
             Self::CopyMode(CopyModeAction::Extend(CopyDirection::Right)) => "copy-mode.right",
             Self::CopyMode(CopyModeAction::Extend(CopyDirection::Up)) => "copy-mode.up",
             Self::CopyMode(CopyModeAction::Extend(CopyDirection::Down)) => "copy-mode.down",
+            Self::CopyMode(CopyModeAction::SelectLine) => "copy-mode.line",
             Self::NewTab => "tab.new",
             Self::NewWindow => "window.new",
             Self::NewSplitLeft => "split.new-left",
@@ -715,6 +718,7 @@ impl AppCommand {
             "copy-mode.right" => Some(Self::CopyMode(CopyModeAction::Extend(CopyDirection::Right))),
             "copy-mode.up" => Some(Self::CopyMode(CopyModeAction::Extend(CopyDirection::Up))),
             "copy-mode.down" => Some(Self::CopyMode(CopyModeAction::Extend(CopyDirection::Down))),
+            "copy-mode.line" => Some(Self::CopyMode(CopyModeAction::SelectLine)),
             "tab.new" => Some(Self::NewTab),
             "window.new" => Some(Self::NewWindow),
             "split.new-left" => Some(Self::NewSplitLeft),

@@ -221,7 +221,7 @@ impl App {
             AppCommand::ScrollViewport(scroll) => self.scroll_viewport(scroll),
             AppCommand::CopyMode(action) => {
                 if let Some(window_id) = self.focused {
-                    self.start_copy_mode(window_id, action);
+                    self.run_copy_mode_action(window_id, action);
                 }
             }
             AppCommand::ToggleCommandPalette => self.toggle_command_palette(),

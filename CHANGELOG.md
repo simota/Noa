@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.57] - 2026-12-31
+
+Copy mode moves and selects by word, row, page and whole line, and sandboxed workers
+post to the board timeline without asking to leave their sandbox.
+
 ### Added
 
 - Copy mode moves by word, to the start and end of the row, by page and to both ends of

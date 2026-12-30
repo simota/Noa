@@ -264,6 +264,10 @@ fn copy_mode_actions_are_configurable_and_directional_defaults_are_rebindable() 
                 trigger: "cmd+shift+y".to_string(),
                 action: "copy_mode:right".to_string(),
             },
+            noa_config::KeybindConfig::Bind {
+                trigger: "cmd+u".to_string(),
+                action: "copy_mode:line".to_string(),
+            },
         ],
         None,
     );
@@ -275,6 +279,10 @@ fn copy_mode_actions_are_configurable_and_directional_defaults_are_rebindable() 
     assert_eq!(
         engine.resolve(&Key::Character("y".into()), ModifiersState::SUPER),
         Some(AppCommand::CopyMode(CopyModeAction::CursorOnly))
+    );
+    assert_eq!(
+        engine.resolve(&Key::Character("u".into()), ModifiersState::SUPER),
+        Some(AppCommand::CopyMode(CopyModeAction::SelectLine))
     );
     assert_eq!(
         engine.resolve(
@@ -578,6 +586,7 @@ fn action_names_map_to_commands() {
         AppCommand::CopyMode(CopyModeAction::Extend(CopyDirection::Right)),
         AppCommand::CopyMode(CopyModeAction::Extend(CopyDirection::Up)),
         AppCommand::CopyMode(CopyModeAction::Extend(CopyDirection::Down)),
+        AppCommand::CopyMode(CopyModeAction::SelectLine),
         AppCommand::NewTab,
         AppCommand::NewWindow,
         AppCommand::NewSplitLeft,

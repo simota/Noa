@@ -48,7 +48,7 @@ To make ⌘↑ / ⌘↓ scroll to the top / bottom as in Ghostty 1.3, set
 | Category | Action |
 |---|---|
 | App | `about`, `preferences`, `preferences.edit-config-file` (Ghostty's `open_config` / `open_config:os_open` also works), `preferences.edit-config-file-in-new-window` (Ghostty's `open_config:new_window` also works; off macOS, edits the config with `$VISUAL`, else `$EDITOR`, else `vi` in a new window; on macOS it opens the file like `preferences.edit-config-file`, as Ghostty's macOS app does), `config.reload`, `app.quit`, `spawn:<command line>` (Noa extension; starts the command in the background through a login shell, see [CONFIGURATION.md](CONFIGURATION.md#spawn-noa-extension)) |
-| Edit | `copy`, `paste`, `pane.send-selection`, `copy-mode`, `copy-mode.left`, `copy-mode.right`, `copy-mode.up`, `copy-mode.down` |
+| Edit | `copy`, `paste`, `pane.send-selection`, `copy-mode`, `copy-mode.left`, `copy-mode.right`, `copy-mode.up`, `copy-mode.down`, `copy-mode.line` |
 | Terminal | `terminal.clear`, `terminal.clear-scrollback`, `terminal.select-all`, `terminal.export-scrollback`, `terminal.pipe-scrollback-to-pager` |
 | Font | `font-size.increase`, `font-size.decrease`, `font-size.reset` |
 | Search | `search.find`, `search.next`, `search.previous`, `search.clear` |
@@ -67,8 +67,10 @@ sourced from `ghostty_action_alias` in
 `crates/noa-app/src/commands/keybind.rs`.
 
 For copy mode, Ghostty-style aliases `copy_mode` and
-`copy_mode:left|right|up|down` are accepted. `copy_mode` enters with only a
+`copy_mode:left|right|up|down|line` are accepted. `copy_mode` enters with only a
 cursor; the directional actions enter and immediately extend the selection.
+`copy_mode:line` enters with the cursor's line selected, and in copy mode acts
+as the Select line key below. It has no default binding outside copy mode.
 
 ## Global (While Terminal Is Focused)
 
@@ -139,10 +141,32 @@ Pane Left / Add Pane Right / Add Pane Up / Add Pane Down / Equalize Splits
 
 The direct gestures are disabled on the alternate screen and pass through to
 the running TUI. The cursor-only `copy-mode` action has no default binding.
-Within copy mode, Arrow moves and clears a selection, ⇧Arrow extends, Enter
-copies and exits, and Escape clears then exits on a second press. An unbound
-pty key exits and passes through. All exits return the viewport to the live
-bottom.
+
+Within copy mode these keys move the cursor and clear a selection; with ⇧ they
+extend it:
+
+| macOS | Linux | Moves to |
+|---|---|---|
+| ← / → / ↑ / ↓ | the same | The next cell or row |
+| ⌥← / ⌥→ | Ctrl+← / Ctrl+→ | The start / end of the word, then of the previous / next one |
+| Home / End, ⌘← / ⌘→ | Home / End | The start / end of the row |
+| PageUp / PageDown | the same | One page up / down |
+| ⌘Home / ⌘End | Ctrl+Home / Ctrl+End | The oldest row / the end of the output |
+
+| macOS | Linux | Action |
+|---|---|---|
+| ⌘L | Alt+L | Select the whole line, soft-wrapped rows included; again, one more line in the direction of the selection |
+| Enter | Enter | Copy the selection and exit |
+| Escape | Escape | Clear the selection; without one, exit |
+
+Words end where a double-click's do ([`selection-word-chars`](CONFIGURATION.md)),
+but go on across a soft wrap. In copy mode, Home, End, PageUp and PageDown with ⇧
+extend the selection instead of scrolling. If you bind one of the keys above,
+other than the plain and ⇧ arrows, Enter and Escape, to a command that does not
+scroll, that command keeps the key.
+
+An unbound pty key, such as any typed character, exits and passes through. All
+exits return the viewport to the live bottom.
 
 ### Scroll (Viewport Manipulation, Not Sent to pty)
 

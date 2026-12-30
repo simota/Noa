@@ -36,7 +36,7 @@ mod xt_checksum;
 mod tests;
 
 pub use cell::{Cell, Hyperlink, HyperlinkId, RingGrid, Row};
-pub use copy_mode::{CopyDirection, CopyModeCancel, CopyModeState};
+pub use copy_mode::{CopyDirection, CopyModeCancel, CopyModeState, CopyMotion};
 pub use cursor::{Cursor, CursorStyle, HorizontalMargins, ScrollRegion};
 pub use grapheme::GraphemeId;
 pub use kitty::{ImageStore, KittyImage};

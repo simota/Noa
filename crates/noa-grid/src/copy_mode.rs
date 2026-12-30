@@ -2,7 +2,7 @@
 
 use noa_core::CellAttrs;
 
-use crate::{Screen, SelectionPoint, Terminal};
+use crate::{Row, Screen, Selection, SelectionPoint, Terminal, WordBoundaries};
 
 /// One-cell keyboard movement in copy mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,29 @@ pub enum CopyDirection {
     Right,
     Up,
     Down,
+}
+
+/// Keyboard movement in copy mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyMotion {
+    Cell(CopyDirection),
+    /// To the first cell of the word the cursor is in, or of the previous one.
+    WordStart,
+    /// To the last cell of the word the cursor is in, or of the next one: the
+    /// selection is inclusive, so extending from a word's first cell selects
+    /// exactly that word.
+    WordEnd,
+    /// To the first cell of the screen row.
+    RowStart,
+    /// To the last non-blank cell of the screen row.
+    RowEnd,
+    /// By the rows a viewport page scroll moves.
+    PageUp,
+    PageDown,
+    /// To the oldest retained row.
+    BufferStart,
+    /// To the end of the last row with content.
+    BufferEnd,
 }
 
 /// Result of the two-stage Escape operation.
@@ -131,13 +154,25 @@ impl CopyModeState {
         terminal.clear_selection();
     }
 
-    /// Move by one semantic cell. Extending starts an inclusive selection at
-    /// the old cursor; non-extending movement clears the selection first.
-    /// Returns whether the cursor moved.
+    /// Move by one semantic cell: [`Self::apply_motion`] with
+    /// [`CopyMotion::Cell`].
     pub fn move_cursor(
         &mut self,
         terminal: &mut Terminal,
         direction: CopyDirection,
+        extend: bool,
+    ) -> bool {
+        self.apply_motion(terminal, CopyMotion::Cell(direction), extend)
+    }
+
+    /// Move the cursor, scrolling the viewport as far as needed to show it.
+    /// Extending starts an inclusive selection at the old cursor;
+    /// non-extending movement clears the selection first. Returns whether the
+    /// cursor moved.
+    pub fn apply_motion(
+        &mut self,
+        terminal: &mut Terminal,
+        motion: CopyMotion,
         extend: bool,
     ) -> bool {
         self.repair_eviction(terminal);
@@ -147,25 +182,90 @@ impl CopyModeState {
         }
 
         let old_cursor = self.cursor;
-        let (next, viewport_scroll) = movement(terminal.active(), self.cursor, direction);
-        let Some(next) = next else {
+        let destination = destination(
+            terminal.active(),
+            &terminal.word_boundaries,
+            self.cursor,
+            motion,
+        )
+        .filter(|&next| next != old_cursor);
+        let Some(next) = destination else {
             terminal.set_copy_mode_points(self.cursor, self.anchor);
             return false;
         };
 
-        match viewport_scroll {
-            ViewportScroll::None => {}
-            ViewportScroll::Up => terminal.scroll_viewport_up(1),
-            ViewportScroll::Down => terminal.scroll_viewport_down(1),
+        // A page keeps the cursor's place on the screen, as the page scroll
+        // outside copy mode does; `place` then only corrects at the ends.
+        match motion {
+            CopyMotion::PageUp => terminal.scroll_viewport_up(page_rows(terminal.active())),
+            CopyMotion::PageDown => terminal.scroll_viewport_down(page_rows(terminal.active())),
+            _ => {}
+        }
+        if extend {
+            self.anchor.get_or_insert(old_cursor);
+        }
+        self.place(terminal, next);
+        true
+    }
+
+    /// Select the whole logical line (the soft-wrap chain) the cursor is in.
+    /// An existing selection grows to whole lines at both ends; when it
+    /// already covers them, it takes in one more line in the direction it was
+    /// made. Returns whether the selection changed.
+    pub fn select_line(&mut self, terminal: &mut Terminal) -> bool {
+        self.repair_eviction(terminal);
+        let screen = terminal.active();
+        let selection = Selection::new(self.anchor.unwrap_or(self.cursor), self.cursor);
+        let (start, end) = selection.normalized();
+        let backward = start != selection.anchor;
+
+        let mut first = screen.logical_line_bounds(start.y).0;
+        let mut last = screen.logical_line_bounds(end.y).1;
+        // The full width, as a triple click selects: only a selection that
+        // reaches the edge has its blank tail trimmed when copied, so one
+        // ending on an empty line would otherwise copy a stray space.
+        let line_span = |first: usize, last: usize| {
+            let edge = SelectionPoint::new(screen.cols.saturating_sub(1), last);
+            (
+                SelectionPoint::new(0, first),
+                normalize_grid_point(screen, edge),
+            )
+        };
+        if self.anchor.is_some() && (start, end) == line_span(first, last) {
+            if backward {
+                let Some(above) = first.checked_sub(1) else {
+                    return false;
+                };
+                first = screen.logical_line_bounds(above).0;
+            } else {
+                if last_content_row(screen).is_none_or(|content| last >= content) {
+                    return false;
+                }
+                last = screen.logical_line_bounds(last + 1).1;
+            }
         }
 
-        self.cursor = next;
-        if extend {
-            let anchor = *self.anchor.get_or_insert(old_cursor);
-            terminal.set_selection(anchor, self.cursor);
-        }
-        terminal.set_copy_mode_points(self.cursor, self.anchor);
+        let (start, end) = line_span(first, last);
+        let (anchor, cursor) = if backward { (end, start) } else { (start, end) };
+        self.anchor = Some(anchor);
+        self.place(terminal, cursor);
         true
+    }
+
+    /// Put the cursor at `cursor`, scrolled into view, and publish it with the
+    /// anchor and the selection they span.
+    fn place(&mut self, terminal: &mut Terminal, cursor: SelectionPoint) {
+        self.cursor = cursor;
+        let (top, bottom) = visible_rows(terminal.active());
+        if cursor.y < top {
+            terminal.scroll_viewport_up(top - cursor.y);
+        } else if cursor.y > bottom {
+            terminal.scroll_viewport_down(cursor.y - bottom);
+        }
+        if let Some(anchor) = self.anchor {
+            terminal.set_selection(anchor, cursor);
+        }
+        terminal.set_copy_mode_points(cursor, self.anchor);
     }
 
     /// Implement Escape's clear-then-exit behavior without ending the mode.
@@ -181,12 +281,18 @@ impl CopyModeState {
     }
 }
 
-fn clamp_to_visible_rows(screen: &Screen, point: SelectionPoint) -> SelectionPoint {
-    let visible_top = screen.visible_row_base();
-    let visible_bottom = visible_top
+/// The storage rows of the viewport's first and last row.
+fn visible_rows(screen: &Screen) -> (usize, usize) {
+    let top = screen.visible_row_base();
+    let bottom = top
         .saturating_add(screen.rows as usize)
         .saturating_sub(1)
         .min(screen.total_rows().saturating_sub(1));
+    (top, bottom)
+}
+
+fn clamp_to_visible_rows(screen: &Screen, point: SelectionPoint) -> SelectionPoint {
+    let (visible_top, visible_bottom) = visible_rows(screen);
     let y = point.y.clamp(visible_top, visible_bottom);
     if y == point.y {
         point
@@ -195,66 +301,123 @@ fn clamp_to_visible_rows(screen: &Screen, point: SelectionPoint) -> SelectionPoi
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewportScroll {
-    None,
-    Up,
-    Down,
+/// Rows one page moves: a screenful less one row of overlap.
+fn page_rows(screen: &Screen) -> usize {
+    usize::from(screen.rows.saturating_sub(1).max(1))
 }
 
-fn movement(
+/// Where `motion` takes `cursor`, or `None` when nothing lies that way.
+fn destination(
     screen: &Screen,
+    boundaries: &WordBoundaries,
     cursor: SelectionPoint,
-    direction: CopyDirection,
-) -> (Option<SelectionPoint>, ViewportScroll) {
+    motion: CopyMotion,
+) -> Option<SelectionPoint> {
     let cursor = normalize_grid_point(screen, cursor);
-    let visible_top = screen.visible_row_base();
-    let visible_bottom = visible_top
-        .saturating_add(screen.rows as usize)
-        .saturating_sub(1)
-        .min(screen.total_rows().saturating_sub(1));
+    let at_row = |y: usize| clamp_vertical_point(screen, SelectionPoint::new(cursor.x, y));
+    match motion {
+        CopyMotion::Cell(CopyDirection::Left) => {
+            previous_selectable_x(screen, cursor).map(|x| SelectionPoint::new(x, cursor.y))
+        }
+        CopyMotion::Cell(CopyDirection::Right) => {
+            next_selectable_x(screen, cursor).map(|x| SelectionPoint::new(x, cursor.y))
+        }
+        CopyMotion::Cell(CopyDirection::Up) => cursor.y.checked_sub(1).map(at_row),
+        CopyMotion::Cell(CopyDirection::Down) => {
+            (cursor.y + 1 < screen.total_rows()).then(|| at_row(cursor.y + 1))
+        }
+        CopyMotion::WordStart => word_start(screen, boundaries, cursor),
+        CopyMotion::WordEnd => word_end(screen, boundaries, cursor),
+        CopyMotion::RowStart => Some(SelectionPoint::new(0, cursor.y)),
+        CopyMotion::RowEnd => Some(SelectionPoint::new(
+            semantic_row_end(screen, cursor.y),
+            cursor.y,
+        )),
+        CopyMotion::PageUp => {
+            (cursor.y > 0).then(|| at_row(cursor.y.saturating_sub(page_rows(screen))))
+        }
+        // Not into the blank rows below the output: copied, they would be
+        // trailing newlines.
+        CopyMotion::PageDown => last_content_row(screen)
+            .filter(|&last| cursor.y < last)
+            .map(|last| at_row((cursor.y + page_rows(screen)).min(last))),
+        CopyMotion::BufferStart => Some(SelectionPoint::new(0, 0)),
+        CopyMotion::BufferEnd => last_content_row(screen)
+            .map(|last| SelectionPoint::new(semantic_row_end(screen, last), last)),
+    }
+}
 
-    match direction {
-        CopyDirection::Left => (
-            previous_selectable_x(screen, cursor).map(|x| SelectionPoint::new(x, cursor.y)),
-            ViewportScroll::None,
-        ),
-        CopyDirection::Right => (
-            next_selectable_x(screen, cursor).map(|x| SelectionPoint::new(x, cursor.y)),
-            ViewportScroll::None,
-        ),
-        CopyDirection::Up => {
-            if cursor.y > visible_top {
-                let next = SelectionPoint::new(cursor.x, cursor.y - 1);
-                (
-                    Some(clamp_vertical_point(screen, next)),
-                    ViewportScroll::None,
-                )
-            } else if visible_top > 0 {
-                let next = SelectionPoint::new(cursor.x, cursor.y - 1);
-                (Some(clamp_vertical_point(screen, next)), ViewportScroll::Up)
-            } else {
-                (None, ViewportScroll::None)
+/// The last cell of the first word that ends after `cursor`. A word goes on
+/// across a soft wrap.
+fn word_end(
+    screen: &Screen,
+    boundaries: &WordBoundaries,
+    cursor: SelectionPoint,
+) -> Option<SelectionPoint> {
+    let mut found = None;
+    let mut from = usize::from(cursor.x) + 1;
+    for y in cursor.y..screen.total_rows() {
+        let row = screen.storage_row(y)?;
+        for x in from..text_len(&row) {
+            if row.cells[x].attrs.contains(CellAttrs::WIDE_SPACER) {
+                continue;
+            }
+            if Screen::is_word_cell(&row.cells[x], boundaries) {
+                found = Some(SelectionPoint::new(x as u16, y));
+            } else if found.is_some() {
+                return found;
             }
         }
-        CopyDirection::Down => {
-            if cursor.y < visible_bottom {
-                let next = SelectionPoint::new(cursor.x, cursor.y + 1);
-                (
-                    Some(clamp_vertical_point(screen, next)),
-                    ViewportScroll::None,
-                )
-            } else if screen.viewport_offset() > 0 && cursor.y + 1 < screen.total_rows() {
-                let next = SelectionPoint::new(cursor.x, cursor.y + 1);
-                (
-                    Some(clamp_vertical_point(screen, next)),
-                    ViewportScroll::Down,
-                )
-            } else {
-                (None, ViewportScroll::None)
+        if found.is_some() && !row.wrapped {
+            return found;
+        }
+        from = 0;
+    }
+    found
+}
+
+/// The first cell of the last word that starts before `cursor`. A word goes
+/// on across a soft wrap.
+fn word_start(
+    screen: &Screen,
+    boundaries: &WordBoundaries,
+    cursor: SelectionPoint,
+) -> Option<SelectionPoint> {
+    let mut found = None;
+    for y in (0..=cursor.y).rev() {
+        let row = screen.storage_row(y)?;
+        let mut to = text_len(&row);
+        if y == cursor.y {
+            to = to.min(usize::from(cursor.x));
+        } else if found.is_some() && !row.wrapped {
+            return found;
+        }
+        for x in (0..to).rev() {
+            if row.cells[x].attrs.contains(CellAttrs::WIDE_SPACER) {
+                continue;
+            }
+            if Screen::is_word_cell(&row.cells[x], boundaries) {
+                found = Some(SelectionPoint::new(x as u16, y));
+            } else if found.is_some() {
+                return found;
             }
         }
     }
+    found
+}
+
+/// The row's cells short of the filler a wide glyph leaves at the edge when
+/// it wraps: layout, not a gap in the text.
+fn text_len(row: &Row) -> usize {
+    row.cells.len() - usize::from(row.ends_with_wide_pad())
+}
+
+fn last_content_row(screen: &Screen) -> Option<usize> {
+    (0..screen.total_rows()).rev().find(|&y| {
+        screen
+            .storage_row(y)
+            .is_some_and(|row| row.cells.iter().any(|cell| !cell.is_blank()))
+    })
 }
 
 fn entry_point(screen: &Screen) -> SelectionPoint {
@@ -842,5 +1005,238 @@ mod tests {
         assert_eq!(alt.selection, None);
         assert_eq!(alt.viewport_offset(), 0);
         assert!(!alt.viewport_locked());
+    }
+
+    fn fed(cols: u16, rows: u16, output: &str) -> Terminal {
+        let mut term = terminal(cols, rows);
+        noa_vt::Stream::new().feed(output.as_bytes(), &mut term);
+        term
+    }
+
+    /// Copy mode with only a cursor, put at storage `(x, y)`.
+    fn state_at(term: &mut Terminal, x: u16, y: usize) -> CopyModeState {
+        let mut state = CopyModeState::enter(term).expect("copy mode enters");
+        state.place(term, SelectionPoint::new(x, y));
+        state
+    }
+
+    fn assert_cursor_visible(term: &Terminal, state: &CopyModeState) {
+        let (top, bottom) = visible_rows(term.active());
+        assert!((top..=bottom).contains(&state.cursor().y));
+    }
+
+    #[test]
+    fn word_end_then_word_start_select_exactly_one_word() {
+        let mut term = fed(30, 2, "git commit (fix)");
+        let mut state = state_at(&mut term, 4, 0);
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, true));
+        assert_eq!(term.selected_text().as_deref(), Some("commit"));
+        // Punctuation is not a stop of its own.
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, true));
+        assert_eq!(term.selected_text().as_deref(), Some("commit (fix"));
+
+        // From a word's middle, back to its own start and then the previous.
+        let mut state = state_at(&mut term, 9, 0);
+        assert!(state.apply_motion(&mut term, CopyMotion::WordStart, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(4, 0));
+        assert!(state.apply_motion(&mut term, CopyMotion::WordStart, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(0, 0));
+        assert!(!state.apply_motion(&mut term, CopyMotion::WordStart, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(0, 0));
+    }
+
+    #[test]
+    fn word_motions_use_the_configured_boundaries() {
+        let mut term = fed(20, 2, "a/bc:de");
+        let mut state = state_at(&mut term, 0, 0);
+        state.apply_motion(&mut term, CopyMotion::WordEnd, false);
+        assert_eq!(state.cursor().x, 3);
+
+        term.word_boundaries = WordBoundaries::new(['/']);
+        let mut state = state_at(&mut term, 2, 0);
+        state.apply_motion(&mut term, CopyMotion::WordEnd, false);
+        assert_eq!(state.cursor().x, 6);
+    }
+
+    #[test]
+    fn a_word_goes_on_across_a_soft_wrap_but_not_a_line_end() {
+        // "abcdefgh" wraps after 5 columns; "xyz" starts a line of its own
+        // right after a row that is full to the edge.
+        let mut term = fed(5, 5, "abcdefgh\r\n12345\r\nxyz");
+        let mut state = state_at(&mut term, 0, 0);
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, true));
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefgh"));
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(4, 2));
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(2, 3));
+        assert!(!state.apply_motion(&mut term, CopyMotion::WordEnd, false));
+
+        for expected in [(0, 3), (0, 2), (0, 0)] {
+            assert!(state.apply_motion(&mut term, CopyMotion::WordStart, false));
+            assert_eq!(
+                state.cursor(),
+                SelectionPoint::new(expected.0, expected.1),
+                "word start"
+            );
+        }
+    }
+
+    #[test]
+    fn word_motions_step_over_wide_cells_and_the_wide_wrap_filler() {
+        // Five columns hold two wide glyphs and a filler column.
+        let mut term = fed(5, 4, "日本語版 x");
+        assert!(term.primary.grid[0].ends_with_wide_pad());
+        let mut state = state_at(&mut term, 0, 0);
+        assert!(state.apply_motion(&mut term, CopyMotion::WordEnd, true));
+        assert_eq!(state.cursor(), SelectionPoint::new(2, 1));
+        assert_eq!(term.selected_text().as_deref(), Some("日本語版"));
+        assert!(state.apply_motion(&mut term, CopyMotion::WordStart, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(0, 0));
+    }
+
+    #[test]
+    fn row_ends_ignore_trailing_blanks_and_clear_or_extend() {
+        let mut term = fed(10, 2, "  ab cd   ");
+        let mut state = state_at(&mut term, 4, 0);
+        assert!(state.apply_motion(&mut term, CopyMotion::RowEnd, true));
+        assert_eq!(state.cursor(), SelectionPoint::new(6, 0));
+        assert!(!state.apply_motion(&mut term, CopyMotion::RowEnd, true));
+        assert!(state.apply_motion(&mut term, CopyMotion::RowStart, true));
+        assert_eq!(state.anchor(), Some(SelectionPoint::new(4, 0)));
+        assert_eq!(term.selected_text().as_deref(), Some("  ab "));
+        assert!(!state.apply_motion(&mut term, CopyMotion::RowStart, false));
+        assert_eq!(term.active().selection, None, "moving clears");
+    }
+
+    #[test]
+    fn a_page_keeps_the_screen_place_and_stops_at_both_ends() {
+        let lines: Vec<String> = (0..20).map(|n| format!("line{n:02}")).collect();
+        let mut term = fed(10, 5, &lines.join("\r\n"));
+        assert_eq!(term.active().total_rows(), 20);
+        let mut state = state_at(&mut term, 0, 17);
+        assert_eq!(term.viewport_offset(), 0);
+
+        assert!(state.apply_motion(&mut term, CopyMotion::PageUp, true));
+        assert_eq!(state.cursor().y, 13);
+        assert_eq!(term.viewport_offset(), 4);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("line13\nline14\nline15\nline16\nl")
+        );
+        while state.apply_motion(&mut term, CopyMotion::PageUp, true) {
+            assert_cursor_visible(&term, &state);
+        }
+        assert_eq!(state.cursor().y, 0);
+        assert_eq!(term.viewport_offset(), 15);
+        while state.apply_motion(&mut term, CopyMotion::PageDown, false) {
+            assert_cursor_visible(&term, &state);
+        }
+        assert_eq!(state.cursor().y, 19);
+        assert_eq!(term.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn buffer_ends_reach_the_oldest_row_and_the_last_output() {
+        let lines: Vec<String> = (0..9).map(|n| format!("row{n}")).collect();
+        // Leaves blank rows under the output, as after a clear.
+        let mut term = fed(10, 6, &format!("{}\x1b[2;1H\x1b[J", lines.join("\r\n")));
+        let mut state = CopyModeState::enter(&mut term).expect("copy mode enters");
+
+        assert!(state.apply_motion(&mut term, CopyMotion::BufferStart, false));
+        assert_eq!(state.cursor(), SelectionPoint::new(0, 0));
+        assert_cursor_visible(&term, &state);
+        assert!(state.apply_motion(&mut term, CopyMotion::BufferEnd, true));
+        assert_eq!(state.cursor(), SelectionPoint::new(3, 3));
+        assert_cursor_visible(&term, &state);
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("row0\nrow1\nrow2\nrow3")
+        );
+        assert!(!state.apply_motion(&mut term, CopyMotion::PageDown, true));
+    }
+
+    #[test]
+    fn motions_on_an_empty_screen_do_nothing() {
+        let mut term = terminal(5, 3);
+        let mut state = CopyModeState::enter(&mut term).expect("copy mode enters");
+        for motion in [
+            CopyMotion::WordStart,
+            CopyMotion::WordEnd,
+            CopyMotion::RowStart,
+            CopyMotion::RowEnd,
+            CopyMotion::PageUp,
+            CopyMotion::PageDown,
+            CopyMotion::BufferStart,
+            CopyMotion::BufferEnd,
+        ] {
+            assert!(!state.apply_motion(&mut term, motion, true), "{motion:?}");
+            assert_eq!(state.cursor(), SelectionPoint::new(0, 0));
+            assert_eq!(term.active().selection, None);
+        }
+    }
+
+    #[test]
+    fn motions_stay_on_the_alternate_screen() {
+        let mut term = fed(8, 3, "a\r\nb\r\nc\r\nd\r\ne\x1b[?1049h\x1b[Htop\r\nlow");
+        let mut state = CopyModeState::enter(&mut term).expect("copy mode enters");
+        assert!(state.apply_motion(&mut term, CopyMotion::BufferStart, false));
+        assert!(state.apply_motion(&mut term, CopyMotion::BufferEnd, true));
+        assert_eq!(term.selected_text().as_deref(), Some("top\nlow"));
+        assert_eq!(term.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn select_line_takes_the_wrap_chain_then_the_next_line() {
+        let mut term = fed(5, 6, "one\r\nabcdefgh\r\n\r\nlast");
+        let mut state = state_at(&mut term, 1, 2);
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefgh"));
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefgh\n"));
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefgh\n\nlast"));
+        assert!(!state.select_line(&mut term), "nothing below the output");
+        assert_eq!(term.selected_text().as_deref(), Some("abcdefgh\n\nlast"));
+    }
+
+    #[test]
+    fn select_line_goes_on_past_a_line_with_a_wide_glyph_at_the_edge() {
+        let mut term = fed(4, 3, "日本\r\nab");
+        let mut state = state_at(&mut term, 0, 0);
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("日本"));
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("日本\nab"));
+    }
+
+    #[test]
+    fn select_line_grows_a_selection_in_the_direction_it_was_made() {
+        let mut term = fed(8, 4, "one\r\ntwo\r\nthree\r\nfour");
+        let mut state = state_at(&mut term, 1, 2);
+        state.apply_motion(&mut term, CopyMotion::Cell(CopyDirection::Up), true);
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("two\nthree"));
+        assert_eq!(state.cursor(), SelectionPoint::new(0, 1));
+        assert!(state.select_line(&mut term));
+        assert_eq!(term.selected_text().as_deref(), Some("one\ntwo\nthree"));
+        assert!(!state.select_line(&mut term));
+    }
+
+    #[test]
+    fn select_line_scrolls_and_survives_output_and_eviction() {
+        let lines: Vec<String> = (0..12).map(|n| format!("n{n:02}")).collect();
+        let mut term = fed(8, 3, &lines.join("\r\n"));
+        let mut state = state_at(&mut term, 0, 1);
+        for _ in 0..4 {
+            assert!(state.select_line(&mut term));
+            assert_cursor_visible(&term, &state);
+        }
+        let selected = Some("n01\nn02\nn03\nn04");
+        assert_eq!(term.selected_text().as_deref(), selected);
+        noa_vt::Stream::new().feed(b"\r\nmore\r\noutput", &mut term);
+        state.repair_eviction(&mut term);
+        assert_eq!(term.selected_text().as_deref(), selected);
+        assert_cursor_visible(&term, &state);
     }
 }

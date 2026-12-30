@@ -637,6 +637,7 @@ fn ghostty_action_alias(action: &str) -> Option<AppCommand> {
         "copy_mode:down" | "copy_mode_extend_down" => Some(AppCommand::CopyMode(
             CopyModeAction::Extend(CopyDirection::Down),
         )),
+        "copy_mode:line" => Some(AppCommand::CopyMode(CopyModeAction::SelectLine)),
         "new_split:left" => Some(AppCommand::NewSplitLeft),
         "new_split:right" => Some(AppCommand::NewSplitRight),
         "new_split:up" => Some(AppCommand::NewSplitUp),

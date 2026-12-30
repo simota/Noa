@@ -373,7 +373,7 @@ impl Screen {
 
     /// The `[first, last]` storage-row span of the logical line containing
     /// `storage_y`, following `Row::wrapped` continuation flags both ways.
-    fn logical_line_bounds(&self, storage_y: usize) -> (usize, usize) {
+    pub(crate) fn logical_line_bounds(&self, storage_y: usize) -> (usize, usize) {
         let mut first = storage_y;
         while first > 0 {
             let Some(prev) = self.storage_row(first - 1) else {
@@ -741,7 +741,7 @@ impl Screen {
     /// storage once scrollback is paged). Random-access; callers that walk a
     /// contiguous history range should prefer [`Self::for_each_scrollback_row`]
     /// to avoid per-row allocation.
-    pub(super) fn storage_row(&self, y: usize) -> Option<Cow<'_, Row>> {
+    pub(crate) fn storage_row(&self, y: usize) -> Option<Cow<'_, Row>> {
         let scrollback_len = self.scrollback.len();
         if y < scrollback_len {
             self.scrollback.row(y).map(Cow::Owned)
@@ -809,7 +809,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn is_word_cell(cell: &Cell, boundaries: &crate::WordBoundaries) -> bool {
+    pub(crate) fn is_word_cell(cell: &Cell, boundaries: &crate::WordBoundaries) -> bool {
         if cell.attrs.contains(CellAttrs::WIDE_SPACER) {
             return false;
         }

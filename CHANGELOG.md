@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Copy mode moves by word, to the start and end of the row, by page and to both ends of
+  the output, with the keys a text editor uses: Ctrl+arrows, Home, End, PageUp, PageDown and
+  Ctrl+Home/End (on macOS ⌥arrows, ⌘←/→ and ⌘Home/End). With Shift they extend the
+  selection. Alt+L (⌘L on macOS) selects the whole line and, pressed again, the next one;
+  the `copy_mode:line` action does the same from a key of your choice. Until now these keys
+  left copy mode and went to the shell, or scrolled.
+
 ## [0.9.56] - 2026-12-30
 
 Mobile Preview shows and operates an app on an iOS simulator or an Android emulator,

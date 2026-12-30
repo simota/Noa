@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.56] - 2026-12-30
+
+Mobile Preview shows and operates an app on an iOS simulator or an Android emulator,
+for a person in a window and for an agent from the shell.
+
 ### Added
 
 - Mobile Preview (View → Mobile Preview): shows and operates an iOS simulator or an

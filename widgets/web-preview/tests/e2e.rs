@@ -4490,9 +4490,15 @@ fn closes_itself(world: &World) {
     session.open(&world.site.url("/shop"));
     let mut window = Window::open(session);
     let (shop, _) = opened_by_a_click(session, "#pay");
-    session.ask(&["click", "--selector", "#done"]);
-    let status = session.status_when("one tab", |status| tabs_in(status).len() == 1);
-    assert_eq!(active_in(&status).to_string(), shop);
+    // The click closes the tab it is made in, which may be gone before it answers.
+    let clicked = session.run(&["click", "--selector", "#done"]);
+    if clicked.code != 0 {
+        assert_eq!(error_code(&clicked), "outcome_unknown", "{}", clicked.json);
+    }
+    // The tab may still answer for itself while it closes.
+    let status = session.status_when("the opener as the one tab", |status| {
+        tabs_in(status).len() == 1 && active_in(status).to_string() == shop
+    });
     assert_eq!(status["result"]["phase"]["state"], "ready");
     until(LONG, "the message", || {
         (session.evaluate("state.textContent") == "paid").then_some(())

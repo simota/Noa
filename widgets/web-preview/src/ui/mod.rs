@@ -36,6 +36,7 @@ use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
 mod debug;
 mod feedback;
 mod geometry;
+pub(crate) mod mobile;
 pub(crate) mod panel;
 mod preview;
 mod review;
@@ -60,7 +61,7 @@ pub(crate) use surface::CAN_SHOW_PAGES;
 
 pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
 
-const SCREEN_NAME: &str = "Web Preview";
+pub(crate) const SCREEN_NAME: &str = "Web Preview";
 const TWO_PANES_MIN_WINDOW: f32 = 900.0;
 const PAGE_MIN: f32 = 320.0;
 const SIDE_MIN: f32 = 280.0;

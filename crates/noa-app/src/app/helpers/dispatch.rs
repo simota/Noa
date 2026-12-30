@@ -423,6 +423,7 @@ pub(crate) fn command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::OpenAgentDashboard
         | AppCommand::OpenRepoBrowser
         | AppCommand::OpenWebPreview
+        | AppCommand::OpenMobilePreview
         | AppCommand::OpenDiscussion
         | AppCommand::OpenCompetition
         | AppCommand::OpenReview
@@ -538,6 +539,7 @@ pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::OpenAgentDashboard
         | AppCommand::OpenRepoBrowser
         | AppCommand::OpenWebPreview
+        | AppCommand::OpenMobilePreview
         | AppCommand::OpenDiscussion
         | AppCommand::OpenCompetition
         | AppCommand::OpenReview

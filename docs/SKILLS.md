@@ -4,7 +4,7 @@
 Noa: orchestrate worker panes, run a goal unattended, drive Workflow, work with
 repository tasks, open or build repository widgets, and do from the shell what
 the Tasks, Review, Verify, Competition, Discussion, Repo Browser, Web Preview,
-Agent Usage and Scaffold widgets do. Each skill is a
+Mobile Preview, Agent Usage and Scaffold widgets do. Each skill is a
 directory with a `SKILL.md`, whose `description` tells the agent when to load
 it, and the reference files it reads on demand.
 
@@ -78,6 +78,7 @@ The helper scripts need bash and [jq](https://jqlang.org) 1.6 or later.
 | `noa-discussion` | Runs a moderated discussion as the Discussion widget does: panelists answer the moderator round by round, issues, stances, minutes and debates are tracked, and the conclusion can be implemented or saved as tasks | A Noa pane with the control server |
 | `noa-repo-browser` | Shows worktrees, changed files, diffs, commits not in the base, files edited in two worktrees at once and predicted merge conflicts as the Repo Browser does, and quotes lines into a prompt for a worker | `git` (2.38 or later for conflicts); a Noa pane only to send the quote |
 | `noa-web-preview` | Opens a page on the Web Preview's live session, looks at it and lists what can be operated, clicks, types and presses keys in it and waits for what follows, uploads files to it, takes plain and annotated screenshots and videos and before/after comparisons, reads its console, failed requests, the bodies of their answers and elements, looks at it over a slow or missing connection, in dark or light colours and with reduced motion, repeats the steps a person or it took and compares the failures, and works through the annotations a person left on it: waits for them, asks, offers proposals that the person tries and adjusts on the live page, and reports each one with a picture for the person to accept or send back, and puts what it noticed itself on the page for the person to decide, treating everything from the page as untrusted | `web-preview-control` (macOS, in `Noa.app` or a build); Chrome, Chromium, Edge or Brave; no server |
+| `noa-mobile-preview` | Boots an iOS simulator or Android emulator, installs and launches an app on it, looks at its screen and elements, taps, swipes and types, waits for what follows, reads its log and what it printed, and works through the annotations sent from the Mobile Preview | `mobile-preview-control`; Xcode for iOS, the Android SDK for Android; no server |
 | `noa-agent-usage` | Reports agent usage (tokens, cost, sessions, turns, tools, skills) per agent, model and project with the change against the previous period, and the last recorded rate-limit windows, as the Agent Usage widget does | The `agent-usage` helper; no server |
 | `noa-scaffold` | Checks a repository's six setup areas, registers assets and records lifecycle decisions in `dev/scaffold/registry.json`, runs the widget-registration checker, and creates a setup task, as the Scaffold widget does | `python3`; no server |
 | `noa-widgets` | Opens, updates and closes [repository widgets](REPOSITORY_WIDGETS.md) and handles their button events through `Noa +ctl widget` | The control server for live widgets; schema, validate and preview work offline |

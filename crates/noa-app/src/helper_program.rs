@@ -1,6 +1,7 @@
 //! Start a noa-gpui widget program (`widgets/<crate>`, with its own event
 //! loop) beside Noa: the agent dashboard (`agent-dashboard.open`), the repo
-//! browser (`repo-browser.open`), the web preview (`web-preview.open`), the
+//! browser (`repo-browser.open`), the web preview (`web-preview.open`) and the
+//! mobile preview (`mobile-preview.open`), which are one program, the
 //! discussion (`discussion.open`), the competition
 //! (`competition.open`), the review (`review.open`), the verify
 //! (`verify.open`), the tasks (`tasks.open`), the scaffold
@@ -47,6 +48,13 @@ pub(crate) const WEB_PREVIEW: HelperProgram = HelperProgram {
     bundled: "Noa Web Preview",
     crate_name: "web-preview",
 };
+
+pub(crate) const MOBILE_PREVIEW: HelperProgram = HelperProgram {
+    title: "Mobile Preview",
+    bundled: "Noa Mobile Preview",
+    crate_name: "web-preview",
+};
+const MOBILE_FLAG: &str = "--mobile";
 
 pub(crate) const DISCUSSION: HelperProgram = HelperProgram {
     title: "Discussion",
@@ -114,6 +122,10 @@ pub(crate) const AGENT_USAGE: HelperProgram = HelperProgram {
 /// their start views offer first. Repo Browser also uses it as its local
 /// worktree anchor when the control server is unavailable.
 pub(crate) fn launch_args(helper: HelperProgram, focused_cwd: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if helper.bundled == MOBILE_PREVIEW.bundled {
+        args.push(MOBILE_FLAG.to_owned());
+    }
     match focused_cwd {
         Some(cwd)
             if (helper.crate_name == REVIEW.crate_name
@@ -127,10 +139,11 @@ pub(crate) fn launch_args(helper: HelperProgram, focused_cwd: Option<&str>) -> V
                 || helper.crate_name == WIDGET_HOST.crate_name)
                 && Path::new(cwd).is_absolute() =>
         {
-            vec![format!("--repo={cwd}")]
+            args.push(format!("--repo={cwd}"));
         }
-        _ => Vec::new(),
+        _ => {}
     }
+    args
 }
 
 /// How much of the program's stderr is kept to say why it exited.
@@ -705,6 +718,28 @@ mod tests {
         }
         for cwd in [None, Some(""), Some("relative/dir")] {
             assert!(launch_args(WEB_PREVIEW, cwd).is_empty());
+        }
+    }
+
+    #[test]
+    fn mobile_preview_is_the_web_previews_program_told_to_show_a_device() {
+        assert_eq!(
+            launch_args(MOBILE_PREVIEW, Some("/repo")),
+            ["--mobile", "--repo=/repo"]
+        );
+        for cwd in [None, Some("relative/dir")] {
+            assert_eq!(launch_args(MOBILE_PREVIEW, cwd), ["--mobile"]);
+        }
+        let exe_dir = scratch_dir("mobile-preview-exe");
+        let dev = scratch_dir("mobile-preview-dev");
+        std::fs::write(dev.join("web-preview"), "").unwrap();
+        std::fs::write(exe_dir.join("Noa Web Preview"), "").unwrap();
+        let found = || locate(MOBILE_PREVIEW, Some(&exe_dir), std::slice::from_ref(&dev));
+        assert_eq!(found(), Some(dev.join("web-preview")));
+        std::fs::write(exe_dir.join("Noa Mobile Preview"), "").unwrap();
+        assert_eq!(found(), Some(exe_dir.join("Noa Mobile Preview")));
+        for dir in [exe_dir, dev] {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

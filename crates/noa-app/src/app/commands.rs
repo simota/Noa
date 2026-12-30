@@ -253,6 +253,9 @@ impl App {
             AppCommand::OpenWebPreview => {
                 self.open_helper_program(crate::helper_program::WEB_PREVIEW)
             }
+            AppCommand::OpenMobilePreview => {
+                self.open_helper_program(crate::helper_program::MOBILE_PREVIEW)
+            }
             AppCommand::OpenDiscussion => {
                 self.open_helper_program(crate::helper_program::DISCUSSION)
             }

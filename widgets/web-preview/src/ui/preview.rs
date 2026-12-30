@@ -1452,7 +1452,7 @@ pub(super) fn take_the_input_that_waits(message: &Message, tree: &UiTree) -> Vec
     .collect()
 }
 
-fn is_something_in_front_of(page: Rect, tree: &UiTree) -> bool {
+pub(super) fn is_something_in_front_of(page: Rect, tree: &UiTree) -> bool {
     tree.overlays()
         .filter_map(|overlay| tree.window_rect(overlay))
         .any(|overlay| overlay.intersects(&page))

@@ -2327,3 +2327,151 @@ fn a_replay_that_takes_too_long_is_stopped_and_exits_with_six() {
     assert_eq!(printed["result"]["go_on_from"], 1);
     assert_eq!(preview.last_request(), Request::StepsStop);
 }
+
+#[test]
+fn the_mobile_preview_answers_in_json_to_words_that_are_no_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let word = std::ffi::OsStr::from_bytes(b"\xff");
+    let mut control = std::process::Command::new(env!("CARGO_BIN_EXE_mobile-preview-control"));
+    let answered = control.arg("type").arg(word).output().unwrap();
+    assert_eq!(answered.status.code(), Some(2));
+    let answer: serde_json::Value = serde_json::from_slice(&answered.stdout).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"]["code"], "invalid_request");
+}
+
+#[test]
+fn an_app_that_is_not_on_the_emulator_cannot_be_ended() {
+    let sdk = tempfile::tempdir().unwrap();
+    let tool = |name: &str, script: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = sdk.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    tool("emulator/emulator", "echo Pixel_9");
+    tool(
+        "platform-tools/adb",
+        r#"case "$*" in
+  devices) printf 'List of devices attached\nemulator-5554\tdevice\n' ;;
+  *"avd name") printf 'Pixel_9\nOK\n' ;;
+  *boot_completed) echo 1 ;;
+  *"pm list packages"*"com.example.app"*) echo 'package:com.example.app uid:10001' ;;
+esac"#,
+    );
+    let terminate = |app: &str| {
+        let mut control = std::process::Command::new(env!("CARGO_BIN_EXE_mobile-preview-control"));
+        control.env("ANDROID_HOME", sdk.path());
+        let words = ["--device", "Pixel_9", "terminate", app];
+        control.args(words).output().unwrap()
+    };
+    let there = terminate("com.example.app");
+    assert_eq!(there.status.code(), Some(0), "{there:?}");
+    let missing = terminate("com.example.gone");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "not_found");
+}
+
+struct FakeSdk(tempfile::TempDir);
+
+impl FakeSdk {
+    fn with(adb: &str) -> FakeSdk {
+        let sdk = FakeSdk(tempfile::tempdir().unwrap());
+        sdk.tool("emulator/emulator", "echo Pixel_9");
+        sdk.tool("platform-tools/adb", adb);
+        sdk
+    }
+
+    fn tool(&self, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.0.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn control(&self) -> std::process::Command {
+        let mut control = std::process::Command::new(env!("CARGO_BIN_EXE_mobile-preview-control"));
+        control
+            .env("ANDROID_HOME", self.0.path())
+            .env("DEVELOPER_DIR", self.0.path().join("no Xcode"))
+            .env("SEEN", self.0.path().join("seen"));
+        control
+    }
+
+    fn seen(&self) -> bool {
+        self.0.path().join("seen").exists()
+    }
+}
+
+const ONE_EMULATOR: &str = r#"touch "$SEEN"
+case "$*" in
+  devices) printf 'List of devices attached\nemulator-5554\tdevice\n' ;;
+  *"avd name") printf 'Pixel_9\nOK\n' ;;
+  *boot_completed) echo 1 ;;
+  *"pm list packages"*) echo 'package:com.example.app uid:10001' ;;
+esac"#;
+
+#[test]
+fn an_sdk_is_never_looked_for_in_the_working_directory() {
+    let planted = FakeSdk::with(ONE_EMULATOR);
+    for nowhere in ["", "."] {
+        let mut control = planted.control();
+        control
+            .current_dir(planted.0.path())
+            .env("HOME", planted.0.path().join("home"))
+            .env("ANDROID_HOME", nowhere)
+            .env("ANDROID_SDK_ROOT", nowhere);
+        control.arg("devices").output().unwrap();
+        assert!(!planted.seen(), "{nowhere:?}");
+    }
+}
+
+#[test]
+fn text_from_stdin_is_read_before_a_device_is_chosen() {
+    let sdk = FakeSdk::with(ONE_EMULATOR);
+    let mut control = sdk.control();
+    let mut typing = control
+        .args(["type", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let was_seen = sdk.seen();
+    drop(typing.stdin.take());
+    typing.wait().unwrap();
+    assert!(!was_seen);
+    assert!(sdk.seen());
+}
+
+#[test]
+fn the_only_emulator_is_taken_where_there_is_no_xcode() {
+    let sdk = FakeSdk::with(ONE_EMULATOR);
+    let ended = sdk
+        .control()
+        .args(["terminate", "com.example.app"])
+        .output();
+    let ended = ended.unwrap();
+    assert_eq!(ended.status.code(), Some(0), "{ended:?}");
+}
+
+#[test]
+fn an_emulator_replaced_since_it_was_listed_gets_no_input() {
+    let sdk = FakeSdk::with(
+        r#"case "$*" in
+  devices) printf 'List of devices attached\nemulator-5554\tdevice\n' ;;
+  *"avd name") [ -e "$SEEN.listed" ] && echo Tablet || echo Pixel_9 ;;
+  *boot_completed) echo 1; touch "$SEEN.listed" ;;
+  *"wm density"*) echo 'Physical density: 160' ;;
+  *screencap*) printf '\1\0\0\0\1\0\0\0\1\0\0\0\1\0\0\0abcd' ;;
+  *"input tap"*) touch "$SEEN" ;;
+esac"#,
+    );
+    let tapped = sdk.control().args(["tap", "--at", "0,0"]).output().unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&tapped.stdout).unwrap();
+    assert!(!sdk.seen(), "{answer}");
+    assert_eq!(answer["error"]["code"], "conflict");
+}

@@ -90,7 +90,7 @@ struct Block {
     reserved: i32,
     invoke: *const c_void,
     descriptor: *const BlockDescriptor,
-    exchange: *const Exchange,
+    context: *const c_void,
 }
 
 #[repr(C)]
@@ -108,14 +108,14 @@ static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
     size: size_of::<Block>(),
 };
 
-fn global_block(invoke: *const c_void, exchange: *const Exchange) -> Block {
+fn global_block(invoke: *const c_void, context: *const c_void) -> Block {
     Block {
         isa: (&raw const _NSConcreteGlobalBlock).cast(),
         flags: IS_GLOBAL,
         reserved: 0,
         invoke,
         descriptor: &DESCRIPTOR,
-        exchange,
+        context,
     }
 }
 
@@ -164,8 +164,8 @@ impl Exchange {
             arrived: Condvar::new(),
         }));
         let itself: *const Exchange = exchange;
-        exchange.ask.exchange = itself;
-        exchange.answer.exchange = itself;
+        exchange.ask.context = itself.cast();
+        exchange.answer.context = itself.cast();
         let exchange: &'static Exchange = exchange;
         unpoisoned(EXCHANGES.lock()).push(exchange);
         exchange
@@ -228,7 +228,7 @@ unsafe extern "C-unwind" fn ask_the_device(
     request: *mut AnyObject,
 ) -> *mut AnyObject {
     // SAFETY: the block is the `ask` of an exchange, which is never freed.
-    let exchange = unsafe { &*(*block).exchange };
+    let exchange = unsafe { &*(*block).context.cast::<Exchange>() };
     match exchange.put(request) {
         Some(answer) => Retained::autorelease_return(answer),
         None => null_mut(),
@@ -238,9 +238,64 @@ unsafe extern "C-unwind" fn ask_the_device(
 unsafe extern "C-unwind" fn take_the_answer(block: *const Block, answer: *mut AnyObject) {
     // SAFETY: as in `ask_the_device`; the answer is an object or nil, and retaining it
     // keeps it for the thread that waits.
-    let (exchange, answer) = unsafe { (&*(*block).exchange, Retained::retain(answer)) };
+    let (exchange, answer) = unsafe {
+        (
+            &*(*block).context.cast::<Exchange>(),
+            Retained::retain(answer),
+        )
+    };
     unpoisoned(exchange.state.lock()).came = Some(answer);
     exchange.arrived.notify_all();
+}
+
+struct Delivery {
+    handler: Block,
+    taken: Mutex<u64>,
+    changed: Condvar,
+}
+
+// SAFETY: the block is never changed once made, and the count is behind the mutex.
+unsafe impl Send for Delivery {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Delivery {}
+
+impl Delivery {
+    fn open() -> &'static Delivery {
+        let delivery: &'static mut Delivery = Box::leak(Box::new(Delivery {
+            handler: global_block(count_a_taken_message as *const c_void, null()),
+            taken: Mutex::new(0),
+            changed: Condvar::new(),
+        }));
+        let itself: *const Delivery = delivery;
+        delivery.handler.context = itself.cast();
+        delivery
+    }
+
+    fn taken(&self) -> u64 {
+        *unpoisoned(self.taken.lock())
+    }
+
+    fn wait_past(&self, before: u64, limit: Duration) -> Result<()> {
+        let taken = unpoisoned(self.taken.lock());
+        let (taken, _) = unpoisoned(
+            self.changed
+                .wait_timeout_while(taken, limit, |taken| *taken <= before),
+        );
+        if *taken > before {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::OutcomeUnknown,
+            "シミュレーターが入力を受け取ったか確かめられません",
+        ))
+    }
+}
+
+unsafe extern "C-unwind" fn count_a_taken_message(block: *const Block, _error: *mut AnyObject) {
+    // SAFETY: the block is the `handler` of a delivery, which is never freed.
+    let delivery = unsafe { &*(*block).context.cast::<Delivery>() };
+    *unpoisoned(delivery.taken.lock()) += 1;
+    delivery.changed.notify_all();
 }
 
 define_class!(
@@ -367,6 +422,7 @@ pub struct Simulator {
     shown: Cell<Option<(usize, u32)>>,
     moved: Cell<Instant>,
     exchange: &'static Exchange,
+    delivery: &'static Delivery,
     translator: Option<Retained<AnyObject>>,
 }
 
@@ -397,6 +453,7 @@ impl Simulator {
                 id: id.into(),
                 display: main_display(&device)?,
                 exchange: Exchange::open(device.clone()),
+                delivery: Delivery::open(),
                 device,
                 input,
                 touch_message: std::mem::transmute::<NonNull<c_void>, TouchMessage>(
@@ -434,18 +491,20 @@ impl Simulator {
         if message.is_null() {
             return Ok(());
         }
+        let before = self.delivery.taken();
         // SAFETY: the message was made by SimulatorKit with malloc, and the client
-        // frees it after sending. A nil queue and block ask for no answer.
+        // frees it after sending. The block lives as long as the program.
         unsafe {
+            let handler: *mut AnyObject = (&raw const self.delivery.handler).cast_mut().cast();
             let () = msg_send![
                 &*self.input,
                 sendWithMessage: message,
                 freeWhenDone: true,
-                completionQueue: null_mut::<AnyObject>(),
-                completion: null_mut::<AnyObject>()
+                completionQueue: self.exchange.queue,
+                completion: handler
             ];
         }
-        Ok(())
+        self.delivery.wait_past(before, ANSWER_LIMIT)
     }
 
     fn turn_key(&self, usage: c_int, way: c_int) -> Result<()> {
@@ -832,5 +891,21 @@ mod tests {
         unsafe { take_the_answer(&exchange.answer, Retained::as_ptr(&answer).cast_mut()) };
         let came = unpoisoned(exchange.state.lock()).came.take().flatten();
         assert!(came.is_some_and(|came| Retained::as_ptr(&came) == Retained::as_ptr(&answer)));
+    }
+
+    #[test]
+    fn a_message_counts_as_sent_once_the_simulator_has_taken_it() {
+        let delivery = Delivery::open();
+        let before = delivery.taken();
+        let error = delivery.wait_past(before, Duration::from_millis(20));
+        assert_eq!(error.unwrap_err().code, ErrorCode::OutcomeUnknown);
+        let taker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            // SAFETY: the block is the delivery's own, and nil is no error.
+            unsafe { count_a_taken_message(&delivery.handler, null_mut()) };
+        });
+        assert_eq!(delivery.wait_past(before, Duration::from_secs(20)), Ok(()));
+        taker.join().unwrap();
+        assert!(delivery.wait_past(before, Duration::ZERO).is_ok());
     }
 }

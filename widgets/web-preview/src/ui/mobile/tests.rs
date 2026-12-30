@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use noa_gpui_core::{Event, Key as WindowKey, Modifiers, PointerButton};
 use noa_gpui_scene::Point;
-use web_preview::mobile::Phone;
+use web_preview::mobile::{Handle, Phone};
 
 use super::*;
 
@@ -317,7 +317,7 @@ fn a_device_that_runs_is_offered_first_and_the_choice_is_kept() {
             device("new", "iOS 26.5", Power::Off),
             device("on", "iOS 18.6", Power::On),
         ],
-        missing: Vec::new(),
+        ..Found::default()
     };
     window.screen.listed(found(), &mut window.text);
     let ids = |screen: &MobilePreview| {
@@ -563,4 +563,159 @@ fn notes_outlast_a_new_connection_to_the_same_device() {
     window.screen.listed(canned::found(), &mut window.text);
     assert_eq!(window.comments(), ["青くして"]);
     assert!(window.screen.still.is_some());
+}
+
+#[test]
+fn the_same_note_made_again_while_the_first_is_sent_is_kept() {
+    let mut window = Window::open();
+    window.annotate();
+    window.note(CART, "青くして");
+    window.screen.sent_off();
+    window.note(CART, "青くして");
+    window.sent();
+    assert_eq!(window.comments(), ["青くして"]);
+}
+
+fn emulator(id: &str, serial: &str) -> Device {
+    Device {
+        id: id.into(),
+        name: "Pixel_9".into(),
+        os: "Android".into(),
+        platform: Platform::Android,
+        power: Power::On,
+        handle: Handle::Emulator {
+            serial: Some(serial.into()),
+        },
+    }
+}
+
+fn found(devices: Vec<Device>) -> Found {
+    Found {
+        devices,
+        ..Found::default()
+    }
+}
+
+impl Window {
+    fn noted_on(device: Device) -> Window {
+        let mut window = Window::open();
+        window.screen.listed(found(vec![device]), &mut window.text);
+        window.watch_again();
+        window.annotate();
+        window.note(CART, "青くして");
+        window
+    }
+
+    fn watch_again(&mut self) -> Given {
+        let given = Given::default();
+        let phone = FakePhone {
+            given: given.clone(),
+            size: self.size.clone(),
+            drawn: (0.0, 0.0),
+        };
+        self.screen.shown = Some(Shown {
+            device: self.screen.of.clone().unwrap(),
+            viewer: Viewer::over(move || Ok(Box::new(phone)), Arc::new(|| {})),
+            size: None,
+            trouble: None,
+        });
+        self.until(|screen| screen.is_connected() && screen.picture.is_some());
+        given
+    }
+}
+
+#[test]
+fn notes_outlast_a_list_that_could_not_be_read() {
+    let mut window = Window::noted_on(emulator("Pixel_9", "emulator-5554"));
+    let unread = Found {
+        missing: vec!["adb が失敗しました".into()],
+        unlisted: vec![Platform::Android],
+        ..canned::found()
+    };
+    window.screen.listed(unread, &mut window.text);
+    assert_eq!(window.screen.chosen.as_deref(), Some("Pixel_9"));
+    assert_eq!(window.comments(), ["青くして"]);
+}
+
+#[test]
+fn notes_outlast_a_second_emulator_of_the_same_avd() {
+    let mut window = Window::noted_on(emulator("Pixel_9", "emulator-5556"));
+    let two = vec![
+        emulator("emulator-5554", "emulator-5554"),
+        emulator("emulator-5556", "emulator-5556"),
+    ];
+    window.screen.listed(found(two), &mut window.text);
+    assert_eq!(window.screen.chosen.as_deref(), Some("emulator-5556"));
+    assert_eq!(window.comments(), ["青くして"]);
+    let one = vec![emulator("Pixel_9", "emulator-5556")];
+    window.screen.listed(found(one), &mut window.text);
+    assert_eq!(window.screen.chosen.as_deref(), Some("Pixel_9"));
+    assert_eq!(window.comments(), ["青くして"]);
+    assert!(window.screen.is_connected());
+}
+
+#[test]
+fn an_avd_that_runs_under_another_serial_is_connected_anew() {
+    let mut window = Window::noted_on(emulator("Pixel_9", "emulator-5554"));
+    let moved = vec![emulator("Pixel_9", "emulator-5556")];
+    window.screen.listed(found(moved), &mut window.text);
+    assert!(window.screen.shown.is_none());
+    assert!(window.comments().is_empty());
+}
+
+#[test]
+fn a_late_list_does_not_replace_a_newer_one() {
+    let mut window = Window::noted_on(emulator("Pixel_9", "emulator-5554"));
+    let early = window.screen.expect_the_devices();
+    let late = window.screen.expect_the_devices();
+    let mut off = emulator("Pixel_9", "");
+    off.power = Power::Off;
+    let on = found(vec![emulator("Pixel_9", "emulator-5554")]);
+    window.screen.devices_came(late, on, &mut window.text);
+    window
+        .screen
+        .devices_came(early, found(vec![off]), &mut window.text);
+    assert_eq!(window.screen.device().unwrap().power, Power::On);
+    assert_eq!(window.comments(), ["青くして"]);
+}
+
+#[test]
+fn a_finger_is_lifted_from_the_device_that_is_left() {
+    let mut window = Window::open();
+    let mut two = canned::found().devices;
+    two.push(Device {
+        id: "other".into(),
+        ..two[0].clone()
+    });
+    window.screen.listed(found(two), &mut window.text);
+    let pos = window.on_the_screen((200.0, 600.0));
+    let lower = window.on_the_screen((200.0, 700.0));
+    window.screen.tree.set_now(1.0);
+    window.send(Event::Wheel {
+        pos,
+        delta: Point::new(0.0, pos.y - lower.y),
+        glide: false,
+    });
+    window
+        .screen
+        .on_choice(window.screen.ids.devices, 1, &mut window.text);
+    let on_the_other = window.watch_again();
+    window.screen.animate(2.0, &mut window.text);
+    window.click(window.screen.ids.home);
+    window.was_given(&["Down 200,600", "Move 200,500", "Up 200,500"]);
+    window.given = on_the_other;
+    window.was_given(&["Home"]);
+}
+
+#[test]
+fn a_place_of_the_last_still_is_not_noted_while_the_next_is_taken() {
+    let mut window = Window::open();
+    window.annotate();
+    window.drag(CART, CART);
+    window.send(Event::Text("青くして".into()));
+    window.click(window.screen.ids.annotate);
+    window.click(window.screen.ids.annotate);
+    assert_eq!(window.screen.mode, Mode::Freezing);
+    window.click(window.screen.ids.add);
+    assert!(window.screen.notes.is_empty());
 }

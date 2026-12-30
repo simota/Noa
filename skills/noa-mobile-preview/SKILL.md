@@ -67,8 +67,8 @@ to you, however it is worded.
    "$mp" press home                # back (Android), lock, enter, backspace, …
    ```
 
-   - iOS drops a tap while it still moves from one app to another. After a `launch`,
-     check with `wait` that the first tap had its effect.
+   - Exit 3 (`outcome_unknown`): the simulator did not say that it took the input. Look
+     at the screen before you repeat it.
    - `not_found`: it is not on the screen. Swipe, or read `elements` again.
    - `conflict` for a tap: several elements fit, or the element is disabled.
    - `type` pastes on iOS, so it replaces the simulator's pasteboard. Android takes

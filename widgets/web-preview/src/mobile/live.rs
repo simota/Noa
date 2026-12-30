@@ -181,14 +181,14 @@ fn give(phone: &mut dyn Phone, input: Input) -> Result<()> {
 }
 
 pub enum Errand {
-    List,
+    List(u64),
     Boot(Device),
     ShutDown(Device),
     Logs(u64, Device, LogQuery),
 }
 
 pub enum Done {
-    Listed(Found),
+    Listed(u64, Found),
     Booted(String, Result<()>),
     ShutDown(String, Result<()>),
     Logs(u64, Result<Vec<LogEntry>>),
@@ -210,7 +210,7 @@ impl Desk {
         let (teller, wake) = (self.teller.clone(), self.wake.clone());
         thread::spawn(move || {
             let done = match errand {
-                Errand::List => Done::Listed(super::devices()),
+                Errand::List(asked) => Done::Listed(asked, super::devices()),
                 Errand::Boot(device) => Done::Booted(device.id.clone(), device.boot()),
                 Errand::ShutDown(device) => Done::ShutDown(device.id.clone(), device.shut_down()),
                 Errand::Logs(asked, device, query) => Done::Logs(asked, device.logs(&query)),

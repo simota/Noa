@@ -57,7 +57,7 @@ pub(super) fn found() -> Found {
                 data: "/nowhere".into(),
             },
         }],
-        missing: Vec::new(),
+        ..Found::default()
     }
 }
 
@@ -102,6 +102,7 @@ pub(super) fn picture() -> Rgba {
 
 pub(super) fn note() -> Note {
     Note {
+        id: 0,
         place: Place::Element(elements().swap_remove(3)),
         comment: "ボタンの角を丸くして、文字を太くしてください".into(),
     }

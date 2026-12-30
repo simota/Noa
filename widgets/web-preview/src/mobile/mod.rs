@@ -32,6 +32,7 @@ pub enum Power {
     Off,
     Starting,
     On,
+    Ending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,20 +81,67 @@ pub(crate) fn unavailable(message: impl Into<String>) -> Error {
 pub struct Found {
     pub devices: Vec<Device>,
     pub missing: Vec<String>,
+    pub unlisted: Vec<Platform>,
+}
+
+impl Found {
+    pub fn after(mut self, before: Option<&Found>) -> Found {
+        let before = before.map_or(&[][..], |before| &before.devices);
+        let unlisted = std::mem::take(&mut self.unlisted);
+        let kept = before.iter().filter(|was| unlisted.contains(&was.platform));
+        self.devices.extend(kept.cloned());
+        for was in before {
+            let Some(serial) = was.serial().filter(|serial| was.name != *serial) else {
+                continue;
+            };
+            let is_unnamed =
+                |device: &Device| device.serial() == Some(serial) && device.name == serial;
+            if let Some(at) = self.devices.iter().position(is_unnamed) {
+                self.devices[at] = was.clone();
+                self.devices.retain(|device| {
+                    device.platform != was.platform
+                        || device.serial().is_some()
+                        || device.name != was.name
+                });
+            }
+        }
+        self
+    }
 }
 
 pub fn devices() -> Found {
     let mut found = Found::default();
-    for listed in [simctl::devices(), adb::devices()] {
+    let listed = [
+        (Platform::Ios, simctl::devices()),
+        (Platform::Android, adb::devices()),
+    ];
+    for (platform, listed) in listed {
         match listed {
             Ok(devices) => found.devices.extend(devices),
-            Err(error) => found.missing.push(error.message),
+            Err(error) => {
+                found.missing.push(error.message);
+                found.unlisted.push(platform);
+            }
         }
     }
     found
 }
 
 impl Device {
+    fn serial(&self) -> Option<&str> {
+        match &self.handle {
+            Handle::Emulator { serial } => serial.as_deref(),
+            Handle::Simulator { .. } => None,
+        }
+    }
+
+    pub fn instance(&self) -> String {
+        match self.serial() {
+            Some(serial) => format!("{}@{serial}", self.name),
+            None => self.id.clone(),
+        }
+    }
+
     pub fn boot(&self) -> Result<()> {
         match self.platform {
             Platform::Ios => simctl::boot(self),
@@ -184,6 +232,10 @@ impl Device {
                 ErrorCode::Conflict,
                 format!("{} は起動中です", self.name),
             )),
+            Power::Ending => Err(Error::new(
+                ErrorCode::Conflict,
+                format!("{} は終了処理中です", self.name),
+            )),
             Power::Off => Err(Error::new(
                 ErrorCode::Conflict,
                 format!("{} は起動していません", self.name),
@@ -209,6 +261,10 @@ fn check_app_id(app: &str) -> Result<()> {
 
 pub fn choose(devices: &[Device], wanted: Option<&str>) -> Result<Device> {
     if let Some(named) = devices.iter().find(|device| Some(&*device.id) == wanted) {
+        return Ok(named.clone());
+    }
+    let mut running = devices.iter().filter(|device| device.serial().is_some());
+    if let Some(named) = running.find(|device| device.serial() == wanted) {
         return Ok(named.clone());
     }
     let fits = |device: &&Device| match wanted {
@@ -318,5 +374,59 @@ mod tests {
             device("b", "Pixel", Power::On),
         ];
         assert_eq!(choose(&devices, Some("Pixel")).unwrap().id, "Pixel");
+    }
+
+    fn emulator(id: &str, serial: &str) -> Device {
+        Device {
+            platform: Platform::Android,
+            handle: Handle::Emulator {
+                serial: Some(serial.into()),
+            },
+            ..device(id, "Pixel_9", Power::On)
+        }
+    }
+
+    #[test]
+    fn an_emulator_answers_to_its_serial_however_many_run() {
+        let devices = [emulator("Pixel_9", "emulator-5556")];
+        let chosen = choose(&devices, Some("emulator-5556"));
+        assert_eq!(chosen.unwrap().id, "Pixel_9");
+    }
+
+    #[test]
+    fn a_platform_that_could_not_be_listed_keeps_its_devices() {
+        let before = Found {
+            devices: vec![
+                device("a", "iPhone 17", Power::On),
+                emulator("Pixel_9", "e"),
+            ],
+            ..Found::default()
+        };
+        let now = Found {
+            devices: vec![device("a", "iPhone 17", Power::Off)],
+            missing: vec!["adb".into()],
+            unlisted: vec![Platform::Android],
+        };
+        let told: Vec<_> = now.after(Some(&before)).devices;
+        let told: Vec<_> = told.iter().map(|d| (d.id.as_str(), d.power)).collect();
+        assert_eq!(told, [("a", Power::Off), ("Pixel_9", Power::On)]);
+    }
+
+    #[test]
+    fn an_emulator_that_does_not_tell_its_name_is_the_one_it_was() {
+        let before = Found {
+            devices: vec![emulator("Pixel_9", "emulator-5554")],
+            ..Found::default()
+        };
+        let mut unnamed = emulator("emulator-5554", "emulator-5554");
+        unnamed.name = "emulator-5554".into();
+        let mut off = emulator("Pixel_9", "");
+        off.power = Power::Off;
+        off.handle = Handle::Emulator { serial: None };
+        let now = Found {
+            devices: vec![off, unnamed],
+            ..Found::default()
+        };
+        assert_eq!(now.after(Some(&before)).devices, before.devices);
     }
 }

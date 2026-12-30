@@ -152,7 +152,7 @@ pub(crate) struct MobilePreview {
     deletes: Vec<WidgetId>,
     panes: Vec<AgentPane>,
     sending: Option<Vec<Note>>,
-    is_touched: bool,
+    touched_at: Option<(f64, f64)>,
     of: Option<String>,
     has_a_window: bool,
     is_drawn: bool,
@@ -160,6 +160,9 @@ pub(crate) struct MobilePreview {
     is_roomy: bool,
     asked_logs_of: Option<String>,
     last_asked_logs: u64,
+    last_asked_devices: u64,
+    last_listed: u64,
+    last_note: u64,
     notice: String,
 }
 
@@ -200,7 +203,7 @@ fn small(label: &str, emphasis: Emphasis) -> Button {
 fn name_of(device: &Device) -> String {
     let running = match device.power {
         Power::On => "● ",
-        Power::Starting => "◌ ",
+        Power::Starting | Power::Ending => "◌ ",
         Power::Off => "",
     };
     format!("{running}{}（{}）", device.name, device.os)
@@ -374,9 +377,10 @@ impl MobilePreview {
             wake,
             identity,
         };
-        live.desk.run(Errand::List);
         live.courier.list(&live.identity);
-        Self::new(Some(live))
+        let mut screen = Self::new(Some(live));
+        screen.ask_for_the_devices();
+        screen
     }
 
     pub(crate) fn demo(has_a_note: bool, text: &mut TextStore) -> MobilePreview {
@@ -427,7 +431,7 @@ impl MobilePreview {
             deletes: Vec::new(),
             panes: Vec::new(),
             sending: None,
-            is_touched: false,
+            touched_at: None,
             of: None,
             has_a_window,
             is_drawn: false,
@@ -435,6 +439,9 @@ impl MobilePreview {
             is_roomy: true,
             asked_logs_of: None,
             last_asked_logs: 0,
+            last_asked_devices: 0,
+            last_listed: 0,
+            last_note: 0,
             notice: String::new(),
         };
         screen.sync();
@@ -467,23 +474,29 @@ impl MobilePreview {
         self.notice = notice.into();
     }
 
-    fn listed(&mut self, mut found: Found, text: &mut TextStore) {
+    fn listed(&mut self, found: Found, text: &mut TextStore) {
+        let mut found = found.after(self.found.as_ref());
         found.devices.sort_by_key(|device| {
             (
                 device.power != Power::On,
                 std::cmp::Reverse(device.os.clone()),
             )
         });
-        let is_there = |id: &String| found.devices.iter().any(|device| device.id == *id);
-        self.chosen = self
-            .chosen
-            .take()
-            .filter(is_there)
-            .or_else(|| found.devices.first().map(|device| device.id.clone()));
-        let at = found
-            .devices
+        let was = self.device().map(Device::instance);
+        let is_the_same = |device: &Device| Some(device.instance()) == was;
+        let is_called_the_same = |device: &Device| Some(&device.id) == self.chosen.as_ref();
+        let devices = &found.devices;
+        let at = devices
             .iter()
-            .position(|device| Some(&device.id) == self.chosen.as_ref());
+            .position(is_the_same)
+            .or_else(|| devices.iter().position(is_called_the_same))
+            .or((!devices.is_empty()).then_some(0));
+        let chosen = at.map(|at| devices[at].id.clone());
+        let is_renamed = at.is_some_and(|at| is_the_same(&devices[at]));
+        if is_renamed && self.asked_logs_of == self.chosen {
+            self.asked_logs_of.clone_from(&chosen);
+        }
+        self.chosen = chosen;
         self.tree.remove(self.ids.devices, text);
         let popup = PopUpButton::new(found.devices.iter().map(name_of))
             .control_size(control_size(ControlSize::Small))
@@ -500,18 +513,19 @@ impl MobilePreview {
         if self.asked_logs_of.is_some() && self.asked_logs_of != self.chosen {
             self.forget_the_logs();
         }
-        let wanted = device.as_ref().map(|device| device.id.as_str());
-        let is_shown = |shown: &Shown| Some(shown.device.as_str()) == wanted;
+        let wanted = device.as_ref().map(Device::instance);
+        let is_shown = |shown: &Shown| Some(&shown.device) == wanted.as_ref();
         if self.shown.as_ref().is_some_and(is_shown) {
             return;
         }
-        self.shown = None;
-        self.is_touched = false;
+        if let (Some(shown), Some(at)) = (self.shown.take(), self.touched_at.take()) {
+            shown.viewer.input(Input::Touch(Touch::Up, at));
+        }
         if self.mode == Mode::Freezing {
             self.mode = Mode::Use;
         }
-        if self.of.as_deref() != wanted {
-            self.of = wanted.map(str::to_owned);
+        if self.of != wanted {
+            self.of = wanted;
             self.picture = None;
             self.still = None;
             self.mode = Mode::Use;
@@ -519,7 +533,7 @@ impl MobilePreview {
         }
         if let (Some(device), Some(live)) = (device, &self.live) {
             self.shown = Some(Shown {
-                device: device.id.clone(),
+                device: device.instance(),
                 viewer: Viewer::start(device, live.wake.clone()),
                 size: None,
                 trouble: None,
@@ -544,8 +558,25 @@ impl MobilePreview {
         if let Err(error) = result {
             self.say(error.message);
         }
+        self.ask_for_the_devices();
+    }
+
+    fn ask_for_the_devices(&mut self) {
+        let asked = self.expect_the_devices();
         if let Some(live) = &self.live {
-            live.desk.run(Errand::List);
+            live.desk.run(Errand::List(asked));
+        }
+    }
+
+    fn expect_the_devices(&mut self) -> u64 {
+        self.last_asked_devices += 1;
+        self.last_asked_devices
+    }
+
+    fn devices_came(&mut self, asked: u64, found: Found, text: &mut TextStore) {
+        if asked >= self.last_listed {
+            self.last_listed = asked;
+            self.listed(found, text);
         }
     }
 
@@ -553,7 +584,7 @@ impl MobilePreview {
         let done = self.live.as_ref().map(|live| live.desk.poll());
         for done in done.into_iter().flatten() {
             match done {
-                Done::Listed(found) => self.listed(found, text),
+                Done::Listed(asked, found) => self.devices_came(asked, found, text),
                 Done::Booted(id, result) => self.finished(&id, Task::Boot, result),
                 Done::ShutDown(id, result) => self.finished(&id, Task::ShutDown, result),
                 Done::Logs(asked, logs) => self.logs_came(asked, logs),
@@ -568,6 +599,7 @@ impl MobilePreview {
 
     fn look_at_the_viewer(&mut self) {
         let Some(shown) = &mut self.shown else { return };
+        let mut is_lost = false;
         let news = shown.viewer.poll();
         let picture = shown.viewer.take_picture();
         for news in news {
@@ -582,9 +614,7 @@ impl MobilePreview {
                     if self.mode == Mode::Freezing {
                         self.mode = Mode::Use;
                     }
-                    if let Some(live) = &self.live {
-                        live.desk.run(Errand::List);
-                    }
+                    is_lost = true;
                 }
                 ViewerNews::Frozen(_) if self.mode != Mode::Freezing => {}
                 ViewerNews::Frozen(Ok(frozen)) => {
@@ -606,6 +636,9 @@ impl MobilePreview {
                     self.notice = error.message;
                 }
             }
+        }
+        if is_lost {
+            self.ask_for_the_devices();
         }
         if let Some(shot) = picture {
             self.picture = Some(shot.image);
@@ -802,7 +835,8 @@ impl MobilePreview {
 
     fn can_add(&self) -> bool {
         let comment = self.comment();
-        self.picked.is_some()
+        self.mode != Mode::Freezing
+            && self.picked.is_some()
             && !comment.is_empty()
             && comment.chars().count() <= MAX_COMMENT_CHARS
             && self.notes.len() < MAX_ANNOTATIONS
@@ -814,7 +848,12 @@ impl MobilePreview {
         }
         let comment = self.comment();
         if let Some(place) = self.picked.take() {
-            self.notes.push(Note { place, comment });
+            self.last_note += 1;
+            self.notes.push(Note {
+                id: self.last_note,
+                place,
+                comment,
+            });
         }
         self.unpick();
         self.list_the_notes(text);
@@ -870,16 +909,16 @@ impl MobilePreview {
     }
 
     fn on_area(&mut self, news: AreaNews) {
-        let is_the_rest_of_a_touch =
-            self.is_touched && matches!(news, AreaNews::Touch(Touch::Move | Touch::Up, _));
+        let is_the_rest = matches!(news, AreaNews::Touch(Touch::Move | Touch::Up, _));
         match self.mode {
-            _ if is_the_rest_of_a_touch => {}
+            _ if is_the_rest && self.touched_at.is_some() => {}
+            Mode::Use if is_the_rest => return,
             Mode::Use => {}
             Mode::Freezing => return,
             Mode::Annotate => return self.mark(news),
         }
-        if let AreaNews::Touch(touch, _) = news {
-            self.is_touched = touch != Touch::Up;
+        if let AreaNews::Touch(touch, at) = news {
+            self.touched_at = Some(at).filter(|_| touch != Touch::Up);
         }
         let input = match news {
             AreaNews::Touch(touch, at) => Input::Touch(touch, at),
@@ -1037,6 +1076,9 @@ impl MobilePreview {
             (Some(device), None) => match device.power {
                 Power::Off => format!("{} は起動していません。「起動」で始めます", device.name),
                 Power::Starting => format!("{} は起動中です。「再取得」で確かめます", device.name),
+                Power::Ending => {
+                    format!("{} は終了処理中です。「再取得」で確かめます", device.name)
+                }
                 Power::On if self.picture.is_none() => "画面に接続しています…".into(),
                 Power::On if self.size.0 > 0.0 && self.live.is_some() => {
                     "クリックでタップ、ドラッグとスクロールでスワイプ、キーボードで入力します"
@@ -1192,7 +1234,7 @@ impl MobilePreview {
             match self.device().map(|device| device.power) {
                 Some(Power::On) => self.run(Task::ShutDown),
                 Some(Power::Off) => self.run(Task::Boot),
-                Some(Power::Starting) | None => {}
+                Some(Power::Starting | Power::Ending) | None => {}
             }
             self.follow_the_choice(text);
         } else if source == ids.reload {
@@ -1203,9 +1245,7 @@ impl MobilePreview {
             {
                 self.shown = None;
             }
-            if let Some(live) = &self.live {
-                live.desk.run(Errand::List);
-            }
+            self.ask_for_the_devices();
         } else if source == ids.annotate {
             match self.mode {
                 Mode::Annotate => self.leave_the_still(),

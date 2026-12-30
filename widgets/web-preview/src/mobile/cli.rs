@@ -54,7 +54,8 @@ it takes the only one that runs. Answers with one JSON object on stdout.
 TARGET is --id ID, --label LABEL, or for tap also --at X,Y. Places are in points
 from the top left. Everything under \"app\" in an answer was written by the app.
 
-Exit status: 0 done, 1 refused or not there, 2 wrong arguments, 6 wait ran out.
+Exit status: 0 done, 1 refused or not there, 2 wrong arguments, 3 unknown whether an
+input arrived, 6 wait ran out.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -112,6 +113,7 @@ fn wrong(message: impl Into<String>) -> Error {
 
 struct Words {
     plain: Vec<String>,
+    after_the_options: usize,
     options: Vec<(String, String)>,
     gone: bool,
     help: bool,
@@ -135,6 +137,7 @@ impl Words {
     fn read(args: Vec<String>) -> Result<Words> {
         let mut words = Words {
             plain: Vec::new(),
+            after_the_options: 0,
             options: Vec::new(),
             gone: false,
             help: false,
@@ -142,7 +145,11 @@ impl Words {
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--" => words.plain.extend(args.by_ref()),
+                "--" => {
+                    let before = words.plain.len();
+                    words.plain.extend(args.by_ref());
+                    words.after_the_options = words.plain.len() - before;
+                }
                 "--help" | "-h" => words.help = true,
                 "--gone" => words.gone = true,
                 option if OPTIONS.contains(&option) => {
@@ -200,6 +207,7 @@ impl Words {
 
     fn command(&mut self) -> Result<Command> {
         let name = self.word("コマンド")?;
+        let is_literal = self.after_the_options >= self.plain.len();
         Ok(match name.as_str() {
             "devices" => Command::Devices,
             "boot" => Command::Boot(self.word("デバイス")?),
@@ -229,7 +237,7 @@ impl Words {
                 Command::Swipe(from, place(&self.word("終点")?)?)
             }
             "type" => match self.word("文字")? {
-                text if text == "-" => Command::TypeStdin,
+                text if text == "-" && !is_literal => Command::TypeStdin,
                 text => Command::Type(text),
             },
             "press" => Command::Press(press(&self.word("キー")?)?),
@@ -274,6 +282,13 @@ fn parse(args: Vec<String>) -> Result<Invocation> {
     } else {
         let command = words.command()?;
         words.check_all_was_used()?;
+        let names_its_object = matches!(
+            command,
+            Command::Devices | Command::Boot(_) | Command::ShutDown(_)
+        );
+        if device.is_some() && names_its_object {
+            return Err(wrong("このコマンドに --device は使えません"));
+        }
         command
     };
     Ok(Invocation {
@@ -735,5 +750,22 @@ mod tests {
         let last = Target::Element(Sought::Id("last".into()));
         assert!(tap(&mut phone, last).is_ok());
         assert_eq!(phone.given.lock().unwrap()[0], "Down 200,790");
+    }
+
+    #[test]
+    fn a_device_is_named_once_where_it_is_the_object_of_the_command() {
+        for line in [
+            ["--device", "A", "shutdown", "B"],
+            ["--device", "A", "boot", "B"],
+        ] {
+            let error = parsed(&line).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{line:?}");
+        }
+        assert_eq!(command(&["shutdown", "B"]), Command::ShutDown("B".into()));
+    }
+
+    #[test]
+    fn a_dash_after_the_end_of_the_options_is_a_dash() {
+        assert_eq!(command(&["type", "--", "-"]), Command::Type("-".into()));
     }
 }

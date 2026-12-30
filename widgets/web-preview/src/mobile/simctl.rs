@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -13,6 +14,7 @@ use crate::model::Level;
 
 const QUICK: Duration = Duration::from_secs(30);
 const SLOW: Duration = Duration::from_secs(180);
+const LOOK_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_PRINTED: u64 = 64 * 1024;
 const IOS: &str = "iOS ";
 const RUNTIME_PREFIX: &str = "com.apple.CoreSimulator.SimRuntime.";
@@ -61,6 +63,7 @@ fn devices_in(listing: &[u8]) -> Result<Vec<Device>> {
             power: match device.state.as_str() {
                 "Booted" => Power::On,
                 "Shutdown" => Power::Off,
+                "Shutting Down" => Power::Ending,
                 _ => Power::Starting,
             },
             handle: Handle::Simulator {
@@ -81,10 +84,32 @@ fn os_name(runtime: &str) -> String {
 }
 
 pub fn boot(device: &Device) -> Result<()> {
-    if device.power == Power::Off {
+    if device.power == Power::Ending {
+        wait_until_off(device)?;
+    }
+    if matches!(device.power, Power::Off | Power::Ending) {
         output(&mut simctl(&["boot", &device.id]), QUICK)?;
     }
     output(&mut simctl(&["bootstatus", &device.id]), SLOW).map(drop)
+}
+
+fn wait_until_off(device: &Device) -> Result<()> {
+    let deadline = Instant::now() + SLOW;
+    while Instant::now() < deadline {
+        let mut found = devices()?.into_iter();
+        if found.any(|found| found.id == device.id && found.power == Power::Off) {
+            return Ok(());
+        }
+        thread::sleep(LOOK_INTERVAL);
+    }
+    Err(crate::error::Error::new(
+        crate::error::ErrorCode::Timeout,
+        format!(
+            "{} が {} 秒以内に終了しませんでした",
+            device.name,
+            SLOW.as_secs()
+        ),
+    ))
 }
 
 pub fn shut_down(device: &Device) -> Result<()> {
@@ -219,6 +244,8 @@ struct Logged {
     event_message: Option<String>,
     #[serde(default)]
     process_image_path: Option<String>,
+    #[serde(default, rename = "processID")]
+    process: u64,
     #[serde(default, rename = "processImageUUID")]
     build: Option<String>,
 }
@@ -240,13 +267,22 @@ pub fn logs(device: &Device, query: &LogQuery) -> Result<Vec<LogEntry>> {
             let mut apps = installed(device)?;
             let wanted = apps.remove(app);
             let strangers = builds_of_namesakes(wanted.as_ref(), &apps)?;
-            (Some(only_from(app, wanted)?), strangers)
+            let own = only_from(app, wanted)?;
+            let told = format!("process == \"{KEEPER}\" AND eventMessage CONTAINS \"app<\"");
+            (Some(format!("({own}) OR ({told})")), strangers)
         }
     };
     if let Some(predicate) = &predicate {
         words.extend(["--predicate", predicate]);
     }
     let shown = output(&mut simctl(&words), SLOW)?;
+    let strangers = Strangers {
+        processes: match &query.app {
+            Some(app) => processes_of_others(&shown, app),
+            None => BTreeSet::new(),
+        },
+        builds: strangers,
+    };
     Ok(entries_in(&shown, query.min_level, &strangers))
 }
 
@@ -285,6 +321,43 @@ fn builds_at(app: &Installed) -> Result<Vec<String>> {
         .collect())
 }
 
+const KEEPER: &str = "runningboardd";
+
+fn processes_of_others(shown: &[u8], app: &str) -> BTreeSet<u64> {
+    let mut ours = BTreeSet::new();
+    let mut others = BTreeSet::new();
+    for logged in logged_in(shown) {
+        let path = logged.process_image_path.unwrap_or_default();
+        if path.rsplit('/').next() != Some(KEEPER) {
+            continue;
+        }
+        others.insert(logged.process);
+        for (named, process) in apps_told_in(&logged.event_message.unwrap_or_default()) {
+            match named == app {
+                true => ours.insert(process),
+                false => others.insert(process),
+            };
+        }
+    }
+    &others - &ours
+}
+
+/// runningboardd names a process as `[app<com.example.app((null))>:4711]`.
+fn apps_told_in(message: &str) -> impl Iterator<Item = (&str, u64)> {
+    message.split("app<").skip(1).filter_map(|told| {
+        let (inside, after) = told.split_once(">:")?;
+        let named = inside.split('(').next()?;
+        let digits = after.find(|c: char| !c.is_ascii_digit());
+        let process = after[..digits.unwrap_or(after.len())].parse().ok()?;
+        Some((named, process))
+    })
+}
+
+fn logged_in(shown: &[u8]) -> impl Iterator<Item = Logged> {
+    let lines = shown.split(|byte| *byte == b'\n');
+    lines.filter_map(|line| serde_json::from_slice(line).ok())
+}
+
 fn only_from(app: &str, installed: Option<Installed>) -> Result<String> {
     let executable = installed.and_then(|app| app.executable).ok_or_else(|| {
         crate::error::Error::new(
@@ -296,11 +369,19 @@ fn only_from(app: &str, installed: Option<Installed>) -> Result<String> {
     Ok(format!("processImagePath ENDSWITH \"/{quoted}\""))
 }
 
-fn entries_in(shown: &[u8], min_level: Level, strangers: &[String]) -> Vec<LogEntry> {
-    let lines = shown.split(|byte| *byte == b'\n');
-    let logged = lines.filter_map(|line| serde_json::from_slice::<Logged>(line).ok());
-    let is_strange = |logged: &Logged| logged.build.as_ref().is_some_and(|b| strangers.contains(b));
-    let entries = logged
+#[derive(Default)]
+struct Strangers {
+    builds: Vec<String>,
+    processes: BTreeSet<u64>,
+}
+
+fn entries_in(shown: &[u8], min_level: Level, strangers: &Strangers) -> Vec<LogEntry> {
+    let is_strange = |logged: &Logged| {
+        let is_of_a_namesake = |build: &String| strangers.builds.contains(build);
+        strangers.processes.contains(&logged.process)
+            || logged.build.as_ref().is_some_and(is_of_a_namesake)
+    };
+    let entries = logged_in(shown)
         .filter(|logged| !is_strange(logged))
         .filter_map(|logged| {
             let level = match logged.message_type?.as_str() {
@@ -357,7 +438,7 @@ mod tests {
 {"timestamp":"t3","messageType":"Debug","eventMessage":"noise","processImagePath":"/x"}
 {"timestamp":"t4","eventType":"activityCreateEvent"}
 {"count":4,"finished":1}"#;
-        let entries = entries_in(shown, Level::Info, &[]);
+        let entries = entries_in(shown, Level::Info, &Strangers::default());
         let told: Vec<_> = entries
             .iter()
             .map(|e| (e.at.as_str(), e.level, e.process.as_str(), e.text.as_str()))
@@ -369,7 +450,10 @@ mod tests {
                 ("t2", Level::Error, "My App", "crashed"),
             ]
         );
-        assert_eq!(entries_in(shown, Level::Error, &[]).len(), 1);
+        assert_eq!(
+            entries_in(shown, Level::Error, &Strangers::default()).len(),
+            1
+        );
     }
 
     #[test]
@@ -417,8 +501,51 @@ mod tests {
             line("BBBB", "theirs"),
             line("CCCC", "before"),
         ];
-        let entries = entries_in(shown.join("\n").as_bytes(), Level::Info, &["BBBB".into()]);
+        let strangers = Strangers {
+            builds: vec!["BBBB".into()],
+            ..Strangers::default()
+        };
+        let entries = entries_in(shown.join("\n").as_bytes(), Level::Info, &strangers);
         let told: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
         assert_eq!(told, ["ours", "before"]);
+    }
+
+    #[test]
+    fn a_device_that_is_ending_is_not_starting() {
+        let listing = br#"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-5":[
+              {"udid":"A","name":"iPhone 17","state":"Shutting Down","dataPath":"/d"}]}}"#;
+        assert_ne!(devices_in(listing).unwrap()[0].power, Power::Starting);
+    }
+
+    #[test]
+    fn what_an_app_logged_before_it_was_replaced_is_not_taken_for_ours() {
+        let line = |process: u64, by: &str, text: &str| {
+            format!(
+                r#"{{"timestamp":"t","messageType":"Error","eventMessage":"{text}","processImagePath":"/x/{by}","processImageUUID":"{process}","processID":{process}}}"#
+            )
+        };
+        let shown = [
+            line(11, "Runner", "ours"),
+            line(12, "Runner", "theirs"),
+            line(13, "Runner", "unknown"),
+            line(
+                7,
+                "runningboardd",
+                "[app<com.example.one((null))>:11] Memory",
+            ),
+            line(
+                7,
+                "runningboardd",
+                "process [app<com.example.one.dev((null))>:12] exited",
+            ),
+        ]
+        .join("\n");
+        let strangers = Strangers {
+            processes: processes_of_others(shown.as_bytes(), "com.example.one"),
+            ..Strangers::default()
+        };
+        let entries = entries_in(shown.as_bytes(), Level::Info, &strangers);
+        let told: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(told, ["ours", "unknown"]);
     }
 }

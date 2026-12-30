@@ -161,10 +161,14 @@ pub fn element_at(elements: &[Element], at: (f64, f64)) -> Option<&Element> {
         .min_by(|a, b| a.area().total_cmp(&b.area()))
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "native")))]
 pub(crate) fn on_screen(mut elements: Vec<Element>, (width, height): (f64, f64)) -> Vec<Element> {
     elements.retain(|Element { rect, .. }| {
-        rect.x < width && rect.y < height && rect.x + rect.width > 0.0 && rect.y + rect.height > 0.0
+        let has_an_area = rect.width > 0.0 && rect.height > 0.0;
+        has_an_area
+            && rect.x < width
+            && rect.y < height
+            && rect.x + rect.width > 0.0
+            && rect.y + rect.height > 0.0
     });
     elements
 }
@@ -277,5 +281,17 @@ mod tests {
         let shown = on_screen(elements, (400.0, 800.0));
         let labels: Vec<_> = shown.iter().filter_map(|e| e.label.as_deref()).collect();
         assert_eq!(labels, ["app", "in", "half in"]);
+    }
+
+    #[test]
+    fn an_element_without_an_area_is_not_on_the_screen() {
+        let elements = vec![
+            element("Button", "thin", (100.0, 100.0, 0.0, 20.0)),
+            element("Button", "flat", (100.0, 100.0, 20.0, 0.0)),
+            element("Button", "small", (100.0, 100.0, 1.0, 1.0)),
+        ];
+        let shown = on_screen(elements, (400.0, 800.0));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].label.as_deref(), Some("small"));
     }
 }

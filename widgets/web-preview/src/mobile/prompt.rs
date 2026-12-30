@@ -32,6 +32,7 @@ impl Place {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
+    pub id: u64,
     pub place: Place,
     pub comment: String,
 }
@@ -130,6 +131,7 @@ mod tests {
             height: 52.0,
         };
         Note {
+            id: 0,
             place: Place::Element(Element {
                 role: "Button".into(),
                 label: Some(label.into()),

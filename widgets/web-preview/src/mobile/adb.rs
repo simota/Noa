@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::phone::{Button, Element, Key, Phone, Touch};
+use super::phone::{Button, Element, Key, Phone, Touch, on_screen};
 use super::program::output;
 use super::{App, Device, Handle, LogEntry, LogQuery, Platform, Power, unavailable};
 use crate::error::{Error, ErrorCode, Result};
@@ -85,16 +85,13 @@ fn running_in(
 ) -> Vec<Running> {
     let mut running = Vec::new();
     for (serial, is_ready) in emulators_in(attached) {
-        let Ok(named) = name_of(serial) else {
-            continue;
-        };
-        if let Some(name) = named.lines().next() {
-            running.push(Running {
-                serial: serial.to_owned(),
-                name: name.trim().to_owned(),
-                is_on: is_ready && has_booted(serial).unwrap_or(false),
-            });
-        }
+        let named = name_of(serial).ok();
+        let name = named.as_deref().and_then(|named| named.lines().next());
+        running.push(Running {
+            serial: serial.to_owned(),
+            name: name.unwrap_or(serial).trim().to_owned(),
+            is_on: name.is_some() && is_ready && has_booted(serial).unwrap_or(false),
+        });
     }
     running
 }
@@ -319,6 +316,7 @@ fn start(device: &Device, script: &str) -> Result<()> {
 }
 
 pub fn terminate(device: &Device, app: &str) -> Result<()> {
+    uid_of(device, app)?;
     shell(device, &format!("am force-stop {}", quoted(app)), QUICK).map(drop)
 }
 
@@ -339,22 +337,23 @@ pub fn logs(device: &Device, query: &LogQuery) -> Result<Vec<LogEntry>> {
     };
     let mut only = String::new();
     if let Some(app) = &query.app {
-        let listed = shell(
-            device,
-            &format!("pm list packages -U {}", quoted(app)),
-            QUICK,
-        )?;
-        let uid = uid_in(&listed, app).ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                format!("アプリがデバイスにありません: {app}"),
-            )
-        })?;
+        let uid = uid_of(device, app)?;
         only = format!("--uid={uid}");
     }
     let since = format!("$(($(date +%s)-{})).0", query.last.as_secs());
     let script = format!("logcat -d -v threadtime -v year -T \"{since}\" {only} '*:{level}'");
     Ok(entries_in(&shell(device, &script, SLOW)?))
+}
+
+fn uid_of(device: &Device, app: &str) -> Result<String> {
+    let script = format!("pm list packages -U {}", quoted(app));
+    let listed = shell(device, &script, QUICK)?;
+    uid_in(&listed, app).map(str::to_owned).ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            format!("アプリがデバイスにありません: {app}"),
+        )
+    })
 }
 
 fn uid_in<'a>(listed: &'a str, app: &str) -> Option<&'a str> {
@@ -526,21 +525,10 @@ impl Phone for Emulator {
     }
 
     fn type_keys(&mut self, text: &str) -> Result<()> {
-        if !text
-            .chars()
-            .all(|c| c == '\n' || c == ' ' || c.is_ascii_graphic())
-        {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                "Android には ASCII の文字だけを入力できます。adb の input が他の文字を受け付けません",
-            ));
-        }
-        for (at, line) in text.split('\n').enumerate() {
-            if at > 0 {
-                self.key(Key::Enter)?;
-            }
-            for word in words_for_input(line) {
-                self.input(&format!("text {}", quoted(&word)))?;
+        for stroke in strokes_of(text)? {
+            match stroke {
+                Stroke::Key(key) => self.key(key)?,
+                Stroke::Word(word) => self.input(&format!("text {}", quoted(&word)))?,
             }
         }
         Ok(())
@@ -555,8 +543,42 @@ impl Phone for Emulator {
             serial(&self.device)?,
             &["exec-out", "uiautomator", "dump", "/dev/tty"],
         );
-        elements_in(&text(output(&mut command, QUICK)?), self.scale)
+        elements_shown(&text(output(&mut command, QUICK)?), self.scale, self.size)
     }
+}
+
+fn elements_shown(dump: &str, scale: f64, size: (f64, f64)) -> Result<Vec<Element>> {
+    Ok(on_screen(elements_in(dump, scale)?, size))
+}
+
+#[derive(Debug, PartialEq)]
+enum Stroke {
+    Key(Key),
+    Word(String),
+}
+
+fn strokes_of(text: &str) -> Result<Vec<Stroke>> {
+    let text = text.replace("\r\n", "\n");
+    let has_a_key = |c: char| matches!(c, '\n' | '\t' | ' '..='~');
+    if !text.chars().all(has_a_key) {
+        return Err(Error::new(
+            ErrorCode::InvalidRequest,
+            "Android には ASCII の文字、タブ、改行だけを入力できます。adb の input が他の文字を受け付けません",
+        ));
+    }
+    let mut strokes = Vec::new();
+    for (at, line) in text.split('\n').enumerate() {
+        if at > 0 {
+            strokes.push(Stroke::Key(Key::Enter));
+        }
+        for (at, cell) in line.split('\t').enumerate() {
+            if at > 0 {
+                strokes.push(Stroke::Key(Key::Tab));
+            }
+            strokes.extend(words_for_input(cell).into_iter().map(Stroke::Word));
+        }
+    }
+    Ok(strokes)
 }
 
 fn words_for_input(line: &str) -> Vec<String> {
@@ -829,5 +851,41 @@ mod tests {
         let error = start_and_wait(&mut emulator, || Ok(false), limit).unwrap_err();
         assert!(error.message.contains("Missing system image"), "{error}");
         assert_eq!(error.code, ErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn what_a_web_view_keeps_out_of_sight_is_not_on_the_screen() {
+        let dump = r#"<hierarchy rotation="0"><node index="0" class="android.webkit.WebView" bounds="[0,0][1080,2400]"><node index="0" class="android.widget.Button" text="web in" bounds="[21,2280][165,2340]" /><node index="1" class="android.widget.Button" text="web below" bounds="[0,0][0,0]" /><node index="2" class="android.widget.Button" text="web above" bounds="[0,-100][1080,0]" /></node></hierarchy>"#;
+        let shown = elements_shown(dump, 2.625, (411.4, 914.3)).unwrap();
+        let labels: Vec<_> = shown.iter().filter_map(|e| e.label.as_deref()).collect();
+        assert_eq!(labels, ["web in"]);
+    }
+
+    #[test]
+    fn tabs_and_the_line_ends_of_windows_are_typed_with_their_keys() {
+        let word = |word: &str| Stroke::Word(word.into());
+        assert_eq!(
+            strokes_of("a\tb c\r\nd\n").unwrap(),
+            [
+                word("a"),
+                Stroke::Key(Key::Tab),
+                word("b%sc"),
+                Stroke::Key(Key::Enter),
+                word("d"),
+                Stroke::Key(Key::Enter),
+            ]
+        );
+        assert!(strokes_of("日本").is_err());
+    }
+
+    #[test]
+    fn an_emulator_that_does_not_tell_its_name_is_still_listed() {
+        let name = |serial: &str| match serial {
+            "emulator-5554" => Err(unavailable("closed")),
+            _ => Ok("Tablet\nOK\n".into()),
+        };
+        let devices = listing("", &running_in(TWO, name, |_| Ok(true)));
+        let ids: Vec<_> = devices.iter().map(|device| device.id.as_str()).collect();
+        assert_eq!(ids, ["emulator-5554", "Tablet"]);
     }
 }

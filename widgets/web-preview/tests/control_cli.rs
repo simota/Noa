@@ -2339,3 +2339,37 @@ fn the_mobile_preview_answers_in_json_to_words_that_are_no_text() {
     assert_eq!(answer["ok"], false);
     assert_eq!(answer["error"]["code"], "invalid_request");
 }
+
+#[test]
+fn an_app_that_is_not_on_the_emulator_cannot_be_ended() {
+    let sdk = tempfile::tempdir().unwrap();
+    let tool = |name: &str, script: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = sdk.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    tool("emulator/emulator", "echo Pixel_9");
+    tool(
+        "platform-tools/adb",
+        r#"case "$*" in
+  devices) printf 'List of devices attached\nemulator-5554\tdevice\n' ;;
+  *"avd name") printf 'Pixel_9\nOK\n' ;;
+  *boot_completed) echo 1 ;;
+  *"pm list packages"*"com.example.app"*) echo 'package:com.example.app uid:10001' ;;
+esac"#,
+    );
+    let terminate = |app: &str| {
+        let mut control = std::process::Command::new(env!("CARGO_BIN_EXE_mobile-preview-control"));
+        control.env("ANDROID_HOME", sdk.path());
+        let words = ["--device", "Pixel_9", "terminate", app];
+        control.args(words).output().unwrap()
+    };
+    let there = terminate("com.example.app");
+    assert_eq!(there.status.code(), Some(0), "{there:?}");
+    let missing = terminate("com.example.gone");
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "not_found");
+}

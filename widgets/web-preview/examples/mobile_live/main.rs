@@ -6,8 +6,8 @@
 //!                                       milliseconds of `screencap` and of `input`
 //!     cargo run --release --example mobile_live -- tap 60 20 one-at-a-time
 //!                                       on a device that never does two things at once
-//!     cargo run --release --example mobile_live -- attached 200,400
-//!                                       taps there on the only running emulator
+//!     cargo run --release --example mobile_live -- attached 200,400 [times slower]
+//!                                       taps and drags on the only running emulator
 //!
 //! All but the last use a real adb and a stand-in for the emulator (`device.rs`), which
 //! has no graphics: how long its programs take is a setting and not a measurement.
@@ -33,6 +33,8 @@ const TAPS: usize = 25;
 const DRAGS: usize = 5;
 const MOVES: u32 = 60;
 const FRAME: Duration = Duration::from_millis(16);
+/// Long enough for the last touch to have arrived and to be shown.
+const REST: Duration = Duration::from_secs(3);
 const LIMIT: Duration = Duration::from_secs(20);
 
 struct Bench {
@@ -380,22 +382,55 @@ fn run(bench: &Bench, scenario: &str, (screencap, input): (u64, u64)) {
     );
 }
 
-/// On an emulator that shows something still which a tap at the place changes.
-fn attached(at: (f64, f64)) {
+/// Taps and drags at the place, on an emulator that shows something still which both
+/// change. This shows every touch on any screen:
+///
+///     adb shell settings put system pointer_location 1
+///     adb shell settings put secure icon_blacklist clock
+///
+/// An emulator without hardware acceleration needs `slower` gestures, 25 times or so.
+fn attached(at: (f64, f64), slower: u32) {
+    let taps = (TAPS / slower as usize).max(4);
+    let drags = (DRAGS / slower as usize).max(2);
+    let (frame, rest) = (FRAME * slower, REST * slower.div_ceil(5));
     let mut window = Window::open(running());
-    let mut waits = Vec::new();
-    for _ in 0..TAPS {
-        window.watch_for(Duration::from_millis(1_500));
+    let (mut lifts, mut presses, mut pictures) = (Vec::new(), Vec::new(), 0);
+    // The same touch again would look the same, and nothing would seem to change.
+    let mut places = (0..).map(|nth| (at.0 + f64::from(nth) * 5.0, at.1));
+    for at in places.by_ref().take(taps) {
+        window.watch_for(rest);
         let shown = window.seen.len();
         window.touch(Touch::Down, at);
-        window.watch_for(Duration::from_millis(60));
+        window.watch_for(Duration::from_millis(60) * slower);
         let lifted = device::now();
         window.touch(Touch::Up, at);
-        if window.watch_until(Duration::from_secs(3), |window| window.seen.len() > shown) {
-            waits.push(ms(lifted, window.seen.last().unwrap().at));
+        window.watch_for(rest);
+        if window.seen.len() > shown {
+            lifts.push(ms(lifted, window.seen.last().unwrap().at));
         }
     }
-    println!("lift to first changed picture {}", spread(waits));
+    for at in places.take(drags) {
+        window.watch_for(rest);
+        let shown = window.seen.len();
+        let pressed = device::now();
+        window.touch(Touch::Down, at);
+        for step in 1..=MOVES {
+            window.watch_for(frame);
+            window.touch(Touch::Move, (at.0, at.1 + f64::from(step) * 3.0));
+        }
+        pictures += window.seen.len() - shown;
+        window.touch(Touch::Up, (at.0, at.1 + f64::from(MOVES) * 3.0));
+        if window.watch_until(LIMIT * 3, |window| window.seen.len() > shown) {
+            presses.push(ms(pressed, window.seen[shown].at));
+        }
+    }
+    println!("tap: lift to last changed picture {}", spread(lifts));
+    println!("drag: press to first changed picture {}", spread(presses));
+    println!(
+        "{:.1} pictures per drag of {:.2} s",
+        pictures as f64 / drags as f64,
+        (frame * MOVES).as_secs_f64()
+    );
 }
 
 fn main() {
@@ -411,9 +446,10 @@ fn main() {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words[..] {
         ["device", home] => device::serve(Path::new(home)).unwrap(),
-        ["attached", at] => {
+        ["attached", at, ref slower @ ..] => {
             let (x, y) = at.split_once(',').expect("X,Y in points");
-            attached((x.parse().unwrap(), y.parse().unwrap()));
+            let slower = slower.first().map_or(1, |times| times.parse().unwrap());
+            attached((x.parse().unwrap(), y.parse().unwrap()), slower);
         }
         [scenario, screencap, input, ref rest @ ..] => {
             let costs = (screencap.parse().unwrap(), input.parse().unwrap());

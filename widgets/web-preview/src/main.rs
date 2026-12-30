@@ -29,7 +29,7 @@ use web_preview::paths;
 use ui::mobile::MobilePreview;
 use ui::{CAN_SHOW_PAGES, Demo, MIN_WINDOW, WebPreview};
 
-const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
+const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback|missing|failed] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const LARGEST_SIZE: (u32, u32) = (3840, 2160);
 const SNAPSHOT_SCALE: f32 = 2.0;
@@ -102,8 +102,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if parsed.help {
         return Ok(parsed);
     }
-    if parsed.mobile && !matches!(parsed.demo, None | Some(Demo::Preview | Demo::Feedback)) {
-        return Err("--mobile has the demos preview and feedback only".into());
+    if parsed.mobile
+        && !matches!(
+            parsed.demo,
+            None | Some(Demo::Preview | Demo::Feedback | Demo::Missing | Demo::Failed)
+        )
+    {
+        return Err("--mobile has the demos preview, feedback, missing and failed only".into());
     }
     if parsed.repo.is_some() && parsed.demo.is_some() {
         return Err("--repo and --demo cannot be combined".into());
@@ -146,7 +151,7 @@ fn main() -> Result<(), String> {
     };
     if let (true, Some(demo)) = (args.mobile, args.demo) {
         let mut text = TextStore::new(Default::default());
-        let screen = MobilePreview::demo(demo == Demo::Feedback, &mut text);
+        let screen = MobilePreview::demo(demo, &mut text);
         return match args.snapshot {
             Some(path) => snapshot(screen, &args.script, args.size, &path),
             None => App::new(options, move |_| Box::new(screen.in_a_window()))

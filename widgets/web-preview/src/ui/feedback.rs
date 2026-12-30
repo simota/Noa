@@ -764,7 +764,7 @@ impl Delivery {
     }
 }
 
-fn outcome(title: &str, result: &Result<()>) -> Look {
+pub(super) fn outcome(title: &str, result: &Result<()>) -> Look {
     let (tone, words) = match result {
         Ok(()) => (Tone::Success, "送信しました"),
         Err(error) if error.code == ErrorCode::OutcomeUnknown => {

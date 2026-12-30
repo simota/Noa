@@ -154,10 +154,12 @@ impl Element {
         self.rect.width * self.rect.height
     }
 
+    /// For a person: an Android identifier goes without the package it repeats.
     pub fn summary(&self) -> String {
         let mut parts = vec![self.role.clone()];
         parts.extend(self.label.as_ref().map(|label| format!("「{label}」")));
-        parts.extend(self.id.as_ref().map(|id| format!("#{id}")));
+        let own_part = |id: &str| id.rsplit(":id/").next().unwrap_or(id).to_owned();
+        parts.extend(self.id.as_ref().map(|id| format!("#{}", own_part(id))));
         parts.join(" ")
     }
 }
@@ -302,6 +304,17 @@ mod tests {
         let shown = on_screen(elements, (400.0, 800.0));
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].label.as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn a_summary_leaves_out_the_package_of_an_android_identifier() {
+        let summary = |id: &str| {
+            let id = Some(id.to_owned());
+            let button = element("Button", "Buy", (0.0, 0.0, 10.0, 10.0));
+            Element { id, ..button }.summary()
+        };
+        assert_eq!(summary("com.example.shop:id/buy"), "Button 「Buy」 #buy");
+        assert_eq!(summary("add-to-cart"), "Button 「Buy」 #add-to-cart");
     }
 
     fn refusing(nth: usize) -> FakePhone {

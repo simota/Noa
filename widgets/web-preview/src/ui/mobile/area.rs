@@ -9,6 +9,7 @@ use web_preview::mobile::{Key as DeviceKey, Touch};
 use super::super::geometry::PageMap;
 
 const FOCUS_RING: f32 = 2.0;
+pub(super) const RING_GAP: f32 = 2.0 * FOCUS_RING;
 const CARET_HEIGHT: f32 = 16.0;
 const WHEEL_REST: f64 = 0.12;
 
@@ -30,6 +31,7 @@ struct Pull {
 pub(super) struct ScreenArea {
     pub map: Option<PageMap>,
     pub is_annotating: bool,
+    pub around_the_picture: Option<Rect>,
     pub uploaded: Option<(ImageId, Rect)>,
     down: Option<Point>,
     pull: Option<Pull>,
@@ -111,12 +113,15 @@ impl Widget for ScreenArea {
     }
 
     fn paint(&mut self, cx: &mut PaintCx) {
-        let ring = Border {
-            width: if cx.is_focused() { FOCUS_RING } else { 0.0 },
-            color: cx.color(Role::Accent),
-        };
-        let ground = cx.color(Role::SurfaceAlt);
-        cx.rounded_rect(cx.bounds(), 0.0, ground, ring);
+        let (ground, accent) = (cx.color(Role::SurfaceAlt), cx.color(Role::Accent));
+        cx.rounded_rect(cx.bounds(), 0.0, ground, Border::default());
+        if let (true, Some(around)) = (cx.is_focused(), self.around_the_picture) {
+            let ring = Border {
+                width: FOCUS_RING,
+                color: accent,
+            };
+            cx.rounded_rect(around, FOCUS_RING, ground, ring);
+        }
         if let Some((picture, page)) = self.uploaded {
             cx.image(page, picture);
         }

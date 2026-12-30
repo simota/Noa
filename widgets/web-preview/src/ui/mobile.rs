@@ -2,14 +2,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use noa_gpui_core::style::{
-    FlexDirection, Rect as LayoutRect, Size as LayoutSize, auto, length, percent,
+    AlignItems, FlexDirection, FlexWrap, Rect as LayoutRect, Size as LayoutSize, auto, length,
+    percent,
 };
 use noa_gpui_core::widgets::{
-    Button, ButtonClicked, Container, ControlSize, Label, LogLine, LogView, PopUpButton,
-    ScrollView, SegmentMode, SegmentedControl, SelectionChanged, SplitPane, SplitView, TextArea,
-    TextChanged, TextField, TextSubmitted, Tone,
+    Alert, AlertResponse, AlertStyle, Button, ButtonClicked, Container, ControlSize, Label,
+    LogLine, LogView, PopUpButton, ScrollView, SegmentMode, SegmentStyle, SegmentedControl,
+    SelectionChanged, Separator, SplitPane, SplitView, TextArea, TextChanged, TextField,
+    TextSubmitted, Tone, Truncation,
 };
-use noa_gpui_core::{Appearance, Message, Role, Style, Theme, UiTree, WidgetId};
+use noa_gpui_core::{
+    Appearance, Event, Key as WindowKey, Message, Role, Shortcut, Style, Theme, UiTree, WidgetId,
+};
 use noa_gpui_platform::Screen;
 use noa_gpui_scene::{ImageId, Rect, Size};
 use noa_gpui_text::TextStore;
@@ -25,20 +29,25 @@ use web_preview::mobile::{
 };
 use web_preview::model::{CssRect, Level};
 
-use super::feedback::{actions, group};
+use super::Demo;
+use super::feedback::{actions, group, outcome, set_label};
 use super::geometry::PageMap;
 use super::surface::Surface;
-use crate::appearance::space;
+use crate::appearance::{self, space};
 use crate::chrome::controls::control_size;
 use crate::chrome::emphasis::{Emphasis, button};
 use crate::chrome::header::{self, Header};
+use crate::chrome::look::{Look, tone_ink};
 use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
+use crate::chrome::tag::Tag;
 use crate::chrome::text::Text;
 
 mod area;
 mod canned;
+mod card;
 
-use area::{AreaNews, ScreenArea};
+use area::{AreaNews, RING_GAP, ScreenArea};
+use card::{Card, CardWidgets, Way};
 
 pub(crate) const TITLE: &str = "Mobile Preview";
 const CONTROL: &str = "mobile-preview-control";
@@ -46,14 +55,23 @@ const SCREEN_MIN: f32 = 240.0;
 const SIDE_WIDTH: f32 = 380.0;
 const SIDE_MIN: f32 = 280.0;
 const ROOMY: f32 = 760.0;
+const SHORT: f32 = 560.0;
+const PLACE_MIN: f32 = 110.0;
 const MOST_PANE_NAME_CHARS: usize = 20;
 const MARGIN: f32 = 12.0;
 const HEADER_FIT_PASSES: usize = 4;
-const NO_PANES: &str = "この Noa にエージェントのペインがありません";
+const TAG_HEIGHT: f32 = 24.0;
+const HINT_MIN: f32 = 220.0;
+const NO_PANES: &str = "この Noa にエージェントのペインがありません。コピーは使えます";
+const HOW_TO_MARK: &str = "「注釈を付ける」で画面を止め、直したい場所を選んでコメントを書きます。書いた注釈は、まとめてエージェントに渡せます";
+const HOW_TO_PICK: &str = "矢印キーと Return でも選べます";
+const KEEPS_ITS_STILL: &str =
+    "注釈を付けた画面を残しています。別の画面に付けるときは、先に送信するか消してください";
 const LOGS_OF: Duration = Duration::from_secs(60);
 const MOST_LINES: usize = 2_000;
+const NEXT_LOOK: Duration = Duration::from_secs(2);
 const LEAST_DRAG: f64 = 6.0;
-const PAGES: [&str; 2] = ["注釈", "ログ"];
+const NOTES_PAGE: usize = 0;
 const LOG_PAGE: usize = 1;
 const LEVELS: [(&str, Level); 3] = [
     ("すべて", Level::Debug),
@@ -67,6 +85,15 @@ enum Task {
     Boot,
     ShutDown,
 }
+
+/// What the open alert asks about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Question {
+    ShutDown(String),
+    Switch(String),
+}
+
+const YES: usize = 1;
 
 struct Shown {
     device: String,
@@ -107,16 +134,34 @@ struct Widgets {
     annotate: WidgetId,
     reload: WidgetId,
     split: WidgetId,
+    card: CardWidgets,
+    below: WidgetId,
+    stopped: WidgetId,
     hint: WidgetId,
+    pointed: WidgetId,
+    under: WidgetId,
     area: WidgetId,
     pages: WidgetId,
     notes_page: WidgetId,
+    composer: WidgetId,
     logs_page: WidgetId,
     target: WidgetId,
     comment: WidgetId,
     length: WidgetId,
     add: WidgetId,
+    give_up: WidgetId,
+    noted: WidgetId,
+    count: WidgetId,
+    kept: WidgetId,
     list: WidgetId,
+    undo_row: WidgetId,
+    removed: WidgetId,
+    undo: WidgetId,
+    handing: WidgetId,
+    handing_title: WidgetId,
+    pane_row: WidgetId,
+    send_row: WidgetId,
+    outcome: WidgetId,
     pane_slot: WidgetId,
     panes: WidgetId,
     pane_state: WidgetId,
@@ -145,19 +190,29 @@ pub(crate) struct MobilePreview {
     surface: Surface,
     mode: Mode,
     still: Option<Still>,
-    hover: Option<CssRect>,
+    hover: Option<usize>,
     drag: Option<((f64, f64), CssRect)>,
     picked: Option<Place>,
     notes: Vec<Note>,
+    editing: Option<u64>,
+    removed: Vec<(usize, Note)>,
+    edits: Vec<WidgetId>,
     deletes: Vec<WidgetId>,
     panes: Vec<AgentPane>,
-    sending: Option<Vec<Note>>,
+    no_panes: Option<String>,
+    sending: Option<(String, Vec<Note>)>,
+    outcome: Option<Look>,
+    question: Option<(WidgetId, Question)>,
+    boot_failure: Option<(String, String)>,
+    offered: Vec<String>,
+    told_count: usize,
     touched_at: Option<(f64, f64)>,
     of: Option<String>,
     has_a_window: bool,
     is_drawn: bool,
     page: usize,
     is_roomy: bool,
+    is_short: bool,
     asked_logs_of: Option<String>,
     last_asked_logs: u64,
     last_asked_devices: u64,
@@ -196,6 +251,57 @@ fn two_panes(is_roomy: bool) -> SplitView {
         .pane(SplitPane::fixed(side).min(SIDE_MIN))
 }
 
+fn pages(notes: usize, page: usize) -> SegmentedControl {
+    let marked = super::with_a_count("注釈", notes);
+    SegmentedControl::new([marked, "ログ".into()], SegmentMode::SelectOne)
+        .style(SegmentStyle::Underline)
+        .control_size(control_size(ControlSize::Small))
+        .with_selected(&[page])
+}
+
+fn spread_row() -> Container {
+    Container::new(Style {
+        align_items: AlignItems::CENTER,
+        gap: LayoutSize::length(space(8.0)),
+        size: LayoutSize {
+            width: percent(1.0),
+            height: auto(),
+        },
+        flex_shrink: 0.0,
+        ..Default::default()
+    })
+}
+
+/// Gives its row's next line to what follows it when it would be narrower than `least`.
+fn growing_from(least: f32) -> Container {
+    Container::new(Style {
+        flex_grow: 1.0,
+        flex_basis: length(appearance::font(least)),
+        min_size: LayoutSize::length(0.0),
+        ..Default::default()
+    })
+}
+
+/// Every label in it gets the whole width, whichever of them are shown.
+fn growing_down() -> Container {
+    Container::new(Style {
+        flex_direction: FlexDirection::Column,
+        flex_grow: 1.0,
+        flex_basis: length(0.0),
+        min_size: LayoutSize::length(0.0),
+        ..Default::default()
+    })
+}
+
+fn growing() -> Container {
+    Container::new(Style {
+        flex_grow: 1.0,
+        flex_basis: length(0.0),
+        min_size: LayoutSize::length(0.0),
+        ..Default::default()
+    })
+}
+
 fn small(label: &str, emphasis: Emphasis) -> Button {
     button(label, emphasis).control_size(ControlSize::Small)
 }
@@ -207,6 +313,11 @@ fn name_of(device: &Device) -> String {
         Power::Off => "",
     };
     format!("{running}{}", full_name_of(device))
+}
+
+fn title_of(pane: &AgentPane) -> String {
+    let (name, _) = web_preview::redact::clip(&pane.name, MOST_PANE_NAME_CHARS);
+    format!("{name}（{}）", pane.kind)
 }
 
 fn full_name_of(device: &Device) -> String {
@@ -232,12 +343,11 @@ impl Widgets {
         let device_slot = tree.insert(Some(header.actions), Container::row());
         let devices = tree.insert(Some(device_slot), PopUpButton::new([""]));
         let mut add = |button: Button| tree.insert(Some(header.actions), button);
-        let power = add(small("起動", Emphasis::Normal));
-        let home = add(small("ホーム", Emphasis::Normal));
-        let back = add(small("戻る", Emphasis::Normal));
-        let lock = add(small("ロック", Emphasis::Normal));
+        let power = add(small("終了…", Emphasis::Normal));
+        let reload = add(small("再取得", Emphasis::Normal).tooltip("デバイスの一覧を調べ直す"));
         let annotate = add(small("注釈を付ける", Emphasis::Primary));
-        let reload = add(small("再取得", Emphasis::Normal));
+        tree.set_accessible_label(power, "デバイスを終了…");
+        tree.set_accessible_label(reload, "デバイスの一覧を再取得");
 
         let split = tree.insert(Some(root), two_panes(true));
         let left = tree.insert(
@@ -250,20 +360,68 @@ impl Widgets {
         );
         let area = tree.insert(Some(left), ScreenArea::default());
         tree.set_accessible_label(area, "デバイスの画面");
+        let card = CardWidgets::build(tree, left);
         let below = tree.insert(
             Some(left),
             Container::new(Style {
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::CENTER,
+                gap: LayoutSize {
+                    width: length(space(12.0)),
+                    height: length(space(6.0)),
+                },
                 padding: LayoutRect {
                     left: length(MARGIN),
                     right: length(MARGIN),
-                    top: length(0.0),
+                    top: length(space(8.0)),
                     bottom: length(space(8.0)),
                 },
                 flex_shrink: 0.0,
                 ..Default::default()
             }),
         );
-        let hint = tree.insert(Some(below), Text::Note.label("").wrap(true));
+        let keys = tree.insert(Some(below), Container::row().gap(space(8.0)));
+        let mut add = |label| tree.insert(Some(keys), small(label, Emphasis::Normal));
+        let (back, home, lock) = (add("戻る"), add("ホーム"), add("ロック"));
+        let told = tree.insert(
+            Some(below),
+            Container::new(Style {
+                flex_direction: FlexDirection::Column,
+                flex_grow: 1.0,
+                flex_basis: length(HINT_MIN),
+                min_size: LayoutSize::length(0.0),
+                gap: LayoutSize::length(space(2.0)),
+                ..Default::default()
+            }),
+        );
+        let as_tall_as_the_tag = LayoutSize {
+            width: auto(),
+            height: length(appearance::font(TAG_HEIGHT)),
+        };
+        let row = tree.insert(
+            Some(told),
+            Container::new(Style {
+                align_items: AlignItems::CENTER,
+                gap: LayoutSize::length(space(8.0)),
+                size: LayoutSize {
+                    width: percent(1.0),
+                    height: auto(),
+                },
+                min_size: as_tall_as_the_tag,
+                ..Default::default()
+            }),
+        );
+        let stopped = tree.insert(Some(row), Tag::new("停止中").tone(Tone::Accent));
+        let slot = tree.insert(Some(row), growing_down());
+        let hint = tree.insert(Some(slot), Text::Note.label("").wrap(true));
+        let pointed = tree.insert(
+            Some(slot),
+            Text::Note.label("").truncation(Truncation::Tail),
+        );
+        let under = tree.insert(
+            Some(told),
+            Text::Note.label("").truncation(Truncation::Tail),
+        );
 
         let side = tree.insert(
             Some(split),
@@ -273,37 +431,65 @@ impl Widgets {
             })
             .clip(true),
         );
-        let pages = tree.insert(
-            Some(side),
-            SegmentedControl::new(PAGES, SegmentMode::SelectOne)
-                .control_size(control_size(ControlSize::Small))
-                .with_selected(&[0]),
-        );
-        let notes_page = tree.insert(Some(side), ScrollView::new(column(0.0)));
-        let target = tree.insert(Some(notes_page), Text::Note.label("").wrap(true));
+        let pages = tree.insert(Some(side), pages(0, NOTES_PAGE));
+        let notes_page = tree.insert(Some(side), Container::new(column(0.0)));
+        let scrolled = tree.insert(Some(notes_page), ScrollView::new(column(0.0)));
+        let target = tree.insert(Some(scrolled), Text::Note.label("").wrap(true));
+        let composer = tree.insert(Some(scrolled), group());
         let comment = tree.insert(
-            Some(notes_page),
+            Some(composer),
             TextArea::new("直してほしいこと").min_lines(3),
         );
         tree.set_accessible_label(comment, "選んだ場所へのコメント");
-        let length = tree.insert(Some(notes_page), Text::Note.label("").wrap(true));
-        let row = tree.insert(Some(notes_page), actions());
-        let add_note = tree.insert(Some(row), small("注釈を追加", Emphasis::Primary));
+        let length_ = tree.insert(Some(composer), Text::Note.label("").wrap(true));
+        let row = tree.insert(Some(composer), actions());
+        let add_note = tree.insert(
+            Some(row),
+            small("注釈を追加", Emphasis::Primary)
+                .shortcut(add_shortcut())
+                .tooltip("⌘Return でも追加できます"),
+        );
+        let give_up = tree.insert(Some(row), small("やめる", Emphasis::Quiet));
+        tree.set_accessible_label(give_up, "コメントを書くのをやめる");
+        let noted = tree.insert(Some(scrolled), group());
+        let row = tree.insert(Some(noted), spread_row());
+        let slot = tree.insert(Some(row), growing());
+        let count = tree.insert(Some(slot), Text::Heading.label(""));
         let clear = tree.insert(Some(row), small("すべて消す", Emphasis::Quiet));
-        let list = tree.insert(Some(notes_page), group());
-        tree.insert(Some(notes_page), Text::Heading.label("エージェントに渡す"));
-        let pane_slot = tree.insert(Some(notes_page), Container::row());
-        let panes = tree.insert(Some(pane_slot), PopUpButton::new([""]));
-        let pane_state = tree.insert(Some(notes_page), Text::Note.label("").wrap(true));
-        let row = tree.insert(Some(notes_page), actions());
-        let send = tree.insert(Some(row), small("送信", Emphasis::Primary));
-        let copy = tree.insert(Some(row), small("プロンプトをコピー", Emphasis::Normal));
+        let kept = tree.insert(Some(noted), Text::Note.label(KEEPS_ITS_STILL).wrap(true));
+        let list = tree.insert(Some(noted), Container::column().gap(space(12.0)));
+        let undo_row = tree.insert(Some(scrolled), spread_row());
+        let slot = tree.insert(Some(undo_row), growing());
+        let removed = tree.insert(Some(slot), Text::Note.label("").wrap(true));
+        let undo = tree.insert(Some(undo_row), small("元に戻す", Emphasis::Normal));
+        tree.set_accessible_label(undo, "消した注釈を元に戻す");
+
+        let handing = tree.insert(Some(notes_page), group());
+        tree.insert(Some(handing), Separator::horizontal());
+        let row = tree.insert(Some(handing), actions());
+        let handing_title = tree.insert(Some(row), growing_from(PLACE_MIN));
+        tree.insert(
+            Some(handing_title),
+            Text::Heading.label("エージェントに渡す"),
+        );
         let reload_panes = tree.insert(Some(row), small("送信先を再取得", Emphasis::Quiet));
+        let pane_row = tree.insert(Some(handing), actions());
+        let pane_slot = tree.insert(Some(pane_row), Container::row());
+        let panes = tree.insert(Some(pane_slot), PopUpButton::new([""]));
+        let pane_state = tree.insert(Some(handing), Text::Note.label("").wrap(true));
+        let send_row = tree.insert(Some(handing), actions());
+        let send = tree.insert(Some(send_row), small("送信", Emphasis::Primary));
+        let copy = tree.insert(Some(send_row), small("コピー", Emphasis::Normal));
+        tree.set_accessible_label(copy, "プロンプトをコピー");
+        let outcome = tree.insert(
+            Some(handing),
+            Text::Note.label("").wrap(true).selectable(true),
+        );
 
         let logs_page = tree.insert(Some(side), Container::new(column(0.0)));
         let app = tree.insert(
             Some(logs_page),
-            TextField::new("アプリの ID で絞り込む", SIDE_MIN - 2.0 * MARGIN),
+            TextField::new("アプリの ID で絞り込む（Return）", SIDE_MIN - 2.0 * MARGIN),
         );
         tree.set_accessible_label(app, "ログを絞り込むアプリの ID");
         let row = tree.insert(Some(logs_page), actions());
@@ -333,16 +519,34 @@ impl Widgets {
             annotate,
             reload,
             split,
+            card,
+            below,
+            stopped,
             hint,
+            pointed,
+            under,
             area,
             pages,
             notes_page,
+            composer,
             logs_page,
             target,
             comment,
-            length,
+            length: length_,
             add: add_note,
+            give_up,
+            noted,
+            count,
+            kept,
             list,
+            undo_row,
+            removed,
+            undo,
+            handing,
+            handing_title,
+            pane_row,
+            send_row,
+            outcome,
             pane_slot,
             panes,
             pane_state,
@@ -358,10 +562,6 @@ impl Widgets {
             status,
         }
     }
-}
-
-fn set_label(tree: &mut UiTree, id: WidgetId, text: impl Into<String>) {
-    tree.update::<Label, _>(id, |label, cx| label.set_text(cx, text));
 }
 
 fn set_button(tree: &mut UiTree, id: WidgetId, text: &str) {
@@ -391,18 +591,22 @@ impl MobilePreview {
         screen
     }
 
-    pub(crate) fn demo(has_a_note: bool, text: &mut TextStore) -> MobilePreview {
+    pub(crate) fn demo(demo: Demo, text: &mut TextStore) -> MobilePreview {
         let mut screen = Self::new(None);
-        screen.size = canned::SIZE;
-        screen.listed(canned::found(), text);
-        screen.picture = Some(canned::picture());
-        if has_a_note {
-            screen.still = Some(Still {
-                image: canned::picture(),
-                size: canned::SIZE,
-                elements: canned::elements(),
-                trouble: None,
-            });
+        screen.listed(canned::found(demo), text);
+        match demo {
+            Demo::Missing => {}
+            Demo::Failed => {
+                let of = canned::found(demo).devices.remove(0).instance();
+                screen.boot_failure = Some((of, canned::BOOT_FAILURE.into()));
+            }
+            _ => {
+                screen.size = canned::SIZE;
+                screen.picture = Some(canned::picture());
+            }
+        }
+        if demo == Demo::Feedback {
+            screen.still = Some(canned::still());
             screen.mode = Mode::Annotate;
             screen.notes = vec![canned::note()];
             screen.list_the_notes(text);
@@ -436,15 +640,25 @@ impl MobilePreview {
             drag: None,
             picked: None,
             notes: Vec::new(),
+            editing: None,
+            removed: Vec::new(),
+            edits: Vec::new(),
             deletes: Vec::new(),
             panes: Vec::new(),
+            no_panes: None,
             sending: None,
+            outcome: None,
+            question: None,
+            boot_failure: None,
+            offered: Vec::new(),
+            told_count: 0,
             touched_at: None,
             of: None,
             has_a_window,
             is_drawn: false,
             page: 0,
             is_roomy: true,
+            is_short: false,
             asked_logs_of: None,
             last_asked_logs: 0,
             last_asked_devices: 0,
@@ -484,6 +698,12 @@ impl MobilePreview {
     }
 
     fn listed(&mut self, found: Found, text: &mut TextStore) {
+        if !found.unlisted.is_empty() && self.trouble().is_none() {
+            self.say(format!(
+                "調べられなかったデバイスがあります: {}",
+                found.missing.join(" / ")
+            ));
+        }
         let mut found = found.after(self.found.as_ref());
         found.devices.sort_by_key(|device| {
             (
@@ -501,14 +721,28 @@ impl MobilePreview {
             .or_else(|| devices.iter().position(is_called_the_same))
             .or((!devices.is_empty()).then_some(0));
         self.chosen = at.map(|at| devices[at].id.clone());
-        self.tree.remove(self.ids.devices, text);
-        let popup = PopUpButton::new(found.devices.iter().map(name_of))
-            .control_size(control_size(ControlSize::Small))
-            .selected_index(at.unwrap_or_default());
-        self.ids.devices = self.tree.insert(Some(self.ids.device_slot), popup);
-        self.tree.set_accessible_label(self.ids.devices, "デバイス");
+        let names: Vec<String> = found.devices.iter().map(name_of).collect();
+        self.offer_the_devices(names, at.unwrap_or_default(), text);
         self.found = Some(found);
         self.follow_the_choice(text);
+    }
+
+    fn offer_the_devices(&mut self, names: Vec<String>, at: usize, text: &mut TextStore) {
+        if self.offered != names {
+            let had_the_focus = self.tree.focused() == Some(self.ids.devices);
+            self.tree.remove(self.ids.devices, text);
+            let popup = PopUpButton::new(names.clone())
+                .control_size(control_size(ControlSize::Small))
+                .selected_index(at);
+            self.ids.devices = self.tree.insert(Some(self.ids.device_slot), popup);
+            self.tree.set_accessible_label(self.ids.devices, "デバイス");
+            if had_the_focus {
+                self.tree.set_focus(Some(self.ids.devices));
+            }
+            self.offered = names;
+        }
+        self.tree
+            .update::<PopUpButton, _>(self.ids.devices, |popup, cx| popup.set_selected(cx, at));
     }
 
     fn follow_the_choice(&mut self, text: &mut TextStore) {
@@ -546,6 +780,7 @@ impl MobilePreview {
     }
 
     fn run(&mut self, task: Task) {
+        self.boot_failure = None;
         let (Some(device), Some(live)) = (self.device().cloned(), &self.live) else {
             return;
         };
@@ -566,16 +801,30 @@ impl MobilePreview {
         self.tasks
             .retain(|(of, running)| (of.as_str(), *running) != (instance, task));
         if let Err(error) = result {
-            self.say(error.message);
+            match task {
+                Task::Boot => self.boot_failure = Some((instance.into(), error.message)),
+                Task::ShutDown => {
+                    self.say(format!("終了できませんでした: {}", error.message));
+                }
+            }
         }
         self.ask_for_the_devices();
     }
 
     fn ask_for_the_devices(&mut self) {
+        self.look_for_devices_after(Duration::ZERO);
+    }
+
+    fn look_for_devices_after(&mut self, pause: Duration) {
         let asked = self.expect_the_devices();
         if let Some(live) = &self.live {
-            live.desk.run(Errand::List(asked));
+            live.desk.run(Errand::List(asked, pause));
         }
+    }
+
+    fn is_on_its_way(&self) -> bool {
+        let power = self.device().map(|device| device.power);
+        self.task().is_none() && matches!(power, Some(Power::Starting | Power::Ending))
     }
 
     fn expect_the_devices(&mut self) -> u64 {
@@ -587,6 +836,9 @@ impl MobilePreview {
         if asked >= self.last_listed {
             self.last_listed = asked;
             self.listed(found, text);
+            if asked == self.last_asked_devices && self.is_on_its_way() {
+                self.look_for_devices_after(NEXT_LOOK);
+            }
         }
     }
 
@@ -618,7 +870,9 @@ impl MobilePreview {
                     shown.size = Some(size);
                     self.size = size;
                 }
-                ViewerNews::Refused(error) => self.notice = error.message,
+                ViewerNews::Refused(error) => {
+                    self.notice = format!("操作が届きませんでした: {}", error.message);
+                }
                 ViewerNews::Lost(error) => {
                     shown.trouble = Some(error.message);
                     if self.mode == Mode::Freezing {
@@ -639,11 +893,13 @@ impl MobilePreview {
                         trouble,
                     });
                     self.picked = None;
+                    self.hover = None;
+                    self.removed.clear();
                     self.mode = Mode::Annotate;
                 }
                 ViewerNews::Frozen(Err(error)) => {
                     self.mode = Mode::Use;
-                    self.notice = error.message;
+                    self.notice = format!("画面を止められませんでした: {}", error.message);
                 }
             }
         }
@@ -668,11 +924,13 @@ impl MobilePreview {
             CourierEvent::Panes(Ok(panes)) => {
                 let chosen = self.pane().map(|pane| pane.id);
                 self.panes = panes;
-                let at = self.panes.iter().position(|pane| Some(pane.id) == chosen);
-                let names = self.panes.iter().map(|pane| {
-                    let (name, _) = web_preview::redact::clip(&pane.name, MOST_PANE_NAME_CHARS);
-                    format!("{name}（{}）", pane.kind)
-                });
+                self.no_panes = None;
+                let is_ready = |pane: &AgentPane| pane.here && pane.refusal.is_none();
+                let mut offered = self.panes.iter();
+                let at = offered
+                    .position(|pane| Some(pane.id) == chosen)
+                    .or_else(|| self.panes.iter().position(is_ready));
+                let names = self.panes.iter().map(title_of);
                 let popup = PopUpButton::new(names)
                     .control_size(control_size(ControlSize::Small))
                     .selected_index(at.unwrap_or_default());
@@ -683,16 +941,19 @@ impl MobilePreview {
             }
             CourierEvent::Panes(Err(error)) => {
                 self.panes.clear();
-                self.say(error.message);
+                self.no_panes = Some(error.message);
             }
             CourierEvent::Sent { result, .. } => {
-                let sent = self.sending.take().unwrap_or_default();
-                match result {
-                    Ok(()) => {
-                        self.say("エージェントに送信しました");
-                        self.take_off(&sent, text);
-                    }
-                    Err(error) => self.say(error.message),
+                let (title, sent) = self.sending.take().unwrap_or_default();
+                self.outcome = Some(match &result {
+                    Ok(()) => Look::new(
+                        Tone::Success,
+                        format!("{title}に {} 件を送信しました", sent.len()),
+                    ),
+                    Err(_) => outcome(&title, &result),
+                });
+                if result.is_ok() {
+                    self.take_off(&sent, text);
                 }
             }
         }
@@ -701,6 +962,7 @@ impl MobilePreview {
     fn take_off(&mut self, sent: &[Note], text: &mut TextStore) {
         let before = self.notes.len();
         self.notes.retain(|note| !sent.contains(note));
+        self.removed.clear();
         if self.notes.len() == before {
             return;
         }
@@ -764,7 +1026,9 @@ impl MobilePreview {
 
     fn show_logs(&mut self, logs: Result<Vec<LogEntry>>) {
         let (told, entries) = match logs {
-            Ok(entries) if entries.is_empty() => ("直近 60 秒のログはありません".into(), entries),
+            Ok(entries) if entries.is_empty() => {
+                ("直近 60 秒に、条件に合うログはありません".into(), entries)
+            }
             Ok(entries) if entries.len() > MOST_LINES => {
                 let told = format!("{} 件のうち新しい {MOST_LINES} 件", entries.len());
                 (told, entries)
@@ -773,15 +1037,23 @@ impl MobilePreview {
             Err(error) => (error.message, Vec::new()),
         };
         set_label(&mut self.tree, self.ids.logs_state, told);
-        let danger = self.tree.theme().critical;
+        let ink = |tone| tone_ink(self.tree.theme(), tone);
+        let (danger, caution) = (ink(Tone::Critical), ink(Tone::Warning));
         let newest = entries.len().saturating_sub(MOST_LINES);
         let lines = entries[newest..].iter().map(|entry| {
-            let line = format!("{} {}: {}", entry.at, entry.process, entry.text);
+            let at = entry.at.rsplit(' ').next().unwrap_or_default();
+            let level = match entry.level {
+                Level::Error => "[エラー] ",
+                Level::Warning => "[警告] ",
+                Level::Debug | Level::Info => "",
+            };
+            let line = format!("{at} {level}{}: {}", entry.process, entry.text);
             let line = LogLine::new(line.replace('\n', " ⏎ "));
             match entry.level {
                 Level::Error => line.color(danger),
                 Level::Debug => line.color(Role::Muted),
-                Level::Info | Level::Warning => line,
+                Level::Warning => line.color(caution),
+                Level::Info => line,
             }
         });
         let lines: Vec<LogLine> = lines.collect();
@@ -791,12 +1063,15 @@ impl MobilePreview {
 
     fn drop_the_notes(&mut self, text: &mut TextStore) {
         self.notes.clear();
+        self.removed.clear();
+        self.outcome = None;
         self.unpick();
         self.list_the_notes(text);
     }
 
     fn unpick(&mut self) {
         self.picked = None;
+        self.editing = None;
         self.drag = None;
         self.hover = None;
         self.tree
@@ -807,26 +1082,85 @@ impl MobilePreview {
         for row in self.tree.children(self.ids.list).to_vec() {
             self.tree.remove(row, text);
         }
+        self.edits.clear();
         self.deletes.clear();
         for (note, number) in self.notes.iter().zip(1..) {
-            let row = self.tree.insert(Some(self.ids.list), group());
+            let tree = &mut self.tree;
+            let row = tree.insert(Some(self.ids.list), Container::column().gap(space(2.0)));
             let title = format!("{number}. {}", note.comment);
-            self.tree
-                .insert(Some(row), Text::Body.label(title).wrap(true));
+            tree.insert(Some(row), Text::Body.label(title).wrap(true));
+            let line = tree.insert(Some(row), actions());
+            let slot = tree.insert(Some(line), growing_from(PLACE_MIN));
             let place = note.place.summary();
-            self.tree
-                .insert(Some(row), Text::Note.label(place).wrap(true));
-            let buttons = self.tree.insert(Some(row), actions());
-            let delete = self
-                .tree
-                .insert(Some(buttons), small("削除", Emphasis::Quiet));
-            self.tree
-                .set_accessible_label(delete, format!("注釈 {number} を削除"));
-            self.deletes.push(delete);
+            tree.insert(Some(slot), Text::Note.label(place).wrap(true));
+            let both = tree.insert(Some(line), Container::row().gap(space(8.0)));
+            let mut add = |label, what: &str| {
+                let button = tree.insert(Some(both), small(label, Emphasis::Quiet));
+                tree.set_accessible_label(button, format!("注釈 {number} を{what}"));
+                button
+            };
+            self.edits.push(add("編集", "編集"));
+            self.deletes.push(add("削除", "削除"));
         }
     }
 
+    fn remove_notes(&mut self, which: std::ops::Range<usize>, text: &mut TextStore) {
+        let from = which.start;
+        self.removed = (from..).zip(self.notes.drain(which)).collect();
+        let is_gone = |id| self.removed.iter().any(|(_, note)| note.id == id);
+        if self.editing.is_some_and(is_gone) {
+            self.unpick();
+        }
+        self.outcome = None;
+        self.list_the_notes(text);
+        self.draw();
+        if self.removed.is_empty() {
+            return;
+        }
+        self.sync();
+        self.tree.set_focus(Some(self.ids.undo));
+    }
+
+    fn put_back(&mut self, text: &mut TextStore) {
+        for (at, note) in std::mem::take(&mut self.removed) {
+            if self.notes.len() < MAX_ANNOTATIONS {
+                self.notes.insert(at.min(self.notes.len()), note);
+            }
+        }
+        self.list_the_notes(text);
+        self.draw();
+        self.sync();
+        self.tree.set_focus(self.edits.first().copied());
+    }
+
+    fn edit(&mut self, at: usize) {
+        let Some(note) = self.notes.get(at).cloned() else {
+            return;
+        };
+        self.unpick();
+        self.outcome = None;
+        self.editing = Some(note.id);
+        self.picked = Some(note.place);
+        self.mode = Mode::Annotate;
+        self.tree
+            .update::<TextArea, _>(self.ids.comment, |area, cx| area.set_text(cx, note.comment));
+        self.write_the_comment();
+        self.draw();
+    }
+
+    fn write_the_comment(&mut self) {
+        self.show_page(NOTES_PAGE);
+        self.sync();
+        self.tree.set_focus(Some(self.ids.comment));
+    }
+
+    fn is_writing(&self) -> bool {
+        self.picked.is_some() && !self.comment().is_empty()
+    }
+
     fn begin_to_annotate(&mut self) {
+        self.show_page(NOTES_PAGE);
+        self.ask_for_the_panes();
         if self.still.is_some() && !self.notes.is_empty() {
             self.mode = Mode::Annotate;
             self.draw();
@@ -838,6 +1172,16 @@ impl MobilePreview {
             }
             shown.viewer.freeze();
             self.mode = Mode::Freezing;
+        } else if self.live.is_none() {
+            self.still = Some(canned::still());
+            self.mode = Mode::Annotate;
+            self.draw();
+        }
+    }
+
+    fn ask_for_the_panes(&self) {
+        if let Some(live) = &self.live {
+            live.courier.list(&live.identity);
         }
     }
 
@@ -860,7 +1204,25 @@ impl MobilePreview {
             && self.picked.is_some()
             && !comment.is_empty()
             && comment.chars().count() <= MAX_COMMENT_CHARS
-            && self.notes.len() < MAX_ANNOTATIONS
+            && (self.edited().is_some() || self.notes.len() < MAX_ANNOTATIONS)
+    }
+
+    fn edited(&self) -> Option<usize> {
+        let id = self.editing?;
+        self.notes.iter().position(|note| note.id == id)
+    }
+
+    /// A text area takes every Return for a line break, ⌘Return too, before the button
+    /// that has it as its shortcut is asked.
+    fn adds_from_the_comment(&self, event: &Event) -> bool {
+        let Event::KeyDown { key, modifiers } = event else {
+            return false;
+        };
+        let area = self.tree.get::<TextArea>(self.ids.comment);
+        add_shortcut().matches(*key, *modifiers)
+            && self.question.is_none()
+            && self.tree.focused() == Some(self.ids.comment)
+            && area.is_some_and(|area| area.composition().is_empty())
     }
 
     fn add_the_note(&mut self, text: &mut TextStore) {
@@ -868,17 +1230,24 @@ impl MobilePreview {
             return;
         }
         let comment = self.comment();
+        let edited = self.edited();
         if let Some(place) = self.picked.take() {
             self.last_note += 1;
-            self.notes.push(Note {
+            let note = Note {
                 id: self.last_note,
                 place,
                 comment,
-            });
+            };
+            match edited {
+                Some(at) => self.notes[at] = note,
+                None => self.notes.push(note),
+            }
         }
+        self.outcome = None;
         self.unpick();
         self.list_the_notes(text);
         self.draw();
+        self.tree.set_focus(Some(self.ids.area));
     }
 
     fn prompt(&self) -> Result<String> {
@@ -912,7 +1281,6 @@ impl MobilePreview {
 
     fn send(&mut self) {
         let Some(pane) = self.pane().cloned() else {
-            self.say("送信先のエージェントがありません");
             return;
         };
         match (self.prompt(), &self.live) {
@@ -920,13 +1288,15 @@ impl MobilePreview {
                 live.courier.send(&pane, prompt);
                 self.sent_off();
             }
-            (Err(error), _) => self.say(error.message),
+            (Err(error), _) => self.outcome = Some(Look::new(Tone::Critical, error.message)),
             (Ok(_), None) => {}
         }
     }
 
     fn sent_off(&mut self) {
-        self.sending = Some(self.notes.clone());
+        let title = self.pane().map(title_of).unwrap_or_default();
+        self.sending = Some((title, self.notes.clone()));
+        self.outcome = None;
     }
 
     fn on_area(&mut self, news: AreaNews) {
@@ -948,15 +1318,20 @@ impl MobilePreview {
         };
         if let (true, Some(shown)) = (self.is_connected(), &self.shown) {
             shown.viewer.input(input);
+            self.notice.clear();
         }
     }
 
     fn mark(&mut self, news: AreaNews) {
         let Some(still) = &self.still else { return };
-        let under = |at| element_at(&still.elements, at).cloned();
+        let under = |at| {
+            let element = element_at(&still.elements, at)?;
+            still.elements.iter().position(|e| std::ptr::eq(e, element))
+        };
+        let count = still.elements.len();
         match news {
             AreaNews::Hover(at) => {
-                let hover = at.and_then(under).map(|element| element.rect);
+                let hover = at.and_then(under);
                 if hover == self.hover {
                     return;
                 }
@@ -976,26 +1351,35 @@ impl MobilePreview {
                 let is_a_drag = rect.width >= LEAST_DRAG && rect.height >= LEAST_DRAG;
                 let picked = match is_a_drag {
                     true => Some(Place::Region(rect)),
-                    false => under(at).map(Place::Element),
+                    false => under(at).map(|at| Place::Element(still.elements[at].clone())),
                 };
                 match picked {
-                    Some(place) => {
-                        self.picked = Some(place);
-                        self.show_page(0);
-                        self.tree.set_hidden(self.ids.notes_page, false);
-                        self.tree.set_enabled(self.ids.comment, true);
-                        self.tree.set_focus(Some(self.ids.comment));
-                    }
+                    Some(place) => self.pick(place),
                     None => self.say("ここに要素がありません。ドラッグで範囲を囲めます"),
                 }
             }
-            AreaNews::Key(Key::Escape) => {
-                self.unpick();
-                self.leave_the_still();
+            AreaNews::Key(Key::Escape) => self.leave_the_still(),
+            AreaNews::Key(Key::Enter) => {
+                let pointed = self.hover.and_then(|at| still.elements.get(at));
+                if let Some(element) = pointed.cloned() {
+                    self.pick(Place::Element(element));
+                }
+            }
+            AreaNews::Key(Key::Right | Key::Down) if count > 0 => {
+                self.hover = Some(self.hover.map_or(0, |at| (at + 1) % count));
+            }
+            AreaNews::Key(Key::Left | Key::Up) if count > 0 => {
+                self.hover = Some(self.hover.map_or(count - 1, |at| (at + count - 1) % count));
             }
             AreaNews::Key(_) | AreaNews::Text(_) => return,
         }
         self.draw();
+    }
+
+    fn pick(&mut self, place: Place) {
+        self.picked = Some(place);
+        self.hover = None;
+        self.write_the_comment();
     }
 
     fn show_page(&mut self, page: usize) {
@@ -1014,9 +1398,10 @@ impl MobilePreview {
         let mut marked = shots::annotated(still.image.clone(), still.size.0, &self.notes);
         let picked = self.picked.as_ref().map(Place::rect);
         let drag = self.drag.as_ref().map(|(_, rect)| *rect);
+        let pointed = self.hover.and_then(|at| still.elements.get(at));
         let overlay = web_preview::feedback::annotate::Overlay {
             annotations: &[],
-            hover: self.hover.filter(|_| drag.is_none()),
+            hover: pointed.map(|e| e.rect).filter(|_| drag.is_none()),
             drag: drag.or(picked),
         };
         web_preview::feedback::annotate::draw(&mut marked, still.size.0, &overlay);
@@ -1051,12 +1436,17 @@ impl MobilePreview {
     }
 
     fn map(&self) -> Option<PageMap> {
+        if self.card().is_some() {
+            return None;
+        }
         let (width, height) = match self.mode {
             Mode::Annotate => self.still.as_ref()?.size,
             Mode::Use | Mode::Freezing => self.picture.as_ref().map(|_| self.size)?,
         };
         let area = self.tree.window_rect(self.ids.area)?;
-        PageMap::fit(area, width, height)
+        let (width_left, height_left) = (area.width - 2.0 * MARGIN, area.height - 2.0 * MARGIN);
+        let stage = Rect::new(area.x + MARGIN, area.y + MARGIN, width_left, height_left);
+        PageMap::fit(stage, width, height)
     }
 
     fn place_the_picture(&mut self) {
@@ -1065,47 +1455,113 @@ impl MobilePreview {
         let is_covered =
             page.is_some_and(|page| super::preview::is_something_in_front_of(page, &self.tree));
         self.surface.place(page.filter(|_| !is_covered));
+        let area = self.tree.window_rect(self.ids.area);
+        let around = page.zip(area).map(|(page, area)| {
+            let ring = page.translate(-area.x, -area.y);
+            Rect::new(
+                ring.x - RING_GAP,
+                ring.y - RING_GAP,
+                ring.width + 2.0 * RING_GAP,
+                ring.height + 2.0 * RING_GAP,
+            )
+        });
         self.tree
-            .update::<ScreenArea, _>(self.ids.area, |area, _| area.map = map);
+            .update::<ScreenArea, _>(self.ids.area, |area, cx| {
+                if area.map != map {
+                    area.map = map;
+                    area.around_the_picture = around;
+                    cx.request_paint();
+                }
+            });
+    }
+
+    fn trouble(&self) -> Option<&String> {
+        self.shown.as_ref()?.trouble.as_ref()
+    }
+
+    fn why_it_did_not_boot(&self) -> Option<&str> {
+        let (of, why) = self.boot_failure.as_ref()?;
+        self.device()?.is_still(of).then_some(why)
+    }
+
+    fn card(&self) -> Option<Card> {
+        if self.mode != Mode::Use {
+            return None;
+        }
+        let Some(device) = self.device() else {
+            let Some(found) = &self.found else {
+                return Some(Card::waiting("デバイスを探しています", ""));
+            };
+            let mut causes = found.missing.clone();
+            causes.push(
+                "Xcode でシミュレーターを、または Android Studio でエミュレーターを用意してください"
+                    .into(),
+            );
+            let causes = causes.join("\n");
+            return Some(Card::stopped(
+                "デバイスがありません",
+                causes,
+                Way::LookAgain,
+            ));
+        };
+        let name = &device.name;
+        let booting = format!("{name} を起動しています");
+        let ending = format!("{name} を終了しています");
+        let goes_on_by_itself = "準備ができると、ここに画面を表示します";
+        match self.task() {
+            Some(Task::Boot) => {
+                let time = "1 分ほどかかることがあります。";
+                return Some(Card::waiting(booting, format!("{time}{goes_on_by_itself}")));
+            }
+            Some(Task::ShutDown) => return Some(Card::waiting(ending, "")),
+            None => {}
+        }
+        match (device.power, self.trouble()) {
+            (Power::On, Some(why)) => Some(Card::stopped("接続が切れました", why, Way::Reconnect)),
+            (Power::On, None) if self.picture.is_none() => {
+                Some(Card::waiting(format!("{name} の画面に接続しています"), ""))
+            }
+            (Power::On, None) => None,
+            (Power::Starting, _) => Some(Card::waiting(booting, goes_on_by_itself)),
+            (Power::Ending, _) => Some(Card::waiting(ending, "")),
+            (Power::Off, _) => Some(match self.why_it_did_not_boot() {
+                Some(why) => Card::stopped(
+                    format!("{name} を起動できませんでした"),
+                    why,
+                    Way::BootAgain,
+                ),
+                None => Card::stopped(
+                    format!("{name} は起動していません"),
+                    "起動すると、ここに画面を表示して操作できます",
+                    Way::Boot,
+                ),
+            }),
+        }
     }
 
     fn hint(&self) -> String {
-        if self.mode == Mode::Freezing {
-            return "画面と要素を読み取っています…".into();
-        }
-        if let (Mode::Annotate, Some(still)) = (self.mode, &self.still) {
-            return match &still.trouble {
-                None => {
-                    "止めた画面です。要素をクリックするか、範囲をドラッグして囲んでください".into()
-                }
-                Some(why) => {
-                    format!("要素を読めませんでした（{why}）。範囲をドラッグして囲んでください")
-                }
-            };
-        }
-        let trouble = self.shown.as_ref().and_then(|shown| shown.trouble.as_ref());
-        if let (Some(why), None) = (trouble, self.task()) {
-            return why.clone();
-        }
-        let missing = self.found.as_ref().map(|found| found.missing.join(" / "));
-        match (self.device(), self.task()) {
-            (_, Some(Task::Boot)) => "起動しています。1 分ほどかかることがあります".into(),
-            (_, Some(Task::ShutDown)) => "終了しています…".into(),
-            (None, None) if self.found.is_none() => "デバイスを探しています…".into(),
-            (None, None) => format!("デバイスがありません。{}", missing.unwrap_or_default()),
-            (Some(device), None) => match device.power {
-                Power::Off => format!("{} は起動していません。「起動」で始めます", device.name),
-                Power::Starting => format!("{} は起動中です。「再取得」で確かめます", device.name),
-                Power::Ending => {
-                    format!("{} は終了処理中です。「再取得」で確かめます", device.name)
-                }
-                Power::On if self.picture.is_none() => "画面に接続しています…".into(),
-                Power::On if self.size.0 > 0.0 && self.live.is_some() => {
-                    "クリックでタップ、ドラッグとスクロールでスワイプ、キーボードで入力します"
-                        .into()
-                }
-                Power::On => String::new(),
+        match (self.mode, &self.still) {
+            (Mode::Freezing, _) => "画面と要素を読み取っています…".into(),
+            (Mode::Annotate, Some(still)) => match &still.trouble {
+                None => "要素をクリックか範囲をドラッグ".into(),
+                Some(_) => "要素を読めませんでした。範囲をドラッグして囲んでください".into(),
             },
+            _ => "クリックでタップ、ドラッグでスワイプ".into(),
+        }
+    }
+
+    /// The line under the hint, which is always there: the screen above keeps its size.
+    fn under_the_hint(&self) -> String {
+        let still = match (self.mode, &self.still) {
+            (Mode::Use, _) => return "キーボードの入力もデバイスに届きます".into(),
+            (Mode::Freezing, _) | (_, None) => return "終わるまで操作は届きません".into(),
+            (Mode::Annotate, Some(still)) => still,
+        };
+        let pointed = self.hover.and_then(|at| still.elements.get(at));
+        match (pointed, &still.trouble) {
+            (Some(element), _) => element.summary(),
+            (None, Some(why)) => why.replace('\n', " "),
+            (None, None) => HOW_TO_PICK.into(),
         }
     }
 
@@ -1113,99 +1569,314 @@ impl MobilePreview {
         if self.live.is_none() {
             return Presence::demo("サンプルデータ。デバイスには接続しません");
         }
-        let trouble = self.shown.as_ref().and_then(|shown| shown.trouble.as_ref());
-        match (self.device(), trouble) {
-            (_, Some(_)) => Presence::new("接続が切れました", Tone::Critical, ""),
-            (Some(device), None) if self.is_connected() => {
-                Presence::new("接続中", Tone::Success, full_name_of(device))
+        let name = self.device().map(full_name_of).unwrap_or_default();
+        let power = self.device().map(|device| device.power);
+        let word = match (self.task(), power) {
+            (None, _) if self.trouble().is_some() => {
+                return Presence::new("接続が切れました", Tone::Critical, name);
             }
-            _ => Presence::new("未接続", Tone::Neutral, ""),
+            (None, Some(Power::On)) if self.is_connected() => {
+                return Presence::new("接続済み", Tone::Success, name);
+            }
+            (Some(Task::Boot), _) | (None, Some(Power::Starting)) => "起動中…",
+            (Some(Task::ShutDown), _) | (None, Some(Power::Ending)) => "終了中…",
+            (None, Some(Power::On)) => "接続中…",
+            (None, Some(Power::Off) | None) => return Presence::new("未接続", Tone::Neutral, ""),
+        };
+        Presence::new(word, Tone::Neutral, name)
+    }
+
+    fn told_of_the_pane(&self) -> String {
+        match (self.pane(), &self.no_panes) {
+            (Some(pane), _) => match &pane.refusal {
+                Some(why) => format!("送信できません: {why}。「送信先を再取得」で調べ直します"),
+                None if !pane.here => format!("別の場所で動いています: {}", pane.cwd),
+                None => String::new(),
+            },
+            (None, Some(why)) => format!("送信先を調べられませんでした: {why}。コピーは使えます"),
+            (None, None) => NO_PANES.into(),
         }
     }
 
     fn sync(&mut self) {
-        let (hint, presence) = (self.hint(), self.presence());
-        let is_connected = self.is_connected() || self.live.is_none();
+        let card = self.card();
+        let presence = self.presence();
         let power = self.device().map(|device| device.power);
         let is_android = self
             .device()
             .is_some_and(|device| device.platform == Platform::Android);
-        let task = self.task();
-        let can_add = self.can_add();
-        let count = self.comment().chars().count();
-        let pane_state = match self.pane() {
-            Some(pane) => pane.refusal.clone().unwrap_or_default(),
-            None => NO_PANES.into(),
-        };
+        let is_on = power == Some(Power::On);
+        let is_connected = self.is_connected() || (self.live.is_none() && is_on);
+        let is_annotating = self.mode == Mode::Annotate;
+        let (hint, under) = (self.hint(), self.under_the_hint());
+        let can_turn_off = self.task().is_none();
+        let is_short = self.is_short;
+        let has_trouble = is_annotating && self.still.as_ref().is_some_and(|s| s.trouble.is_some());
         let ids = &self.ids;
         let tree = &mut self.tree;
-        set_label(tree, ids.hint, hint);
         show_status(tree, &ids.status, Some(&presence), &self.notice);
 
-        let is_on = power == Some(Power::On);
-        set_button(tree, ids.power, if is_on { "終了" } else { "起動" });
-        let can_turn = task.is_none() && matches!(power, Some(Power::On | Power::Off));
-        tree.set_enabled(ids.power, can_turn);
-        let is_used = is_connected && self.mode == Mode::Use;
+        ids.card.show(tree, card.as_ref());
+        tree.set_hidden(ids.area, card.is_some());
+        tree.set_hidden(ids.below, card.is_some());
+        set_label(tree, ids.hint, hint);
+        tree.set_hidden(ids.stopped, !is_annotating);
+        // A short window keeps the room for the screen: what is pointed at takes the
+        // place of the hint, and only a failure is told on a line of its own.
+        let is_pointing = is_annotating && self.hover.is_some();
+        let is_told = !is_short || has_trouble;
+        tree.set_hidden(ids.under, !is_told);
+        tree.set_hidden(ids.hint, !is_told && is_pointing);
+        tree.set_hidden(ids.pointed, is_told || !is_pointing);
+        set_label(tree, ids.pointed, under.clone());
+        set_label(tree, ids.under, under);
+
+        tree.set_hidden(ids.device_slot, self.offered.is_empty());
+        tree.set_hidden(ids.power, !is_on);
+        tree.set_enabled(ids.power, can_turn_off);
         for button in [ids.home, ids.back, ids.lock] {
-            tree.set_enabled(button, is_used);
+            tree.set_enabled(button, is_connected && self.mode == Mode::Use);
         }
         tree.set_hidden(ids.back, !is_android);
         let annotate = match self.mode {
             Mode::Annotate => "操作に戻る",
-            Mode::Use | Mode::Freezing => "注釈を付ける",
+            Mode::Freezing => "停止しています…",
+            Mode::Use if self.notes.is_empty() => "注釈を付ける",
+            Mode::Use => "注釈に戻る",
         };
         set_button(tree, ids.annotate, annotate);
-        tree.set_enabled(ids.annotate, is_connected);
-        let is_annotating = self.mode == Mode::Annotate;
+        let can_switch = is_connected || is_annotating || !self.notes.is_empty();
+        tree.set_enabled(ids.annotate, can_switch);
         tree.update::<ScreenArea, _>(ids.area, |area, _| area.is_annotating = is_annotating);
 
-        tree.set_hidden(ids.notes_page, self.page == LOG_PAGE);
-        tree.set_hidden(ids.logs_page, self.page != LOG_PAGE);
-        let target = match (&self.picked, self.mode) {
-            (Some(place), _) => place.summary(),
-            (None, Mode::Annotate) => "画面で要素か範囲を選んでください".into(),
-            (None, _) => "「注釈を付ける」で画面を止め、直したい場所を選びます".into(),
+        self.sync_the_pages();
+        self.sync_the_notes();
+        self.sync_the_handing();
+        let logs = match is_connected {
+            true => "直近 60 秒を取得",
+            false => "接続すると取得できます",
         };
-        set_label(tree, ids.target, target);
-        tree.set_enabled(ids.comment, self.picked.is_some());
-        tree.set_enabled(ids.add, can_add);
+        set_button(&mut self.tree, self.ids.reload_logs, logs);
+        self.tree.set_enabled(self.ids.reload_logs, is_connected);
+    }
+
+    fn sync_the_pages(&mut self) {
+        let (count, page) = (self.notes.len(), self.page);
+        if self.told_count != count {
+            self.told_count = count;
+            self.tree
+                .update::<SegmentedControl, _>(self.ids.pages, |control, cx| {
+                    *control = pages(count, page);
+                    cx.request_layout();
+                });
+        }
+        self.tree
+            .set_hidden(self.ids.notes_page, page != NOTES_PAGE);
+        self.tree.set_hidden(self.ids.logs_page, page != LOG_PAGE);
+    }
+
+    fn sync_the_notes(&mut self) {
+        let count = self.comment().chars().count();
+        let (can_add, is_writing) = (self.can_add(), self.is_writing());
+        let edited = self.edited();
+        let is_annotating = self.mode == Mode::Annotate;
+        let has_notes = !self.notes.is_empty();
+        let is_picked = self.picked.is_some();
+        let target = match (&self.picked, edited) {
+            (Some(place), Some(at)) => format!("注釈 {} を編集: {}", at + 1, place.summary()),
+            (Some(place), None) => place.summary(),
+            (None, _) if is_annotating && self.notes.len() >= MAX_ANNOTATIONS => {
+                format!("注釈は {MAX_ANNOTATIONS} 件までです")
+            }
+            (None, _) if is_annotating && !has_notes => "画面で要素か範囲を選んでください".into(),
+            (None, _) if has_notes || self.mode == Mode::Freezing => String::new(),
+            (None, _) => HOW_TO_MARK.into(),
+        };
         let length = if count > MAX_COMMENT_CHARS {
-            format!(
-                "コメントが上限を {} 文字超えています",
-                count - MAX_COMMENT_CHARS
-            )
-        } else if self.notes.len() >= MAX_ANNOTATIONS {
+            let over = count - MAX_COMMENT_CHARS;
+            format!("コメントが上限を {over} 文字超えています")
+        } else if self.notes.len() >= MAX_ANNOTATIONS && edited.is_none() {
             format!("注釈は {MAX_ANNOTATIONS} 件までです")
         } else {
             String::new()
         };
+        let removed = match &self.removed[..] {
+            [(at, _)] => format!("注釈 {} を削除しました", at + 1),
+            several => format!("注釈 {} 件を消しました", several.len()),
+        };
+        let ids = &self.ids;
+        let tree = &mut self.tree;
+        tree.set_hidden(ids.target, target.is_empty());
+        set_label(tree, ids.target, target);
+        let is_composing = is_picked || count > 0;
+        tree.set_hidden(ids.composer, !is_composing);
+        tree.set_enabled(ids.comment, is_picked);
+        tree.set_enabled(ids.add, can_add);
+        let add = match edited {
+            Some(_) => "変更を保存",
+            None => "注釈を追加",
+        };
+        set_button(tree, ids.add, add);
+        tree.set_hidden(ids.give_up, !is_picked && count == 0);
         tree.set_hidden(ids.length, length.is_empty());
         set_label(tree, ids.length, length);
+
+        tree.set_hidden(ids.noted, !has_notes);
+        set_label(tree, ids.count, format!("注釈 {} 件", self.notes.len()));
+        tree.set_hidden(ids.kept, self.mode != Mode::Use);
+        for edit in &self.edits {
+            tree.set_enabled(*edit, !is_writing && self.mode != Mode::Freezing);
+        }
+        tree.set_hidden(ids.undo_row, self.removed.is_empty());
+        set_label(tree, ids.removed, removed);
+    }
+
+    fn sync_the_handing(&mut self) {
         let has_notes = !self.notes.is_empty();
-        tree.set_enabled(ids.clear, has_notes);
-        tree.set_enabled(ids.copy, has_notes);
-        let can_send = has_notes && !self.panes.is_empty() && self.sending.is_none();
-        tree.set_enabled(ids.send, can_send);
-        set_button(
-            tree,
-            ids.send,
-            if self.sending.is_some() {
-                "送信中…"
-            } else {
-                "送信"
-            },
-        );
+        let pane_state = self.told_of_the_pane();
+        let is_ready = self.pane().is_some_and(|pane| pane.refusal.is_none());
+        let is_sending = self.sending.is_some();
+        let send = match is_sending {
+            true => "送信中…".into(),
+            false => format!("{} 件を送信", self.notes.len()),
+        };
+        let ids = &self.ids;
+        let tree = &mut self.tree;
+        tree.set_hidden(ids.handing_title, self.is_short && has_notes);
+        tree.set_hidden(ids.handing, !has_notes && self.outcome.is_none());
+        for row in [ids.reload_panes, ids.pane_row, ids.send_row] {
+            tree.set_hidden(row, !has_notes);
+        }
+        set_button(tree, ids.send, &send);
+        tree.set_enabled(ids.send, has_notes && is_ready && !is_sending);
         tree.set_hidden(ids.pane_slot, self.panes.is_empty());
-        tree.set_hidden(ids.pane_state, pane_state.is_empty());
+        tree.set_hidden(ids.pane_state, !has_notes || pane_state.is_empty());
         set_label(tree, ids.pane_state, pane_state);
-        tree.set_enabled(ids.reload_logs, is_connected);
+        tree.set_hidden(ids.outcome, self.outcome.is_none());
+        if let Some(outcome) = &self.outcome {
+            let ink = tone_ink(tree.theme(), outcome.tone);
+            let words = outcome.label.clone();
+            set_label(tree, ids.outcome, words);
+            tree.update::<Label, _>(ids.outcome, |label, cx| label.set_color(cx, ink));
+        }
+    }
+
+    fn what_goes_with_the_device(&self) -> Option<String> {
+        match (self.notes.len(), self.is_writing()) {
+            (0, false) => None,
+            (0, true) => Some("書きかけのコメント".into()),
+            (count, false) => Some(format!("注釈 {count} 件")),
+            (count, true) => Some(format!("注釈 {count} 件と書きかけのコメント")),
+        }
+    }
+
+    fn ask(&mut self, question: Question) {
+        let Some(name) = self.device().map(|device| device.name.clone()) else {
+            return;
+        };
+        if self.question.is_some() {
+            return;
+        }
+        let lost = self.what_goes_with_the_device();
+        let lost = lost.map(|lost| format!("{name} に付けた{lost}も消えます。"));
+        let (message, consequence, yes) = match &question {
+            Question::ShutDown(_) => (
+                format!("{name} を終了しますか？"),
+                "開いているアプリも閉じます。",
+                "デバイスを終了",
+            ),
+            Question::Switch(_) => ("デバイスを切り替えますか？".into(), "", "切り替えて消す"),
+        };
+        let alert = Alert::new(message)
+            .informative_text(format!("{consequence}{}", lost.unwrap_or_default()))
+            .style(AlertStyle::Critical)
+            .button("キャンセル")
+            .button(yes)
+            .cancel_button(0)
+            .open(&mut self.tree);
+        self.question = Some((alert, question));
+    }
+
+    fn answered(&mut self, answer: &AlertResponse, text: &mut TextStore) {
+        let Some((_, question)) = self.question.take() else {
+            return;
+        };
+        let is_yes = answer.button == YES;
+        match question {
+            Question::ShutDown(instance) => {
+                let is_it = self.device().is_some_and(|d| d.instance() == instance);
+                let ends = is_yes && is_it && self.task().is_none();
+                if ends {
+                    self.run(Task::ShutDown);
+                    self.follow_the_choice(text);
+                }
+                // The button goes with the device.
+                let next = if ends {
+                    self.ids.devices
+                } else {
+                    self.ids.power
+                };
+                self.tree.set_focus(Some(next));
+            }
+            Question::Switch(id) => {
+                let devices = self.found.iter().flat_map(|found| &found.devices);
+                if is_yes && devices.into_iter().any(|device| device.id == id) {
+                    self.choose(id, text);
+                }
+                self.tree.set_focus(Some(self.ids.devices));
+            }
+        }
+    }
+
+    fn choose(&mut self, id: String, text: &mut TextStore) {
+        self.chosen = Some(id);
+        self.point_at_the_choice();
+        self.follow_the_choice(text);
+        if self.is_on_its_way() {
+            self.ask_for_the_devices();
+        }
+    }
+
+    fn point_at_the_choice(&mut self) {
+        let mut devices = self.found.iter().flat_map(|found| &found.devices);
+        let at = devices.position(|device| Some(&device.id) == self.chosen.as_ref());
+        if let Some(at) = at {
+            self.tree
+                .update::<PopUpButton, _>(self.ids.devices, |popup, cx| popup.set_selected(cx, at));
+        }
+    }
+
+    fn take(&mut self, way: Way, text: &mut TextStore) {
+        if way != Way::LookAgain {
+            // The button goes with the card.
+            self.tree.set_focus(Some(self.ids.devices));
+        }
+        match way {
+            Way::Boot | Way::BootAgain => {
+                self.run(Task::Boot);
+                self.follow_the_choice(text);
+            }
+            Way::Reconnect | Way::LookAgain => self.look_again(),
+        }
+    }
+
+    fn look_again(&mut self) {
+        if self.trouble().is_some() {
+            self.shown = None;
+            self.picture = None;
+        }
+        self.ask_for_the_devices();
     }
 
     fn on(&mut self, message: &Message, text: &mut TextStore) {
         let source = message.source;
         if let Some(news) = message.downcast_ref::<AreaNews>() {
             return self.on_area(news.clone());
+        }
+        if let Some(answer) = message.downcast_ref::<AlertResponse>()
+            && self.question.as_ref().is_some_and(|(id, _)| *id == source)
+        {
+            return self.answered(answer, text);
         }
         if let Some(&SelectionChanged(at)) = message.downcast_ref() {
             return self.on_choice(source, at, text);
@@ -1224,8 +1895,15 @@ impl MobilePreview {
     fn on_choice(&mut self, source: WidgetId, at: usize, text: &mut TextStore) {
         if source == self.ids.devices {
             let device = self.found.as_ref().and_then(|found| found.devices.get(at));
-            self.chosen = device.map(|device| device.id.clone());
-            self.follow_the_choice(text);
+            let Some(id) = device.map(|device| device.id.clone()) else {
+                return;
+            };
+            if Some(&id) != self.chosen.as_ref() && self.what_goes_with_the_device().is_some() {
+                self.point_at_the_choice();
+                self.ask(Question::Switch(id));
+            } else {
+                self.choose(id, text);
+            }
         } else if source == self.ids.pages {
             self.page = at;
             if at == LOG_PAGE && !self.has_the_logs_of_the_choice() && self.is_connected() {
@@ -1249,21 +1927,15 @@ impl MobilePreview {
                 shown.viewer.input(Input::Press(press));
             }
         } else if source == ids.power {
-            match self.device().map(|device| device.power) {
-                Some(Power::On) => self.run(Task::ShutDown),
-                Some(Power::Off) => self.run(Task::Boot),
-                Some(Power::Starting | Power::Ending) | None => {}
+            if let Some(instance) = self.device().map(Device::instance) {
+                self.ask(Question::ShutDown(instance));
             }
-            self.follow_the_choice(text);
+        } else if source == ids.card.way {
+            if let Some(way) = self.card().and_then(|card| card.way) {
+                self.take(way, text);
+            }
         } else if source == ids.reload {
-            if self
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.trouble.is_some())
-            {
-                self.shown = None;
-            }
-            self.ask_for_the_devices();
+            self.look_again();
         } else if source == ids.annotate {
             match self.mode {
                 Mode::Annotate => self.leave_the_still(),
@@ -1273,29 +1945,40 @@ impl MobilePreview {
         } else if source == ids.add {
             self.add_the_note(text);
         } else if source == ids.clear {
-            self.drop_the_notes(text);
+            self.remove_notes(0..self.notes.len(), text);
+        } else if source == ids.undo {
+            self.put_back(text);
+        } else if source == ids.give_up {
+            self.unpick();
             self.draw();
+            self.tree.set_focus(Some(self.ids.area));
         } else if source == ids.send {
             self.send();
         } else if source == ids.copy {
-            match self.prompt() {
+            self.outcome = Some(match self.prompt() {
                 Ok(prompt) => {
                     self.tree.clipboard().write_text(&prompt);
-                    self.say("コピーしました");
+                    Look::new(Tone::Success, "プロンプトをコピーしました")
                 }
-                Err(error) => self.say(error.message),
-            }
+                Err(error) => Look::new(Tone::Critical, error.message),
+            });
         } else if source == ids.reload_panes {
-            if let Some(live) = &self.live {
-                live.courier.list(&live.identity);
-            }
+            self.outcome = None;
+            self.ask_for_the_panes();
         } else if source == ids.reload_logs {
             self.ask_for_logs();
         } else if let Some(at) = self.deletes.iter().position(|delete| *delete == source) {
-            self.notes.remove(at);
-            self.list_the_notes(text);
-            self.draw();
+            self.remove_notes(at..at + 1, text);
+        } else if let Some(at) = self.edits.iter().position(|edit| *edit == source) {
+            self.edit(at);
         }
+    }
+}
+
+fn add_shortcut() -> Shortcut {
+    Shortcut {
+        command: true,
+        ..Shortcut::key(WindowKey::Enter)
     }
 }
 
@@ -1310,6 +1993,19 @@ impl Screen for MobilePreview {
 
     fn set_system_appearance(&mut self, appearance: Appearance) {
         crate::appearance::system(&mut self.tree, appearance);
+    }
+
+    fn dispatch(&mut self, event: Event, text: &mut TextStore) {
+        if self.adds_from_the_comment(&event) {
+            self.add_the_note(text);
+            self.sync();
+            return;
+        }
+        self.tree.dispatch(event, text);
+        for message in self.tree.take_messages() {
+            self.handle(message, text);
+        }
+        self.after_input();
     }
 
     fn handle(&mut self, message: Message, text: &mut TextStore) {
@@ -1331,6 +2027,11 @@ impl Screen for MobilePreview {
                     *split = two_panes(is_roomy);
                     cx.request_layout();
                 });
+        }
+        let is_short = viewport.height < appearance::font(SHORT);
+        if self.is_short != is_short {
+            self.is_short = is_short;
+            self.sync();
         }
         let mut changed = self.tree.prepare(viewport, text).is_some();
         for _ in 0..HEADER_FIT_PASSES {

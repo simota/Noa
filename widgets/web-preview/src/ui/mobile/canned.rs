@@ -3,6 +3,9 @@ use web_preview::mobile::prompt::{Note, Place};
 use web_preview::mobile::{Device, Element, Found, Handle, Platform, Power};
 use web_preview::model::CssRect;
 
+use super::super::Demo;
+use super::Still;
+
 pub(super) const SIZE: (f64, f64) = (402.0, 874.0);
 
 type Row = (&'static str, &'static str, &'static str, [f64; 4], [u8; 3]);
@@ -45,14 +48,37 @@ const ROWS: [Row; 5] = [
     ),
 ];
 
-pub(super) fn found() -> Found {
+pub(super) const BOOT_FAILURE: &str = "simctl が失敗しました（exit status: 149）: Unable to boot device because there is not enough space";
+
+pub(super) fn still() -> Still {
+    Still {
+        image: picture(),
+        size: SIZE,
+        elements: elements(),
+        trouble: None,
+    }
+}
+
+pub(super) fn found(demo: Demo) -> Found {
+    if demo == Demo::Missing {
+        return Found {
+            missing: vec![
+                "Xcode が見つかりません".into(),
+                "Android SDK の platform-tools と emulator が見つかりません（ANDROID_HOME で場所を指定できます）".into(),
+            ],
+            ..Found::default()
+        };
+    }
     Found {
         devices: vec![Device {
             id: "00000000-0000-0000-0000-000000000000".into(),
             name: "iPhone 17 Pro".into(),
             os: "iOS 26.5".into(),
             platform: Platform::Ios,
-            power: Power::On,
+            power: match demo {
+                Demo::Failed => Power::Off,
+                _ => Power::On,
+            },
             handle: Handle::Simulator {
                 data: "/nowhere".into(),
             },

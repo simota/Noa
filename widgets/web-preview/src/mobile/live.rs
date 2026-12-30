@@ -1,6 +1,7 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use super::{Button, Device, Element, Found, Key, LogEntry, LogQuery, Phone, Touch};
 use crate::error::Result;
@@ -229,7 +230,7 @@ fn give(phone: &mut dyn Phone, input: Input) -> Result<()> {
 }
 
 pub enum Errand {
-    List(u64),
+    List(u64, Duration),
     Boot(Device),
     ShutDown(Device),
     Logs(u64, Device, LogQuery),
@@ -258,7 +259,10 @@ impl Desk {
         let (teller, wake) = (self.teller.clone(), self.wake.clone());
         thread::spawn(move || {
             let done = match errand {
-                Errand::List(asked) => Done::Listed(asked, super::devices()),
+                Errand::List(asked, pause) => {
+                    thread::sleep(pause);
+                    Done::Listed(asked, super::devices())
+                }
                 Errand::Boot(device) => Done::Booted(device.instance(), device.boot()),
                 Errand::ShutDown(device) => Done::ShutDown(device.instance(), device.shut_down()),
                 Errand::Logs(asked, device, query) => Done::Logs(asked, device.logs(&query)),
@@ -276,7 +280,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::super::testkit::FakePhone;
     use super::*;

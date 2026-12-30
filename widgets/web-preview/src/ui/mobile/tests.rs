@@ -1,0 +1,566 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use noa_gpui_core::{Event, Key as WindowKey, Modifiers, PointerButton};
+use noa_gpui_scene::Point;
+use web_preview::mobile::Phone;
+
+use super::*;
+
+const VIEWPORT: Size = Size {
+    width: 1280.0,
+    height: 860.0,
+};
+
+type Given = Arc<Mutex<Vec<String>>>;
+
+type Shape = Arc<Mutex<(f64, f64)>>;
+
+struct FakePhone {
+    given: Given,
+    size: Shape,
+    drawn: (f64, f64),
+}
+
+impl FakePhone {
+    fn note(&self, what: String) -> Result<()> {
+        self.given.lock().unwrap().push(what);
+        Ok(())
+    }
+}
+
+impl Phone for FakePhone {
+    fn size(&self) -> (f64, f64) {
+        *self.size.lock().unwrap()
+    }
+    fn picture(&mut self) -> Result<Rgba> {
+        Ok(canned::picture())
+    }
+    fn new_picture(&mut self) -> Result<Option<Rgba>> {
+        let is_new = self.drawn != self.size();
+        self.drawn = self.size();
+        Ok(is_new.then(canned::picture))
+    }
+    fn pause(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+    fn touch(&mut self, touch: Touch, (x, y): (f64, f64)) -> Result<()> {
+        self.note(format!("{touch:?} {x:.0},{y:.0}"))
+    }
+    fn press(&mut self, button: Press) -> Result<()> {
+        self.note(format!("{button:?}"))
+    }
+    fn key(&mut self, key: Key) -> Result<()> {
+        self.note(format!("{key:?}"))
+    }
+    fn type_keys(&mut self, text: &str) -> Result<()> {
+        self.note(format!("keys {text}"))
+    }
+    fn insert(&mut self, text: &str) -> Result<()> {
+        self.note(format!("insert {text}"))
+    }
+    fn elements(&mut self) -> Result<Vec<Element>> {
+        Ok(canned::elements())
+    }
+}
+
+struct Window {
+    screen: MobilePreview,
+    text: TextStore,
+    given: Given,
+    size: Shape,
+}
+
+impl Window {
+    fn open() -> Window {
+        let mut text = TextStore::new(Default::default());
+        let mut screen = MobilePreview::demo(false, &mut text);
+        let given = Given::default();
+        let size = Shape::new(Mutex::new(canned::SIZE));
+        let phone = FakePhone {
+            given: given.clone(),
+            size: size.clone(),
+            drawn: canned::SIZE,
+        };
+        screen.shown = Some(Shown {
+            device: screen.chosen.clone().unwrap(),
+            viewer: Viewer::over(move || Ok(Box::new(phone)), Arc::new(|| {})),
+            size: None,
+            trouble: None,
+        });
+        let mut window = Window {
+            screen,
+            text,
+            given,
+            size,
+        };
+        window.until(|screen| screen.is_connected());
+        window
+    }
+
+    fn until(&mut self, is_met: impl Fn(&MobilePreview) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !is_met(&self.screen) {
+            assert!(Instant::now() < deadline, "it never came");
+            self.screen.woken(&mut self.text);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.screen.prepare(VIEWPORT, &mut self.text);
+    }
+
+    fn send(&mut self, event: Event) {
+        self.screen.dispatch(event, &mut self.text);
+        self.screen.prepare(VIEWPORT, &mut self.text);
+    }
+
+    fn on_the_screen(&self, (x, y): (f64, f64)) -> Point {
+        let page = self.screen.map().unwrap().rect();
+        let scale = f64::from(page.width) / self.screen.size.0;
+        Point::new(page.x + (x * scale) as f32, page.y + (y * scale) as f32)
+    }
+
+    fn drag(&mut self, from: (f64, f64), to: (f64, f64)) {
+        let button = PointerButton::Primary;
+        let (from, to) = (self.on_the_screen(from), self.on_the_screen(to));
+        self.send(Event::PointerDown { pos: from, button });
+        self.send(Event::PointerMove { pos: to });
+        self.send(Event::PointerUp { pos: to, button });
+    }
+
+    fn click(&mut self, id: WidgetId) {
+        let rect = self.screen.tree.window_rect(id).unwrap();
+        let pos = Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let button = PointerButton::Primary;
+        self.send(Event::PointerDown { pos, button });
+        self.send(Event::PointerUp { pos, button });
+    }
+
+    fn press(&mut self, key: WindowKey) {
+        let modifiers = Modifiers::default();
+        self.send(Event::KeyDown { key, modifiers });
+    }
+
+    fn annotate(&mut self) {
+        self.click(self.screen.ids.annotate);
+        self.until(|screen| screen.mode == Mode::Annotate);
+    }
+
+    fn note(&mut self, at: (f64, f64), comment: &str) {
+        self.drag(at, at);
+        self.send(Event::Text(comment.into()));
+        self.click(self.screen.ids.add);
+    }
+
+    fn comments(&self) -> Vec<&str> {
+        let notes = self.screen.notes.iter();
+        notes.map(|note| note.comment.as_str()).collect()
+    }
+
+    fn sent(&mut self) {
+        let sent = CourierEvent::Sent {
+            pane: 1,
+            result: Ok(()),
+        };
+        self.screen.on_courier(sent, &mut self.text);
+        self.screen.sync();
+        self.screen.prepare(VIEWPORT, &mut self.text);
+    }
+
+    fn logged(&self) -> Vec<&str> {
+        let view = self
+            .screen
+            .tree
+            .get::<LogView>(self.screen.ids.logs)
+            .unwrap();
+        (0..view.line_count())
+            .filter_map(|at| view.line(at))
+            .map(LogLine::text)
+            .collect()
+    }
+
+    fn was_given(&self, wanted: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while *self.given.lock().unwrap() != wanted {
+            assert!(
+                Instant::now() < deadline,
+                "{:?} is not {wanted:?}",
+                self.given.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn label(&self, id: WidgetId) -> &str {
+        self.screen.tree.get::<Label>(id).unwrap().text()
+    }
+}
+
+#[test]
+fn a_click_and_the_keyboard_reach_the_device_in_its_points() {
+    let mut window = Window::open();
+    window.drag((200.0, 490.0), (200.0, 490.0));
+    window.send(Event::Text("a".into()));
+    window.press(WindowKey::Enter);
+    window.send(Event::Text("あ".into()));
+    window.click(window.screen.ids.home);
+    window.was_given(&[
+        "Down 200,490",
+        "Move 200,490",
+        "Up 200,490",
+        "keys a",
+        "Enter",
+        "insert あ",
+        "Home",
+    ]);
+}
+
+#[test]
+fn a_press_beside_the_screen_reaches_nothing() {
+    let mut window = Window::open();
+    let area = window
+        .screen
+        .tree
+        .window_rect(window.screen.ids.area)
+        .unwrap();
+    let pos = Point::new(area.x + 4.0, area.y + 4.0);
+    let button = PointerButton::Primary;
+    window.send(Event::PointerDown { pos, button });
+    window.send(Event::PointerUp { pos, button });
+    window.press(WindowKey::Enter);
+    window.was_given(&["Enter"]);
+}
+
+#[test]
+fn a_wheel_pulls_the_content_and_lets_go_once_it_rests() {
+    let mut window = Window::open();
+    let pos = window.on_the_screen((200.0, 600.0));
+    let lower = window.on_the_screen((200.0, 700.0));
+    let delta = Point::new(0.0, pos.y - lower.y);
+    window.screen.tree.set_now(1.0);
+    window.send(Event::Wheel {
+        pos,
+        delta,
+        glide: false,
+    });
+    window.was_given(&["Down 200,600", "Move 200,500"]);
+    window.screen.animate(2.0, &mut window.text);
+    window.was_given(&["Down 200,600", "Move 200,500", "Up 200,500"]);
+}
+
+#[test]
+fn an_element_is_picked_on_the_still_and_noted_with_a_comment() {
+    let mut window = Window::open();
+    window.annotate();
+    let focused = window.screen.tree.focused();
+    assert_eq!(focused, Some(window.screen.ids.annotate));
+    let add = window.screen.ids.add;
+    assert!(!window.screen.tree.is_enabled(add));
+    window.drag((200.0, 490.0), (200.0, 490.0));
+    assert_eq!(
+        window.label(window.screen.ids.target),
+        "Button 「カートに入れる」 #add-to-cart"
+    );
+    window.send(Event::Text("青くして".into()));
+    assert!(window.screen.tree.is_enabled(add));
+    window.click(add);
+    assert_eq!(window.screen.notes.len(), 1);
+    assert_eq!(window.screen.notes[0].comment, "青くして");
+    assert_eq!(window.screen.comment(), "");
+
+    window.drag((20.0, 600.0), (120.0, 700.0));
+    window.send(Event::Text("余白".into()));
+    window.click(add);
+    let Place::Region(rect) = window.screen.notes[1].place else {
+        panic!("a drag marks a region");
+    };
+    assert!((rect.width - 100.0).abs() < 1.0 && (rect.height - 100.0).abs() < 1.0);
+    window.was_given(&[]);
+
+    window.click(window.screen.deletes[0]);
+    assert_eq!(window.screen.notes[0].comment, "余白");
+}
+
+#[test]
+fn notes_outlast_a_look_at_the_live_screen_and_go_with_their_device() {
+    let mut window = Window::open();
+    window.annotate();
+    window.drag((200.0, 490.0), (200.0, 490.0));
+    window.send(Event::Text("青くして".into()));
+    window.click(window.screen.ids.add);
+    window.click(window.screen.ids.annotate);
+    assert_eq!(window.screen.mode, Mode::Use);
+    window.click(window.screen.ids.annotate);
+    assert_eq!(window.screen.mode, Mode::Annotate);
+    assert_eq!(window.screen.notes.len(), 1);
+
+    let mut found = canned::found();
+    found.devices[0].power = Power::Off;
+    window.screen.listed(found, &mut window.text);
+    assert!(window.screen.shown.is_none());
+    assert!(window.screen.notes.is_empty());
+    assert_eq!(window.screen.mode, Mode::Use);
+    assert!(window.screen.picture().is_none());
+}
+
+#[test]
+fn a_device_that_runs_is_offered_first_and_the_choice_is_kept() {
+    let mut window = Window::open();
+    let device = |id: &str, os: &str, power| Device {
+        id: id.into(),
+        os: os.into(),
+        power,
+        ..canned::found().devices.remove(0)
+    };
+    let found = || Found {
+        devices: vec![
+            device("old", "iOS 18.3", Power::Off),
+            device("new", "iOS 26.5", Power::Off),
+            device("on", "iOS 18.6", Power::On),
+        ],
+        missing: Vec::new(),
+    };
+    window.screen.listed(found(), &mut window.text);
+    let ids = |screen: &MobilePreview| {
+        let devices = &screen.found.as_ref().unwrap().devices;
+        devices.iter().map(|d| d.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&window.screen), ["on", "new", "old"]);
+    assert_eq!(window.screen.chosen.as_deref(), Some("on"));
+    window.screen.chosen = Some("old".into());
+    window.screen.listed(found(), &mut window.text);
+    assert_eq!(window.screen.chosen.as_deref(), Some("old"));
+    assert!(window.screen.hint().contains("起動していません"));
+}
+
+#[test]
+fn a_device_that_is_lost_says_why_and_takes_no_input() {
+    let mut window = Window::open();
+    let refuse = || {
+        Err(Error::new(
+            ErrorCode::Conflict,
+            "シミュレーターが終了しました",
+        ))
+    };
+    let shown = window.screen.shown.as_mut().unwrap();
+    shown.viewer = Viewer::over(refuse, Arc::new(|| {}));
+    window.until(|screen| !screen.is_connected());
+    assert_eq!(window.screen.hint(), "シミュレーターが終了しました");
+    window.press(WindowKey::Enter);
+    window.was_given(&[]);
+}
+
+#[test]
+fn nothing_leaves_the_window_at_its_smallest_size() {
+    let mut text = TextStore::new(Default::default());
+    let mut screen = MobilePreview::demo(true, &mut text);
+    let (width, height) = crate::ui::MIN_WINDOW;
+    let size = Size::new(width as f32, height as f32);
+    screen.prepare(size, &mut text);
+    let ids = &screen.ids;
+    for id in [
+        ids.devices,
+        ids.power,
+        ids.annotate,
+        ids.reload,
+        ids.area,
+        ids.comment,
+        ids.add,
+    ] {
+        let rect = screen.tree.window_rect(id).unwrap();
+        assert!(
+            rect.x >= 0.0 && rect.right() <= size.width + 0.5,
+            "{rect:?}"
+        );
+    }
+}
+
+#[test]
+fn the_log_shows_its_newest_lines_and_why_there_are_none() {
+    let mut window = Window::open();
+    window.screen.show_page(LOG_PAGE);
+    window.screen.sync();
+    window.screen.prepare(VIEWPORT, &mut window.text);
+    let ids = &window.screen.ids;
+    let (logs, state) = (ids.logs, ids.logs_state);
+    assert!(window.screen.tree.is_hidden(ids.notes_page));
+    assert!(window.screen.tree.window_rect(logs).unwrap().height > 300.0);
+
+    let entry = |number: usize| LogEntry {
+        at: "13:00:00".into(),
+        level: Level::Error,
+        process: "Shop".into(),
+        text: format!("line {number}\nmore"),
+    };
+    let entries = (0..MOST_LINES + 5).map(entry).collect();
+    window.screen.show_logs(Ok(entries));
+    let view = window.screen.tree.get::<LogView>(logs).unwrap();
+    assert_eq!(view.line_count(), MOST_LINES);
+    assert_eq!(view.line(0).unwrap().text(), "13:00:00 Shop: line 5 ⏎ more");
+    assert!(window.label(state).starts_with("2005 件"));
+
+    let error = Error::new(ErrorCode::NotFound, "アプリがデバイスにありません");
+    window.screen.show_logs(Err(error));
+    assert_eq!(window.label(state), "アプリがデバイスにありません");
+    let view = window.screen.tree.get::<LogView>(logs).unwrap();
+    assert_eq!(view.line_count(), 0);
+}
+
+const CART: (f64, f64) = (200.0, 490.0);
+const LATER: (f64, f64) = (200.0, 560.0);
+
+#[test]
+fn a_note_made_while_others_are_sent_is_kept() {
+    let mut window = Window::open();
+    window.annotate();
+    window.note(CART, "青くして");
+    window.screen.sent_off();
+    window.note(LATER, "消して");
+    window.sent();
+    assert_eq!(window.comments(), ["消して"]);
+    assert_eq!(window.screen.mode, Mode::Annotate);
+
+    window.screen.sent_off();
+    window.sent();
+    assert!(window.screen.notes.is_empty());
+    assert_eq!(window.screen.mode, Mode::Use);
+}
+
+#[test]
+fn a_comment_being_written_outlasts_the_end_of_a_sending() {
+    let mut window = Window::open();
+    window.annotate();
+    window.note(CART, "青くして");
+    window.screen.sent_off();
+    window.drag(LATER, LATER);
+    window.send(Event::Text("途中".into()));
+    window.sent();
+    assert_eq!(window.screen.comment(), "途中");
+    assert!(window.screen.can_add());
+}
+
+fn entry(text: &str) -> LogEntry {
+    LogEntry {
+        at: "13:00:00".into(),
+        level: Level::Info,
+        process: "Shop".into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn a_late_answer_does_not_replace_the_log_asked_for_last() {
+    let mut window = Window::open();
+    let everything = window.screen.expect_logs();
+    let errors = window.screen.expect_logs();
+    window.screen.logs_came(errors, Ok(vec![entry("new")]));
+    window.screen.logs_came(everything, Ok(vec![entry("old")]));
+    assert_eq!(window.logged(), ["13:00:00 Shop: new"]);
+}
+
+#[test]
+fn the_log_goes_with_the_device_it_is_of() {
+    let mut window = Window::open();
+    let mut found = canned::found();
+    let mut other = found.devices[0].clone();
+    other.id = "other".into();
+    found.devices.push(other);
+    window.screen.listed(found, &mut window.text);
+    let first = window.screen.expect_logs();
+    window.screen.logs_came(first, Ok(vec![entry("first")]));
+    let late = window.screen.expect_logs();
+    window
+        .screen
+        .on_choice(window.screen.ids.devices, 1, &mut window.text);
+    assert_eq!(window.screen.chosen.as_deref(), Some("other"));
+    assert!(window.logged().is_empty());
+    window.screen.logs_came(late, Ok(vec![entry("late")]));
+    assert!(window.logged().is_empty());
+}
+
+#[test]
+fn a_press_while_the_screen_is_being_stopped_reaches_no_app() {
+    let mut window = Window::open();
+    window.click(window.screen.ids.annotate);
+    assert_eq!(window.screen.mode, Mode::Freezing);
+    window.drag(CART, LATER);
+    window.until(|screen| screen.mode == Mode::Annotate);
+    window.click(window.screen.ids.annotate);
+    window.click(window.screen.ids.home);
+    window.was_given(&["Home"]);
+}
+
+#[test]
+fn a_finger_put_down_before_the_screen_stops_is_lifted() {
+    let mut window = Window::open();
+    let pos = window.on_the_screen((200.0, 600.0));
+    let lower = window.on_the_screen((200.0, 700.0));
+    window.screen.tree.set_now(1.0);
+    window.send(Event::Wheel {
+        pos,
+        delta: Point::new(0.0, pos.y - lower.y),
+        glide: false,
+    });
+    window.annotate();
+    window.screen.animate(2.0, &mut window.text);
+    window.was_given(&["Down 200,600", "Move 200,500", "Up 200,500"]);
+}
+
+#[test]
+fn the_window_follows_a_screen_that_changes_its_size() {
+    let mut window = Window::open();
+    *window.size.lock().unwrap() = (874.0, 402.0);
+    window.screen.tree.set_focus(Some(window.screen.ids.area));
+    window.press(WindowKey::Enter);
+    window.until(|screen| screen.size == (874.0, 402.0));
+    window.drag((800.0, 100.0), (800.0, 100.0));
+    window.was_given(&["Enter", "Down 800,100", "Move 800,100", "Up 800,100"]);
+}
+
+#[test]
+fn a_device_lost_while_the_screen_is_being_stopped_says_why() {
+    let mut window = Window::open();
+    window.screen.mode = Mode::Freezing;
+    let refuse = || Err(Error::new(ErrorCode::Unavailable, "adb が失敗しました"));
+    window.screen.shown.as_mut().unwrap().viewer = Viewer::over(refuse, Arc::new(|| {}));
+    window.until(|screen| !screen.is_connected());
+    assert_eq!(window.screen.hint(), "adb が失敗しました");
+}
+
+#[test]
+fn a_place_picked_on_one_still_is_not_noted_on_the_next() {
+    let mut window = Window::open();
+    window.annotate();
+    window.drag(CART, CART);
+    window.send(Event::Text("青くして".into()));
+    window.click(window.screen.ids.annotate);
+    window.annotate();
+    assert_eq!(window.screen.picked, None);
+    assert!(!window.screen.can_add());
+}
+
+#[test]
+fn notes_outlast_an_end_of_the_device_that_fails() {
+    let mut window = Window::open();
+    window.annotate();
+    window.note(CART, "青くして");
+    let id = window.screen.chosen.clone().unwrap();
+    window.screen.tasks.push((id.clone(), Task::ShutDown));
+    window.screen.follow_the_choice(&mut window.text);
+    let failed = Err(Error::new(ErrorCode::Unavailable, "simctl が失敗しました"));
+    window.screen.finished(&id, Task::ShutDown, failed);
+    window.screen.listed(canned::found(), &mut window.text);
+    assert_eq!(window.comments(), ["青くして"]);
+    assert!(window.screen.still.is_some());
+}
+
+#[test]
+fn notes_outlast_a_new_connection_to_the_same_device() {
+    let mut window = Window::open();
+    window.annotate();
+    window.note(CART, "青くして");
+    window.screen.shown.as_mut().unwrap().trouble = Some("切れました".into());
+    window.click(window.screen.ids.reload);
+    window.screen.listed(canned::found(), &mut window.text);
+    assert_eq!(window.comments(), ["青くして"]);
+    assert!(window.screen.still.is_some());
+}

@@ -87,6 +87,7 @@ DASHBOARD_BIN="$TARGET_DIR/agent-dashboard"
 BROWSER_BIN="$TARGET_DIR/repo-browser"
 WEB_PREVIEW_BIN="$TARGET_DIR/web-preview"
 WEB_PREVIEW_CONTROL_BIN="$TARGET_DIR/web-preview-control"
+MOBILE_PREVIEW_CONTROL_BIN="$TARGET_DIR/mobile-preview-control"
 DISCUSSION_BIN="$TARGET_DIR/discussion"
 COMPETITION_BIN="$TARGET_DIR/competition"
 REVIEW_BIN="$TARGET_DIR/review"
@@ -104,6 +105,7 @@ WIDGET_HOST_BIN="$TARGET_DIR/widget-host"
 [ -x "$BROWSER_BIN" ] || { echo "error: binary not found at $BROWSER_BIN" >&2; exit 1; }
 [ -x "$WEB_PREVIEW_BIN" ] || { echo "error: binary not found at $WEB_PREVIEW_BIN" >&2; exit 1; }
 [ -x "$WEB_PREVIEW_CONTROL_BIN" ] || { echo "error: binary not found at $WEB_PREVIEW_CONTROL_BIN" >&2; exit 1; }
+[ -x "$MOBILE_PREVIEW_CONTROL_BIN" ] || { echo "error: binary not found at $MOBILE_PREVIEW_CONTROL_BIN" >&2; exit 1; }
 [ -x "$DISCUSSION_BIN" ] || { echo "error: binary not found at $DISCUSSION_BIN" >&2; exit 1; }
 [ -x "$COMPETITION_BIN" ] || { echo "error: binary not found at $COMPETITION_BIN" >&2; exit 1; }
 [ -x "$REVIEW_BIN" ] || { echo "error: binary not found at $REVIEW_BIN" >&2; exit 1; }
@@ -132,6 +134,8 @@ cp "$DASHBOARD_BIN" "$CONTENTS/Helpers/Noa Agent Dashboard"
 cp "$BROWSER_BIN" "$CONTENTS/Helpers/Noa Repo Browser"
 cp "$WEB_PREVIEW_BIN" "$CONTENTS/Helpers/Noa Web Preview"
 cp "$WEB_PREVIEW_CONTROL_BIN" "$CONTENTS/Helpers/web-preview-control"
+cp "$WEB_PREVIEW_BIN" "$CONTENTS/Helpers/Noa Mobile Preview"
+cp "$MOBILE_PREVIEW_CONTROL_BIN" "$CONTENTS/Helpers/mobile-preview-control"
 cp "$DISCUSSION_BIN" "$CONTENTS/Helpers/Noa Discussion"
 cp "$COMPETITION_BIN" "$CONTENTS/Helpers/Noa Competition"
 cp "$REVIEW_BIN" "$CONTENTS/Helpers/Noa Review"
@@ -216,6 +220,12 @@ if [ -n "${NOA_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/web-preview-control"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/assets/macos.entitlements.plist" \
+    --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Mobile Preview"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ROOT/assets/macos.entitlements.plist" \
+    --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/mobile-preview-control"
   codesign --force --options runtime --timestamp \
     --entitlements "$ROOT/assets/macos.entitlements.plist" \
     --sign "$NOA_SIGN_IDENTITY" "$CONTENTS/Helpers/Noa Discussion"

@@ -418,6 +418,12 @@ impl MacosMenu {
                     None,
                 ),
                 &MenuItem::with_id(
+                    AppCommand::OpenMobilePreview.menu_id(),
+                    "Mobile Preview",
+                    true,
+                    None,
+                ),
+                &MenuItem::with_id(
                     AppCommand::OpenDiscussion.menu_id(),
                     "Discussion",
                     true,

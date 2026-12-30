@@ -19,21 +19,24 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use noa_gpui_platform::{App, AppOptions, Headless};
-use noa_gpui_scene::Size;
+use noa_gpui_platform::{App, AppOptions, Headless, Screen};
+use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::client::Link;
+use web_preview::frame::Rgba;
 use web_preview::paths;
 
+use ui::mobile::MobilePreview;
 use ui::{CAN_SHOW_PAGES, Demo, MIN_WINDOW, WebPreview};
 
-const USAGE: &str = "Usage: web-preview [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
+const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const LARGEST_SIZE: (u32, u32) = (3840, 2160);
 const SNAPSHOT_SCALE: f32 = 2.0;
 
 #[derive(Debug, PartialEq)]
 struct Args {
+    mobile: bool,
     repo: Option<PathBuf>,
     demo: Option<Demo>,
     snapshot: Option<PathBuf>,
@@ -60,6 +63,7 @@ fn parse_size(size: &str) -> Result<(u32, u32), String> {
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
+        mobile: false,
         repo: None,
         demo: None,
         snapshot: None,
@@ -70,6 +74,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     for arg in args {
         if matches!(arg.as_str(), "--help" | "-h") {
             parsed.help = true;
+        } else if arg == "--mobile" {
+            parsed.mobile = true;
         } else if let Some(repo) = arg.strip_prefix("--repo=") {
             parsed.repo = Some(PathBuf::from(repo));
         } else if arg == "--demo" {
@@ -95,6 +101,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     }
     if parsed.help {
         return Ok(parsed);
+    }
+    if parsed.mobile && !matches!(parsed.demo, None | Some(Demo::Preview | Demo::Feedback)) {
+        return Err("--mobile has the demos preview and feedback only".into());
     }
     if parsed.repo.is_some() && parsed.demo.is_some() {
         return Err("--repo and --demo cannot be combined".into());
@@ -125,12 +134,26 @@ fn main() -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
+    let name = match args.mobile {
+        true => ui::mobile::TITLE,
+        false => ui::SCREEN_NAME,
+    };
     let options = AppOptions {
-        title: "Noa · Web Preview".into(),
+        title: format!("Noa · {name}"),
         size: (f64::from(args.size.0), f64::from(args.size.1)),
         min_size: Some(MIN_WINDOW),
-        ..AppOptions::new("Noa Web Preview")
+        ..AppOptions::new(format!("Noa {name}"))
     };
+    if let (true, Some(demo)) = (args.mobile, args.demo) {
+        let mut text = TextStore::new(Default::default());
+        let screen = MobilePreview::demo(demo == Demo::Feedback, &mut text);
+        return match args.snapshot {
+            Some(path) => snapshot(screen, &args.script, args.size, &path),
+            None => App::new(options, move |_| Box::new(screen.in_a_window()))
+                .run()
+                .map_err(|e| e.to_string()),
+        };
+    }
     if let Some(demo) = args.demo {
         let screen = WebPreview::demo(demo);
         return match args.snapshot {
@@ -148,6 +171,9 @@ fn main() -> Result<(), String> {
     App::new(options, move |setup| {
         let waker = setup.waker.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
+        if args.mobile {
+            return Box::new(MobilePreview::live(identity, wake));
+        }
         let link = Link::open(identity.clone(), wake.clone());
         let link = Box::new(link);
         Box::new(WebPreview::live(&identity, link, CAN_SHOW_PAGES, wake))
@@ -156,8 +182,33 @@ fn main() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+trait Pictured: Screen {
+    fn picture(&self) -> Option<Rgba>;
+    fn show_uploaded(&mut self, picture: ImageId);
+}
+
+impl Pictured for WebPreview {
+    fn picture(&self) -> Option<Rgba> {
+        self.picture()
+    }
+
+    fn show_uploaded(&mut self, picture: ImageId) {
+        self.show_uploaded(picture);
+    }
+}
+
+impl Pictured for MobilePreview {
+    fn picture(&self) -> Option<Rgba> {
+        self.picture()
+    }
+
+    fn show_uploaded(&mut self, picture: ImageId) {
+        self.show_uploaded(picture);
+    }
+}
+
 fn snapshot(
-    mut screen: WebPreview,
+    mut screen: impl Pictured,
     script: &keys::Script,
     size: (u32, u32),
     path: &std::path::Path,
@@ -221,6 +272,14 @@ mod tests {
             assert_eq!(args(&[&format!("--demo={name}")]).unwrap().demo, Some(demo));
         }
         assert!(args(&["--demo=other"]).unwrap_err().contains("feedback"));
+    }
+
+    #[test]
+    fn the_mobile_window_has_demos_of_its_own() {
+        assert!(args(&["--mobile", "--repo=."]).unwrap().mobile);
+        assert!(!args(&["--repo=."]).unwrap().mobile);
+        assert!(args(&["--mobile", "--demo=feedback"]).is_ok());
+        assert!(args(&["--mobile", "--demo=debug"]).is_err());
     }
 
     #[test]

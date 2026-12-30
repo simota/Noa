@@ -2327,3 +2327,15 @@ fn a_replay_that_takes_too_long_is_stopped_and_exits_with_six() {
     assert_eq!(printed["result"]["go_on_from"], 1);
     assert_eq!(preview.last_request(), Request::StepsStop);
 }
+
+#[test]
+fn the_mobile_preview_answers_in_json_to_words_that_are_no_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let word = std::ffi::OsStr::from_bytes(b"\xff");
+    let mut control = std::process::Command::new(env!("CARGO_BIN_EXE_mobile-preview-control"));
+    let answered = control.arg("type").arg(word).output().unwrap();
+    assert_eq!(answered.status.code(), Some(2));
+    let answer: serde_json::Value = serde_json::from_slice(&answered.stdout).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["error"]["code"], "invalid_request");
+}

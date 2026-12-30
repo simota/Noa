@@ -36,6 +36,10 @@ required-features = ["native"]
 name = "web-preview-control"
 path = "src/bin/web-preview-control.rs"
 
+[[bin]]
+name = "mobile-preview-control"
+path = "src/bin/mobile-preview-control.rs"
+
 [[test]]
 name = "e2e"
 path = "tests/e2e.rs"

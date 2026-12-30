@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Mobile Preview (View → Mobile Preview): shows and operates an iOS simulator or an
+  Android emulator in a window, reads its log, and hands annotated screens to an agent.
+  `mobile-preview-control` and the `noa-mobile-preview` skill do the same from the shell.
+
 ## [0.9.55] - 2026-12-30
 
 Web Preview shows why a request failed, and lets a page be tried over a slow or

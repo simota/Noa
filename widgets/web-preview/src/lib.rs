@@ -9,6 +9,7 @@ pub mod jpeg;
 pub mod keys;
 pub mod limits;
 pub mod link;
+pub mod mobile;
 pub mod model;
 pub mod movie;
 pub mod narration;

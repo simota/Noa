@@ -1011,6 +1011,34 @@ fn a_note_is_edited_where_it_is_and_what_was_removed_comes_back() {
 }
 
 #[test]
+fn removed_notes_wait_until_there_is_room_for_them() {
+    let mut window = Window::open();
+    window.annotate();
+    for number in 1..=MAX_ANNOTATIONS {
+        window.note(CART, &format!("消す {number}"));
+    }
+    window.click(window.screen.ids.clear);
+    window.note(LATER, "新しい");
+    window.click(window.screen.ids.undo);
+    assert_eq!(window.comments().len(), MAX_ANNOTATIONS);
+    let undo = window.screen.ids.undo;
+    assert!(!window.screen.tree.is_hidden(window.screen.ids.undo_row));
+    assert!(!window.screen.tree.is_enabled(undo));
+    let last = format!("消す {MAX_ANNOTATIONS}");
+    assert!(!window.comments().contains(&last.as_str()));
+
+    let new = window.comments().iter().position(|c| *c == "新しい");
+    let new = new.unwrap();
+    window.screen.remove_notes(new..new + 1, &mut window.text);
+    window.screen.sync();
+    window.screen.prepare(VIEWPORT, &mut window.text);
+    assert!(window.screen.tree.is_enabled(undo));
+    window.click(undo);
+    assert!(window.comments().contains(&last.as_str()));
+    assert_eq!(window.screen.removed.len(), 1);
+}
+
+#[test]
 fn an_element_is_picked_and_noted_without_a_pointer() {
     let mut window = Window::open();
     window.annotate();

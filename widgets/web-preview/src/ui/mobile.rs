@@ -458,7 +458,7 @@ impl Widgets {
         let clear = tree.insert(Some(row), small("すべて消す", Emphasis::Quiet));
         let kept = tree.insert(Some(noted), Text::Note.label(KEEPS_ITS_STILL).wrap(true));
         let list = tree.insert(Some(noted), Container::column().gap(space(12.0)));
-        let undo_row = tree.insert(Some(scrolled), spread_row());
+        let undo_row = tree.insert(Some(notes_page), spread_row());
         let slot = tree.insert(Some(undo_row), growing());
         let removed = tree.insert(Some(slot), Text::Note.label("").wrap(true));
         let undo = tree.insert(Some(undo_row), small("元に戻す", Emphasis::Normal));
@@ -1106,7 +1106,11 @@ impl MobilePreview {
 
     fn remove_notes(&mut self, which: std::ops::Range<usize>, text: &mut TextStore) {
         let from = which.start;
-        self.removed = (from..).zip(self.notes.drain(which)).collect();
+        // What had no room to come back waits on: this removal makes the room.
+        if self.notes.len() + self.removed.len() <= MAX_ANNOTATIONS {
+            self.removed.clear();
+        }
+        self.removed.extend((from..).zip(self.notes.drain(which)));
         let is_gone = |id| self.removed.iter().any(|(_, note)| note.id == id);
         if self.editing.is_some_and(is_gone) {
             self.unpick();
@@ -1122,10 +1126,10 @@ impl MobilePreview {
     }
 
     fn put_back(&mut self, text: &mut TextStore) {
-        for (at, note) in std::mem::take(&mut self.removed) {
-            if self.notes.len() < MAX_ANNOTATIONS {
-                self.notes.insert(at.min(self.notes.len()), note);
-            }
+        let room = MAX_ANNOTATIONS.saturating_sub(self.notes.len());
+        let fits = room.min(self.removed.len());
+        for (at, note) in self.removed.drain(..fits) {
+            self.notes.insert(at.min(self.notes.len()), note);
         }
         self.list_the_notes(text);
         self.draw();
@@ -1700,7 +1704,12 @@ impl MobilePreview {
         } else {
             String::new()
         };
+        let is_full = self.notes.len() >= MAX_ANNOTATIONS;
         let removed = match &self.removed[..] {
+            left if is_full => format!(
+                "消した注釈が {} 件残っています。上限の {MAX_ANNOTATIONS} 件より減らすと戻せます",
+                left.len()
+            ),
             [(at, _)] => format!("注釈 {} を削除しました", at + 1),
             several => format!("注釈 {} 件を消しました", several.len()),
         };
@@ -1728,6 +1737,7 @@ impl MobilePreview {
             tree.set_enabled(*edit, !is_writing && self.mode != Mode::Freezing);
         }
         tree.set_hidden(ids.undo_row, self.removed.is_empty());
+        tree.set_enabled(ids.undo, !is_full);
         set_label(tree, ids.removed, removed);
     }
 

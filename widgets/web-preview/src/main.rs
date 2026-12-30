@@ -204,7 +204,7 @@ impl Pictured for WebPreview {
 
 impl Pictured for MobilePreview {
     fn picture(&self) -> Option<Rgba> {
-        self.picture()
+        self.picture().map(Arc::unwrap_or_clone)
     }
 
     fn show_uploaded(&mut self, picture: ImageId) {

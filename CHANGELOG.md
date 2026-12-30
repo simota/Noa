@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mobile-preview-control` and the `noa-mobile-preview` skill do the same from the shell.
   Where there is no screen to show, the window says why and offers the next step. Annotations
   can be edited, put back after a removal and made with the keyboard alone, and ending a
-  device asks first.
+  device asks first. The screen of an Android emulator is read beside the input, so that it
+  follows a drag while the finger is still down.
 
 ## [0.9.55] - 2026-12-30
 

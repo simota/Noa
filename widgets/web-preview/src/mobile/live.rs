@@ -3,11 +3,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use super::camera::Studio;
 use super::{Button, Device, Element, Found, Key, LogEntry, LogQuery, Phone, Touch};
 use crate::error::Result;
 use crate::frame::Rgba;
 
 const MOST_FREEZES: usize = 3;
+const LOOK_AT_THE_STUDIO: Duration = Duration::from_millis(100);
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -26,9 +28,18 @@ enum Order {
 
 #[derive(Debug)]
 pub struct Frozen {
-    pub image: Rgba,
+    pub image: Arc<Rgba>,
     pub size: (f64, f64),
     pub elements: Result<Vec<Element>>,
+}
+
+impl Frozen {
+    fn shot(&self) -> Shot {
+        Shot {
+            image: self.image.clone(),
+            size: self.size,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -39,9 +50,9 @@ pub enum ViewerNews {
     Lost(crate::error::Error),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Shot {
-    pub image: Rgba,
+    pub image: Arc<Rgba>,
     pub size: (f64, f64),
 }
 
@@ -70,8 +81,8 @@ impl Viewer {
                     wake();
                 }
             };
-            let show = |image, size| {
-                *shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shot { image, size });
+            let show = |shot| {
+                *shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(shot);
                 wake();
             };
             let ended = connect().and_then(|mut phone| {
@@ -115,10 +126,21 @@ fn watch(
     phone: &mut dyn Phone,
     ordered: &mpsc::Receiver<Order>,
     tell: &impl Fn(ViewerNews),
-    show: &impl Fn(Rgba, (f64, f64)),
+    show: &(impl Fn(Shot) + Sync),
 ) -> Result<()> {
     let mut finger = None;
-    let ended = follow(phone, ordered, tell, show, &mut finger);
+    let ended = match phone.camera() {
+        Some(camera) => {
+            let studio = Studio::new(camera, show);
+            thread::scope(|scope| {
+                studio.open(scope);
+                let ended = operate(phone, ordered, tell, &studio, &mut finger);
+                studio.close();
+                ended
+            })
+        }
+        None => follow(phone, ordered, tell, show, &mut finger),
+    };
     let lifted = finger.map_or(Ok(()), |at| phone.touch(Touch::Up, at));
     ended.and(lifted)
 }
@@ -127,12 +149,15 @@ fn follow(
     phone: &mut dyn Phone,
     ordered: &mpsc::Receiver<Order>,
     tell: &impl Fn(ViewerNews),
-    show: &impl Fn(Rgba, (f64, f64)),
+    show: &impl Fn(Shot),
     finger: &mut Option<(f64, f64)>,
 ) -> Result<()> {
     loop {
         if let Some(image) = phone.new_picture()? {
-            show(image, phone.size());
+            show(Shot {
+                image: Arc::new(image),
+                size: phone.size(),
+            });
         }
         let first = match ordered.recv_timeout(phone.pause()) {
             Ok(order) => order,
@@ -141,26 +166,70 @@ fn follow(
         };
         for order in joined([first].into_iter().chain(ordered.try_iter())) {
             match order {
-                Order::Input(input) => {
-                    match input {
-                        Input::Touch(Touch::Down, at) => *finger = Some(at),
-                        Input::Touch(Touch::Move, at) if finger.is_some() => *finger = Some(at),
-                        Input::Touch(Touch::Up, _) => *finger = None,
-                        _ => {}
-                    }
-                    if let Err(error) = give(phone, input) {
-                        tell(ViewerNews::Refused(error));
-                    }
-                }
+                Order::Input(input) => hand_in(phone, input, tell, finger),
                 Order::Freeze => {
                     let frozen = freeze(phone);
                     if let Ok(frozen) = &frozen {
-                        show(frozen.image.clone(), frozen.size);
+                        show(frozen.shot());
                     }
                     tell(ViewerNews::Frozen(frozen));
                 }
             }
         }
+    }
+}
+
+/// Follows the orders while the studio takes the pictures.
+fn operate(
+    phone: &mut dyn Phone,
+    ordered: &mpsc::Receiver<Order>,
+    tell: &impl Fn(ViewerNews),
+    studio: &Studio<impl Fn(Shot) + Sync>,
+    finger: &mut Option<(f64, f64)>,
+) -> Result<()> {
+    loop {
+        let first = ordered.recv_timeout(LOOK_AT_THE_STUDIO);
+        if let Some(failure) = studio.failure() {
+            return Err(failure);
+        }
+        let first = match first {
+            Ok(order) => order,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        for order in joined([first].into_iter().chain(ordered.try_iter())) {
+            match order {
+                Order::Input(input @ Input::Touch(Touch::Down, _)) => {
+                    studio.hold();
+                    hand_in(phone, input, tell, finger);
+                }
+                Order::Input(input) => {
+                    hand_in(phone, input, tell, finger);
+                    studio.stir();
+                }
+                Order::Freeze => {
+                    let frozen = studio.still(|| freeze(phone), Frozen::shot);
+                    tell(ViewerNews::Frozen(frozen));
+                }
+            }
+        }
+    }
+}
+
+fn hand_in(
+    phone: &mut dyn Phone,
+    input: Input,
+    tell: &impl Fn(ViewerNews),
+    finger: &mut Option<(f64, f64)>,
+) {
+    match input {
+        Input::Touch(Touch::Down, at) => *finger = Some(at),
+        Input::Touch(Touch::Move, at) if finger.is_some() => *finger = Some(at),
+        Input::Touch(Touch::Up, _) => *finger = None,
+        _ => {}
+    }
+    if let Err(error) = give(phone, input) {
+        tell(ViewerNews::Refused(error));
     }
 }
 
@@ -183,7 +252,7 @@ fn freeze(phone: &mut dyn Phone) -> Result<Frozen> {
             false => elements,
         };
         return Ok(Frozen {
-            image,
+            image: Arc::new(image),
             size,
             elements,
         });
@@ -282,6 +351,7 @@ impl Desk {
 mod tests {
     use std::time::Instant;
 
+    use super::super::camera::Camera;
     use super::super::testkit::FakePhone;
     use super::*;
     use crate::error::{Error, ErrorCode};
@@ -493,7 +563,7 @@ mod tests {
         order.send(Order::Freeze).unwrap();
         drop(order);
         let shown = Mutex::new(Vec::new());
-        let show = |image: Rgba, _| shown.lock().unwrap().push(image.pixels[0]);
+        let show = |shot: Shot| shown.lock().unwrap().push(shot.image.pixels[0]);
         watch(&mut { phone }, &orders, &|_| {}, &show).unwrap();
         assert_eq!(shown.lock().unwrap().last(), Some(&2));
     }
@@ -535,9 +605,50 @@ mod tests {
         order
             .send(Order::Input(Input::Touch(Touch::Down, (1.0, 2.0))))
             .unwrap();
-        let ended = watch(&mut phone, &orders, &|_| {}, &|_, _| {});
+        let ended = watch(&mut phone, &orders, &|_| {}, &|_| {});
         assert_eq!(ended.unwrap_err().message, "no picture");
         assert_eq!(*phone.given.lock().unwrap(), ["Down 1,2", "Up 1,2"]);
+    }
+
+    struct Slow {
+        waited_for: Mutex<mpsc::Receiver<Result<Shot>>>,
+    }
+
+    impl Camera for Slow {
+        fn take(&self) -> Result<Shot> {
+            let gone = |_| Error::new(ErrorCode::Unavailable, "gone");
+            self.waited_for.lock().unwrap().recv().map_err(gone)?
+        }
+        fn is_newest(&self, _: &Shot) {}
+    }
+
+    #[test]
+    fn an_input_waits_for_no_picture_and_the_finger_is_lifted_when_they_end() {
+        let (end, waited_for) = mpsc::channel();
+        let waited_for = Mutex::new(waited_for);
+        let mut phone = FakePhone {
+            camera: Some(Arc::new(Slow { waited_for })),
+            ..FakePhone::default()
+        };
+        let given = phone.given.clone();
+        let (order, orders) = mpsc::channel();
+        let watching = thread::spawn(move || watch(&mut phone, &orders, &|_| {}, &|_| {}));
+        for touch in [Touch::Down, Touch::Move] {
+            order
+                .send(Order::Input(Input::Touch(touch, (1.0, 2.0))))
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while given.lock().unwrap().len() < 2 {
+            assert!(Instant::now() < deadline, "the input waits for the picture");
+            thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..2 {
+            let _ = end.send(Err(Error::new(ErrorCode::Unavailable, "no picture")));
+        }
+        let ended = watching.join().unwrap();
+        assert_eq!(ended.unwrap_err().message, "no picture");
+        assert_eq!(*given.lock().unwrap(), ["Down 1,2", "Move 1,2", "Up 1,2"]);
     }
 
     struct Turning {

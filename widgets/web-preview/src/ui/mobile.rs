@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use noa_gpui_core::style::{
@@ -103,7 +104,7 @@ struct Shown {
 }
 
 struct Still {
-    image: Rgba,
+    image: Arc<Rgba>,
     size: (f64, f64),
     elements: Vec<Element>,
     trouble: Option<String>,
@@ -186,7 +187,7 @@ pub(crate) struct MobilePreview {
     tasks: Vec<(String, Task)>,
     shown: Option<Shown>,
     size: (f64, f64),
-    picture: Option<Rgba>,
+    picture: Option<Arc<Rgba>>,
     surface: Surface,
     mode: Mode,
     still: Option<Still>,
@@ -602,7 +603,7 @@ impl MobilePreview {
             }
             _ => {
                 screen.size = canned::SIZE;
-                screen.picture = Some(canned::picture());
+                screen.picture = Some(Arc::new(canned::picture()));
             }
         }
         if demo == Demo::Feedback {
@@ -1268,7 +1269,7 @@ impl MobilePreview {
                 super::SENT_NOTHING_IN_A_DEMO,
             ));
         };
-        let marked = shots::annotated(still.image.clone(), still.size.0, &self.notes);
+        let marked = shots::annotated((*still.image).clone(), still.size.0, &self.notes);
         let picture = shots::keep(&live.identity, &marked)?;
         let control = std::env::current_exe()
             .map(|program| program.with_file_name(CONTROL))
@@ -1394,12 +1395,12 @@ impl MobilePreview {
             });
     }
 
-    pub(crate) fn picture(&self) -> Option<Rgba> {
+    pub(crate) fn picture(&self) -> Option<Arc<Rgba>> {
         let still = self.still.as_ref().filter(|_| self.mode == Mode::Annotate);
         let Some(still) = still else {
             return self.picture.clone();
         };
-        let mut marked = shots::annotated(still.image.clone(), still.size.0, &self.notes);
+        let mut marked = shots::annotated((*still.image).clone(), still.size.0, &self.notes);
         let picked = self.picked.as_ref().map(Place::rect);
         let drag = self.drag.as_ref().map(|(_, rect)| *rect);
         let pointed = self.hover.and_then(|at| still.elements.get(at));
@@ -1409,7 +1410,7 @@ impl MobilePreview {
             drag: drag.or(picked),
         };
         web_preview::feedback::annotate::draw(&mut marked, still.size.0, &overlay);
-        Some(marked)
+        Some(Arc::new(marked))
     }
 
     fn draw(&mut self) {

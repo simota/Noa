@@ -1,8 +1,10 @@
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
 
+use super::camera::Camera;
 use crate::error::{Error, ErrorCode, Result};
 use crate::frame::Rgba;
 use crate::model::CssRect;
@@ -71,6 +73,11 @@ pub trait Phone {
     fn insert(&mut self, text: &str) -> Result<()>;
 
     fn elements(&mut self) -> Result<Vec<Element>>;
+
+    /// For a phone whose pictures take so long that the input must not wait for them.
+    fn camera(&self) -> Option<Arc<dyn Camera>> {
+        None
+    }
 
     fn tap(&mut self, at: (f64, f64)) -> Result<()> {
         let down = self.touch(Touch::Down, at);

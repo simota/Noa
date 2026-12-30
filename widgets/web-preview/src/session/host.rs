@@ -5368,6 +5368,14 @@ mod tests {
         stage.browser.cdp.answer("DOM.getBoxModel", answer);
     }
 
+    /// Returns once the page was asked where the box is, so that a later answer is not taken for
+    /// this picture.
+    fn picture_is_looked_at(stage: &Stage, picture: Value) {
+        let looks = stage.browser.cdp.calls_of("DOM.getBoxModel").len();
+        stage.emit(PAGE, "Page.screencastFrame", picture);
+        stage.wait_for_calls("DOM.getBoxModel", looks + 1);
+    }
+
     #[test]
     fn a_box_is_shown_only_while_its_element_is_where_it_was() {
         let stage = filmed_with_a_box();
@@ -5458,7 +5466,7 @@ mod tests {
         let picture = picture_of(320, 200);
         for y in [20.0, 90.0, 20.0] {
             answer_boxes_at(&stage, y);
-            stage.emit(PAGE, "Page.screencastFrame", picture.clone());
+            picture_is_looked_at(&stage, picture.clone());
             thread::sleep(Duration::from_millis(12));
         }
         assert!(boxed_scenes(&stage).contains(&false));
@@ -5488,7 +5496,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         for y in [20.0, 90.0] {
             answer_boxes_at(&stage, y);
-            stage.emit(PAGE, "Page.screencastFrame", picture.clone());
+            picture_is_looked_at(&stage, picture.clone());
             thread::sleep(Duration::from_millis(12));
         }
         let recording = recorded(&stage, 0);

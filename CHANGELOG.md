@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- codex and agy workers no longer ask to leave their sandbox to post to the board
+  timeline, an approval that was often never given and lost the post. The noa skills,
+  the briefs they write, `+ctl --help` and the message about a blocked connection say
+  that the post is queued inside the sandbox.
+
 ## [0.9.56] - 2026-12-30
 
 Mobile Preview shows and operates an app on an iOS simulator or an Android emulator,

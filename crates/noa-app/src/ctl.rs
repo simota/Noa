@@ -282,6 +282,8 @@ Commands:
                                 Read or write a board's timeline (default
                                 board: this pane's). One JSON document on
                                 stdout; exit 3 when Noa has no timeline.
+                                `post --run` is queued in a sandbox that
+                                blocks Noa: do not leave the sandbox for it.
 
 Use `--` before a TEXT or DETAIL that starts with `--`. A pane that exits
 and stays open ends a wait whatever --for lists, as a closed pane does; one
@@ -1677,6 +1679,9 @@ pub(crate) fn worker_env(
 const OUTSIDE_SANDBOX_HOW: &str = ", with `sandbox_permissions: \"require_escalated\"` in codex, \
      `BypassSandbox: true` in agy or `dangerouslyDisableSandbox: true` in Claude Code";
 
+const POST_INSIDE_SANDBOX: &str =
+    "; a worker's `timeline post --run` works inside it: the post is queued";
+
 /// Why connecting to `url` failed, with the likely cause when the socket
 /// error names one: a shell sandbox (Claude Code's, for one) refuses the
 /// loopback connect with `EPERM`, which looks like an unreachable Noa.
@@ -1690,7 +1695,8 @@ pub(crate) fn connect_failure_message(url: &str, error: &ClientError) -> String 
     let cause = if os_error(libc::EPERM) {
         format!(
             "; this shell's sandbox likely blocks loopback connections to {address}: run \
-             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that address)"
+             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that address)\
+             {POST_INSIDE_SANDBOX}"
         )
     } else if os_error(libc::ECONNREFUSED) {
         format!(
@@ -2024,7 +2030,8 @@ pub(crate) fn config_blocked_message(path: &Path, error: std::io::Error) -> Opti
     (error.kind() == std::io::ErrorKind::PermissionDenied).then(|| {
         format!(
             "cannot read Noa's config {}: {error}; this shell's sandbox likely blocks it: run \
-             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that path)",
+             `Noa +ctl` outside the sandbox{OUTSIDE_SANDBOX_HOW} (or allow that path)\
+             {POST_INSIDE_SANDBOX}",
             path.display()
         )
     })
@@ -9796,6 +9803,20 @@ mod tests {
             log.last().map(String::as_str),
             Some("undo wt refused=false")
         );
+    }
+
+    #[test]
+    fn a_sandboxed_worker_reads_that_its_post_needs_no_escape() {
+        let denied = std::io::Error::from_raw_os_error(libc::EPERM);
+        let config = config_blocked_message(Path::new("/c"), denied).unwrap();
+        let connect = connect_failure_message("ws://127.0.0.1:1/", &transport(libc::EPERM));
+        for message in [config, connect] {
+            assert!(
+                message.contains("`timeline post --run` works inside it"),
+                "{message}"
+            );
+        }
+        assert!(USAGE.contains("queued in a sandbox"), "{USAGE}");
     }
 
     #[test]

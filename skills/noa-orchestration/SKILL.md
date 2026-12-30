@@ -27,6 +27,9 @@ error-code edge cases (or run `"$NOA_BIN" +ctl --help` for live flags).
      | agy | `BypassSandbox: true` |
      | Claude Code | `dangerouslyDisableSandbox: true` |
 
+     Only a worker's post, the command in a `[noa-timeline …]` line, runs inside
+     the sandbox without asking: Noa queues it there. Never tell a worker to
+     skip it.
      A `sandbox likely blocks` error (exit 3) means the call ran inside it:
      rerun it with that argument. It is never a reason to do the work alone or
      with your own subagents instead. If the human declines the approval, stop

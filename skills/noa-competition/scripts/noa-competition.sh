@@ -239,7 +239,7 @@ EOF
    Write the file only after all deliverable files are saved.
    Write the report in the language of the request, and mark anything you could not verify as unverified.
 3. Then write one line to the file named by \$NOA_RESULT: "submitted $s/r$r/report-$p.md".
-4. Last, if this message starts with a [noa-timeline …] line, run the command in it with --from-result "$s/r$r/report-$p.md".
+4. Last, if this message starts with a [noa-timeline …] line, run the command in it inside your sandbox (Noa queues the post there) with --from-result "$s/r$r/report-$p.md".
 EOF
 }
 
@@ -305,7 +305,7 @@ EOF
 ## 6. Your JSON output
 Write ONLY valid JSON (no prose around it) to: $out
 Then write one line to the file named by \$NOA_RESULT: "judged $out".
-Last, if this message starts with a [noa-timeline …] line, run the command in it with --from-result "\$NOA_RESULT"; its title and summary must not name scores or feedback.
+Last, if this message starts with a [noa-timeline …] line, run the command in it inside your sandbox (Noa queues the post there) with --from-result "\$NOA_RESULT"; its title and summary must not name scores or feedback.
 
 {
   "overview": "1-3 sentence round overview",
@@ -345,7 +345,7 @@ Scorecards: $(jq -r '[.judges[].id] | map("'"$s/r$r/"'" + . + ".json") | join(",
 Write ONLY this JSON to: $s/r$r/verdict.json
 { "winner": "<contestant_id>", "final_verdict": "why it won, in the language of the request" }
 Then write one line to the file named by \$NOA_RESULT: "verdict $s/r$r/verdict.json".
-Last, if this message starts with a [noa-timeline …] line, run the command in it with --from-result "\$NOA_RESULT" and the winner in --summary.
+Last, if this message starts with a [noa-timeline …] line, run the command in it inside your sandbox (Noa queues the post there) with --from-result "\$NOA_RESULT" and the winner in --summary.
 EOF
 }
 

@@ -18,6 +18,8 @@ rests on changes that are not committed yet.
 Run `worktrees` and every `+ctl` call outside your shell tool's sandbox from
 the first one (codex `sandbox_permissions: "require_escalated"`, agy
 `BypassSandbox: true`).
+Only a worker's post, the command in a `[noa-timeline …]` line, runs inside the
+sandbox without asking: Noa queues it there.
 
 To hand lines to an agent, write one or more `quote` blocks (`--no-lead` from
 the second on), the human's instruction and "Write your final report to the

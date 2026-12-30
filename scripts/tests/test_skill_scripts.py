@@ -77,6 +77,35 @@ class FrontMatter(unittest.TestCase):
                 self.assertIn(f"\nname: {path.parent.name}\n", f"{head}\n")
 
 
+class TimelinePosts(unittest.TestCase):
+    """An escalated post waits for an approval nobody gives; a sandboxed one is queued."""
+
+    def test_a_brief_keeps_the_post_inside_the_sandbox(self):
+        posts = [
+            (f"{path.parent.parent.name}:{number}", line)
+            for path in sorted(SKILLS.glob("*/scripts/*.sh"))
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if "[noa-timeline …] line, run the command in it" in line
+        ]
+        self.assertEqual(
+            {at.split(":")[0] for at, _ in posts},
+            {"noa-competition", "noa-discussion", "noa-review", "noa-verify"},
+        )
+        self.assertEqual([at for at, line in posts if "run the command in it inside your sandbox" not in line], [])
+
+    def test_a_skill_that_sends_ctl_calls_outside_the_sandbox_exempts_a_workers_post(self):
+        checked = []
+        for path in sorted(SKILLS.glob("*/SKILL.md")):
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            if not re.search(r"every (?:shell call that uses )?`\+ctl`[^.]*? outside", text):
+                continue
+            checked.append(path.parent.name)
+            with self.subTest(skill=path.parent.name):
+                self.assertRegex(text, r"`\[noa-timeline …\]` line[^.]* inside the sandbox")
+        self.assertIn("noa-discussion", checked)
+        self.assertIn("noa-orchestration", checked)
+
+
 class LargeSessions(Case):
     """Replies within the documented limits, larger than one argument may be."""
 

@@ -629,7 +629,7 @@ fn split_panes(root: &LayoutNode) -> Vec<HostPaneId> {
     panes
 }
 
-fn tab_panes(tab: &TabLayout) -> Vec<HostPaneId> {
+pub(crate) fn tab_panes(tab: &TabLayout) -> Vec<HostPaneId> {
     let mut panes = split_panes(&tab.root);
     panes.extend(tab.floats.iter().map(|float| float.pane_id.0));
     panes

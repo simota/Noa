@@ -601,7 +601,10 @@ fn two_panes_of_a_device_share_one_link_until_both_are_closed() {
     assert!(Arc::ptr_eq(&first, &second));
     world.does(&[start(), connect("home")]);
     let (wake, woken) = crossbeam_channel::bounded(1);
-    second.wake_on_change(wake);
+    second.wake_on_change(Box::new(move |_| {
+        let _ = wake.try_send(());
+        std::ops::ControlFlow::Continue(())
+    }));
     world.links("home", LinkNow::Up(access("/a")));
     until("the link", || second.access_if_up().is_some());
     woken.recv_timeout(DEADLINE).unwrap();

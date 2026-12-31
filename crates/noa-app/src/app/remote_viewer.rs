@@ -22,7 +22,7 @@ use super::remote_host::Quitting;
 use super::{App, AppConfig};
 use crate::events::{RemoteViewerEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
-use crate::remote_attach::{DeviceLink, LinkAccess, RemoteToken};
+use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, RemoteToken};
 use held::HeldLinks;
 pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
 
@@ -135,7 +135,7 @@ fn launch_viewer(hub: &RemoteHub, notices: Notices) -> Result<Box<dyn Viewing>, 
 
 struct LinkState {
     now: LinkNow,
-    wakes: Vec<crossbeam_channel::Sender<()>>,
+    wakes: Vec<LinkWake>,
 }
 
 struct SharedLink(Mutex<LinkState>);
@@ -151,12 +151,12 @@ impl SharedLink {
     fn set(&self, now: LinkNow) {
         let mut state = self.0.lock();
         state.now = now;
-        state.wakes.retain(|wake| {
-            !matches!(
-                wake.try_send(()),
-                Err(crossbeam_channel::TrySendError::Disconnected(()))
-            )
-        });
+        let LinkState { now, wakes } = &mut *state;
+        let access = match now {
+            LinkNow::Up(access) => Some(&*access),
+            LinkNow::Down(_) => None,
+        };
+        wakes.retain(|wake| wake(access).is_continue());
     }
 
     fn reason_if_down(&self) -> Option<Reason> {
@@ -191,7 +191,7 @@ impl DeviceLink for DeviceLease {
         }
     }
 
-    fn wake_on_change(&self, wake: crossbeam_channel::Sender<()>) {
+    fn wake_on_change(&self, wake: LinkWake) {
         self.link.0.lock().wakes.push(wake);
     }
 }

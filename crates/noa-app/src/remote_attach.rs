@@ -30,7 +30,7 @@ pub(crate) mod device_tests;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
 pub(crate) use device::{
-    DeviceLink, DeviceLinks, LinkAccess, ListedPane, RemotePlace, RemoteTarget,
+    DeviceLink, DeviceLinks, LinkAccess, LinkWake, ListedPane, RemotePlace, RemoteTarget,
 };
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
@@ -325,7 +325,7 @@ pub(crate) fn tab_title(
     }
 }
 
-fn reconnect_delay(attempt: u8) -> Duration {
+pub(crate) fn reconnect_delay(attempt: u8) -> Duration {
     debug_assert!(attempt >= 1);
     let exponent = u32::from(attempt.saturating_sub(1));
     INITIAL_RECONNECT_DELAY

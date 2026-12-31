@@ -2277,7 +2277,7 @@ mod tests {
             None
         }
 
-        fn wake_on_change(&self, _wake: Sender<()>) {}
+        fn wake_on_change(&self, _wake: crate::remote_attach::LinkWake) {}
     }
 
     #[test]

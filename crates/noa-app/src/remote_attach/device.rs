@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::ControlFlow;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 
@@ -48,13 +50,13 @@ impl fmt::Display for RemotePlace {
 }
 
 #[derive(Clone)]
-pub(crate) struct LinkAccess {
+pub struct LinkAccess {
     pub(crate) socket: PathBuf,
     pub(crate) token: RemoteToken,
 }
 
 impl LinkAccess {
-    fn is_same_as(&self, other: &Self) -> bool {
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
         self.socket == other.socket && self.token.expose() == other.token.expose()
     }
 
@@ -64,12 +66,29 @@ impl LinkAccess {
     ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
         noa_ipc::Client::connect_unix(&self.socket, self.token.expose(), scopes)
     }
+
+    pub(crate) fn connect_over(
+        &self,
+        stream: UnixStream,
+        scopes: noa_ipc::ScopeSet,
+    ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
+        noa_ipc::Client::connect_unix_over(stream, &self.socket, self.token.expose(), scopes)
+    }
 }
 
-pub(crate) trait DeviceLink: Send + Sync + 'static {
+pub type LinkWake = Box<dyn Fn(Option<&LinkAccess>) -> ControlFlow<()> + Send>;
+
+pub(crate) fn wake_channel(wake: Sender<()>) -> LinkWake {
+    Box::new(move |_| match wake.try_send(()) {
+        Err(TrySendError::Disconnected(())) => ControlFlow::Break(()),
+        Ok(()) | Err(TrySendError::Full(())) => ControlFlow::Continue(()),
+    })
+}
+
+pub trait DeviceLink: Send + Sync + 'static {
     fn access_if_up(&self) -> Option<LinkAccess>;
 
-    fn wake_on_change(&self, wake: Sender<()>);
+    fn wake_on_change(&self, wake: LinkWake);
 }
 
 pub(crate) type DeviceLinks = HashMap<DeviceName, Arc<dyn DeviceLink>>;
@@ -103,7 +122,7 @@ impl RemoteTarget {
 
     pub(super) fn wake_on_change(&self, wake: &Sender<()>) {
         if let Self::Device { link, .. } = self {
-            link.wake_on_change(wake.clone());
+            link.wake_on_change(wake_channel(wake.clone()));
         }
     }
 

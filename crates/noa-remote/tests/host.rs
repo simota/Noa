@@ -118,6 +118,7 @@ esac
 
 const NOA: &str = r#"#!/bin/sh
 [ "$SSH_ORIGINAL_COMMAND" = stay ] && exec tail -f "$3"
+[ "$SSH_ORIGINAL_COMMAND" = home ] && exec printf %s "$HOME"
 printf '%s %s ' "$1" "$2"
 cat "$3"
 "#;
@@ -290,6 +291,7 @@ impl World {
         let settings = Settings {
             hub: self.address("home"),
             name: name.parse().unwrap(),
+            home: self.path("home"),
             known_hosts: self.path("known_hosts"),
             directory: self.path("home"),
             runtime: self.path("run"),
@@ -912,6 +914,18 @@ fn a_killed_outer_ssh_comes_back_and_serves_again() {
 }
 
 #[test]
+fn a_session_runs_in_the_home_of_the_settings() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let _host = world.start_online();
+    let viewer = world.viewer();
+    let route = viewer.connect();
+    let told = route.command("home").stdout(Stdio::piped()).output();
+    let home = String::from_utf8(told.unwrap().stdout).unwrap();
+    assert_eq!(PathBuf::from(home), world.path("home"));
+}
+
+#[test]
 fn a_second_dial_of_a_device_replaces_its_session() {
     let world = World::new();
     world.approve_the_viewer();
@@ -1237,6 +1251,7 @@ fn a_long_home_path_does_not_stop_the_host() {
     let settings = Settings {
         hub: world.address("home"),
         name: "home".parse().unwrap(),
+        home: world.path("home"),
         known_hosts: world.path("known_hosts"),
         directory: long,
         runtime: world.path("run"),

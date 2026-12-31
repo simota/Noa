@@ -78,7 +78,8 @@ impl Viewer {
             &connection.key,
             std::slice::from_ref(&device.key),
             port,
-            &ForceCommandEndingWithStdin::new(&settings.program, &arguments)?,
+            &ForceCommandEndingWithStdin::new(&settings.program, &arguments)?
+                .in_home(&settings.home)?,
         )?;
         let (log, theirs) = socket_pair()?;
         log.set_nonblocking(true).map_err(no_socket)?;

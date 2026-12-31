@@ -45,6 +45,7 @@ fn hub_at(address: &str, socket: &str) -> HubAddress {
 }
 
 struct Home {
+    path: PathBuf,
     known_hosts: PathBuf,
     remote: PathBuf,
     runtime: PathBuf,
@@ -57,6 +58,7 @@ impl Home {
             known_hosts: home.join(".ssh/known_hosts"),
             remote: noa_config::remote_dir().expect("a data directory"),
             runtime: home.join("r"),
+            path: home,
         }
     }
 }
@@ -74,6 +76,7 @@ fn run_host(hub: HubAddress, name: &str, noa: &str) {
     let settings = host::Settings {
         hub,
         name: name.parse().expect("a device name"),
+        home: home.path,
         known_hosts: home.known_hosts,
         directory: home.remote,
         runtime: home.runtime,

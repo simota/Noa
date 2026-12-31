@@ -1,13 +1,16 @@
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::files::{PrivateDir, check_control_path, check_socket_path, remove_stale_socket};
 use super::quote::{client_path, config_word, forward_field, proxy_command};
-use super::{DeviceKey, Doing, Process, SSH, SshError, UserName, output};
+use super::{DeviceKey, Doing, Process, SSH, SshError, UserName};
 use crate::device::{DeviceName, PublicKey};
 use crate::hub;
 
@@ -22,12 +25,24 @@ const COMMON_OPTIONS: [&str; 7] = [
 ];
 const KEYSTROKE_OPTION: &str = "ObscureKeystrokeTiming=no";
 const KNOWN_HOSTS_FILE: &str = "known_hosts";
+const ANSWER_TIME: Duration = Duration::from_secs(5);
+const ANSWER_POLL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubAddress {
     user: Option<UserName>,
     host: String,
     port: Option<u16>,
+    proxy: Option<String>,
+}
+
+impl HubAddress {
+    pub fn through(self, proxy: &Command) -> Self {
+        Self {
+            proxy: Some(proxy_command(proxy)),
+            ..self
+        }
+    }
 }
 
 impl FromStr for HubAddress {
@@ -42,7 +57,12 @@ impl FromStr for HubAddress {
             None => (None, text),
         };
         parse_host(rest)
-            .map(|(host, port)| Self { user, host, port })
+            .map(|(host, port)| Self {
+                user,
+                host,
+                port,
+                proxy: None,
+            })
             .ok_or(SshError::InvalidHubAddress)
     }
 }
@@ -121,6 +141,7 @@ struct Link {
     arguments: Vec<String>,
     host: String,
     control: PathBuf,
+    proxy: Option<String>,
 }
 
 impl Link {
@@ -139,6 +160,7 @@ impl Link {
             arguments,
             host,
             control: control.to_owned(),
+            proxy: None,
         })
     }
 
@@ -155,7 +177,11 @@ impl Link {
     }
 
     fn master(&self) -> Command {
-        self.command(&["-o", "ControlMaster=yes", "-N"])
+        let proxy = self.proxy.as_ref();
+        let proxy = proxy.map(|proxy| format!("ProxyCommand={proxy}"));
+        let mut options = vec!["-o", "ControlMaster=yes", "-N"];
+        options.extend(proxy.iter().flat_map(|proxy| ["-o", proxy]));
+        self.command(&options)
     }
 
     fn start(&self, stderr: Stdio) -> Result<Process, SshError> {
@@ -168,15 +194,42 @@ impl Link {
     }
 
     fn is_up(&self) -> Result<bool, SshError> {
-        match output(&mut self.control("check"), "") {
-            Ok(_) => Ok(true),
-            Err(SshError::Failed { .. }) => Ok(false),
+        match self.ask(&mut self.control("check")) {
+            Ok(()) => Ok(true),
+            Err(SshError::Failed { .. } | SshError::NoAnswer(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
     fn stop(&self) -> Result<(), SshError> {
-        output(&mut self.control("exit"), "").map(drop)
+        self.ask(&mut self.control("exit"))
+    }
+
+    fn ask(&self, command: &mut Command) -> Result<(), SshError> {
+        let (mut stderr, theirs) = UnixStream::pair().doing("cannot make a socket pair")?;
+        stderr
+            .set_nonblocking(true)
+            .doing("cannot set up a socket pair")?;
+        let mut process = Process::spawn(command.stderr(OwnedFd::from(theirs)))?;
+        let deadline = Instant::now() + ANSWER_TIME;
+        let status = loop {
+            if let Some(status) = process.status()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Err(SshError::NoAnswer(self.control.clone()));
+            }
+            thread::sleep(ANSWER_POLL);
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let mut message = Vec::new();
+        let _ = stderr.read_to_end(&mut message);
+        Err(SshError::Failed {
+            program: SSH.to_owned(),
+            message: String::from_utf8_lossy(&message).trim().to_owned(),
+        })
     }
 }
 
@@ -205,6 +258,7 @@ impl HubLink {
         if let Some(port) = address.port {
             link.arguments.extend(["-p".to_owned(), port.to_string()]);
         }
+        link.proxy = address.proxy.clone();
         Ok(Self {
             client: client.clone(),
             link,
@@ -242,17 +296,21 @@ impl HubLink {
         command: &hub::Command,
         stderr: Stdio,
     ) -> Result<(Process, UnixStream), SshError> {
-        let doing = "cannot make a socket pair";
-        let (ours, theirs) = UnixStream::pair().doing(doing)?;
-        let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
-        let process = Process::spawn(
-            self.session(command)
-                .stdin(stdin)
-                .stdout(OwnedFd::from(theirs))
-                .stderr(stderr),
-        )?;
-        Ok((process, ours))
+        open_session(&mut self.session(command), stderr)
     }
+}
+
+fn open_session(session: &mut Command, stderr: Stdio) -> Result<(Process, UnixStream), SshError> {
+    let doing = "cannot make a socket pair";
+    let (ours, theirs) = UnixStream::pair().doing(doing)?;
+    let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
+    let process = Process::spawn(
+        session
+            .stdin(stdin)
+            .stdout(OwnedFd::from(theirs))
+            .stderr(stderr),
+    )?;
+    Ok((process, ours))
 }
 
 fn hub_command(command: &hub::Command) -> String {
@@ -311,11 +369,28 @@ impl DeviceLink {
         self.link.stop()
     }
 
+    /// ssh_config(5): the first obtained value is used, so these options come before the
+    /// ProxyCommand of the master, and a session without a master never dials.
+    fn session(&self, command: &str) -> Command {
+        let base = self.link.command(&[]);
+        let mut session = Command::new(SSH);
+        session
+            .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=false"])
+            .args(base.get_args())
+            .arg(command)
+            .env("SHELL", "/bin/sh");
+        session
+    }
+
+    pub fn open(&self, command: &str, stderr: Stdio) -> Result<(Process, UnixStream), SshError> {
+        open_session(&mut self.session(command), stderr)
+    }
+
     pub fn forward(&self, directory: &PrivateDir, socket: &str, port: u16) -> Result<(), SshError> {
         let socket = directory.socket(socket)?;
         let mut command = self.forward_command(&socket, port)?;
         remove_stale_socket(&socket)?;
-        output(&mut command, "").map(drop)
+        self.link.ask(&mut command)
     }
 
     fn forward_command(&self, socket: &Path, port: u16) -> Result<Command, SshError> {
@@ -328,6 +403,8 @@ impl DeviceLink {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixListener;
+
     use super::super::testing::{TempDir, printed};
     use super::*;
 
@@ -448,6 +525,60 @@ mod tests {
     }
 
     #[test]
+    fn only_the_master_goes_through_the_proxy_of_the_hub() {
+        let mut proxy = Command::new("/usr/bin/nc");
+        proxy.args(["-U", "/a %b/it's"]);
+        let mut fixture = Fixture::new("hub.example");
+        let direct = fixture.arguments(&fixture.hub.master());
+        let address: HubAddress = "hub.example".parse().unwrap();
+        fixture.hub = HubLink::new(
+            &fixture.hub.client,
+            &address.through(&proxy),
+            Path::new("/home/me/.ssh/known_hosts"),
+            &fixture.directory,
+            "hub",
+        )
+        .unwrap();
+        let expected = r"ProxyCommand='/usr/bin/nc' '-U' '/a %%b/it'\''s'";
+        let mut through = fixture.arguments(&fixture.hub.master());
+        let options = through.len() - 4..through.len() - 2;
+        assert_eq!(through.drain(options).collect::<Vec<_>>(), ["-o", expected]);
+        assert_eq!(through, direct);
+        let session = fixture.arguments(&fixture.hub.session(&hub::Command::List));
+        assert!(!session.iter().any(|argument| argument == expected));
+    }
+
+    #[test]
+    fn a_master_that_never_answers_counts_as_lost() {
+        let fixture = Fixture::new("hub.example");
+        let device = fixture.device();
+        let _hung: Vec<_> = ["hub", "device"]
+            .map(|name| UnixListener::bind(fixture.directory.path().join(name)).unwrap())
+            .into();
+        let stop = || device.stop();
+        let forward = || device.forward(&fixture.directory, "s", 1);
+        let asks: [&(dyn Fn() -> Result<(), SshError> + Sync); 2] = [&stop, &forward];
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let hub = &fixture.hub;
+            scope.spawn(move || assert!(!hub.is_up().unwrap()));
+            for ask in asks {
+                scope.spawn(move || {
+                    let error = ask().unwrap_err();
+                    assert!(matches!(error, SshError::NoAnswer(_)), "{error}");
+                });
+            }
+        });
+        assert!(started.elapsed() >= ANSWER_TIME);
+
+        let directory = fixture.directory.path().to_str().unwrap();
+        let asking = printed(Command::new("ps").args(["-A", "-ww", "-o", "command="]));
+        let directory = directory.replace('%', "%%");
+        let left = asking.lines().filter(|line| line.contains(&directory));
+        assert_eq!(left.count(), 0, "ssh processes are left");
+    }
+
+    #[test]
     fn a_remote_hub_setting_reaches_ssh_as_it_is_written() {
         let fixture = Fixture::new("noa-admin_1.x+y@my_hub-2:65535");
         let expected = [
@@ -541,6 +672,17 @@ mod tests {
             "noa-home-mini",
         ];
         assert_eq!(fixture.arguments(&forward), with(base, &expected));
+    }
+
+    #[test]
+    fn a_session_on_the_device_link_never_dials_by_itself() {
+        let fixture = Fixture::new("hub.example");
+        let session = fixture.arguments(&fixture.device().session("hello"));
+        assert_eq!(
+            session[..4],
+            ["-o", "ControlMaster=no", "-o", "ProxyCommand=false"]
+        );
+        assert!(session.ends_with(&["--", "noa-home-mini", "hello"].map(str::to_owned)));
     }
 
     #[test]

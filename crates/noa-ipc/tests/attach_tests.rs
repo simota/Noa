@@ -1,6 +1,7 @@
 //! Deterministic protocol tests for the raw noa client-mode attach channel.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,8 @@ static QA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestBackend {
     seed: Mutex<Vec<u8>>,
+    pane_name: Mutex<String>,
+    listed: AtomicUsize,
     closed: Mutex<HashSet<PaneRef>>,
     outputs: Mutex<HashMap<(PaneRef, u64), AttachOutputSender>>,
     inputs: Mutex<Vec<(PaneRef, u64, Vec<u8>)>>,
@@ -48,6 +51,8 @@ impl TestBackend {
         let (resize_event, resize_rx) = bounded(8);
         TestBackend {
             seed: Mutex::new(b"synthetic-seed".to_vec()),
+            pane_name: Mutex::new("shell".to_string()),
+            listed: AtomicUsize::new(0),
             closed: Mutex::new(HashSet::new()),
             outputs: Mutex::new(HashMap::new()),
             inputs: Mutex::new(Vec::new()),
@@ -77,12 +82,13 @@ impl TestBackend {
 
 impl IpcBackend for TestBackend {
     fn list_panels(&self) -> Arc<Vec<Panel>> {
+        self.listed.fetch_add(1, Ordering::SeqCst);
         Arc::new(vec![Panel {
             auto_approve: None,
             window_group_id: WireId(1),
             window_id: WireId(1),
             pane_id: WireId(1),
-            name: "shell".to_string(),
+            name: self.pane_name.lock().unwrap().clone(),
             cwd: "/tmp".to_string(),
             branch: None,
             process: None,
@@ -233,14 +239,31 @@ fn start_with_broadcaster(
     scopes: ScopeSet,
     broadcaster: Broadcaster,
 ) -> noa_ipc::ServerHandle {
+    start_with_limit(
+        backend,
+        scopes,
+        broadcaster,
+        "control-token",
+        ServerConfig::DEFAULT_MAX_CONNECTIONS,
+    )
+}
+
+fn start_with_limit(
+    backend: Arc<TestBackend>,
+    scopes: ScopeSet,
+    broadcaster: Broadcaster,
+    token: &str,
+    max_connections: usize,
+) -> noa_ipc::ServerHandle {
     Server::start(
         ServerConfig {
             port: 0,
             bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
-            token: "control-token".to_string(),
+            token: token.to_string(),
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections,
         },
         backend,
         broadcaster,
@@ -346,6 +369,20 @@ fn wait_until_readable(socket: &mut Socket) {
         }
         _ => panic!("attach integration tests require a plain loopback socket"),
     }
+}
+
+fn wait_until_replies_stall(backend: &TestBackend) {
+    let mut listed = backend.listed.load(Ordering::SeqCst);
+    let mut changed_at = Instant::now();
+    while listed == 0 || changed_at.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(10));
+        let now_listed = backend.listed.load(Ordering::SeqCst);
+        if now_listed != listed {
+            listed = now_listed;
+            changed_at = Instant::now();
+        }
+    }
+    assert!(listed < 64, "every reply fit in the socket buffers");
 }
 
 fn read_binary(socket: &mut Socket) -> Vec<u8> {
@@ -994,6 +1031,119 @@ fn attach_connection_counts_toward_the_existing_32_connection_cap() {
         other => panic!("expected a 1013 close, got {other:?}"),
     }
     assert_eq!(handle.active_connection_count(), 32);
+}
+
+#[test]
+fn a_server_admits_its_own_max_connections_and_refuses_the_next() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let scopes = ScopeSet::from_strings(["read"]);
+    let handle = start_with_limit(
+        Arc::new(TestBackend::new()),
+        scopes,
+        Broadcaster::new(),
+        "control-token",
+        40,
+    );
+    let url = format!("ws://127.0.0.1:{}/", handle.port());
+
+    let mut admitted = (0..40)
+        .map(|_| Client::connect(&url, "control-token", scopes).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(handle.active_connection_count(), 40);
+
+    let (mut refused, _) = tungstenite::connect(&url).unwrap();
+    match refused.read() {
+        Ok(Message::Close(Some(frame))) => {
+            assert_eq!(frame.code, CloseCode::Again);
+            assert_eq!(frame.reason, noa_ipc::TOO_MANY_CONNECTIONS_REASON);
+        }
+        other => panic!("expected a 1013 close, got {other:?}"),
+    }
+    for client in &mut admitted {
+        assert_eq!(client.list_panels().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["read", "attach"]);
+    let kept = start_with_limit(
+        backend.clone(),
+        scopes,
+        broadcaster.clone(),
+        "kept-token",
+        ServerConfig::DEFAULT_MAX_CONNECTIONS,
+    );
+    let dropped = start_with_limit(backend.clone(), scopes, broadcaster, "dropped-token", 2);
+    let kept_url = format!("ws://127.0.0.1:{}/", kept.port());
+    let dropped_url = format!("ws://127.0.0.1:{}/", dropped.port());
+
+    for (url, token) in [(&kept_url, "dropped-token"), (&dropped_url, "kept-token")] {
+        assert!(matches!(
+            Client::connect(url, token, scopes),
+            Err(ClientError::Rpc { code: -32001, .. })
+        ));
+    }
+    wait_for_connection_count(&kept, 0);
+    wait_for_connection_count(&dropped, 0);
+
+    let mut kept_control = Client::connect(&kept_url, "kept-token", scopes).unwrap();
+    let mut dropped_control = Client::connect(&dropped_url, "dropped-token", scopes).unwrap();
+    let mut dropped_raw = dropped_control.attach(1).unwrap();
+    let mut kept_raw = kept_control.attach(2).unwrap();
+    assert!(matches!(
+        kept_control.attach(1),
+        Err(ClientError::Rpc { code: -32007, .. })
+    ));
+    assert!(matches!(
+        Client::connect(&dropped_url, "dropped-token", scopes),
+        Err(ClientError::TooManyConnections(_))
+    ));
+
+    let dropped_at = Instant::now();
+    drop(dropped);
+    backend
+        .detach_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
+    assert!(dropped_raw.read_raw().is_err());
+    while dropped_control.list_panels().is_ok() {
+        assert!(dropped_at.elapsed() < Duration::from_secs(2));
+    }
+
+    assert_eq!(kept_control.list_panels().unwrap().len(), 1);
+    backend.output().send(b"still-here".to_vec()).unwrap();
+    assert_eq!(kept_raw.read_raw().unwrap(), b"still-here");
+    kept_raw.send_raw(b"still-typing").unwrap();
+    backend
+        .input_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(kept_control.attach(1).unwrap().seed(), b"synthetic-seed");
+}
+
+#[test]
+fn dropping_a_server_releases_leases_of_clients_that_stopped_reading() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let (backend, handle) = start(ScopeSet::from_strings(["read", "attach"]));
+    *backend.pane_name.lock().unwrap() = "x".repeat(900 * 1024);
+    let mut control = connect_control(handle.port(), &["read", "attach"]);
+    reserve(&mut control, 2);
+    for id in 3..67 {
+        send_rpc(&mut control, id, "noa.listPanels", json!({}));
+    }
+    wait_until_replies_stall(&backend);
+
+    drop(handle);
+    backend
+        .detach_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
 }
 
 #[test]

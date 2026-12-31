@@ -2277,6 +2277,7 @@ mod tests {
             allowed_scopes: ScopeSet::from_strings(SCOPES),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         let server = Server::start(config, backend.clone(), Broadcaster::new()).unwrap();
         let url = control_url("127.0.0.1", server.port());

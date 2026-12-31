@@ -8,8 +8,9 @@ For operational procedures (enabling, tokens, troubleshooting) see `docs/runbook
 - **WebSocket over TCP**: `ws://<server-bind>:<server-port>/` (default bind `127.0.0.1`, default port `61771`). No TLS. The default is a loopback-only bind: setting `server-bind` (e.g. `0.0.0.0`) opts in to a bind address reachable directly from other hosts on the LAN (v2). Since there's still no TLS, a LAN bind should only be used on a trusted network. On untrusted networks, remote access should still go through a protected tunnel endpoint such as SSH or Tailscale. When using a tunnel, the network between endpoints is assumed to be protected by the tunnel.
 - The control endpoint at `/` uses **JSON-RPC 2.0** over WS text frames. Messages are ≤ 1 MiB and individual frames are ≤ 256 KiB. Exceeding either closes the connection with close code **1009** and reason `message too big`; the server reads and discards the rest of the frame for up to 2 seconds first, so the client can read the close frame. `noa_ipc::MAX_SEND_TEXT_BYTES` (250 KiB of JSON-encoded `text`) is the largest `noa.sendText` text that fits one frame.
 - The Rust `noa_ipc::Client` sends one text frame per request and checks the complete serialized request against the 256 KiB frame limit before writing. An oversized request returns `ClientError::InvalidInput` without sending it or closing the connection. The check includes the JSON envelope, escaped characters, and UTF-8 bytes, and applies to every method, including widget and spawn requests.
+- `noa_ipc::Client::connect_unix` opens the same protocol through a Unix socket forwarded to the server's port. Its attach channels open on that socket too, at the path of `attachUrl`; the URL's host and port are ignored.
 - The attach endpoint at `/attach` is a separate raw binary channel described in [§6](#6-raw-attach-channel). It never carries JSON-RPC or base64-wrapped payloads.
-- Max 32 concurrent connections, counting both control and raw attach WebSockets. A connection beyond that completes the WebSocket handshake and is closed with close code **1013** (Try Again Later) and reason `too many connections`; retrying later can succeed. At most 4 such refusals run at once; past that, and for the per-address cap of a LAN bind, the connection is dropped unanswered. Older servers dropped every refused connection unanswered.
+- Max 32 concurrent connections, counting both control and raw attach WebSockets (`noa_ipc::ServerConfig::max_connections`, counted per server). A connection beyond that completes the WebSocket handshake and is closed with close code **1013** (Try Again Later) and reason `too many connections`; retrying later can succeed. At most 4 such refusals run at once; past that, and for the per-address cap of a LAN bind, the connection is dropped unanswered. Older servers dropped every refused connection unanswered.
 - **Connection deadlines**: the WS handshake must complete within 5 seconds of connecting (an absolute deadline; even a connection trickling bytes slowly to dodge per-read timeouts cannot exceed this), and `noa.hello` must succeed within 10 seconds of connecting. Connections that exceed these are closed server-side.
 
 ## 2. JSON-RPC conventions
@@ -303,7 +304,7 @@ pending across the attach, IO, and PTY-writer queues, with small messages
 charged at least 1 KiB to bound container overhead. Exceeding that budget
 disconnects the raw channel instead of retaining unbounded input.
 
-Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's global 32-connection limit with control connections.
+Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's 32-connection limit with control connections.
 
 ## 7. Notifications (server → client)
 

@@ -4,7 +4,7 @@ use std::path::Path;
 use super::authorized_keys::AuthorizedKeys;
 use super::events::Event;
 use super::list::list;
-use super::run_dir::RunDir;
+use super::run_dir::{RunDir, SessionsLock};
 use super::{Doing, HubError};
 use crate::device::DeviceName;
 use crate::registry::{self, Device, Enrollment, QuotedExecutable};
@@ -19,10 +19,9 @@ pub fn enroll(
     let keys = AuthorizedKeys::lock(home)?;
     match registry::enroll(&keys.read()?, device, &executable, replace)? {
         Enrollment::Unchanged => Ok(()),
-        Enrollment::Added(text) => keys.write(&text),
-        Enrollment::Replaced(text) => {
-            keys.write(&text)?;
-            end_sessions(&device.name, home)
+        Enrollment::Added(text) | Enrollment::Replaced(text) => {
+            let _shut_out = shut_out(&device.name, home)?;
+            keys.write(&text)
         }
     }
 }
@@ -33,14 +32,14 @@ pub fn revoke(name: &DeviceName, home: &Path) -> Result<(), HubError> {
     if let Some(text) = &rest {
         keys.write(text)?;
     }
-    end_sessions(name, home)?;
+    shut_out(name, home)?;
     rest.map(drop)
         .ok_or_else(|| HubError::Unregistered(name.clone()))
 }
 
-fn end_sessions(name: &DeviceName, home: &Path) -> Result<(), HubError> {
+fn shut_out(name: &DeviceName, home: &Path) -> Result<SessionsLock, HubError> {
     RunDir::open(home)?
-        .end_sessions(name)
+        .shut_out_sessions(name)
         .doing("cannot end the device's sessions")
 }
 

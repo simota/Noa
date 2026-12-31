@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -99,8 +99,13 @@ struct Switchboard {
 
 #[derive(Default)]
 struct Lines {
-    waiting: HashMap<DialId, SyncSender<Accepted>>,
+    waiting: HashMap<DialId, WaitingDial>,
     joined: usize,
+}
+
+struct WaitingDial {
+    caller: Arc<UnixStream>,
+    accept: SyncSender<Accepted>,
 }
 
 struct Accepted {
@@ -159,14 +164,21 @@ impl Switchboard {
             Ok(id) => id,
             Err(error) => return refuse(&stream, &error.to_string()),
         };
+        let stream = Arc::new(stream);
         let (accept, accepts) = mpsc::sync_channel(1);
         {
             let mut lines = self.lines();
+            lines
+                .waiting
+                .retain(|_, dial| !wire::peer_is_gone(&dial.caller));
             if lines.waiting.len() >= MAX_WAITING_DIALS {
                 drop(lines);
                 return refuse(&stream, "too many dials wait at the device");
             }
-            lines.waiting.insert(id.clone(), accept);
+            let caller = Arc::clone(&stream);
+            lines
+                .waiting
+                .insert(id.clone(), WaitingDial { caller, accept });
         }
         let event = Event::Dial {
             id: id.clone(),
@@ -205,7 +217,7 @@ impl Switchboard {
         };
         match dial {
             Ok((dial, seat)) => {
-                let _ = dial.send(Accepted {
+                let _ = dial.accept.send(Accepted {
                     stream,
                     _seat: seat,
                 });
@@ -225,28 +237,58 @@ fn refuse(stream: &UnixStream, reason: &str) {
 }
 
 fn join(dialer: &UnixStream, acceptor: &UnixStream) {
-    if wire::send(dialer, &Reply::Joined).is_err() {
+    let begin = |stream: &UnixStream| {
+        stream.set_write_timeout(Some(wire::HANGUP_POLL))?;
+        wire::send(stream, &Reply::Joined)
+    };
+    if begin(dialer).is_err() {
         return refuse(acceptor, "the caller is gone");
     }
-    if wire::send(acceptor, &Reply::Joined).is_err() {
+    if begin(acceptor).is_err() {
         return;
     }
-    let open_directions = AtomicUsize::new(2);
+    let [dialer_is_done, acceptor_is_done] = [AtomicBool::new(false), AtomicBool::new(false)];
     thread::scope(|scope| {
-        scope.spawn(|| pass_on(dialer, acceptor, &open_directions));
-        pass_on(acceptor, dialer, &open_directions);
+        scope.spawn(|| pass_on(dialer, acceptor, &dialer_is_done, &acceptor_is_done));
+        pass_on(acceptor, dialer, &acceptor_is_done, &dialer_is_done);
     });
 }
 
-fn pass_on(from: &UnixStream, to: &UnixStream, open_directions: &AtomicUsize) {
-    let _: io::Result<()> = wire::copy(from, to);
+fn pass_on(from: &UnixStream, to: &UnixStream, from_is_done: &AtomicBool, to_is_done: &AtomicBool) {
+    let from_died = || wire::peer_is_gone(from) && !to_is_done.load(Ordering::Acquire);
+    let output = UnlessStalled {
+        to,
+        give_up: from_died,
+    };
+    if wire::copy(from, output).is_ok() {
+        from_is_done.store(true, Ordering::Release);
+    }
     let _ = to.shutdown(Shutdown::Write);
-    open_directions.fetch_sub(1, Ordering::AcqRel);
-    while open_directions.load(Ordering::Acquire) > 0 {
-        if wire::peer_is_gone(from) {
+    while !to_is_done.load(Ordering::Acquire) {
+        if from_died() {
             let _ = to.shutdown(Shutdown::Both);
             return;
         }
         thread::sleep(wire::HANGUP_POLL);
+    }
+}
+
+struct UnlessStalled<'a, F> {
+    to: &'a UnixStream,
+    give_up: F,
+}
+
+impl<F: Fn() -> bool> Write for UnlessStalled<'_, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.to.write(bytes) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock && !(self.give_up)() => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

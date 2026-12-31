@@ -154,12 +154,16 @@ impl Home {
     }
 
     fn session(&self, device: &str, command: &str) -> Session {
+        Session::new(self.spawn_session(device, command))
+    }
+
+    fn spawn_session(&self, device: &str, command: &str) -> Child {
         let key = usual_key(device);
         let arguments = ["session", "--device", device, "--key", base64(&key)];
         let mut hub = self.command_of(Path::new(HUB), &arguments);
         hub.env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped());
-        Session::new(hub.spawn().unwrap())
+        hub.spawn().unwrap()
     }
 
     fn register(&self, device: &str) -> Session {
@@ -207,6 +211,27 @@ impl Ended {
     }
 }
 
+struct Unread(Child);
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[track_caller]
+fn ends_within(child: &mut Child, time: Duration) -> ExitStatus {
+    let deadline = Instant::now() + time;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the session did not end");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -244,14 +269,7 @@ impl Session {
 
     #[track_caller]
     fn ends_within(&mut self, time: Duration) -> ExitStatus {
-        let deadline = Instant::now() + time;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "the session did not end");
-            thread::sleep(Duration::from_millis(5));
-        }
+        ends_within(&mut self.child, time)
     }
 
     #[track_caller]
@@ -472,6 +490,23 @@ fn a_new_file_left_by_a_crash_is_replaced_and_never_followed() {
 }
 
 #[test]
+fn a_file_with_the_name_of_a_new_file_is_kept() {
+    let home = Home::with_keys("");
+    let names =
+        ["", "-0", "-1"].map(|end| home.ssh().join(format!("authorized_keys.noa-hub-new{end}")));
+    for name in &names {
+        fs::write(name, "theirs").unwrap();
+    }
+    home.enroll("home", &key('B')).succeeds();
+    home.replace("home", &key('C')).succeeds();
+    home.hub(&["revoke", "home"]).succeeds();
+    for name in &names {
+        assert_eq!(fs::read(name).unwrap(), b"theirs");
+    }
+    assert_eq!(fs::read_dir(home.ssh()).unwrap().count(), 1 + names.len());
+}
+
+#[test]
 fn no_symlink_and_no_special_file_is_followed() {
     let home = Home::with_keys("kept");
     let outside = home.0.join("outside");
@@ -593,6 +628,157 @@ fn revoke_ends_all_that_the_device_has_open_and_nothing_else() {
         home.session("office", &format!("noa-hub {command}"))
             .ends_refused();
     }
+}
+
+fn flood(mut session: Child) -> (Child, Receiver<()>) {
+    let mut stdin = session.stdin.take().unwrap();
+    let (progress, written) = mpsc::channel();
+    thread::spawn(move || {
+        while stdin.write_all(&[0; 64 * 1024]).is_ok() {
+            let _ = progress.send(());
+        }
+    });
+    (session, written)
+}
+
+fn wait_until_stalled(written: &Receiver<()>) {
+    let mut chunks = 0;
+    while written.recv_timeout(Duration::from_secs(2)).is_ok() {
+        chunks += 1;
+        assert!(chunks < 1024, "nothing slows the writer");
+    }
+}
+
+#[test]
+fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
+    for home_dials in [false, true] {
+        for both_ways in [false, true] {
+            let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
+            let home_register = home.register("home");
+            let office_register = home.register("office");
+            let mut others = home.joined(&home_register, "other", "home");
+            let (register, from, to) = if home_dials {
+                (&office_register, "home", "office")
+            } else {
+                (&home_register, "office", "home")
+            };
+            let dial = home.spawn_session(from, &format!("noa-hub dial {to}"));
+            let id = register.event()["id"].as_str().unwrap().to_owned();
+            let accept = home.spawn_session(to, &format!("noa-hub accept {id}"));
+            let (at_home, at_office) = if home_dials {
+                (dial, accept)
+            } else {
+                (accept, dial)
+            };
+            let (at_office, written) = flood(at_office);
+            wait_until_stalled(&written);
+            let at_home = if both_ways {
+                let (at_home, written) = flood(at_home);
+                wait_until_stalled(&written);
+                at_home
+            } else {
+                at_home
+            };
+            let mut at_home = Unread(at_home);
+            let mut at_office = Unread(at_office);
+
+            home.hub(&["revoke", "office"]).succeeds();
+            let status = ends_within(&mut at_office.0, REVOKED_WITHIN);
+            assert!(!status.success());
+            let status = ends_within(&mut at_home.0, REVOKED_WITHIN);
+            assert_eq!(status.code(), Some(1));
+            pass_a_line(&mut others);
+        }
+    }
+}
+
+#[test]
+fn a_slow_reader_gets_all_that_was_sent_before_a_clean_end() {
+    const LEN: usize = 92 * 1024;
+    let home = Home::enrolled(&[("home", 'B'), ("office", 'C')]);
+    let register = home.register("home");
+    let mut dial = Unread(home.spawn_session("office", "noa-hub dial home"));
+    let id = register.event()["id"].as_str().unwrap().to_owned();
+    let mut accept = Unread(home.spawn_session("home", &format!("noa-hub accept {id}")));
+    drop(accept.0.stdin.take());
+    let mut answer = Vec::new();
+    let mut stdout = dial.0.stdout.take().unwrap();
+    stdout.read_to_end(&mut answer).unwrap();
+    assert_eq!(answer, b"");
+    let mut stdin = dial.0.stdin.take().unwrap();
+    let writer = thread::spawn(move || stdin.write_all(&[7; LEN]).unwrap());
+    let slow_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < slow_until {
+        assert_eq!(accept.0.try_wait().unwrap(), None);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut bytes = Vec::new();
+    let mut slow = accept.0.stdout.take().unwrap();
+    slow.read_to_end(&mut bytes).unwrap();
+    writer.join().unwrap();
+    assert_eq!(ends_within(&mut dial.0, DEADLINE).code(), Some(0));
+    assert!(bytes == [7; LEN], "{} bytes arrived", bytes.len());
+    assert_eq!(ends_within(&mut accept.0, DEADLINE).code(), Some(0));
+}
+
+#[test]
+fn revoke_frees_the_places_of_dials_that_wait_at_another_device() {
+    let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
+    let register = home.register("home");
+    let mut waiting: Vec<Session> = (0..16)
+        .map(|_| {
+            let dial = home.session("office", "noa-hub dial home");
+            assert_eq!(register.event()["from"], "office");
+            dial
+        })
+        .collect();
+    let mut one_too_many = home.session("other", "noa-hub dial home");
+    assert_eq!(one_too_many.ends_within(DEADLINE).code(), Some(1));
+
+    home.hub(&["revoke", "office"]).succeeds();
+    for dial in &mut waiting {
+        dial.ends_within(REVOKED_WITHIN);
+    }
+    home.joined(&register, "other", "home");
+}
+
+#[test]
+fn a_new_key_is_written_only_after_the_sessions_of_the_old_one_ended() {
+    let home = Home::enrolled(&[("home", 'B')]);
+    let sessions = home.0.join(".noa-hub/run/home.sessions");
+    let aside = home.0.join("aside");
+    let block = || {
+        fs::rename(&sessions, &aside).unwrap();
+        fs::create_dir(&sessions).unwrap();
+    };
+    let unblock = || {
+        fs::remove_dir(&sessions).unwrap();
+        fs::rename(&aside, &sessions).unwrap();
+    };
+    let old_keys = home.keys();
+    let mut old = home.session("home", "noa-hub list");
+    old.event();
+
+    block();
+    home.replace("home", &key('C'))
+        .fails(1, "cannot end the device's sessions");
+    assert_eq!(home.keys(), old_keys);
+    unblock();
+    home.replace("home", &key('C')).succeeds();
+    assert_eq!(old.ends_within(DEADLINE).signal(), Some(libc::SIGKILL));
+
+    home.replace("home", &key('B')).succeeds();
+    let mut old = home.session("home", "noa-hub list");
+    old.event();
+    block();
+    home.hub(&["revoke", "home"])
+        .fails(1, "cannot end the device's sessions");
+    home.enroll("home", &key('C'))
+        .fails(1, "cannot end the device's sessions");
+    assert_eq!(home.keys(), "");
+    unblock();
+    home.enroll("home", &key('C')).succeeds();
+    assert_eq!(old.ends_within(DEADLINE).signal(), Some(libc::SIGKILL));
 }
 
 #[test]

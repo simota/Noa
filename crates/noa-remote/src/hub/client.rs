@@ -1,10 +1,11 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Duration;
 
@@ -49,15 +50,20 @@ fn stream(hub: UnixStream, request: &Request, register: &DeviceName) -> Result<(
 fn relay_stdio(hub: UnixStream) -> io::Result<()> {
     let (stdin, stdout) = take_stdio()?;
     let hub = Arc::new(hub);
-    let to_hub = Arc::clone(&hub);
+    let input_is_done = Arc::new(AtomicBool::new(false));
     let (input, input_ended) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = input.send(wire::copy(&stdin, &*to_hub));
-        let _ = to_hub.shutdown(Shutdown::Write);
+    thread::spawn({
+        let hub = Arc::clone(&hub);
+        let input_is_done = Arc::clone(&input_is_done);
+        move || {
+            let copied = wire::copy(&stdin, &*hub);
+            input_is_done.store(copied.is_ok(), Ordering::Release);
+            let _ = input.send(copied);
+            let _ = hub.shutdown(Shutdown::Write);
+        }
     });
-    let output = wire::copy(&*hub, &stdout);
-    close_output(stdout);
-    output?;
+    let hub_died = || wire::peer_is_gone(&hub) && !input_is_done.load(Ordering::Acquire);
+    wire::copy(&*hub, Output::start(stdout, hub_died))?;
     loop {
         match input_ended.recv_timeout(wire::HANGUP_POLL) {
             Ok(result) => return result,
@@ -68,6 +74,48 @@ fn relay_stdio(hub: UnixStream) -> io::Result<()> {
                     .unwrap_or_else(|_| Err(ErrorKind::BrokenPipe.into()));
             }
         }
+    }
+}
+
+struct Output<F> {
+    chunks: SyncSender<Vec<u8>>,
+    written: Receiver<io::Result<()>>,
+    give_up: F,
+}
+
+impl<F: Fn() -> bool> Output<F> {
+    fn start(stdout: File, give_up: F) -> Self {
+        let (chunks, queue) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (result, written) = mpsc::channel();
+        thread::spawn(move || {
+            for chunk in queue {
+                let _ = result.send((&stdout).write_all(&chunk));
+            }
+            close_output(stdout);
+        });
+        Self {
+            chunks,
+            written,
+            give_up,
+        }
+    }
+}
+
+impl<F: Fn() -> bool> Write for Output<F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let broken = || io::Error::from(ErrorKind::BrokenPipe);
+        self.chunks.send(bytes.to_vec()).map_err(|_| broken())?;
+        loop {
+            match self.written.recv_timeout(wire::HANGUP_POLL) {
+                Ok(result) => return result.map(|()| bytes.len()),
+                Err(RecvTimeoutError::Timeout) if !(self.give_up)() => {}
+                Err(_) => return Err(broken()),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

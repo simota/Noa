@@ -78,8 +78,8 @@ pub enum HubError {
     UnsafeDirectory(PathBuf),
     #[error("{0} must be a directory of this user, writable by nobody else and not a symlink")]
     UnsafeSshDirectory(PathBuf),
-    #[error("{0} must be a regular file of this user and not a symlink")]
-    UnsafeKeysFile(PathBuf),
+    #[error("~/.ssh/authorized_keys must be a regular file of this user and not a symlink")]
+    UnsafeKeysFile,
     #[error("{doing}: {source}")]
     Io {
         doing: &'static str,

@@ -63,28 +63,26 @@ impl RunDir {
         }
     }
 
-    pub(super) fn hold_session(&self, device: &DeviceName) -> io::Result<OpenSession> {
+    pub(super) fn hold_session(&self, device: &DeviceName) -> io::Result<SessionsLock> {
         let sessions = self.sessions(device)?;
         let mut shared = whole_file(libc::F_RDLCK as libc::c_short);
-        record_lock(&sessions, libc::F_SETLK, &mut shared)?;
-        Ok(OpenSession {
+        record_lock(&sessions, libc::F_SETLKW, &mut shared)?;
+        Ok(SessionsLock {
             _sessions: sessions,
         })
     }
 
-    pub(super) fn end_sessions(&self, device: &DeviceName) -> io::Result<()> {
+    pub(super) fn shut_out_sessions(&self, device: &DeviceName) -> io::Result<SessionsLock> {
         let sessions = self.sessions(device)?;
-        while let Some(process) = session_process(&sessions)? {
-            // SAFETY: kill takes no pointers.
-            if unsafe { libc::kill(process, libc::SIGKILL) } == -1 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
+        while !lock_alone(&sessions)? {
+            if let Some(process) = session_process(&sessions)? {
+                kill(process)?;
             }
             thread::sleep(END_POLL);
         }
-        Ok(())
+        Ok(SessionsLock {
+            _sessions: sessions,
+        })
     }
 
     fn sessions(&self, device: &DeviceName) -> io::Result<File> {
@@ -108,9 +106,32 @@ impl RunDir {
 }
 
 /// POSIX `fcntl` drops a process's record locks when it closes any descriptor of
-/// the file, so a session opens `<device>.sessions` once and keeps it open.
-pub(super) struct OpenSession {
+/// the file, so each process opens `<device>.sessions` once and keeps it open.
+pub(super) struct SessionsLock {
     _sessions: File,
+}
+
+/// POSIX `fcntl` may report a lock held by another process as EACCES or EAGAIN.
+fn lock_alone(sessions: &File) -> io::Result<bool> {
+    let mut alone = whole_file(libc::F_WRLCK as libc::c_short);
+    match record_lock(sessions, libc::F_SETLK, &mut alone) {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN)) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn kill(process: libc::pid_t) -> io::Result<()> {
+    // SAFETY: kill takes no pointers.
+    if unsafe { libc::kill(process, libc::SIGKILL) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn session_process(sessions: &File) -> io::Result<Option<libc::pid_t>> {

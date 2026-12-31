@@ -284,7 +284,7 @@ impl App {
                 self.focused_pane_cwd().as_deref().map(std::path::Path::new),
             ),
             AppCommand::CloseWindow => self.request_close_window(event_loop),
-            AppCommand::Quit => self.request_quit(event_loop),
+            AppCommand::Quit => self.request_quit(event_loop, close_question::QuitRequest::Command),
         }
         self.reconcile_copy_mode_after_app_command();
     }

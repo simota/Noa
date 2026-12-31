@@ -39,11 +39,34 @@ impl Closing {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuitRequest {
+    Command,
+    AskAgain,
+}
+
+impl QuitRequest {
+    pub(super) fn exits_unasked(self, confirm_quit: bool) -> bool {
+        self == Self::Command && !confirm_quit
+    }
+}
+
 fn ends_an_unnamed_session(named: &HashSet<PaneId>, ended: &HashSet<PaneId>) -> bool {
     !ended.is_subset(named)
 }
 
+fn every_tab_ends(mut split_panes: impl Iterator<Item = PaneId>, ended: &HashSet<PaneId>) -> bool {
+    split_panes.all(|pane| ended.contains(&pane))
+}
+
 impl App {
+    fn every_session(&self) -> HashSet<PaneId> {
+        self.windows
+            .values()
+            .flat_map(|state| state.surfaces.keys().copied())
+            .collect()
+    }
+
     pub(super) fn sessions_ended_by(&self, closing: Closing) -> HashSet<PaneId> {
         let panes = match closing {
             Closing::Pane { window_id, pane_id } => {
@@ -55,14 +78,21 @@ impl App {
                 self.panes_closing_with_tab(window_id, floating::CloseScope::Tab)
             }
             Closing::Review(Review::CloseWindow { group }) => self.panes_closing_with_group(group),
-            Closing::Review(Review::Quit) => {
-                let states = self.windows.values();
-                return states
-                    .flat_map(|state| state.surfaces.keys().copied())
-                    .collect();
-            }
+            Closing::Review(Review::Quit) => return self.every_session(),
         };
-        panes.into_iter().map(|(_, pane)| pane).collect()
+        let ended = panes.into_iter().map(|(_, pane)| pane).collect();
+        let split_panes = self
+            .window_order
+            .iter()
+            .filter_map(|tab| self.windows.get(tab))
+            .flat_map(|state| {
+                let panes = state.surfaces.keys().copied();
+                panes.filter(|pane| !state.is_float(*pane))
+            });
+        if every_tab_ends(split_panes, &ended) {
+            return self.every_session();
+        }
+        ended
     }
 
     pub(super) fn outgrown_close_question(

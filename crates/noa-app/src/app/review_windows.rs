@@ -240,7 +240,7 @@ impl App {
         after_close: bool,
     ) {
         match review {
-            Review::Quit => self.request_quit(event_loop),
+            Review::Quit => self.request_quit(event_loop, close_question::QuitRequest::AskAgain),
             Review::CloseWindow { group } => {
                 // The focused tab when it is one of the window's, else its
                 // first, brought forward: its prompt must be drawn and get

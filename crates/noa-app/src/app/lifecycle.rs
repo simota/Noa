@@ -1773,22 +1773,6 @@ impl App {
                 .into_iter()
                 .filter(|id| !heirs.contains(id))
                 .collect();
-            // Workers stowed on a board outside the closing scope end with
-            // their orchestrator here, and their own workers with them
-            // (agent-orchestration D13); inside it they are counted where
-            // they are.
-            let orphans = self.stowed_orphans(window_id, None);
-            let workers = self.float_workers_closing_with(&orphans);
-            let orphans = orphans
-                .into_iter()
-                .chain(workers)
-                .filter(|(tab, _)| match scope {
-                    floating::CloseScope::Tab => *tab != window_id,
-                    floating::CloseScope::Window => self
-                        .windows
-                        .get(tab)
-                        .is_some_and(|other| other.group != state.group),
-                });
             let own = panes_closing_with_tab(
                 state
                     .surfaces
@@ -1796,10 +1780,17 @@ impl App {
                     .map(|pane| (*pane, state.is_float(*pane))),
                 &closing,
             );
-            own.into_iter()
-                .map(|pane| (window_id, pane))
-                .chain(orphans)
-                .collect()
+            let own = own.into_iter().map(|pane| (window_id, pane)).collect();
+            let mut ending = self.ending_with_tabs(own, &[window_id]);
+            ending.retain(|(tab, _)| {
+                let in_window = || {
+                    self.windows
+                        .get(tab)
+                        .is_some_and(|other| other.group == state.group)
+                };
+                scope == floating::CloseScope::Tab || *tab == window_id || !in_window()
+            });
+            ending
         })
     }
 
@@ -1810,15 +1801,16 @@ impl App {
 
     /// The panes that end when window group `group` closes: its own,
     /// and the stowed workers that end with it wherever their board is
-    /// (agent-orchestration D10), less those that go back to an
-    /// orchestrator in another window.
+    /// (agent-orchestration D10) with their own workers, less those that go
+    /// back to an orchestrator in another window.
     pub(super) fn panes_closing_with_group(&self, group: WindowGroupId) -> Vec<(WindowId, PaneId)> {
         let group_of = |tab: WindowId| self.windows.get(&tab).map(|state| state.group);
         // Only a board in the closing group hands its workers on, and its
         // tabs close in turn (`close_group`), sharing the room left.
         let tabs = ids_in_group(&self.window_order, group_of, group);
         let heirs = self.stowed_heirs_across(&tabs, None);
-        self.window_order
+        let own = self
+            .window_order
             .iter()
             .filter_map(|tab| Some((tab, self.windows.get(tab)?)))
             .flat_map(|(tab, state)| {
@@ -1832,14 +1824,14 @@ impl App {
                     .map(|(pane, _)| (*tab, *pane))
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        self.ending_with_tabs(own, &tabs)
     }
 
     /// Whether `surface` (pane `pane` of `state`) ends when window group
     /// `group` closes, `heirs` being the stowed workers that go back to an
     /// orchestrator instead: a pane of the group does, and a stowed worker
-    /// by [`floating::stowed_ends_with_group`] — or, a worker's worker, when
-    /// the worker it works for ends (agent-orchestration D13).
+    /// by [`floating::stowed_ends_with_group`].
     fn surface_ends_with_group(
         &self,
         state: &WindowState,
@@ -1866,31 +1858,7 @@ impl App {
             .iter()
             .find(|(id, _)| *id == pane)
             .and_then(|(_, (dest, _))| group_of(*dest));
-        if floating::stowed_ends_with_group(
-            &state.group,
-            orchestrator.as_ref(),
-            heir.as_ref(),
-            &group,
-        ) {
-            return true;
-        }
-        parent.is_some_and(|(tab, parent)| {
-            self.windows.get(&tab).is_some_and(|parent_state| {
-                parent_state.is_float(parent)
-                    && parent_state
-                        .surfaces
-                        .get(&parent)
-                        .is_some_and(|parent_surface| {
-                            self.surface_ends_with_group(
-                                parent_state,
-                                parent,
-                                parent_surface,
-                                group,
-                                heirs,
-                            )
-                        })
-            })
-        })
+        floating::stowed_ends_with_group(&state.group, orchestrator.as_ref(), heir.as_ref(), &group)
     }
 
     fn app_running_program_count(&self) -> usize {
@@ -2457,14 +2425,18 @@ impl App {
         self.persist_session();
     }
 
-    pub(super) fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+    pub(super) fn request_quit(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: close_question::QuitRequest,
+    ) {
         // scratch-terminal R4-f: tear the popup down explicitly rather than
         // leaving it visible behind (or as host of) a quit confirmation
         // dialog. `App`'s `Drop` also sweeps every window in `self.windows`
         // (including the popup's) on actual process exit, so this only
         // matters for the confirm-quit path below, not orphaned ptys.
         self.destroy_scratch_terminal();
-        if !self.config.confirm_quit {
+        if request.exits_unasked(self.config.confirm_quit) {
             event_loop.exit();
             return;
         }

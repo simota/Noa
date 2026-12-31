@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::floating::{
-    CloseScope, admit_heirs_across, pick_window_float_heir, window_floats_outlive_close,
+    CloseScope, admit_heirs_across, ending_with_orphans, pick_window_float_heir,
+    window_floats_outlive_close,
 };
 use crate::floating::{FloatAnchor, FloatLayout, FloatMetrics, FloatSet, MAX_PER_ANCHOR};
 
@@ -94,6 +95,60 @@ fn a_worker_whose_place_was_taken_is_not_ended_by_the_earlier_question() {
         &named,
         &ended_while_it_holds(MAX_PER_ANCHOR)
     ));
+}
+
+#[test]
+fn a_worker_added_in_another_window_is_not_ended_by_the_earlier_question() {
+    let (window, other_window) = (tab(1), tab(2));
+    let orchestrator = (window, pane(10));
+    let stowed_worker = (other_window, pane(20));
+    let added = (other_window, pane(21));
+    let ended_with = |workers: &[_]| -> HashSet<PaneId> {
+        ending_with_orphans(vec![orchestrator], vec![stowed_worker], workers)
+            .into_iter()
+            .map(|(_, pane)| pane)
+            .collect()
+    };
+
+    let named = ended_with(&[(stowed_worker, orchestrator)]);
+    assert_eq!(named, sessions(&[10, 20]));
+    let now = ended_with(&[(stowed_worker, orchestrator), (added, stowed_worker)]);
+    assert_eq!(now, sessions(&[10, 20, 21]));
+    assert!(ends_an_unnamed_session(&named, &now));
+}
+
+#[test]
+fn a_float_kept_by_its_window_still_ends_with_the_worker_it_works_for() {
+    let closing_tab = tab(1);
+    let orchestrator = (closing_tab, pane(10));
+    let kept_float = (closing_tab, pane(11));
+    let stowed_worker = (tab(2), pane(20));
+    assert_eq!(
+        ending_with_orphans(
+            vec![orchestrator],
+            vec![stowed_worker],
+            &[(stowed_worker, orchestrator), (kept_float, stowed_worker)],
+        ),
+        vec![orchestrator, stowed_worker, kept_float]
+    );
+}
+
+#[test]
+fn closing_the_last_tab_ends_every_session_as_a_quit_does() {
+    let ended = sessions(&[1, 2]);
+    assert!(every_tab_ends([pane(1), pane(2)].into_iter(), &ended));
+    assert!(!every_tab_ends([pane(1), pane(3)].into_iter(), &ended));
+}
+
+#[test]
+fn a_quit_question_asked_again_never_exits_whatever_confirm_quit_says() {
+    for confirm_quit in [true, false] {
+        assert!(!QuitRequest::AskAgain.exits_unasked(confirm_quit));
+        assert_eq!(
+            QuitRequest::Command.exits_unasked(confirm_quit),
+            !confirm_quit
+        );
+    }
 }
 
 #[test]

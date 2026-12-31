@@ -1,0 +1,585 @@
+use std::net::Ipv6Addr;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+
+use super::files::{PrivateDir, check_control_path, check_socket_path, remove_stale_socket};
+use super::quote::{client_path, config_word, forward_field, proxy_command};
+use super::{DeviceKey, Doing, Process, SSH, SshError, UserName, output};
+use crate::device::{DeviceName, PublicKey};
+use crate::hub;
+
+const COMMON_OPTIONS: [&str; 7] = [
+    "IdentitiesOnly=yes",
+    "IdentityAgent=none",
+    "BatchMode=yes",
+    "StrictHostKeyChecking=yes",
+    "UpdateHostKeys=no",
+    "ServerAliveInterval=5",
+    "ServerAliveCountMax=3",
+];
+const KEYSTROKE_OPTION: &str = "ObscureKeystrokeTiming=no";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubAddress {
+    user: Option<UserName>,
+    host: String,
+    port: Option<u16>,
+}
+
+impl FromStr for HubAddress {
+    type Err = SshError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (user, rest) = match text.split_once('@') {
+            Some((user, rest)) => {
+                let user = user.parse().map_err(|_| SshError::InvalidHubAddress)?;
+                (Some(user), rest)
+            }
+            None => (None, text),
+        };
+        parse_host(rest)
+            .map(|(host, port)| Self { user, host, port })
+            .ok_or(SshError::InvalidHubAddress)
+    }
+}
+
+fn parse_host(text: &str) -> Option<(String, Option<u16>)> {
+    let (host, port) = match text.strip_prefix('[') {
+        Some(rest) => {
+            let (host, port) = rest.split_once(']')?;
+            host.parse::<Ipv6Addr>().ok()?;
+            let port = match port {
+                "" => None,
+                port => Some(port.strip_prefix(':')?),
+            };
+            (host, port)
+        }
+        None => {
+            let (host, port) = match text.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (text, None),
+            };
+            let valid = |byte: u8| byte.is_ascii_alphanumeric() || b".-_".contains(&byte);
+            if host.is_empty() || host.starts_with('-') || !host.bytes().all(valid) {
+                return None;
+            }
+            (host, port)
+        }
+    };
+    let port = match port {
+        Some(digits) if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Some(digits.parse().ok().filter(|port| *port != 0)?)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    Some((host.to_owned(), port))
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    arguments: Vec<String>,
+}
+
+impl Client {
+    pub fn new(key: &DeviceKey) -> Result<Self, SshError> {
+        let knows_keystroke_option = Command::new(SSH)
+            .args(["-G", "-F", "none", "-o", KEYSTROKE_OPTION, "host"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .doing(format!("cannot run {SSH}"))?
+            .success();
+        Self::with_keystroke_option(key, knows_keystroke_option)
+    }
+
+    fn with_keystroke_option(key: &DeviceKey, known: bool) -> Result<Self, SshError> {
+        let mut arguments = vec!["-F".to_owned(), "none".to_owned()];
+        for option in COMMON_OPTIONS
+            .into_iter()
+            .chain(known.then_some(KEYSTROKE_OPTION))
+        {
+            push_option(&mut arguments, option);
+        }
+        let file = config_word(&client_path(key.file())?);
+        push_option(&mut arguments, &format!("IdentityFile={file}"));
+        Ok(Self { arguments })
+    }
+}
+
+fn push_option(arguments: &mut Vec<String>, option: &str) {
+    arguments.extend(["-o".to_owned(), option.to_owned()]);
+}
+
+#[derive(Debug)]
+struct Link {
+    arguments: Vec<String>,
+    host: String,
+    control: PathBuf,
+}
+
+impl Link {
+    fn new(
+        client: &Client,
+        known_hosts: &Path,
+        control: &Path,
+        host: String,
+    ) -> Result<Self, SshError> {
+        check_control_path(control)?;
+        let mut arguments = client.arguments.clone();
+        let known_hosts = config_word(&client_path(known_hosts)?);
+        push_option(&mut arguments, &format!("UserKnownHostsFile={known_hosts}"));
+        arguments.extend(["-S".to_owned(), client_path(control)?, "-T".to_owned()]);
+        Ok(Self {
+            arguments,
+            host,
+            control: control.to_owned(),
+        })
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(SSH);
+        command
+            .args(&self.arguments)
+            .args(arguments)
+            .args(["--", &self.host])
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        command
+    }
+
+    fn master(&self) -> Command {
+        self.command(&["-o", "ControlMaster=yes", "-N"])
+    }
+
+    fn start(&self, stderr: Stdio) -> Result<Process, SshError> {
+        remove_stale_socket(&self.control)?;
+        Process::spawn(self.master().stderr(stderr))
+    }
+
+    fn control(&self, operation: &str) -> Command {
+        self.command(&["-O", operation])
+    }
+
+    fn is_up(&self) -> Result<bool, SshError> {
+        match output(&mut self.control("check"), "") {
+            Ok(_) => Ok(true),
+            Err(SshError::Failed { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn stop(&self) -> Result<(), SshError> {
+        output(&mut self.control("exit"), "").map(drop)
+    }
+}
+
+#[derive(Debug)]
+pub struct HubLink {
+    client: Client,
+    link: Link,
+}
+
+impl HubLink {
+    pub fn new(
+        client: &Client,
+        address: &HubAddress,
+        known_hosts: &Path,
+        control: &Path,
+    ) -> Result<Self, SshError> {
+        let mut link = Link::new(client, known_hosts, control, address.host.clone())?;
+        if let Some(user) = &address.user {
+            link.arguments.extend(["-l".to_owned(), user.to_string()]);
+        }
+        if let Some(port) = address.port {
+            link.arguments.extend(["-p".to_owned(), port.to_string()]);
+        }
+        Ok(Self {
+            client: client.clone(),
+            link,
+        })
+    }
+
+    pub fn master(&self) -> Command {
+        self.link.master()
+    }
+
+    pub fn start(&self, stderr: Stdio) -> Result<Process, SshError> {
+        self.link.start(stderr)
+    }
+
+    pub fn is_up(&self) -> Result<bool, SshError> {
+        self.link.is_up()
+    }
+
+    pub fn stop(&self) -> Result<(), SshError> {
+        self.link.stop()
+    }
+
+    /// ssh_config(5), ControlPath: without a master, ssh connects by itself. The
+    /// ProxyCommand makes that connection fail.
+    fn session(&self, command: &hub::Command) -> Command {
+        let mut session =
+            self.link
+                .command(&["-o", "ControlMaster=no", "-o", "ProxyCommand=false"]);
+        session.arg(hub_command(command));
+        session
+    }
+
+    pub fn open(
+        &self,
+        command: &hub::Command,
+        stderr: Stdio,
+    ) -> Result<(Process, UnixStream), SshError> {
+        let doing = "cannot make a socket pair";
+        let (ours, theirs) = UnixStream::pair().doing(doing)?;
+        let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
+        let process = Process::spawn(
+            self.session(command)
+                .stdin(stdin)
+                .stdout(OwnedFd::from(theirs))
+                .stderr(stderr),
+        )?;
+        Ok((process, ours))
+    }
+}
+
+fn hub_command(command: &hub::Command) -> String {
+    match command {
+        hub::Command::Register => "noa-hub register".to_owned(),
+        hub::Command::List => "noa-hub list".to_owned(),
+        hub::Command::Accept(id) => format!("noa-hub accept {id}"),
+        hub::Command::Dial(device) => format!("noa-hub dial {device}"),
+    }
+}
+
+#[derive(Debug)]
+pub struct DeviceLink {
+    link: Link,
+}
+
+impl DeviceLink {
+    pub fn new(
+        hub: &HubLink,
+        directory: &PrivateDir,
+        device: &DeviceName,
+        user: &UserName,
+        approved: &PublicKey,
+        control: &Path,
+    ) -> Result<Self, SshError> {
+        let alias = format!("noa-{device}");
+        let known_hosts = directory.write(
+            &format!("{device}.known_hosts"),
+            &format!("{alias} {approved}\n"),
+        )?;
+        let mut link = Link::new(&hub.client, &known_hosts, control, alias.clone())?;
+        let dial = hub.session(&hub::Command::Dial(device.clone()));
+        for option in [
+            "GlobalKnownHostsFile=/dev/null".to_owned(),
+            format!("HostKeyAlias={alias}"),
+            format!("ProxyCommand={}", proxy_command(&dial)),
+        ] {
+            push_option(&mut link.arguments, &option);
+        }
+        link.arguments.extend(["-l".to_owned(), user.to_string()]);
+        Ok(Self { link })
+    }
+
+    pub fn master(&self) -> Command {
+        self.link.master()
+    }
+
+    pub fn start(&self, stderr: Stdio) -> Result<Process, SshError> {
+        self.link.start(stderr)
+    }
+
+    pub fn is_up(&self) -> Result<bool, SshError> {
+        self.link.is_up()
+    }
+
+    pub fn stop(&self) -> Result<(), SshError> {
+        self.link.stop()
+    }
+
+    pub fn forward(&self, socket: &Path, port: u16) -> Result<(), SshError> {
+        let mut command = self.forward_command(socket, port)?;
+        remove_stale_socket(socket)?;
+        output(&mut command, "").map(drop)
+    }
+
+    fn forward_command(&self, socket: &Path, port: u16) -> Result<Command, SshError> {
+        check_socket_path(socket)?;
+        let socket = forward_field(&client_path(socket)?);
+        let forward = format!("{socket}:127.0.0.1:{port}");
+        Ok(self.link.command(&["-O", "forward", "-L", &forward]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::TempDir;
+    use super::*;
+
+    const APPROVED: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Fixture {
+        temp: TempDir,
+        directory: PrivateDir,
+        hub: HubLink,
+    }
+
+    impl Fixture {
+        fn new(address: &str) -> Self {
+            let temp = TempDir::new();
+            let directory = PrivateDir::open(&temp.0.join("a %b")).unwrap();
+            let key = DeviceKey::load_or_create(directory.path()).unwrap();
+            let hub = HubLink::new(
+                &Client::with_keystroke_option(&key, true).unwrap(),
+                &address.parse().unwrap(),
+                Path::new("/home/me/.ssh/known_hosts"),
+                &directory.path().join("hub"),
+            )
+            .unwrap();
+            Self {
+                temp,
+                directory,
+                hub,
+            }
+        }
+
+        fn device(&self) -> DeviceLink {
+            DeviceLink::new(
+                &self.hub,
+                &self.directory,
+                &"home-mini".parse().unwrap(),
+                &"owner".parse().unwrap(),
+                &APPROVED.parse().unwrap(),
+                &self.directory.path().join("device"),
+            )
+            .unwrap()
+        }
+
+        fn arguments(&self, command: &Command) -> Vec<String> {
+            assert_eq!(command.get_program(), SSH);
+            let temp = self.temp.0.to_str().unwrap();
+            command
+                .get_args()
+                .map(|argument| argument.to_str().unwrap().replace(temp, "TEMP"))
+                .collect()
+        }
+    }
+
+    fn common(known_hosts: &str, control: &str) -> Vec<String> {
+        let known_hosts = format!("UserKnownHostsFile=\"{known_hosts}\"");
+        let mut arguments = vec!["-F", "none"];
+        for option in [
+            "IdentitiesOnly=yes",
+            "IdentityAgent=none",
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "UpdateHostKeys=no",
+            "ServerAliveInterval=5",
+            "ServerAliveCountMax=3",
+            "ObscureKeystrokeTiming=no",
+            "IdentityFile=\"TEMP/a %%b/device_ed25519\"",
+            &known_hosts,
+        ] {
+            arguments.extend(["-o", option]);
+        }
+        arguments.extend(["-S", control, "-T"]);
+        arguments.into_iter().map(str::to_owned).collect()
+    }
+
+    fn with(mut arguments: Vec<String>, more: &[&str]) -> Vec<String> {
+        arguments.extend(more.iter().map(|&argument| argument.to_owned()));
+        arguments
+    }
+
+    #[test]
+    fn the_hub_link_checks_the_users_known_hosts() {
+        let fixture = Fixture::new("noa@hub.example:2222");
+        let base = with(
+            common("/home/me/.ssh/known_hosts", "TEMP/a %%b/hub"),
+            &["-l", "noa", "-p", "2222"],
+        );
+        let master = fixture.arguments(&fixture.hub.master());
+        let expected = ["-o", "ControlMaster=yes", "-N", "--", "hub.example"];
+        assert_eq!(master, with(base.clone(), &expected));
+
+        for operation in ["check", "exit"] {
+            let control = fixture.arguments(&fixture.hub.link.control(operation));
+            let expected = ["-O", operation, "--", "hub.example"];
+            assert_eq!(control, with(base.clone(), &expected));
+        }
+
+        let dial = hub::Command::Dial("office".parse().unwrap());
+        let session = fixture.arguments(&fixture.hub.session(&dial));
+        let expected = [
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ProxyCommand=false",
+            "--",
+            "hub.example",
+            "noa-hub dial office",
+        ];
+        assert_eq!(session, with(base, &expected));
+    }
+
+    #[test]
+    fn the_hub_reads_back_each_command() {
+        for command in [
+            hub::Command::Register,
+            hub::Command::List,
+            hub::Command::Accept(ID.parse().unwrap()),
+            hub::Command::Dial("office".parse().unwrap()),
+        ] {
+            let text = hub_command(&command);
+            assert_eq!(hub::Command::parse(&text), Some(command));
+        }
+    }
+
+    #[test]
+    fn the_device_link_goes_through_the_hub_and_knows_one_key() {
+        let fixture = Fixture::new("hub.example");
+        let device = fixture.device();
+        let known_hosts = fixture.directory.path().join("home-mini.known_hosts");
+        assert_eq!(
+            std::fs::read_to_string(known_hosts).unwrap(),
+            format!("noa-home-mini {APPROVED}\n")
+        );
+
+        let dial: Vec<String> = with(
+            common("/home/me/.ssh/known_hosts", "TEMP/a %%b/hub"),
+            &[
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ProxyCommand=false",
+                "--",
+                "hub.example",
+                "noa-hub dial home-mini",
+            ],
+        )
+        .iter()
+        .map(|word| format!("'{}'", word.replace('%', "%%")))
+        .collect();
+        let proxy = format!("ProxyCommand='/usr/bin/ssh' {}", dial.join(" "));
+        let base = with(
+            common("TEMP/a %%b/home-mini.known_hosts", "TEMP/a %%b/device"),
+            &[
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "HostKeyAlias=noa-home-mini",
+                "-o",
+                &proxy,
+                "-l",
+                "owner",
+            ],
+        );
+        let expected = ["-o", "ControlMaster=yes", "-N", "--", "noa-home-mini"];
+        assert_eq!(
+            fixture.arguments(&device.master()),
+            with(base.clone(), &expected)
+        );
+        for operation in ["check", "exit"] {
+            let expected = ["-O", operation, "--", "noa-home-mini"];
+            assert_eq!(
+                fixture.arguments(&device.link.control(operation)),
+                with(base.clone(), &expected)
+            );
+        }
+
+        let socket = fixture.directory.path().join("s:1");
+        let forward = device.forward_command(&socket, 61771).unwrap();
+        let expected = [
+            "-O",
+            "forward",
+            "-L",
+            r"TEMP/a %%b/s\:1:127.0.0.1:61771",
+            "--",
+            "noa-home-mini",
+        ];
+        assert_eq!(fixture.arguments(&forward), with(base, &expected));
+    }
+
+    #[test]
+    fn the_keystroke_option_is_given_only_to_an_ssh_that_knows_it() {
+        let temp = TempDir::new();
+        let key = DeviceKey::load_or_create(&temp.0).unwrap();
+        let given = |client: &Client| {
+            client
+                .arguments
+                .iter()
+                .any(|argument| argument == KEYSTROKE_OPTION)
+        };
+        assert!(!given(&Client::with_keystroke_option(&key, false).unwrap()));
+
+        let accepted = Command::new(SSH)
+            .args(["-G", "-F", "none"])
+            .args(Client::new(&key).unwrap().arguments)
+            .arg("host")
+            .output()
+            .unwrap();
+        assert!(accepted.status.success(), "{accepted:?}");
+    }
+
+    #[test]
+    fn a_socket_path_that_is_too_long_never_reaches_ssh() {
+        let fixture = Fixture::new("hub");
+        let long = fixture.directory.path().join("x".repeat(104));
+        let error = fixture.device().forward(&long, 1).unwrap_err();
+        assert!(matches!(error, SshError::SocketPathTooLong { .. }));
+        let address = "hub".parse().unwrap();
+        let error = HubLink::new(&fixture.hub.client, &address, &long, &long).unwrap_err();
+        assert!(matches!(error, SshError::SocketPathTooLong { .. }));
+    }
+
+    #[test]
+    fn a_hub_address_is_a_host_with_an_optional_user_and_port() {
+        let parts = |text: &str| {
+            let address: HubAddress = text.parse().unwrap();
+            let user = address.user.map(|user| user.to_string());
+            (user, address.host, address.port)
+        };
+        let noa = Some("noa".to_owned());
+        assert_eq!(parts("hub"), (None, "hub".into(), None));
+        assert_eq!(parts("noa@hub"), (noa.clone(), "hub".into(), None));
+        assert_eq!(
+            parts("noa@203.0.113.7:443"),
+            (noa, "203.0.113.7".into(), Some(443))
+        );
+        assert_eq!(parts("[::1]"), (None, "::1".into(), None));
+        assert_eq!(parts("[::1]:22"), (None, "::1".into(), Some(22)));
+        for bad in [
+            "",
+            "@hub",
+            "noa@",
+            "-oProxyCommand=id",
+            "noa@-hub",
+            "-x@hub",
+            "hub:",
+            "hub:0",
+            "hub:+22",
+            "hub:65536",
+            "::1",
+            "[::1",
+            "[::1]22",
+            "[hub]",
+            "hub name",
+            "hub;id",
+            "ssh://hub",
+            "a@b@hub",
+        ] {
+            assert!(bad.parse::<HubAddress>().is_err(), "{bad:?}");
+        }
+    }
+}

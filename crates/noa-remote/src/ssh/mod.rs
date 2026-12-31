@@ -1,0 +1,124 @@
+mod client;
+mod files;
+mod key;
+mod process;
+mod quote;
+mod sshd;
+mod user;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+pub use client::{Client, DeviceLink, HubAddress, HubLink};
+pub use files::PrivateDir;
+pub use key::{DeviceKey, fingerprint};
+pub use process::Process;
+pub use sshd::{ForceCommand, InnerSshd, SshdSession};
+pub use user::UserName;
+
+const SSH: &str = "/usr/bin/ssh";
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+const SSHD: &str = "/usr/sbin/sshd";
+
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    #[error("{0} must be a directory of this user, with mode 0700 and not a symlink")]
+    UnsafeDirectory(PathBuf),
+    #[error("{0} must be a file of this user, with mode 0600 and not a symlink")]
+    UnsafeKey(PathBuf),
+    #[error("{0} is not an ed25519 key without a passphrase")]
+    NotADeviceKey(PathBuf),
+    #[error("OpenSSH cannot take the path {path:?}: {reason}")]
+    UnusablePath { path: PathBuf, reason: &'static str },
+    #[error("the socket path {path} has {length} bytes, and at most {limit} fit")]
+    SocketPathTooLong {
+        path: PathBuf,
+        length: usize,
+        limit: usize,
+    },
+    #[error("a process is listening on {0}")]
+    SocketInUse(PathBuf),
+    #[error("{0} is not a socket")]
+    NotASocket(PathBuf),
+    #[error("a hub address is [user@]host[:port], with an IPv6 host in brackets")]
+    InvalidHubAddress,
+    #[error("a user name is made of a-z, A-Z, 0-9, '.', '_' and '-', and does not start with '-'")]
+    InvalidUserName,
+    #[error("a forced command has no control characters")]
+    InvalidForceCommand,
+    #[error("{SSHD} does not exist: install the package openssh-server")]
+    NoSshd,
+    #[error("{program} failed: {message}")]
+    Failed { program: String, message: String },
+    #[error("{doing}: {source}")]
+    Io { doing: String, source: io::Error },
+}
+
+trait Doing<T> {
+    fn doing(self, doing: impl Into<String>) -> Result<T, SshError>;
+}
+
+impl<T> Doing<T> for io::Result<T> {
+    fn doing(self, doing: impl Into<String>) -> Result<T, SshError> {
+        self.map_err(|source| SshError::Io {
+            doing: doing.into(),
+            source,
+        })
+    }
+}
+
+fn output(command: &mut Command, input: &str) -> Result<String, SshError> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let doing = || format!("cannot run {program}");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .doing(doing())?;
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().doing(doing())?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(SshError::Failed { program, message });
+    }
+    written.doing(doing())?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod testing {
+    use std::fs::{self, DirBuilder};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub(super) struct TempDir(pub(super) PathBuf);
+
+    impl TempDir {
+        pub(super) fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            loop {
+                let number = NEXT.fetch_add(1, Ordering::Relaxed);
+                let name = format!("nr{}-{number}", std::process::id());
+                let path = std::env::temp_dir().join(name);
+                match DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("cannot create {}: {error}", path.display()),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}

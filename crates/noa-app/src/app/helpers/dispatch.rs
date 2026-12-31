@@ -410,6 +410,7 @@ pub(crate) fn command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::NewTab
         | AppCommand::NewWindow
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::ToggleCommandPalette
         | AppCommand::OpenThemePicker
         | AppCommand::OpenSettings
@@ -569,6 +570,7 @@ pub(crate) fn overview_command_scope(command: AppCommand) -> CommandScope {
         | AppCommand::ComposePrompt
         | AppCommand::ReadOutput
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::OpenThemePicker
         | AppCommand::OpenSettings
         | AppCommand::ToggleProcessMonitor

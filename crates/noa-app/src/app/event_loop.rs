@@ -490,6 +490,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
             UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
+            UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.

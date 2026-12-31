@@ -231,6 +231,7 @@ fn command_opens_overlay(command: AppCommand) -> bool {
             | AppCommand::ToggleCommandPalette
             | AppCommand::OpenThemePicker
             | AppCommand::OpenSettings
+            | AppCommand::OpenRemoteDevices
             | AppCommand::ToggleProcessMonitor
     )
 }

@@ -484,6 +484,10 @@ impl RemoteHost {
         }
     }
 
+    pub(super) fn state(&self) -> &HostState {
+        &self.status.state
+    }
+
     pub(super) fn has_session(&self) -> bool {
         self.sessions.any()
     }
@@ -616,6 +620,7 @@ impl App {
                 events(UserEvent::RemoteHost(RemoteHostEvent::SystemWoke));
             })));
         }
+        self.refresh_remote_devices();
     }
 
     pub(super) fn on_remote_host_event(&mut self, event: RemoteHostEvent) {
@@ -624,6 +629,7 @@ impl App {
                 if let Some(body) = self.remote_host.hear(run, notice, Instant::now()) {
                     crate::notification::post_notification(None, &body);
                 }
+                self.refresh_remote_devices();
             }
             RemoteHostEvent::SessionsChanged => {
                 let snapshots = Arc::clone(&self.remote_host.sessions.snapshots);

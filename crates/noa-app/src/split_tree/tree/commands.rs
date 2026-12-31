@@ -51,6 +51,7 @@ pub fn resolve_pane_command_target(
         | AppCommand::NewTab
         | AppCommand::NewWindow
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::ToggleTabOverview
         | AppCommand::ToggleCommandPalette
         | AppCommand::OpenThemePicker

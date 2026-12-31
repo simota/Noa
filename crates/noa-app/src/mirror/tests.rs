@@ -5,12 +5,14 @@ use noa_ipc::layout::{
     FloatLayout, FloatState, LayoutChange, LayoutNode, SplitChild, SplitOrientation as HostSplit,
     TabLayout, WindowLayout,
 };
+use noa_ipc::push::QueuedNotification;
+use noa_ipc::{Broadcaster, EventMask};
 
 use super::{
     Changes, DeviceMirror, HiddenPane, HostPaneId, HostTabId, HostWindowId, LayoutFault,
     RefusedWindow, Step, TabPanes,
 };
-use crate::split_tree::{PaneId, SplitOrientation, SplitTree, close_pane};
+use crate::split_tree::{MAX_PANES_PER_TAB, PaneId, SplitOrientation, SplitTree, close_pane};
 
 const INSTANCE: &str = "first start";
 const FIRST_LOCAL: u64 = 10_000;
@@ -151,6 +153,10 @@ impl LocalWindows {
                     placed.contains(local),
                     "{local:?} has no place after {step:?}"
                 );
+            }
+            for tab in self.tabs.values() {
+                let splits = tree_panes(&tab.panes.tree).len();
+                assert!(splits <= MAX_PANES_PER_TAB, "{splits} splits: {step:?}");
             }
         }
         let placed = self.placed();
@@ -307,37 +313,60 @@ fn whole_tree(node: &LayoutNode) -> SplitTree {
 }
 
 fn picture_without(windows: &[WindowLayout], hidden: &BTreeSet<HostPaneId>) -> Picture {
+    picture_with_lone_floats(windows, hidden, &BTreeSet::new())
+}
+
+fn has_visible_split(tab: &TabLayout, hidden: &BTreeSet<HostPaneId>) -> bool {
+    node_panes(&tab.root)
+        .iter()
+        .any(|pane| !hidden.contains(pane))
+}
+
+fn picture_with_lone_floats(
+    windows: &[WindowLayout],
+    hidden: &BTreeSet<HostPaneId>,
+    lone_floats: &BTreeSet<HostPaneId>,
+) -> Picture {
     let mut picture = Picture::new();
     for window in windows {
         let tabs: Vec<TabPicture> = window
             .tabs
             .iter()
             .filter_map(|tab| {
+                let with_split = has_visible_split(tab, hidden);
+                let mut floats: Vec<_> = tab
+                    .floats
+                    .iter()
+                    .filter(|float| {
+                        let pane = float.pane_id.0;
+                        !hidden.contains(&pane) && (with_split || lone_floats.contains(&pane))
+                    })
+                    .map(|float| {
+                        (
+                            float.pane_id.0,
+                            float.state,
+                            [float.x, float.y, float.w, float.h],
+                        )
+                    })
+                    .collect();
                 let mut tree = whole_tree(&tab.root);
-                for pane in node_panes(&tab.root) {
-                    if hidden.contains(&pane)
-                        && close_pane(&mut tree, PaneId::new(pane)).tab_should_close
-                    {
-                        return None;
+                if with_split {
+                    for pane in node_panes(&tab.root) {
+                        if hidden.contains(&pane) {
+                            close_pane(&mut tree, PaneId::new(pane));
+                        }
                     }
+                } else if floats.is_empty() {
+                    return None;
+                } else {
+                    tree = SplitTree::leaf(PaneId::new(floats.remove(0).0));
                 }
                 Some(TabPicture {
                     tab: tab.window_id.0,
                     title: tab.title.clone(),
                     operated_by: tab.operated_by.clone(),
                     tree_of_host_ids: tree,
-                    floats: tab
-                        .floats
-                        .iter()
-                        .filter(|float| !hidden.contains(&float.pane_id.0))
-                        .map(|float| {
-                            (
-                                float.pane_id.0,
-                                float.state,
-                                [float.x, float.y, float.w, float.h],
-                            )
-                        })
-                        .collect(),
+                    floats,
                 })
             })
             .collect();
@@ -524,6 +553,25 @@ fn tabs_that_trade_panes_never_leave_one_without_a_place() {
             tab(12, pane(1)),
         ],
     );
+    let steps = bench.receive(vec![traded.clone()], &[]);
+    assert!(!attaches_or_drops(&steps), "{steps:?}");
+    assert_eq!(bench.local.kept_interim_places, 1);
+    bench.assert_shows(&[traded], &[]);
+}
+
+#[test]
+fn tabs_that_trade_many_floats_never_exceed_the_splits_of_a_tab() {
+    let crowded = |id, root| TabLayout {
+        floats: (100..140).map(float).collect(),
+        ..tab(id, root)
+    };
+    let nine = |first: u64| row(first..=first + 8);
+    let mut bench = Bench::showing(vec![window(
+        1,
+        1,
+        vec![crowded(10, nine(1)), tab(20, nine(11))],
+    )]);
+    let traded = window(1, 2, vec![tab(10, nine(11)), crowded(20, nine(1))]);
     let steps = bench.receive(vec![traded.clone()], &[]);
     assert!(!attaches_or_drops(&steps), "{steps:?}");
     assert_eq!(bench.local.kept_interim_places, 1);
@@ -785,7 +833,46 @@ fn a_float_goes_and_comes_back_with_the_splits_below_it() {
     bench.hide(2);
     bench.hide(3);
     bench.reveal(3);
-    bench.assert_shows(&host, &[]);
+    assert_eq!(bench.hidden_panes(), [1, 2]);
+}
+
+#[test]
+fn a_float_that_is_revealed_alone_fills_its_tab_and_leaves_the_splits_hidden() {
+    let mut boards = tab(10, split(0.5, pane(1), pane(2)));
+    boards.floats = vec![float(3), float(4), float(5)];
+    let host = [window(1, 1, vec![boards, tab(11, pane(6))])];
+    let mut bench = Bench::showing(host.to_vec());
+    for pane in [3, 1, 2] {
+        bench.hide(pane);
+    }
+    assert_eq!(bench.hidden_panes(), [1, 2, 3, 4, 5]);
+
+    bench.reveal(4);
+    assert_eq!(bench.local.trees()[&10], leaf(4));
+    assert_eq!(bench.hidden_panes(), [1, 2, 3, 5]);
+    assert_eq!(bench.mirror.divider_change(10, &[], 0.5), None);
+    bench.reveal(3);
+    assert_eq!(bench.hidden_panes(), [1, 2, 5]);
+    let local = bench.mirror.local_pane(4);
+
+    let mut resized = host[0].clone();
+    resized.revision = 2;
+    resized.tabs[0].root = split(0.7, pane(1), pane(2));
+    bench.receive(vec![resized.clone()], &[]);
+    assert_eq!(bench.replace(vec![resized.clone()], INSTANCE), []);
+    assert_eq!(bench.hidden_panes(), [1, 2, 5]);
+
+    bench.reveal(2);
+    bench.assert_shows(std::slice::from_ref(&resized), &[1]);
+    assert_eq!(bench.mirror.local_pane(4), local);
+    bench.hide(2);
+    assert_eq!(bench.hidden_panes(), [1, 2, 3, 4, 5]);
+
+    bench.reveal(5);
+    bench.hide(5);
+    assert_eq!(bench.local.windows[&1], [11]);
+    bench.reveal(1);
+    bench.assert_shows(&[resized], &[2, 5]);
 }
 
 #[test]
@@ -853,6 +940,54 @@ fn a_move_whose_windows_arrive_apart_keeps_the_pane() {
     let emptied = window(1, 2, vec![tab(10, pane(4))]);
     bench.receive(vec![emptied.clone()], &[]);
     bench.assert_shows(&[emptied, target], &[2]);
+}
+
+#[test]
+fn a_tab_that_moves_keeps_its_panes_when_its_new_window_changes_before_it_is_sent() {
+    let broadcaster = Broadcaster::new();
+    let (connection, queue) = broadcaster.register_connection();
+    broadcaster
+        .add_subscription(connection, EventMask::LAYOUT, None)
+        .unwrap();
+    let mut bench = Bench {
+        mirror: mirror(),
+        local: LocalWindows::default(),
+    };
+    let receive_queued = |bench: &mut Bench| -> Vec<Step> {
+        let mut steps = Vec::new();
+        for item in queue.drain() {
+            let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                ..
+            } = item
+            else {
+                panic!("only layouts are sent");
+            };
+            steps.extend(bench.receive(windows, &removed_window_group_ids));
+        }
+        steps
+    };
+    let moving = tab(10, split(0.5, pane(1), pane(2)));
+    let before = vec![
+        window(1, 1, vec![moving.clone(), tab(11, pane(3))]),
+        window(2, 1, vec![tab(20, pane(4))]),
+    ];
+    broadcaster.broadcast_layout(before, Vec::new());
+    receive_queued(&mut bench);
+    bench.hide(2);
+    let local = bench.mirror.local_pane(1);
+
+    let left = window(1, 2, vec![tab(11, pane(3))]);
+    let mut joined = window(2, 2, vec![tab(20, pane(4)), moving]);
+    broadcaster.broadcast_layout(vec![left.clone(), joined.clone()], Vec::new());
+    joined.tabs[0].title = "renamed".into();
+    broadcaster.broadcast_layout(vec![joined.clone()], Vec::new());
+
+    let steps = receive_queued(&mut bench);
+    assert!(!attaches_or_drops(&steps), "{steps:?}");
+    assert_eq!(bench.mirror.local_pane(1), local);
+    bench.assert_shows(&[left, joined], &[2]);
 }
 
 #[test]
@@ -1274,6 +1409,8 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
     let mut dice = Dice(0x6d69_7272_6f72);
     let mut host = Host::new();
     let mut hidden: BTreeSet<HostPaneId> = BTreeSet::new();
+    let mut lone_floats: BTreeSet<HostPaneId> = BTreeSet::new();
+    let mut lone_float_batches = 0;
     let mut bench = Bench {
         mirror: DeviceMirror::new(host.instance(), {
             let next = AtomicU64::new(FIRST_LOCAL);
@@ -1316,7 +1453,22 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
                     .collect();
                 assert_eq!(bench.receive(superseded, &[]), []);
             }
-            5..=7 => {
+            5 => {
+                let with_floats: Vec<&TabLayout> =
+                    host.tabs().filter(|tab| !tab.floats.is_empty()).collect();
+                if !with_floats.is_empty() {
+                    let tab = with_floats[dice.below(with_floats.len())];
+                    for pane in node_panes(&tab.root) {
+                        hidden.insert(pane);
+                        bench.hide(pane);
+                    }
+                    let float = tab.floats[dice.below(tab.floats.len())].pane_id.0;
+                    hidden.remove(&float);
+                    lone_floats.insert(float);
+                    bench.reveal(float);
+                }
+            }
+            6..=7 => {
                 if let Some(pane) = host.any_pane(&mut dice) {
                     hidden.insert(pane);
                     bench.hide(pane);
@@ -1338,9 +1490,8 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
                         .tabs()
                         .find(|tab| all_panes(tab).contains(&pane))
                         .unwrap();
-                    let splits = node_panes(&tab.root);
-                    if splits.iter().all(|split| hidden.contains(split)) {
-                        hidden.retain(|pane| !splits.contains(pane));
+                    if !has_visible_split(tab, &hidden) {
+                        lone_floats.insert(pane);
                     }
                     bench.reveal(pane);
                 }
@@ -1358,9 +1509,16 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
         let open: BTreeSet<HostPaneId> = host.tabs().flat_map(all_panes).collect();
         most_panes = most_panes.max(open.len());
         hidden.retain(|pane| open.contains(pane));
+        lone_floats.retain(|pane| {
+            !hidden.contains(pane)
+                && host
+                    .tabs()
+                    .any(|tab| all_panes(tab).contains(pane) && !has_visible_split(tab, &hidden))
+        });
+        lone_float_batches += usize::from(!lone_floats.is_empty());
         assert_eq!(
             bench.local.picture(),
-            picture_without(&host.windows, &hidden),
+            picture_with_lone_floats(&host.windows, &hidden, &lone_floats),
             "batch {batch}"
         );
         let mut held: Vec<WindowLayout> = bench.mirror.windows().cloned().collect();
@@ -1387,4 +1545,5 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
     assert!(host.starts > 1);
     assert!(most_panes >= 20, "{most_panes}");
     assert!(bench.local.kept_interim_places > 10);
+    assert!(lone_float_batches > 100, "{lone_float_batches}");
 }

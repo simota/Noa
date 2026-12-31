@@ -133,6 +133,7 @@ pub struct DeviceMirror {
     instance: String,
     windows: BTreeMap<HostWindowId, HeldWindow>,
     hidden: BTreeSet<HostPaneId>,
+    floats_without_splits: BTreeSet<HostPaneId>,
     shown: Shown,
     allocate: Box<dyn FnMut() -> PaneId + Send>,
     batches: u64,
@@ -152,6 +153,7 @@ impl DeviceMirror {
             instance: instance.into(),
             windows: BTreeMap::new(),
             hidden: BTreeSet::new(),
+            floats_without_splits: BTreeSet::new(),
             shown: Shown::default(),
             allocate: Box::new(allocate),
             batches: 0,
@@ -196,21 +198,7 @@ impl DeviceMirror {
 
     pub fn reveal(&mut self, pane: HostPaneId) -> Vec<Step> {
         self.hidden.remove(&pane);
-        let places = self.places();
-        let splits: Vec<HostPaneId> = self
-            .placed_tabs(&places)
-            .filter(|(_, _, tab)| places.holds(tab, pane))
-            .flat_map(|(_, _, tab)| {
-                split_panes(&tab.root)
-                    .into_iter()
-                    .filter(|split| places.holds(tab, *split))
-            })
-            .collect();
-        if splits.iter().all(|split| self.hidden.contains(split)) {
-            for split in &splits {
-                self.hidden.remove(split);
-            }
-        }
+        self.floats_without_splits.insert(pane);
         self.show()
     }
 
@@ -353,9 +341,6 @@ impl DeviceMirror {
         self.hidden.retain(|pane| open.contains(pane));
     }
 
-    /// The host sends the two windows of a move apart when one of them changes
-    /// again before it is sent (`PushQueue::remove_superseded_layouts` in
-    /// noa-ipc), so what arrived last says where a tab or pane is.
     fn places(&self) -> Places {
         let mut newest_first: Vec<&HeldWindow> = self.windows.values().collect();
         newest_first.sort_by_key(|held| Reverse(held.arrived_in_batch));
@@ -391,14 +376,21 @@ impl DeviceMirror {
         places.holds(tab, pane) && !self.hidden.contains(&pane)
     }
 
-    fn panes_to_show(&self, places: &Places) -> BTreeSet<HostPaneId> {
+    fn panes_to_show(&mut self, places: &Places) -> BTreeSet<HostPaneId> {
         let mut panes = BTreeSet::new();
+        let mut floats_without_splits = BTreeSet::new();
         for (_, _, tab) in self.placed_tabs(places) {
             let shows = |pane: &HostPaneId| self.shows(places, tab, *pane);
+            let shown = tab_panes(tab).into_iter().filter(shows);
             if split_panes(&tab.root).iter().any(shows) {
-                panes.extend(tab_panes(tab).into_iter().filter(shows));
+                panes.extend(shown);
+            } else {
+                floats_without_splits
+                    .extend(shown.filter(|pane| self.floats_without_splits.contains(pane)));
             }
         }
+        panes.extend(&floats_without_splits);
+        self.floats_without_splits = floats_without_splits;
         panes
     }
 
@@ -419,14 +411,16 @@ impl DeviceMirror {
                     .copied()
                     .filter(|_| places.holds(tab, pane))
             };
-            let Some(tree) = local_tree(&tab.root, &local) else {
-                continue;
-            };
-            let floats = tab
+            let mut floats: Vec<MirrorFloat> = tab
                 .floats
                 .iter()
                 .filter_map(|float| Some(local_float(float, local(float.pane_id.0)?)))
                 .collect();
+            let tree = match local_tree(&tab.root, &local) {
+                Some(tree) => tree,
+                None if floats.is_empty() => continue,
+                None => SplitTree::leaf(floats.remove(0).pane),
+            };
             next.tabs.insert(
                 tab.window_id.0,
                 ShownTab {
@@ -638,6 +632,19 @@ fn local_tree(
     }
 }
 
+impl MirrorFloat {
+    fn over_the_whole_tab(pane: PaneId) -> Self {
+        Self {
+            pane,
+            state: FloatState::Normal,
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        }
+    }
+}
+
 fn local_float(float: &FloatLayout, pane: PaneId) -> MirrorFloat {
     MirrorFloat {
         pane,
@@ -796,13 +803,11 @@ impl Shown {
                     .expect("a tab only waits for a tab that is not set yet"),
             };
             let mut panes = next.tabs[&tab].panes.clone();
-            for local in leaving(tab) {
-                panes.tree = SplitTree::split_even(
-                    SplitOrientation::Horizontal,
-                    panes.tree,
-                    SplitTree::leaf(local),
-                );
-            }
+            panes.floats.extend(
+                leaving(tab)
+                    .into_iter()
+                    .map(MirrorFloat::over_the_whole_tab),
+            );
             steps.push(Step::SetPanes { tab, panes });
             not_yet_home.remove(&tab);
         }

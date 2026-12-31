@@ -809,12 +809,35 @@ fn a_waiting_ratio_is_replaced_across_changes_that_leave_its_divider_alone() {
 
 #[test]
 fn a_waiting_ratio_is_replaced_across_a_pane_moved_within_another_window() {
+    let listed = vec![window(1, 7), window(2, 1), window(3, 1)];
+    let told = vec![with_the_tab_of_window_3(window(2, 2))];
+    assert_replaces_a_ratio_across_a_move_beside_pane_30("elsewhere", listed, told, vec![3]);
+}
+
+#[test]
+fn a_waiting_ratio_is_replaced_across_a_move_beside_a_pane_that_left_its_window() {
+    let listed = vec![with_the_tab_of_window_3(window(1, 6)), window(2, 1)];
+    let told = vec![window(1, 7), with_the_tab_of_window_3(window(2, 2))];
+    assert_replaces_a_ratio_across_a_move_beside_pane_30("left", listed, told, vec![]);
+}
+
+fn with_the_tab_of_window_3(mut joined: WindowLayout) -> WindowLayout {
+    joined.tabs.extend(window(3, 1).tabs);
+    joined
+}
+
+fn assert_replaces_a_ratio_across_a_move_beside_pane_30(
+    name: &str,
+    listed: Vec<WindowLayout>,
+    told: Vec<WindowLayout>,
+    removed: Vec<u64>,
+) {
     let revision = AtomicUsize::new(7);
     let (opens, silence) = gate();
     let host = Host::with(
-        "elsewhere",
+        name,
         Windows {
-            windows: Mutex::new(vec![window(1, 7), window(2, 1), window(3, 1)]),
+            windows: Mutex::new(listed),
             on_apply: Box::new(move |expected, change| {
                 silence();
                 if !matches!(change, LayoutChange::SetRatio { .. }) {
@@ -830,18 +853,16 @@ fn a_waiting_ratio_is_replaced_across_a_pane_moved_within_another_window() {
             ..Windows::default()
         },
     );
-    let link = host.link("elsewhere");
+    let link = host.link(name);
     let (sync, events) = follow(&link);
     next(&events);
-    let mut joined = window(2, 2);
-    joined.tabs.extend(window(3, 1).tabs);
     host.broadcaster
-        .broadcast_layout(vec![joined.clone()], vec![3]);
+        .broadcast_layout(told.clone(), removed.clone());
     assert_eq!(
         next(&events),
         MirrorEvent::Changed {
-            windows: vec![joined],
-            removed: vec![3],
+            windows: told,
+            removed,
         }
     );
 

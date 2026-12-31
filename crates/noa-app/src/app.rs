@@ -88,6 +88,7 @@ mod idle_ember;
 mod input_ops;
 mod text_worker;
 pub(crate) use input_ops::ime_trace_enabled;
+pub(crate) use remote_host::OpenSessions;
 mod ipc;
 mod lifecycle;
 mod linux_tabs;
@@ -100,6 +101,7 @@ mod permission_panel;
 mod quick_terminal;
 mod remote_devices;
 mod remote_host;
+mod remote_layout;
 mod remote_ui;
 mod remote_viewer;
 mod render;
@@ -550,6 +552,7 @@ pub struct App {
     ipc_backends: ipc::BackendSource,
     events: crate::ipc_bridge::EventSink,
     remote_host: remote_host::RemoteHost,
+    remote_layout: remote_layout::RemoteLayout,
     remote_viewer: remote_viewer::RemoteViewer,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
@@ -913,6 +916,7 @@ impl App {
             next_request: Arc::new(AtomicU64::new(1)),
             timeline: ipc::SharedService::new(noa_config::timeline_boards_dir()),
             widgets: ipc::SharedService::new(widgets_dir),
+            clients: OpenSessions::new(events.clone()),
         };
         let ipc_broadcaster = noa_ipc::Broadcaster::new();
         let remote_host = remote_host::RemoteHost::new(
@@ -1045,6 +1049,7 @@ impl App {
             ipc_install_attempted: false,
             ipc_snapshot: None,
             ipc_backends,
+            remote_layout: Default::default(),
             events,
             remote_host,
             remote_viewer,

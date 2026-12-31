@@ -44,6 +44,7 @@ pub(super) struct BackendSource {
     pub(super) next_request: Arc<AtomicU64>,
     pub(super) timeline: SharedService<crate::timeline::TimelineHandle>,
     pub(super) widgets: SharedService<crate::widget::WidgetHandle>,
+    pub(super) clients: OpenSessions,
 }
 
 impl BackendSource {
@@ -66,6 +67,7 @@ impl BackendSource {
                     .inspect_err(|err| log::warn!("widgets: service not started: {err}"))
                     .ok()
             }),
+            clients: self.clients.clone(),
         }
     }
 }
@@ -312,10 +314,9 @@ impl App {
     /// Gated on the server or a remote viewer's session actually running, so a
     /// disabled server costs nothing (spec "Zero overhead when disabled").
     pub(super) fn sync_ipc_snapshot(&mut self) {
-        let is_served = self.ipc_server.is_some() || self.remote_host.has_session();
         match next_snapshot(
             self.ipc_snapshot,
-            is_served,
+            self.ipc_is_served(),
             || self.ipc_structural_signature(),
             Instant::now(),
         ) {
@@ -432,6 +433,15 @@ impl App {
                 ));
                 terminals.insert(key, surface.terminal.clone());
             }
+            for (window_id, state) in &self.windows {
+                for float in state.floats.floats() {
+                    if let Some(surface) = state.surfaces.get(&float.id) {
+                        terminals
+                            .entry((u64::from(*window_id), float.id.get()))
+                            .or_insert_with(|| surface.terminal.clone());
+                    }
+                }
+            }
             let previous = std::mem::replace(&mut shared.panels, Arc::new(panels));
             shared.terminals = terminals;
             let stale_attach_keys = stale_registry_keys(shared.attach_panes.keys(), &live_keys);
@@ -480,7 +490,17 @@ impl App {
         }
     }
 
-    pub(super) fn expire_ipc_snapshot(&mut self) {
+    pub(super) fn publish_ipc_snapshots(&mut self) {
+        self.expire_ipc_snapshot();
+        self.sync_ipc_snapshot();
+        self.sync_remote_layout();
+    }
+
+    fn ipc_is_served(&self) -> bool {
+        self.ipc_server.is_some() || self.remote_host.has_session()
+    }
+
+    fn expire_ipc_snapshot(&mut self) {
         if let Some(published) = &mut self.ipc_snapshot {
             published.signature = None;
         }
@@ -600,8 +620,7 @@ impl App {
                 self.close_pane(event_loop, window_id, pane_id);
                 // Like a spawn: a client listing right after this reply must
                 // no longer see the pane.
-                self.expire_ipc_snapshot();
-                self.sync_ipc_snapshot();
+                self.publish_ipc_snapshots();
                 Ok(IpcActionReply::Ok)
             }
             IpcActionKind::SendText {
@@ -645,12 +664,18 @@ impl App {
                     // answers. The drop is pushed now, before the pane's reply
                     // can come back as a later event on this thread.
                     if self.acknowledge_session_card(window_id, pane_id) {
-                        self.expire_ipc_snapshot();
-                        self.sync_ipc_snapshot();
+                        self.publish_ipc_snapshots();
                     }
                 }
                 Ok(IpcActionReply::Ok)
             }
+            IpcActionKind::ApplyLayout {
+                window_group,
+                expected_revision,
+                change,
+            } => self
+                .apply_remote_layout(event_loop, window_group, expected_revision, change)
+                .map(IpcActionReply::LayoutApplied),
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)
                 .map(IpcActionReply::NewPane),
@@ -795,8 +820,7 @@ impl App {
         }
         // Rebuild the snapshot before replying, so a client that lists panes
         // right after this reply already sees the new worker.
-        self.expire_ipc_snapshot();
-        self.sync_ipc_snapshot();
+        self.publish_ipc_snapshots();
         Ok(ipc_id)
     }
 
@@ -1217,7 +1241,7 @@ impl App {
             .parent
     }
 
-    fn mint_ipc_pane(&self, window_id: WindowId, pane_id: PaneId) -> u64 {
+    pub(super) fn mint_ipc_pane(&self, window_id: WindowId, pane_id: PaneId) -> u64 {
         let id = SessionCardId::new(
             crate::session_store::SessionWindowId(u64::from(window_id)),
             pane_id,
@@ -1391,7 +1415,7 @@ fn split_created(
 /// A float can only hang from a pane of the split layout, so a float worker
 /// that orchestrates in turn hands its workers to the pane it floats over
 /// (the tab's split focus for a tab- or window-anchored float).
-fn float_host(
+pub(super) fn float_host(
     target: PaneId,
     target_anchor: Option<crate::floating::FloatAnchor>,
     split_focus: PaneId,

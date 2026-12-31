@@ -1,5 +1,6 @@
 //! The window layout over a real socket (`docs/specs/remote-control.md` §5.1).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,15 @@ struct Backend {
     windows: Vec<WindowLayout>,
     applied: Mutex<Vec<Applied>>,
     gate: Mutex<Option<Gate>>,
+    sessions: Arc<AtomicUsize>,
+}
+
+struct OpenSession(Arc<AtomicUsize>);
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Backend {
@@ -76,6 +86,10 @@ impl IpcBackend for Backend {
     }
     fn close_pane(&self, _: u64) -> Result<(), IpcError> {
         Err(IpcError::UnknownPane)
+    }
+    fn open_session(&self) -> Box<dyn Send> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        Box::new(OpenSession(Arc::clone(&self.sessions)))
     }
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
         self.pass_gate();
@@ -127,6 +141,7 @@ impl Host {
             windows: vec![split_window()],
             applied: Mutex::default(),
             gate: Mutex::default(),
+            sessions: Arc::default(),
         });
         let broadcaster = Broadcaster::new();
         let server = Server::start(
@@ -272,12 +287,12 @@ fn float(id: u64) -> FloatLayout {
     }
 }
 
-fn tab(id: u64, root: LayoutNode, floats: Vec<FloatLayout>) -> TabLayout {
+fn tab(id: u64, root: impl Into<Option<LayoutNode>>, floats: Vec<FloatLayout>) -> TabLayout {
     TabLayout {
         auto_approve: false,
         floats,
         operated_by: None,
-        root,
+        root: root.into(),
         title: format!("tab {id}"),
         window_id: WireId(id),
     }
@@ -980,4 +995,69 @@ fn the_client_refuses_a_malformed_change_without_sending_it() {
         ));
     }
     assert!(host.backend.applied.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_change_that_can_turn_auto_approval_on_needs_input_too() {
+    let host = Host::start(true);
+    let changes = [
+        json!({ "type": "movePane", "paneId": "11", "targetPaneId": "21", "edge": "up" }),
+        json!({ "type": "moveTab", "windowId": "10", "by": 1 }),
+        json!({ "type": "moveTabToNewWindow", "windowId": "10" }),
+        json!({ "type": "float", "paneId": "11", "action": "float.new" }),
+        json!({ "type": "float", "paneId": "14", "action": "float.toggle-collapse" }),
+    ];
+
+    let mut without_input = host.raw(&["read", "control"]);
+    for change in &changes {
+        let refused = without_input.apply(change.clone());
+        assert_code(&refused, SCOPE_DENIED);
+        assert_eq!(refused["error"]["message"], "missing scope: input");
+    }
+    assert!(host.backend.applied.lock().unwrap().is_empty());
+
+    let mut without_control = host.raw(&["read", "input"]);
+    let mut with_both = host.raw(&["control", "input"]);
+    for change in changes {
+        assert_code(&without_control.apply(change.clone()), SCOPE_DENIED);
+        let applied = with_both.apply(change);
+        assert_eq!(applied["result"]["revision"], REVISION + 1);
+    }
+}
+
+#[test]
+fn a_tab_without_a_split_is_listed_and_filtered_by_its_floats() {
+    let floating = window(3, 1, vec![tab(30, None, vec![float(31)])]);
+    let wire = serde_json::to_value(&floating).unwrap();
+    assert!(wire["tabs"][0].get("root").is_none(), "{wire}");
+    assert_eq!(
+        serde_json::from_value::<WindowLayout>(wire).unwrap(),
+        floating
+    );
+
+    let host = Host::start(true);
+    let mut watcher = host.raw(&["read"]);
+    watcher.subscribe(json!({ "events": ["layout"], "paneIds": ["31"] }));
+    host.broadcaster
+        .broadcast_layout(vec![one_pane_window(4, 1), floating], Vec::new());
+    let heard = watcher.read();
+    assert_eq!(window_ids(&heard["params"]), ["3"], "{heard}");
+}
+
+#[test]
+fn a_backend_knows_a_session_from_its_hello_to_its_end() {
+    let host = Host::start(true);
+    let open = || host.backend.sessions.load(Ordering::SeqCst);
+    let (stranger, _) = tungstenite::connect(host.url()).unwrap();
+    let first = host.client(&["read"]);
+    assert_eq!(open(), 1);
+    let second = host.raw(&["read"]);
+    assert_eq!(open(), 2);
+
+    drop((stranger, first, second));
+    let deadline = Instant::now() + DEADLINE;
+    while open() > 0 {
+        assert!(Instant::now() < deadline, "a session outlived its client");
+        std::thread::yield_now();
+    }
 }

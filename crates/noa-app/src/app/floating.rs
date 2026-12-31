@@ -305,8 +305,9 @@ pub(super) fn chrome_press_flag(event: ChromePressEvent) -> bool {
     event == ChromePressEvent::PressConsumed
 }
 
-/// Whether a pane is reachable over IPC: listed, pushed to output
-/// subscribers and attachable.
+/// Whether `noa.listPanels` and `noa.output` show a pane. Every local pane
+/// can be read and attached to, as `noa.windows.list` names them all
+/// (`docs/specs/remote-control.md` §5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IpcExposure {
     Listed,
@@ -641,7 +642,7 @@ fn strip_bytes(
 }
 
 impl App {
-    fn window_float_geometry(&self, window_id: WindowId) -> Option<FloatGeometry> {
+    pub(super) fn window_float_geometry(&self, window_id: WindowId) -> Option<FloatGeometry> {
         let state = self.windows.get(&window_id)?;
         let metrics = self
             .gpu
@@ -828,7 +829,7 @@ impl App {
                         let stowed = state.floats.get(id).is_some_and(|float| float.is_stowed());
                         match focus_back(id, stowed, state.split_focus()) {
                             FocusBack::Collapse(id) => {
-                                self.toggle_float_collapse(window_id, id);
+                                self.toggle_float_collapse(window_id, id, HostFocus::Follows);
                                 return;
                             }
                             FocusBack::Focus(split) => Some(split),
@@ -858,7 +859,9 @@ impl App {
                     return;
                 };
                 match action {
-                    FloatAction::ToggleCollapse => self.toggle_float_collapse(window_id, target),
+                    FloatAction::ToggleCollapse => {
+                        self.toggle_float_collapse(window_id, target, HostFocus::Follows)
+                    }
                     FloatAction::ToggleMaximize => self.toggle_float_maximize(window_id, target),
                     _ => self.cycle_float_anchor(window_id, target),
                 }
@@ -996,20 +999,27 @@ impl App {
     }
 
     /// REQ-009.
-    pub(super) fn toggle_float_collapse(&mut self, window_id: WindowId, id: PaneId) {
+    pub(super) fn toggle_float_collapse(
+        &mut self,
+        window_id: WindowId,
+        id: PaneId,
+        focus: HostFocus,
+    ) {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        let was_focused = state.focused_pane == id;
-        let return_pane = state.split_focus();
-        match state.floats.toggle_collapse(id) {
-            Some(FloatState::Collapsed) => {
-                if was_focused {
-                    self.focus_pane(window_id, return_pane);
-                }
-            }
-            Some(_) => self.focus_pane(window_id, id),
-            None => return,
+        let focused = state.focused_pane;
+        let split_focus = state.split_focus();
+        let Some(now) = state.floats.toggle_collapse(id) else {
+            return;
+        };
+        let focused_is_collapsed = state
+            .floats
+            .get(focused)
+            .is_some_and(|float| float.state == FloatState::Collapsed);
+        let next = focus.after_float_toggle(id, now, focused, focused_is_collapsed, split_focus);
+        if let Some(next) = next {
+            self.focus_pane(window_id, next);
         }
         self.after_float_change(window_id);
     }
@@ -1028,20 +1038,29 @@ impl App {
 
     /// REQ-006.
     pub(super) fn cycle_float_anchor(&mut self, window_id: WindowId, id: PaneId) {
+        if self.try_cycle_float_anchor(window_id, id).is_err() {
+            self.show_float_limit_toast(window_id);
+        }
+    }
+
+    pub(super) fn try_cycle_float_anchor(
+        &mut self,
+        window_id: WindowId,
+        id: PaneId,
+    ) -> Result<(), crate::floating::AnchorFull> {
         let Some(geometry) = self.window_float_geometry(window_id) else {
-            return;
+            return Ok(());
         };
         let Some(state) = self.windows.get_mut(&window_id) else {
-            return;
+            return Ok(());
         };
-        match state
+        let cycled = state
             .floats
-            .cycle_anchor(id, &geometry.layout(), geometry.metrics)
-        {
-            Ok(Some(_)) => self.after_float_change(window_id),
-            Ok(None) => {}
-            Err(_) => self.show_float_limit_toast(window_id),
+            .cycle_anchor(id, &geometry.layout(), geometry.metrics)?;
+        if cycled.is_some() {
+            self.after_float_change(window_id);
         }
+        Ok(())
     }
 
     /// Tear a float down: first the worker floats it orchestrates, in any
@@ -1290,7 +1309,7 @@ impl App {
                     double
                 });
                 if double {
-                    self.toggle_float_collapse(window_id, hit.id);
+                    self.toggle_float_collapse(window_id, hit.id, HostFocus::Follows);
                     return FloatPress::Consumed;
                 }
                 let collapsed = self.windows.get(&window_id).is_some_and(|state| {
@@ -1312,7 +1331,7 @@ impl App {
                 self.request_close_pane(event_loop, window_id, hit.id);
             }
             FloatHitPart::Button(StripButton::Collapse) => {
-                self.toggle_float_collapse(window_id, hit.id);
+                self.toggle_float_collapse(window_id, hit.id, HostFocus::Follows);
             }
             FloatHitPart::Button(StripButton::Maximize) => {
                 self.toggle_float_maximize(window_id, hit.id);

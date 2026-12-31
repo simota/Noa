@@ -123,6 +123,8 @@ mod theme_favorites;
 mod theme_settings;
 mod timeline;
 mod widget;
+#[cfg(not(target_os = "macos"))]
+mod x11_window;
 
 pub use app::AppConfig;
 pub use app_actions::BuildInfo;

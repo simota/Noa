@@ -38,16 +38,7 @@ impl App {
                 let Some(session) = self.tab_title_prompt.take() else {
                     return;
                 };
-                let title = session.buffer.trim().to_string();
-                if let Some(state) = self.windows.get_mut(&session.window_id) {
-                    state.title_override = (!title.is_empty()).then_some(title);
-                    state.window.request_redraw();
-                }
-                // Manual titles persist across relaunch (REQ-TTL-10).
-                self.persist_session();
-                self.request_overview_redraw();
-                // The sidebar's cards show the tab title too.
-                self.request_sidebar_redraw();
+                self.set_tab_title(session.window_id, &session.buffer);
             }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(session) = self.tab_title_prompt.as_mut() {
@@ -70,6 +61,19 @@ impl App {
                 self.push_tab_title_prompt_text(text);
             }
         }
+    }
+
+    pub(in crate::app) fn set_tab_title(&mut self, window_id: WindowId, title: &str) {
+        let title = title.trim();
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            state.title_override = (!title.is_empty()).then(|| title.to_string());
+            state.window.request_redraw();
+        }
+        // Manual titles persist across relaunch (REQ-TTL-10).
+        self.persist_session();
+        self.request_overview_redraw();
+        // The sidebar's cards show the tab title too.
+        self.request_sidebar_redraw();
     }
 
     /// Append printable text to the open prompt buffer (typed keys and

@@ -34,6 +34,9 @@ impl App {
         source: PaneId,
         target: PaneId,
     ) -> bool {
+        if self.refuse_in_mirror(window_id) {
+            return false;
+        }
         let window = {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return false;
@@ -85,6 +88,9 @@ impl App {
         direction: Direction,
         focus: HostFocus,
     ) -> bool {
+        if self.refuse_in_mirror(window_id) {
+            return false;
+        }
         let window = {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 return false;

@@ -918,6 +918,9 @@ impl App {
         if self.is_scratch_terminal_window(window_id) || self.is_quick_terminal_window(window_id) {
             return Err("this window holds no floats".to_string());
         }
+        if self.refuse_in_mirror(window_id) {
+            return Err("this window belongs to another device".to_string());
+        }
         let not_ready = || "the window is not ready".to_string();
         let geometry = self
             .window_float_geometry(window_id)
@@ -1004,6 +1007,9 @@ impl App {
         id: PaneId,
         focus: HostFocus,
     ) {
+        if self.refuse_in_mirror(window_id) {
+            return;
+        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1025,6 +1031,9 @@ impl App {
 
     /// REQ-010.
     pub(super) fn toggle_float_maximize(&mut self, window_id: WindowId, id: PaneId) {
+        if self.refuse_in_mirror(window_id) {
+            return;
+        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
@@ -1037,6 +1046,9 @@ impl App {
 
     /// REQ-006.
     pub(super) fn cycle_float_anchor(&mut self, window_id: WindowId, id: PaneId) {
+        if self.refuse_in_mirror(window_id) {
+            return;
+        }
         if self.try_cycle_float_anchor(window_id, id).is_err() {
             self.show_float_limit_toast(window_id);
         }
@@ -1280,6 +1292,9 @@ impl App {
             return FloatPress::Miss;
         };
         let begin_drag = |app: &mut Self, kind: FloatDragKind| {
+            if app.mirror_device(window_id).is_some() {
+                return;
+            }
             if let Some(state) = app.windows.get_mut(&window_id) {
                 state.float_drag = state.floats.begin_drag(
                     hit.id,

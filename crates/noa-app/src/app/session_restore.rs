@@ -1,6 +1,28 @@
 use super::*;
 use crate::floating::FloatAnchor;
 
+struct OpenTab {
+    group: WindowGroupId,
+    is_mirror: bool,
+}
+
+fn saved_groups(
+    order: &[WindowId],
+    open_tab: impl Fn(WindowId) -> Option<OpenTab>,
+) -> Vec<(WindowGroupId, Vec<WindowId>)> {
+    let mut groups: Vec<(WindowGroupId, Vec<WindowId>)> = Vec::new();
+    for window_id in order {
+        let Some(tab) = open_tab(*window_id).filter(|tab| !tab.is_mirror) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(group, _)| *group == tab.group) {
+            Some((_, tabs)) => tabs.push(*window_id),
+            None => groups.push((tab.group, vec![*window_id])),
+        }
+    }
+    groups
+}
+
 /// Session persistence (`window-save-state`): capture the live window/tab/split
 /// topology + per-pane cwd, and rebuild it on launch.
 impl App {
@@ -10,16 +32,13 @@ impl App {
     /// as indices into that structure.
     fn capture_session(&self) -> session::SessionState {
         // Group native tabs by logical window, preserving `window_order`.
-        let mut groups: Vec<(WindowGroupId, Vec<WindowId>)> = Vec::new();
-        for window_id in &self.window_order {
-            let Some(state) = self.windows.get(window_id) else {
-                continue;
-            };
-            match groups.iter_mut().find(|(group, _)| *group == state.group) {
-                Some((_, tabs)) => tabs.push(*window_id),
-                None => groups.push((state.group, vec![*window_id])),
-            }
-        }
+        let groups = saved_groups(&self.window_order, |window_id| {
+            let state = self.windows.get(&window_id)?;
+            Some(OpenTab {
+                group: state.group,
+                is_mirror: state.mirror.is_some(),
+            })
+        });
 
         let focused_group = self
             .focused
@@ -222,7 +241,7 @@ impl App {
     }
 
     /// Persist the current session to disk (atomic). A no-op while restoring,
-    /// when `window-save-state = never`, or when no windows are live — the last
+    /// when `window-save-state = never`, or when no local windows are live — the last
     /// case deliberately leaves the previously written file intact so the
     /// close-last-window path still restores that final window next launch.
     pub(super) fn persist_session(&mut self) {
@@ -233,6 +252,9 @@ impl App {
             return;
         };
         let state = self.capture_session();
+        if state.windows.is_empty() {
+            return;
+        }
         self.session_persister.save(path, state);
     }
 
@@ -853,6 +875,31 @@ mod tests {
         assert_eq!(saved_focused_tab(&tabs, Some(other), |id| id == tabs[1]), 1);
         // Nothing selected: first tab.
         assert_eq!(saved_focused_tab(&tabs, None, |_| false), 0);
+    }
+
+    #[test]
+    fn the_session_file_holds_the_local_windows_only() {
+        let tab = |id: u64| WindowId::from(id);
+        let order = [tab(1), tab(2), tab(3), tab(4), tab(5)];
+        let open_tab = |id: WindowId| {
+            let (group, is_mirror) = match u64::from(id) {
+                1 | 4 => (1, false),
+                2 | 3 => (2, true),
+                _ => (3, false),
+            };
+            Some(OpenTab {
+                group: WindowGroupId(group),
+                is_mirror,
+            })
+        };
+        assert_eq!(
+            saved_groups(&order, open_tab),
+            [
+                (WindowGroupId(1), vec![tab(1), tab(4)]),
+                (WindowGroupId(3), vec![tab(5)]),
+            ]
+        );
+        assert_eq!(saved_groups(&[tab(2), tab(3)], open_tab), []);
     }
 
     #[test]

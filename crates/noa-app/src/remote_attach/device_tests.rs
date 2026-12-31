@@ -136,6 +136,7 @@ struct FakeSockets {
     refuse: Arc<AtomicBool>,
     attempts: Arc<Mutex<Vec<(PathBuf, String)>>>,
     reserved: Arc<Mutex<Vec<u64>>>,
+    held_by: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeSockets {
@@ -145,6 +146,7 @@ impl FakeSockets {
             refuse: Arc::new(AtomicBool::new(refuse)),
             attempts: Arc::default(),
             reserved: Arc::default(),
+            held_by: Arc::default(),
         }
     }
 
@@ -208,6 +210,18 @@ impl ControlTransport for FakeSocket {
     fn reserve_attach(&mut self, pane_id: u64) -> Result<(), TransportFailure> {
         self.sockets.reserved.lock().push(pane_id);
         Ok(())
+    }
+
+    fn reserve(&mut self, pane_id: u64, takes_over: bool) -> Result<(), ReserveFailure> {
+        let held_by = self.sockets.held_by.lock().clone();
+        if let Some(holder) = held_by.filter(|_| !takes_over) {
+            return Err(ReserveFailure::Held {
+                by: Some(holder),
+                can_take_over: true,
+            });
+        }
+        *self.sockets.held_by.lock() = None;
+        Ok(self.reserve_attach(pane_id)?)
     }
 
     fn open_reserved_attach(
@@ -535,6 +549,7 @@ fn a_pane_of_an_old_list_is_attached_only_to_the_server_that_listed_it() {
         ListedPane {
             target: target(&link),
             server_instance: Some("/a".to_owned()),
+            mirrored: None,
         },
         terminal(),
         Arc::new(Mutex::new(RemoteAttachState::Detached)),
@@ -1321,4 +1336,155 @@ fn a_device_pane_has_its_device_in_the_title() {
         title(Some("sh"), detached, "vim"),
         "sh · home-mini · Detached"
     );
+}
+
+fn mirrored(link: &Arc<FakeLink>, viewer_size: GridSize) -> (ListedPane, Arc<MirroredPane>) {
+    let pane = Arc::new(MirroredPane::new(Some("office-mbp".parse().unwrap())));
+    let listed = ListedPane {
+        target: target(link),
+        server_instance: None,
+        mirrored: Some((viewer_size, pane.clone())),
+    };
+    (listed, pane)
+}
+
+pub(crate) fn attach_over_ipc(
+    pane: ListedPane,
+    terminal: Arc<Mutex<Terminal>>,
+    state: Arc<Mutex<RemoteAttachState>>,
+) -> RemoteConnectionHandle {
+    spawn_connection_manager(
+        pane,
+        terminal,
+        state,
+        IpcConnectionFactory,
+        SystemClock,
+        SilentNotifier,
+    )
+    .unwrap()
+}
+
+fn screen(terminal: &Mutex<Terminal>) -> String {
+    terminal.lock().scrollback_text().unwrap_or_default()
+}
+
+#[test]
+fn a_mirrored_pane_names_its_holder_and_is_taken_over_only_on_request() {
+    let link = FakeLink::up("/a/noa.sock", "token-a");
+    let sockets = FakeSockets::new(&link, false);
+    *sockets.held_by.lock() = Some("studio".to_owned());
+    let (clock, _tick) = TickClock::new();
+    let terminal = terminal();
+    let size = terminal.lock().size;
+    let handle = spawn_connection_manager(
+        mirrored(&link, size).0,
+        terminal.clone(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        clock.clone(),
+        SilentNotifier,
+    )
+    .unwrap();
+    let held = RemoteAttachState::Held(Holder(Some("studio".parse().unwrap())));
+    wait_until("the news of the holder", || handle.state() == held);
+    assert!(screen(&terminal).contains("studio has this pane."));
+    assert!(screen(&terminal).contains("Press a key to take it over."));
+    assert!(!handle.send_input(b"typed at a held pane".to_vec()));
+
+    link.announce_change();
+    assert!(handle.resize(GridSize::new(100, 30)));
+    assert_eq!(handle.state(), held);
+    assert_eq!((sockets.attempts().len(), clock.waits()), (1, vec![]));
+
+    assert!(handle.take_over());
+    wait_until("the takeover", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_eq!(*sockets.reserved.lock(), [PANE]);
+    assert!(!handle.take_over());
+    assert_joins(handle);
+}
+
+#[test]
+fn a_mirrored_pane_takes_its_own_stale_lease_without_a_question() {
+    let link = FakeLink::up("/a/noa.sock", "token-a");
+    let sockets = FakeSockets::new(&link, false);
+    *sockets.held_by.lock() = Some("office-mbp".to_owned());
+    let terminal = terminal();
+    let size = terminal.lock().size;
+    let handle = spawn_connection_manager(
+        mirrored(&link, size).0,
+        terminal,
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        TickClock::new().0,
+        SilentNotifier,
+    )
+    .unwrap();
+    wait_until("the attach", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_joins(handle);
+}
+
+#[test]
+fn a_mirrored_pane_that_another_device_takes_rests_until_it_is_taken_back() {
+    let server = ForwardedServer::start(Arc::default(), Broadcaster::new(), "mirror", "token-a");
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let terminal = terminal();
+    let size = terminal.lock().size;
+    let handle = attach_over_ipc(
+        mirrored(&link, size).0,
+        terminal.clone(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+    );
+    wait_until("the first attach", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+
+    let connect =
+        || noa_ipc::Client::connect_unix(&server.socket, "token-a", requested_scopes()).unwrap();
+    let mut other = connect();
+    let reservation = other.reserve_attach_takeover(PANE).unwrap();
+    let _raw = other.open_reserved_attach(PANE, &reservation).unwrap();
+    wait_until("the loss", || {
+        handle.state() == RemoteAttachState::Held(Holder(None))
+    });
+    assert!(screen(&terminal).contains("Another device has this pane."));
+
+    assert!(handle.take_over());
+    wait_until("the pane is back", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_joins(handle);
+}
+
+#[test]
+fn a_mirrored_pane_sends_the_viewers_size_and_reads_the_seed_at_the_hosts() {
+    let link = FakeLink::up("/a/noa.sock", "token-a");
+    let (host, viewer) = (GridSize::new(60, 10), GridSize::new(100, 30));
+    let (_, pane) = mirrored(&link, viewer);
+    pane.set_host_size(Some(host));
+    let mut sockets = AsMirrored {
+        factory: FakeSockets::new(&link, false),
+        pane: Some(pane.clone()),
+    };
+    let scopes = requested_scopes();
+    let mut control = sockets
+        .connect_unix(Path::new("/a/noa.sock"), "token-a", scopes)
+        .ok()
+        .unwrap();
+    assert!(control.resize_pane(PANE, viewer).is_ok());
+    assert_eq!(control.size_after_resize(viewer), host);
+
+    let says_the_new_size = std::thread::spawn({
+        let pane = pane.clone();
+        move || pane.set_host_size(Some(viewer))
+    });
+    assert!(control.resize_pane(PANE, viewer).is_ok());
+    says_the_new_size.join().unwrap();
+    assert_eq!(control.size_after_resize(viewer), viewer);
+
+    pane.set_host_size(None);
+    assert_eq!(control.size_after_resize(host), host);
 }

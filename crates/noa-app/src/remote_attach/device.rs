@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Sender, TrySendError};
+use noa_core::GridSize;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 
 use super::{
-    AttachFailure, AttachTransport, ConnectionFactory, ControlTransport,
+    AttachFailure, AttachTransport, ConnectionFactory, ControlTransport, MirroredPane,
     RemoteConnectionCredentials, RemoteEndpoint, RemoteToken, TransportFailure,
     is_another_instance,
 };
@@ -143,6 +144,7 @@ impl From<RemoteConnectionCredentials> for RemoteTarget {
 pub(crate) struct ListedPane {
     pub(crate) target: RemoteTarget,
     pub(crate) server_instance: Option<String>,
+    pub(crate) mirrored: Option<(GridSize, Arc<MirroredPane>)>,
 }
 
 impl From<RemoteTarget> for ListedPane {
@@ -150,6 +152,7 @@ impl From<RemoteTarget> for ListedPane {
         Self {
             target,
             server_instance: None,
+            mirrored: None,
         }
     }
 }

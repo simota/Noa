@@ -92,6 +92,29 @@ impl App {
         )
     }
 
+    pub(super) fn spawn_mirror_tab_behind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: mirror_windows::MirrorTab,
+        sibling: Option<WindowId>,
+    ) -> anyhow::Result<WindowId> {
+        let group = sibling
+            .and_then(|sibling| self.windows.get(&sibling))
+            .map_or(GroupChoice::Fresh, |state| {
+                GroupChoice::Existing(state.group)
+            });
+        let beside = sibling
+            .or(self.focused)
+            .or_else(|| self.window_order.last().copied());
+        let opening = beside.map_or(TabOpening::Front, |beside| TabOpening::Behind { beside });
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            InitialPane::Mirror(tab),
+            opening,
+        )
+    }
+
     fn spawn_tab_with_initial_pane_in_group(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -99,6 +122,18 @@ impl App {
         initial_spec: InitialPane,
         opening: TabOpening,
     ) -> anyhow::Result<WindowId> {
+        let mirror = match &initial_spec {
+            InitialPane::Mirror(tab) => Some(tab.clone()),
+            _ => None,
+        };
+        let group = match group {
+            GroupChoice::Existing(existing) => mirror_windows::group_a_tab_joins(
+                group,
+                self.mirror_device_of_group(existing),
+                mirror.as_ref().map(|tab| &tab.device),
+            ),
+            GroupChoice::Fresh => group,
+        };
         // Preserve the current tab as an insertion anchor before creating the
         // new window. Only a live tab in the requested logical group can
         // anchor insertion; every other path keeps the existing append
@@ -119,7 +154,7 @@ impl App {
         };
         let tab_insert_at = tab_insert_index(&self.window_order, tab_anchor);
         let remote_card_identity = match &initial_spec {
-            InitialPane::Local { .. } | InitialPane::Placeholder => None,
+            InitialPane::Local { .. } | InitialPane::Mirror(_) | InitialPane::Placeholder => None,
             InitialPane::DetachedRemote(identity) => Some(identity.clone()),
         };
         let group = match group {
@@ -672,7 +707,9 @@ impl App {
             InitialPane::DetachedRemote(identity) => {
                 self.detached_remote_surface(initial_grid_size, initial_rect, identity)
             }
-            InitialPane::Placeholder => self.placeholder_surface(initial_grid_size, initial_rect),
+            InitialPane::Mirror(_) | InitialPane::Placeholder => {
+                self.placeholder_surface(initial_grid_size, initial_rect)
+            }
         };
         let mut surfaces = HashMap::new();
         surfaces.insert(initial_pane, initial_surface);
@@ -741,6 +778,7 @@ impl App {
                 resize_overlay: None,
                 bell_flash_until: None,
                 title_override: None,
+                mirror,
                 native_overlays: Default::default(),
                 applied_window_bg: None,
                 bg_refresh_last: None,
@@ -1526,6 +1564,9 @@ impl App {
         pane: PaneId,
         new_window: bool,
     ) -> bool {
+        if self.refuse_in_mirror(source_window) {
+            return false;
+        }
         let Some(group) = self.windows.get(&source_window).map(|state| state.group) else {
             return false;
         };
@@ -1930,6 +1971,9 @@ impl App {
         window_id: WindowId,
         focus: HostFocus,
     ) {
+        if self.hide_in_mirror(event_loop, window_id, None) {
+            return;
+        }
         // Before the surfaces are torn down and their keys are gone: a closed
         // tab's record must not outlive the tab.
         self.discard_window_records(window_id);
@@ -2313,6 +2357,9 @@ impl App {
         window_id: WindowId,
         pane_id: PaneId,
     ) {
+        if self.hide_in_mirror(event_loop, window_id, Some(pane_id)) {
+            return;
+        }
         if self
             .windows
             .get(&window_id)
@@ -2660,6 +2707,9 @@ fn remote_session_card_content(
             false,
             remote_status_preview("Detached — Retry Attach to reconnect"),
         ),
+        crate::remote_attach::RemoteAttachState::Held(holder) => {
+            (false, remote_status_preview(&format!("Held by {holder}")))
+        }
     }
 }
 
@@ -2668,6 +2718,7 @@ enum InitialPane {
         inherited_cwd: Option<String>,
     },
     DetachedRemote(crate::remote_attach::RemotePaneIdentity),
+    Mirror(mirror_windows::MirrorTab),
     /// A process-less stand-in, replaced within the same call by a pane moved
     /// in from another tab ([`App::detach_pane_to_new_tab`]) — never drawn.
     Placeholder,

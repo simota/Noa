@@ -247,6 +247,14 @@ impl FloatRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostFloat {
+    pub id: PaneId,
+    pub origin: (f64, f64),
+    pub size: (f64, f64),
+    pub state: FloatState,
+}
+
 /// One tab's floats, in creation order.
 #[derive(Clone, Debug, Default)]
 pub struct FloatSet {
@@ -365,6 +373,38 @@ pub fn strip_button_rect(strip: Rect, button: StripButton, metrics: FloatMetrics
 impl FloatSet {
     pub fn is_empty(&self) -> bool {
         self.floats.is_empty()
+    }
+
+    pub fn follow_host(&mut self, host: &[HostFloat]) {
+        let known = std::mem::take(&mut self.floats);
+        self.floats = host
+            .iter()
+            .map(|float| {
+                let known = known.iter().find(|known| known.id == float.id);
+                let (z, seq, focus_stamp) = known.map_or_else(
+                    || (tick(), tick(), 0),
+                    |known| (known.z, known.seq, known.focus_stamp),
+                );
+                let fills_the_tab = float.origin == (0.0, 0.0) && float.size == (1.0, 1.0);
+                Float {
+                    id: float.id,
+                    anchor: FloatAnchor::Tab,
+                    origin: float.origin,
+                    size: float.size,
+                    state: match float.state {
+                        FloatState::Maximized if !fills_the_tab => FloatState::Normal,
+                        state => state,
+                    },
+                    maximized_before_collapse: false,
+                    moved_while_collapsed: float.state == FloatState::Collapsed,
+                    stowed: false,
+                    handed_back: false,
+                    z,
+                    seq,
+                    focus_stamp,
+                }
+            })
+            .collect();
     }
 
     pub fn contains(&self, id: PaneId) -> bool {

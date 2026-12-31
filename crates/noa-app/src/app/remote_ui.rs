@@ -8,12 +8,16 @@
 
 use std::borrow::Cow;
 
+use noa_ipc::WindowLayout;
+use noa_ipc::layout::TabLayout;
 use noa_remote::device::DeviceName;
 
+use super::mirror_windows::WindowChoice;
 use super::remote_devices::RemoteDevices;
 use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu, UnconnectedPane};
 use super::*;
 use crate::events::RemoteViewerEvent;
+use crate::mirror::tab_panes;
 use crate::remote_attach::{
     DeviceLink, DeviceLinks, ListedPane, RemoteConnectionCredentials, RemoteEndpoint, RemotePlace,
     RemoteTarget, RemoteToken, is_another_instance,
@@ -244,6 +248,7 @@ enum RemotePickerChoice {
     CreateSplit {
         pane_id: u64,
     },
+    OpenWindows(WindowChoice),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +335,38 @@ impl RemotePicker {
         }
     }
 
+    fn offer_windows(&mut self, windows: &[WindowLayout]) {
+        let nothing_open = windows
+            .is_empty()
+            .then(|| "No window is open there.".to_owned());
+        let all = RemotePickerItem {
+            label: "Open All Windows".to_owned(),
+            hint: Some(counted(windows.len(), "window")),
+            disabled_reason: nothing_open,
+            choice: RemotePickerChoice::OpenWindows(WindowChoice::All),
+        };
+        let each = windows.iter().map(|window| RemotePickerItem {
+            label: format!("Window: {}", window_name(window)),
+            hint: Some(counted(
+                window
+                    .tabs
+                    .iter()
+                    .map(tab_panes)
+                    .map(|panes| panes.len())
+                    .sum(),
+                "pane",
+            )),
+            disabled_reason: None,
+            choice: RemotePickerChoice::OpenWindows(WindowChoice::One(window.window_group_id.0)),
+        });
+        self.items.splice(0..0, std::iter::once(all).chain(each));
+        self.selected = self
+            .items
+            .iter()
+            .position(RemotePickerItem::enabled)
+            .unwrap_or(0);
+    }
+
     fn move_up(&mut self) {
         if let Some(index) = self.items[..self.selected]
             .iter()
@@ -355,6 +392,26 @@ impl RemotePicker {
             .get(self.selected)
             .filter(|item| item.enabled())
             .map(|item| item.choice.clone())
+    }
+}
+
+fn counted(count: usize, what: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {what}{plural}")
+}
+
+fn window_name(window: &WindowLayout) -> String {
+    let title = |tab: &TabLayout| -> String {
+        tab.title
+            .chars()
+            .filter(|char| !char.is_control())
+            .collect()
+    };
+    let first = window.tabs.first().map(title);
+    let first = first.as_deref().and_then(nonempty).unwrap_or("Untitled");
+    match window.tabs.len() {
+        0 | 1 => first.to_owned(),
+        tabs => format!("{first} and {}", counted(tabs - 1, "more tab")),
     }
 }
 
@@ -428,6 +485,9 @@ fn retry_disabled_reason(state: &crate::remote_attach::RemoteAttachState) -> Opt
         crate::remote_attach::RemoteAttachState::Reconnecting { .. } => {
             Some("Remote reconnect is already in progress.")
         }
+        crate::remote_attach::RemoteAttachState::Held(_) => {
+            Some("Press a key in the pane to take it over.")
+        }
     }
 }
 
@@ -437,7 +497,8 @@ fn unconnected_pane(
     problem: impl FnOnce() -> Option<String>,
 ) -> Option<UnconnectedPane> {
     let reconnecting = match state {
-        crate::remote_attach::RemoteAttachState::Connected => return None,
+        crate::remote_attach::RemoteAttachState::Connected
+        | crate::remote_attach::RemoteAttachState::Held(_) => return None,
         crate::remote_attach::RemoteAttachState::Detached => None,
         crate::remote_attach::RemoteAttachState::Reconnecting { .. } => {
             Some(problem().unwrap_or_else(|| "connecting".to_owned()))
@@ -532,7 +593,23 @@ impl ListOrigin {
 struct RemoteDiscovery {
     origin: ListOrigin,
     panels: Vec<noa_ipc::Panel>,
+    windows: Option<Vec<WindowLayout>>,
     granted: noa_ipc::ScopeSet,
+}
+
+fn list_windows(client: &mut noa_ipc::Client, access: &RemoteAccess) -> Option<Vec<WindowLayout>> {
+    let shares_windows = matches!(access, RemoteAccess::Device(_))
+        && client.granted_scopes().contains(noa_ipc::Scope::Read)
+        && client.has_capability(noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1);
+    if !shares_windows {
+        return None;
+    }
+    client
+        .list_windows()
+        .inspect_err(|error| {
+            log::warn!("{}", access.problem("Remote window discovery", error));
+        })
+        .ok()
 }
 
 fn discover(
@@ -551,12 +628,14 @@ fn discover(
     } else {
         Vec::new()
     };
+    let windows = list_windows(client, access);
     Ok(RemoteWorkerPayload::Discovery(RemoteDiscovery {
         origin: ListOrigin {
             server_instance: client.server_instance_id().to_owned(),
             because,
         },
         panels,
+        windows,
         granted,
     }))
 }
@@ -581,7 +660,9 @@ fn create_pane(
         RemotePickerChoice::CreateSplit { pane_id } => {
             client.split(pane_id, noa_ipc::SplitDirection::Vertical)
         }
-        RemotePickerChoice::ExistingPane { .. } => unreachable!(),
+        RemotePickerChoice::ExistingPane { .. } | RemotePickerChoice::OpenWindows(_) => {
+            unreachable!()
+        }
     }
     .map_err(|error| access.problem("Remote pane creation", &error))?;
     Ok(RemoteWorkerPayload::PaneReady {
@@ -984,6 +1065,9 @@ impl App {
         let Some(window_id) = self.resolve_pane_window(window_id, pane_id) else {
             return;
         };
+        if self.mirror_device(window_id).is_some() {
+            return;
+        }
         let Some(window) = self.windows.get(&window_id) else {
             return;
         };
@@ -1108,7 +1192,7 @@ impl App {
         let label = match choice {
             RemotePickerChoice::CreateNewTab => "Creating remote tab…",
             RemotePickerChoice::CreateSplit { .. } => "Creating remote split…",
-            RemotePickerChoice::ExistingPane { .. } => return,
+            RemotePickerChoice::ExistingPane { .. } | RemotePickerChoice::OpenWindows(_) => return,
         };
         self.remote_ui = Some(RemoteUiSession::loading(
             window_id,
@@ -1183,12 +1267,16 @@ impl App {
                         "Attach scope was not granted.",
                     ));
                 } else {
+                    let mut picker = RemotePicker::new(discovery.panels, discovery.granted);
+                    if let Some(windows) = &discovery.windows {
+                        picker.offer_windows(windows);
+                    }
                     self.remote_ui = Some(RemoteUiSession {
                         window_id: result.window_id,
                         phase: RemoteUiPhase::Picker {
                             source: result.source,
                             list: discovery.origin,
-                            picker: RemotePicker::new(discovery.panels, discovery.granted),
+                            picker,
                         },
                         opened_at: Instant::now(),
                     });
@@ -1505,6 +1593,13 @@ impl App {
                             cached_title,
                         );
                     }
+                    RemotePickerChoice::OpenWindows(choice) => {
+                        self.remote_ui = None;
+                        if let RemoteSource::Device(lease) = &source {
+                            self.open_windows_of(event_loop, lease, listed_by, choice);
+                        }
+                        self.request_window_redraw(window_id);
+                    }
                     choice @ (RemotePickerChoice::CreateNewTab
                     | RemotePickerChoice::CreateSplit { .. }) => {
                         self.start_remote_create(window_id, source, listed_by, choice)
@@ -1723,6 +1818,7 @@ impl App {
             ListedPane {
                 target,
                 server_instance,
+                mirrored: None,
             },
             Arc::clone(&terminal),
             remote_state,
@@ -1834,6 +1930,7 @@ impl App {
             ListedPane {
                 target,
                 server_instance: Some(listed_by),
+                mirrored: None,
             },
             Arc::clone(&terminal),
             remote_state,
@@ -1899,7 +1996,7 @@ fn old_row_closes(
     !is_last_pane && floats.is_empty() && workers_elsewhere.is_empty()
 }
 
-fn write_remote_status(terminal: &Arc<Mutex<Terminal>>, message: &str) {
+pub(super) fn write_remote_status(terminal: &Arc<Mutex<Terminal>>, message: &str) {
     let mut terminal = terminal.lock();
     let mut stream = noa_vt::Stream::new();
     let bytes = format!("\x1b[2J\x1b[H{message}\r\n");
@@ -2181,6 +2278,95 @@ mod tests {
         ));
     }
 
+    fn window(id: u64, tabs: &[(&str, &[u64])]) -> WindowLayout {
+        use noa_ipc::layout::{FloatLayout, FloatState, LayoutNode};
+        let tab = |(title, panes): &(&str, &[u64])| TabLayout {
+            auto_approve: false,
+            floats: panes[1..]
+                .iter()
+                .map(|pane| FloatLayout {
+                    cols: 80,
+                    h: 0.5,
+                    pane_id: (*pane).into(),
+                    rows: 24,
+                    state: FloatState::Normal,
+                    w: 0.5,
+                    x: 0.0,
+                    y: 0.0,
+                })
+                .collect(),
+            operated_by: None,
+            root: LayoutNode::Pane {
+                cols: 80,
+                pane_id: panes[0].into(),
+                rows: 24,
+            },
+            title: (*title).to_owned(),
+            window_id: panes[0].into(),
+        };
+        WindowLayout {
+            revision: 1,
+            tabs: tabs.iter().map(tab).collect(),
+            window_group_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn the_picker_of_a_device_offers_all_windows_then_each_then_single_panes() {
+        let mut picker = RemotePicker::new(
+            vec![panel(7, "shell")],
+            noa_ipc::ScopeSet::from_strings(["read", "control", "attach"]),
+        );
+        let windows = [
+            window(3, &[("build\x1b", &[7, 8]), ("logs", &[9])]),
+            window(4, &[(" ", &[10])]),
+        ];
+        picker.offer_windows(&windows);
+        let rows: Vec<(&str, Option<&str>)> = picker
+            .items
+            .iter()
+            .map(|item| (item.label.as_str(), item.hint.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Open All Windows", Some("2 windows")),
+                ("Window: build and 1 more tab", Some("3 panes")),
+                ("Window: Untitled", Some("1 pane")),
+                ("shell — /work/shell", Some("Pane 7")),
+                ("Create New Tab", None),
+                ("Create Split", Some("From Pane 7")),
+            ]
+        );
+        assert_eq!(
+            picker.selected_choice(),
+            Some(RemotePickerChoice::OpenWindows(WindowChoice::All))
+        );
+        picker.move_down();
+        picker.move_down();
+        assert_eq!(
+            picker.selected_choice(),
+            Some(RemotePickerChoice::OpenWindows(WindowChoice::One(4)))
+        );
+    }
+
+    #[test]
+    fn a_device_without_windows_leaves_the_single_panes_first() {
+        let mut picker = RemotePicker::new(
+            vec![panel(7, "shell")],
+            noa_ipc::ScopeSet::from_strings(["read", "control", "attach"]),
+        );
+        picker.offer_windows(&[]);
+        assert_eq!(
+            picker.items[0].display_label(),
+            "Open All Windows — Disabled: No window is open there."
+        );
+        assert!(matches!(
+            picker.selected_choice(),
+            Some(RemotePickerChoice::ExistingPane { pane_id: 7, .. })
+        ));
+    }
+
     #[test]
     fn picker_navigation_and_create_options_dispatch_existing_rpcs() {
         let mut picker = RemotePicker::new(
@@ -2350,6 +2536,7 @@ mod tests {
             attempt_on(server, |target| ListedPane {
                 target,
                 server_instance: pane.server_instance(),
+                mirrored: None,
             })
         };
         assert_eq!(

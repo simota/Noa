@@ -1,0 +1,1129 @@
+//! The windows of other devices as ordinary windows
+//! (`docs/specs/remote-control.md` §4.5, §5.1, §5.4).
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use noa_ipc::WindowLayout;
+use noa_ipc::layout::{FloatState as HostFloatState, LayoutNode};
+use noa_remote::device::DeviceName;
+
+use super::remote_viewer::DeviceLease;
+use super::*;
+use crate::floating::{FloatSet, FloatState, HostFloat};
+use crate::mirror::{
+    Changes, DeviceMirror, HostPaneId, HostTabId, HostWindowId, MirrorFloat, RefusedWindow, Step,
+    TabPanes,
+};
+use crate::mirror_sync::{MirrorEvent, MirrorSync};
+use crate::remote_attach::{
+    DeviceLink, Holder, ListedPane, MirroredPane, RemoteAttachState, RemotePaneIdentity,
+    RemotePlace, RemoteTarget, ShownState,
+};
+
+const LARGEST_HOST_SIDE: u32 = 4096;
+const LARGEST_HOST_GRID: u32 = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Operator {
+    ThisDevice,
+    Host,
+    Other(String),
+}
+
+impl Operator {
+    fn of(operated_by: Option<&str>, this_device: Option<&DeviceName>) -> Self {
+        match operated_by {
+            None => Self::Host,
+            Some(name) if this_device.is_some_and(|device| device.to_string() == name) => {
+                Self::ThisDevice
+            }
+            Some(name) => Self::Other(name.to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MirrorTab {
+    pub(super) device: DeviceName,
+    title: String,
+    operator: Operator,
+}
+
+impl MirrorTab {
+    pub(super) fn name(&self) -> String {
+        match self.title.trim() {
+            "" => self.device.to_string(),
+            title => format!("{} · {title}", self.device),
+        }
+    }
+
+    pub(super) fn window_title(&self, title_override: Option<&str>, shown: &ShownState) -> String {
+        let name = match title_override {
+            Some(title) => format!("{} · {title}", self.device),
+            None => self.name(),
+        };
+        match &shown.state {
+            RemoteAttachState::Reconnecting { .. } => {
+                format!("{name} · Reconnecting {}", shown.attempt)
+            }
+            RemoteAttachState::Detached => format!("{name} · Detached"),
+            RemoteAttachState::Held(holder) => format!("{name} · Held by {holder}"),
+            RemoteAttachState::Connected => match &self.operator {
+                Operator::ThisDevice => name,
+                Operator::Host => format!("{name} · in use there"),
+                Operator::Other(device) => format!("{name} · in use by {device}"),
+            },
+        }
+    }
+}
+
+pub(super) fn group_a_tab_joins(
+    wanted: GroupChoice<WindowGroupId>,
+    device_of_the_group: Option<&DeviceName>,
+    device_of_the_tab: Option<&DeviceName>,
+) -> GroupChoice<WindowGroupId> {
+    if device_of_the_group == device_of_the_tab {
+        wanted
+    } else {
+        GroupChoice::Fresh
+    }
+}
+
+pub(super) const fn only_the_host_does(command: AppCommand) -> bool {
+    use crate::commands::FloatAction;
+    matches!(
+        command,
+        AppCommand::NewTab
+            | AppCommand::NewSplitLeft
+            | AppCommand::NewSplitRight
+            | AppCommand::NewSplitUp
+            | AppCommand::NewSplitDown
+            | AppCommand::ResizeSplit(_)
+            | AppCommand::EqualizeSplits
+            | AppCommand::MoveTab(_)
+            | AppCommand::MoveTabToNewWindow
+            | AppCommand::SetTabTitle
+            | AppCommand::Float(
+                FloatAction::New
+                    | FloatAction::ToggleCollapse
+                    | FloatAction::ToggleMaximize
+                    | FloatAction::CycleAnchor
+            )
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WindowChoice {
+    All,
+    One(HostWindowId),
+}
+
+enum Chosen {
+    All,
+    Only(BTreeSet<HostWindowId>),
+}
+
+impl Chosen {
+    fn has(&self, window: HostWindowId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(windows) => windows.contains(&window),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    After(WindowId),
+    Before(WindowId),
+}
+
+struct Arrival {
+    pane: PaneId,
+    surface: Surface,
+    from: Option<WindowId>,
+}
+
+trait Desk {
+    fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface;
+    fn open_tab(&mut self, tab: MirrorTab, sibling: Option<WindowId>) -> Option<WindowId>;
+    fn place_tab(&mut self, tab: WindowId, beside: Beside);
+    fn describe_tab(&mut self, tab: WindowId, now: MirrorTab);
+    fn take_pane(&mut self, tab: WindowId, pane: PaneId) -> Option<Surface>;
+    fn set_panes(&mut self, tab: WindowId, panes: &TabPanes, arrivals: Vec<Arrival>);
+    fn carry_view(&mut self, from: WindowId, to: WindowId);
+    fn follow_host_size(&mut self, tab: WindowId, pane: PaneId, size: Option<GridSize>);
+    fn settle(&mut self, changed: &[WindowId]);
+    fn attach_pane(&mut self, tab: WindowId, pane: PaneId, target: RemoteTarget, instance: &str);
+    fn close_tab(&mut self, tab: WindowId);
+    fn bring_to_front(&mut self, first_tabs: &[WindowId]);
+}
+
+struct TabHere {
+    tab: WindowId,
+    shape: TabShape,
+}
+
+struct TabShape {
+    panes: TabPanes,
+    title: String,
+    operated_by: Option<String>,
+}
+
+pub(super) struct MirroredDevice {
+    device: DeviceName,
+    link: Arc<dyn DeviceLink>,
+    _sync: Option<MirrorSync>,
+    run: u64,
+    this_device: Option<DeviceName>,
+    chosen: Chosen,
+    not_chosen: BTreeMap<HostWindowId, WindowLayout>,
+    instance: String,
+    mirror: DeviceMirror,
+    has_listing: bool,
+    answers_the_person: bool,
+    windows: BTreeMap<HostWindowId, Vec<HostTabId>>,
+    tabs: BTreeMap<HostTabId, TabHere>,
+    tab_of_pane: HashMap<PaneId, WindowId>,
+}
+
+impl MirroredDevice {
+    fn new(
+        device: DeviceName,
+        link: Arc<dyn DeviceLink>,
+        this_device: Option<DeviceName>,
+        listed_by: String,
+        choice: WindowChoice,
+    ) -> Self {
+        Self {
+            device,
+            link,
+            _sync: None,
+            run: 0,
+            this_device,
+            chosen: match choice {
+                WindowChoice::All => Chosen::All,
+                WindowChoice::One(window) => Chosen::Only(BTreeSet::from([window])),
+            },
+            not_chosen: BTreeMap::new(),
+            mirror: DeviceMirror::new(listed_by.clone(), PaneId::alloc),
+            instance: listed_by,
+            has_listing: false,
+            answers_the_person: true,
+            windows: BTreeMap::new(),
+            tabs: BTreeMap::new(),
+            tab_of_pane: HashMap::new(),
+        }
+    }
+
+    fn hear(&mut self, event: MirrorEvent, desk: &mut impl Desk) -> Option<String> {
+        let device = &self.device;
+        match event {
+            MirrorEvent::Replaced { instance, windows } => {
+                if self.instance != instance {
+                    self.chosen = Chosen::All;
+                    self.instance.clone_from(&instance);
+                }
+                self.not_chosen.clear();
+                let chosen = self.keep_the_chosen(windows);
+                let changes = self.mirror.replace(chosen, &instance);
+                self.has_listing = true;
+                let refused = self.show(changes, desk);
+                if !std::mem::take(&mut self.answers_the_person) {
+                    return None;
+                }
+                desk.bring_to_front(&self.first_tabs(&WindowChoice::All));
+                let shows_nothing = !self.shows_a_tab();
+                refused.or_else(|| {
+                    shows_nothing.then(|| format!("{} has no such window open.", self.device))
+                })
+            }
+            MirrorEvent::Changed { windows, removed } => {
+                for window in &removed {
+                    self.not_chosen.remove(window);
+                }
+                let chosen = self.keep_the_chosen(windows);
+                let changes = self.mirror.receive(chosen, &removed);
+                self.show(changes, desk);
+                None
+            }
+            MirrorEvent::Away { .. } if self.has_listing => None,
+            MirrorEvent::Away { .. } => Some(format!(
+                "{device} is away. Its windows open when it is back."
+            )),
+            MirrorEvent::Unsupported => Some(format!(
+                "The Noa on {device} cannot share its windows yet. Attach single panes instead."
+            )),
+        }
+    }
+
+    fn keep_the_chosen(&mut self, windows: Vec<WindowLayout>) -> Vec<WindowLayout> {
+        let (chosen, others): (Vec<_>, Vec<_>) = windows
+            .into_iter()
+            .partition(|window| self.chosen.has(window.window_group_id.0));
+        for window in others {
+            self.not_chosen.insert(window.window_group_id.0, window);
+        }
+        chosen
+    }
+
+    fn open_again(&mut self, choice: &WindowChoice, desk: &mut impl Desk) {
+        match (choice, &mut self.chosen) {
+            (WindowChoice::All, chosen) => *chosen = Chosen::All,
+            (WindowChoice::One(window), Chosen::Only(windows)) => {
+                windows.insert(*window);
+            }
+            (WindowChoice::One(_), Chosen::All) => {}
+        }
+        if !self.has_listing {
+            return;
+        }
+        let added = std::mem::take(&mut self.not_chosen).into_values().collect();
+        let added = self.keep_the_chosen(added);
+        let changes = self.mirror.receive(added, &[]);
+        self.show(changes, desk);
+        let to_reveal: Vec<HostWindowId> = match choice {
+            WindowChoice::One(window) => vec![*window],
+            WindowChoice::All => {
+                let listed = self.mirror.windows().map(|window| window.window_group_id.0);
+                listed
+                    .filter(|window| !self.windows.contains_key(window))
+                    .collect()
+            }
+        };
+        for window in to_reveal {
+            let steps = self.mirror.reveal_window(window);
+            self.apply(steps, desk);
+        }
+        desk.bring_to_front(&self.first_tabs(choice));
+    }
+
+    fn first_tabs(&self, choice: &WindowChoice) -> Vec<WindowId> {
+        self.windows
+            .iter()
+            .filter(|(window, _)| match choice {
+                WindowChoice::All => true,
+                WindowChoice::One(only) => only == *window,
+            })
+            .filter_map(|(_, tabs)| Some(self.tabs.get(tabs.first()?)?.tab))
+            .collect()
+    }
+
+    fn hide(&mut self, panes: &[HostPaneId], desk: &mut impl Desk) {
+        let steps = panes
+            .iter()
+            .flat_map(|pane| self.mirror.hide(*pane))
+            .collect();
+        self.apply(steps, desk);
+    }
+
+    fn shows_a_tab(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    fn show(&mut self, changes: Changes, desk: &mut impl Desk) -> Option<String> {
+        self.apply(changes.steps, desk);
+        let refused = changes.refused.into_iter().map(|refused| {
+            let RefusedWindow { window, fault } = refused;
+            format!("{}: window {window} cannot be shown: {fault}", self.device)
+        });
+        refused
+            .inspect(|refused| log::warn!("{refused}"))
+            .reduce(|first, _| first)
+    }
+
+    fn describe(&self, tab: &TabShape) -> MirrorTab {
+        MirrorTab {
+            device: self.device.clone(),
+            title: tab.title.clone(),
+            operator: Operator::of(tab.operated_by.as_deref(), self.this_device.as_ref()),
+        }
+    }
+
+    fn host_sizes(&self) -> Vec<(WindowId, PaneId, Option<GridSize>)> {
+        let mut sizes = Vec::new();
+        for tab in self.mirror.windows().flat_map(|window| &window.tabs) {
+            let operator = Operator::of(tab.operated_by.as_deref(), self.this_device.as_ref());
+            let mut panes = Vec::new();
+            split_pane_sizes(&tab.root, &mut panes);
+            panes.extend(
+                tab.floats
+                    .iter()
+                    .map(|float| (float.pane_id.0, float.cols, float.rows)),
+            );
+            for (pane, cols, rows) in panes {
+                let Some(local) = self.mirror.local_pane(pane) else {
+                    continue;
+                };
+                let here = self.tabs.get(&tab.window_id.0).map(|here| here.tab);
+                let Some(here) = here.filter(|here| self.tab_of_pane.get(&local) == Some(here))
+                else {
+                    continue;
+                };
+                let size = host_grid(cols, rows).filter(|_| operator != Operator::ThisDevice);
+                sizes.push((here, local, size));
+            }
+        }
+        sizes
+    }
+
+    fn apply(&mut self, steps: Vec<Step>, desk: &mut impl Desk) {
+        let arranges = !steps.is_empty();
+        let mut batch = Batch::default();
+        for step in &steps {
+            if let Step::AttachPane { pane, local } = step {
+                let identity = RemotePaneIdentity {
+                    endpoint: RemotePlace::Device(self.device.clone()).to_string(),
+                    pane_id: *pane,
+                    cached_title: None,
+                    server_instance: Some(self.instance.clone()),
+                };
+                let mirrored = MirroredPane::new(self.this_device.clone());
+                batch
+                    .new_panes
+                    .insert(*local, desk.new_pane(identity, mirrored));
+            }
+        }
+        for step in steps {
+            self.take_step(step, &mut batch, desk);
+        }
+        for (tab, pane, size) in self.host_sizes() {
+            desk.follow_host_size(tab, pane, size);
+        }
+        if !arranges {
+            return;
+        }
+        batch.changed.sort_unstable();
+        batch.changed.dedup();
+        batch.changed.retain(|tab| !batch.closing.contains(tab));
+        desk.settle(&batch.changed);
+        for (pane, local) in batch.attaching {
+            if let Some(tab) = self.tab_of_pane.get(&local) {
+                let target = RemoteTarget::Device {
+                    device: self.device.clone(),
+                    link: Arc::clone(&self.link),
+                    pane_id: pane,
+                };
+                desk.attach_pane(*tab, local, target, &self.instance);
+            }
+        }
+        for tab in batch.closing {
+            desk.close_tab(tab);
+        }
+    }
+
+    fn take_step(&mut self, step: Step, batch: &mut Batch, desk: &mut impl Desk) {
+        match step {
+            Step::OpenWindow { window } => {
+                self.windows.entry(window).or_default();
+            }
+            Step::OpenTab {
+                window,
+                tab,
+                index,
+                panes,
+            } => {
+                let shape = TabShape {
+                    panes,
+                    title: String::new(),
+                    operated_by: None,
+                };
+                self.open_tab(window, index, tab, shape, batch, desk);
+            }
+            Step::MoveTab { tab, window, index } => {
+                let stays_in_its_window = self
+                    .windows
+                    .get(&window)
+                    .is_some_and(|tabs| tabs.contains(&tab));
+                for tabs in self.windows.values_mut() {
+                    tabs.retain(|other| *other != tab);
+                }
+                if stays_in_its_window {
+                    self.place(window, index, tab, desk);
+                } else if let Some(moved) = self.tabs.remove(&tab) {
+                    let left = moved.tab;
+                    if let Some(tab) = self.open_tab(window, index, tab, moved.shape, batch, desk) {
+                        desk.carry_view(left, tab);
+                    }
+                    batch.closing.push(left);
+                }
+            }
+            Step::CloseTab { tab } => {
+                for tabs in self.windows.values_mut() {
+                    tabs.retain(|other| *other != tab);
+                }
+                if let Some(closed) = self.tabs.remove(&tab) {
+                    batch.closing.push(closed.tab);
+                }
+            }
+            Step::CloseWindow { window } => {
+                self.windows.remove(&window);
+            }
+            Step::SetPanes { tab, panes } => {
+                if let Some(here) = self.tabs.get_mut(&tab) {
+                    here.shape.panes.clone_from(&panes);
+                    let tab = here.tab;
+                    self.set_panes(tab, &panes, batch, desk);
+                }
+            }
+            Step::SetTitle { tab, title } => {
+                if let Some(here) = self.tabs.get_mut(&tab) {
+                    here.shape.title = title;
+                }
+                self.describe_tab(tab, desk);
+            }
+            Step::SetOperator { tab, device } => {
+                if let Some(here) = self.tabs.get_mut(&tab) {
+                    here.shape.operated_by = device;
+                }
+                self.describe_tab(tab, desk);
+            }
+            Step::DropPane { local, .. } => {
+                if let Some(tab) = self.tab_of_pane.remove(&local)
+                    && let Some(mut surface) = desk.take_pane(tab, local)
+                {
+                    surface.shutdown();
+                }
+            }
+            Step::AttachPane { pane, local } => batch.attaching.push((pane, local)),
+        }
+    }
+
+    fn describe_tab(&self, tab: HostTabId, desk: &mut impl Desk) {
+        if let Some(here) = self.tabs.get(&tab) {
+            let now = self.describe(&here.shape);
+            desk.describe_tab(here.tab, now);
+        }
+    }
+
+    fn open_tab(
+        &mut self,
+        window: HostWindowId,
+        index: usize,
+        id: HostTabId,
+        shape: TabShape,
+        batch: &mut Batch,
+        desk: &mut impl Desk,
+    ) -> Option<WindowId> {
+        let siblings = self.windows.entry(window).or_default();
+        let sibling = siblings
+            .iter()
+            .find_map(|sibling| self.tabs.get(sibling))
+            .map(|sibling| sibling.tab);
+        let described = self.describe(&shape);
+        let tab = desk.open_tab(described, sibling)?;
+        let panes = shape.panes.clone();
+        self.tabs.insert(id, TabHere { tab, shape });
+        self.place(window, index, id, desk);
+        self.set_panes(tab, &panes, batch, desk);
+        Some(tab)
+    }
+
+    fn place(&mut self, window: HostWindowId, index: usize, tab: HostTabId, desk: &mut impl Desk) {
+        let tabs = self.windows.entry(window).or_default();
+        let index = index.min(tabs.len());
+        let here = |tab: Option<&HostTabId>| Some(self.tabs.get(tab?)?.tab);
+        let before = index.checked_sub(1).and_then(|index| here(tabs.get(index)));
+        let beside = match before {
+            Some(before) => Some(Beside::After(before)),
+            None => here(tabs.get(index)).map(Beside::Before),
+        };
+        if let (Some(beside), Some(tab)) = (beside, here(Some(&tab))) {
+            desk.place_tab(tab, beside);
+        }
+        tabs.insert(index, tab);
+    }
+
+    fn set_panes(
+        &mut self,
+        tab: WindowId,
+        panes: &TabPanes,
+        batch: &mut Batch,
+        desk: &mut impl Desk,
+    ) {
+        let mut arrivals = Vec::new();
+        for pane in panes.locals() {
+            let from = self.tab_of_pane.get(&pane).copied();
+            if from == Some(tab) {
+                continue;
+            }
+            let surface = match from {
+                Some(from) => {
+                    batch.changed.push(from);
+                    desk.take_pane(from, pane)
+                }
+                None => batch.new_panes.remove(&pane),
+            };
+            if let Some(surface) = surface {
+                self.tab_of_pane.insert(pane, tab);
+                arrivals.push(Arrival {
+                    pane,
+                    surface,
+                    from,
+                });
+            }
+        }
+        desk.set_panes(tab, panes, arrivals);
+        batch.changed.push(tab);
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    new_panes: HashMap<PaneId, Surface>,
+    changed: Vec<WindowId>,
+    attaching: Vec<(HostPaneId, PaneId)>,
+    closing: Vec<WindowId>,
+}
+
+fn split_pane_sizes(node: &LayoutNode, sizes: &mut Vec<(HostPaneId, u32, u32)>) {
+    match node {
+        LayoutNode::Pane {
+            cols,
+            pane_id,
+            rows,
+        } => sizes.push((pane_id.0, *cols, *rows)),
+        LayoutNode::Split { first, second, .. } => {
+            split_pane_sizes(first, sizes);
+            split_pane_sizes(second, sizes);
+        }
+    }
+}
+
+fn host_grid(cols: u32, rows: u32) -> Option<GridSize> {
+    let sides = 1..=LARGEST_HOST_SIDE;
+    let fits = sides.contains(&cols)
+        && sides.contains(&rows)
+        && cols.saturating_mul(rows) <= LARGEST_HOST_GRID;
+    fits.then(|| GridSize::new(cols as u16, rows as u16))
+}
+
+struct TabParts<'a> {
+    tree: &'a mut SplitTree,
+    floats: &'a mut FloatSet,
+    surfaces: &'a mut HashMap<PaneId, Surface>,
+    focused: &'a mut PaneId,
+    return_pane: &'a mut PaneId,
+    zoomed: Option<PaneId>,
+}
+
+struct Arranged {
+    left_over: Vec<Surface>,
+    zoomed: Option<PaneId>,
+}
+
+fn arrange(tab: TabParts<'_>, panes: &TabPanes, arrivals: Vec<Arrival>) -> Arranged {
+    let mut left_tree = std::mem::replace(tab.tree, panes.tree.clone());
+    let floats: Vec<HostFloat> = panes.floats.iter().map(host_float).collect();
+    tab.floats.follow_host(&floats);
+    for arrival in arrivals {
+        tab.surfaces.insert(arrival.pane, arrival.surface);
+    }
+    let placed = panes.locals();
+    let left_over = tab
+        .surfaces
+        .extract_if(|pane, _| !placed.contains(pane))
+        .map(|(_, surface)| surface)
+        .collect();
+    let splits = visible_pane_ids(tab.tree, None);
+    let first = splits[0];
+    let neighbour = split_tree::extract_pane(&mut left_tree, *tab.focused).next_focus;
+    let next_split = neighbour
+        .into_iter()
+        .chain([*tab.return_pane])
+        .find(|pane| *pane != *tab.focused && splits.contains(pane))
+        .unwrap_or(first);
+    if !placed.contains(tab.focused) {
+        *tab.focused = next_split;
+    }
+    if !splits.contains(tab.return_pane) {
+        *tab.return_pane = next_split;
+    }
+    Arranged {
+        left_over,
+        zoomed: tab
+            .zoomed
+            .filter(|zoomed| splits.len() > 1 && splits.contains(zoomed)),
+    }
+}
+
+fn host_float(float: &MirrorFloat) -> HostFloat {
+    HostFloat {
+        id: float.pane,
+        origin: (float.x, float.y),
+        size: (float.w, float.h),
+        state: match float.state {
+            HostFloatState::Normal => FloatState::Normal,
+            HostFloatState::Collapsed => FloatState::Collapsed,
+            HostFloatState::Maximized => FloatState::Maximized,
+        },
+    }
+}
+
+struct Heard {
+    device: DeviceName,
+    run: u64,
+    event: MirrorEvent,
+}
+
+#[derive(Default)]
+pub(super) struct MirrorWindows {
+    devices: HashMap<DeviceName, MirroredDevice>,
+    heard: Arc<Mutex<VecDeque<Heard>>>,
+    runs: u64,
+}
+
+struct AppDesk<'a> {
+    app: &'a mut App,
+    event_loop: &'a ActiveEventLoop,
+    held: Option<HeldFocus>,
+}
+
+impl<'a> AppDesk<'a> {
+    fn new(app: &'a mut App, event_loop: &'a ActiveEventLoop) -> Self {
+        let held = app.held_focus();
+        Self {
+            app,
+            event_loop,
+            held,
+        }
+    }
+}
+
+impl Desk for AppDesk<'_> {
+    fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface {
+        let grid = GridSize::new(self.app.config.cols, self.app.config.rows);
+        let rect = PaneRectApp::new(0, 0, 0, 0);
+        let mut surface = self.app.detached_remote_surface(grid, rect, identity);
+        if let SurfaceTransport::Remote(remote) = &mut surface.transport {
+            remote.mirrored = Some(MirroredSize {
+                pane: Arc::new(mirrored),
+                viewer_size: None,
+            });
+        }
+        surface
+    }
+
+    fn open_tab(&mut self, tab: MirrorTab, sibling: Option<WindowId>) -> Option<WindowId> {
+        let device = tab.device.clone();
+        self.app
+            .spawn_mirror_tab_behind(self.event_loop, tab, sibling)
+            .inspect_err(|error| log::warn!("{device}: a tab could not open: {error:#}"))
+            .ok()
+    }
+
+    fn place_tab(&mut self, tab: WindowId, beside: Beside) {
+        self.app.place_mirror_tab(tab, beside);
+    }
+
+    fn describe_tab(&mut self, tab: WindowId, now: MirrorTab) {
+        if let Some(state) = self.app.windows.get_mut(&tab) {
+            state.mirror = Some(now);
+        }
+        self.app.refresh_window_title(tab);
+        self.app.request_sidebar_redraw();
+    }
+
+    fn take_pane(&mut self, tab: WindowId, pane: PaneId) -> Option<Surface> {
+        self.app.let_go_of_leaving_pane(tab, pane);
+        let an_overlay_composes = self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
+        let state = self.app.windows.get_mut(&tab)?;
+        if state.focused_pane == pane {
+            let losing_preedit = state.end_pane_preedit(pane);
+            if !an_overlay_composes {
+                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
+            }
+        }
+        if state.mouse_capture_pane == Some(pane) {
+            state.mouse_capture_pane = None;
+        }
+        state.surfaces.remove(&pane)
+    }
+
+    fn set_panes(&mut self, tab: WindowId, panes: &TabPanes, arrivals: Vec<Arrival>) {
+        let Some(state) = self.app.windows.get_mut(&tab) else {
+            return;
+        };
+        let came: Vec<(PaneId, Option<WindowId>, Option<RemotePaneIdentity>)> = arrivals
+            .iter()
+            .map(|arrival| {
+                let identity = match &arrival.surface.transport {
+                    SurfaceTransport::Remote(remote) => Some(remote.identity.clone()),
+                    SurfaceTransport::Local(_) => None,
+                };
+                (arrival.pane, arrival.from, identity)
+            })
+            .collect();
+        let zoomed = state.zoomed;
+        let arranged = arrange(
+            TabParts {
+                tree: &mut state.split_tree,
+                floats: &mut state.floats,
+                surfaces: &mut state.surfaces,
+                focused: &mut state.focused_pane,
+                return_pane: &mut state.return_pane,
+                zoomed,
+            },
+            panes,
+            arrivals,
+        );
+        if arranged.zoomed != zoomed {
+            state.set_zoom_instant(arranged.zoomed);
+        }
+        state.active_split_drag = None;
+        state.last_mouse_pane = state
+            .last_mouse_pane
+            .filter(|pane| state.surfaces.contains_key(pane));
+        for (pane, _, _) in &came {
+            state.renderer.invalidate_pane(render_pane_id(*pane));
+        }
+        let auto_approve = state.auto_approve_enabled.clone();
+        for mut surface in arranged.left_over {
+            surface.shutdown();
+        }
+        for (pane, from, identity) in came {
+            match (from, identity) {
+                (Some(from), _) => self.app.rekey_moved_pane(from, pane, tab, &auto_approve),
+                (None, Some(identity)) => {
+                    self.app.register_remote_session_card(tab, pane, &identity)
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    fn carry_view(&mut self, from: WindowId, to: WindowId) {
+        let Some((focused, return_pane, zoomed)) = self
+            .app
+            .windows
+            .get(&from)
+            .map(|state| (state.focused_pane, state.return_pane, state.zoomed))
+        else {
+            return;
+        };
+        if let Some(state) = self.app.windows.get_mut(&to) {
+            if state.contains_pane(focused) {
+                state.focused_pane = focused;
+                state.return_pane = return_pane;
+            }
+            let zoomed = zoomed.filter(|pane| state.contains_pane(*pane));
+            state.set_zoom_instant(zoomed);
+        }
+    }
+
+    fn follow_host_size(&mut self, tab: WindowId, pane: PaneId, size: Option<GridSize>) {
+        let changed = self
+            .app
+            .windows
+            .get_mut(&tab)
+            .and_then(|state| state.surfaces.get_mut(&pane))
+            .is_some_and(|surface| surface.follow_host_size(size));
+        if changed {
+            self.app.end_copy_mode_for_pane(tab, pane);
+            self.app.request_window_redraw(tab);
+        }
+    }
+
+    fn settle(&mut self, changed: &[WindowId]) {
+        for tab in changed {
+            if let Some(state) = self.app.windows.get_mut(tab) {
+                state.resize_throttle =
+                    crate::debounce::Throttle::new(RESIZE_REFLOW_THROTTLE_INTERVAL);
+            }
+            self.app.relayout_and_resize_window(*tab);
+            self.app.update_focused_ime_cursor_area(*tab);
+            self.app.request_window_redraw(*tab);
+        }
+        if let Some(held) = self.held.take() {
+            self.app.keep_held_focus(held);
+        }
+        self.app.mark_all_overview_tiles_dirty();
+        self.app.request_overview_redraw();
+        self.app.reconcile_session_store();
+        self.app.request_sidebar_redraw();
+    }
+
+    fn attach_pane(&mut self, tab: WindowId, pane: PaneId, target: RemoteTarget, instance: &str) {
+        self.app.attach_mirrored_pane(tab, pane, target, instance);
+    }
+
+    fn close_tab(&mut self, tab: WindowId) {
+        let focus = if self.app.focused == Some(tab) {
+            HostFocus::Follows
+        } else {
+            HostFocus::Stays
+        };
+        self.app.close_tab(self.event_loop, tab, focus);
+    }
+
+    fn bring_to_front(&mut self, first_tabs: &[WindowId]) {
+        for tab in first_tabs.iter().rev() {
+            let shown = self
+                .app
+                .group_tabs(*tab)
+                .into_iter()
+                .find(|tab| self.app.tab_is_in_front(*tab) == Some(true));
+            let tab = shown.unwrap_or_else(|| self.app.front_tab(*tab));
+            self.app.focus_tab(tab);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn mirror_device(&self, window_id: WindowId) -> Option<&DeviceName> {
+        let state = self.windows.get(&window_id)?;
+        state.mirror.as_ref().map(|mirror| &mirror.device)
+    }
+
+    pub(super) fn mirror_device_of_group(&self, group: WindowGroupId) -> Option<&DeviceName> {
+        self.windows
+            .values()
+            .filter(|state| state.group == group)
+            .find_map(|state| state.mirror.as_ref().map(|mirror| &mirror.device))
+    }
+
+    pub(super) fn refuse_in_mirror(&mut self, window_id: WindowId) -> bool {
+        let Some(device) = self.mirror_device(window_id) else {
+            return false;
+        };
+        let text = format!("The tabs and panes of {device} are arranged on that machine.");
+        self.show_error_toast(text);
+        true
+    }
+
+    fn group_tabs(&self, tab: WindowId) -> Vec<WindowId> {
+        let Some(group) = self.windows.get(&tab).map(|state| state.group) else {
+            return Vec::new();
+        };
+        ids_in_group(
+            &self.window_order,
+            |id| self.windows.get(&id).map(|state| state.group),
+            group,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn in_native_order(&self, tab: WindowId, mut tabs: Vec<WindowId>) -> Vec<WindowId> {
+        if self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native) {
+            tabs.sort_by_key(|id| self.native_tab_place(*id));
+        }
+        tabs
+    }
+
+    fn place_mirror_tab(&mut self, tab: WindowId, beside: Beside) {
+        let tabs = self.group_tabs(tab);
+        #[cfg(target_os = "macos")]
+        let tabs = self.in_native_order(tab, tabs);
+        let amount = steps_to(&tabs, tab, beside);
+        if amount != 0 {
+            self.move_tab(tab, amount, HostFocus::Stays);
+        }
+    }
+
+    pub(super) fn open_windows_of(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        lease: &Arc<DeviceLease>,
+        listed_by: String,
+        choice: WindowChoice,
+    ) {
+        let name = lease.name().clone();
+        let mirrored = self.mirrors.devices.remove(&name);
+        if let Some(mut device) =
+            mirrored.filter(|device| device.shows_a_tab() || !device.has_listing)
+        {
+            device.open_again(&choice, &mut AppDesk::new(self, event_loop));
+            self.keep_mirrored(device);
+            return;
+        }
+        let this_device = self
+            .config
+            .remote_name
+            .as_ref()
+            .and_then(|name| name.to_string().parse().ok());
+        let link: Arc<dyn DeviceLink> = Arc::clone(lease) as _;
+        let mut device = MirroredDevice::new(
+            name.clone(),
+            Arc::clone(&link),
+            this_device,
+            listed_by,
+            choice,
+        );
+        self.mirrors.runs += 1;
+        let run = self.mirrors.runs;
+        let heard = Arc::clone(&self.mirrors.heard);
+        let proxy = self.proxy.clone();
+        let started = MirrorSync::start(link, move |event| {
+            heard.lock().push_back(Heard {
+                device: name.clone(),
+                run,
+                event,
+            });
+            let _ = proxy.send_event(UserEvent::MirrorHeard);
+        });
+        match started {
+            Ok(sync) => {
+                device._sync = Some(sync);
+                device.run = run;
+                self.mirrors.devices.insert(device.device.clone(), device);
+            }
+            Err(error) => {
+                self.show_error_toast(format!("The windows could not be opened: {error}"));
+            }
+        }
+    }
+
+    fn keep_mirrored(&mut self, device: MirroredDevice) {
+        self.mirrors.devices.insert(device.device.clone(), device);
+    }
+
+    pub(super) fn on_mirror_heard(&mut self, event_loop: &ActiveEventLoop) {
+        loop {
+            let Some(heard) = self.mirrors.heard.lock().pop_front() else {
+                return;
+            };
+            let Some(mut device) = self.mirrors.devices.remove(&heard.device) else {
+                continue;
+            };
+            if device.run != heard.run {
+                self.keep_mirrored(device);
+                continue;
+            }
+            let ends = heard.event == MirrorEvent::Unsupported && !device.shows_a_tab();
+            let notice = device.hear(heard.event, &mut AppDesk::new(self, event_loop));
+            if !ends {
+                self.keep_mirrored(device);
+            }
+            if let Some(notice) = notice {
+                self.show_error_toast(notice);
+            }
+        }
+    }
+
+    pub(super) fn hide_in_mirror(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        pane: Option<PaneId>,
+    ) -> bool {
+        let Some(name) = self.mirror_device(window_id).cloned() else {
+            return false;
+        };
+        let Some(mut device) = self.mirrors.devices.remove(&name) else {
+            return false;
+        };
+        let panes: Vec<HostPaneId> = self.windows.get(&window_id).map_or(Vec::new(), |state| {
+            state
+                .surfaces
+                .iter()
+                .filter(|(id, _)| pane.is_none_or(|pane| pane == **id))
+                .filter_map(|(_, surface)| match &surface.transport {
+                    SurfaceTransport::Remote(remote) => Some(remote.identity.pane_id),
+                    SurfaceTransport::Local(_) => None,
+                })
+                .collect()
+        });
+        device.hide(&panes, &mut AppDesk::new(self, event_loop));
+        if device.shows_a_tab() {
+            self.keep_mirrored(device);
+        }
+        true
+    }
+
+    fn attach_mirrored_pane(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        target: RemoteTarget,
+        instance: &str,
+    ) {
+        let overview_visible = Arc::clone(&self.overview_visible_gate);
+        let proxy = self.proxy.clone();
+        let Some(surface) = self
+            .windows
+            .get_mut(&window_id)
+            .and_then(|state| state.surfaces.get_mut(&pane_id))
+        else {
+            return;
+        };
+        let SurfaceTransport::Remote(remote) = &mut surface.transport else {
+            return;
+        };
+        let Some(mirrored) = &remote.mirrored else {
+            return;
+        };
+        let viewer_size = mirrored.viewer_size.unwrap_or(surface.grid_size);
+        super::remote_ui::write_remote_status(&surface.terminal, "Connecting to remote pane…");
+        let connection = crate::remote_attach::spawn_remote_connection(
+            ListedPane {
+                target,
+                server_instance: Some(instance.to_owned()),
+                mirrored: Some((viewer_size, Arc::clone(&mirrored.pane))),
+            },
+            Arc::clone(&surface.terminal),
+            Arc::clone(&remote.state),
+            Arc::clone(&remote.attempts_past_largest),
+            crate::io_thread::OverviewPublish {
+                slot: Arc::clone(&surface.overview_snapshot),
+                visible: overview_visible,
+            },
+            proxy,
+            window_id,
+            pane_id,
+        );
+        match connection {
+            Ok(connection) => remote.connection = Some(connection),
+            Err(error) => {
+                super::remote_ui::write_remote_status(
+                    &surface.terminal,
+                    "Failed to start remote connection.",
+                );
+                log::warn!("failed to start remote connection manager: {error}");
+            }
+        }
+    }
+
+    pub(super) fn held_focused_pane(&self, window_id: WindowId) -> Option<(PaneId, Holder)> {
+        let state = self.windows.get(&window_id)?;
+        match &state.focused_surface()?.transport {
+            SurfaceTransport::Remote(remote) => match &*remote.state.lock() {
+                RemoteAttachState::Held(holder) => Some((state.focused_pane, holder.clone())),
+                _ => None,
+            },
+            SurfaceTransport::Local(_) => None,
+        }
+    }
+
+    pub(super) fn take_over_pane(&mut self, window_id: WindowId, pane_id: PaneId) {
+        if let Some(window_id) = self.resolve_pane_window(window_id, pane_id)
+            && let Some(state) = self.windows.get(&window_id)
+            && let Some(surface) = state.surfaces.get(&pane_id)
+            && let SurfaceTransport::Remote(remote) = &surface.transport
+            && let Some(connection) = &remote.connection
+        {
+            connection.take_over();
+            state.window.request_redraw();
+        }
+    }
+}
+
+fn steps_to(tabs: &[WindowId], tab: WindowId, beside: Beside) -> isize {
+    let Some(from) = tabs.iter().position(|id| *id == tab) else {
+        return 0;
+    };
+    let others = tabs.iter().filter(|id| **id != tab);
+    let to = match beside {
+        Beside::After(before) => others
+            .clone()
+            .position(|id| *id == before)
+            .map(|index| index + 1),
+        Beside::Before(after) => others.clone().position(|id| *id == after),
+    };
+    to.map_or(0, |to| to as isize - from as isize)
+}

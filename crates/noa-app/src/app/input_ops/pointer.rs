@@ -120,6 +120,9 @@ impl App {
         let Some(target) = self.split_drag_target_at_last_mouse_point(window_id) else {
             return false;
         };
+        if self.refuse_in_mirror(window_id) {
+            return true;
+        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return false;
         };

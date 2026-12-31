@@ -168,6 +168,7 @@ pub enum UserEvent {
     HelperProgramFailed(String),
     RemoteHost(RemoteHostEvent),
     RemoteViewer(RemoteViewerEvent),
+    MirrorHeard,
     RemoteDevices(RemoteDevicesEvent),
 }
 

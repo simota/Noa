@@ -46,6 +46,7 @@ fn rekey_card_entry<V>(
 fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bool {
     match action {
         ConfirmAction::RetryDetachedRemote { pane_id: p, .. }
+        | ConfirmAction::TakeOverRemote { pane_id: p, .. }
         | ConfirmAction::Paste { pane_id: p, .. }
         | ConfirmAction::ClipboardRead { pane_id: p, .. }
         | ConfirmAction::KittyClipboardRead { pane_id: p, .. }
@@ -230,6 +231,9 @@ impl App {
         direction: Direction,
         focus: HostFocus,
     ) -> Option<PaneId> {
+        if self.refuse_in_mirror(window_id) {
+            return None;
+        }
         let gpu = self.gpu.as_ref()?;
         let script_pane = self.script_spawn.as_ref().and_then(|spawn| spawn.pane_id);
         let state = self.windows.get(&window_id)?;
@@ -330,7 +334,10 @@ impl App {
         placement: DestPlacement,
         focus: HostFocus,
     ) -> bool {
-        if source_window == dest_window {
+        if source_window == dest_window
+            || self.refuse_in_mirror(source_window)
+            || self.refuse_in_mirror(dest_window)
+        {
             return false;
         }
         if !self
@@ -417,116 +424,7 @@ impl App {
             .as_ref()
             .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
 
-        // P2-2 (pane-dnd review round 4): the move is now guaranteed to
-        // commit, so tear down the moved pane's own per-pane transient state
-        // before its `Surface` detaches — mirrors `close_pane`'s identical
-        // teardown of the same two states (`end_copy_mode_for_pane` +
-        // `search_prompt`). Both are keyed by `(window_id, pane_id)` but
-        // gated for keyboard routing on `window_id` alone (`event_loop.rs`'s
-        // `KeyboardInput` handler), so leaving either bound to the moved pane
-        // would keep it swallowing every keystroke in the *source* window
-        // (which survives this move) for a target that's now gone — the same
-        // dead-Surface soft-lock `close_pane` already guards against.
-        //
-        // Audited the rest of the close path's per-pane-adjacent state for
-        // the same shape: `tab_title_prompt` and `modal_preedit` key only on
-        // `window_id` (no `pane_id` at all), so a same-window pane move can
-        // never strand them — no action needed.
-        // #TODO(agent): `close_pane` still doesn't tear down `sidebar_rename`/
-        // `confirm_dialog` at single-pane granularity — that gap predates
-        // this move code and isn't introduced by it, and is a separate task.
-        // The move side (below) is now handled.
-        self.end_copy_mode_for_pane(source_window, pane);
-        if self
-            .search_prompt
-            .as_ref()
-            .is_some_and(|session| session.window_id == source_window && session.pane_id == pane)
-        {
-            self.search_prompt = None;
-        }
-        // P2-2 (pane-dnd review round 5): a confirm dialog or inline sidebar
-        // rename bound to the moved pane must not survive the move. If the
-        // source tab survives, its later Enter/click would resolve the
-        // dialog's `ConfirmAction`/the rename's `SessionCardId` against
-        // `(source_window, pane)` — a pane that's now either living in
-        // `dest_window` (a silent no-op action, or a rename applied to the
-        // wrong pane) or, if the source tab closed, already discarded
-        // mid-input by `close_tab`. Both are dismissed/cancelled, never
-        // executed: a paste/clipboard-read/close firing against a pane
-        // that just relocated is surprising regardless of which tab it
-        // lands in, and a rename mid-flight silently following its card to
-        // another tab would be just as surprising as losing it — cancel
-        // matches the confirm-dialog treatment on both counts, so this
-        // deliberately does not attempt to re-key either one to
-        // `dest_window`.
-        if self.confirm_dialog.as_ref().is_some_and(|session| {
-            session.window_id == source_window
-                && confirm_action_references_pane(&session.action, pane)
-        }) && let Some(session) = self.confirm_dialog.take()
-        {
-            self.cancel_confirm_action(session.action);
-            self.request_window_redraw(source_window);
-        }
-        if self
-            .sidebar_rename
-            .as_ref()
-            .is_some_and(|session| session.card == Self::session_card_id(source_window, pane))
-        {
-            self.cancel_sidebar_rename();
-        }
-        // P2-2 (pane-dnd review round 8): a send-selection picker that still
-        // references the moved pane — as its own source, or among its target
-        // candidates — must not survive the move. `commit_send_selection_
-        // picker_target` resolves the chosen `SendSelectionTarget` by looking
-        // the pane up under its captured `window_id`; once the pane relocates
-        // to `dest_window`, that lookup misses in `source_window` and the
-        // selected text is silently dropped. Re-keying the candidate to
-        // `dest_window` in place would leave its display label — built at open
-        // time from the pane's tab/pane *indices* via the full
-        // `inter_pane_targets_in_group` traversal — stale, and that traversal
-        // can't even run here yet (the dest tree isn't committed until below),
-        // so rebuilding the label would duplicate significant open-time logic
-        // rather than the "cheap and self-contained" recompute an in-place
-        // update would need. Cancel outright instead, matching the
-        // confirm-dialog and rename treatment above.
-        if self.send_selection_picker.as_ref().is_some_and(|session| {
-            send_selection_picker_references_pane(session, source_window, pane)
-        }) {
-            self.send_selection_picker = None;
-            self.request_window_redraw(source_window);
-        }
-        // P2-3 (pane-dnd review round 9): an `Attach Remote` retry overlay
-        // pinned to the moved pane must not survive the move. Its Enter
-        // re-resolves the pane under `source_window`, which after the move
-        // either misses (source tab survives → "Remote pane is no longer
-        // available") or dangles on a window `close_tab` already tore down
-        // (source tab closed). Dismissed via the same `remote_ui = None`
-        // path Esc uses, matching the confirm-dialog/rename/send-picker
-        // teardown above; only the pane-pinned `Retry` phase is affected.
-        self.dismiss_remote_ui_for_moved_pane(source_window, pane);
-        // P2-1 (pane-dnd review round 7): a Cmd+hover link tracked on the
-        // moved pane must not survive the move either. `sync_hover_link`
-        // only ever revisits `App.hovered_link`'s previous `(window, pane)`
-        // on a *later* `CursorMoved`/`ModifiersChanged` in `source_window`,
-        // but after this move `pane` no longer lives there at all — no such
-        // event can ever land on it again to trigger that clear. Left alone,
-        // `App.hovered_link` would keep pointing at a dead `(source_window,
-        // pane)` pair, and — the actually-visible half — the moved Surface's
-        // own `hover_link` (its underline + the pointer cursor it drives)
-        // would carry over into `dest_window` with nothing there to ever
-        // invalidate it, since nothing in `dest_window` currently points
-        // back at this pane as "the" hovered one. Clear both explicitly,
-        // mirroring the same-pane-disappears clear `sync_hover_link` already
-        // performs when its tracked target vanishes.
-        if self.hovered_link == Some((source_window, pane)) {
-            self.hovered_link = None;
-        }
-        if let Some(state) = self.windows.get_mut(&source_window)
-            && let Some(surface) = state.surfaces.get_mut(&pane)
-        {
-            surface.hover_link = None;
-        }
-        self.update_cursor_icon(source_window);
+        self.let_go_of_leaving_pane(source_window, pane);
 
         // P2 (pane-dnd review round 12): the moved pane is leaving an
         // OS-focused source window while still being that window's
@@ -793,6 +691,115 @@ impl App {
         true
     }
 
+    pub(super) fn let_go_of_leaving_pane(&mut self, source_window: WindowId, pane: PaneId) {
+        // P2-2 (pane-dnd review round 4): the move is now guaranteed to
+        // commit, so tear down the moved pane's own per-pane transient state
+        // before its `Surface` detaches — mirrors `close_pane`'s identical
+        // teardown of the same two states (`end_copy_mode_for_pane` +
+        // `search_prompt`). Both are keyed by `(window_id, pane_id)` but
+        // gated for keyboard routing on `window_id` alone (`event_loop.rs`'s
+        // `KeyboardInput` handler), so leaving either bound to the moved pane
+        // would keep it swallowing every keystroke in the *source* window
+        // (which survives this move) for a target that's now gone — the same
+        // dead-Surface soft-lock `close_pane` already guards against.
+        //
+        // Audited the rest of the close path's per-pane-adjacent state for
+        // the same shape: `tab_title_prompt` and `modal_preedit` key only on
+        // `window_id` (no `pane_id` at all), so a same-window pane move can
+        // never strand them — no action needed.
+        self.end_copy_mode_for_pane(source_window, pane);
+        if self
+            .search_prompt
+            .as_ref()
+            .is_some_and(|session| session.window_id == source_window && session.pane_id == pane)
+        {
+            self.search_prompt = None;
+        }
+        // P2-2 (pane-dnd review round 5): a confirm dialog or inline sidebar
+        // rename bound to the moved pane must not survive the move. If the
+        // source tab survives, its later Enter/click would resolve the
+        // dialog's `ConfirmAction`/the rename's `SessionCardId` against
+        // `(source_window, pane)` — a pane that's now either living in
+        // `dest_window` (a silent no-op action, or a rename applied to the
+        // wrong pane) or, if the source tab closed, already discarded
+        // mid-input by `close_tab`. Both are dismissed/cancelled, never
+        // executed: a paste/clipboard-read/close firing against a pane
+        // that just relocated is surprising regardless of which tab it
+        // lands in, and a rename mid-flight silently following its card to
+        // another tab would be just as surprising as losing it — cancel
+        // matches the confirm-dialog treatment on both counts, so this
+        // deliberately does not attempt to re-key either one to
+        // `dest_window`.
+        if self.confirm_dialog.as_ref().is_some_and(|session| {
+            session.window_id == source_window
+                && confirm_action_references_pane(&session.action, pane)
+        }) && let Some(session) = self.confirm_dialog.take()
+        {
+            self.cancel_confirm_action(session.action);
+            self.request_window_redraw(source_window);
+        }
+        if self
+            .sidebar_rename
+            .as_ref()
+            .is_some_and(|session| session.card == Self::session_card_id(source_window, pane))
+        {
+            self.cancel_sidebar_rename();
+        }
+        // P2-2 (pane-dnd review round 8): a send-selection picker that still
+        // references the moved pane — as its own source, or among its target
+        // candidates — must not survive the move. `commit_send_selection_
+        // picker_target` resolves the chosen `SendSelectionTarget` by looking
+        // the pane up under its captured `window_id`; once the pane relocates
+        // to `dest_window`, that lookup misses in `source_window` and the
+        // selected text is silently dropped. Re-keying the candidate to
+        // `dest_window` in place would leave its display label — built at open
+        // time from the pane's tab/pane *indices* via the full
+        // `inter_pane_targets_in_group` traversal — stale, and that traversal
+        // can't even run here yet (the dest tree isn't committed until below),
+        // so rebuilding the label would duplicate significant open-time logic
+        // rather than the "cheap and self-contained" recompute an in-place
+        // update would need. Cancel outright instead, matching the
+        // confirm-dialog and rename treatment above.
+        if self.send_selection_picker.as_ref().is_some_and(|session| {
+            send_selection_picker_references_pane(session, source_window, pane)
+        }) {
+            self.send_selection_picker = None;
+            self.request_window_redraw(source_window);
+        }
+        // P2-3 (pane-dnd review round 9): an `Attach Remote` retry overlay
+        // pinned to the moved pane must not survive the move. Its Enter
+        // re-resolves the pane under `source_window`, which after the move
+        // either misses (source tab survives → "Remote pane is no longer
+        // available") or dangles on a window `close_tab` already tore down
+        // (source tab closed). Dismissed via the same `remote_ui = None`
+        // path Esc uses, matching the confirm-dialog/rename/send-picker
+        // teardown above; only the pane-pinned `Retry` phase is affected.
+        self.dismiss_remote_ui_for_moved_pane(source_window, pane);
+        // P2-1 (pane-dnd review round 7): a Cmd+hover link tracked on the
+        // moved pane must not survive the move either. `sync_hover_link`
+        // only ever revisits `App.hovered_link`'s previous `(window, pane)`
+        // on a *later* `CursorMoved`/`ModifiersChanged` in `source_window`,
+        // but after this move `pane` no longer lives there at all — no such
+        // event can ever land on it again to trigger that clear. Left alone,
+        // `App.hovered_link` would keep pointing at a dead `(source_window,
+        // pane)` pair, and — the actually-visible half — the moved Surface's
+        // own `hover_link` (its underline + the pointer cursor it drives)
+        // would carry over into `dest_window` with nothing there to ever
+        // invalidate it, since nothing in `dest_window` currently points
+        // back at this pane as "the" hovered one. Clear both explicitly,
+        // mirroring the same-pane-disappears clear `sync_hover_link` already
+        // performs when its tracked target vanishes.
+        if self.hovered_link == Some((source_window, pane)) {
+            self.hovered_link = None;
+        }
+        if let Some(state) = self.windows.get_mut(&source_window)
+            && let Some(surface) = state.surfaces.get_mut(&pane)
+        {
+            surface.hover_link = None;
+        }
+        self.update_cursor_icon(source_window);
+    }
+
     /// Re-key everything outside `WindowState` that names a pane by its
     /// window — the sidebar card, the per-card flash tables, the IPC
     /// registrations and the process probe — after its `Surface` moved from
@@ -893,6 +900,9 @@ impl App {
         if floating::focus_route(self.float_accepts_focus(window_id, pane_id))
             == floating::FocusRoute::Reveal
         {
+            if self.refuse_in_mirror(window_id) {
+                return;
+            }
             self.reveal_float(window_id, pane_id);
             return;
         }
@@ -1387,6 +1397,7 @@ mod tests {
                 attempts_past_largest: Arc::default(),
                 connection: None,
                 card_seq: 1,
+                mirrored: None,
             }),
             grid_size,
             rect,

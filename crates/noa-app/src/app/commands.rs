@@ -105,6 +105,12 @@ impl App {
         {
             return;
         }
+        if mirror_windows::only_the_host_does(command)
+            && let Some(window_id) = self.focused
+            && self.refuse_in_mirror(window_id)
+        {
+            return;
+        }
         match command {
             AppCommand::About => crate::app_actions::show_about(),
             // R-22: Cmd+, now opens the GUI settings overlay instead of the

@@ -422,6 +422,7 @@ pub(super) struct WindowState {
     /// Updated on a scale change and on a runtime font-size change.
     pub(super) font_px: f32,
     /// The logical window (AppKit tab group) this tab belongs to.
+    pub(super) mirror: Option<mirror_windows::MirrorTab>,
     pub(super) group: WindowGroupId,
     /// This tab's stable AppleScript id (agent-automation L2.1), allocated
     /// from `macos_applescript::alloc_tab_id` — or pre-allocated by the AE
@@ -1245,6 +1246,10 @@ pub(super) enum ConfirmAction {
         pane_id: PaneId,
         endpoint: crate::remote_attach::RemoteEndpoint,
     },
+    TakeOverRemote {
+        window_id: WindowId,
+        pane_id: PaneId,
+    },
     /// Paste raw (unencoded) text to the pane's pty. Encoding (bracketed or
     /// raw) happens at confirm time, not dialog-open time, so a bracketed-
     /// paste mode change while the dialog is open can't produce a stale
@@ -1412,6 +1417,7 @@ pub(super) struct Surface {
     /// each redraw so `FrameSnapshot::from_terminal_recycle` can reuse row/cell
     /// allocations and skip clean-row copies when the viewport is unchanged.
     pub(super) snapshot_recycle: noa_render::FrameSnapshotRecycle,
+    drawn_dimmed: bool,
     /// Mirrors `Terminal::has_kitty_animation` without needing the terminal
     /// lock to read it: cloned once from `Terminal::kitty_animation_flag` at
     /// surface creation, kept in sync by `noa-grid` on every Kitty graphics
@@ -1562,6 +1568,12 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) attempts_past_largest: Arc<AtomicU64>,
     pub(super) connection: Option<crate::remote_attach::RemoteConnectionHandle>,
     pub(super) card_seq: u64,
+    pub(super) mirrored: Option<MirroredSize>,
+}
+
+pub(super) struct MirroredSize {
+    pub(super) pane: Arc<crate::remote_attach::MirroredPane>,
+    pub(super) viewer_size: Option<GridSize>,
 }
 
 impl RemoteSurfaceTransport {
@@ -1574,6 +1586,7 @@ impl RemoteSurfaceTransport {
             attempts_past_largest: Arc::default(),
             connection: None,
             card_seq: 1,
+            mirrored: None,
         }
     }
 
@@ -1591,6 +1604,26 @@ impl RemoteSurfaceTransport {
     pub(super) fn shown_state(&self) -> crate::remote_attach::ShownState {
         let past_largest = self.attempts_past_largest.load(Ordering::Acquire);
         crate::remote_attach::ShownState::new(&self.state.lock(), past_largest)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Dimming {
+    pub(super) is_dimmed: bool,
+    pub(super) has_changed: bool,
+}
+
+impl Dimming {
+    pub(super) fn apply_to(self, snapshot: &mut FrameSnapshot) {
+        if !self.is_dimmed {
+            return;
+        }
+        let blank = noa_grid::Cell::default();
+        for row in Arc::make_mut(&mut snapshot.rows) {
+            for cell in row.cells.iter_mut().filter(|cell| **cell != blank) {
+                cell.attrs.insert(noa_core::CellAttrs::FAINT);
+            }
+        }
     }
 }
 
@@ -1747,6 +1780,7 @@ impl Surface {
             record_generation: 0,
             scrollback_dirty: false,
             snapshot_recycle: noa_render::FrameSnapshotRecycle::default(),
+            drawn_dimmed: false,
             kitty_animation_flag,
             cursor_blink_state: CursorBlinkState::default(),
             cursor_glide: Default::default(),
@@ -1786,6 +1820,61 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// The grid a pane laid out for `viewer_size` shows. A pane of a mirror
+    /// window sends that size to its host, and shows the host's own while
+    /// another side operates the tab (`docs/specs/remote-control.md` §5.2).
+    pub(super) fn grid_for(&mut self, viewer_size: GridSize) -> GridSize {
+        let SurfaceTransport::Remote(remote) = &mut self.transport else {
+            return viewer_size;
+        };
+        let Some(mirrored) = &mut remote.mirrored else {
+            return viewer_size;
+        };
+        if mirrored.viewer_size.replace(viewer_size) != Some(viewer_size)
+            && let Some(connection) = &remote.connection
+        {
+            connection.resize(viewer_size);
+        }
+        mirrored.pane.host_size().unwrap_or(viewer_size)
+    }
+
+    /// Whether the next frame shows the last picture of a remote pane that is
+    /// away (`docs/specs/remote-control.md` §4.5).
+    pub(super) fn update_dimming(&mut self) -> Dimming {
+        use crate::remote_attach::RemoteAttachState::{Detached, Reconnecting};
+        let is_dimmed = match &self.transport {
+            SurfaceTransport::Remote(remote) => {
+                matches!(*remote.state.lock(), Reconnecting { .. } | Detached)
+            }
+            SurfaceTransport::Local(_) => false,
+        };
+        let has_changed = std::mem::replace(&mut self.drawn_dimmed, is_dimmed) != is_dimmed;
+        if has_changed {
+            self.snapshot_recycle = Default::default();
+        }
+        Dimming {
+            is_dimmed,
+            has_changed,
+        }
+    }
+
+    pub(super) fn follow_host_size(&mut self, host_size: Option<GridSize>) -> bool {
+        let SurfaceTransport::Remote(remote) = &self.transport else {
+            return false;
+        };
+        let Some(mirrored) = &remote.mirrored else {
+            return false;
+        };
+        let grid = host_size.or(mirrored.viewer_size).unwrap_or(self.grid_size);
+        let changes = self.grid_size != grid;
+        if changes {
+            self.grid_size = grid;
+            self.terminal.lock().resize(grid);
+        }
+        mirrored.pane.set_host_size(host_size);
+        changes
     }
 
     pub(super) fn is_remote(&self) -> bool {

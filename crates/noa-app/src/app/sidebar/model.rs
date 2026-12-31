@@ -8,10 +8,11 @@ impl App {
         &self,
         card: &SessionCardId,
     ) -> Option<String> {
-        self.windows
-            .get(&WindowId::from(card.window_id.0))?
-            .title_override
-            .clone()
+        let state = self.windows.get(&WindowId::from(card.window_id.0))?;
+        match &state.mirror {
+            Some(mirror) => Some(mirror.name()),
+            None => state.title_override.clone(),
+        }
     }
 
     fn session_card_is_remote(&self, card: &SessionCardId) -> bool {

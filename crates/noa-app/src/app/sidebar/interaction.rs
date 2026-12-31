@@ -125,6 +125,12 @@ impl App {
     /// failure is surfaced (not silently swallowed) so a dead `+` click leaves
     /// a trace instead of looking like a no-op.
     pub(super) fn open_tab_from_sidebar(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .focused
+            .is_some_and(|window_id| self.refuse_in_mirror(window_id))
+        {
+            return;
+        }
         if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
             log::warn!("sidebar +: failed to spawn new tab: {err:#}");
         }

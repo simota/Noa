@@ -1,0 +1,1027 @@
+use std::collections::BTreeSet;
+
+use noa_grid::SelectionPoint;
+use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::layout::{FloatLayout, SplitOrientation as HostSplit, TabLayout};
+use noa_ipc::{AttachOutputSender, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, IpcError};
+
+use super::*;
+use crate::mirror_sync::AwayReason;
+use crate::remote_attach::device_tests::{FakeLink, ForwardedServer, attach_over_ipc, wait_until};
+use crate::remote_attach::{RemoteAttachState, RemoteConnectionHandle};
+
+const FIRST: &str = "first start";
+const SECOND: &str = "second start";
+
+fn pane(id: HostPaneId) -> LayoutNode {
+    LayoutNode::Pane {
+        cols: 90,
+        pane_id: id.into(),
+        rows: 20,
+    }
+}
+
+fn split(first: LayoutNode, second: LayoutNode) -> LayoutNode {
+    LayoutNode::Split {
+        first: Box::new(first),
+        orientation: HostSplit::Horizontal,
+        ratio: 0.5,
+        second: Box::new(second),
+    }
+}
+
+fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
+    TabLayout {
+        auto_approve: false,
+        floats: Vec::new(),
+        operated_by: None,
+        root,
+        title: format!("tab {id}"),
+        window_id: id.into(),
+    }
+}
+
+fn window(id: HostWindowId, revision: u64, tabs: Vec<TabLayout>) -> WindowLayout {
+    WindowLayout {
+        revision,
+        tabs,
+        window_group_id: id.into(),
+    }
+}
+
+fn replaced(instance: &str, windows: Vec<WindowLayout>) -> MirrorEvent {
+    MirrorEvent::Replaced {
+        instance: instance.to_owned(),
+        windows,
+    }
+}
+
+fn changed(windows: Vec<WindowLayout>) -> MirrorEvent {
+    MirrorEvent::Changed {
+        windows,
+        removed: Vec::new(),
+    }
+}
+
+struct FakeTab {
+    group: u64,
+    mirror: MirrorTab,
+    tree: SplitTree,
+    floats: FloatSet,
+    surfaces: HashMap<PaneId, Surface>,
+    focused: PaneId,
+    return_pane: PaneId,
+    zoomed: Option<PaneId>,
+}
+
+#[derive(Default)]
+struct FakeDesk {
+    tabs: HashMap<WindowId, FakeTab>,
+    order: Vec<WindowId>,
+    ids: u64,
+    attached: Vec<HostPaneId>,
+    brought_to_front: Vec<Vec<WindowId>>,
+    connects: bool,
+}
+
+fn placeholder() -> Surface {
+    surface_of(RemotePaneIdentity {
+        endpoint: String::new(),
+        pane_id: 0,
+        cached_title: None,
+        server_instance: None,
+    })
+}
+
+fn surface_of(identity: RemotePaneIdentity) -> Surface {
+    let size = GridSize::new(80, 24);
+    Surface::new(
+        Arc::new(Mutex::new(Terminal::new(size))),
+        SurfaceTransport::Remote(RemoteSurfaceTransport::detached(identity)),
+        size,
+        PaneRectApp::new(0, 0, 0, 0),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+    )
+}
+
+fn remote_of(surface: &Surface) -> &RemoteSurfaceTransport {
+    match &surface.transport {
+        SurfaceTransport::Remote(remote) => remote,
+        SurfaceTransport::Local(_) => panic!("a mirrored pane is remote"),
+    }
+}
+
+impl Desk for FakeDesk {
+    fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface {
+        let mut surface = surface_of(identity);
+        if let SurfaceTransport::Remote(remote) = &mut surface.transport {
+            remote.mirrored = Some(MirroredSize {
+                pane: Arc::new(mirrored),
+                viewer_size: None,
+            });
+        }
+        surface
+    }
+
+    fn open_tab(&mut self, mirror: MirrorTab, sibling: Option<WindowId>) -> Option<WindowId> {
+        self.ids += 1;
+        let tab = WindowId::from(self.ids);
+        let first = PaneId::alloc();
+        self.tabs.insert(
+            tab,
+            FakeTab {
+                group: sibling.map_or(1000 + self.ids, |sibling| self.tabs[&sibling].group),
+                mirror,
+                tree: SplitTree::leaf(first),
+                floats: FloatSet::default(),
+                surfaces: HashMap::from([(first, placeholder())]),
+                focused: first,
+                return_pane: first,
+                zoomed: None,
+            },
+        );
+        self.order.push(tab);
+        Some(tab)
+    }
+
+    fn place_tab(&mut self, tab: WindowId, beside: Beside) {
+        let group = self.tabs[&tab].group;
+        let tabs: Vec<WindowId> = self.tabs_of_group(group);
+        let from = tabs.iter().position(|id| *id == tab).unwrap();
+        let to = from
+            .checked_add_signed(steps_to(&tabs, tab, beside))
+            .unwrap();
+        let mut reordered = tabs;
+        reordered.remove(from);
+        reordered.insert(to, tab);
+        reorder_group(&mut self.order, &reordered);
+    }
+
+    fn describe_tab(&mut self, tab: WindowId, now: MirrorTab) {
+        self.tabs.get_mut(&tab).unwrap().mirror = now;
+    }
+
+    fn take_pane(&mut self, tab: WindowId, pane: PaneId) -> Option<Surface> {
+        self.tabs.get_mut(&tab)?.surfaces.remove(&pane)
+    }
+
+    fn set_panes(&mut self, tab: WindowId, panes: &TabPanes, arrivals: Vec<Arrival>) {
+        let tab = self.tabs.get_mut(&tab).unwrap();
+        let arranged = arrange(
+            TabParts {
+                tree: &mut tab.tree,
+                floats: &mut tab.floats,
+                surfaces: &mut tab.surfaces,
+                focused: &mut tab.focused,
+                return_pane: &mut tab.return_pane,
+                zoomed: tab.zoomed,
+            },
+            panes,
+            arrivals,
+        );
+        tab.zoomed = arranged.zoomed;
+        assert!(
+            arranged
+                .left_over
+                .iter()
+                .all(|surface| remote_of(surface).identity.endpoint.is_empty()),
+            "a mirrored pane was thrown away"
+        );
+    }
+
+    fn carry_view(&mut self, from: WindowId, to: WindowId) {
+        let (focused, zoomed) = (self.tabs[&from].focused, self.tabs[&from].zoomed);
+        let to = self.tabs.get_mut(&to).unwrap();
+        (to.focused, to.zoomed) = (focused, zoomed);
+    }
+
+    fn follow_host_size(&mut self, tab: WindowId, pane: PaneId, size: Option<GridSize>) {
+        let tab = self.tabs.get_mut(&tab).unwrap();
+        tab.surfaces.get_mut(&pane).unwrap().follow_host_size(size);
+    }
+
+    fn settle(&mut self, changed: &[WindowId]) {
+        for tab in changed {
+            let tab = &self.tabs[tab];
+            let mut placed: Vec<u64> = visible_pane_ids(&tab.tree, None)
+                .into_iter()
+                .chain(tab.floats.floats().iter().map(|float| float.id))
+                .map(PaneId::get)
+                .collect();
+            let mut held: Vec<u64> = tab.surfaces.keys().map(|pane| pane.get()).collect();
+            placed.sort_unstable();
+            held.sort_unstable();
+            assert_eq!(placed, held, "every placed pane has a surface");
+            assert!(tab.surfaces.contains_key(&tab.focused));
+        }
+    }
+
+    fn attach_pane(&mut self, tab: WindowId, pane: PaneId, target: RemoteTarget, instance: &str) {
+        let RemoteTarget::Device { pane_id, .. } = &target else {
+            panic!("a mirrored pane is a pane of a device");
+        };
+        self.attached.push(*pane_id);
+        if !self.connects {
+            return;
+        }
+        let tab = self.tabs.get_mut(&tab).unwrap();
+        let surface = tab.surfaces.get_mut(&pane).unwrap();
+        let SurfaceTransport::Remote(remote) = &mut surface.transport else {
+            panic!("a mirrored pane is remote");
+        };
+        let mirrored = remote.mirrored.as_ref().unwrap();
+        remote.connection = Some(attach_over_ipc(
+            ListedPane {
+                target,
+                server_instance: Some(instance.to_owned()),
+                mirrored: Some((GridSize::new(100, 30), mirrored.pane.clone())),
+            },
+            surface.terminal.clone(),
+            remote.state.clone(),
+        ));
+    }
+
+    fn close_tab(&mut self, tab: WindowId) {
+        let mut closed = self.tabs.remove(&tab).unwrap();
+        closed.surfaces.values_mut().for_each(Surface::shutdown);
+        self.order.retain(|other| *other != tab);
+    }
+
+    fn bring_to_front(&mut self, first_tabs: &[WindowId]) {
+        self.brought_to_front.push(first_tabs.to_vec());
+    }
+}
+
+impl FakeDesk {
+    fn tabs_of_group(&self, group: u64) -> Vec<WindowId> {
+        let is_in_group = |tab: &&WindowId| self.tabs[tab].group == group;
+        self.order.iter().filter(is_in_group).copied().collect()
+    }
+
+    fn shown(&self) -> Vec<Vec<Vec<HostPaneId>>> {
+        let mut groups: Vec<u64> = Vec::new();
+        for tab in &self.order {
+            let group = self.tabs[tab].group;
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        let host_pane =
+            |tab: &FakeTab, pane: PaneId| remote_of(&tab.surfaces[&pane]).identity.pane_id;
+        groups
+            .into_iter()
+            .map(|group| {
+                self.tabs_of_group(group)
+                    .into_iter()
+                    .map(|tab| {
+                        let tab = &self.tabs[&tab];
+                        visible_pane_ids(&tab.tree, None)
+                            .into_iter()
+                            .chain(tab.floats.floats().iter().map(|float| float.id))
+                            .map(|pane| host_pane(tab, pane))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn find(&self, host_pane: HostPaneId) -> (WindowId, PaneId) {
+        let mut found = self.tabs.iter().flat_map(|(tab, state)| {
+            state
+                .surfaces
+                .iter()
+                .filter(|(_, surface)| remote_of(surface).identity.pane_id == host_pane)
+                .map(|(pane, _)| (*tab, *pane))
+        });
+        let only = found.next().expect("the pane is shown");
+        assert!(found.next().is_none(), "pane {host_pane} is shown twice");
+        only
+    }
+
+    fn surface(&self, host_pane: HostPaneId) -> &Surface {
+        let (tab, pane) = self.find(host_pane);
+        &self.tabs[&tab].surfaces[&pane]
+    }
+
+    fn connection(&self, host_pane: HostPaneId) -> &RemoteConnectionHandle {
+        remote_of(self.surface(host_pane))
+            .connection
+            .as_ref()
+            .unwrap()
+    }
+
+    fn tab_of(&self, host_pane: HostPaneId) -> &FakeTab {
+        &self.tabs[&self.find(host_pane).0]
+    }
+}
+
+fn device(link: Arc<FakeLink>, listed_by: &str, choice: WindowChoice) -> MirroredDevice {
+    MirroredDevice::new(
+        "home-mini".parse().unwrap(),
+        link,
+        Some("office-mbp".parse().unwrap()),
+        listed_by.to_owned(),
+        choice,
+    )
+}
+
+fn all_windows() -> (MirroredDevice, FakeDesk) {
+    let device = device(FakeLink::down(), FIRST, WindowChoice::All);
+    (device, FakeDesk::default())
+}
+
+#[derive(Default)]
+struct Machine {
+    windows: Mutex<Vec<WindowLayout>>,
+    outputs: Mutex<HashMap<PaneRef, AttachOutputSender>>,
+    attached: Mutex<Vec<PaneRef>>,
+    sizes: Mutex<BTreeSet<(PaneRef, u16, u16)>>,
+    closed: Mutex<Vec<PaneRef>>,
+}
+
+impl IpcBackend for Machine {
+    fn capabilities(&self) -> Vec<&'static str> {
+        vec![CAPABILITY_REMOTE_WINDOWS_V1]
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        Ok(self.windows.lock().clone())
+    }
+
+    fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
+        Arc::default()
+    }
+
+    fn get_text(
+        &self,
+        _: PaneRef,
+        _: noa_ipc::TextSource,
+        _: usize,
+    ) -> Result<TextResult, IpcError> {
+        Err(IpcError::Unsupported("get_text"))
+    }
+
+    fn get_grid(&self, _: PaneRef, _: u64, _: u64) -> Result<GridResult, IpcError> {
+        Err(IpcError::Unsupported("get_grid"))
+    }
+
+    fn send_text(&self, _: PaneRef, _: &str, _: bool, _: bool, _: bool) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("send_text"))
+    }
+
+    fn focus_pane(&self, _: PaneRef) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("focus_pane"))
+    }
+
+    fn new_tab(&self, _: Option<WindowRef>) -> Result<PaneRef, IpcError> {
+        Err(IpcError::Unsupported("new_tab"))
+    }
+
+    fn split(&self, _: PaneRef, _: noa_ipc::SplitDirection) -> Result<PaneRef, IpcError> {
+        Err(IpcError::Unsupported("split"))
+    }
+
+    fn close_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
+        self.closed.lock().push(pane);
+        Ok(())
+    }
+
+    fn validate_attach(&self, _: PaneRef) -> Result<(), IpcError> {
+        Ok(())
+    }
+
+    fn open_attach(
+        &self,
+        pane: PaneRef,
+        _: u64,
+        output: AttachOutputSender,
+    ) -> Result<Vec<u8>, IpcError> {
+        self.outputs.lock().insert(pane, output);
+        self.attached.lock().push(pane);
+        Ok(format!("\x1bcseed of {pane}\r\n").into_bytes())
+    }
+
+    fn write_attach(&self, pane: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        let output = self.outputs.lock().get(&pane).cloned();
+        output
+            .ok_or(IpcError::PaneClosed)?
+            .send(bytes.to_vec())
+            .map_err(|_| IpcError::PaneClosed)
+    }
+
+    fn resize_pane(&self, pane: PaneRef, _: u64, cols: u16, rows: u16) -> Result<(), IpcError> {
+        self.sizes.lock().insert((pane, cols, rows));
+        Ok(())
+    }
+}
+
+struct Session {
+    device: MirroredDevice,
+    desk: FakeDesk,
+    events: crossbeam_channel::Receiver<MirrorEvent>,
+}
+
+impl Session {
+    fn start(link: Arc<FakeLink>) -> Self {
+        let mut device = device(
+            link.clone(),
+            noa_ipc::server::server_instance_id(),
+            WindowChoice::All,
+        );
+        let (told, events) = crossbeam_channel::unbounded();
+        let sync = MirrorSync::start(link, move |event| {
+            let _ = told.send(event);
+        });
+        device._sync = Some(sync.unwrap());
+        Self {
+            device,
+            desk: FakeDesk {
+                connects: true,
+                ..FakeDesk::default()
+            },
+            events,
+        }
+    }
+
+    fn follow_until(&mut self, what: &str, holds: impl Fn(&FakeDesk) -> bool) {
+        wait_until(what, || {
+            while let Ok(event) = self.events.try_recv() {
+                self.device.hear(event, &mut self.desk);
+            }
+            holds(&self.desk)
+        });
+    }
+}
+
+fn is_connected(desk: &FakeDesk, host_pane: HostPaneId) -> bool {
+    desk.connection(host_pane).state() == RemoteAttachState::Connected
+}
+
+fn screen(surface: &Surface) -> String {
+    let text = surface.terminal.lock().scrollback_text();
+    text.unwrap_or_default()
+}
+
+#[test]
+fn a_pane_keeps_its_connection_scroll_position_and_selection_wherever_the_host_moves_it() {
+    let machine = Arc::new(Machine {
+        windows: Mutex::new(vec![window(1, 1, vec![tab(10, split(pane(1), pane(2)))])]),
+        ..Machine::default()
+    });
+    let broadcaster = Broadcaster::new();
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        machine.clone(),
+        broadcaster.clone(),
+        "mw-move",
+        "token-a",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let mut session = Session::start(link.clone());
+    session.follow_until("the panes are attached", |desk| {
+        !desk.tabs.is_empty() && is_connected(desk, 1) && is_connected(desk, 2)
+    });
+    assert_eq!(session.desk.shown(), [[[1, 2]]]);
+
+    let surface = session.desk.surface(1);
+    let (terminal, state) = (surface.terminal.clone(), remote_of(surface).state.clone());
+    let lines: String = (0..60).map(|line| format!("line {line}\r\n")).collect();
+    assert!(session.desk.connection(1).send_input(lines.into_bytes()));
+    wait_until("the output", || {
+        screen(session.desk.surface(1)).contains("line 59")
+    });
+    {
+        let mut terminal = terminal.lock();
+        terminal.set_selection(SelectionPoint::new(0, 2), SelectionPoint::new(3, 2));
+        terminal.scroll_viewport_up(7);
+    }
+    let selected = terminal.lock().selected_text();
+    assert!(selected.is_some());
+    let as_before = |desk: &FakeDesk| {
+        let surface = desk.surface(1);
+        assert!(Arc::ptr_eq(&surface.terminal, &terminal));
+        assert!(Arc::ptr_eq(&remote_of(surface).state, &state));
+        assert!(is_connected(desk, 1));
+        assert_eq!(terminal.lock().viewport_offset(), 7);
+        assert_eq!(terminal.lock().selected_text(), selected);
+    };
+
+    let publish = |windows: Vec<WindowLayout>| {
+        machine.windows.lock().clone_from(&windows);
+        broadcaster.broadcast_layout(windows, Vec::new());
+    };
+    publish(vec![window(
+        1,
+        2,
+        vec![tab(10, split(pane(2), pane(3))), tab(11, pane(1))],
+    )]);
+    session.follow_until("the pane is in another tab", |desk| {
+        desk.shown() == [[vec![2, 3], vec![1]]]
+    });
+    as_before(&session.desk);
+
+    publish(vec![
+        window(1, 3, vec![tab(10, split(pane(2), pane(3)))]),
+        window(2, 1, vec![tab(11, split(pane(4), pane(1)))]),
+    ]);
+    session.follow_until("the tab is in a window of its own", |desk| {
+        desk.shown() == [[[2, 3]], [[4, 1]]]
+    });
+    as_before(&session.desk);
+    session.follow_until("the later panes are attached", |desk| {
+        is_connected(desk, 3) && is_connected(desk, 4)
+    });
+    let mut attached = machine.attached.lock().clone();
+    attached.sort_unstable();
+    assert_eq!(attached, [1, 2, 3, 4]);
+    let sizes = machine.sizes.lock().clone();
+    assert!((1..=4).all(|pane| sizes.contains(&(pane, 100, 30))));
+
+    session.device.hide(&[1, 4], &mut session.desk);
+    assert_eq!(session.desk.shown(), [[[2, 3]]]);
+    assert!(machine.closed.lock().is_empty());
+}
+
+#[test]
+fn a_device_that_comes_back_shows_its_last_picture_until_then_and_needs_no_action() {
+    let machine = Arc::new(Machine {
+        windows: Mutex::new(vec![window(1, 1, vec![tab(10, pane(1))])]),
+        ..Machine::default()
+    });
+    let instance = noa_ipc::server::server_instance_id();
+    let start = |name: &str, instance: &str| {
+        ForwardedServer::start_as(
+            instance,
+            machine.clone(),
+            Broadcaster::new(),
+            name,
+            "token-a",
+        )
+    };
+    let server = start("mw-away", instance);
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let mut session = Session::start(link.clone());
+    session.follow_until("the pane is attached", |desk| {
+        !desk.tabs.is_empty() && is_connected(desk, 1)
+    });
+    assert!(session.desk.connection(1).send_input(b"typed".to_vec()));
+    wait_until("the echo", || {
+        screen(session.desk.surface(1)).contains("typed")
+    });
+    let terminal = session.desk.surface(1).terminal.clone();
+
+    link.go_down();
+    wait_until("the loss", || !is_connected(&session.desk, 1));
+    session.follow_until("the news of the loss", |_| true);
+    assert_eq!(session.desk.shown(), [[[1]]]);
+    assert!(screen(session.desk.surface(1)).contains("typed"));
+    assert!(!session.desk.connection(1).send_input(b"lost".to_vec()));
+
+    machine
+        .windows
+        .lock()
+        .clone_from(&vec![window(1, 2, vec![tab(10, split(pane(1), pane(2)))])]);
+    link.come_up(&server.socket, "token-a");
+    session.follow_until("the layout and the panes are back", |desk| {
+        desk.shown() == [[[1, 2]]] && is_connected(desk, 1) && is_connected(desk, 2)
+    });
+    assert!(Arc::ptr_eq(&session.desk.surface(1).terminal, &terminal));
+
+    let other_instance = "0123456789abcdef0123456789abcdef";
+    let second = start("mw-again", other_instance);
+    link.come_up(&second.socket, "token-a");
+    session.follow_until("the windows of the new start", |desk| {
+        let surface = desk.surface(1);
+        !Arc::ptr_eq(&surface.terminal, &terminal) && is_connected(desk, 1)
+    });
+    assert_eq!(session.desk.shown(), [[[1, 2]]]);
+    assert_eq!(
+        remote_of(session.desk.surface(1)).identity.server_instance,
+        Some(other_instance.to_owned())
+    );
+}
+
+#[test]
+fn only_the_choice_of_a_person_brings_windows_to_the_front() {
+    let (mut device, mut desk) = all_windows();
+    let two = vec![
+        window(1, 1, vec![tab(10, pane(1)), tab(11, pane(2))]),
+        window(2, 1, vec![tab(20, pane(3))]),
+    ];
+    assert_eq!(device.hear(replaced(FIRST, two), &mut desk), None);
+    let first_tabs = [desk.find(1).0, desk.find(3).0];
+    assert_eq!(desk.brought_to_front, [first_tabs.to_vec()]);
+
+    let (tab_of_the_person, _) = desk.find(3);
+    let pane_of_the_person = desk.tabs[&tab_of_the_person].focused;
+    device.hear(
+        changed(vec![
+            window(
+                2,
+                2,
+                vec![tab(20, split(pane(4), pane(3))), tab(21, pane(5))],
+            ),
+            window(3, 1, vec![tab(30, pane(6))]),
+        ]),
+        &mut desk,
+    );
+    assert_eq!(
+        desk.shown(),
+        [
+            vec![vec![1], vec![2]],
+            vec![vec![4, 3], vec![5]],
+            vec![vec![6]]
+        ]
+    );
+    assert_eq!(desk.brought_to_front.len(), 1);
+    assert_eq!(desk.tabs[&tab_of_the_person].focused, pane_of_the_person);
+
+    device.open_again(&WindowChoice::All, &mut desk);
+    assert_eq!(desk.brought_to_front.len(), 2);
+    assert_eq!(desk.brought_to_front[1].len(), 3);
+    assert_eq!(desk.attached, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_tab_or_window_of_a_host_opens_behind() {
+    let source = include_str!("../lifecycle.rs");
+    let body = &source[source.find("fn spawn_mirror_tab_behind(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("TabOpening::Behind { beside }"));
+    assert!(!body.contains("focus_window"));
+}
+
+#[test]
+fn a_moved_tab_takes_its_focused_and_zoomed_pane_along() {
+    let (mut device, mut desk) = all_windows();
+    let root = || split(pane(1), split(pane(2), pane(3)));
+    let layout = window(1, 1, vec![tab(10, root()), tab(11, pane(4))]);
+    device.hear(replaced(FIRST, vec![layout]), &mut desk);
+    let (here, third) = desk.find(3);
+    let state = desk.tabs.get_mut(&here).unwrap();
+    (state.focused, state.zoomed) = (third, Some(third));
+
+    device.hear(
+        changed(vec![
+            window(1, 2, vec![tab(11, pane(4))]),
+            window(2, 1, vec![tab(10, root())]),
+        ]),
+        &mut desk,
+    );
+    let moved = desk.tab_of(3);
+    assert_eq!((moved.focused, moved.zoomed), (third, Some(third)));
+    assert_eq!(desk.shown(), [[vec![4]], [vec![1, 2, 3]]]);
+
+    device.hear(
+        changed(vec![window(2, 2, vec![tab(10, split(pane(1), pane(2)))])]),
+        &mut desk,
+    );
+    let (_, second) = desk.find(2);
+    let left = desk.tab_of(2);
+    assert_eq!((left.focused, left.zoomed), (second, None));
+}
+
+#[test]
+fn tabs_stand_in_the_order_of_the_host() {
+    let (mut device, mut desk) = all_windows();
+    let tabs = |order: &[u64]| order.iter().map(|id| tab(*id, pane(*id))).collect();
+    device.hear(
+        replaced(FIRST, vec![window(1, 1, tabs(&[1, 2, 3]))]),
+        &mut desk,
+    );
+    for (revision, order) in [
+        (2, vec![3, 1, 2]),
+        (3, vec![4, 3, 5, 2, 1]),
+        (4, vec![1, 5]),
+    ] {
+        device.hear(changed(vec![window(1, revision, tabs(&order))]), &mut desk);
+        let expected: Vec<Vec<u64>> = order.into_iter().map(|id| vec![id]).collect();
+        assert_eq!(desk.shown(), [expected]);
+    }
+}
+
+#[test]
+fn a_float_of_the_host_lies_over_the_tab_at_the_same_fractions() {
+    let (mut device, mut desk) = all_windows();
+    let mut with_float = tab(10, pane(1));
+    with_float.floats.push(FloatLayout {
+        cols: 40,
+        h: 0.5,
+        pane_id: 2.into(),
+        rows: 10,
+        state: HostFloatState::Normal,
+        w: 0.25,
+        x: 0.125,
+        y: 0.25,
+    });
+    device.hear(
+        replaced(FIRST, vec![window(1, 1, vec![with_float])]),
+        &mut desk,
+    );
+    let (here, float) = desk.find(2);
+    let shown = desk.tabs[&here].floats.get(float).unwrap();
+    assert_eq!((shown.origin, shown.size), ((0.125, 0.25), (0.25, 0.5)));
+    assert_eq!(shown.anchor, crate::floating::FloatAnchor::Tab);
+    assert_eq!(desk.surface(2).grid_size, GridSize::new(40, 10));
+}
+
+#[test]
+fn a_person_opens_one_window_then_another_then_closes_and_opens_again() {
+    let mut device = device(FakeLink::down(), FIRST, WindowChoice::One(2));
+    let mut desk = FakeDesk::default();
+    let all = || {
+        vec![
+            window(1, 1, vec![tab(10, pane(1))]),
+            window(2, 1, vec![tab(20, split(pane(2), pane(3)))]),
+        ]
+    };
+    device.hear(replaced(FIRST, all()), &mut desk);
+    assert_eq!(desk.shown(), [[[2, 3]]]);
+    device.hear(
+        changed(vec![window(3, 1, vec![tab(30, pane(4))])]),
+        &mut desk,
+    );
+    assert_eq!(desk.shown(), [[[2, 3]]]);
+
+    device.open_again(&WindowChoice::One(1), &mut desk);
+    assert_eq!(desk.shown(), [[vec![2, 3]], [vec![1]]]);
+    assert_eq!(desk.brought_to_front.last().unwrap(), &[desk.find(1).0]);
+
+    device.hide(&[2], &mut desk);
+    assert_eq!(desk.shown(), [[vec![3]], [vec![1]]]);
+    device.hear(
+        changed(vec![window(2, 2, vec![tab(20, split(pane(3), pane(2)))])]),
+        &mut desk,
+    );
+    assert_eq!(desk.shown(), [[vec![3]], [vec![1]]]);
+    device.hide(&[3, 1], &mut desk);
+    assert!(!device.shows_a_tab());
+    assert!(desk.tabs.is_empty());
+
+    device.open_again(&WindowChoice::All, &mut desk);
+    let shown: BTreeSet<Vec<Vec<u64>>> = desk.shown().into_iter().collect();
+    assert_eq!(
+        shown,
+        BTreeSet::from([vec![vec![1]], vec![vec![3, 2]], vec![vec![4]]])
+    );
+}
+
+#[test]
+fn a_restarted_host_shows_all_its_windows_whatever_was_chosen_before() {
+    let mut device = device(FakeLink::down(), FIRST, WindowChoice::One(1));
+    let mut desk = FakeDesk::default();
+    let windows = || {
+        vec![
+            window(1, 1, vec![tab(10, pane(1))]),
+            window(2, 1, vec![tab(20, pane(2))]),
+        ]
+    };
+    device.hear(replaced(FIRST, windows()), &mut desk);
+    let before = desk.surface(1).terminal.clone();
+    device.hear(replaced(SECOND, windows()), &mut desk);
+    assert_eq!(desk.shown(), [[[1]], [[2]]]);
+    assert!(!Arc::ptr_eq(&desk.surface(1).terminal, &before));
+    assert_eq!(desk.brought_to_front.len(), 1);
+}
+
+#[test]
+fn a_person_is_told_why_no_window_opens() {
+    let (mut device, mut desk) = all_windows();
+    let away = MirrorEvent::Away {
+        reason: AwayReason::LinkDown,
+    };
+    assert_eq!(
+        device.hear(away.clone(), &mut desk).as_deref(),
+        Some("home-mini is away. Its windows open when it is back.")
+    );
+    assert_eq!(
+        device
+            .hear(replaced(FIRST, Vec::new()), &mut desk)
+            .as_deref(),
+        Some("home-mini has no such window open.")
+    );
+    assert_eq!(device.hear(away, &mut desk), None);
+
+    let (mut device, mut desk) = all_windows();
+    let twice = window(1, 1, vec![tab(10, pane(1)), tab(11, pane(1))]);
+    assert_eq!(
+        device
+            .hear(replaced(FIRST, vec![twice]), &mut desk)
+            .as_deref(),
+        Some("home-mini: window 1 cannot be shown: pane 1 is in more than one place")
+    );
+    assert!(device.hear(MirrorEvent::Unsupported, &mut desk).is_some());
+}
+
+#[test]
+fn a_pane_has_the_grid_of_the_host_until_this_device_operates_the_tab() {
+    let (mut device, mut desk) = all_windows();
+    let operated = |by: Option<&str>| {
+        let mut tab = tab(10, pane(1));
+        tab.operated_by = by.map(str::to_owned);
+        changed(vec![window(1, 1, vec![tab])])
+    };
+    device.hear(
+        replaced(FIRST, vec![window(1, 1, vec![tab(10, pane(1))])]),
+        &mut desk,
+    );
+    let (here, id) = desk.find(1);
+    let (host, viewer) = (GridSize::new(90, 20), GridSize::new(120, 40));
+    let grid_when_laid_out = |desk: &mut FakeDesk| {
+        let tab = desk.tabs.get_mut(&here).unwrap();
+        tab.surfaces.get_mut(&id).unwrap().grid_for(viewer)
+    };
+    let shown = |desk: &FakeDesk| {
+        let surface = desk.surface(1);
+        assert_eq!(surface.terminal.lock().size, surface.grid_size);
+        surface.grid_size
+    };
+    assert_eq!((shown(&desk), grid_when_laid_out(&mut desk)), (host, host));
+
+    device.hear(operated(Some("studio")), &mut desk);
+    assert_eq!((shown(&desk), grid_when_laid_out(&mut desk)), (host, host));
+    device.hear(operated(Some("office-mbp")), &mut desk);
+    assert_eq!(
+        (shown(&desk), grid_when_laid_out(&mut desk)),
+        (viewer, viewer)
+    );
+    device.hear(operated(None), &mut desk);
+    assert_eq!((shown(&desk), grid_when_laid_out(&mut desk)), (host, host));
+}
+
+#[test]
+fn a_size_no_terminal_can_have_leaves_the_pane_as_it_is() {
+    assert_eq!(host_grid(80, 24), Some(GridSize::new(80, 24)));
+    assert_eq!(host_grid(4096, 256), Some(GridSize::new(4096, 256)));
+    for (cols, rows) in [
+        (0, 24),
+        (80, 0),
+        (4097, 1),
+        (4096, 257),
+        (u32::MAX, u32::MAX),
+    ] {
+        assert_eq!(host_grid(cols, rows), None);
+    }
+}
+
+#[test]
+fn every_mirror_tab_names_its_device_first_and_who_operates_it() {
+    let (device, _) = all_windows();
+    let tab = |title: &str, operated_by: Option<&str>| {
+        device.describe(&TabShape {
+            panes: TabPanes {
+                tree: SplitTree::leaf(PaneId::new(1)),
+                float_filling_the_tab: None,
+                floats: Vec::new(),
+            },
+            title: title.to_owned(),
+            operated_by: operated_by.map(str::to_owned),
+        })
+    };
+    let connected = ShownState::from(&RemoteAttachState::Connected);
+    for (title, operated_by, shown) in [
+        ("build", Some("office-mbp"), "home-mini · build"),
+        ("build", None, "home-mini · build · in use there"),
+        (
+            "build",
+            Some("studio"),
+            "home-mini · build · in use by studio",
+        ),
+        (" ", Some("office-mbp"), "home-mini"),
+    ] {
+        assert_eq!(
+            tab(title, operated_by).window_title(None, &connected),
+            shown
+        );
+    }
+    let tab = tab("build", None);
+    assert_eq!(tab.name(), "home-mini · build");
+    assert_eq!(
+        tab.window_title(
+            Some("mine"),
+            &ShownState::from(&RemoteAttachState::disconnected())
+        ),
+        "home-mini · mine · Reconnecting 1"
+    );
+    let held = RemoteAttachState::Held(Holder(Some("studio".parse().unwrap())));
+    assert_eq!(
+        tab.window_title(None, &ShownState::from(&held)),
+        "home-mini · build · Held by studio"
+    );
+}
+
+#[test]
+fn a_window_never_holds_tabs_of_two_machines() {
+    let home: DeviceName = "home-mini".parse().unwrap();
+    let studio: DeviceName = "studio".parse().unwrap();
+    let group = GroupChoice::Existing(WindowGroupId(7));
+    for (group_of, tab_of, joins) in [
+        (None, None, true),
+        (Some(&home), Some(&home), true),
+        (Some(&home), None, false),
+        (None, Some(&home), false),
+        (Some(&home), Some(&studio), false),
+    ] {
+        let expected = if joins { group } else { GroupChoice::Fresh };
+        assert_eq!(group_a_tab_joins(group, group_of, tab_of), expected);
+    }
+}
+
+#[test]
+fn everything_that_rearranges_tabs_or_panes_is_refused_in_a_mirror() {
+    let sources = [
+        (
+            include_str!("../split_ops.rs"),
+            &["fn split_pane(", "fn move_pane_to_tab_at("][..],
+        ),
+        (
+            include_str!("../pane_drag.rs"),
+            &["fn commit_pane_swap(", "fn commit_pane_move("],
+        ),
+        (
+            include_str!("../lifecycle.rs"),
+            &["fn detach_pane_to_new_tab("],
+        ),
+        (
+            include_str!("../floating.rs"),
+            &[
+                "fn create_float(",
+                "fn toggle_float_collapse(",
+                "fn toggle_float_maximize(",
+                "fn cycle_float_anchor(",
+            ],
+        ),
+        (
+            include_str!("../input_ops/pointer.rs"),
+            &["fn start_split_drag_at_last_mouse_point("],
+        ),
+        (
+            include_str!("../sidebar/interaction.rs"),
+            &["fn open_tab_from_sidebar("],
+        ),
+    ];
+    for (source, functions) in sources {
+        for function in functions {
+            let body = &source[source.find(function).expect(function)..];
+            let body = &body[..body.find("\n    }\n").expect(function)];
+            assert!(body.contains("self.refuse_in_mirror("), "{function}");
+        }
+    }
+    use crate::commands::FloatAction;
+    for command in [
+        AppCommand::NewTab,
+        AppCommand::NewSplitRight,
+        AppCommand::EqualizeSplits,
+        AppCommand::MoveTab(1),
+        AppCommand::MoveTabToNewWindow,
+        AppCommand::Float(FloatAction::New),
+    ] {
+        assert!(only_the_host_does(command), "{command:?}");
+    }
+    for command in [
+        AppCommand::CloseTab,
+        AppCommand::CloseWindow,
+        AppCommand::ToggleSplitZoom,
+        AppCommand::NextTab,
+        AppCommand::Copy,
+        AppCommand::Float(FloatAction::FocusNext),
+    ] {
+        assert!(!only_the_host_does(command), "{command:?}");
+    }
+}
+
+#[test]
+fn a_pane_that_is_away_keeps_its_last_picture_dimmed() {
+    let mut surface = surface_of(RemotePaneIdentity {
+        endpoint: "device:home-mini".to_owned(),
+        pane_id: 1,
+        cached_title: None,
+        server_instance: None,
+    });
+    let state = remote_of(&surface).state.clone();
+    noa_vt::Stream::new().feed(b"last picture", &mut *surface.terminal.lock());
+    let mut draw = |now: RemoteAttachState| {
+        *state.lock() = now;
+        let dimming = surface.update_dimming();
+        let recycle = std::mem::take(&mut surface.snapshot_recycle);
+        let mut snapshot =
+            FrameSnapshot::from_terminal_recycle(&mut surface.terminal.lock(), recycle);
+        dimming.apply_to(&mut snapshot);
+        let first = snapshot.rows[0].cells[0];
+        surface.snapshot_recycle = snapshot.into_recycle();
+        let is_faint = first.attrs.contains(noa_core::CellAttrs::FAINT);
+        (first.ch, is_faint, dimming.has_changed)
+    };
+    assert_eq!(draw(RemoteAttachState::Connected), ('l', false, false));
+    assert_eq!(draw(RemoteAttachState::disconnected()), ('l', true, true));
+    assert_eq!(draw(RemoteAttachState::disconnected()), ('l', true, false));
+    assert_eq!(
+        draw(RemoteAttachState::Held(Holder(None))),
+        ('l', false, true)
+    );
+    assert_eq!(draw(RemoteAttachState::Detached), ('l', true, true));
+    assert_eq!(draw(RemoteAttachState::Connected), ('l', false, true));
+}

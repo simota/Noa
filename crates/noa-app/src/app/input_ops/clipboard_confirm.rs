@@ -452,6 +452,20 @@ impl App {
         );
     }
 
+    pub(in crate::app) fn ask_to_take_over(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        holder: &crate::remote_attach::Holder,
+    ) {
+        self.open_confirm_dialog_armed(
+            window_id,
+            format!("Take this pane over from {holder}?"),
+            ConfirmAction::TakeOverRemote { window_id, pane_id },
+            Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
+        );
+    }
+
     /// Open the single app-wide confirmation dialog bound to `window_id`. Any
     /// existing dialog is replaced (the newest request wins).
     pub(in crate::app) fn open_confirm_dialog(
@@ -617,6 +631,9 @@ impl App {
                 pane_id,
                 endpoint,
             } => self.confirm_detached_remote_retry(window_id, pane_id, endpoint),
+            ConfirmAction::TakeOverRemote { window_id, pane_id } => {
+                self.take_over_pane(window_id, pane_id)
+            }
             ConfirmAction::Paste {
                 window_id,
                 pane_id,

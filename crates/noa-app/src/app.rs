@@ -91,6 +91,7 @@ pub(crate) use input_ops::ime_trace_enabled;
 mod ipc;
 mod lifecycle;
 mod linux_tabs;
+mod mirror_windows;
 mod orchestration_chrome;
 mod overview;
 mod pane_drag;
@@ -551,6 +552,7 @@ pub struct App {
     events: crate::ipc_bridge::EventSink,
     remote_host: remote_host::RemoteHost,
     remote_viewer: remote_viewer::RemoteViewer,
+    mirrors: mirror_windows::MirrorWindows,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
     /// failed (settings-panel-server-status), or `None` while the server is
@@ -1048,6 +1050,7 @@ impl App {
             events,
             remote_host,
             remote_viewer,
+            mirrors: Default::default(),
             system_watch: None,
             ipc_last_error: None,
             remote_pending: Arc::new(Mutex::new(HashMap::new())),

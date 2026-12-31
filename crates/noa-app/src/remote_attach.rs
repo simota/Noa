@@ -27,11 +27,14 @@ use crate::split_tree::PaneId;
 mod device;
 #[cfg(test)]
 pub(crate) mod device_tests;
+mod mirrored;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
 pub(crate) use device::{
     DeviceLink, DeviceLinks, LinkAccess, LinkWake, ListedPane, RemotePlace, RemoteTarget,
 };
+use mirrored::{AsMirrored, ReserveFailure};
+pub(crate) use mirrored::{Holder, MirroredPane};
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -191,6 +194,7 @@ pub(crate) enum RemoteAttachState {
         delay: Duration,
     },
     Detached,
+    Held(Holder),
 }
 
 impl RemoteAttachState {
@@ -272,7 +276,9 @@ impl From<&RemoteAttachState> for ShownState {
     fn from(state: &RemoteAttachState) -> Self {
         let attempt = match state {
             RemoteAttachState::Reconnecting { attempt, .. } => u64::from(*attempt),
-            RemoteAttachState::Connected | RemoteAttachState::Detached => 0,
+            RemoteAttachState::Connected
+            | RemoteAttachState::Detached
+            | RemoteAttachState::Held(_) => 0,
         };
         Self {
             state: state.clone(),
@@ -306,6 +312,7 @@ pub(crate) fn tab_title(
                 format!("{base} · Reconnecting {}", shown.attempt)
             }
             RemoteAttachState::Detached => format!("{base} · Detached"),
+            RemoteAttachState::Held(holder) => format!("{base} · Held by {holder}"),
         };
     }
     let fallback = cached_title.unwrap_or(&identity.endpoint);
@@ -322,6 +329,7 @@ pub(crate) fn tab_title(
             format!("{base} · Reconnecting {attempt}/{MAX_RECONNECT_ATTEMPTS}")
         }
         RemoteAttachState::Detached => format!("{base} · Detached"),
+        RemoteAttachState::Held(holder) => format!("{base} · Held by {holder}"),
     }
 }
 
@@ -638,6 +646,13 @@ trait ControlTransport {
     /// the server, so they only mean the same pane within one instance.
     fn server_instance_id(&self) -> String;
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure>;
+    fn reserve(
+        &mut self,
+        pane_id: u64,
+        _takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        self.reserve_attach(pane_id).map_err(ReserveFailure::from)
+    }
     fn open_reserved_attach(
         &mut self,
         pane_id: u64,
@@ -645,6 +660,9 @@ trait ControlTransport {
     ) -> Result<Self::Attach, AttachFailure>;
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure>;
     fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure>;
+    fn size_after_resize(&self, sent: GridSize) -> GridSize {
+        sent
+    }
     fn get_scrollback(
         &mut self,
         pane_id: u64,
@@ -704,6 +722,19 @@ impl ControlTransport for noa_ipc::Client {
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
         noa_ipc::Client::reserve_attach(self, pane_id).map_err(|_| TransportFailure)
+    }
+
+    fn reserve(
+        &mut self,
+        pane_id: u64,
+        takes_over: bool,
+    ) -> Result<Self::Reservation, ReserveFailure> {
+        let reserved = if takes_over {
+            self.reserve_attach_takeover(pane_id)
+        } else {
+            noa_ipc::Client::reserve_attach(self, pane_id)
+        };
+        reserved.map_err(ReserveFailure::from)
     }
 
     fn open_reserved_attach(
@@ -834,6 +865,7 @@ enum RemoteCommand {
         size: GridSize,
     },
     ManualRetry,
+    TakeOver,
     Shutdown,
 }
 
@@ -1040,6 +1072,11 @@ impl RemoteConnectionHandle {
         let _ = self.wake_tx.try_send(());
         true
     }
+
+    pub(crate) fn take_over(&self) -> bool {
+        matches!(self.state(), RemoteAttachState::Held(_))
+            && self.command_tx.try_send(RemoteCommand::TakeOver).is_ok()
+    }
 }
 
 impl<T> Drop for RemoteConnectionHandle<T> {
@@ -1126,10 +1163,13 @@ where
     let ListedPane {
         target,
         server_instance,
+        mirrored,
     } = pane.into();
     target.wake_on_change(&wake_tx);
     let credentials = Arc::new(Mutex::new(target));
-    let desired_size = Arc::new(Mutex::new(terminal.lock().size));
+    let (viewer_size, mirrored) = mirrored.unzip();
+    let desired_size = viewer_size.unwrap_or_else(|| terminal.lock().size);
+    let desired_size = Arc::new(Mutex::new(desired_size));
     let scrollback_requested_generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let shutdown = Arc::new(AtomicBool::new(false));
     let scrollback = Arc::new(Mutex::new(None));
@@ -1183,6 +1223,7 @@ where
             run_connection_manager(
                 manager_credentials,
                 server_instance,
+                mirrored,
                 terminal,
                 state,
                 factory,
@@ -1233,9 +1274,10 @@ where
 fn run_connection_manager<F, C, N>(
     target: Arc<Mutex<RemoteTarget>>,
     listed_instance: Option<String>,
+    mirrored: Option<Arc<MirroredPane>>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
-    mut factory: F,
+    factory: F,
     clock: C,
     notifier: N,
     command_rx: Receiver<RemoteCommand>,
@@ -1253,6 +1295,18 @@ fn run_connection_manager<F, C, N>(
     C: Clock,
     N: ConnectionNotifier,
 {
+    let mut factory = AsMirrored {
+        factory,
+        pane: mirrored.clone(),
+    };
+    let rest = |holder: Holder| {
+        holder.show_in(&terminal);
+        publish_state(&state, RemoteAttachState::Held(holder), &notifier);
+    };
+    let rest_after_a_takeover = || match &mirrored {
+        Some(_) => rest(Holder::default()),
+        None => publish_state(&state, RemoteAttachState::Detached, &notifier),
+    };
     let mut stream = noa_vt::Stream::new();
     let mut next_generation = DISCONNECTED_GENERATION;
     let mut scheduled_retry = false;
@@ -1273,20 +1327,32 @@ fn run_connection_manager<F, C, N>(
             break;
         }
 
-        if matches!(*state.lock(), RemoteAttachState::Detached) {
-            if !wait_for_manual_retry(&state, &command_rx, &shutdown, &notifier) {
-                break;
+        let rests = match *state.lock() {
+            RemoteAttachState::Detached | RemoteAttachState::Held(_) => true,
+            RemoteAttachState::Connected | RemoteAttachState::Reconnecting { .. } => false,
+        };
+        if rests {
+            match wait_for_manual_retry(&state, &command_rx, &shutdown, &notifier) {
+                Some(Wanted::Retry) => scheduled_retry = true,
+                Some(Wanted::Takeover) => {
+                    if let Some(mirrored) = &mirrored {
+                        mirrored.take_over_next();
+                    }
+                    scheduled_retry = false;
+                }
+                None => break,
             }
-            if !is_only_listed {
+            if !is_only_listed && mirrored.is_none() {
                 expected_instance = None;
             }
-            scheduled_retry = true;
         }
 
         if scheduled_retry {
             let delay = match *state.lock() {
                 RemoteAttachState::Reconnecting { delay, .. } => delay,
-                RemoteAttachState::Connected | RemoteAttachState::Detached => continue,
+                RemoteAttachState::Connected
+                | RemoteAttachState::Detached
+                | RemoteAttachState::Held(_) => continue,
             };
             if discard_inactive_commands(&command_rx, &shutdown) {
                 break;
@@ -1328,10 +1394,14 @@ fn run_connection_manager<F, C, N>(
                 continue;
             }
             Err(EstablishFailure::TakenOver) => {
-                publish_state(&state, RemoteAttachState::Detached, &notifier);
+                rest_after_a_takeover();
                 continue;
             }
             Err(EstablishFailure::Transport) => {
+                if let Some(holder) = mirrored.as_ref().and_then(|pane| pane.take_holder()) {
+                    rest(holder);
+                    continue;
+                }
                 if scheduled_retry {
                     retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
                 } else {
@@ -1356,7 +1426,7 @@ fn run_connection_manager<F, C, N>(
             let outcome = outcome_of_refused_resize(failure, &mut attach, &shutdown);
             close_attached_connection(remote_pane_id, &mut control, &mut attach);
             if matches!(outcome, ConnectedOutcome::TakenOver) {
-                publish_state(&state, RemoteAttachState::Detached, &notifier);
+                rest_after_a_takeover();
                 continue;
             }
             if scheduled_retry {
@@ -1402,7 +1472,7 @@ fn run_connection_manager<F, C, N>(
             break;
         }
         if matches!(outcome, ConnectedOutcome::TakenOver) {
-            publish_state(&state, RemoteAttachState::Detached, &notifier);
+            rest_after_a_takeover();
             continue;
         }
         publish_state(&state, RemoteAttachState::disconnected(), &notifier);
@@ -1829,7 +1899,8 @@ where
         return Err(EstablishFailure::Transport);
     }
     let seed = attach.take_seed();
-    feed_remote_seed(stream, terminal, &seed, initial_size, notifier);
+    let seed_size = control.size_after_resize(initial_size);
+    feed_remote_seed(stream, terminal, &seed, seed_size, notifier);
     Ok(EstablishedConnection {
         control,
         attach,
@@ -2107,7 +2178,7 @@ fn service_connected_command<C: ControlTransport>(
             let _ = (generation, size);
             CommandOutcome::Continue
         }
-        RemoteCommand::ManualRetry => CommandOutcome::Continue,
+        RemoteCommand::ManualRetry | RemoteCommand::TakeOver => CommandOutcome::Continue,
         RemoteCommand::Shutdown => CommandOutcome::Shutdown,
     }
 }
@@ -2250,24 +2321,34 @@ fn publish_state<N: ConnectionNotifier>(
     notifier.redraw();
 }
 
+enum Wanted {
+    Retry,
+    Takeover,
+}
+
 fn wait_for_manual_retry<N: ConnectionNotifier>(
     state: &Arc<Mutex<RemoteAttachState>>,
     command_rx: &Receiver<RemoteCommand>,
     shutdown: &AtomicBool,
     notifier: &N,
-) -> bool {
+) -> Option<Wanted> {
     loop {
         if shutdown.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         match command_rx.recv() {
             Ok(RemoteCommand::ManualRetry) => {
                 if state.lock().manual_retry() {
                     notifier.redraw();
-                    return true;
+                    return Some(Wanted::Retry);
                 }
             }
-            Ok(RemoteCommand::Shutdown) | Err(_) => return false,
+            Ok(RemoteCommand::TakeOver) => {
+                *state.lock() = RemoteAttachState::disconnected();
+                notifier.redraw();
+                return Some(Wanted::Takeover);
+            }
+            Ok(RemoteCommand::Shutdown) | Err(_) => return None,
             Ok(RemoteCommand::Input { .. } | RemoteCommand::Resize { .. }) => {}
         }
     }
@@ -2283,7 +2364,8 @@ fn discard_inactive_commands(command_rx: &Receiver<RemoteCommand>, shutdown: &At
             Ok(
                 RemoteCommand::Input { .. }
                 | RemoteCommand::Resize { .. }
-                | RemoteCommand::ManualRetry,
+                | RemoteCommand::ManualRetry
+                | RemoteCommand::TakeOver,
             ) => {}
             Err(TryRecvError::Empty) => return shutdown.load(Ordering::Acquire),
             Err(TryRecvError::Disconnected) => return true,
@@ -2990,7 +3072,9 @@ mod tests {
                     state.retry_failed();
                 }
                 RemoteAttachState::Detached => break,
-                RemoteAttachState::Connected => panic!("failure path became connected"),
+                RemoteAttachState::Connected | RemoteAttachState::Held(_) => {
+                    panic!("failure path became {state:?}")
+                }
             }
         }
 

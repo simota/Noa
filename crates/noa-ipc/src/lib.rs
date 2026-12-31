@@ -20,6 +20,7 @@ pub mod auth;
 pub mod backend;
 pub mod client;
 pub mod error;
+pub mod layout;
 pub mod protocol;
 pub mod push;
 pub mod server;
@@ -38,6 +39,10 @@ pub use client::{
     Notification, SendTextOptions,
 };
 pub use error::{ErrorCode, IpcError};
+pub use layout::{
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutApplied, LayoutChange, LayoutNode,
+    TabLayout, WindowLayout,
+};
 pub use protocol::{
     AttachParams, AttachResult, Attr, CAPABILITY_BOARD_TAB, CAPABILITY_BOARD_TIMELINE_V1,
     DetachParams, EventKind, FieldMask, GetTextResult, ListPanelsResult, PROTOCOL_VERSION,

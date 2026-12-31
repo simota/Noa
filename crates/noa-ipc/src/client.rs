@@ -22,6 +22,10 @@ use tungstenite::{Message, WebSocket};
 
 use crate::attach::{ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES};
 use crate::auth::ScopeSet;
+use crate::error::ErrorCode;
+use crate::layout::{
+    ApplyLayoutParams, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
+};
 use crate::protocol::{
     AttachResult, EventKind, GetTextResult, HelloResult, ListPanelsResult, PaneIdResult, Panel,
     PanelField, SpawnConfig, SpawnParams, SplitDirection, SplitPlacement, TextSource,
@@ -74,6 +78,11 @@ pub enum Notification {
         removed_pane_ids: Vec<u64>,
         dropped: bool,
     },
+    Layout {
+        windows: Vec<WindowLayout>,
+        removed_window_group_ids: Vec<u64>,
+        dropped: bool,
+    },
     /// Any other notification (`noa.output`, …), by method name.
     Other { method: String, dropped: bool },
 }
@@ -81,13 +90,25 @@ pub enum Notification {
 impl Notification {
     pub fn dropped(&self) -> bool {
         match self {
-            Self::StateChanged { dropped, .. } | Self::Other { dropped, .. } => *dropped,
+            Self::StateChanged { dropped, .. }
+            | Self::Layout { dropped, .. }
+            | Self::Other { dropped, .. } => *dropped,
         }
     }
 
     fn mark_dropped(&mut self) {
         match self {
-            Self::StateChanged { dropped, .. } | Self::Other { dropped, .. } => *dropped = true,
+            Self::StateChanged { dropped, .. }
+            | Self::Layout { dropped, .. }
+            | Self::Other { dropped, .. } => *dropped = true,
+        }
+    }
+
+    fn lost_layouts() -> Self {
+        Self::Layout {
+            windows: Vec::new(),
+            removed_window_group_ids: Vec::new(),
+            dropped: true,
         }
     }
 }
@@ -212,6 +233,7 @@ pub struct Client {
     /// Notifications that arrived while a request waited for its response.
     notifications: VecDeque<Notification>,
     notifications_dropped: bool,
+    layouts_dropped: bool,
 }
 
 impl Client {
@@ -288,6 +310,7 @@ impl Client {
             endpoint,
             notifications: VecDeque::new(),
             notifications_dropped: false,
+            layouts_dropped: false,
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -331,6 +354,19 @@ impl Client {
     pub fn list_panels(&mut self) -> Result<Vec<Panel>, ClientError> {
         let result: ListPanelsResult = self.request("noa.listPanels", serde_json::json!({}))?;
         Ok(result.panels)
+    }
+
+    pub fn list_windows(&mut self) -> Result<Vec<WindowLayout>, ClientError> {
+        let result: WindowsListResult = self.request("noa.windows.list", serde_json::json!({}))?;
+        Ok(result.windows)
+    }
+
+    pub fn apply_layout(
+        &mut self,
+        params: &ApplyLayoutParams,
+    ) -> Result<LayoutApplied, ClientError> {
+        params.validate().map_err(ClientError::InvalidInput)?;
+        self.request("noa.layout.apply", params)
     }
 
     pub fn get_text(
@@ -679,15 +715,22 @@ impl Client {
 
     fn push_notification(&mut self, notification: Notification) {
         if self.notifications.len() >= MAX_BUFFERED_NOTIFICATIONS {
-            self.notifications.pop_front();
-            self.notifications_dropped = true;
+            match self.notifications.pop_front() {
+                Some(Notification::Layout { .. }) => self.layouts_dropped = true,
+                _ => self.notifications_dropped = true,
+            }
         }
         self.notifications.push_back(notification);
     }
 
     fn pop_notification(&mut self) -> Option<Notification> {
+        if std::mem::take(&mut self.layouts_dropped) {
+            return Some(Notification::lost_layouts());
+        }
         let mut notification = self.notifications.pop_front()?;
-        if std::mem::take(&mut self.notifications_dropped) {
+        if !matches!(notification, Notification::Layout { .. })
+            && std::mem::take(&mut self.notifications_dropped)
+        {
             notification.mark_dropped();
         }
         Some(notification)
@@ -1320,6 +1363,11 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
         return protocol_error("control response has an invalid jsonrpc version");
     }
     if let Some(error) = response.error {
+        if error.code == ErrorCode::StaleRevision.code()
+            && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
+        {
+            return ResponseStep::Done(Err(ClientError::StaleRevision { current }));
+        }
         return ResponseStep::Done(Err(ClientError::Rpc {
             code: error.code,
             message: error.message,
@@ -1340,13 +1388,13 @@ fn parse_notification(mut value: Value) -> Result<Notification, Value> {
     if value.get("id").is_some_and(|id| !id.is_null()) {
         return Err(value);
     }
-    let Some(state_changed) = value
-        .get("method")
-        .and_then(Value::as_str)
-        .map(|method| method == "noa.stateChanged")
-    else {
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
         return Err(value);
     };
+    if method == "noa.layout" {
+        return Ok(layout_notification(value["params"].take()));
+    }
+    let state_changed = method == "noa.stateChanged";
     let params = value.get_mut("params");
     let dropped = params
         .as_ref()
@@ -1382,6 +1430,21 @@ fn parse_notification(mut value: Value) -> Result<Notification, Value> {
     }
     let method = value["method"].as_str().unwrap_or_default().to_string();
     Ok(Notification::Other { method, dropped })
+}
+
+fn layout_notification(params: Value) -> Notification {
+    match serde_json::from_value::<LayoutParams>(params) {
+        Ok(params) => Notification::Layout {
+            windows: params.windows,
+            removed_window_group_ids: params
+                .removed_window_group_ids
+                .into_iter()
+                .map(|WireId(id)| id)
+                .collect(),
+            dropped: params.dropped,
+        },
+        Err(_) => Notification::lost_layouts(),
+    }
 }
 
 /// A present `removedPaneIds` value as pane ids; `None` when it is not a list
@@ -1442,6 +1505,8 @@ pub struct SendTextOptions {
 struct RpcError {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Value,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1465,6 +1530,8 @@ pub enum ClientError {
     Protocol(String),
     #[error("rpc error {code}: {message}")]
     Rpc { code: i64, message: String },
+    #[error("stale revision; the window is at revision {current}")]
+    StaleRevision { current: u64 },
     #[error("{ATTACH_HANDSHAKE_CLOSE_REASON}")]
     AttachHandshakeFailure,
     /// The server is at its connection limit and closed this connection
@@ -1960,6 +2027,118 @@ mod tests {
             assert!(removed.is_empty(), "{ids}");
             assert!(dropped, "{ids}");
         }
+    }
+
+    #[test]
+    fn events_and_fields_of_a_newer_server_do_not_end_the_connection() {
+        let layout = |windows: Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "method": "noa.layout",
+                "params": { "windows": windows, "later": 1 },
+            })
+        };
+        let window = |state: &str| {
+            serde_json::json!([{
+                "windowGroupId": "1", "revision": 2, "later": {}, "tabs": [{
+                    "windowId": "3", "title": "t", "autoApprove": false, "later": [],
+                    "root": { "paneId": "5", "cols": 80, "rows": 24, "later": null },
+                    "floats": [{
+                        "paneId": "6", "cols": 20, "rows": 3, "state": state,
+                        "x": 0, "y": 0, "w": 1, "h": 1
+                    }],
+                }],
+            }])
+        };
+        let frames = [
+            serde_json::json!({ "jsonrpc": "2.0", "method": "noa.later", "params": [1] }),
+            layout(window("normal")),
+            layout(window("docked")),
+            serde_json::json!({ "jsonrpc": "2.0", "method": "noa.layout" }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "result": { "windows": window("normal"), "later": 1 }
+            }),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+            socket.read().unwrap();
+            let hello = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "result": {
+                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "grantedScopes": [], "serverVersion": "t",
+                },
+            });
+            socket.send(Message::Text(hello.to_string())).unwrap();
+            socket.read().unwrap();
+            for frame in frames {
+                socket.send(Message::Text(frame.to_string())).unwrap();
+            }
+        });
+        let patience = Duration::from_secs(60);
+        let mut client =
+            Client::connect_with_timeouts(&url, "token", ScopeSet::empty(), patience, patience)
+                .unwrap();
+
+        let listed = client.list_windows().unwrap();
+
+        let mut next = || client.next_notification(patience).unwrap();
+        assert!(
+            matches!(next(), Some(Notification::Other { method, .. }) if method == "noa.later")
+        );
+        assert!(matches!(
+            next(),
+            Some(Notification::Layout { windows, dropped: false, .. }) if windows == listed
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                next(),
+                Some(Notification::Layout { windows, dropped: true, .. }) if windows.is_empty()
+            ));
+        }
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_full_buffer_reports_a_loss_on_the_kind_that_was_lost() {
+        let layout = || layout_notification(serde_json::json!({ "windows": [] }));
+        let other = || Notification::Other {
+            method: "noa.output".to_string(),
+            dropped: false,
+        };
+        let buffered = |oldest: [Notification; 2]| {
+            let (mut client, server) = client_with_replies(Vec::new());
+            for notification in oldest {
+                client.push_notification(notification);
+            }
+            while client.notifications.len() < MAX_BUFFERED_NOTIFICATIONS {
+                client.push_notification(other());
+            }
+            client.push_notification(other());
+            server.join().unwrap();
+            client
+        };
+
+        let mut client = buffered([layout(), other()]);
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Layout { dropped: true, .. })
+        ));
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Other { dropped: false, .. })
+        ));
+
+        let mut client = buffered([other(), layout()]);
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Layout { dropped: false, .. })
+        ));
+        assert!(matches!(
+            client.pop_notification(),
+            Some(Notification::Other { dropped: true, .. })
+        ));
     }
 
     #[test]

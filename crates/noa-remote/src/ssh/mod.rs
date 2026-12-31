@@ -14,8 +14,9 @@ use crate::device::InvalidUserName;
 pub use crate::device::UserName;
 pub use client::{Client, DeviceLink, HubAddress, HubLink};
 pub use files::PrivateDir;
-pub use key::{DeviceKey, fingerprint};
+pub use key::DeviceKey;
 pub use process::Process;
+pub(crate) use sshd::is_login;
 pub use sshd::{ForceCommandEndingWithStdin, InnerSshd, SshdSession};
 
 const SSH: &str = "/usr/bin/ssh";
@@ -54,6 +55,8 @@ pub enum SshError {
     NoSshd,
     #[error("{program} failed: {message}")]
     Failed { program: String, message: String },
+    #[error("the ssh master at {0} does not answer")]
+    NoAnswer(PathBuf),
     #[error("{doing}: {source}")]
     Io { doing: String, source: io::Error },
 }

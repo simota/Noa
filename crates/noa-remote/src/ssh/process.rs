@@ -1,5 +1,5 @@
 use std::io;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 
 use super::{Doing, SshError};
 
@@ -17,8 +17,11 @@ impl Process {
     }
 
     pub fn has_ended(&mut self) -> Result<bool, SshError> {
-        let status = self.0.try_wait().doing("cannot wait for a process")?;
-        Ok(status.is_some())
+        Ok(self.status()?.is_some())
+    }
+
+    pub(super) fn status(&mut self) -> Result<Option<ExitStatus>, SshError> {
+        self.0.try_wait().doing("cannot wait for a process")
     }
 }
 

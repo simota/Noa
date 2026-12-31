@@ -122,7 +122,8 @@ impl fmt::Display for PublicKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct UserName(String);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -139,6 +140,14 @@ impl FromStr for UserName {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
         valid.then(|| Self(text.to_owned())).ok_or(InvalidUserName)
+    }
+}
+
+impl TryFrom<String> for UserName {
+    type Error = InvalidUserName;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
     }
 }
 
@@ -252,6 +261,7 @@ mod tests {
     #[test]
     fn deserializing_parses() {
         assert!(serde_json::from_str::<DeviceName>("\"../x\"").is_err());
+        assert!(serde_json::from_str::<UserName>("\"-x\"").is_err());
         assert!(serde_json::from_str::<PublicKey>("\"ssh-ed25519 AAAA\"").is_err());
     }
 }

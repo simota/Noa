@@ -15,9 +15,11 @@ use std::time::Duration;
 use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey, InvalidUserName};
 use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
 pub use admin::{devices, enroll, revoke};
+pub(crate) use events::Event;
 use run_dir::RunDir;
 pub use wire::DialId;
 use wire::Peer;
+pub(crate) use wire::wait_readable;
 
 const TAKEOVER_TIME: Duration = Duration::from_secs(5);
 

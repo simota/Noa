@@ -11,6 +11,7 @@ use super::files::PrivateDir;
 use super::quote::{authorized_keys_path, config_word, plain, shell_word};
 use super::{DeviceKey, Doing, Process, SSHD, SshError, UserName, output};
 use crate::device::PublicKey;
+use crate::wait::EndedByShutdown;
 
 const KEYS_FILE: &str = "authorized_keys";
 const CONFIG_FILE: &str = "sshd_config";
@@ -62,16 +63,24 @@ impl InnerSshd {
     }
 
     pub fn serve(&self, stream: UnixStream) -> Result<SshdSession, SshError> {
+        self.serve_with_log(stream, Stdio::null())
+    }
+
+    pub(crate) fn serve_with_log(
+        &self,
+        stream: UnixStream,
+        log: impl Into<Stdio>,
+    ) -> Result<SshdSession, SshError> {
         let doing = "cannot make a loopback socket pair";
         let (ours, theirs) = loopback_pair().doing(doing)?;
         let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
         let process = Process::spawn(
             Command::new(SSHD)
-                .args(["-i", "-f"])
+                .args(["-i", "-e", "-f"])
                 .arg(&self.config)
                 .stdin(stdin)
                 .stdout(OwnedFd::from(theirs))
-                .stderr(Stdio::null()),
+                .stderr(log),
         )?;
         Ok(SshdSession {
             process,
@@ -119,6 +128,12 @@ ForceCommand {command}
     ))
 }
 
+/// OpenSSH `auth_log` writes this line, at the default level, once a key has proved
+/// itself. What the peer sends is escaped and never starts a line.
+pub(crate) fn is_login(line: &[u8]) -> bool {
+    line.starts_with(b"Accepted publickey for ")
+}
+
 fn loopback_pair() -> io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let ours = TcpStream::connect(listener.local_addr()?)?;
@@ -152,14 +167,14 @@ impl Relay {
         let to_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
             move || {
-                let _ = io::copy(&mut &*stream, &mut &*loopback);
+                let _ = io::copy(&mut EndedByShutdown(&*stream), &mut &*loopback);
                 let _ = loopback.shutdown(Shutdown::Write);
             }
         });
         let from_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
             move || {
-                let _ = io::copy(&mut &*loopback, &mut &*stream);
+                let _ = io::copy(&mut EndedByShutdown(&*loopback), &mut &*stream);
                 close(&loopback, &stream);
             }
         });

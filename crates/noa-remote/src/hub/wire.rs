@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -116,9 +116,9 @@ fn read_line(mut stream: &UnixStream, deadline: Instant) -> io::Result<Vec<u8>> 
     ))
 }
 
-pub(super) fn wait_readable(stream: &UnixStream, deadline: Instant) -> io::Result<bool> {
+pub(crate) fn wait_readable(stream: impl AsFd, deadline: Instant) -> io::Result<bool> {
     let mut poll = libc::pollfd {
-        fd: stream.as_raw_fd(),
+        fd: stream.as_fd().as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };

@@ -615,9 +615,7 @@ fn parse_resume(value: &json::Value) -> Option<ResumeCommand> {
 fn parse_remote(value: &json::Value) -> Option<RemotePane> {
     let object = value.as_object()?;
     let endpoint = object.field("endpoint")?.as_str()?.trim();
-    if endpoint.is_empty() {
-        return None;
-    }
+    crate::remote_attach::RemotePlace::parse(endpoint).ok()?;
     let pane_id = object.field("pane_id")?.as_u64()?;
     let cached_title = match object.field("cached_title") {
         None | Some(json::Value::Null) => None,
@@ -1337,6 +1335,25 @@ mod tests {
                 "{{\"version\":2,\"focused_window\":0,\"windows\":[{{\"frame\":null,\"focused_tab\":0,\"tabs\":[{{\"focused_leaf\":0,\"title\":null,\"split\":{{\"type\":\"leaf\",\"cwd\":null,\"remote\":{remote}}}}}]}}]}}"
             );
             assert!(parse(&source).is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_saved_remote_place_is_an_address_or_a_device() {
+        let source = |endpoint: &str| {
+            format!(
+                "{{\"version\":2,\"focused_window\":0,\"windows\":[{{\"frame\":null,\"focused_tab\":0,\"tabs\":[{{\"focused_leaf\":0,\"title\":null,\"split\":{{\"type\":\"leaf\",\"cwd\":null,\"remote\":{{\"endpoint\":\"{endpoint}\",\"pane_id\":19,\"cached_title\":null}}}}}}]}}]}}"
+            )
+        };
+        for endpoint in ["server.local:61771", "device:home-mini"] {
+            let state = parse(&source(endpoint)).unwrap();
+            let remote = state.windows[0].tabs[0].split.first_leaf_remote().unwrap();
+            assert_eq!(remote.endpoint, endpoint);
+            assert_eq!(remote.pane_id, 19);
+            assert_eq!(parse(&serialize(&state)), Some(state));
+        }
+        for endpoint in ["device:", "device:Home", "device:a/b", "home-mini", "a b:1"] {
+            assert_eq!(parse(&source(endpoint)), None, "{endpoint}");
         }
     }
 

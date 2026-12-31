@@ -5,7 +5,7 @@ use super::{Access, ApprovedDevice, Listing, PendingDevice, PendingEntry, Role};
 use crate::device::{DeviceName, PublicKey};
 
 pub(super) const VERSION: u32 = 1;
-pub(super) const MAX_PENDING: usize = 32;
+const MAX_PENDING: usize = 32;
 
 #[derive(Deserialize)]
 pub(super) struct Header {
@@ -16,15 +16,24 @@ pub(super) struct Header {
 #[serde(deny_unknown_fields)]
 pub(super) struct Contents {
     version: u32,
+    generation: u64,
     viewers: Vec<ApprovedDevice>,
     hosts: Vec<ApprovedDevice>,
     pending: Vec<PendingEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestLine {
+    generation: u64,
+    request: PendingEntry,
 }
 
 impl Default for Contents {
     fn default() -> Self {
         Self {
             version: VERSION,
+            generation: 0,
             viewers: Vec::new(),
             hosts: Vec::new(),
             pending: Vec::new(),
@@ -38,9 +47,40 @@ impl Contents {
         let names_are_unique = all_distinct(&contents.viewers, |device| &device.name)
             && all_distinct(&contents.hosts, |device| &device.name)
             && all_distinct(&contents.pending, |entry| (entry.role, &entry.name));
-        names_are_unique
-            .then_some(contents)
-            .ok_or_else(|| Error::custom("a list names one device twice"))
+        if !names_are_unique {
+            return Err(Error::custom("a list names one device twice"));
+        }
+        if contents.pending.len() > MAX_PENDING {
+            return Err(Error::custom("more than 32 devices are pending"));
+        }
+        Ok(contents)
+    }
+
+    pub(super) fn replay(&mut self, lines: &[u8]) -> Result<(), serde_json::Error> {
+        for line in whole_lines(lines).split_inclusive(|byte| *byte == b'\n') {
+            let line: RequestLine = serde_json::from_slice(line)?;
+            if line.generation == self.generation {
+                self.record(line.request);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_line(&self, request: PendingEntry) -> Vec<u8> {
+        let line = RequestLine {
+            generation: self.generation,
+            request,
+        };
+        let mut json = serde_json::to_vec(&line).expect("a request is plain data");
+        json.push(b'\n');
+        json
+    }
+
+    pub(super) fn into_next_generation(self) -> Self {
+        Self {
+            generation: self.generation.wrapping_add(1),
+            ..self
+        }
     }
 
     pub(super) fn access(&self, role: Role, name: &DeviceName, key: &PublicKey) -> Access {
@@ -132,7 +172,12 @@ impl Contents {
     }
 }
 
-pub(super) fn push_pending(pending: &mut Vec<PendingEntry>, entry: PendingEntry) {
+pub(super) fn whole_lines(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|byte| *byte == b'\n');
+    &bytes[..end.map_or(0, |at| at + 1)]
+}
+
+fn push_pending(pending: &mut Vec<PendingEntry>, entry: PendingEntry) {
     pending.retain(|old| !old.is_for(entry.role, &entry.name));
     let at = pending.partition_point(|old| old.requested_at_unix_ms <= entry.requested_at_unix_ms);
     pending.insert(at, entry);

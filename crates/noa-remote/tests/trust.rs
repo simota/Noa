@@ -38,6 +38,10 @@ impl Directory {
         self.0.join("trust.json")
     }
 
+    fn requests(&self) -> PathBuf {
+        self.0.join("trust.requests")
+    }
+
     fn list(&self) -> Listing {
         self.store().list().unwrap()
     }
@@ -46,6 +50,14 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -247,6 +259,71 @@ fn an_unwritten_key_change_already_refuses_the_old_fingerprint() {
 }
 
 #[test]
+fn a_key_change_in_one_store_refuses_the_old_fingerprint_in_another_open_store() {
+    let directory = Directory::new();
+    let (noa, command) = (directory.store(), directory.store());
+    let office = name("office");
+    let request = |number| noa.request(Role::Viewer, &office, &key(number)).unwrap();
+    assert_eq!(request(1), Access::Pending);
+    let shown = command.list().unwrap().pending[0].key.fingerprint();
+    assert_eq!(request(2), Access::Pending);
+
+    assert!(matches!(
+        command.approve(Role::Viewer, &office, &shown),
+        Err(TrustError::OtherFingerprint { .. })
+    ));
+    assert_eq!(command.list().unwrap().pending[0].key, key(2));
+    assert_eq!(request(1), Access::Pending);
+}
+
+#[test]
+fn a_store_that_closes_later_does_not_bring_back_an_older_key() {
+    let directory = Directory::new();
+    let (first, second) = (directory.store(), directory.store());
+    let request = |store: &TrustStore, text: &str, number| {
+        let access = store.request(Role::Viewer, &name(text), &key(number));
+        assert_eq!(access.unwrap(), Access::Pending);
+    };
+    request(&first, "seed", 1);
+    request(&first, "office", 2);
+    request(&second, "office", 3);
+    second
+        .approve(Role::Viewer, &name("seed"), &key(1).fingerprint())
+        .unwrap();
+    drop(first);
+
+    let listing = second.list().unwrap();
+    assert_eq!(pending_names(&listing), ["office"]);
+    assert_eq!(listing.pending[0].key, key(3));
+}
+
+#[test]
+fn a_device_that_asks_again_after_it_was_pushed_out_is_the_newest() {
+    let directory = Directory::new();
+    let store = directory.store();
+    let request = |store: &TrustStore, number: usize| {
+        let access = store.request(Role::Viewer, &name(&format!("d{number}")), &key(number));
+        assert_eq!(access.unwrap(), Access::Pending);
+    };
+    let names = |numbers: &[usize]| -> Vec<String> {
+        numbers.iter().map(|number| format!("d{number}")).collect()
+    };
+    for number in 0..=32 {
+        request(&store, number);
+    }
+    assert!(!pending_names(&store.list().unwrap()).contains(&"d0".to_owned()));
+    request(&store, 0);
+    drop(store);
+
+    let mut order: Vec<usize> = (2..=32).chain([0]).collect();
+    assert_eq!(pending_names(&directory.list()), names(&order));
+    request(&directory.store(), 33);
+    order.remove(0);
+    order.push(33);
+    assert_eq!(pending_names(&directory.list()), names(&order));
+}
+
+#[test]
 fn the_oldest_pending_goes_beyond_32_and_approved_devices_stay() {
     let directory = Directory::new();
     let store = directory.store();
@@ -329,6 +406,122 @@ fn a_request_that_could_not_be_written_is_written_by_the_next_one() {
 }
 
 #[test]
+fn a_request_that_succeeds_is_saved_and_one_that_is_not_saved_fails() {
+    for obstacle in ["trust.json.new", "trust.requests"] {
+        let directory = Directory::new();
+        let store = directory.store();
+        let first = store.request(Role::Viewer, &name("first"), &key(1));
+        assert_eq!(first.unwrap(), Access::Pending);
+        fs::create_dir(directory.0.join(obstacle)).unwrap();
+        let access = store.request(Role::Viewer, &name("office"), &key(2));
+        drop(store);
+        fs::remove_dir(directory.0.join(obstacle)).unwrap();
+
+        let saved = pending_names(&directory.list()).contains(&"office".to_owned());
+        assert_eq!(access.is_ok(), saved, "{obstacle}: {access:?}");
+    }
+}
+
+fn request_until_one_is_appended(directory: &Directory) -> Vec<String> {
+    let store = directory.store();
+    let started = Instant::now();
+    let mut requested = Vec::new();
+    while !directory.requests().exists() {
+        assert!(started.elapsed() < DEADLINE);
+        let text = format!("d{}", requested.len());
+        let access = store.request(Role::Viewer, &name(&text), &key(requested.len()));
+        assert_eq!(access.unwrap(), Access::Pending);
+        requested.push(text);
+    }
+    requested.split_off(requested.len().saturating_sub(32))
+}
+
+#[test]
+fn an_appended_request_cut_short_by_a_crash_hides_no_other() {
+    let directory = Directory::new();
+    let mut expected = request_until_one_is_appended(&directory);
+    let whole = fs::read(directory.requests()).unwrap();
+    let cut = [&whole[..], &whole[..whole.len() / 2]].concat();
+    fs::write(directory.requests(), cut).unwrap();
+    assert_eq!(pending_names(&directory.list()), expected);
+
+    for text in ["next", "last"] {
+        let access = directory
+            .store()
+            .request(Role::Host, &name(text), &key(700));
+        assert_eq!(access.unwrap(), Access::Pending);
+        expected.push(text.to_owned());
+        let kept = &expected[expected.len().saturating_sub(32)..];
+        assert_eq!(pending_names(&directory.list()), kept);
+    }
+}
+
+#[test]
+fn appended_requests_left_by_a_crash_after_a_rewrite_do_not_come_back() {
+    let directory = Directory::new();
+    let requested = request_until_one_is_appended(&directory);
+    let left = fs::read(directory.requests()).unwrap();
+    for text in &requested {
+        directory
+            .store()
+            .dismiss(Role::Viewer, &name(text))
+            .unwrap();
+    }
+    assert!(!directory.requests().exists());
+    fs::write(directory.requests(), left).unwrap();
+    assert_eq!(directory.list().pending, []);
+}
+
+#[test]
+fn a_reader_never_misses_a_request_that_a_rewrite_moves_into_the_file() {
+    let directory = Directory::new();
+    let store = directory.store();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let stop_reader = SetOnDrop(&done);
+        let reader = scope.spawn(|| {
+            let mut most = 0;
+            while !done.load(Ordering::Relaxed) {
+                let listing = directory.list();
+                let found = listing.pending.iter().filter(|p| p.role == Role::Host);
+                let found = found.count();
+                assert!(found >= most, "{found} after {most}");
+                most = found;
+            }
+        });
+        for number in 0..31 {
+            let access = store.request(Role::Host, &name(&format!("d{number}")), &key(number));
+            assert_eq!(access.unwrap(), Access::Pending);
+            approve(&store, Role::Viewer, &format!("d{number}"), number);
+        }
+        drop(stop_reader);
+        reader.join().unwrap();
+    });
+}
+
+#[test]
+fn damaged_appended_requests_grant_nothing_and_are_not_overwritten() {
+    let directory = Directory::new();
+    approve(&directory.store(), Role::Viewer, "office", 1);
+    let good = fs::read(directory.file()).unwrap();
+    fs::write(directory.requests(), "{}\n").unwrap();
+    let (store, office) = (directory.store(), name("office"));
+    for result in [
+        store.request(Role::Viewer, &office, &key(1)).map(drop),
+        store.request(Role::Viewer, &name("new"), &key(3)).map(drop),
+        store.revoke(Role::Viewer, &office),
+        store.list().map(drop),
+    ] {
+        assert!(
+            matches!(&result, Err(TrustError::Damaged { path, .. }) if *path == directory.requests()),
+            "{result:?}"
+        );
+    }
+    assert_eq!(fs::read(directory.file()).unwrap(), good);
+    assert_eq!(fs::read(directory.requests()).unwrap(), b"{}\n");
+}
+
+#[test]
 fn revoke_and_dismiss_take_away_only_what_they_name() {
     let directory = Directory::new();
     let store = directory.store();
@@ -406,6 +599,14 @@ fn a_damaged_or_newer_file_grants_nothing_and_is_not_overwritten() {
     let newer = good.replace("\"version\": 1", "\"version\": 2");
     let newer_shape = r#"{"version": 2, "trusted": {}}"#.to_owned();
     let entry = serde_json::to_string(&device("office", 2)).unwrap();
+    let too_many: Vec<String> = (0..33)
+        .map(|number| {
+            let key = key(number);
+            format!(
+                r#"{{"role":"viewer","name":"d{number}","key":"{key}","requested_at_unix_ms":1}}"#
+            )
+        })
+        .collect();
     let damaged = [
         String::new(),
         "null".to_owned(),
@@ -416,6 +617,10 @@ fn a_damaged_or_newer_file_grants_nothing_and_is_not_overwritten() {
         good.replace("office", "Office\\u001b[2J"),
         good.replace("ssh-ed25519 AAAA", "ssh-ed25519 AAAB"),
         good.replace("\"viewers\": [", &format!("\"viewers\": [{entry},")),
+        good.replace(
+            "\"pending\": []",
+            &format!("\"pending\": [{}]", too_many.join(",")),
+        ),
     ];
     let files = damaged
         .iter()
@@ -459,6 +664,7 @@ fn the_file_is_private_and_replaced_whole() {
 
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
+        let stop_reader = SetOnDrop(&done);
         let reader = scope.spawn(|| {
             let mut most = 0;
             while !done.load(Ordering::Relaxed) {
@@ -470,7 +676,7 @@ fn the_file_is_private_and_replaced_whole() {
         for number in 1..20 {
             approve(&store, Role::Viewer, &format!("d{number}"), number);
         }
-        done.store(true, Ordering::Relaxed);
+        drop(stop_reader);
         reader.join().unwrap();
     });
 
@@ -568,4 +774,9 @@ fn the_revision_changes_when_another_store_writes_and_only_then() {
     assert_eq!(watching.revision().unwrap(), approved);
     writing.revoke(Role::Viewer, &office).unwrap();
     expect_change("revoke");
+    for number in 2..6 {
+        let access = writing.request(Role::Host, &office, &key(number)).unwrap();
+        assert_eq!(access, Access::Pending);
+        expect_change("another request");
+    }
 }

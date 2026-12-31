@@ -308,17 +308,21 @@ impl HubLink {
         command: &hub::Command,
         stderr: Stdio,
     ) -> Result<(Process, UnixStream), SshError> {
-        let doing = "cannot make a socket pair";
-        let (ours, theirs) = UnixStream::pair().doing(doing)?;
-        let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
-        let process = Process::spawn(
-            self.session(command)
-                .stdin(stdin)
-                .stdout(OwnedFd::from(theirs))
-                .stderr(stderr),
-        )?;
-        Ok((process, ours))
+        open_session(&mut self.session(command), stderr)
     }
+}
+
+fn open_session(session: &mut Command, stderr: Stdio) -> Result<(Process, UnixStream), SshError> {
+    let doing = "cannot make a socket pair";
+    let (ours, theirs) = UnixStream::pair().doing(doing)?;
+    let stdin = OwnedFd::from(theirs.try_clone().doing(doing)?);
+    let process = Process::spawn(
+        session
+            .stdin(stdin)
+            .stdout(OwnedFd::from(theirs))
+            .stderr(stderr),
+    )?;
+    Ok((process, ours))
 }
 
 fn hub_command(command: &hub::Command) -> String {
@@ -375,6 +379,23 @@ impl DeviceLink {
 
     pub fn stop(&self) -> Result<(), SshError> {
         self.link.stop()
+    }
+
+    /// ssh_config(5): the first obtained value is used, so these options come before the
+    /// ProxyCommand of the master, and a session without a master never dials.
+    fn session(&self, command: &str) -> Command {
+        let base = self.link.command(&[]);
+        let mut session = Command::new(SSH);
+        session
+            .args(["-o", "ControlMaster=no", "-o", "ProxyCommand=false"])
+            .args(base.get_args())
+            .arg(command)
+            .env("SHELL", "/bin/sh");
+        session
+    }
+
+    pub fn open(&self, command: &str, stderr: Stdio) -> Result<(Process, UnixStream), SshError> {
+        open_session(&mut self.session(command), stderr)
     }
 
     pub fn forward(&self, directory: &PrivateDir, socket: &str, port: u16) -> Result<(), SshError> {
@@ -663,6 +684,17 @@ mod tests {
             "noa-home-mini",
         ];
         assert_eq!(fixture.arguments(&forward), with(base, &expected));
+    }
+
+    #[test]
+    fn a_session_on_the_device_link_never_dials_by_itself() {
+        let fixture = Fixture::new("hub.example");
+        let session = fixture.arguments(&fixture.device().session("hello"));
+        assert_eq!(
+            session[..4],
+            ["-o", "ControlMaster=no", "-o", "ProxyCommand=false"]
+        );
+        assert!(session.ends_with(&["--", "noa-home-mini", "hello"].map(str::to_owned)));
     }
 
     #[test]

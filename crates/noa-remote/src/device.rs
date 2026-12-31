@@ -86,6 +86,12 @@ impl FromStr for PublicKey {
     }
 }
 
+impl PublicKey {
+    pub(crate) fn blob(&self) -> Vec<u8> {
+        decode_unpadded_base64(&self.base64).expect("a parsed key decodes")
+    }
+}
+
 impl TryFrom<String> for PublicKey {
     type Error = InvalidPublicKey;
 

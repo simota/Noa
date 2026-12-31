@@ -6,4 +6,5 @@ pub mod hub;
 mod reconnect;
 pub mod registry;
 pub mod ssh;
+pub mod viewer;
 mod wait;

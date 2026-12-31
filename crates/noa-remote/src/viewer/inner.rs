@@ -1,0 +1,255 @@
+use std::num::NonZeroU16;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::backoff::Backoff;
+use super::board::{Board, Paused, Target, Ticket};
+use super::directory::SessionDir;
+use super::master::{CONTROL, NotUp, wait_until_up};
+use super::stream::{Complaints, Lines};
+use super::{Connected, Reason, Token};
+use crate::device::DeviceName;
+use crate::ssh::{DeviceLink, Process, SshError};
+
+const LOGIN_TIME: Duration = Duration::from_secs(45);
+const HELLO_TIME: Duration = Duration::from_secs(15);
+const LAST_WORDS_TIME: Duration = Duration::from_secs(1);
+const ASK_FOR_APPROVAL_EVERY: Duration = Duration::from_secs(30);
+const START_POLL: Duration = Duration::from_millis(20);
+const POLL: Duration = Duration::from_millis(250);
+const SOCKET: &str = "s";
+const LONGEST_HELLO: usize = 4096;
+const LONGEST_TOKEN: usize = 512;
+const HELLO_VERSION: u32 = 1;
+
+pub(super) fn run(board: &Board, name: &DeviceName, ticket: Ticket) {
+    let mut backoff = Backoff::new();
+    while let Some(target) = board.wait_for_target(name, ticket) {
+        let spur = target.spur;
+        let attempt = Attempt {
+            board,
+            name,
+            ticket,
+            target,
+        };
+        let mut up = Duration::ZERO;
+        let reason = match attempt.connect() {
+            Ok(mut connection) => {
+                let since = Instant::now();
+                let reason = attempt.watch(&mut connection);
+                up = since.elapsed();
+                reason
+            }
+            Err(reason) => reason,
+        };
+        let wait = wait_after(&reason, up, &mut backoff);
+        board.is_down(name, ticket, &attempt.target, reason);
+        match board.pause(name, ticket, wait, spur) {
+            Paused::Passed => {}
+            Paused::Spurred => backoff = Backoff::new(),
+            Paused::Ending => return,
+        }
+    }
+}
+
+fn wait_after(reason: &Reason, up: Duration, backoff: &mut Backoff) -> Duration {
+    match reason {
+        Reason::WaitingForApproval => ASK_FOR_APPROVAL_EVERY,
+        _ => backoff.wait_after(up),
+    }
+}
+
+struct Attempt<'a> {
+    board: &'a Board,
+    name: &'a DeviceName,
+    ticket: Ticket,
+    target: Target,
+}
+
+struct Connection {
+    hello: Process,
+    lines: Lines,
+    master: Process,
+    complaints: Complaints,
+    link: DeviceLink,
+    _directory: SessionDir,
+}
+
+impl Attempt<'_> {
+    fn stays(&self, within: Duration) -> bool {
+        self.board
+            .stays(self.name, self.ticket, &self.target, within)
+    }
+
+    fn connect(&self) -> Result<Connection, Reason> {
+        let directory = SessionDir::create(&self.board.settings.runtime_directory)?;
+        let link = DeviceLink::new(
+            &self.target.hub,
+            directory.private(),
+            self.name,
+            &self.target.user,
+            &self.target.key,
+            CONTROL,
+        )?;
+        let (mut complaints, stderr) = Complaints::new().map_err(no_socket)?;
+        let mut master = link.start(stderr)?;
+        let up = wait_until_up(
+            directory.path(),
+            &mut master,
+            || link.is_up(),
+            || {
+                complaints.read();
+                self.stays(START_POLL)
+            },
+            Instant::now() + LOGIN_TIME,
+        );
+        match up {
+            Ok(()) => {}
+            Err(NotUp::Lost) => return Err(Reason::Lost),
+            Err(NotUp::Ended) => return Err(self.last_words(&mut complaints)),
+        }
+
+        let (mut hello, stream) = link.open("hello", Stdio::null())?;
+        let mut lines = Lines::new(stream, LONGEST_HELLO).map_err(no_socket)?;
+        let answer = match self.first_line(&mut hello, &mut lines) {
+            Err(Reason::Refused) if !link.is_up().unwrap_or(false) => return Err(Reason::Lost),
+            answer => answer?,
+        };
+        let Hello { port, token, .. } = Hello::parse(&answer).ok_or(Reason::NotUnderstood)?;
+        link.forward(directory.private(), SOCKET, port.get())
+            .map_err(|_| Reason::Lost)?;
+        let socket = directory.path().join(SOCKET);
+        let connected = Connected {
+            socket,
+            token: Token(token),
+        };
+        self.board
+            .is_up(self.name, self.ticket, &self.target, connected);
+        Ok(Connection {
+            hello,
+            lines,
+            master,
+            complaints,
+            link,
+            _directory: directory,
+        })
+    }
+
+    fn last_words(&self, complaints: &mut Complaints) -> Reason {
+        let deadline = Instant::now() + LAST_WORDS_TIME;
+        loop {
+            complaints.read();
+            if complaints.has_ended() || Instant::now() >= deadline || !self.stays(START_POLL) {
+                return complaints.reason();
+            }
+        }
+    }
+
+    fn first_line(&self, hello: &mut Process, lines: &mut Lines) -> Result<Vec<u8>, Reason> {
+        let deadline = Instant::now() + HELLO_TIME;
+        loop {
+            let has_ended = hello.has_ended()?;
+            match lines.next() {
+                Ok(Some(line)) => return Ok(line),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(Reason::NotUnderstood);
+                }
+                Err(_) => return Err(Reason::Refused),
+                Ok(None) if has_ended => return Err(Reason::Refused),
+                Ok(None) => {}
+            }
+            if Instant::now() >= deadline || !self.stays(START_POLL) {
+                return Err(Reason::Lost);
+            }
+        }
+    }
+
+    fn watch(&self, connection: &mut Connection) -> Reason {
+        while self.stays(POLL) {
+            connection.complaints.read();
+            if connection.master.has_ended().unwrap_or(true) {
+                return Reason::Lost;
+            }
+            let hello_ended = connection.hello.has_ended().unwrap_or(true);
+            if connection.lines.ignore_the_rest().is_err() || hello_ended {
+                return match connection.link.is_up() {
+                    Ok(true) => Reason::EndedByHost,
+                    _ => Reason::Lost,
+                };
+            }
+        }
+        Reason::Lost
+    }
+}
+
+impl From<SshError> for Reason {
+    fn from(error: SshError) -> Self {
+        Self::ThisDevice(error.to_string())
+    }
+}
+
+fn no_socket(error: std::io::Error) -> Reason {
+    Reason::ThisDevice(format!("cannot use a socket pair: {error}"))
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    port: NonZeroU16,
+    token: String,
+    version: u32,
+}
+
+impl Hello {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let hello: Self = serde_json::from_slice(line).ok()?;
+        let is_token = (1..=LONGEST_TOKEN).contains(&hello.token.len())
+            && hello.token.bytes().all(|byte| byte.is_ascii_graphic());
+        (hello.version == HELLO_VERSION && is_token).then_some(hello)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_that_has_to_approve_is_asked_every_half_a_minute() {
+        let mut backoff = Backoff::new();
+        let mut wait = |reason| wait_after(&reason, Duration::ZERO, &mut backoff).as_secs();
+        assert_eq!(wait(Reason::WaitingForApproval), 30);
+        assert_eq!(wait(Reason::WaitingForApproval), 30);
+        assert_eq!(wait(Reason::Lost), 1);
+        assert_eq!(wait(Reason::Refused), 2);
+        assert_eq!(wait(Reason::WaitingForApproval), 30);
+    }
+
+    #[test]
+    fn a_hello_is_one_object_with_a_port_a_token_and_the_known_version() {
+        let hello = |text: &str| {
+            let Hello { port, token, .. } = Hello::parse(text.as_bytes())?;
+            Some((port.get(), token))
+        };
+        let good = r#"{"port":61771,"token":"t0-k.n","version":1}"#;
+        assert_eq!(hello(good), Some((61771, "t0-k.n".to_owned())));
+        let longest = "x".repeat(LONGEST_TOKEN);
+        assert!(hello(&good.replace("t0-k.n", &longest)).is_some());
+        for bad in [
+            "",
+            "61771",
+            r#"{"port":61771,"version":1}"#,
+            &good.replace("61771", "0"),
+            &good.replace("61771", "65536"),
+            &good.replace("61771", "\"61771\""),
+            &good.replace("t0-k.n", ""),
+            &good.replace("t0-k.n", "a b"),
+            &good.replace("t0-k.n", r"a\nb"),
+            &good.replace("t0-k.n", &format!("{longest}x")),
+            &good.replace("\"version\":1", "\"version\":2"),
+            &format!("{good}{good}"),
+        ] {
+            assert_eq!(hello(bad), None, "{bad}");
+        }
+    }
+}

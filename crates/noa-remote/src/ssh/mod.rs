@@ -97,7 +97,7 @@ fn output(command: &mut Command, input: &str) -> Result<String, SshError> {
 }
 
 #[cfg(test)]
-mod testing {
+pub(crate) mod testing {
     use std::fs::{self, DirBuilder};
     use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
@@ -126,10 +126,10 @@ mod testing {
         text
     }
 
-    pub(super) struct TempDir(pub(super) PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             loop {
                 let number = NEXT.fetch_add(1, Ordering::Relaxed);

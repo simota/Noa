@@ -699,6 +699,35 @@ fn each_session_has_a_token_that_no_other_server_takes() {
 }
 
 #[test]
+fn a_pane_attached_in_a_session_is_held_by_the_device_of_that_session() {
+    let (mut sessions, _heard) = sessions_over(None, None);
+    let pane = {
+        let (input, _typed) = crate::io_thread::input_channel();
+        let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+        let tap = crate::io_thread::RawAttachTap::default();
+        let mut shared = sessions.backends.shared.lock();
+        let pane = shared.registry.mint(1, 1);
+        shared
+            .attach_panes
+            .insert((1, 1), IpcAttachPane::new(terminal, tap, input));
+        pane
+    };
+    let office = sessions.open(&device("office")).unwrap();
+    let laptop = sessions.open(&device("laptop")).unwrap();
+    let mut owner = connect(office.port, &office.token).unwrap();
+    let _raw = owner.attach(pane).unwrap();
+
+    let mut other = connect(laptop.port, &laptop.token).unwrap();
+    assert!(matches!(
+        other.reserve_attach(pane),
+        Err(noa_ipc::ClientError::AttachHeld {
+            holder: Some(holder),
+            can_take_over: true,
+        }) if holder == "office"
+    ));
+}
+
+#[test]
 fn the_status_of_the_users_server_counts_no_viewer() {
     let (mut sessions, _heard) = sessions_over(None, None);
     let users = users_server(&sessions);

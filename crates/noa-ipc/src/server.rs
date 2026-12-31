@@ -118,8 +118,8 @@ fn connection_ws_config() -> WebSocketConfig {
 }
 
 use crate::attach::{
-    ATTACH_BINARY_CHUNK_BYTES, AttachOutputReceiver, AttachRegistry, AttachTryRecvError,
-    LeaseIdentity, ReserveError, output_channel,
+    ATTACH_BINARY_CHUNK_BYTES, AttachLease, AttachOutputReceiver, AttachRegistry,
+    AttachTryRecvError, LeaseIdentity, ReserveError, output_channel,
 };
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
 use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
@@ -346,6 +346,24 @@ impl Server {
         backend: Arc<dyn IpcBackend>,
         broadcaster: Broadcaster,
     ) -> io::Result<ServerHandle> {
+        Self::start_with(None, config, backend, broadcaster)
+    }
+
+    pub fn start_for_client(
+        client_name: String,
+        config: ServerConfig,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+    ) -> io::Result<ServerHandle> {
+        Self::start_with(Some(client_name), config, backend, broadcaster)
+    }
+
+    fn start_with(
+        client_name: Option<String>,
+        config: ServerConfig,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+    ) -> io::Result<ServerHandle> {
         if config.token.trim().is_empty() {
             // Defense in depth alongside `auth::load_or_create_token`'s
             // empty-token fallback (R-1): no call path can ever start a
@@ -375,7 +393,7 @@ impl Server {
         let control_connection_count = Arc::new(AtomicUsize::new(0));
         let control_connection_count_handle = control_connection_count.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
-        let attach_registry = broadcaster.attach_registry().for_server();
+        let attach_registry = broadcaster.attach_registry().for_server(client_name);
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -583,7 +601,7 @@ struct Session {
     auth_failed: bool,
     granted_scopes: ScopeSet,
     attach_authority: String,
-    attach_leases: HashMap<PaneRef, LeaseIdentity>,
+    attach_leases: HashMap<PaneRef, AttachLease>,
 }
 
 enum ConnectionRoute {
@@ -933,7 +951,7 @@ fn handle_connection(
             // config reload rotated the token or narrowed the scopes — an
             // unredeemed token must not still open a raw channel, and an
             // active one must not outlive the grant it was issued under.
-            for identity in session.attach_leases.into_values() {
+            for AttachLease { identity, .. } in session.attach_leases.into_values() {
                 if attach_registry.release_generation(identity) {
                     let _ = backend.detach_attach(identity.pane, identity.generation);
                 }
@@ -1114,7 +1132,6 @@ struct ActiveAttachGuard {
 
 impl Drop for ActiveAttachGuard {
     fn drop(&mut self) {
-        self.registry.forget_takeover(self.identity);
         if self.registry.release_generation(self.identity) {
             let _ = self
                 .backend
@@ -1129,10 +1146,11 @@ fn run_attach_connection(
     registry: &AttachRegistry,
     shutdown: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let Some(identity) = authenticate_attach(ws, registry, shutdown)? else {
+    let Some(lease) = authenticate_attach(ws, registry, shutdown)? else {
         return Ok(());
     };
-    let _lease = ActiveAttachGuard {
+    let identity = lease.identity;
+    let _guard = ActiveAttachGuard {
         registry: registry.clone(),
         backend: backend.clone(),
         identity,
@@ -1147,7 +1165,7 @@ fn run_attach_connection(
     });
     let Some(opened) = opened else {
         let _ = backend.detach_attach(identity.pane, identity.generation);
-        return if registry.was_taken_over(identity) {
+        return if lease.was_taken_over() {
             close_taken_over(ws)
         } else {
             close_attach_failure(ws)
@@ -1158,7 +1176,7 @@ fn run_attach_connection(
     };
     let served = send_attach_seed(ws, &seed)
         .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver));
-    if registry.was_taken_over(identity) {
+    if lease.was_taken_over() {
         return close_taken_over(ws);
     }
     served
@@ -1168,7 +1186,7 @@ fn authenticate_attach(
     ws: &mut tungstenite::WebSocket<DeadlineStream>,
     registry: &AttachRegistry,
     shutdown: &Arc<AtomicBool>,
-) -> io::Result<Option<LeaseIdentity>> {
+) -> io::Result<Option<AttachLease>> {
     let deadline = Instant::now() + crate::attach::ATTACH_TOKEN_TTL;
     loop {
         if shutdown.load(Ordering::SeqCst) || Instant::now() >= deadline {
@@ -1178,7 +1196,7 @@ fn authenticate_attach(
         match ws.read() {
             Ok(Message::Binary(presented)) => {
                 return match registry.authenticate(&presented) {
-                    Ok(identity) => Ok(Some(identity)),
+                    Ok(lease) => Ok(Some(lease)),
                     Err(_) => {
                         close_attach_failure(ws)?;
                         Ok(None)
@@ -2190,19 +2208,29 @@ fn handle_attach(
         attach_registry.reserve(p.pane_id.0)
     };
     let reservation = reserved.map_err(|err| match err {
-        ReserveError::Conflict => RpcFail {
+        ReserveError::Conflict { holder } => RpcFail {
             code: ErrorCode::AttachConflict,
             message: "pane already has an attach lease".to_string(),
-            data: Some(serde_json::json!({ "takeover": true })),
+            data: Some(
+                serde_json::to_value(AttachConflictData {
+                    takeover: true,
+                    holder,
+                })
+                .unwrap(),
+            ),
         },
         ReserveError::ServerStopped => RpcFail::new(ErrorCode::Internal, "server is shutting down"),
     })?;
-    session
-        .attach_leases
-        .insert(p.pane_id.0, reservation.identity);
-    if p.takeover {
-        let _ = backend.hand_over_attach(p.pane_id.0, reservation.identity.generation);
+    let identity = reservation.lease.identity;
+    if p.takeover
+        && let Err(error) = backend.hand_over_attach(identity.pane, identity.generation)
+    {
+        if attach_registry.release_generation(identity) {
+            let _ = backend.detach_attach(identity.pane, identity.generation);
+        }
+        return Err(error.into());
     }
+    session.attach_leases.insert(p.pane_id.0, reservation.lease);
     let attach_url = format!("ws://{}{ATTACH_PATH}", session.attach_authority);
     Ok(serde_json::to_value(AttachResult {
         attach_token: reservation.token,
@@ -2218,7 +2246,7 @@ fn handle_detach(
     params: Value,
 ) -> Result<Value, RpcFail> {
     let p: DetachParams = serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if let Some(identity) = session.attach_leases.remove(&p.pane_id.0)
+    if let Some(AttachLease { identity, .. }) = session.attach_leases.remove(&p.pane_id.0)
         && attach_registry.release_generation(identity)
     {
         backend.detach_attach(identity.pane, identity.generation)?;
@@ -2244,20 +2272,24 @@ fn handle_resize_pane(
     {
         return Err(RpcFail::invalid_params());
     }
-    let identity = session
-        .attach_leases
-        .get(&p.pane_id.0)
-        .copied()
-        .ok_or_else(|| {
-            RpcFail::new(
-                ErrorCode::AttachConflict,
-                "control session does not own the attach lease",
-            )
-        })?;
+    let lease = session.attach_leases.get(&p.pane_id.0).ok_or_else(|| {
+        RpcFail::new(
+            ErrorCode::AttachConflict,
+            "control session does not own the attach lease",
+        )
+    })?;
+    let identity = lease.identity;
     let resize = attach_registry.with_current_lease(identity, || {
         backend.resize_pane(p.pane_id.0, identity.generation, p.cols, p.rows)
     });
     let Some(resize) = resize else {
+        if lease.was_taken_over() {
+            return Err(RpcFail {
+                code: ErrorCode::AttachConflict,
+                message: ATTACH_TAKEN_OVER_CLOSE_REASON.to_string(),
+                data: Some(serde_json::to_value(LeaseLostData { taken_over: true }).unwrap()),
+            });
+        }
         return Err(RpcFail::new(
             ErrorCode::AttachConflict,
             "control session does not own the current attach lease",

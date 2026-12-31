@@ -388,13 +388,14 @@ struct ViewerSessions {
 }
 
 impl Sessions for ViewerSessions {
-    fn open(&mut self, _device: &DeviceName) -> io::Result<Session> {
+    fn open(&mut self, device: &DeviceName) -> io::Result<Session> {
         let token: String = rand::random::<[u8; 32]>()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let session = self.open.begin()?;
-        let server = Server::start(
+        let server = Server::start_for_client(
+            device.to_string(),
             session_server(token.clone()),
             Arc::new(self.backends.backend()),
             self.broadcaster.clone(),

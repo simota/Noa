@@ -3,7 +3,7 @@
 //! This module intentionally contains no reconnect policy or UI state. The
 //! application owns those concerns while reusing this typed, sync transport.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
@@ -12,8 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
@@ -27,9 +27,9 @@ use crate::layout::{
     ApplyLayoutParams, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
 };
 use crate::protocol::{
-    AttachResult, EventKind, GetTextResult, HelloResult, ListPanelsResult, PaneIdResult, Panel,
-    PanelField, SpawnConfig, SpawnParams, SplitDirection, SplitPlacement, TextSource,
-    UpdateSubscriptionParams, WireId,
+    AttachConflictData, AttachParams, AttachResult, EventKind, GetTextResult, HelloResult,
+    LeaseLostData, ListPanelsResult, PaneIdResult, Panel, PanelField, SpawnConfig, SpawnParams,
+    SplitDirection, SplitPlacement, TextSource, UpdateSubscriptionParams, WireId,
 };
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
@@ -234,6 +234,7 @@ pub struct Client {
     notifications: VecDeque<Notification>,
     notifications_dropped: bool,
     layouts_dropped: bool,
+    newest_attach_tokens: HashMap<u64, String>,
 }
 
 impl Client {
@@ -311,6 +312,7 @@ impl Client {
             notifications: VecDeque::new(),
             notifications_dropped: false,
             layouts_dropped: false,
+            newest_attach_tokens: HashMap::new(),
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -737,17 +739,35 @@ impl Client {
     }
 
     pub fn reserve_attach(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.request("noa.attach", serde_json::json!({ "paneId": WireId(pane) }))
+        self.reserve(pane, false)
     }
 
     /// [`Self::reserve_attach`] for a pane that may have an owner, whose raw
     /// channel then ends with [`ClientError::AttachTakenOver`]. A server that
-    /// predates takeover answers -32007.
+    /// predates takeover answers [`ClientError::AttachHeld`].
     pub fn reserve_attach_takeover(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.request(
-            "noa.attach",
-            serde_json::json!({ "paneId": WireId(pane), "takeover": true }),
-        )
+        self.reserve(pane, true)
+    }
+
+    fn reserve(&mut self, pane: u64, takeover: bool) -> Result<AttachResult, ClientError> {
+        let params = AttachParams {
+            pane_id: WireId(pane),
+            takeover,
+        };
+        let reservation: AttachResult =
+            self.request("noa.attach", params)
+                .map_err(|error| match error {
+                    ClientError::Rpc { code, .. } if code == ErrorCode::AttachConflict.code() => {
+                        ClientError::AttachHeld {
+                            holder: None,
+                            can_take_over: false,
+                        }
+                    }
+                    error => error,
+                })?;
+        self.newest_attach_tokens
+            .insert(pane, reservation.attach_token.clone());
+        Ok(reservation)
     }
 
     pub fn attach(&mut self, pane: u64) -> Result<AttachClient, ClientError> {
@@ -758,7 +778,7 @@ impl Client {
     /// Opens the raw channel for a lease already obtained with
     /// [`Self::reserve_attach`] or [`Self::reserve_attach_takeover`]. The
     /// reservation remains owned by this control connection, and a failed raw
-    /// handshake releases it before returning.
+    /// handshake releases it before returning, but not a newer reservation.
     pub fn open_reserved_attach(
         &mut self,
         pane: u64,
@@ -774,7 +794,9 @@ impl Client {
         match opened {
             Ok(client) => Ok(client),
             Err(err) => {
-                let _ = self.detach(pane);
+                if self.newest_attach_tokens.get(&pane) == Some(&reservation.attach_token) {
+                    let _ = self.detach(pane);
+                }
                 Err(err)
             }
         }
@@ -1374,15 +1396,7 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
         return protocol_error("control response has an invalid jsonrpc version");
     }
     if let Some(error) = response.error {
-        if error.code == ErrorCode::StaleRevision.code()
-            && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
-        {
-            return ResponseStep::Done(Err(ClientError::StaleRevision { current }));
-        }
-        return ResponseStep::Done(Err(ClientError::Rpc {
-            code: error.code,
-            message: error.message,
-        }));
+        return ResponseStep::Done(Err(error.into()));
     }
     let Some(result) = response.result else {
         return protocol_error("control response has no result");
@@ -1520,6 +1534,34 @@ struct RpcError {
     data: Value,
 }
 
+impl From<RpcError> for ClientError {
+    fn from(error: RpcError) -> Self {
+        if error.code == ErrorCode::StaleRevision.code()
+            && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
+        {
+            return Self::StaleRevision { current };
+        }
+        if error.code == ErrorCode::AttachConflict.code() {
+            if let Ok(LeaseLostData { taken_over: true }) = LeaseLostData::deserialize(&error.data)
+            {
+                return Self::AttachTakenOver;
+            }
+            if let Ok(AttachConflictData { takeover, holder }) =
+                AttachConflictData::deserialize(&error.data)
+            {
+                return Self::AttachHeld {
+                    holder,
+                    can_take_over: takeover,
+                };
+            }
+        }
+        Self::Rpc {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("invalid client input: {0}")]
@@ -1547,6 +1589,11 @@ pub enum ClientError {
     AttachHandshakeFailure,
     #[error("{ATTACH_TAKEN_OVER_CLOSE_REASON}")]
     AttachTakenOver,
+    #[error("the pane is held by {}", .holder.as_deref().unwrap_or("another client"))]
+    AttachHeld {
+        holder: Option<String>,
+        can_take_over: bool,
+    },
     /// The server is at its connection limit and closed this connection
     /// with 1013 (Try Again Later); retrying later can succeed.
     #[error("the server has too many connections open (websocket closed: {0})")]

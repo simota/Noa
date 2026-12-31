@@ -26,6 +26,49 @@ pub(super) struct ReflowWidth {
     pub(super) reflow: bool,
 }
 
+struct RowMoves {
+    lines: Vec<LineRemap>,
+    front_dropped: usize,
+}
+
+struct LinePoint {
+    line_start: usize,
+    offset: LineOffset,
+}
+
+#[derive(Clone, Copy)]
+enum LineOffset {
+    Cell(usize),
+    EndOfLine,
+}
+
+struct PlacedPoint {
+    point: SelectionPoint,
+    is_past_the_line: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointRole {
+    First,
+    Last,
+}
+
+struct ViewMarks {
+    top_ever: usize,
+    top: LinePoint,
+    selection: Option<SelectedLines>,
+}
+
+struct SelectedLines {
+    first: LinePoint,
+    last: LinePoint,
+    ends_at_its_anchor: bool,
+}
+
+fn content_width(row: &Row) -> usize {
+    row.cells.len() - usize::from(row.ends_with_wide_pad())
+}
+
 impl Screen {
     /// Resize the grid to `cols`×`rows`, clamping the cursor and resetting the
     /// scroll region to full-screen. On row-shrink, blank trailing rows below
@@ -41,12 +84,129 @@ impl Screen {
     /// character it was on, so the next print still starts a new line rather
     /// than overwriting that character (Ghostty v1.3.1).
     pub fn resize(&mut self, cols: u16, rows: u16, reflow: bool) {
+        self.resize_grid(cols, rows, reflow);
+    }
+
+    pub(crate) fn resize_keeping_view(&mut self, cols: u16, rows: u16, reflow: bool) {
+        let marks = self.view_marks(reflow);
+        let is_scrolled_back = self.viewport_offset > 0;
+        let moves = self.resize_grid(cols, rows, reflow);
+        let top = match &moves {
+            Some(moves) => {
+                self.selection = marks
+                    .selection
+                    .and_then(|lines| self.place_selection(&lines, moves, reflow));
+                self.place(&marks.top, moves, reflow)
+                    .map_or(0, |top| top.point.y)
+            }
+            None => marks.top_ever.saturating_sub(self.rows_evicted),
+        };
+        if is_scrolled_back {
+            self.viewport_offset = self.scrollback.len().saturating_sub(top);
+        }
+    }
+
+    fn view_marks(&self, reflow: bool) -> ViewMarks {
+        let top = self.visible_row_base();
+        ViewMarks {
+            top_ever: self.rows_evicted + top,
+            top: self.line_point(SelectionPoint::new(0, top), PointRole::First, reflow),
+            selection: self.selection.map(|selection| {
+                let (first, last) = selection.normalized();
+                SelectedLines {
+                    first: self.line_point(first, PointRole::First, reflow),
+                    last: self.line_point(last, PointRole::Last, reflow),
+                    ends_at_its_anchor: selection.anchor == last,
+                }
+            }),
+        }
+    }
+
+    fn line_point(&self, point: SelectionPoint, role: PointRole, reflow: bool) -> LinePoint {
+        let mut offset = usize::from(point.x);
+        let mut ends_with_the_line = false;
+        if role == PointRole::Last
+            && let Some(row) = self.storage_row(point.y)
+        {
+            ends_with_the_line = offset + 1 >= row.cells.len()
+                && !row.wrapped
+                && row.cells.last().is_some_and(Self::is_default_blank);
+            offset = offset.min(content_width(&row).saturating_sub(1));
+        }
+        let mut line_start = point.y;
+        while reflow
+            && let Some(above) = line_start.checked_sub(1)
+            && let Some(row) = self.storage_row(above).filter(|row| row.wrapped)
+        {
+            offset += content_width(&row);
+            line_start = above;
+        }
+        let offset = if ends_with_the_line {
+            LineOffset::EndOfLine
+        } else {
+            LineOffset::Cell(offset)
+        };
+        LinePoint { line_start, offset }
+    }
+
+    fn place(&self, mark: &LinePoint, moves: &RowMoves, reflow: bool) -> Option<PlacedPoint> {
+        let line = moves
+            .lines
+            .binary_search_by_key(&mark.line_start, |line| line.old_start)
+            .ok()?;
+        let mut y = moves.lines[line]
+            .new_base
+            .checked_sub(moves.front_dropped)?;
+        let mut offset = match mark.offset {
+            LineOffset::Cell(offset) => offset,
+            LineOffset::EndOfLine => usize::MAX,
+        };
+        loop {
+            let row = self.storage_row(y)?;
+            let width = content_width(&row);
+            let is_past_the_line = offset >= width;
+            if is_past_the_line && reflow && row.wrapped {
+                offset -= width;
+                y += 1;
+                continue;
+            }
+            let x = offset.min(width.saturating_sub(1)) as u16;
+            return Some(PlacedPoint {
+                point: SelectionPoint::new(x, y),
+                is_past_the_line,
+            });
+        }
+    }
+
+    fn place_selection(
+        &self,
+        lines: &SelectedLines,
+        moves: &RowMoves,
+        reflow: bool,
+    ) -> Option<Selection> {
+        let first = self.place(&lines.first, moves, reflow)?;
+        let last = self.place(&lines.last, moves, reflow)?.point;
+        let first = if first.is_past_the_line {
+            SelectionPoint::new(0, first.point.y + 1)
+        } else {
+            first.point
+        };
+        let (anchor, focus) = if lines.ends_at_its_anchor {
+            (last, first)
+        } else {
+            (first, last)
+        };
+        ((first.y, first.x) <= (last.y, last.x)).then(|| Selection::new(anchor, focus))
+    }
+
+    fn resize_grid(&mut self, cols: u16, rows: u16, reflow: bool) -> Option<RowMoves> {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let old_cols = self.cols;
+        let mut moves = None;
 
         if cols != self.cols {
-            self.resize_with_reflow(cols, rows, reflow);
+            moves = Some(self.resize_with_reflow(cols, rows, reflow));
             self.tabstops = Tabstops::new(cols);
         } else if rows > self.rows && self.cursor.y + 1 == self.rows && self.scrollback.len() > 0 {
             // Growing with the cursor on the last row brings history back
@@ -93,6 +253,7 @@ impl Screen {
             row.dirty = true;
         }
         self.clamp_viewport();
+        moves
     }
 
     pub(super) fn resize_rows_without_reflow(&mut self, cols: u16, rows: u16) {
@@ -143,7 +304,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn resize_with_reflow(&mut self, cols: u16, rows: u16, reflow: bool) {
+    fn resize_with_reflow(&mut self, cols: u16, rows: u16, reflow: bool) -> RowMoves {
         // Cells a resize creates (row tails, new rows, wide-character pads)
         // are default blanks, not the pen's background (Ghostty v1.3.1).
         // Padding with the pen would paint history, and the painted tails,
@@ -264,6 +425,10 @@ impl Screen {
 
         self.selection = None;
         self.search.clear();
+        RowMoves {
+            front_dropped: grid_start.saturating_sub(self.scrollback.len()),
+            lines: line_remaps,
+        }
     }
 
     /// Re-anchor Kitty placements onto the post-reflow row numbering.

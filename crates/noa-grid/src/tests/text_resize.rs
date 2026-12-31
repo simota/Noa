@@ -222,6 +222,84 @@ fn resize_reflow_clears_selection_and_search_coordinates() {
     assert!(t.active().search.query().is_empty());
 }
 
+fn select(t: &mut Terminal, anchor: (u16, usize), focus: (u16, usize)) -> Option<String> {
+    let point = |(x, y)| crate::SelectionPoint::new(x, y);
+    t.set_selection(point(anchor), point(focus));
+    t.selected_text()
+}
+
+fn top_line(t: &Terminal) -> String {
+    let row = t.active().visible_row(0).unwrap();
+    let text: String = row.cells.iter().map(|cell| cell.ch).collect();
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn a_kept_view_selects_the_same_text_at_every_width() {
+    let text = "one two three four\r\n\r\n日本語の行 end\r\nlast".as_bytes();
+    for (anchor, focus) in [
+        ((0, 0), (2, 0)),
+        ((4, 0), (17, 0)),
+        ((8, 0), (6, 2)),
+        ((6, 2), (8, 0)),
+        ((0, 2), (13, 2)),
+        ((2, 2), (3, 3)),
+        ((0, 0), (23, 3)),
+    ] {
+        let mut t = run_size(24, 6, text);
+        t.set_keeps_view_on_resize(true);
+        let selected = select(&mut t, anchor, focus);
+        assert!(selected.is_some());
+        for (cols, rows) in [(12, 6), (5, 3), (7, 4), (3, 8), (24, 6), (40, 2)] {
+            t.resize(GridSize::new(cols, rows));
+            assert_eq!(t.selected_text(), selected, "{anchor:?} at {cols}x{rows}");
+        }
+        let kept = t.active().selection.unwrap();
+        let (first, _) = kept.normalized();
+        assert_eq!(kept.anchor == first, anchor.1 <= focus.1);
+    }
+}
+
+#[test]
+fn a_kept_selection_that_starts_behind_a_line_does_not_grow_into_it() {
+    let mut t = run_size(10, 4, b"abc\r\ndef");
+    t.set_keeps_view_on_resize(true);
+    assert_eq!(select(&mut t, (6, 0), (2, 1)).as_deref(), Some("\ndef"));
+    t.resize(GridSize::new(3, 4));
+    assert_eq!(t.selected_text().as_deref(), Some("def"));
+}
+
+#[test]
+fn a_kept_selection_ends_with_the_rows_it_was_on() {
+    let mut t = run_size(8, 2, b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    t.set_keeps_view_on_resize(true);
+    assert_eq!(select(&mut t, (0, 0), (0, 1)).as_deref(), Some("1\n2"));
+    t.primary.set_scrollback_limit_lines(1);
+    t.resize(GridSize::new(6, 2));
+    assert!(t.scrollback_len() < 4);
+    assert_eq!(t.selected_text(), None);
+}
+
+#[test]
+fn a_kept_view_starts_with_the_same_line_at_every_size() {
+    let text: String = (0..40)
+        .map(|line| format!("line {line} is wider than a narrow pane\r\n"))
+        .collect();
+    let mut t = run_size(40, 10, text.as_bytes());
+    t.set_keeps_view_on_resize(true);
+    t.scroll_viewport_up(12);
+    let top = top_line(&t);
+    for (cols, rows) in [(40, 4), (40, 14), (12, 14), (60, 6), (40, 10)] {
+        t.resize(GridSize::new(cols, rows));
+        assert!(top.starts_with(&top_line(&t)) || top_line(&t).starts_with(&top));
+        assert!(top_line(&t).starts_with(&top[..7]), "{cols}x{rows}");
+    }
+    assert_eq!(top_line(&t), top);
+    t.scroll_viewport_to_bottom();
+    t.resize(GridSize::new(12, 4));
+    assert_eq!(t.viewport_offset(), 0);
+}
+
 #[test]
 fn resize_shrink_rows_keeps_cursor_in_bounds() {
     let mut t = Terminal::new(GridSize::new(80, 24));

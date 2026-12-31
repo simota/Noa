@@ -13,6 +13,7 @@ use crate::device::{DeviceName, PublicKey};
 
 const MAX_HEADER_LEN: usize = 4096;
 const COPY_BUFFER_LEN: usize = 64 * 1024;
+const INPUT_POLL: Duration = Duration::from_secs(60);
 pub(super) const HANGUP_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,10 +62,16 @@ impl fmt::Display for DialId {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Peer {
+    pub(super) device: DeviceName,
+    pub(super) epoch: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "lowercase")]
 pub(super) enum Request {
-    Dial { from: DeviceName, key: PublicKey },
+    Dial { from: Peer, key: PublicKey },
     Accept { id: DialId },
     Replace,
 }
@@ -72,7 +79,7 @@ pub(super) enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "lowercase")]
 pub(super) enum Reply {
-    Joined,
+    Joined { with: Peer },
     Refused { reason: String },
 }
 
@@ -132,6 +139,17 @@ pub(super) fn wait_readable(stream: &UnixStream, deadline: Instant) -> io::Resul
     }
 }
 
+/// On macOS a thread that is about to block in recv(2) can miss the wake-up of a
+/// shutdown(2) and then sleeps for good; one that waits in poll(2) sees it.
+pub(super) struct Incoming<'a>(pub(super) &'a UnixStream);
+
+impl Read for Incoming<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while !wait_readable(self.0, Instant::now() + INPUT_POLL)? {}
+        self.0.read(buffer)
+    }
+}
+
 /// Asking poll(2) for POLLOUT alone leaves POLLHUP for a peer that closed its
 /// socket: on macOS a poll for POLLIN also sets it after a mere `shutdown`.
 pub(super) fn peer_is_gone(stream: &UnixStream) -> bool {
@@ -186,10 +204,14 @@ mod tests {
     #[test]
     fn a_header_leaves_the_stream_bytes_after_it() {
         let (near, far) = UnixStream::pair().unwrap();
-        send(&near, &Reply::Joined).unwrap();
+        let with = Peer {
+            device: "home".parse().unwrap(),
+            epoch: 7,
+        };
+        send(&near, &Reply::Joined { with }).unwrap();
         (&near).write_all(b"raw").unwrap();
         let reply = receive::<Reply>(&far, Duration::from_secs(60)).unwrap();
-        assert!(matches!(reply, Reply::Joined));
+        assert!(matches!(reply, Reply::Joined { with } if with.epoch == 7));
         let mut raw = [0; 3];
         (&far).read_exact(&mut raw).unwrap();
         assert_eq!(&raw, b"raw");

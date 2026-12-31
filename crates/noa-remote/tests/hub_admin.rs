@@ -1,8 +1,10 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
@@ -164,6 +166,13 @@ impl Home {
         hub.env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped());
         hub.spawn().unwrap()
+    }
+
+    fn request_by_hand(&self, request: &Value) -> UnixStream {
+        let stream = UnixStream::connect(self.0.join(".noa-hub/run/home.sock")).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        writeln!(&stream, "{request}").unwrap();
+        stream
     }
 
     fn register(&self, device: &str) -> Session {
@@ -630,7 +639,7 @@ fn revoke_ends_all_that_the_device_has_open_and_nothing_else() {
     }
 }
 
-fn flood(mut session: Child) -> (Child, Receiver<()>) {
+fn flood(session: &mut Child) -> Receiver<()> {
     let mut stdin = session.stdin.take().unwrap();
     let (progress, written) = mpsc::channel();
     thread::spawn(move || {
@@ -638,7 +647,7 @@ fn flood(mut session: Child) -> (Child, Receiver<()>) {
             let _ = progress.send(());
         }
     });
-    (session, written)
+    written
 }
 
 fn wait_until_stalled(written: &Receiver<()>) {
@@ -652,7 +661,7 @@ fn wait_until_stalled(written: &Receiver<()>) {
 #[test]
 fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
     for home_dials in [false, true] {
-        for both_ways in [false, true] {
+        for home_input in ["open", "stalled", "closed"] {
             let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
             let home_register = home.register("home");
             let office_register = home.register("office");
@@ -670,17 +679,18 @@ fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
             } else {
                 (accept, dial)
             };
-            let (at_office, written) = flood(at_office);
-            wait_until_stalled(&written);
-            let at_home = if both_ways {
-                let (at_home, written) = flood(at_home);
-                wait_until_stalled(&written);
-                at_home
-            } else {
-                at_home
-            };
-            let mut at_home = Unread(at_home);
-            let mut at_office = Unread(at_office);
+            let [mut at_home, mut at_office] = [at_home, at_office].map(Unread);
+            if home_input == "closed" {
+                drop(at_home.0.stdin.take());
+                let mut answer = Vec::new();
+                let mut stdout = at_office.0.stdout.take().unwrap();
+                stdout.read_to_end(&mut answer).unwrap();
+                assert_eq!(answer, b"");
+            }
+            wait_until_stalled(&flood(&mut at_office.0));
+            if home_input == "stalled" {
+                wait_until_stalled(&flood(&mut at_home.0));
+            }
 
             home.hub(&["revoke", "office"]).succeeds();
             let status = ends_within(&mut at_office.0, REVOKED_WITHIN);
@@ -689,6 +699,102 @@ fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
             assert_eq!(status.code(), Some(1));
             pass_a_line(&mut others);
         }
+    }
+}
+
+fn allow_many_open_files() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit for both calls.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(1024));
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
+fn reply(stream: &UnixStream) -> Value {
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn wait_for_the_end_of(mut stream: &UnixStream) {
+    let deadline = Instant::now() + DEADLINE;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    loop {
+        match stream.read(&mut [0]) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "the stream does not end");
+            }
+            result => return assert_eq!(result.unwrap(), 0),
+        }
+    }
+}
+
+fn write_until_stalled(mut stream: &UnixStream) {
+    stream.set_nonblocking(true).unwrap();
+    let mut stalled_since = Instant::now();
+    while stalled_since.elapsed() < Duration::from_millis(200) {
+        match stream.write(&[0; 64 * 1024]) {
+            Ok(_) => stalled_since = Instant::now(),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn revoke_frees_the_seats_of_streams_that_stalled_after_a_half_close() {
+    allow_many_open_files();
+    let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
+    let register = home.register("home");
+    let sessions = home.0.join(".noa-hub/run/office.sessions");
+    let office = json!({"device": "office", "epoch": fs::metadata(sessions).unwrap().len()});
+    let streams: Vec<[UnixStream; 2]> = (0..64)
+        .map(|_| {
+            let dial =
+                home.request_by_hand(&json!({"request": "dial", "from": office, "key": key('C')}));
+            let id = register.event()["id"].clone();
+            let accept = home.request_by_hand(&json!({"request": "accept", "id": id}));
+            for stream in [&dial, &accept] {
+                assert_eq!(reply(stream)["reply"], "joined");
+            }
+            accept.shutdown(Shutdown::Write).unwrap();
+            wait_for_the_end_of(&dial);
+            [dial, accept]
+        })
+        .collect();
+    write_until_stalled(&streams[0][0]);
+    let _waiting = home.session("other", "noa-hub dial home");
+    let id = register.event()["id"].clone();
+    let accept = || reply(&home.request_by_hand(&json!({"request": "accept", "id": id})));
+    let refused = accept();
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("too many streams")
+    );
+
+    home.hub(&["revoke", "office"]).succeeds();
+    let deadline = Instant::now() + REVOKED_WITHIN;
+    let is_over = |[dial, _]: &[UnixStream; 2]| {
+        dial.set_nonblocking(true).unwrap();
+        let result = (&*dial).write(&[0]);
+        result.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe)
+    };
+    while !streams.iter().all(is_over) {
+        assert!(Instant::now() < deadline, "a stream of office goes on");
+        thread::sleep(Duration::from_millis(5));
+    }
+    while accept()["reply"] != "joined" {
+        assert!(Instant::now() < deadline, "the seats stay taken");
+        thread::sleep(Duration::from_millis(5));
     }
 }
 

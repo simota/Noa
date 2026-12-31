@@ -124,7 +124,8 @@ impl Home {
 
     fn dial_by_hand(&self, from: &str, to: &str) -> UnixStream {
         let stream = self.connect(to);
-        let request = json!({"request": "dial", "from": from, "key": key(from)});
+        let from_peer = json!({"device": from, "epoch": 0});
+        let request = json!({"request": "dial", "from": from_peer, "key": key(from)});
         writeln!(&stream, "{request}").unwrap();
         stream
     }

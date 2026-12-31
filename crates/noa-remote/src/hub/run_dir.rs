@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use super::wire::Peer;
 use super::{Doing, HubError};
 use crate::device::DeviceName;
 
 const END_POLL: Duration = Duration::from_millis(5);
 
+#[derive(Clone)]
 pub(super) struct RunDir(PathBuf);
 
 impl RunDir {
@@ -67,9 +69,7 @@ impl RunDir {
         let sessions = self.sessions(device)?;
         let mut shared = whole_file(libc::F_RDLCK as libc::c_short);
         record_lock(&sessions, libc::F_SETLKW, &mut shared)?;
-        Ok(SessionsLock {
-            _sessions: sessions,
-        })
+        Ok(SessionsLock(sessions))
     }
 
     pub(super) fn shut_out_sessions(&self, device: &DeviceName) -> io::Result<SessionsLock> {
@@ -80,20 +80,31 @@ impl RunDir {
             }
             thread::sleep(END_POLL);
         }
-        Ok(SessionsLock {
-            _sessions: sessions,
-        })
+        (&sessions).write_all(b"\n")?;
+        Ok(SessionsLock(sessions))
+    }
+
+    pub(super) fn is_shut_out(&self, peer: &Peer) -> bool {
+        let epoch = match fs::symlink_metadata(self.sessions_file(&peer.device)) {
+            Ok(sessions) => sessions.len(),
+            Err(error) if error.kind() == ErrorKind::NotFound => 0,
+            Err(_) => return true,
+        };
+        epoch != peer.epoch
     }
 
     fn sessions(&self, device: &DeviceName) -> io::Result<File> {
         OpenOptions::new()
             .create(true)
-            .truncate(false)
             .read(true)
-            .write(true)
+            .append(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(self.0.join(format!("{device}.sessions")))
+            .open(self.sessions_file(device))
+    }
+
+    fn sessions_file(&self, device: &DeviceName) -> PathBuf {
+        self.0.join(format!("{device}.sessions"))
     }
 
     fn lock(&self, device: &DeviceName) -> PathBuf {
@@ -107,8 +118,12 @@ impl RunDir {
 
 /// POSIX `fcntl` drops a process's record locks when it closes any descriptor of
 /// the file, so each process opens `<device>.sessions` once and keeps it open.
-pub(super) struct SessionsLock {
-    _sessions: File,
+pub(super) struct SessionsLock(File);
+
+impl SessionsLock {
+    pub(super) fn epoch(&self) -> io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
 }
 
 /// POSIX `fcntl` may report a lock held by another process as EACCES or EAGAIN.

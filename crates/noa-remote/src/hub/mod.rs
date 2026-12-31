@@ -17,6 +17,7 @@ use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
 pub use admin::{devices, enroll, revoke};
 use run_dir::RunDir;
 pub use wire::DialId;
+use wire::Peer;
 
 const TAKEOVER_TIME: Duration = Duration::from_secs(5);
 
@@ -110,15 +111,19 @@ impl<T> Doing<T> for io::Result<T> {
 pub fn session(device: &Device, command: Command, home: &Path) -> Result<(), HubError> {
     registered(&read_registry(home)?, device)?;
     let run_dir = RunDir::open(home)?;
-    let _open = run_dir
+    let sessions = run_dir
         .hold_session(&device.name)
         .doing("cannot lock the session")?;
     let registry = read_registry(home)?;
     let caller = registered(&registry, device)?;
+    let this = Peer {
+        device: caller.name.clone(),
+        epoch: sessions.epoch().doing("cannot lock the session")?,
+    };
     match command {
-        Command::Register => register::run(&run_dir, &device.name),
+        Command::Register => register::run(&run_dir, this),
         Command::Dial(target) if registry.get(&target).is_none() => Err(HubError::Offline(target)),
-        Command::Dial(target) => client::dial(&run_dir, caller, &target),
+        Command::Dial(target) => client::dial(&run_dir, this, &caller.key, &target),
         Command::Accept(id) => client::accept(&run_dir, &device.name, id),
         Command::List => list::run(&run_dir, home),
     }

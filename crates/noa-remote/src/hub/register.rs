@@ -1,8 +1,7 @@
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -10,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::events::{End, Event, Events, watch_stdin};
 use super::run_dir::{Claim, RunDir};
-use super::wire::{self, DialId, Reply, Request};
+use super::wire::{self, DialId, Incoming, Peer, Reply, Request};
 use super::{Doing, HubError, TAKEOVER_TIME};
 use crate::device::{DeviceName, PublicKey};
 
@@ -20,10 +19,10 @@ const ACCEPT_TIME: Duration = Duration::from_secs(15);
 const MAX_WAITING_DIALS: usize = 16;
 const MAX_JOINED_STREAMS: usize = 64;
 
-pub(super) fn run(run_dir: &RunDir, device: &DeviceName) -> Result<(), HubError> {
+pub(super) fn run(run_dir: &RunDir, this: Peer) -> Result<(), HubError> {
     let (end, ended) = mpsc::channel();
     watch_stdin(end.clone());
-    let Some(claim) = take_over(run_dir, device, &ended)? else {
+    let Some(claim) = take_over(run_dir, &this.device, &ended)? else {
         return Ok(());
     };
     let listener = claim
@@ -31,6 +30,8 @@ pub(super) fn run(run_dir: &RunDir, device: &DeviceName) -> Result<(), HubError>
         .doing("cannot listen on the device's socket")?;
     let events = Events::start(end.clone());
     let switchboard = Arc::new(Switchboard {
+        this,
+        run_dir: run_dir.clone(),
         lines: Mutex::default(),
         events: events.clone(),
         end,
@@ -92,6 +93,8 @@ fn ask_to_give_way(run_dir: &RunDir, device: &DeviceName) -> Result<Option<UnixS
 }
 
 struct Switchboard {
+    this: Peer,
+    run_dir: RunDir,
     lines: Mutex<Lines>,
     events: Events,
     end: Sender<End>,
@@ -159,7 +162,7 @@ impl Switchboard {
         }
     }
 
-    fn dial(&self, stream: UnixStream, from: DeviceName, key: PublicKey) {
+    fn dial(&self, stream: UnixStream, from: Peer, key: PublicKey) {
         let id = match DialId::random() {
             Ok(id) => id,
             Err(error) => return refuse(&stream, &error.to_string()),
@@ -182,7 +185,7 @@ impl Switchboard {
         }
         let event = Event::Dial {
             id: id.clone(),
-            from,
+            from: from.device.clone(),
             key,
         };
         if !self.events.send(event) {
@@ -190,7 +193,9 @@ impl Switchboard {
             return refuse(&stream, "the device does not read its events");
         }
         match self.wait_for_accept(&id, &accepts) {
-            Some(accepted) => join(&stream, &accepted.stream),
+            Some(accepted) => join([&stream, &accepted.stream], [&from, &self.this], || {
+                self.run_dir.is_shut_out(&from)
+            }),
             None => refuse(&stream, "the device did not accept in time"),
         }
     }
@@ -236,59 +241,44 @@ fn refuse(stream: &UnixStream, reason: &str) {
     );
 }
 
-fn join(dialer: &UnixStream, acceptor: &UnixStream) {
-    let begin = |stream: &UnixStream| {
-        stream.set_write_timeout(Some(wire::HANGUP_POLL))?;
-        wire::send(stream, &Reply::Joined)
+fn join(
+    [dialer, acceptor]: [&UnixStream; 2],
+    [caller, this]: [&Peer; 2],
+    is_shut_out: impl Fn() -> bool,
+) {
+    let begin = |stream: &UnixStream, with: &Peer| {
+        let with = with.clone();
+        wire::send(stream, &Reply::Joined { with })
     };
-    if begin(dialer).is_err() {
+    if begin(dialer, this).is_err() {
         return refuse(acceptor, "the caller is gone");
     }
-    if begin(acceptor).is_err() {
+    if begin(acceptor, caller).is_err() {
         return;
     }
-    let [dialer_is_done, acceptor_is_done] = [AtomicBool::new(false), AtomicBool::new(false)];
     thread::scope(|scope| {
-        scope.spawn(|| pass_on(dialer, acceptor, &dialer_is_done, &acceptor_is_done));
-        pass_on(acceptor, dialer, &acceptor_is_done, &dialer_is_done);
+        let directions = [(dialer, acceptor), (acceptor, dialer)]
+            .map(|(from, to)| scope.spawn(move || pass_on(from, to)));
+        while !directions.iter().all(|direction| direction.is_finished()) {
+            if is_shut_out() {
+                shut_both_halves(dialer);
+                shut_both_halves(acceptor);
+                return;
+            }
+            thread::sleep(wire::HANGUP_POLL);
+        }
     });
 }
 
-fn pass_on(from: &UnixStream, to: &UnixStream, from_is_done: &AtomicBool, to_is_done: &AtomicBool) {
-    let from_died = || wire::peer_is_gone(from) && !to_is_done.load(Ordering::Acquire);
-    let output = UnlessStalled {
-        to,
-        give_up: from_died,
-    };
-    if wire::copy(from, output).is_ok() {
-        from_is_done.store(true, Ordering::Release);
-    }
+fn pass_on(from: &UnixStream, to: &UnixStream) {
+    let _: io::Result<()> = wire::copy(Incoming(from), to);
     let _ = to.shutdown(Shutdown::Write);
-    while !to_is_done.load(Ordering::Acquire) {
-        if from_died() {
-            let _ = to.shutdown(Shutdown::Both);
-            return;
-        }
-        thread::sleep(wire::HANGUP_POLL);
-    }
 }
 
-struct UnlessStalled<'a, F> {
-    to: &'a UnixStream,
-    give_up: F,
-}
-
-impl<F: Fn() -> bool> Write for UnlessStalled<'_, F> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        loop {
-            match self.to.write(bytes) {
-                Err(error) if error.kind() == ErrorKind::WouldBlock && !(self.give_up)() => {}
-                result => return result,
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+/// macOS shutdown(2) with SHUT_RDWR fails with ENOTCONN and shuts nothing when
+/// the peer has already shut one half.
+fn shut_both_halves(stream: &UnixStream) {
+    for half in [Shutdown::Write, Shutdown::Read] {
+        let _ = stream.shutdown(half);
     }
 }

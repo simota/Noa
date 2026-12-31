@@ -1600,15 +1600,13 @@ mod tests {
     fn a_takeover_stops_the_former_owners_input_that_the_program_has_not_read() {
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
         const FORMER_INPUT: usize = 256 * 1024;
-        let start_reading =
-            std::env::temp_dir().join(format!("noa-takeover-{}", std::process::id()));
         let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
             command: Some(vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
-                "stty raw -echo; printf ready; while [ ! -e \"$0\" ]; do sleep 0.05; done; cat"
+                "trap start=1 USR1; stty raw -echo; printf ready; \
+                 until [ \"$start\" ]; do sleep 0.05; done; cat"
                     .to_string(),
-                start_reading.to_str().unwrap().to_string(),
             ]),
             ..noa_pty::PtyConfig::default()
         })
@@ -1624,6 +1622,10 @@ mod tests {
             read
         };
         read_until(b"ready");
+        let start_reading = || {
+            let program = libc::pid_t::try_from(pty.child_pid().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::kill(program, libc::SIGUSR1) }, 0);
+        };
 
         let (input, input_rx) = crate::io_thread::input_channel_with_budget(pty.writer().budget());
         let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1690,9 +1692,9 @@ mod tests {
             QueueInputResult::Queued
         );
         raw.send_raw(b"owner").unwrap();
-        std::fs::write(&start_reading, "").unwrap();
+        assert!(pty.event_rx().is_empty(), "the program read too early");
+        start_reading();
         let read = read_until(b"localowner");
-        std::fs::remove_file(&start_reading).unwrap();
 
         let from_former = read.strip_suffix(b"localowner").unwrap();
         let kept = from_former.strip_suffix(b"\x1b[201~");

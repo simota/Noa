@@ -301,7 +301,7 @@ impl App {
         if self.still_under_review(review, tab) {
             accepted.push(tab);
             if matches!(review, Review::CloseWindow { .. }) {
-                self.close_tab(event_loop, tab);
+                self.close_tab(event_loop, tab, HostFocus::Follows);
                 closed = true;
             }
         }

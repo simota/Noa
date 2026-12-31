@@ -1033,6 +1033,7 @@ impl App {
                 title_zoom_mark: false,
                 title_wait_mark: false,
                 title_override: None,
+                mirror: None,
                 proxy_icon_cwd: None,
                 last_touchpad_stage: 0,
                 auto_approve_enabled,

@@ -190,7 +190,13 @@ impl App {
                         target,
                         direction,
                     } => {
-                        self.commit_pane_move(window, source, target, direction);
+                        self.commit_pane_move(
+                            window,
+                            source,
+                            target,
+                            direction,
+                            HostFocus::Follows,
+                        );
                     }
                     OverviewDrop::CrossTab {
                         source_window,
@@ -209,6 +215,7 @@ impl App {
                             source,
                             dest_window,
                             DestPlacement::Insert(target, direction),
+                            HostFocus::Follows,
                         );
                     }
                     OverviewDrop::Detach {

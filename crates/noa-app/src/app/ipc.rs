@@ -537,6 +537,7 @@ impl App {
                     Some(id) => Some(self.resolve_ipc_window_or_group(id)?),
                     None => None,
                 };
+                self.check_joins_a_local_window(target_window)?;
                 // `newTab`'s `windowId` targets the logical window group
                 // (spec: a tab is created *in* a window). Temporarily
                 // pointing `self.focused` at a tab of that group makes
@@ -1030,6 +1031,18 @@ impl App {
         Ok(float)
     }
 
+    fn check_joins_a_local_window(
+        &self,
+        window: Option<WindowId>,
+    ) -> Result<(), noa_ipc::IpcError> {
+        match window.and_then(|window_id| self.mirror_device(window_id)) {
+            Some(_) => Err(noa_ipc::IpcError::Unsupported(
+                "a tab in a window of another device",
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// A new tab with `spawn`'s overrides, in `window`'s group (the focused
     /// window's when `None`), like `noa.newTab`.
     fn ipc_spawn_tab(
@@ -1038,6 +1051,7 @@ impl App {
         window: Option<WindowId>,
         spawn: ScriptSpawn,
     ) -> Result<(WindowId, PaneId), noa_ipc::IpcError> {
+        self.check_joins_a_local_window(window)?;
         if let Some(window_id) = window
             && self.windows.contains_key(&window_id)
         {

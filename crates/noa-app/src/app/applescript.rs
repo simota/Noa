@@ -644,6 +644,11 @@ impl App {
             forget(self);
             return;
         }
+        if !new_group && self.mirror_device_of_group(WindowGroupId(group)).is_some() {
+            log::warn!("a script cannot open a tab in a window of another device");
+            forget(self);
+            return;
+        }
         let mut spawn = ScriptSpawn::from_config(&config);
         spawn.pane_id = Some(PaneId::new(pane_id));
         spawn.tab_id = Some(tab_id);

@@ -452,6 +452,20 @@ impl App {
         );
     }
 
+    pub(in crate::app) fn ask_to_take_over(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        holder: &crate::remote_attach::Holder,
+    ) {
+        self.open_confirm_dialog_armed(
+            window_id,
+            format!("Take this pane over from {holder}?"),
+            ConfirmAction::TakeOverRemote { window_id, pane_id },
+            Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
+        );
+    }
+
     /// Open the single app-wide confirmation dialog bound to `window_id`. Any
     /// existing dialog is replaced (the newest request wins).
     pub(in crate::app) fn open_confirm_dialog(
@@ -543,17 +557,10 @@ impl App {
         // one prompt from another, and falls back to the plain quit or
         // close prompt).
         if event.repeat
-            && self.confirm_dialog.as_ref().is_some_and(|session| {
-                matches!(
-                    session.action,
-                    ConfirmAction::ReviewWindows { .. }
-                        | ConfirmAction::ReviewTab { .. }
-                        | ConfirmAction::Quit
-                        | ConfirmAction::CloseWindow { .. }
-                        | ConfirmAction::CloseTab { .. }
-                        | ConfirmAction::ClosePane { .. }
-                )
-            })
+            && self
+                .confirm_dialog
+                .as_ref()
+                .is_some_and(|session| needs_a_new_key_press(&session.action))
         {
             return;
         }
@@ -617,6 +624,9 @@ impl App {
                 pane_id,
                 endpoint,
             } => self.confirm_detached_remote_retry(window_id, pane_id, endpoint),
+            ConfirmAction::TakeOverRemote { window_id, pane_id } => {
+                self.take_over_pane(window_id, pane_id)
+            }
             ConfirmAction::Paste {
                 window_id,
                 pane_id,
@@ -636,7 +646,9 @@ impl App {
             ConfirmAction::ClosePane { window_id, pane_id } => {
                 self.close_pane(event_loop, window_id, pane_id)
             }
-            ConfirmAction::CloseTab { window_id } => self.close_tab(event_loop, window_id),
+            ConfirmAction::CloseTab { window_id } => {
+                self.close_tab(event_loop, window_id, HostFocus::Follows)
+            }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
             ConfirmAction::ReviewWindows { review, tabs } => {
@@ -650,6 +662,19 @@ impl App {
             } => self.accept_reviewed_tab(event_loop, review, tab, rest, accepted),
         }
     }
+}
+
+fn needs_a_new_key_press(action: &ConfirmAction) -> bool {
+    matches!(
+        action,
+        ConfirmAction::ReviewWindows { .. }
+            | ConfirmAction::ReviewTab { .. }
+            | ConfirmAction::Quit
+            | ConfirmAction::CloseWindow { .. }
+            | ConfirmAction::CloseTab { .. }
+            | ConfirmAction::ClosePane { .. }
+            | ConfirmAction::TakeOverRemote { .. }
+    )
 }
 
 /// Whether the dialog offers "allow and remember": an OSC 5522 request that
@@ -704,6 +729,23 @@ fn confirm_dialog_armed(armed_at: Option<Instant>, now: Instant) -> bool {
 #[cfg(test)]
 mod confirm_tests {
     use super::*;
+
+    #[test]
+    fn a_held_key_never_answers_the_question_it_opened() {
+        let window_id = WindowId::from(1);
+        let pane_id = PaneId::new(1);
+        assert!(needs_a_new_key_press(&ConfirmAction::TakeOverRemote {
+            window_id,
+            pane_id,
+        }));
+        assert!(needs_a_new_key_press(&ConfirmAction::ClosePane {
+            window_id,
+            pane_id,
+        }));
+        assert!(!needs_a_new_key_press(&ConfirmAction::ClipboardWrite {
+            text: String::new(),
+        }));
+    }
 
     #[test]
     fn output_raised_dialog_ignores_confirm_keys_until_armed() {

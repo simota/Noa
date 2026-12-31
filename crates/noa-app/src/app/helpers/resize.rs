@@ -112,6 +112,14 @@ pub(crate) fn apply_pane_layout_live(
 /// reflow. A pane that closed mid-drag is simply absent from `surfaces` and
 /// skipped; a dropped `resize_tx` is ignored (no panic).
 pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId, GridSize)]) {
+    let targets: Vec<(PaneId, GridSize)> = targets
+        .iter()
+        .map(|(pane_id, grid_size)| {
+            let surface = state.surfaces.get_mut(pane_id);
+            let shown = surface.map_or(*grid_size, |surface| surface.grid_for(*grid_size));
+            (*pane_id, shown)
+        })
+        .collect();
     // Grid-first ordering (all `GridResize` actions before any `PtyResize`) is
     // built and invariant-tested by `pane_resize_batch_plan`.
     let plan = pane_resize_batch_plan(targets.iter().copied());
@@ -166,7 +174,9 @@ pub(crate) fn apply_pane_grid_resize(state: &mut WindowState, targets: &[(PaneId
                     let _ = local.resize_tx.send(grid_size);
                 }
                 SurfaceTransport::Remote(remote) => {
-                    if let Some(connection) = remote.connection.as_ref() {
+                    if remote.mirrored.is_none()
+                        && let Some(connection) = remote.connection.as_ref()
+                    {
                         let _ = connection.resize(grid_size);
                     }
                 }

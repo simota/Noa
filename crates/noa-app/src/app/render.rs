@@ -106,6 +106,10 @@ impl App {
             let Some(surface) = state.surfaces.get_mut(&pane_id) else {
                 continue;
             };
+            let dimming = surface.update_dimming();
+            if dimming.has_changed {
+                state.renderer.invalidate_pane(render_pane_id(pane_id));
+            }
             let mut term = surface.terminal.lock();
             // Read while the lock is held; the record-region validity check
             // below runs after it is released.
@@ -172,6 +176,7 @@ impl App {
                     }
                 }
             };
+            dimming.apply_to(&mut snapshot);
             snapshot.focused =
                 pane_owns_keyboard_focus(window_id, pane_id, self.os_focused, state.focused_pane);
             snapshot.cursor_blink_visible = self.cursor_blink_visible;
@@ -426,6 +431,9 @@ impl App {
                 // remote `tab_title` helper carries its own fallback, so the
                 // dynamic path stays out of it (pass `None`).
                 let shown = remote.shown_state();
+                if let Some(mirror) = &state.mirror {
+                    return Some(mirror.window_title(title_override, &shown));
+                }
                 let term = surface.terminal.lock();
                 let remote_title =
                     crate::remote_attach::tab_title(&remote.identity, shown, &term.title);
@@ -726,6 +734,10 @@ impl App {
                 );
                 continue;
             };
+            let dimming = surface.update_dimming();
+            if dimming.has_changed {
+                state.renderer.invalidate_pane(render_pane_id(pane_id));
+            }
             let mut term = surface.terminal.lock();
             // Read while the lock is held; the record-region validity check
             // below runs after it is released.
@@ -881,6 +893,7 @@ impl App {
             // An open search prompt also hollows the cursor: keystrokes go to
             // the prompt, not the shell, so the pane must not read as
             // type-able while the prompt has the keyboard.
+            dimming.apply_to(&mut snapshot);
             snapshot.focused =
                 pane_owns_keyboard_focus(window_id, pane_id, self.os_focused, state.focused_pane)
                     && snapshot.search_prompt.is_none();

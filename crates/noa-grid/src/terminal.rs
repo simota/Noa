@@ -146,6 +146,7 @@ pub struct Terminal {
     /// Unknown visibility counts as visible; see [`Terminal::set_visible`].
     visible: bool,
     pub size: GridSize,
+    keeps_view_on_resize: bool,
     /// Bytes the terminal must write back to the pty (query replies).
     pub pending_writes: Vec<u8>,
     /// Whether [`Self::take_pending_writes`] may return terminal-generated
@@ -295,6 +296,7 @@ impl Terminal {
             modify_other_keys_2: false,
             visible: true,
             size,
+            keeps_view_on_resize: false,
             pending_writes: Vec::new(),
             reply_writes_enabled: true,
             pending_clipboard_writes: Vec::new(),
@@ -952,14 +954,23 @@ impl Terminal {
         // screen never does (Ghostty v1.3.1): full-screen programs lay it out
         // themselves and repaint on SIGWINCH.
         let autowrap = self.modes.autowrap();
-        self.primary.resize(size.cols, size.rows, autowrap);
+        let resize = if self.keeps_view_on_resize {
+            Screen::resize_keeping_view
+        } else {
+            Screen::resize
+        };
+        resize(&mut self.primary, size.cols, size.rows, autowrap);
         if let Some(alt) = &mut self.alt {
-            alt.resize(size.cols, size.rows, false);
+            resize(alt, size.cols, size.rows, false);
         }
         self.size = size;
         if !columns_changed && self.active_next_row() < active_next_before {
             self.invalidate_grid_coordinate_space();
         }
+    }
+
+    pub fn set_keeps_view_on_resize(&mut self, keeps: bool) {
+        self.keeps_view_on_resize = keeps;
     }
 
     /// Enable or suppress terminal-generated report replies at the drain

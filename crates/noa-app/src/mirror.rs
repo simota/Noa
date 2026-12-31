@@ -842,7 +842,7 @@ impl Shown {
 }
 
 impl TabPanes {
-    fn locals(&self) -> Vec<PaneId> {
+    pub(crate) fn locals(&self) -> Vec<PaneId> {
         let mut locals: Vec<PaneId> = self.floats.iter().map(|float| float.pane).collect();
         let mut nodes = vec![&self.tree];
         while let Some(node) = nodes.pop() {

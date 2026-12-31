@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Sender, TrySendError};
+use noa_core::GridSize;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 
 use super::{
-    AttachFailure, AttachTransport, ConnectionFactory, ControlTransport,
+    AttachFailure, AttachTransport, ConnectionFactory, ControlTransport, MirroredPane, PanesHere,
     RemoteConnectionCredentials, RemoteEndpoint, RemoteToken, TransportFailure,
     is_another_instance,
 };
@@ -89,6 +90,8 @@ pub trait DeviceLink: Send + Sync + 'static {
     fn access_if_up(&self) -> Option<LinkAccess>;
 
     fn wake_on_change(&self, wake: LinkWake);
+
+    fn panes_here(&self) -> &PanesHere;
 }
 
 pub(crate) type DeviceLinks = HashMap<DeviceName, Arc<dyn DeviceLink>>;
@@ -143,6 +146,7 @@ impl From<RemoteConnectionCredentials> for RemoteTarget {
 pub(crate) struct ListedPane {
     pub(crate) target: RemoteTarget,
     pub(crate) server_instance: Option<String>,
+    pub(crate) mirrored: Option<(GridSize, Arc<MirroredPane>)>,
 }
 
 impl From<RemoteTarget> for ListedPane {
@@ -150,6 +154,7 @@ impl From<RemoteTarget> for ListedPane {
         Self {
             target,
             server_instance: None,
+            mirrored: None,
         }
     }
 }
@@ -171,6 +176,13 @@ pub(super) enum RemoteRoute {
 }
 
 impl RemoteRoute {
+    pub(super) fn link(&self) -> Option<Arc<dyn DeviceLink>> {
+        match self {
+            Self::Address(_) => None,
+            Self::Device { link, .. } => Some(Arc::clone(link)),
+        }
+    }
+
     pub(super) fn watch(&self) -> RouteWatch {
         match self {
             Self::Address(_) => RouteWatch::Fixed,

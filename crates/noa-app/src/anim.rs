@@ -34,7 +34,7 @@ pub fn linear_progress(elapsed: Duration, duration: Duration) -> f32 {
 /// One in-flight transition: a start instant plus a duration. Progress is
 /// sampled against a caller-supplied `now` so pure layout math stays
 /// clock-free and testable.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tween {
     start: Instant,
     duration: Duration,

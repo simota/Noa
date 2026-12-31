@@ -46,6 +46,7 @@ fn rekey_card_entry<V>(
 fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bool {
     match action {
         ConfirmAction::RetryDetachedRemote { pane_id: p, .. }
+        | ConfirmAction::TakeOverRemote { pane_id: p, .. }
         | ConfirmAction::Paste { pane_id: p, .. }
         | ConfirmAction::ClipboardRead { pane_id: p, .. }
         | ConfirmAction::KittyClipboardRead { pane_id: p, .. }
@@ -210,44 +211,51 @@ pub(super) fn retarget_surface_io(
     }
 }
 
+pub(super) fn can_split_pane(state: &WindowState, pane: PaneId, direction: Direction) -> bool {
+    state.surfaces.get(&pane).is_some_and(|surface| {
+        can_create_split_in_direction(state.pane_count(), surface.rect, direction)
+    }) && can_add_pane_in_direction(&state.split_tree, pane, direction)
+}
+
 impl App {
     pub(super) fn new_split(&mut self, window_id: WindowId, direction: Direction) {
-        let Some(gpu) = self.gpu.as_ref() else {
-            return;
-        };
+        if let Some(pane) = self.windows.get(&window_id).map(|state| state.focused_pane) {
+            self.split_pane(window_id, pane, direction, HostFocus::Follows);
+        }
+    }
+
+    pub(super) fn split_pane(
+        &mut self,
+        window_id: WindowId,
+        target: PaneId,
+        direction: Direction,
+        focus: HostFocus,
+    ) -> Option<PaneId> {
+        if self.refuse_in_mirror(window_id) {
+            return None;
+        }
+        let gpu = self.gpu.as_ref()?;
         let script_pane = self.script_spawn.as_ref().and_then(|spawn| spawn.pane_id);
-        let Some((focused_pane, new_pane, focused_rect, auto_approve_enabled, redraw_floor)) =
-            self.windows.get_mut(&window_id).and_then(|state| {
-                let focused_rect = state.focused_surface()?.rect;
-                if !can_create_split_in_direction(state.pane_count(), focused_rect, direction)
-                    || !can_add_pane_in_direction(&state.split_tree, state.focused_pane, direction)
-                {
-                    return None;
-                }
-                let new_pane = script_pane.unwrap_or_else(PaneId::alloc);
-                Some((
-                    state.focused_pane,
-                    new_pane,
-                    focused_rect,
-                    state.auto_approve_enabled.clone(),
-                    state.redraw_floor.clone(),
-                ))
-            })
-        else {
-            return;
-        };
+        let state = self.windows.get(&window_id)?;
+        let target_rect = state.surfaces.get(&target)?.rect;
+        if !can_split_pane(state, target, direction) {
+            return None;
+        }
+        let new_pane = script_pane.unwrap_or_else(PaneId::alloc);
+        let auto_approve_enabled = state.auto_approve_enabled.clone();
+        let redraw_floor = state.redraw_floor.clone();
 
         let grid_size = grid_size_for_pane_rect(
-            focused_rect,
+            target_rect,
             gpu.fonts.get(self.window_font_px(window_id)).metrics(),
             self.padding,
         );
-        let inherited_cwd = self.inheritable_pane_cwd(window_id, focused_pane);
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, target);
         let new_surface = match self.spawn_pane_surface(
             window_id,
             new_pane,
             grid_size,
-            focused_rect,
+            target_rect,
             inherited_cwd,
             auto_approve_enabled,
             redraw_floor,
@@ -255,7 +263,7 @@ impl App {
             Ok(surface) => surface,
             Err(err) => {
                 log::warn!("failed to spawn split pty: {err}");
-                return;
+                return None;
             }
         };
 
@@ -263,21 +271,15 @@ impl App {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 let mut surface = new_surface;
                 surface.shutdown();
-                return;
+                return None;
             };
-            if !split_pane_in_direction(&mut state.split_tree, focused_pane, new_pane, direction) {
+            if !split_pane_in_direction(&mut state.split_tree, target, new_pane, direction) {
                 let mut surface = new_surface;
                 surface.shutdown();
-                return;
+                return None;
             }
-            // The new pane takes the focus: end the old one's composition
-            // as a pane drag does, so its preedit isn't left drawn there.
-            let losing_preedit = state.end_pane_preedit(focused_pane);
             state.surfaces.insert(new_pane, new_surface);
-            state.focused_pane = new_pane;
-            reset_ime_for_focus_switch(&state.window, losing_preedit);
-            state.set_zoom_instant(None);
-            state.last_mouse_pane = Some(new_pane);
+            state.settle_focus(focus, new_pane);
             state.window.clone()
         };
 
@@ -287,6 +289,7 @@ impl App {
         self.mark_all_overview_tiles_dirty();
         self.request_overview_redraw();
         self.persist_session();
+        Some(new_pane)
     }
 
     pub(super) fn focus_split_direction(&mut self, window_id: WindowId, direction: Direction) {
@@ -329,8 +332,12 @@ impl App {
         pane: PaneId,
         dest_window: WindowId,
         placement: DestPlacement,
+        focus: HostFocus,
     ) -> bool {
-        if source_window == dest_window {
+        if source_window == dest_window
+            || self.refuse_in_mirror(source_window)
+            || self.refuse_in_mirror(dest_window)
+        {
             return false;
         }
         if !self
@@ -412,6 +419,279 @@ impl App {
             return false;
         };
 
+        let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
+        let an_overlay_composes = held
+            .as_ref()
+            .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
+
+        self.let_go_of_leaving_pane(source_window, pane);
+
+        // P2 (pane-dnd review round 12): the moved pane is leaving an
+        // OS-focused source window while still being that window's
+        // focus-reported pane, and it lands in a hidden destination tab.
+        // `report_focus_event` only fires on `WindowEvent::Focused(false)`,
+        // which never happens here — the source window keeps OS focus
+        // throughout the move — so a focus-reporting TUI in the moved pane
+        // would keep believing it's focused while invisible. Emit the FocusOut
+        // now, before the Surface detaches below, reusing the exact
+        // mode-gate + encoding the `Focused(false)` path uses
+        // (`pane_owns_keyboard_focus` + `focus_report_bytes`); a pane with
+        // focus reporting off gets nothing. The symmetric FocusIn for when the
+        // destination window later gains OS focus is delivered by that window's
+        // own `Focused(true)` handler (the moved pane is dest's focused pane by
+        // then), so nothing is sent to it here.
+        let os_focused = self.os_focused;
+        if let Some(source_state) = self.windows.get(&source_window)
+            && pane_owns_keyboard_focus(source_window, pane, os_focused, source_state.focused_pane)
+        {
+            let focus_reporting = source_state
+                .surfaces
+                .get(&pane)
+                .is_some_and(|surface| surface.terminal.lock().modes.focus_reporting());
+            if let Some(bytes) = focus_report_bytes(false, focus_reporting) {
+                self.write_pane_pty_bytes(source_window, pane, bytes);
+            }
+        }
+
+        // Commit: trees, zoom, Surface, focus, then the io-thread window-id
+        // cell and the session-store re-key (L2(e)/FR-12).
+        let Some(source_state) = self.windows.get_mut(&source_window) else {
+            return false;
+        };
+        // P1 (pane-dnd review round 7): if the moved pane held the source
+        // tab's focus with a live IME composition, end it here — *before*
+        // the Surface detaches below. Left alone, the moved Surface carries
+        // its stale `preedit` into `dest_window` (able to swallow its very
+        // next keystroke there, `keyboard_preedit_should_swallow_key`), and
+        // the source window's OS-level composition session survives the
+        // focus flip to a sibling pane a few lines down — so the next
+        // `Ime::Commit` the OS delivers to `source_window` would land on
+        // that sibling instead of the (correctly) discarded moved pane.
+        // Mirrors `focus_pane`'s identical local-clear + OS toggle, which
+        // exists for the same reason on an ordinary in-window focus switch.
+        if source_state.focused_pane == pane {
+            let losing_preedit = source_state.end_pane_preedit(pane);
+            if !an_overlay_composes {
+                reset_ime_for_focus_switch(&source_state.window, losing_preedit);
+            }
+        }
+        // Atomicity (mirrors `move_pane`'s own clone-then-commit contract,
+        // L2(e)): verify/remove the Surface *before* committing the
+        // transformed tree, so a (currently unreachable, since `pane`'s
+        // presence was already checked above) removal failure can never
+        // leave `source_state` half-committed.
+        let Some(mut surface) = source_state.surfaces.remove(&pane) else {
+            return false;
+        };
+        if source_state.mouse_capture_pane == Some(pane) {
+            source_state.mouse_capture_pane = None;
+        }
+        source_state.split_tree = transform.source_tree;
+        // A shrink of `pane` already in flight here (logical zoom `None`)
+        // is left alone: `live_split_zoom_anim` drops it now that the pane
+        // has left this tree.
+        if source_state.zoomed == Some(pane) {
+            source_state.set_zoom_instant(None);
+        }
+        if !transform.remove_outcome.tab_should_close {
+            // P1: only steal focus when the moved pane itself held it —
+            // otherwise the pane the user is actually looking at must keep
+            // it, untouched (see `source_focus_after_cross_tab_move`).
+            let resolved_focus = source_focus_after_cross_tab_move(
+                source_state.focused_pane,
+                pane,
+                transform.remove_outcome.next_focus,
+                |candidate| source_state.contains_pane(candidate),
+                source_state.surfaces.keys().copied().next(),
+            );
+            if resolved_focus != source_state.focused_pane {
+                source_state.focused_pane = resolved_focus;
+                source_state.last_mouse_pane = Some(source_state.focused_pane);
+            }
+        }
+        let source_window_handle = source_state.window.clone();
+
+        // L2(e): the destination window id lands in the shared cell before
+        // the Surface becomes visible under `dest`'s key, so no event from
+        // this pane's io thread racing the insert can still target the old
+        // window — `Ordering::Release` pairs with every send site's
+        // `Ordering::Acquire` load (`io_thread::spawn::current_card_target`).
+        //
+        // P1-2 (only `Local` has a cell to store into): a `Remote` pane's
+        // `WinitConnectionNotifier` (`remote_attach.rs`) bakes its `window_id`
+        // in once at attach time and is never re-pointed here — converting it
+        // to a shared cell too would need a second seam (the notifier is
+        // cloned into a background connection-manager thread, not owned by
+        // this `Surface`). That gap is deliberately left unclosed at the
+        // source: `App::resolve_pane_window` (`event_loop.rs`) re-resolves
+        // every pane-scoped `UserEvent` — including a `Remote` pane's
+        // `Redraw`/`Bell`, the only two kinds `WinitConnectionNotifier` ever
+        // sends — to whichever window currently holds the pane at *receive*
+        // time, so a stale baked-in id here never produces a stale-routed
+        // event; it's a no-op for `Remote`, not a rejected move.
+        retarget_surface_io(
+            &surface,
+            dest_window,
+            &dest_auto_approve_enabled,
+            &dest_redraw_floor,
+        );
+
+        let Some(dest_state) = self.windows.get_mut(&dest_window) else {
+            // Unreachable: nothing between the checks above and here can
+            // remove `dest_window` — this whole method runs synchronously on
+            // the main thread. Still don't strand a live Pty on the floor.
+            surface.shutdown();
+            return false;
+        };
+        dest_state.split_tree = transform.dest_tree;
+        if let DestPlacement::Replace(placeholder) = placement
+            && let Some(mut placeholder) = dest_state.surfaces.remove(&placeholder)
+        {
+            placeholder.shutdown();
+        }
+        // FR-6: force-unzoom whenever the destination *tab* has any pane
+        // zoomed, not only when it's exactly `dest_focused` — a zoomed pane
+        // fills the whole tab regardless of which pane is zoomed, so any
+        // zoom state there must be cleared before the insert becomes visible.
+        // `settle_focus` below clears it, unless the host's focus stays.
+        // P2-2 (review round 9): the moved Surface still carries the
+        // `last_mouse_cell` it captured at the *source* window's drag-start
+        // pointer position. The drop gesture that triggered this move happens
+        // over the source window's sidebar, so the pointer is not over
+        // `dest_window` at all — clear the stale cell and leave dest's
+        // `last_mouse_pane` unset rather than pinning it to the moved pane.
+        // Without this, a click or wheel in `dest_window` before any
+        // `CursorMoved` there (which is what repopulates both) would route
+        // through the moved pane and report against a cell resolved from a
+        // different window's geometry. The mouse-input fallback already
+        // resolves `last_mouse_pane.or(focused_pane)`, so `None` here simply
+        // defers to the (correctly) focused moved pane with no stale cell.
+        surface.last_mouse_cell = None;
+        surface.last_mouse_pixel = None;
+        surface.reported_cell = None;
+        surface.reported_pixel = None;
+        dest_state.surfaces.insert(pane, surface);
+        // P1 (review round 13): force `dest`'s renderer to fully rebuild this
+        // pane's rows on its next frame. `PaneId` is process-global and never
+        // reused ([`PaneId::alloc`]), so `dest`'s per-window `pane_render_cache`
+        // can only hold an entry for this exact id if this same pane lived here
+        // before and was moved away (a return trip) — that entry is never
+        // evicted when a pane leaves a window. While the pane was in the other
+        // tab, output drawn there read (and cleared) the terminal's row damage,
+        // so with unchanged grid size/theme the next `rebuild_panes` here would
+        // trust its stale `row_dirty` bits, reuse the stale cached rows, and
+        // never show the output produced while away. `invalidate_pane` bypasses
+        // `row_dirty` entirely for one rebuild, reading every row straight from
+        // the fresh snapshot. The renderer is a plain (non-`Option`) field on
+        // `WindowState`, so no None guard is needed. Only the INSERT side needs
+        // this: the source renderer's now-orphaned entry for `pane` is never
+        // rebuilt (the pane is gone from its `surfaces`), and the only path that
+        // can resurface that id is this same pane arriving somewhere — which is
+        // exactly this insert-side invalidation (a return to `source` inserts
+        // here with `source` as `dest`). No other path can put a pre-existing
+        // cache id back into a window: split creates fresh (never-cached) ids.
+        dest_state.renderer.invalidate_pane(render_pane_id(pane));
+        let dest_previous_focus = dest_state.focused_pane;
+        dest_state.settle_focus(focus, pane);
+        let dest_focus_moved = dest_state.focused_pane != dest_previous_focus;
+        if dest_focus_moved {
+            dest_state.last_mouse_pane = None;
+        }
+        let dest_window_handle = dest_state.window.clone();
+
+        self.rekey_moved_pane(source_window, pane, dest_window, &dest_auto_approve_enabled);
+        // floating-panes L2.3: the pane's floats move with it.
+        self.move_pane_floats(
+            source_window,
+            pane,
+            dest_window,
+            transform.remove_outcome.tab_should_close,
+        );
+        if let Some(held) = held {
+            if transform.remove_outcome.tab_should_close {
+                self.rehome_window_floats_before_close(source_window);
+            }
+            self.relayout_and_resize_window(dest_window);
+            self.keep_held_focus(held);
+        }
+
+        if transform.remove_outcome.tab_should_close {
+            // The destination tab exists whenever this move was valid, so
+            // `source_window` is never the last window here — the
+            // `TabCloseOutcome::Quit` app-exit cascade is unreachable
+            // (L2(e)). It may be the last tab of its own window group (a
+            // move to another group), which `close_tab` closes like any
+            // emptied window. The Overview lives in its host window: when the
+            // host is the tab closing, it re-opens on the window that takes
+            // focus, so a drag from the host's last pane doesn't end it.
+            // The query and pointer carry over, so the re-opened Overview
+            // shows the same tiles and takes a click without a move first.
+            let overview_was_hosted_here = self
+                .overview_window
+                .as_ref()
+                .filter(|overview| {
+                    focus == HostFocus::Follows
+                        && self.overview_visible
+                        && overview.host == source_window
+                })
+                .map(|overview| (overview.search_query.clone(), overview.last_cursor_point));
+            // Release the source window before the close so its native
+            // teardown happens there, not after the Overview moved hosts.
+            drop(source_window_handle);
+            self.close_tab(event_loop, source_window, focus);
+            if let Some((search_query, last_cursor_point)) = overview_was_hosted_here {
+                self.show_tab_overview();
+                if let Some(overview) = self.overview_window.as_mut() {
+                    overview.search_query = search_query;
+                    overview.last_cursor_point = last_cursor_point;
+                }
+            }
+        } else {
+            self.relayout_and_resize_window(source_window);
+            // P2-2: the source tab's focus moved to `next_focus`/a fallback
+            // pane above — its IME candidate window must follow, exactly
+            // like an in-tab reposition. Skipped when the tab closed: there
+            // is no `WindowState` left for it to anchor to.
+            self.update_focused_ime_cursor_area(source_window);
+            source_window_handle.request_redraw();
+        }
+        self.relayout_and_resize_window(dest_window);
+        self.sync_pane_visibility(dest_window);
+        // P2-2: the moved pane now lives (and is focused) in `dest_window` —
+        // its IME candidate window must anchor there, not linger at the
+        // source tab's pre-move position.
+        self.update_focused_ime_cursor_area(dest_window);
+        // The moved pane now holds `dest_window`'s keyboard focus. If that
+        // window has OS focus, report it: the pane got FocusOut when it left
+        // the source above, and no `Focused(true)` will follow for a window
+        // that already has it. The pane it displaced loses that focus.
+        if dest_focus_moved && self.os_focused == Some(dest_window) {
+            if let Some(previous) = self
+                .windows
+                .get(&dest_window)
+                .and_then(|state| state.surfaces.get(&dest_previous_focus))
+            {
+                let reporting = previous.terminal.lock().modes.focus_reporting();
+                if let Some(bytes) = focus_report_bytes(false, reporting) {
+                    self.write_pane_pty_bytes(dest_window, dest_previous_focus, bytes);
+                }
+            }
+            if let Some(bytes) = focus_report_bytes(true, self.focus_reporting(dest_window)) {
+                self.write_pane_pty_bytes(dest_window, pane, bytes);
+            }
+        }
+        dest_window_handle.request_redraw();
+        // A move between window groups takes the card from one group's
+        // sidebar to another's.
+        self.request_sidebar_redraw();
+        self.mark_all_overview_tiles_dirty();
+        self.request_overview_redraw();
+        self.reconcile_session_store();
+        self.persist_session();
+        true
+    }
+
+    pub(super) fn let_go_of_leaving_pane(&mut self, source_window: WindowId, pane: PaneId) {
         // P2-2 (pane-dnd review round 4): the move is now guaranteed to
         // commit, so tear down the moved pane's own per-pane transient state
         // before its `Surface` detaches — mirrors `close_pane`'s identical
@@ -427,10 +707,6 @@ impl App {
         // the same shape: `tab_title_prompt` and `modal_preedit` key only on
         // `window_id` (no `pane_id` at all), so a same-window pane move can
         // never strand them — no action needed.
-        // #TODO(agent): `close_pane` still doesn't tear down `sidebar_rename`/
-        // `confirm_dialog` at single-pane granularity — that gap predates
-        // this move code and isn't introduced by it, and is a separate task.
-        // The move side (below) is now handled.
         self.end_copy_mode_for_pane(source_window, pane);
         if self
             .search_prompt
@@ -522,259 +798,6 @@ impl App {
             surface.hover_link = None;
         }
         self.update_cursor_icon(source_window);
-
-        // P2 (pane-dnd review round 12): the moved pane is leaving an
-        // OS-focused source window while still being that window's
-        // focus-reported pane, and it lands in a hidden destination tab.
-        // `report_focus_event` only fires on `WindowEvent::Focused(false)`,
-        // which never happens here — the source window keeps OS focus
-        // throughout the move — so a focus-reporting TUI in the moved pane
-        // would keep believing it's focused while invisible. Emit the FocusOut
-        // now, before the Surface detaches below, reusing the exact
-        // mode-gate + encoding the `Focused(false)` path uses
-        // (`pane_owns_keyboard_focus` + `focus_report_bytes`); a pane with
-        // focus reporting off gets nothing. The symmetric FocusIn for when the
-        // destination window later gains OS focus is delivered by that window's
-        // own `Focused(true)` handler (the moved pane is dest's focused pane by
-        // then), so nothing is sent to it here.
-        let os_focused = self.os_focused;
-        if let Some(source_state) = self.windows.get(&source_window)
-            && pane_owns_keyboard_focus(source_window, pane, os_focused, source_state.focused_pane)
-        {
-            let focus_reporting = source_state
-                .surfaces
-                .get(&pane)
-                .is_some_and(|surface| surface.terminal.lock().modes.focus_reporting());
-            if let Some(bytes) = focus_report_bytes(false, focus_reporting) {
-                self.write_pane_pty_bytes(source_window, pane, bytes);
-            }
-        }
-
-        // Commit: trees, zoom, Surface, focus, then the io-thread window-id
-        // cell and the session-store re-key (L2(e)/FR-12).
-        let Some(source_state) = self.windows.get_mut(&source_window) else {
-            return false;
-        };
-        // P1 (pane-dnd review round 7): if the moved pane held the source
-        // tab's focus with a live IME composition, end it here — *before*
-        // the Surface detaches below. Left alone, the moved Surface carries
-        // its stale `preedit` into `dest_window` (able to swallow its very
-        // next keystroke there, `keyboard_preedit_should_swallow_key`), and
-        // the source window's OS-level composition session survives the
-        // focus flip to a sibling pane a few lines down — so the next
-        // `Ime::Commit` the OS delivers to `source_window` would land on
-        // that sibling instead of the (correctly) discarded moved pane.
-        // Mirrors `focus_pane`'s identical local-clear + OS toggle, which
-        // exists for the same reason on an ordinary in-window focus switch.
-        if source_state.focused_pane == pane {
-            let losing_preedit = source_state.end_pane_preedit(pane);
-            reset_ime_for_focus_switch(&source_state.window, losing_preedit);
-        }
-        // Atomicity (mirrors `move_pane`'s own clone-then-commit contract,
-        // L2(e)): verify/remove the Surface *before* committing the
-        // transformed tree, so a (currently unreachable, since `pane`'s
-        // presence was already checked above) removal failure can never
-        // leave `source_state` half-committed.
-        let Some(mut surface) = source_state.surfaces.remove(&pane) else {
-            return false;
-        };
-        if source_state.mouse_capture_pane == Some(pane) {
-            source_state.mouse_capture_pane = None;
-        }
-        source_state.split_tree = transform.source_tree;
-        // A shrink of `pane` already in flight here (logical zoom `None`)
-        // is left alone: `live_split_zoom_anim` drops it now that the pane
-        // has left this tree.
-        if source_state.zoomed == Some(pane) {
-            source_state.set_zoom_instant(None);
-        }
-        if !transform.remove_outcome.tab_should_close {
-            // P1: only steal focus when the moved pane itself held it —
-            // otherwise the pane the user is actually looking at must keep
-            // it, untouched (see `source_focus_after_cross_tab_move`).
-            let resolved_focus = source_focus_after_cross_tab_move(
-                source_state.focused_pane,
-                pane,
-                transform.remove_outcome.next_focus,
-                |candidate| source_state.contains_pane(candidate),
-                source_state.surfaces.keys().copied().next(),
-            );
-            if resolved_focus != source_state.focused_pane {
-                source_state.focused_pane = resolved_focus;
-                source_state.last_mouse_pane = Some(source_state.focused_pane);
-            }
-        }
-        let source_window_handle = source_state.window.clone();
-
-        // L2(e): the destination window id lands in the shared cell before
-        // the Surface becomes visible under `dest`'s key, so no event from
-        // this pane's io thread racing the insert can still target the old
-        // window — `Ordering::Release` pairs with every send site's
-        // `Ordering::Acquire` load (`io_thread::spawn::current_card_target`).
-        //
-        // P1-2 (only `Local` has a cell to store into): a `Remote` pane's
-        // `WinitConnectionNotifier` (`remote_attach.rs`) bakes its `window_id`
-        // in once at attach time and is never re-pointed here — converting it
-        // to a shared cell too would need a second seam (the notifier is
-        // cloned into a background connection-manager thread, not owned by
-        // this `Surface`). That gap is deliberately left unclosed at the
-        // source: `App::resolve_pane_window` (`event_loop.rs`) re-resolves
-        // every pane-scoped `UserEvent` — including a `Remote` pane's
-        // `Redraw`/`Bell`, the only two kinds `WinitConnectionNotifier` ever
-        // sends — to whichever window currently holds the pane at *receive*
-        // time, so a stale baked-in id here never produces a stale-routed
-        // event; it's a no-op for `Remote`, not a rejected move.
-        retarget_surface_io(
-            &surface,
-            dest_window,
-            &dest_auto_approve_enabled,
-            &dest_redraw_floor,
-        );
-
-        let Some(dest_state) = self.windows.get_mut(&dest_window) else {
-            // Unreachable: nothing between the checks above and here can
-            // remove `dest_window` — this whole method runs synchronously on
-            // the main thread. Still don't strand a live Pty on the floor.
-            surface.shutdown();
-            return false;
-        };
-        dest_state.split_tree = transform.dest_tree;
-        if let DestPlacement::Replace(placeholder) = placement
-            && let Some(mut placeholder) = dest_state.surfaces.remove(&placeholder)
-        {
-            placeholder.shutdown();
-        }
-        // FR-6: force-unzoom whenever the destination *tab* has any pane
-        // zoomed, not only when it's exactly `dest_focused` — a zoomed pane
-        // fills the whole tab regardless of which pane is zoomed, so any
-        // zoom state there must be cleared before the insert becomes visible.
-        dest_state.set_zoom_instant(None);
-        // P2-2 (review round 9): the moved Surface still carries the
-        // `last_mouse_cell` it captured at the *source* window's drag-start
-        // pointer position. The drop gesture that triggered this move happens
-        // over the source window's sidebar, so the pointer is not over
-        // `dest_window` at all — clear the stale cell and leave dest's
-        // `last_mouse_pane` unset rather than pinning it to the moved pane.
-        // Without this, a click or wheel in `dest_window` before any
-        // `CursorMoved` there (which is what repopulates both) would route
-        // through the moved pane and report against a cell resolved from a
-        // different window's geometry. The mouse-input fallback already
-        // resolves `last_mouse_pane.or(focused_pane)`, so `None` here simply
-        // defers to the (correctly) focused moved pane with no stale cell.
-        surface.last_mouse_cell = None;
-        surface.last_mouse_pixel = None;
-        surface.reported_cell = None;
-        surface.reported_pixel = None;
-        dest_state.surfaces.insert(pane, surface);
-        // P1 (review round 13): force `dest`'s renderer to fully rebuild this
-        // pane's rows on its next frame. `PaneId` is process-global and never
-        // reused ([`PaneId::alloc`]), so `dest`'s per-window `pane_render_cache`
-        // can only hold an entry for this exact id if this same pane lived here
-        // before and was moved away (a return trip) — that entry is never
-        // evicted when a pane leaves a window. While the pane was in the other
-        // tab, output drawn there read (and cleared) the terminal's row damage,
-        // so with unchanged grid size/theme the next `rebuild_panes` here would
-        // trust its stale `row_dirty` bits, reuse the stale cached rows, and
-        // never show the output produced while away. `invalidate_pane` bypasses
-        // `row_dirty` entirely for one rebuild, reading every row straight from
-        // the fresh snapshot. The renderer is a plain (non-`Option`) field on
-        // `WindowState`, so no None guard is needed. Only the INSERT side needs
-        // this: the source renderer's now-orphaned entry for `pane` is never
-        // rebuilt (the pane is gone from its `surfaces`), and the only path that
-        // can resurface that id is this same pane arriving somewhere — which is
-        // exactly this insert-side invalidation (a return to `source` inserts
-        // here with `source` as `dest`). No other path can put a pre-existing
-        // cache id back into a window: split creates fresh (never-cached) ids.
-        dest_state.renderer.invalidate_pane(render_pane_id(pane));
-        let dest_previous_focus = std::mem::replace(&mut dest_state.focused_pane, pane);
-        dest_state.last_mouse_pane = None;
-        // `dest`'s focus moves to the arriving pane as well.
-        if dest_previous_focus != pane {
-            let losing_preedit = dest_state.end_pane_preedit(dest_previous_focus);
-            reset_ime_for_focus_switch(&dest_state.window, losing_preedit);
-        }
-        let dest_window_handle = dest_state.window.clone();
-
-        self.rekey_moved_pane(source_window, pane, dest_window, &dest_auto_approve_enabled);
-        // floating-panes L2.3: the pane's floats move with it.
-        self.move_pane_floats(
-            source_window,
-            pane,
-            dest_window,
-            transform.remove_outcome.tab_should_close,
-        );
-
-        if transform.remove_outcome.tab_should_close {
-            // The destination tab exists whenever this move was valid, so
-            // `source_window` is never the last window here — the
-            // `TabCloseOutcome::Quit` app-exit cascade is unreachable
-            // (L2(e)). It may be the last tab of its own window group (a
-            // move to another group), which `close_tab` closes like any
-            // emptied window. The Overview lives in its host window: when the
-            // host is the tab closing, it re-opens on the window that takes
-            // focus, so a drag from the host's last pane doesn't end it.
-            // The query and pointer carry over, so the re-opened Overview
-            // shows the same tiles and takes a click without a move first.
-            let overview_was_hosted_here = self
-                .overview_window
-                .as_ref()
-                .filter(|overview| self.overview_visible && overview.host == source_window)
-                .map(|overview| (overview.search_query.clone(), overview.last_cursor_point));
-            // Release the source window before the close so its native
-            // teardown happens there, not after the Overview moved hosts.
-            drop(source_window_handle);
-            self.close_tab(event_loop, source_window);
-            if let Some((search_query, last_cursor_point)) = overview_was_hosted_here {
-                self.show_tab_overview();
-                if let Some(overview) = self.overview_window.as_mut() {
-                    overview.search_query = search_query;
-                    overview.last_cursor_point = last_cursor_point;
-                }
-            }
-        } else {
-            self.relayout_and_resize_window(source_window);
-            // P2-2: the source tab's focus moved to `next_focus`/a fallback
-            // pane above — its IME candidate window must follow, exactly
-            // like an in-tab reposition. Skipped when the tab closed: there
-            // is no `WindowState` left for it to anchor to.
-            self.update_focused_ime_cursor_area(source_window);
-            source_window_handle.request_redraw();
-        }
-        self.relayout_and_resize_window(dest_window);
-        self.sync_pane_visibility(dest_window);
-        // P2-2: the moved pane now lives (and is focused) in `dest_window` —
-        // its IME candidate window must anchor there, not linger at the
-        // source tab's pre-move position.
-        self.update_focused_ime_cursor_area(dest_window);
-        // The moved pane now holds `dest_window`'s keyboard focus. If that
-        // window has OS focus, report it: the pane got FocusOut when it left
-        // the source above, and no `Focused(true)` will follow for a window
-        // that already has it. The pane it displaced loses that focus.
-        if self.os_focused == Some(dest_window) {
-            if dest_previous_focus != pane
-                && let Some(previous) = self
-                    .windows
-                    .get(&dest_window)
-                    .and_then(|state| state.surfaces.get(&dest_previous_focus))
-            {
-                let reporting = previous.terminal.lock().modes.focus_reporting();
-                if let Some(bytes) = focus_report_bytes(false, reporting) {
-                    self.write_pane_pty_bytes(dest_window, dest_previous_focus, bytes);
-                }
-            }
-            if let Some(bytes) = focus_report_bytes(true, self.focus_reporting(dest_window)) {
-                self.write_pane_pty_bytes(dest_window, pane, bytes);
-            }
-        }
-        dest_window_handle.request_redraw();
-        // A move between window groups takes the card from one group's
-        // sidebar to another's.
-        self.request_sidebar_redraw();
-        self.mark_all_overview_tiles_dirty();
-        self.request_overview_redraw();
-        self.reconcile_session_store();
-        self.persist_session();
-        true
     }
 
     /// Re-key everything outside `WindowState` that names a pane by its
@@ -1371,6 +1394,7 @@ mod tests {
                 attempts_past_largest: Arc::default(),
                 connection: None,
                 card_seq: 1,
+                mirrored: None,
             }),
             grid_size,
             rect,

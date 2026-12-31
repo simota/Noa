@@ -497,6 +497,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
             UserEvent::RemoteViewer(event) => self.on_remote_viewer_event(event),
+            UserEvent::MirrorHeard => self.on_mirror_heard(event_loop),
             UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
@@ -1422,6 +1423,15 @@ impl App {
                     self.modifiers,
                     copy_mode_directional_passthrough,
                 ) {
+                    return;
+                }
+                if pressed
+                    && !closes_held_pane_exempt(&event.logical_key, self.modifiers)
+                    && let Some((pane_id, holder)) = self.held_focused_pane(window_id)
+                {
+                    if !event.repeat {
+                        self.ask_to_take_over(window_id, pane_id, &holder);
+                    }
                     return;
                 }
                 let (
@@ -2549,6 +2559,17 @@ impl App {
             if let Some(window) = self.windows.get(&window_id).map(|s| s.window.clone()) {
                 window.set_ime_allowed(false);
                 window.set_ime_allowed(true);
+            }
+            return;
+        }
+
+        if ime_event_types_text(&event)
+            && let Some((pane_id, holder)) = self.held_focused_pane(window_id)
+        {
+            self.ask_to_take_over(window_id, pane_id, &holder);
+            if let Some(state) = self.windows.get_mut(&window_id) {
+                state.end_pane_preedit(pane_id);
+                split_ops::reset_ime_for_focus_switch(&state.window, true);
             }
             return;
         }

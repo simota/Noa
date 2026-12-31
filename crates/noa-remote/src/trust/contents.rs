@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use serde::de::Error;
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +26,7 @@ pub(super) struct Contents {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RequestLine {
+pub(super) struct RequestLine {
     generation: u64,
     request: PendingEntry,
 }
@@ -56,11 +58,16 @@ impl Contents {
         Ok(contents)
     }
 
-    pub(super) fn replay(&mut self, lines: &[u8]) -> Result<(), serde_json::Error> {
-        for line in whole_lines(lines).split_inclusive(|byte| *byte == b'\n') {
-            let line: RequestLine = serde_json::from_slice(line)?;
-            if line.generation == self.generation {
-                self.record(line.request);
+    pub(super) fn replay(&mut self, lines: Vec<RequestLine>) -> Result<(), serde_json::Error> {
+        for line in lines {
+            match line.generation.cmp(&self.generation) {
+                Ordering::Less => {}
+                Ordering::Equal => {
+                    self.record(line.request);
+                }
+                Ordering::Greater => {
+                    return Err(Error::custom("a request is newer than trust.json"));
+                }
             }
         }
         Ok(())
@@ -172,9 +179,26 @@ impl Contents {
     }
 }
 
-pub(super) fn whole_lines(bytes: &[u8]) -> &[u8] {
-    let end = bytes.iter().rposition(|byte| *byte == b'\n');
-    &bytes[..end.map_or(0, |at| at + 1)]
+impl RequestLine {
+    pub(super) fn parse_all(bytes: &[u8]) -> Result<Vec<Self>, serde_json::Error> {
+        let lines = without_torn_line(bytes)
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(serde_json::from_slice)
+            .collect::<Result<Vec<Self>, _>>()?;
+        if !lines.is_sorted_by_key(|line| line.generation) {
+            return Err(Error::custom("a request is older than the one before it"));
+        }
+        Ok(lines)
+    }
+}
+
+pub(super) fn without_torn_line(bytes: &[u8]) -> &[u8] {
+    let newline = bytes.iter().rposition(|byte| *byte == b'\n');
+    let last_line = newline.map_or(0, |at| at + 1);
+    match serde_json::from_slice::<RequestLine>(&bytes[last_line..]) {
+        Err(error) if error.is_eof() => &bytes[..last_line],
+        _ => bytes,
+    }
 }
 
 fn push_pending(pending: &mut Vec<PendingEntry>, entry: PendingEntry) {

@@ -521,6 +521,114 @@ fn damaged_appended_requests_grant_nothing_and_are_not_overwritten() {
     assert_eq!(fs::read(directory.requests()).unwrap(), b"{}\n");
 }
 
+fn change_the_key_of_office_until_one_is_appended(directory: &Directory) -> [usize; 2] {
+    let store = directory.store();
+    let first = store.request(Role::Viewer, &name("office"), &key(1));
+    assert_eq!(first.unwrap(), Access::Pending);
+    approve(&store, Role::Viewer, "known", 0);
+    let started = Instant::now();
+    let mut newest = 1;
+    while !directory.requests().exists() {
+        assert!(started.elapsed() < DEADLINE);
+        newest += 1;
+        let access = store.request(Role::Viewer, &name("office"), &key(newest));
+        assert_eq!(access.unwrap(), Access::Pending);
+    }
+    [newest - 1, newest]
+}
+
+fn with_generation(line: &str, change: impl Fn(u64) -> u64) -> String {
+    let (generation, rest) = line
+        .strip_prefix("{\"generation\":")
+        .and_then(|line| line.split_once(','))
+        .unwrap();
+    let generation = change(generation.parse().unwrap());
+    format!("{{\"generation\":{generation},{rest}")
+}
+
+#[test]
+fn appended_requests_no_crash_can_leave_are_damage_and_keep_the_replaced_key_out() {
+    type Damage = fn(&str) -> String;
+    let damages: [(&str, Damage); 4] = [
+        ("newline overwritten", |line| line.replace('\n', "!")),
+        ("text after the request", |line| line.replace('\n', "!\n")),
+        ("generation ahead of the file", |line| {
+            with_generation(line, |generation| generation + 1)
+        }),
+        ("generation going back", |line| {
+            line.to_owned() + &with_generation(line, |generation| generation - 1)
+        }),
+    ];
+    for (damage, apply) in damages {
+        let directory = Directory::new();
+        let [replaced, _] = change_the_key_of_office_until_one_is_appended(&directory);
+        let file = fs::read(directory.file()).unwrap();
+        let requests = apply(&fs::read_to_string(directory.requests()).unwrap());
+        fs::write(directory.requests(), &requests).unwrap();
+
+        let (store, office) = (directory.store(), name("office"));
+        for result in [
+            store
+                .request(Role::Viewer, &name("known"), &key(0))
+                .map(drop),
+            store
+                .request(Role::Viewer, &name("new"), &key(700))
+                .map(drop),
+            store.approve(Role::Viewer, &office, &key(replaced).fingerprint()),
+            store.revoke(Role::Viewer, &name("known")),
+            store.dismiss(Role::Viewer, &office),
+            store.list().map(drop),
+        ] {
+            assert!(
+                matches!(&result, Err(TrustError::Damaged { path, .. }) if *path == directory.requests()),
+                "{damage}: {result:?}"
+            );
+        }
+        assert_eq!(fs::read(directory.file()).unwrap(), file, "{damage}");
+        assert_eq!(
+            fs::read_to_string(directory.requests()).unwrap(),
+            requests,
+            "{damage}"
+        );
+    }
+}
+
+#[test]
+fn an_appended_request_that_lost_only_its_newline_still_counts() {
+    let directory = Directory::new();
+    let [replaced, newest] = change_the_key_of_office_until_one_is_appended(&directory);
+    let line = fs::read_to_string(directory.requests()).unwrap();
+    fs::write(directory.requests(), line.trim_end()).unwrap();
+
+    let (store, office) = (directory.store(), name("office"));
+    assert!(matches!(
+        store.approve(Role::Viewer, &office, &key(replaced).fingerprint()),
+        Err(TrustError::OtherFingerprint { .. })
+    ));
+    let access = store.request(Role::Viewer, &name("next"), &key(700));
+    assert_eq!(access.unwrap(), Access::Pending);
+    let listing = directory.list();
+    assert_eq!(pending_names(&listing), ["office", "next"]);
+    assert_eq!(listing.pending[0].key, key(newest));
+}
+
+#[test]
+fn a_missing_file_is_an_empty_store_also_when_appended_requests_are_left() {
+    let directory = Directory::new();
+    let [_, newest] = change_the_key_of_office_until_one_is_appended(&directory);
+    fs::remove_file(directory.file()).unwrap();
+    let store = directory.store();
+    let listing = store.list().unwrap();
+    assert_eq!((listing.viewers, listing.pending), (vec![], vec![]));
+    assert!(matches!(
+        store.approve(Role::Viewer, &name("office"), &key(newest).fingerprint()),
+        Err(TrustError::NotPending { .. })
+    ));
+    let access = store.request(Role::Viewer, &name("new"), &key(700));
+    assert_eq!(access.unwrap(), Access::Pending);
+    assert_eq!(pending_names(&directory.list()), ["new"]);
+}
+
 #[test]
 fn revoke_and_dismiss_take_away_only_what_they_name() {
     let directory = Directory::new();

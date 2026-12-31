@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::device::{DeviceName, PublicKey};
-use contents::{Contents, Header, VERSION, whole_lines};
+use contents::{Contents, Header, RequestLine, VERSION, without_torn_line};
 pub use fingerprint::{Fingerprint, InvalidFingerprint};
 
 const REQUEST_REWRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -220,15 +220,18 @@ impl TrustStore {
 
     fn load(&self) -> Result<Contents, TrustError> {
         let requests_read_before_the_file_that_absorbs_them = read(&self.requests_since_file)?;
-        let mut contents = match read(&self.file)? {
-            Some(bytes) => self.parse(&bytes)?,
-            None => Contents::default(),
+        let contents = read(&self.file)?
+            .map(|bytes| self.parse(&bytes))
+            .transpose()?;
+        let requests = requests_read_before_the_file_that_absorbs_them.unwrap_or_default();
+        let requests =
+            RequestLine::parse_all(&requests).map_err(damaged(&self.requests_since_file))?;
+        let Some(mut contents) = contents else {
+            return Ok(Contents::default());
         };
-        if let Some(requests) = requests_read_before_the_file_that_absorbs_them {
-            contents
-                .replay(&requests)
-                .map_err(damaged(&self.requests_since_file))?;
-        }
+        contents
+            .replay(requests)
+            .map_err(damaged(&self.requests_since_file))?;
         Ok(contents)
     }
 
@@ -273,8 +276,12 @@ impl TrustStore {
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .doing("cannot open", path)?;
-        file.set_len(whole_lines(&written).len() as u64)
+        let kept = without_torn_line(&written);
+        file.set_len(kept.len() as u64)
             .doing("cannot write", path)?;
+        if !kept.is_empty() && !kept.ends_with(b"\n") {
+            file.write_all(b"\n").doing("cannot write", path)?;
+        }
         file.write_all(line).doing("cannot write", path)
     }
 

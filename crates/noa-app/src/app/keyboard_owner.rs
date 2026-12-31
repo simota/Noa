@@ -3,6 +3,7 @@ mod tests;
 
 use noa_ipc::IpcError;
 
+use super::applescript::swallow_held_pane_close_key;
 use super::*;
 use crate::ipc_bridge::IpcActionReply;
 
@@ -73,7 +74,7 @@ fn asks_about(action: &ConfirmAction, place: TabPlace) -> bool {
             }
         }
         ConfirmAction::Quit => true,
-        ConfirmAction::ClipboardWrite { .. } | ConfirmAction::CloseWithdrawn => false,
+        ConfirmAction::ClipboardWrite { .. } | ConfirmAction::CloseWithdrawn { .. } => false,
     }
 }
 
@@ -91,7 +92,11 @@ impl ConfirmAction {
     }
 
     pub(super) fn ignores_key_repeat(&self) -> bool {
-        self.asks_to_close() || matches!(self, Self::CloseWithdrawn)
+        self.asks_to_close() || matches!(self, Self::CloseWithdrawn { .. })
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        matches!(self, Self::CloseWithdrawn { is_over: true })
     }
 }
 
@@ -108,8 +113,44 @@ pub(super) fn withdraw_close_question(
         .filter(|session| is_carried_out && session.action.asks_to_close())?;
     question.message = "The windows changed. Close again if you still want to.".to_string();
     question.hint = "Press any key".to_string();
-    question.action = ConfirmAction::CloseWithdrawn;
+    question.action = ConfirmAction::CloseWithdrawn { is_over: false };
     Some(question.window_id)
+}
+
+pub(super) fn notice_in(
+    dialog: &mut Option<ConfirmDialogSession>,
+    window: Option<WindowId>,
+) -> Option<&mut ConfirmDialogSession> {
+    dialog.as_mut().filter(|session| {
+        matches!(session.action, ConfirmAction::CloseWithdrawn { .. })
+            && Some(session.window_id) == window
+    })
+}
+
+pub(super) fn notice_follows(
+    dialog: &mut Option<ConfirmDialogSession>,
+    keyboard_was_in: Option<WindowId>,
+    keyboard_is_in: Option<WindowId>,
+) -> Option<WindowId> {
+    notice_in(dialog, keyboard_was_in)?.window_id = keyboard_is_in?;
+    keyboard_is_in
+}
+
+pub(super) fn notice_takes_shortcut(
+    notice: Option<&mut ConfirmDialogSession>,
+    held_keys: &mut HashSet<PhysicalKey>,
+    key: PhysicalKey,
+    repeat: bool,
+) -> bool {
+    if swallow_held_pane_close_key(held_keys, key, true, repeat) {
+        return true;
+    }
+    let is_taken = notice.is_some();
+    if let Some(notice) = notice.filter(|_| !repeat) {
+        notice.action = ConfirmAction::CloseWithdrawn { is_over: true };
+        held_keys.insert(key);
+    }
+    is_taken
 }
 
 pub(super) trait KeyboardHost {

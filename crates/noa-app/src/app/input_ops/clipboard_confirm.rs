@@ -581,7 +581,7 @@ impl App {
         let Some(session) = self.confirm_dialog.take() else {
             return;
         };
-        if matches!(session.action, ConfirmAction::CloseWithdrawn) {
+        if matches!(session.action, ConfirmAction::CloseWithdrawn { .. }) {
             self.held_pane_close_keys.insert(event.physical_key);
         }
         if remember {
@@ -633,7 +633,7 @@ impl App {
             }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
-            ConfirmAction::CloseWithdrawn => {}
+            ConfirmAction::CloseWithdrawn { .. } => {}
             ConfirmAction::ReviewWindows { review, tabs } => {
                 self.start_review(event_loop, review, tabs)
             }
@@ -649,7 +649,7 @@ impl App {
 
 impl ConfirmAction {
     pub(in crate::app) fn answer_to(&self, key: &Key) -> Option<(bool, bool)> {
-        if matches!(self, Self::CloseWithdrawn) {
+        if matches!(self, Self::CloseWithdrawn { .. }) {
             let is_modifier = matches!(key, Key::Named(named) if is_modifier_key(*named));
             return (!is_modifier).then_some((false, false));
         }

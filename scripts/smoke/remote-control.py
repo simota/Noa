@@ -34,6 +34,7 @@ BACK_WITHIN = 5
 REVOKED_WITHIN = 2
 LINE_STOPS_FOR = 3
 TAKES_AT_MOST = 180
+LOOKS_EVERY = 0.2
 PART = 8
 SWAP_HIDDEN_FROM_OFFICE = "swap-hidden-from-office"
 OTHER_KEY = "the device has another key than the one that was approved"
@@ -46,6 +47,10 @@ class Process(NamedTuple):
 
 
 class Failed(Exception):
+    pass
+
+
+class OutOfTime(Exception):
     pass
 
 
@@ -284,16 +289,14 @@ class Device:
         self.world.put_the_recorder_before_noa_hub()
 
     def start(self, role, *arguments):
-        half = Half(
+        return Half(
             f"{self.home.name} ({role})",
             [self.world.half, role, self.hub, str(self.world.entrance), *arguments],
             self.environment,
         )
-        self.world.halves.append(half)
-        return half
 
     def start_host(self):
-        return self.start("host", self.name, self.world.noa)
+        return self.start("host", self.name, self.world.host_program)
 
     def start_viewer(self, host):
         return self.start("viewer", host.name)
@@ -301,7 +304,7 @@ class Device:
     def outer_ssh(self):
         mark = f"{self.home}/r/"
         found = [
-            pid for pid, process in processes().items()
+            pid for pid, process in self.world.running().items()
             if process.command.startswith(f"{SSH} ") and mark in process.command
             and "ControlMaster=yes" in process.command and process.command.endswith(f" -- {HUB}")
         ]
@@ -313,9 +316,17 @@ class World:
     def __init__(self, path, programs):
         self.path = path
         self.noa, self.noa_hub, self.half = (programs[name] for name in ("Noa", "noa-hub", "remote-control"))
-        self.halves = []
         self.line = None
         self.started = set()
+        self.looking = threading.Lock()
+        self.ended = threading.Event()
+        self.watch = threading.Thread(target=self.keep_looking, daemon=True)
+        self.session_homes = path / "session-homes"
+        self.host_program = path / "session-program"
+        self.write_program(
+            self.host_program,
+            f"printf '%s\\n' \"$HOME\" >> {self.session_homes}\nexec {shlex.quote(str(self.noa))} \"$@\"",
+        )
 
         self.hub = path / "hub"
         for directory in (self.hub, self.hub / ".ssh", self.hub / "record", path / "bin", path / "admin"):
@@ -344,6 +355,7 @@ class World:
         )
         self.write_program(path / "bin/ssh", f"exec {SSH} -F {admin_config} \"$@\"")
         self.line = LineToTheHub(self.entrance, config, self.hub / "sshd.log")
+        self.watch.start()
 
     def new_key(self, name):
         file = self.path / name
@@ -372,36 +384,41 @@ class World:
     def count(self, device, verb):
         return len(self.records(device, verb, "command"))
 
-    def is_named(self, command):
-        return str(self.path) in command
+    def running(self):
+        with self.looking:
+            found = processes()
+            ours = {pid for pid, process in found.items() if (pid, process.start) in self.started} | {os.getpid()}
+            while more := {pid for pid, process in found.items() if process.parent in ours} - ours:
+                ours |= more
+            ours = {
+                pid: found[pid] for pid in ours - {os.getpid()} if not found[pid].command.startswith("ps ")
+            }
+            self.started |= {(pid, process.start) for pid, process in ours.items()}
+            return ours
 
-    def remember_the_processes(self):
-        # OpenSSH setproctitle: after a login sshd's command no longer names its files.
-        found = processes()
-        ours = {pid for pid, process in found.items() if self.is_named(process.command)} | {os.getpid()}
-        while more := {pid for pid, process in found.items() if process.parent in ours} - ours:
-            ours |= more
-        self.started |= {
-            (pid, found[pid].start) for pid in ours - {os.getpid()} if not found[pid].command.startswith("ps ")
-        }
-
-    def left(self):
-        return {
-            pid: process.command for pid, process in processes().items()
-            if self.is_named(process.command) or (pid, process.start) in self.started
-        }
+    def keep_looking(self):
+        while not self.ended.wait(LOOKS_EVERY):
+            self.running()
 
     def sockets(self):
         return [str(file) for file in self.path.rglob("*") if stat.S_ISSOCK(file.lstat().st_mode)]
 
+    def send_to_all(self, number):
+        running = self.running()
+        for pid in running:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, number)
+        return set(running)
+
     def kill_all(self):
-        for half in self.halves:
-            half.process.kill()
+        stopped = set()
+        while more := self.send_to_all(signal.SIGSTOP) - stopped:
+            stopped |= more
+        until("the end of all processes", lambda: not self.send_to_all(signal.SIGKILL))
         if self.line:
             self.line.end()
-        for pid in self.left():
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+        self.ended.set()
+        self.watch.join()
 
 
 def connect_once_listed(viewer, may_be_refused=False):
@@ -459,6 +476,8 @@ class Smoke:
         for device, verb in (("office", "dial"), ("home", "accept")):
             inner = self.world.records(device, verb, "in")[-1].read_bytes()
             check(inner.startswith(b"SSH-2.0-"), f"no inner SSH in the {verb} of {device}")
+        homes = set(self.world.session_homes.read_text().splitlines())
+        check(homes == {str(self.home.home)}, f"the sessions of home ran in {len(homes)} homes, not in its own alone")
         return f"seed 80x24, {text} typed and echoed in {self.times['echoMs']} ms, resized to 101x37"
 
     def an_unapproved_device_reaches_nothing(self):
@@ -552,20 +571,22 @@ class Smoke:
         grown = {kind: file.stat().st_size - before[kind] for kind, file in dial.items()}
         check(min(grown.values()) >= len(typed), f"{len(typed)} bytes typed, recorded: {grown}")
 
-        def parts_in(data):
-            return [part for part in sorted(parts) if part in data]
-        parts = {
-            secret[at:at + PART].encode() for secret in (marker, *tokens) for at in range(len(secret) - PART + 1)
-        }
-        own = {marker[at:at + PART].encode() for at in range(len(marker) - PART + 1)}
-        check(own <= set(parts_in(inner)), "the control does not find the marker on the inner side")
+        def parts_of(secret):
+            return {secret[at:at + PART].encode() for at in range(len(secret) - PART + 1)}
+        own = parts_of(marker)
+        parts = {"marker": own, "token": set().union(*map(parts_of, tokens))}
+        check(all(part in inner for part in own), "the control does not find the marker on the inner side")
         records = self.world.records()
-        seen = {file.name: parts_in(file.read_bytes()) for file in records}
-        seen = {name: parts for name, parts in seen.items() if parts}
-        check(not seen, f"the hub saw {seen}")
+        seen = []
+        for file in records:
+            data = file.read_bytes()
+            for kind, of_kind in parts.items():
+                if count := sum(part in data for part in of_kind):
+                    seen.append(f"{count} parts of a {kind} in {file.name}")
+        check(not seen, f"the hub saw {', '.join(seen)}")
         size = sum(file.stat().st_size for file in records)
         return (
-            f"none of {len(parts)} parts of the marker and {len(tokens)} tokens in {size} bytes "
+            f"none of {sum(map(len, parts.values()))} parts of the marker and {len(tokens)} tokens in {size} bytes "
             f"of {len(records)} records; "
             f"all {len(own)} of the marker on the inner side"
         )
@@ -594,7 +615,6 @@ class Smoke:
                 if event["at"] < works_at and printed_since(cut_at, event)
             ]
             check(not early, f"the stopped line carried {early}")
-        self.world.remember_the_processes()
         return back["at"] - works_at
 
     def the_line_comes_back(self):
@@ -603,8 +623,9 @@ class Smoke:
         ] * 2
         self.times["backSeconds"] = took = []
         for killed, stops in cuts:
-            took.append(round(self.cut(killed, stops), 2))
-            check(took[-1] <= BACK_WITHIN, f"back after {took} s, and at most {BACK_WITHIN} s are allowed")
+            seconds = self.cut(killed, stops)
+            took.append(round(seconds, 3))
+            check(seconds <= BACK_WITHIN, f"back after {took} s, and at most {BACK_WITHIN} s are allowed")
         return f"{len(took)} cuts, back after at most {max(took)} s: {took}"
 
     def revoke_ends_the_connection(self):
@@ -613,8 +634,9 @@ class Smoke:
             mark, host_mark, started = self.viewer.mark(), self.host.mark(), time.time()
             self.home.remote("revoke", "viewer", "office")
             ends = self.viewer.wait_for("detached", mark), self.host.wait_for("closed", host_mark)
-            took.append(round(max(end["at"] for end in ends) - started, 2))
-            check(took[-1] <= REVOKED_WITHIN, f"ended after {took} s, and at most {REVOKED_WITHIN} s are allowed")
+            seconds = max(end["at"] for end in ends) - started
+            took.append(round(seconds, 3))
+            check(seconds <= REVOKED_WITHIN, f"ended after {took} s, and at most {REVOKED_WITHIN} s are allowed")
             if left:
                 self.viewer.order("disconnect")
                 connect_once_listed(self.viewer)
@@ -624,12 +646,12 @@ class Smoke:
 
     def nothing_is_left(self):
         world = self.world
-        world.remember_the_processes()
+        world.running()
         for half in (self.viewer, self.host):
             half.end()
         with contextlib.suppress(Failed):
-            until("the end of all processes", lambda: not world.left())
-        left = world.left()
+            until("the end of all processes", lambda: not world.running())
+        left = {pid: process.command for pid, process in world.running().items()}
         check(not left, f"processes are left: {left}")
         world.line.end()
         world.line = None
@@ -649,14 +671,25 @@ class Smoke:
 
 def built_programs():
     names = ["Noa", "noa-hub", "remote-control"]
-    built = subprocess.run(
-        ["cargo", "build", "--locked", "--message-format=json-render-diagnostics", "-p", "noa", "-p", "noa-remote",
-         "-p", "noa-app", "--bin", names[0], "--bin", names[1], "--example", names[2]],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    command = [
+        "cargo", "build", "--locked", "-p", "noa", "-p", "noa-remote", "-p", "noa-app",
+        "--bin", names[0], "--bin", names[1], "--example", names[2],
+    ]
+    build = subprocess.Popen(
+        [*command, "--message-format=json-render-diagnostics"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
         env={"RUSTUP_TOOLCHAIN": "1.92.0"} | os.environ,
     )
-    check(built.returncode == 0, f"cargo build fails: {built.stderr[-2000:]}")
-    artifacts = [json.loads(line) for line in built.stdout.splitlines()]
+    try:
+        out, errors = build.communicate()
+    except OutOfTime as late:
+        raise OutOfTime(f"FAIL the build: {late}; to build before a run: {shlex.join(command)}") from None
+    finally:
+        if build.returncode is None:
+            os.killpg(build.pid, signal.SIGKILL)
+            build.communicate()
+    check(build.returncode == 0, f"cargo build fails: {errors[-2000:]}")
+    artifacts = [json.loads(line) for line in out.splitlines()]
     found = {it["target"]["name"]: it["executable"] for it in artifacts if it.get("executable")}
     return {name: found[name] for name in names}
 
@@ -667,37 +700,48 @@ def run(smoke):
         started = time.monotonic()
         try:
             evidence = step(smoke)
-        except (Failed, OSError, subprocess.SubprocessError) as failure:
+        except (Failed, OutOfTime, OSError, subprocess.SubprocessError) as failure:
             raise Failed(f"FAIL {number} {name}: {failure}") from None
-        smoke.world.remember_the_processes()
         print(f"ok {number} {name} ({time.monotonic() - started:.1f} s): {evidence}", flush=True)
 
 
+def out_of_time(*_):
+    raise OutOfTime(f"the {TAKES_AT_MOST} s that a run may take are over")
+
+
 def main():
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description="The acceptance criteria of a remote connection, on one machine.")
     parser.add_argument("--json", action="store_true", help="write the measured times as a last line of JSON")
     options = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGALRM, out_of_time)
     path = world = None
     try:
-        programs = built_programs()
-        started = time.monotonic()
-        path = Path(tempfile.mkdtemp(prefix="nrc-", dir="/tmp")).resolve()
-        world = World(path, programs)
-        smoke = Smoke(world)
-        run(smoke)
-        smoke.times["totalSeconds"] = total = round(time.monotonic() - started, 1)
-        check(total < TAKES_AT_MOST, f"FAIL the run took {total} s, and less than {TAKES_AT_MOST} s are allowed")
-    except Failed as failure:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, TAKES_AT_MOST)
+            programs = built_programs()
+            built = time.monotonic()
+            path = Path(tempfile.mkdtemp(prefix="nrc-", dir="/tmp")).resolve()
+            world = World(path, programs)
+            smoke = Smoke(world)
+            run(smoke)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except (Failed, OutOfTime) as failure:
         print(failure, flush=True)
         return 1
     finally:
         if world:
             world.kill_all()
-        if path:
-            shutil.rmtree(path, ignore_errors=True)
+        if path and path.exists():
+            shutil.rmtree(path)
+    total = time.monotonic() - started
+    if total >= TAKES_AT_MOST:
+        print(f"FAIL the run took {total:.3f} s, and less than {TAKES_AT_MOST} s are allowed", flush=True)
+        return 1
     if options.json:
-        print(json.dumps(smoke.times))
+        print(json.dumps(smoke.times | {"buildSeconds": round(built - started, 1), "totalSeconds": round(total, 1)}))
     return 0
 
 

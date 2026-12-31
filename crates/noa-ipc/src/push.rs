@@ -72,6 +72,7 @@ pub enum QueuedNotification {
         windows: Vec<WindowLayout>,
         removed_window_group_ids: Vec<u64>,
         dropped: bool,
+        moves_panes: bool,
     },
 }
 
@@ -85,19 +86,43 @@ struct QueueInner {
 }
 
 impl QueueInner {
-    fn remove_superseded_layouts(&mut self, superseded: &HashSet<u64>) {
+    fn supersede_layouts(&mut self, newer: &mut QueuedNotification) {
+        let QueuedNotification::Layout {
+            windows: newer_windows,
+            removed_window_group_ids: newer_removed,
+            dropped: newer_dropped,
+            moves_panes: newer_moves_panes,
+        } = newer
+        else {
+            return;
+        };
+        let superseded: HashSet<u64> = newer_windows
+            .iter()
+            .map(|window| window.window_group_id.0)
+            .chain(newer_removed.iter().copied())
+            .collect();
         self.items.retain_mut(|item| {
             let QueuedNotification::Layout {
                 windows,
                 removed_window_group_ids,
-                ..
+                dropped,
+                moves_panes,
             } = item
             else {
                 return true;
             };
+            let queued = windows.len() + removed_window_group_ids.len();
             windows.retain(|window| !superseded.contains(&window.window_group_id.0));
             removed_window_group_ids.retain(|id| !superseded.contains(id));
-            !windows.is_empty() || !removed_window_group_ids.is_empty()
+            let left = windows.len() + removed_window_group_ids.len();
+            if *moves_panes && left < queued {
+                newer_windows.append(windows);
+                newer_removed.append(removed_window_group_ids);
+                *newer_dropped |= *dropped;
+                *newer_moves_panes = true;
+                return false;
+            }
+            left > 0
         });
     }
 }
@@ -122,21 +147,9 @@ impl PushQueue {
         }
     }
 
-    pub fn push(&self, item: QueuedNotification) {
+    pub fn push(&self, mut item: QueuedNotification) {
         let mut guard = self.inner.lock();
-        if let QueuedNotification::Layout {
-            windows,
-            removed_window_group_ids,
-            ..
-        } = &item
-        {
-            let superseded = windows
-                .iter()
-                .map(|window| window.window_group_id.0)
-                .chain(removed_window_group_ids.iter().copied())
-                .collect();
-            guard.remove_superseded_layouts(&superseded);
-        }
+        guard.supersede_layouts(&mut item);
         if guard.items.len() >= self.cap {
             match guard.items.pop_front() {
                 Some(QueuedNotification::Layout { .. }) => guard.layout_dropped = true,
@@ -174,6 +187,7 @@ impl PushQueue {
                     windows: Vec::new(),
                     removed_window_group_ids: Vec::new(),
                     dropped: true,
+                    moves_panes: false,
                 }),
             }
         }
@@ -274,6 +288,7 @@ impl ConnEntry {
                 windows,
                 removed_window_group_ids: closed,
                 dropped,
+                moves_panes: true,
             });
             return;
         }
@@ -290,6 +305,16 @@ impl ConnEntry {
         let unfiltered = subs
             .iter()
             .any(|sub| sub.takes_layouts() && sub.pane_ids.is_none());
+        let moves_panes = windows.iter().any(|window| {
+            let id = window.window_group_id.0;
+            windows
+                .iter()
+                .map(|other| other.window_group_id.0)
+                .chain(closed.iter().copied())
+                .filter(|other| *other != id)
+                .filter_map(|other| known_windows.get(&other))
+                .any(|other_before| other_before.shares_a_pane_with(window))
+        });
         let mut removed = closed;
         removed.retain(|id| {
             let known = known_windows.remove(id);
@@ -315,6 +340,7 @@ impl ConnEntry {
                 windows: visible,
                 removed_window_group_ids: removed,
                 dropped,
+                moves_panes,
             });
         }
     }
@@ -326,6 +352,7 @@ impl ConnEntry {
                 windows,
                 removed_window_group_ids,
                 dropped,
+                ..
             } = item
             {
                 self.take_layout(windows, removed_window_group_ids, dropped);

@@ -89,6 +89,11 @@ impl WindowLayout {
         })
     }
 
+    pub(crate) fn shares_a_pane_with(&self, other: &Self) -> bool {
+        self.visibility(&|pane| other.visibility(&|own| own == pane) > Visibility::Hidden)
+            > Visibility::Hidden
+    }
+
     pub(crate) fn visibility(&self, shows: &impl Fn(u64) -> bool) -> Visibility {
         self.tabs
             .iter()

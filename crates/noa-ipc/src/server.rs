@@ -1366,6 +1366,7 @@ fn notification_text(item: QueuedNotification) -> String {
             windows,
             removed_window_group_ids,
             dropped,
+            ..
         } => serde_json::to_string(&NotificationEnvelope {
             jsonrpc: "2.0",
             method: "noa.layout",
@@ -2567,6 +2568,7 @@ mod tests {
                     windows: vec![split_window()],
                     removed_window_group_ids: vec![4],
                     dropped,
+                    moves_panes: false,
                 });
             }
             items
@@ -2605,6 +2607,7 @@ mod tests {
                     windows,
                     removed_window_group_ids,
                     dropped,
+                    ..
                 } => serde_json::json!({
                     "jsonrpc": "2.0",
                     "method": "noa.layout",

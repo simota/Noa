@@ -166,6 +166,13 @@ pub trait IpcBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// A takeover gave the pane to `successor`: every older generation ends as
+    /// in [`Self::detach_attach`], and its input that the PTY has not accepted
+    /// is dropped, which a plain detach leaves queued.
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.detach_attach(pane, successor - 1)
+    }
+
     /// Applies grid-first remote resize for an attached pane. A backend that
     /// queues it compares `generation` when it applies the size: the lease
     /// may have ended since.

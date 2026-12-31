@@ -254,6 +254,10 @@ impl IpcAttachPane {
         self.raw_output.detach(generation);
     }
 
+    fn hand_over(&self, successor: u64) {
+        self.raw_output.hand_over(successor);
+    }
+
     pub(crate) fn shutdown(&self) {
         self.raw_output.shutdown();
     }
@@ -551,6 +555,11 @@ impl IpcBackend for AppIpcBackend {
         if let Ok(attach) = self.resolve_attach_pane(pane) {
             attach.detach(generation);
         }
+        Ok(())
+    }
+
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.resolve_attach_pane(pane)?.hand_over(successor);
         Ok(())
     }
 
@@ -1585,5 +1594,114 @@ mod tests {
             noa_ipc::protocol::DEFAULT_TEXT_MAX_BYTES,
         );
         assert_eq!(second.text, at_bottom.text);
+    }
+
+    #[test]
+    fn a_takeover_stops_the_former_owners_input_that_the_program_has_not_read() {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+        const FORMER_INPUT: usize = 256 * 1024;
+        let start_reading =
+            std::env::temp_dir().join(format!("noa-takeover-{}", std::process::id()));
+        let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "stty raw -echo; printf ready; while [ ! -e \"$0\" ]; do sleep 0.05; done; cat"
+                    .to_string(),
+                start_reading.to_str().unwrap().to_string(),
+            ]),
+            ..noa_pty::PtyConfig::default()
+        })
+        .unwrap();
+        let read_until = |end: &[u8]| {
+            let mut read = Vec::new();
+            while !read.ends_with(end) {
+                match pty.event_rx().recv_timeout(PATIENCE).unwrap() {
+                    noa_pty::PtyEvent::Data(bytes) => read.extend_from_slice(&bytes),
+                    other => panic!("the program ended: {other:?}"),
+                }
+            }
+            read
+        };
+        read_until(b"ready");
+
+        let (input, input_rx) = crate::io_thread::input_channel_with_budget(pty.writer().budget());
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = pty.writer();
+        let forwarding = std::thread::spawn({
+            let forwarded = forwarded.clone();
+            move || {
+                for bytes in input_rx {
+                    let length = bytes.as_ref().len();
+                    let stamped = crate::io_thread::EchoStampedInput::new(bytes, Arc::default());
+                    writer.write_reserved(stamped).unwrap();
+                    forwarded.fetch_add(length, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let terminal = Arc::new(Mutex::new(Terminal::new(noa_core::GridSize::new(80, 24))));
+        let mut shared = IpcShared::default();
+        let pane = shared.registry.mint(10, 1);
+        shared.attach_panes.insert(
+            (10, 1),
+            IpcAttachPane::new(terminal, RawAttachTap::default(), input.clone()),
+        );
+        let scopes = noa_ipc::ScopeSet::from_strings(["attach"]);
+        let server = noa_ipc::Server::start(
+            noa_ipc::ServerConfig {
+                port: 0,
+                bind_addr: noa_ipc::ServerConfig::DEFAULT_BIND_ADDR,
+                token: "token".to_string(),
+                allowed_scopes: scopes,
+                hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
+                handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
+            },
+            Arc::new(AppIpcBackend {
+                shared: Arc::new(Mutex::new(shared)),
+                events: Arc::new(|_| true),
+                pending: Arc::default(),
+                next_request: Arc::default(),
+                timeline: None,
+                widgets: None,
+            }),
+            noa_ipc::Broadcaster::new(),
+        )
+        .unwrap();
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        let connect = || noa_ipc::Client::connect(&url, "token", scopes).unwrap();
+
+        let paste = [&b"\x1b[200~"[..], &vec![b'a'; FORMER_INPUT], b"\x1b[201~"].concat();
+        let mut former = connect();
+        let mut former_raw = former.attach(pane).unwrap();
+        former_raw.send_raw(&paste).unwrap();
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while forwarded.load(Ordering::Acquire) < paste.len() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        let mut owner = connect();
+        let reservation = owner.reserve_attach_takeover(pane).unwrap();
+        let mut raw = owner.open_reserved_attach(pane, &reservation).unwrap();
+        assert_eq!(
+            input.queue(b"local".to_vec().into_boxed_slice()),
+            QueueInputResult::Queued
+        );
+        raw.send_raw(b"owner").unwrap();
+        std::fs::write(&start_reading, "").unwrap();
+        let read = read_until(b"localowner");
+        std::fs::remove_file(&start_reading).unwrap();
+
+        let from_former = read.strip_suffix(b"localowner").unwrap();
+        let kept = from_former.strip_suffix(b"\x1b[201~");
+        let kept = kept.unwrap_or(from_former);
+        assert!(kept.len() < FORMER_INPUT / 4, "{} bytes", kept.len());
+        assert!(paste.starts_with(kept));
+        assert_eq!(from_former.len() > kept.len(), !kept.is_empty());
+
+        drop((raw, owner, former_raw, former, server, input));
+        forwarding.join().unwrap();
     }
 }

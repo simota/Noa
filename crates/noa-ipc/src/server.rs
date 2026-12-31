@@ -2199,8 +2199,8 @@ fn handle_attach(
     session
         .attach_leases
         .insert(p.pane_id.0, reservation.identity);
-    if let Some(former) = reservation.taken_from {
-        let _ = backend.detach_attach(former.pane, former.generation);
+    if p.takeover {
+        let _ = backend.hand_over_attach(p.pane_id.0, reservation.identity.generation);
     }
     let attach_url = format!("ws://{}{ATTACH_PATH}", session.attach_authority);
     Ok(serde_json::to_value(AttachResult {

@@ -206,7 +206,7 @@ impl ControlTransport for FakeSocket {
         &mut self,
         _pane_id: u64,
         _reservation: &(),
-    ) -> Result<FakeRaw, TransportFailure> {
+    ) -> Result<FakeRaw, AttachFailure> {
         Ok(FakeRaw {
             link: self.sockets.link.clone(),
             path: self.path.clone(),
@@ -243,11 +243,11 @@ impl AttachTransport for FakeRaw {
         Ok(())
     }
 
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         let access = self.link.access.lock();
         match access.as_ref() {
             Some((path, _)) if *path == self.path => Ok(None),
-            _ => Err(TransportFailure),
+            _ => Err(AttachFailure::Transport),
         }
     }
 
@@ -822,6 +822,50 @@ fn a_device_pane_types_loses_its_link_and_shows_the_new_seed() {
     assert_joins(handle);
 }
 
+#[test]
+fn a_device_pane_taken_over_stays_detached_until_a_manual_retry() {
+    let broadcaster = Broadcaster::new();
+    let server = ForwardedServer::start(Arc::default(), broadcaster, "taken", "token-a");
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let (clock, tick) = TickClock::new();
+    let handle = spawn_connection_manager(
+        target(&link),
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        IpcConnectionFactory,
+        clock.clone(),
+        SilentNotifier,
+    )
+    .unwrap();
+    wait_until("the first attach", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+
+    let connect =
+        || noa_ipc::Client::connect_unix(&server.socket, "token-a", requested_scopes()).unwrap();
+    let mut other = connect();
+    let reservation = other.reserve_attach_takeover(PANE).unwrap();
+    let raw = other.open_reserved_attach(PANE, &reservation).unwrap();
+    wait_until("the end by the takeover", || {
+        handle.state() != RemoteAttachState::Connected
+    });
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+
+    drop(raw);
+    other.detach(PANE).unwrap();
+    link.announce_change();
+    connect().reserve_attach(PANE).unwrap();
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+    assert_eq!(clock.waits(), []);
+
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the attach that the person asked for", || {
+        let _ = tick.send(());
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_joins(handle);
+}
+
 type Fetches = Arc<Mutex<Vec<(String, u64)>>>;
 type Sent = Arc<Mutex<Vec<(PathBuf, Vec<u8>)>>>;
 
@@ -904,7 +948,7 @@ impl ControlTransport for StubbornSocket {
         &mut self,
         _pane_id: u64,
         _reservation: &(),
-    ) -> Result<StubbornRaw, TransportFailure> {
+    ) -> Result<StubbornRaw, AttachFailure> {
         Ok(StubbornRaw {
             path: self.path.clone(),
             sent: self.sockets.sent.clone(),
@@ -947,7 +991,7 @@ impl AttachTransport for StubbornRaw {
         Ok(())
     }
 
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         std::thread::yield_now();
         Ok(None)
     }

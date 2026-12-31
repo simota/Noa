@@ -55,7 +55,6 @@ pub(crate) struct LeaseIdentity {
 pub(crate) struct AttachReservation {
     pub token: String,
     pub identity: LeaseIdentity,
-    pub taken_from: Option<LeaseIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,20 +135,20 @@ impl AttachRegistry {
     }
 
     fn reserve_at(&self, pane: PaneRef, now: Instant) -> Result<AttachReservation, ReserveError> {
-        self.grant_at(pane, now, |_, _| None)
+        self.grant_at(pane, now, |_, _| ())
     }
 
     fn grant_at(
         &self,
         pane: PaneRef,
         now: Instant,
-        end_present_lease: impl FnOnce(&mut RegistryState, PaneRef) -> Option<LeaseIdentity>,
+        end_present_lease: impl FnOnce(&mut RegistryState, PaneRef),
     ) -> Result<AttachReservation, ReserveError> {
         let mut state = self.state.lock();
         if self.issuer.stopped.load(Ordering::Relaxed) {
             return Err(ReserveError::ServerStopped);
         }
-        let taken_from = end_present_lease(&mut state, pane);
+        end_present_lease(&mut state, pane);
         cleanup_expired(&mut state, now);
         if state.panes.contains_key(&pane) {
             return Err(ReserveError::Conflict);
@@ -178,7 +177,6 @@ impl AttachRegistry {
         Ok(AttachReservation {
             token,
             identity: LeaseIdentity { pane, generation },
-            taken_from,
         })
     }
 
@@ -334,14 +332,13 @@ fn cleanup_expired(state: &mut RegistryState, now: Instant) {
     }
 }
 
-fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) -> Option<LeaseIdentity> {
-    let entry = state.panes.get(&pane)?;
-    let generation = entry.generation;
-    if matches!(entry.phase, LeasePhase::Active) {
-        state.active_generations_taken_over.insert(generation);
+fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
+    if let Some(entry) = state.panes.get(&pane)
+        && matches!(entry.phase, LeasePhase::Active)
+    {
+        state.active_generations_taken_over.insert(entry.generation);
     }
     remove_pane(state, pane);
-    Some(LeaseIdentity { pane, generation })
 }
 
 fn remove_pane(state: &mut RegistryState, pane: PaneRef) {

@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 
 use noa_grid::Terminal;
 use noa_ipc::AttachOutputSender;
+use noa_pty::WriteGate;
 use noa_vt::SharedParser;
 
 use super::input_queue::{PtyInputQueue, QueueInputResult};
@@ -60,6 +61,7 @@ impl RawAttachState {
 #[derive(Clone)]
 pub(crate) struct RawAttachTap {
     state: Arc<Mutex<RawAttachState>>,
+    input_gate: WriteGate,
     parser: SharedParser,
 }
 
@@ -67,6 +69,7 @@ impl Default for RawAttachTap {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(RawAttachState::default())),
+            input_gate: WriteGate::default(),
             parser: SharedParser::default(),
         }
     }
@@ -145,7 +148,10 @@ impl RawAttachTap {
         {
             return Err(());
         }
-        Ok(input.queue(bytes.to_vec().into_boxed_slice()))
+        Ok(match input.reserve(bytes.into()) {
+            Some(bytes) => input.queue_reserved(bytes.revocable_by(&self.input_gate, generation)),
+            None => QueueInputResult::Dropped,
+        })
     }
 
     /// Runs `apply` unless a newer generation has the pane, and lets none
@@ -162,6 +168,11 @@ impl RawAttachTap {
             return Err(());
         }
         Ok(apply(terminal))
+    }
+
+    pub(crate) fn hand_over(&self, successor: u64) {
+        self.input_gate.revoke_before(successor);
+        self.detach(successor - 1);
     }
 
     pub(crate) fn detach(&self, generation: u64) -> bool {

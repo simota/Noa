@@ -37,6 +37,7 @@ struct TestBackend {
     input_rx: Receiver<Instant>,
     detached: Mutex<Vec<(PaneRef, u64)>>,
     newest_ended: Mutex<HashMap<PaneRef, u64>>,
+    successors: Mutex<Vec<(PaneRef, u64)>>,
     detach_event: Sender<()>,
     detach_rx: Receiver<()>,
     resizes: Mutex<Vec<(PaneRef, u16, u16)>>,
@@ -67,6 +68,7 @@ impl TestBackend {
             input_rx,
             detached: Mutex::new(Vec::new()),
             newest_ended: Mutex::new(HashMap::new()),
+            successors: Mutex::new(Vec::new()),
             detach_event,
             detach_rx,
             resizes: Mutex::new(Vec::new()),
@@ -259,6 +261,11 @@ impl IpcBackend for TestBackend {
         self.detached.lock().unwrap().push((pane, generation));
         let _ = self.detach_event.send(());
         Ok(())
+    }
+
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.successors.lock().unwrap().push((pane, successor));
+        self.detach_attach(pane, successor - 1)
     }
 
     fn resize_pane(
@@ -1384,6 +1391,23 @@ fn input_of_a_former_owner_is_dropped_and_does_not_hide_the_reason() {
         .map(|(_, _, bytes)| bytes.clone())
         .collect();
     assert_eq!(typed, [b"owner"]);
+}
+
+#[test]
+fn only_a_takeover_hands_the_pane_over_to_its_new_generation() {
+    let (backend, handle) = start(ScopeSet::from_strings(["attach"]));
+    let mut former = attach_client(&handle);
+    drop(former.attach(1).unwrap());
+    former.detach(1).unwrap();
+    let _former_raw = former.attach(1).unwrap();
+    assert!(backend.successors.lock().unwrap().is_empty());
+
+    let mut owner = attach_client(&handle);
+    let reservation = owner.reserve_attach_takeover(1).unwrap();
+    let _raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    let attached: Vec<_> = backend.outputs.lock().unwrap().keys().copied().collect();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(*backend.successors.lock().unwrap(), attached);
 }
 
 #[test]

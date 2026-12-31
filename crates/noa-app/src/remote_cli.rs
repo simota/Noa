@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use noa_config::{RemoteHub, RemoteName};
-use noa_remote::device::{DeviceName, InvalidDeviceName, PublicKey};
+use noa_remote::device::{DeviceName, InvalidDeviceName};
 use noa_remote::ssh::{DeviceKey, UserName};
 use noa_remote::trust::{
     ApprovedDevice, Fingerprint, InvalidFingerprint, PendingDevice, Role, TrustError, TrustStore,
@@ -345,8 +345,11 @@ not use it: {hub} has to be reachable directly.
 
 fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Joined> {
     let key = DeviceKey::load_or_create(directory)?;
-    let (hub, proxy) = ssh_route(ssh, &request.hub)?;
-    enroll(ssh, request, key.public())?;
+    let (key_word, user) = (shell_word(&key.public().to_string()), UserName::current()?);
+    let Join { hub, name, noa_hub } = request;
+    let command = format!("{noa_hub} enroll --name {name} --key {key_word} --user {user}");
+    let (hub, proxy) = ssh_route(ssh_to(ssh, &["-G", "-T"], hub, &command), hub)?;
+    enroll(ssh_to(ssh, &[], &request.hub, &command), request, &command)?;
     Ok(Joined {
         hub,
         name: request.name.clone(),
@@ -355,19 +358,20 @@ fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Jo
     })
 }
 
-fn ssh_to(ssh: &[OsString], hub: &RemoteHub, options: &[&str]) -> Command {
-    let mut command = Command::new(&ssh[0]);
-    command.args(&ssh[1..]).args(options);
+fn ssh_to(ssh: &[OsString], options: &[&str], hub: &RemoteHub, command: &str) -> Command {
+    let mut ssh_command = Command::new(&ssh[0]);
+    ssh_command.args(&ssh[1..]).args(options);
     if let Some(port) = hub.port() {
-        command.args(["-p", &port.to_string()]);
+        ssh_command.args(["-p", &port.to_string()]);
     }
     let user = hub.user().map(|user| format!("{user}@"));
-    command.arg(user.unwrap_or_default() + hub.host());
-    command
+    ssh_command.arg(user.unwrap_or_default() + hub.host());
+    ssh_command.args(["--", command]);
+    ssh_command
 }
 
-fn ssh_route(ssh: &[OsString], hub: &RemoteHub) -> anyhow::Result<(RemoteHub, Option<String>)> {
-    let output = ssh_to(ssh, hub, &["-G", "-T"])
+fn ssh_route(mut ssh: Command, hub: &RemoteHub) -> anyhow::Result<(RemoteHub, Option<String>)> {
+    let output = ssh
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -393,18 +397,17 @@ fn ssh_route(ssh: &[OsString], hub: &RemoteHub) -> anyhow::Result<(RemoteHub, Op
     let route = RemoteHub::parse(address).with_context(|| {
         format!("your ssh config makes {address:?} of the hub, and remote-hub cannot hold that")
     })?;
-    let proxy = output
-        .lines()
-        .find(|line| line.starts_with("proxyjump ") || line.starts_with("proxycommand "));
-    Ok((route, proxy.map(str::to_owned)))
+    let proxy = output.lines().find_map(|line| match line.split_once(' ')? {
+        ("proxyjump", _) => Some(line.to_owned()),
+        ("proxycommand", _) => Some("proxycommand".to_owned()),
+        _ => None,
+    });
+    Ok((route, proxy))
 }
 
-fn enroll(ssh: &[OsString], request: &Join, key: &PublicKey) -> anyhow::Result<()> {
+fn enroll(mut ssh: Command, request: &Join, command: &str) -> anyhow::Result<()> {
     let Join { hub, name, noa_hub } = request;
-    let (key, user) = (shell_word(&key.to_string()), UserName::current()?);
-    let enroll = format!("{noa_hub} enroll --name {name} --key {key} --user {user}");
-    let mut ssh = ssh_to(ssh, hub, &[])
-        .args(["--", &enroll])
+    let mut ssh = ssh
         .stdout(Stdio::piped())
         .spawn()
         .context("cannot run ssh")?;
@@ -420,7 +423,7 @@ fn enroll(ssh: &[OsString], request: &Join, key: &PublicKey) -> anyhow::Result<(
   - When this device is registered under an earlier name, run `noa-hub revoke` with
     that name on the hub, then join again. Its key may be there only once.
 To register it on the hub itself, run this there:
-  {enroll}"
+  {command}"
         ),
         Some(2) => bail!(
             "noa-hub on {hub} does not know this request: install the noa-hub of version {} there",
@@ -685,7 +688,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use noa_remote::trust::Access;
+    use noa_remote::{device::PublicKey, trust::Access};
 
     use super::*;
 
@@ -940,7 +943,7 @@ mod tests {
         let key = log[1].split('\'').nth(3).unwrap();
         let user = UserName::current().unwrap();
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0], "<-G><-T><-p><22><me@myhub>");
+        assert_eq!(log[0], format!("<-G><-T>{}", log[1]));
         let line = format!("enroll --name home --key '{key}' --user {user}>");
         let line = format!("<-p><22><me@myhub><--><~/'my $(id)/noa-hub' {line}");
         assert_eq!(log[1], line);
@@ -977,14 +980,17 @@ Add these lines to /me/config:
             key.public().fingerprint()
         );
         assert_eq!(joined(""), direct);
-        for proxy in ["proxyjump bastion", "proxycommand nc hub 22"] {
+        for (route, proxy) in [
+            ("proxyjump bastion\\n", "proxyjump bastion"),
+            ("proxycommand dial --token SECRET\\n", "proxycommand"),
+        ] {
             let text = format!(
                 "{direct}
 Your ssh config reaches the hub with `{proxy}`. Noa's own connection does
 not use it: noa@hub.example:2222 has to be reachable directly.
 "
             );
-            assert_eq!(joined(&format!("{proxy}\\n")), text);
+            assert_eq!(joined(route), text);
         }
     }
 

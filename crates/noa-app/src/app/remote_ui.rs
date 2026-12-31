@@ -141,6 +141,7 @@ fn client_problem(error: &noa_ipc::ClientError) -> &'static str {
         ClientError::Protocol(_) | ClientError::MessageTooBig(_) => {
             "the device answered in a way that this Noa does not understand"
         }
+        ClientError::StaleRevision { .. } => "the windows of the device changed meanwhile",
         ClientError::TooManyConnections(_) => "the device has too many connections open",
         ClientError::InvalidInput(_)
         | ClientError::Transport(_)

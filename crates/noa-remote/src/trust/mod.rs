@@ -6,15 +6,13 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::device::{DeviceName, PublicKey};
-use contents::{Contents, Header, RequestLine, VERSION, without_torn_line};
+use contents::{Contents, Header, VERSION};
 pub use fingerprint::{Fingerprint, InvalidFingerprint};
-
-const REQUEST_REWRITE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,12 +45,14 @@ pub struct ApprovedDevice {
     pub key: PublicKey,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingDevice {
     pub role: Role,
     pub name: DeviceName,
     pub key: PublicKey,
-    pub approved_key: Option<PublicKey>,
+    #[serde(deserialize_with = "present_even_if_null")]
+    pub previously_approved: Option<Fingerprint>,
     pub requested_at_unix_ms: u64,
 }
 
@@ -61,21 +61,6 @@ pub struct Listing {
     pub viewers: Vec<ApprovedDevice>,
     pub hosts: Vec<ApprovedDevice>,
     pub pending: Vec<PendingDevice>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PendingEntry {
-    role: Role,
-    name: DeviceName,
-    key: PublicKey,
-    requested_at_unix_ms: u64,
-}
-
-impl PendingEntry {
-    fn is_for(&self, role: Role, name: &DeviceName) -> bool {
-        self.role == role && self.name == *name
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,7 +87,7 @@ pub enum TrustError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Revision([Option<FileIdentity>; 2]);
+pub struct Revision(Option<FileIdentity>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity {
@@ -114,7 +99,6 @@ struct FileIdentity {
 pub struct TrustStore {
     directory: PathBuf,
     file: PathBuf,
-    requests_since_file: PathBuf,
 }
 
 impl TrustStore {
@@ -122,7 +106,6 @@ impl TrustStore {
         let directory = directory.into();
         Self {
             file: directory.join("trust.json"),
-            requests_since_file: directory.join("trust.requests"),
             directory,
         }
     }
@@ -133,27 +116,11 @@ impl TrustStore {
         name: &DeviceName,
         key: &PublicKey,
     ) -> Result<Access, TrustError> {
-        if self.load()?.access(role, name, key) == Access::Approved {
-            return Ok(Access::Approved);
-        }
         let lock = self.lock()?;
         let mut contents = self.load()?;
         let access = contents.access(role, name, key);
-        let now = unix_now_ms();
-        let entry = PendingEntry {
-            role,
-            name: name.clone(),
-            key: key.clone(),
-            requested_at_unix_ms: contents
-                .newest_request_unix_ms()
-                .map_or(now, |newest| newest.max(now)),
-        };
-        if contents.record(entry.clone()) {
-            if self.request_may_rewrite()? {
-                self.rewrite(&lock, contents)?;
-            } else {
-                self.append(&lock, &contents.request_line(entry))?;
-            }
+        if access != Access::Approved && contents.record_request(role, name, key, unix_now_ms()) {
+            self.replace_file(&lock, &contents)?;
         }
         Ok(access)
     }
@@ -204,46 +171,35 @@ impl TrustStore {
     }
 
     pub fn revision(&self) -> Result<Revision, TrustError> {
-        let identity = |path| {
-            let found = metadata(path)?;
-            Ok(found.map(|found| FileIdentity {
-                inode: found.ino(),
-                size: found.size(),
-                changed: (found.ctime(), found.ctime_nsec()),
-            }))
-        };
-        Ok(Revision([
-            identity(&self.requests_since_file)?,
-            identity(&self.file)?,
-        ]))
+        let found = metadata(&self.file)?;
+        Ok(Revision(found.map(|found| FileIdentity {
+            inode: found.ino(),
+            size: found.size(),
+            changed: (found.ctime(), found.ctime_nsec()),
+        })))
     }
 
     fn load(&self) -> Result<Contents, TrustError> {
-        let requests_read_before_the_file_that_absorbs_them = read(&self.requests_since_file)?;
-        let contents = read(&self.file)?
-            .map(|bytes| self.parse(&bytes))
-            .transpose()?;
-        let requests = requests_read_before_the_file_that_absorbs_them.unwrap_or_default();
-        let requests =
-            RequestLine::parse_all(&requests).map_err(damaged(&self.requests_since_file))?;
-        let Some(mut contents) = contents else {
-            return Ok(Contents::default());
-        };
-        contents
-            .replay(requests)
-            .map_err(damaged(&self.requests_since_file))?;
-        Ok(contents)
+        read(&self.file)?.map_or_else(|| Ok(Contents::default()), |bytes| self.parse(&bytes))
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Contents, TrustError> {
-        let header: Header = serde_json::from_slice(bytes).map_err(damaged(&self.file))?;
+        let header: Header =
+            serde_json::from_slice(bytes).map_err(|source| self.damaged(source))?;
         if header.version != VERSION {
             return Err(TrustError::OtherVersion {
                 path: self.file.clone(),
                 found: header.version,
             });
         }
-        Contents::parse(bytes).map_err(damaged(&self.file))
+        Contents::parse(bytes).map_err(|source| self.damaged(source))
+    }
+
+    fn damaged(&self, source: serde_json::Error) -> TrustError {
+        TrustError::Damaged {
+            path: self.file.clone(),
+            source,
+        }
     }
 
     fn change(
@@ -253,44 +209,10 @@ impl TrustStore {
         let lock = self.lock()?;
         let mut contents = self.load()?;
         change(&mut contents)?;
-        self.rewrite(&lock, contents)
+        self.replace_file(&lock, &contents)
     }
 
-    fn request_may_rewrite(&self) -> Result<bool, TrustError> {
-        let Some(found) = metadata(&self.file)? else {
-            return Ok(true);
-        };
-        let modified = found.modified().doing("cannot read", &self.file)?;
-        Ok(SystemTime::now()
-            .duration_since(modified)
-            .map_or(true, |age| age >= REQUEST_REWRITE_INTERVAL))
-    }
-
-    fn append(&self, _lock: &File, line: &[u8]) -> Result<(), TrustError> {
-        let path = &self.requests_since_file;
-        let written = read(path)?.unwrap_or_default();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .doing("cannot open", path)?;
-        let kept = without_torn_line(&written);
-        file.set_len(kept.len() as u64)
-            .doing("cannot write", path)?;
-        if !kept.is_empty() && !kept.ends_with(b"\n") {
-            file.write_all(b"\n").doing("cannot write", path)?;
-        }
-        file.write_all(line).doing("cannot write", path)
-    }
-
-    fn rewrite(&self, _lock: &File, contents: Contents) -> Result<(), TrustError> {
-        self.replace_file(&contents.into_next_generation())?;
-        remove_if_present(&self.requests_since_file)
-    }
-
-    fn replace_file(&self, contents: &Contents) -> Result<(), TrustError> {
+    fn replace_file(&self, _lock: &File, contents: &Contents) -> Result<(), TrustError> {
         let staging = self.directory.join("trust.json.new");
         remove_if_present(&staging)?;
         let mut json = serde_json::to_vec_pretty(contents).expect("the contents are plain data");
@@ -351,11 +273,10 @@ fn remove_if_present(path: &Path) -> Result<(), TrustError> {
     }
 }
 
-fn damaged(path: &Path) -> impl Fn(serde_json::Error) -> TrustError {
-    move |source| TrustError::Damaged {
-        path: path.to_owned(),
-        source,
-    }
+fn present_even_if_null<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Fingerprint>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 trait Doing<T> {

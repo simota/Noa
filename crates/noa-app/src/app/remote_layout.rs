@@ -7,7 +7,7 @@ use noa_ipc::layout::{
     FloatAction, FloatLayout, FloatState as WireFloatState, LayoutApplied, LayoutChange,
     LayoutNode, PaneSide, SplitChild, SplitOrientation as WireOrientation, TabLayout, WindowLayout,
 };
-use noa_ipc::{IpcError, WireId};
+use noa_ipc::{IpcError, Scope, ScopeSet, WireId};
 
 use super::*;
 use crate::debounce::Throttle;
@@ -80,6 +80,7 @@ struct FloatShape {
     pane: PaneId,
     anchor: FloatAnchor,
     origin: (f64, f64),
+    shown_origin: (f64, f64),
     size: (f64, f64),
     state: FloatState,
     fills_anchor: bool,
@@ -91,6 +92,7 @@ impl FloatShape {
             pane: float.id,
             anchor: float.anchor,
             origin: float.origin,
+            shown_origin: float.shown_origin(),
             size: float.size,
             state: float.state,
             fills_anchor: float.state == FloatState::Maximized
@@ -106,7 +108,7 @@ impl FloatShape {
         if self.fills_anchor {
             anchor
         } else {
-            anchor.part(self.origin, self.size)
+            anchor.part(self.shown_origin, self.size)
         }
     }
 }
@@ -115,7 +117,8 @@ impl PartialEq for FloatShape {
     fn eq(&self, other: &Self) -> bool {
         (self.pane, self.anchor, self.state, self.fills_anchor)
             == (other.pane, other.anchor, other.state, other.fills_anchor)
-            && (self.origin, self.size) == (other.origin, other.size)
+            && (self.origin, self.shown_origin, self.size)
+                == (other.origin, other.shown_origin, other.size)
     }
 }
 
@@ -223,7 +226,7 @@ fn hash_facts(tab: &impl LiveTab, hasher: &mut DefaultHasher) {
 
 fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> Option<TabLayout> {
     let wire_id = |pane| WireId(pane_ids(tab.window(), pane));
-    let floats = tab
+    let mut floats: Vec<_> = tab
         .floats()
         .iter()
         .map(FloatShape::of)
@@ -246,14 +249,24 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
             })
         })
         .collect();
+    let root = wire_node(tab, tab.root(), &wire_id)
+        .or_else(|| (!floats.is_empty()).then(|| root_of_a_tab_with_only(floats.remove(0))))?;
     Some(TabLayout {
         auto_approve: tab.auto_approves(),
         floats,
         operated_by: None,
-        root: wire_node(tab, tab.root(), &wire_id)?,
+        root,
         title: tab.title(),
         window_id: u64::from(tab.window()).into(),
     })
+}
+
+fn root_of_a_tab_with_only(float: FloatLayout) -> LayoutNode {
+    LayoutNode::Pane {
+        cols: float.cols,
+        pane_id: float.pane_id,
+        rows: float.rows,
+    }
 }
 
 fn wire_node(
@@ -412,6 +425,7 @@ pub(super) struct RemoteLayout {
     order: Vec<OrderedTab>,
     windows: Vec<WindowTrack>,
     closed: Vec<u64>,
+    is_published: bool,
 }
 
 impl RemoteLayout {
@@ -434,7 +448,7 @@ impl RemoteLayout {
         self.order
             .sort_unstable_by_key(|ordered| (ordered.group_rank, ordered.tab.place, ordered.index));
 
-        let mut changed = false;
+        let mut changed = !std::mem::replace(&mut self.is_published, true);
         let mut live_windows = 0;
         for tabs in self.order.chunk_by(|a, b| a.tab.group == b.tab.group) {
             let group = tabs[0].tab.group;
@@ -469,6 +483,10 @@ impl RemoteLayout {
                 .filter_map(|window| window.listed.clone())
                 .collect()
         })
+    }
+
+    fn withdraw(&mut self) -> bool {
+        std::mem::take(&mut self.is_published)
     }
 
     fn has_news(&self) -> bool {
@@ -512,11 +530,17 @@ impl RemoteLayout {
         self.listed(group).map(|window| window.revision)
     }
 
-    fn check(&self, group: u64, expected_revision: Option<u64>) -> Result<(), IpcError> {
+    fn revision_after(&self, group: u64, moved_to: Option<u64>, before: u64) -> u64 {
+        self.revision(group)
+            .or_else(|| self.revision(moved_to?))
+            .unwrap_or(before)
+    }
+
+    fn check(&self, group: u64, expected_revision: Option<u64>) -> Result<u64, IpcError> {
         let current = self.revision(group).ok_or(IpcError::UnknownPane)?;
         match expected_revision {
             Some(expected) if expected != current => Err(IpcError::StaleRevision { current }),
-            _ => Ok(()),
+            _ => Ok(current),
         }
     }
 
@@ -537,6 +561,18 @@ fn direction_of(side: PaneSide) -> Direction {
     }
 }
 
+fn require_input_for_new_approvals(
+    approved_before: bool,
+    approved_after: impl IntoIterator<Item = bool>,
+    scopes: ScopeSet,
+) -> Result<(), IpcError> {
+    let turns_on = !approved_before && approved_after.into_iter().any(|is_on| is_on);
+    if turns_on && !scopes.contains(Scope::Input) {
+        return Err(IpcError::ScopeDenied(Scope::Input));
+    }
+    Ok(())
+}
+
 fn no_room_for_a_pane() -> IpcError {
     IpcError::LimitReached(format!(
         "no room for another pane there; a tab holds {MAX_PANES_PER_TAB}, a row or column {}",
@@ -552,9 +588,16 @@ fn no_room_for_a_float() -> IpcError {
 
 impl App {
     pub(super) fn sync_remote_layout(&mut self) -> Option<Instant> {
-        if !self.ipc_is_served() {
+        if !self.ipc_backends.clients.any() {
+            if self.remote_layout.withdraw() {
+                self.ipc_shared.lock().windows = None;
+            }
             return None;
         }
+        self.refresh_remote_layout()
+    }
+
+    fn refresh_remote_layout(&mut self) -> Option<Instant> {
         let mut layout = std::mem::take(&mut self.remote_layout);
         let listing = layout.refresh(
             self.ordinary_tabs(),
@@ -562,7 +605,7 @@ impl App {
             |window, pane| self.mint_ipc_pane(window, pane),
         );
         if let Some(windows) = listing {
-            self.ipc_shared.lock().windows = Arc::new(windows);
+            self.ipc_shared.lock().windows = Some(Arc::new(windows));
         }
         let has_subscribers = layout.has_news() && self.ipc_broadcaster.has_layout_subscribers();
         let events = layout.take_events(has_subscribers, Instant::now());
@@ -602,25 +645,25 @@ impl App {
         group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
+        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
-        self.sync_remote_layout();
-        self.remote_layout.check(group, expected_revision)?;
+        self.refresh_remote_layout();
+        let before = self.remote_layout.check(group, expected_revision)?;
         let moved_pane = match &change {
             LayoutChange::MovePane { pane_id, .. } => Some(pane_id.0),
             _ => None,
         };
-        let created = self.change_layout(event_loop, group, change)?;
+        let moved_tab = match &change {
+            LayoutChange::MoveTabToNewWindow { window_id } => Some(WindowId::from(window_id.0)),
+            _ => None,
+        };
+        let created = self.change_layout(event_loop, group, change, scopes)?;
         let pane_id = created.map(|(window, pane)| WireId::from(self.mint_ipc_pane(window, pane)));
         self.publish_ipc_snapshots();
-        let revision = self
-            .remote_layout
-            .revision(group)
-            .or_else(|| {
-                let (window, _) = self.resolve_ipc_pane(moved_pane?).ok()?;
-                self.remote_layout
-                    .revision(self.windows.get(&window)?.group.0)
-            })
-            .ok_or(IpcError::UnknownPane)?;
+        let moved_to = moved_tab
+            .or_else(|| Some(self.resolve_ipc_pane(moved_pane?).ok()?.0))
+            .and_then(|window| Some(self.windows.get(&window)?.group.0));
+        let revision = self.remote_layout.revision_after(group, moved_to, before);
         Ok(LayoutApplied { pane_id, revision })
     }
 
@@ -629,6 +672,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         group: u64,
         change: LayoutChange,
+        scopes: ScopeSet,
     ) -> Result<Option<(WindowId, PaneId)>, IpcError> {
         match change {
             LayoutChange::SetRatio {
@@ -655,6 +699,8 @@ impl App {
             }
             LayoutChange::MoveTabToNewWindow { window_id } => {
                 let window = self.remote_layout.tab(group, window_id)?;
+                let takers = self.tabs_that_may_take_window_floats(window);
+                self.check_approvals_after_move(window, takers, scopes)?;
                 self.move_tab_to_new_window(event_loop, window, HostFocus::Stays);
                 let group_of = |id| self.windows.get(&id).map(|state| state.group.0);
                 let has_siblings = self
@@ -669,7 +715,10 @@ impl App {
                 pane_id,
                 target_pane_id,
                 edge,
-            } => self.move_pane_remotely(event_loop, group, pane_id, target_pane_id, edge)?,
+            } => {
+                let (from, to) = (pane_id, target_pane_id);
+                self.move_pane_remotely(event_loop, group, from, to, edge, scopes)?
+            }
             LayoutChange::SetTitle { window_id, title } => {
                 let window = self.remote_layout.tab(group, window_id)?;
                 let title: String = title
@@ -781,6 +830,7 @@ impl App {
         pane: WireId,
         target: WireId,
         edge: PaneSide,
+        scopes: ScopeSet,
     ) -> Result<(), IpcError> {
         let (source_window, pane) = self.split_pane_in_group(group, pane)?;
         let (target_window, target) = self.resolve_ipc_pane(target.0)?;
@@ -797,6 +847,15 @@ impl App {
         let moved = if source_window == target_window {
             self.commit_pane_move(source_window, pane, target, direction, HostFocus::Stays)
         } else {
+            let leaves_the_tab_empty = self
+                .windows
+                .get(&source_window)
+                .is_some_and(|state| state.pane_count() <= 1);
+            let mut takers = vec![target_window];
+            if leaves_the_tab_empty {
+                takers.extend(self.tabs_that_may_take_window_floats(source_window));
+            }
+            self.check_approvals_after_move(source_window, takers, scopes)?;
             self.move_pane_to_tab_at(
                 event_loop,
                 source_window,
@@ -811,6 +870,30 @@ impl App {
         } else {
             Err(no_room_for_a_pane())
         }
+    }
+
+    fn tabs_that_may_take_window_floats(&self, leaving: WindowId) -> Vec<WindowId> {
+        let Some(state) = self.windows.get(&leaving) else {
+            return Vec::new();
+        };
+        if state.floats.count_on(FloatAnchor::Window) == 0 {
+            return Vec::new();
+        }
+        self.windows
+            .iter()
+            .filter(|(tab, other)| **tab != leaving && other.group == state.group)
+            .map(|(tab, _)| *tab)
+            .collect()
+    }
+
+    fn check_approvals_after_move(
+        &self,
+        from: WindowId,
+        to: Vec<WindowId>,
+        scopes: ScopeSet,
+    ) -> Result<(), IpcError> {
+        let approves = |window| HostTab::of(self, window).is_some_and(|tab| tab.auto_approves());
+        require_input_for_new_approvals(approves(from), to.into_iter().map(approves), scopes)
     }
 
     fn open_tab_remotely(

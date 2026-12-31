@@ -1008,17 +1008,18 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        let was_focused = state.focused_pane == id;
-        let return_pane = state.split_focus();
-        match state.floats.toggle_collapse(id) {
-            Some(FloatState::Collapsed) => {
-                if was_focused {
-                    self.focus_pane(window_id, return_pane);
-                }
-            }
-            Some(_) if focus == HostFocus::Follows => self.focus_pane(window_id, id),
-            Some(_) => {}
-            None => return,
+        let focused = state.focused_pane;
+        let split_focus = state.split_focus();
+        let Some(now) = state.floats.toggle_collapse(id) else {
+            return;
+        };
+        let focused_is_collapsed = state
+            .floats
+            .get(focused)
+            .is_some_and(|float| float.state == FloatState::Collapsed);
+        let next = focus.after_float_toggle(id, now, focused, focused_is_collapsed, split_focus);
+        if let Some(next) = next {
+            self.focus_pane(window_id, next);
         }
         self.after_float_change(window_id);
     }

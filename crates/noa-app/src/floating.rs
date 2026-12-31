@@ -94,6 +94,17 @@ impl Float {
     pub const fn is_stowed(&self) -> bool {
         self.stowed
     }
+
+    pub fn shown_origin(&self) -> (f64, f64) {
+        let fit = |origin: f64, size: f64| origin.min(1.0 - size).max(0.0);
+        let strip_was_moved = self.state == FloatState::Collapsed && self.moved_while_collapsed;
+        let top = if strip_was_moved {
+            self.origin.1
+        } else {
+            fit(self.origin.1, self.size.1)
+        };
+        (fit(self.origin.0, self.size.0), top)
+    }
 }
 
 /// Cell metrics plus the grid padding a pane's content area carries.

@@ -44,6 +44,7 @@ pub(super) struct BackendSource {
     pub(super) next_request: Arc<AtomicU64>,
     pub(super) timeline: SharedService<crate::timeline::TimelineHandle>,
     pub(super) widgets: SharedService<crate::widget::WidgetHandle>,
+    pub(super) clients: OpenSessions,
 }
 
 impl BackendSource {
@@ -66,6 +67,7 @@ impl BackendSource {
                     .inspect_err(|err| log::warn!("widgets: service not started: {err}"))
                     .ok()
             }),
+            clients: self.clients.clone(),
         }
     }
 }
@@ -494,7 +496,7 @@ impl App {
         self.sync_remote_layout();
     }
 
-    pub(super) fn ipc_is_served(&self) -> bool {
+    fn ipc_is_served(&self) -> bool {
         self.ipc_server.is_some() || self.remote_host.has_session()
     }
 
@@ -671,8 +673,9 @@ impl App {
                 window_group,
                 expected_revision,
                 change,
+                scopes,
             } => self
-                .apply_remote_layout(event_loop, window_group, expected_revision, change)
+                .apply_remote_layout(event_loop, window_group, expected_revision, change, scopes)
                 .map(IpcActionReply::LayoutApplied),
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)

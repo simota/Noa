@@ -380,6 +380,36 @@ pub(crate) fn move_tab_to_new_window_behind(window: &Window, tabbing_identifier:
     true
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn hand_keyboard_over_in_place(from: &Window, to: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+
+    let (Some(ns_from), Some(ns_to)) = (ns_window_of(from), ns_window_of(to)) else {
+        return;
+    };
+    // SAFETY: main (window-owning) thread; both NSWindows are live and owned
+    // by winit; the tab group is nil-checked, and the key window is only
+    // compared.
+    unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        let key: *mut AnyObject = msg_send![app, keyWindow];
+        let had_keyboard = key.is_null() || key == ns_from || key == ns_to;
+        let tab_group: *mut AnyObject = msg_send![ns_to, tabGroup];
+        if !tab_group.is_null() {
+            let selected: *mut AnyObject = msg_send![tab_group, selectedWindow];
+            if selected != ns_to {
+                let _: () = msg_send![tab_group, setSelectedWindow: ns_to];
+            }
+        }
+        if !had_keyboard {
+            return;
+        }
+        let _: () = msg_send![ns_to, makeKeyWindow];
+    }
+    focus_content_view(to);
+}
+
 pub(crate) fn show_behind(window: &Window) {
     #[cfg(target_os = "macos")]
     if let Some(ns_window) = ns_window_of(window) {
@@ -393,7 +423,10 @@ pub(crate) fn show_behind(window: &Window) {
         }
         return;
     }
+    #[cfg(target_os = "macos")]
     window.set_visible(true);
+    #[cfg(not(target_os = "macos"))]
+    crate::x11_window::show_behind(window);
 }
 
 /// Keep `window` out of every native tab group for good

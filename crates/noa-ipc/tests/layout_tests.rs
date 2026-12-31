@@ -1,5 +1,6 @@
 //! The window layout over a real socket (`docs/specs/remote-control.md` §5.1).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,8 @@ use noa_ipc::protocol::UpdateSubscriptionParams;
 use noa_ipc::{
     ApplyLayoutParams, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, EventKind,
     GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, LayoutNode, Notification,
-    PROTOCOL_VERSION, Panel, Row, ScopeSet, Server, ServerConfig, ServerHandle, SplitDirection,
-    TabLayout, TextResult, TextSource, WindowLayout, WireId,
+    PROTOCOL_VERSION, Panel, Row, Scope, ScopeSet, Server, ServerConfig, ServerHandle,
+    SplitDirection, TabLayout, TextResult, TextSource, WindowLayout, WireId,
 };
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
@@ -40,6 +41,16 @@ struct Backend {
     windows: Vec<WindowLayout>,
     applied: Mutex<Vec<Applied>>,
     gate: Mutex<Option<Gate>>,
+    applying_scopes: Mutex<Vec<ScopeSet>>,
+    sessions: Arc<AtomicUsize>,
+}
+
+struct OpenSession(Arc<AtomicUsize>);
+
+impl Drop for OpenSession {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Backend {
@@ -77,6 +88,10 @@ impl IpcBackend for Backend {
     fn close_pane(&self, _: u64) -> Result<(), IpcError> {
         Err(IpcError::UnknownPane)
     }
+    fn open_session(&self) -> Box<dyn Send> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        Box::new(OpenSession(Arc::clone(&self.sessions)))
+    }
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
         self.pass_gate();
         Ok(self.windows.clone())
@@ -86,7 +101,12 @@ impl IpcBackend for Backend {
         window_group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
+        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
+        self.applying_scopes.lock().unwrap().push(scopes);
+        if matches!(change, LayoutChange::MovePane { .. }) && !scopes.contains(Scope::Input) {
+            return Err(IpcError::ScopeDenied(Scope::Input));
+        }
         if expected_revision.is_some_and(|expected| expected != REVISION) {
             return Err(IpcError::StaleRevision { current: REVISION });
         }
@@ -127,6 +147,8 @@ impl Host {
             windows: vec![split_window()],
             applied: Mutex::default(),
             gate: Mutex::default(),
+            applying_scopes: Mutex::default(),
+            sessions: Arc::default(),
         });
         let broadcaster = Broadcaster::new();
         let server = Server::start(
@@ -949,4 +971,43 @@ fn the_client_refuses_a_malformed_change_without_sending_it() {
         ));
     }
     assert!(host.backend.applied.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_backend_refuses_a_change_by_the_scopes_of_the_session() {
+    let host = Host::start(true);
+    let change =
+        || json!({ "type": "movePane", "paneId": "11", "targetPaneId": "21", "edge": "up" });
+
+    let refused = host.raw(&["read", "control"]).apply(change());
+    assert_code(&refused, SCOPE_DENIED);
+    assert_eq!(refused["error"]["message"], "missing scope: input");
+    let applied = host.raw(&["control", "input"]).apply(change());
+    assert_eq!(applied["result"]["revision"], REVISION + 1);
+
+    assert_eq!(
+        *host.backend.applying_scopes.lock().unwrap(),
+        [
+            ScopeSet::from_strings(["read", "control"]),
+            ScopeSet::from_strings(["control", "input"]),
+        ]
+    );
+}
+
+#[test]
+fn a_backend_knows_a_session_from_its_hello_to_its_end() {
+    let host = Host::start(true);
+    let open = || host.backend.sessions.load(Ordering::SeqCst);
+    let (stranger, _) = tungstenite::connect(host.url()).unwrap();
+    let first = host.client(&["read"]);
+    assert_eq!(open(), 1);
+    let second = host.raw(&["read"]);
+    assert_eq!(open(), 2);
+
+    drop((stranger, first, second));
+    let deadline = Instant::now() + DEADLINE;
+    while open() > 0 {
+        assert!(Instant::now() < deadline, "a session outlived its client");
+        std::thread::yield_now();
+    }
 }

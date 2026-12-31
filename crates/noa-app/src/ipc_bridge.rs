@@ -23,10 +23,11 @@ use noa_grid::{Cell, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
     Attr, GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
-    PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
-    TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
+    PanelAgent, PanelExit, Row as WireRow, ScopeSet, SpawnParams, SpawnTarget, SplitDirection,
+    TextResult, TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
 };
 
+use crate::app::OpenSessions;
 use crate::events::UserEvent;
 use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
@@ -111,7 +112,7 @@ pub(crate) struct IpcShared {
     /// a `Terminal` lock. Shared, so a listing holds this lock only to take a
     /// reference, not to copy every panel.
     pub(crate) panels: Arc<Vec<Panel>>,
-    pub(crate) windows: Arc<Vec<WindowLayout>>,
+    pub(crate) windows: Option<Arc<Vec<WindowLayout>>>,
     /// `(window_id, pane_id) -> Arc<Mutex<Terminal>>` for the off-main-thread
     /// `getText`/`getGrid` reads (short-held lock, per spec "制約").
     pub(crate) terminals: HashMap<(u64, u64), Arc<Mutex<Terminal>>>,
@@ -284,6 +285,7 @@ pub(crate) enum IpcActionKind {
         window_group: WindowRef,
         expected_revision: Option<u64>,
         change: LayoutChange,
+        scopes: ScopeSet,
     },
 }
 
@@ -389,6 +391,7 @@ pub(crate) struct AppIpcBackend {
     /// while its store did not open.
     pub(crate) timeline: Option<Arc<crate::timeline::TimelineHandle>>,
     pub(crate) widgets: Option<Arc<crate::widget::WidgetHandle>>,
+    pub(crate) clients: OpenSessions,
 }
 
 impl AppIpcBackend {
@@ -551,9 +554,15 @@ impl IpcBackend for AppIpcBackend {
             .map(|_| ())
     }
 
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(self.clients.join())
+    }
+
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
-        let windows = Arc::clone(&self.shared.lock().windows);
-        Ok(windows.as_ref().clone())
+        let windows = self.shared.lock().windows.clone();
+        windows
+            .map(|windows| windows.as_ref().clone())
+            .ok_or_else(|| IpcError::NotReady("the windows are not listed yet".to_string()))
     }
 
     fn apply_layout(
@@ -561,11 +570,13 @@ impl IpcBackend for AppIpcBackend {
         window_group: WindowRef,
         expected_revision: Option<u64>,
         change: LayoutChange,
+        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
         match self.submit(IpcActionKind::ApplyLayout {
             window_group,
             expected_revision,
             change,
+            scopes,
         })? {
             IpcActionReply::LayoutApplied(applied) => Ok(applied),
             _ => Err(IpcError::Internal("unexpected reply".to_string())),

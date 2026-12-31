@@ -34,6 +34,7 @@ const MAX_HELD_REQUESTS: usize = 32;
 const UNREADABLE_STORE_RETRY: Duration = Duration::from_secs(5);
 const QUIT_TIME: Duration = Duration::from_secs(2);
 const SNAPSHOT_TIME: Duration = Duration::from_secs(5);
+const CLIENT_SNAPSHOT_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
@@ -268,7 +269,7 @@ impl Drop for KeepAwake {
 }
 
 #[derive(Default)]
-struct Snapshots {
+pub(super) struct Snapshots {
     counts: Mutex<SnapshotCounts>,
     changed: Condvar,
 }
@@ -287,7 +288,7 @@ impl Snapshots {
         counts.asked
     }
 
-    fn publish(&self, snapshot: impl FnOnce()) {
+    pub(super) fn publish(&self, snapshot: impl FnOnce()) {
         let asked = {
             let counts = self.counts.lock();
             if counts.asked == counts.published {
@@ -305,8 +306,8 @@ impl Snapshots {
         self.changed.notify_all();
     }
 
-    fn wait_for(&self, asked: u64) -> io::Result<()> {
-        let deadline = Instant::now() + SNAPSHOT_TIME;
+    fn wait_for(&self, asked: u64, at_most: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + at_most;
         let mut counts = self.counts.lock();
         while counts.published < asked {
             if counts.is_closed {
@@ -323,14 +324,14 @@ impl Snapshots {
 }
 
 #[derive(Clone)]
-struct OpenSessions {
+pub(crate) struct OpenSessions {
     count: Arc<AtomicUsize>,
-    snapshots: Arc<Snapshots>,
+    pub(super) snapshots: Arc<Snapshots>,
     events: EventSink,
 }
 
 impl OpenSessions {
-    fn new(events: EventSink) -> Self {
+    pub(super) fn new(events: EventSink) -> Self {
         Self {
             count: Arc::default(),
             snapshots: Arc::default(),
@@ -339,15 +340,28 @@ impl OpenSessions {
     }
 
     fn begin(&self) -> io::Result<OpenSession> {
+        let (session, asked) = self.announce();
+        self.snapshots.wait_for(asked, SNAPSHOT_TIME)?;
+        Ok(session)
+    }
+
+    pub(crate) fn join(&self) -> OpenSession {
+        let (session, asked) = self.announce();
+        if let Err(err) = self.snapshots.wait_for(asked, CLIENT_SNAPSHOT_TIME) {
+            log::warn!("noa-ipc: a client starts without a window listing: {err}");
+        }
+        session
+    }
+
+    fn announce(&self) -> (OpenSession, u64) {
         self.count.fetch_add(1, Ordering::SeqCst);
         let session = OpenSession(self.clone());
         let asked = self.snapshots.ask();
         self.tell();
-        self.snapshots.wait_for(asked)?;
-        Ok(session)
+        (session, asked)
     }
 
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.count.load(Ordering::SeqCst) > 0
     }
 
@@ -356,7 +370,7 @@ impl OpenSessions {
     }
 }
 
-struct OpenSession(OpenSessions);
+pub(crate) struct OpenSession(OpenSessions);
 
 impl Drop for OpenSession {
     fn drop(&mut self) {
@@ -666,6 +680,10 @@ impl App {
                 let snapshots = Arc::clone(&self.remote_host.sessions.snapshots);
                 snapshots.publish(|| {
                     self.publish_ipc_snapshots();
+                });
+                let clients = Arc::clone(&self.ipc_backends.clients.snapshots);
+                clients.publish(|| {
+                    self.sync_remote_layout();
                 });
             }
             RemoteHostEvent::SystemWoke => {

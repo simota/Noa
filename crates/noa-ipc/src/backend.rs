@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::AttachOutputSender;
+use crate::auth::ScopeSet;
 use crate::error::IpcError;
 use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
 use crate::protocol::{Panel, Row, SpawnParams, SplitDirection, TextSource};
@@ -169,6 +170,12 @@ pub trait IpcBackend: Send + Sync + 'static {
         Err(IpcError::Unsupported("resize_pane"))
     }
 
+    /// Called when a client's `noa.hello` is accepted, before the reply; the
+    /// server drops the result when that client's connection ends.
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
         Err(IpcError::Unsupported("list_windows"))
     }
@@ -178,6 +185,7 @@ pub trait IpcBackend: Send + Sync + 'static {
         _window_group: WindowRef,
         _expected_revision: Option<u64>,
         _change: LayoutChange,
+        _scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
         Err(IpcError::Unsupported("apply_layout"))
     }

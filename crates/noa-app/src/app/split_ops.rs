@@ -412,6 +412,8 @@ impl App {
             return false;
         };
 
+        let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
+
         // P2-2 (pane-dnd review round 4): the move is now guaranteed to
         // commit, so tear down the moved pane's own per-pane transient state
         // before its `Surface` detaches — mirrors `close_pane`'s identical
@@ -702,6 +704,13 @@ impl App {
             dest_window,
             transform.remove_outcome.tab_should_close,
         );
+        if let Some(held) = held {
+            if transform.remove_outcome.tab_should_close {
+                self.rehome_window_floats_before_close(source_window);
+            }
+            self.relayout_and_resize_window(dest_window);
+            self.keep_held_focus(held);
+        }
 
         if transform.remove_outcome.tab_should_close {
             // The destination tab exists whenever this move was valid, so

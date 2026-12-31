@@ -584,6 +584,7 @@ struct Session {
     granted_scopes: ScopeSet,
     attach_authority: String,
     attach_leases: HashMap<PaneRef, LeaseIdentity>,
+    backend_session: Option<Box<dyn Send>>,
 }
 
 enum ConnectionRoute {
@@ -913,6 +914,7 @@ fn handle_connection(
                 granted_scopes: ScopeSet::empty(),
                 attach_authority: authority,
                 attach_leases: HashMap::new(),
+                backend_session: None,
             };
             let result = run_connection_loop(
                 &mut ws,
@@ -1865,6 +1867,9 @@ fn handle_hello(
     session.hello_done = true;
     let requested = ScopeSet::from_strings(&hello.scopes);
     session.granted_scopes = requested.intersection(allowed_scopes);
+    if session.backend_session.is_none() {
+        session.backend_session = Some(backend.open_session());
+    }
 
     let result = HelloResult {
         protocol_version: PROTOCOL_VERSION,
@@ -2153,7 +2158,12 @@ fn handle_apply_layout(
     }
     p.validate()
         .map_err(|reason| RpcFail::new(ErrorCode::InvalidParams, reason))?;
-    let applied = backend.apply_layout(p.window_group_id.0, p.expected_revision, p.change)?;
+    let applied = backend.apply_layout(
+        p.window_group_id.0,
+        p.expected_revision,
+        p.change,
+        session.granted_scopes,
+    )?;
     Ok(serde_json::to_value(applied).unwrap())
 }
 
@@ -2633,6 +2643,7 @@ mod tests {
             granted_scopes: ScopeSet::from_strings(["read", "control", "input"]),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
         }
     }
 
@@ -3014,6 +3025,7 @@ mod tests {
             granted_scopes: ScopeSet::empty(),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
         }
     }
 

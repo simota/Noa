@@ -4,6 +4,7 @@ use super::super::ipc::{BackendSource, SharedService};
 use super::*;
 use crate::floating::{FloatLayout as FloatBounds, FloatMetrics, FloatSet};
 use crate::ipc_bridge::{EventSink, IpcActionKind, IpcActionReply, IpcPendingTable};
+use crate::split_tree::Point;
 use noa_ipc::IpcBackend;
 
 const FIRST: WindowGroupId = WindowGroupId(1);
@@ -632,18 +633,184 @@ fn a_remote_change_keeps_the_focus_zoom_and_pointer_of_the_host() {
 }
 
 #[test]
-fn only_the_tab_the_host_types_into_takes_the_keyboard_to_its_new_window() {
-    use HostFocus::{Follows, Stays};
-    assert_eq!(Stays.for_tab_leaving_its_window(false), Stays);
-    assert_eq!(Stays.for_tab_leaving_its_window(true), Follows);
-    assert_eq!(Follows.for_tab_leaving_its_window(false), Follows);
+fn the_keyboard_follows_a_moved_pane_and_leaves_no_window_it_need_not() {
+    let place = |tab, group| TabPlace {
+        tab: window(tab),
+        group,
+    };
+    let held = place(10, FIRST);
+    for can_focus_a_window_behind in [true, false] {
+        let follows_to = |now| held.keyboard_follows_pane(now, can_focus_a_window_behind);
+        let only_if_possible = |tab| can_focus_a_window_behind.then_some(window(tab));
+
+        assert_eq!(follows_to(place(10, FIRST)), None, "the pane did not move");
+        assert_eq!(
+            follows_to(place(11, FIRST)),
+            Some(window(11)),
+            "another tab of its window is selected"
+        );
+        assert_eq!(
+            follows_to(place(10, SECOND)),
+            only_if_possible(10),
+            "its tab was detached"
+        );
+        assert_eq!(
+            follows_to(place(20, SECOND)),
+            only_if_possible(20),
+            "it moved to a tab of another window"
+        );
+    }
 }
 
 #[test]
-fn a_tab_closed_remotely_hands_focus_on_only_if_it_had_the_keyboard() {
-    assert!(!HostFocus::Stays.restores_after_close(false));
-    assert!(HostFocus::Stays.restores_after_close(true));
-    assert!(HostFocus::Follows.restores_after_close(false));
+fn a_float_hidden_under_the_host_hands_focus_where_the_local_command_does() {
+    use FloatState::{Collapsed, Normal};
+    use HostFocus::{Follows, Stays};
+    let (split, toggled, other) = (pane(1), pane(2), pane(3));
+    for host in [Follows, Stays] {
+        assert_eq!(
+            host.after_float_toggle(toggled, Collapsed, toggled, true, split),
+            Some(split),
+            "the focused float collapsed"
+        );
+        assert_eq!(
+            host.after_float_toggle(toggled, Collapsed, other, false, split),
+            None,
+            "another float collapsed"
+        );
+        assert_eq!(
+            host.after_float_toggle(toggled, Normal, other, true, split),
+            Some(toggled),
+            "it opened over the focused one, which its board collapsed"
+        );
+    }
+    assert_eq!(
+        Follows.after_float_toggle(toggled, Normal, split, false, split),
+        Some(toggled)
+    );
+    assert_eq!(
+        Stays.after_float_toggle(toggled, Normal, split, false, split),
+        None
+    );
+}
+
+#[test]
+fn a_move_that_turns_auto_approval_on_needs_the_input_scope() {
+    let control = ScopeSet::from_strings(["read", "control"]);
+    let typing = ScopeSet::from_strings(["control", "input"]);
+    let check = |before, after: &[bool], scopes| {
+        require_input_for_new_approvals(before, after.iter().copied(), scopes)
+    };
+
+    for after in [&[true][..], &[false, true]] {
+        let refused = check(false, after, control);
+        assert!(matches!(refused, Err(IpcError::ScopeDenied(Scope::Input))));
+        assert!(check(false, after, typing).is_ok());
+        assert!(check(true, after, control).is_ok());
+    }
+    assert!(check(false, &[false], control).is_ok());
+    assert!(check(false, &[], control).is_ok());
+}
+
+#[test]
+fn a_change_answers_with_a_revision_also_when_its_window_is_listed_no_more() {
+    let mut layout = RemoteLayout::default();
+    let host_tab = || FakeTab::new(FIRST, 10, leaf(1));
+    let mirror = || FakeTab::new(FIRST, 11, leaf(2)).with_remote_pane(2);
+    refresh(&mut layout, &[host_tab(), mirror()]);
+    let before = layout.check(1, None).unwrap();
+
+    let detached = FakeTab::new(SECOND, 10, beside(0.5, leaf(1), leaf(3)));
+    refresh(&mut layout, &[mirror(), detached]);
+    refresh(&mut layout, &[mirror(), FakeTab::new(SECOND, 10, leaf(1))]);
+
+    assert_eq!(layout.revision(1), None);
+    assert_eq!(layout.revision_after(1, Some(2), before), 2);
+    assert_eq!(layout.revision_after(1, None, before), before);
+    assert_eq!(layout.revision_after(2, Some(1), before), 2);
+}
+
+#[test]
+fn a_local_float_over_a_tab_that_mirrors_another_server_is_listed_as_its_root() {
+    let mut layout = RemoteLayout::default();
+    let mirror = || FakeTab::new(FIRST, 10, leaf(1)).with_remote_pane(1);
+    let windows = refresh(
+        &mut layout,
+        &[mirror()
+            .with_float(2, FloatAnchor::Tab, |_| {})
+            .with_float(3, FloatAnchor::Tab, |_| {})],
+    )
+    .expect("published");
+
+    let tab = &windows[0].tabs[0];
+    assert_eq!(tab.root, wire_pane(2));
+    let floats: Vec<_> = tab.floats.iter().map(|float| float.pane_id.0).collect();
+    assert_eq!(floats, [103]);
+    assert_eq!(layout.tab(1, WireId(10)).unwrap(), window(10));
+    let shown = &mirror().with_float(2, FloatAnchor::Tab, |_| {});
+    assert_eq!(path_in_tree(&shown, &[]), None);
+
+    assert_eq!(refresh(&mut layout, &[mirror()]), Some(Vec::new()));
+}
+
+#[test]
+fn a_strip_dragged_low_opens_where_the_listing_says() {
+    let bounds = FloatBounds {
+        tab: BOUNDS,
+        window: BOUNDS,
+        panes: &[(pane(1), BOUNDS)],
+        zoomed: None,
+        pane_anchors_hidden: false,
+    };
+    let metrics = FloatMetrics {
+        cell_w: 10,
+        cell_h: 20,
+        pad_w: 0,
+        pad_h: 0,
+        pad_left: 0,
+    };
+    let mut set = FloatSet::default();
+    let id = pane(4);
+    set.create(id, pane(1), &bounds, metrics).unwrap();
+    let tab_of = |set: &FloatSet| FakeTab {
+        floats: set.floats().to_vec(),
+        ..FakeTab::new(FIRST, 10, leaf(1))
+    };
+    let place = |set: &FloatSet| listed(&[tab_of(set)])[0].tabs[0].floats[0].clone();
+    let drawn_at = |set: &FloatSet| {
+        let outer = set.placed(id, &bounds, metrics).unwrap().outer;
+        f64::from(outer.y) / f64::from(BOUNDS.h)
+    };
+    let pixel = 1.0 / f64::from(BOUNDS.h);
+
+    set.toggle_collapse(id);
+    let start = Point::new(500, 100);
+    let kind = crate::floating::FloatDragKind::Move;
+    let drag = set.begin_drag(id, kind, start, &bounds, metrics).unwrap();
+    set.drag_to(&drag, Point::new(500, 520), &bounds, metrics);
+    let strip = place(&set);
+    assert!(strip.y > 0.9, "{strip:?}");
+    assert!((strip.y - drawn_at(&set)).abs() <= pixel);
+
+    set.toggle_collapse(id);
+    let opened = place(&set);
+    assert_eq!(opened.state, WireFloatState::Normal);
+    assert!(opened.y + opened.h <= 1.0 + 1e-9, "{opened:?}");
+    assert!((opened.y - drawn_at(&set)).abs() <= pixel, "{opened:?}");
+}
+
+#[test]
+fn a_listing_withdrawn_with_the_last_client_is_published_anew_under_its_revision() {
+    let mut layout = RemoteLayout::default();
+    let tabs = [FakeTab::new(FIRST, 10, leaf(1))];
+    let first = refresh(&mut layout, &tabs);
+    assert!(first.is_some());
+    assert_eq!(refresh(&mut layout, &tabs), None);
+
+    assert!(layout.withdraw());
+    assert!(!layout.withdraw());
+
+    assert_eq!(refresh(&mut layout, &tabs), first);
 }
 
 #[test]
@@ -673,11 +840,12 @@ fn a_tab_reaches_its_place_without_the_selected_one_leaving_the_bar() {
 fn backend_source(events: EventSink, pending: IpcPendingTable) -> BackendSource {
     BackendSource {
         shared: Arc::default(),
-        events,
         pending,
         next_request: Arc::default(),
         timeline: SharedService::new(None),
         widgets: SharedService::new(None),
+        clients: OpenSessions::new(events.clone()),
+        events,
     }
 }
 
@@ -688,9 +856,10 @@ fn a_listing_never_asks_the_ui_thread() {
         Arc::default(),
     );
     let windows = listed(&[FakeTab::new(FIRST, 10, leaf(1))]);
-    source.shared.lock().windows = Arc::new(windows.clone());
-
     let backend = source.backend();
+    assert!(matches!(backend.list_windows(), Err(IpcError::NotReady(_))));
+
+    source.shared.lock().windows = Some(Arc::new(windows.clone()));
 
     assert_eq!(backend.list_windows().unwrap(), windows);
     assert!(
@@ -714,10 +883,12 @@ fn a_change_takes_the_pending_action_path_and_returns_what_the_ui_thread_answers
                 window_group: 1,
                 expected_revision: Some(7),
                 change: LayoutChange::Equalize { window_id },
+                scopes,
             } = asked.action
             else {
                 panic!("another action was asked for");
             };
+            assert_eq!(scopes, ScopeSet::from_strings(["control"]));
             let applied = LayoutApplied {
                 pane_id: Some(window_id),
                 revision: 8,
@@ -731,7 +902,9 @@ fn a_change_takes_the_pending_action_path_and_returns_what_the_ui_thread_answers
         window_id: WireId(10),
     };
 
-    let applied = source.backend().apply_layout(1, Some(7), change).unwrap();
+    let control = ScopeSet::from_strings(["control"]);
+    let backend = source.backend();
+    let applied = backend.apply_layout(1, Some(7), change, control).unwrap();
 
     assert_eq!((applied.pane_id, applied.revision), (Some(WireId(10)), 8));
 }

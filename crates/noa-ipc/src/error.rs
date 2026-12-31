@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::auth::Scope;
+
 /// A JSON-RPC error code. Standard `-326xx` range for parse/protocol
 /// errors, `-3200x` implementation-defined range for noa-specific failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +135,8 @@ pub enum IpcError {
     /// the message.
     #[error("{0}")]
     LimitReached(String),
+    #[error("missing scope: {}", .0.as_str())]
+    ScopeDenied(Scope),
     #[error("stale revision; the window is at revision {current}")]
     StaleRevision { current: u64 },
 }
@@ -149,6 +153,7 @@ impl IpcError {
             IpcError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
             IpcError::NotReady(_) => ErrorCode::NotReady,
             IpcError::LimitReached(_) => ErrorCode::LimitReached,
+            IpcError::ScopeDenied(_) => ErrorCode::ScopeDenied,
             IpcError::StaleRevision { .. } => ErrorCode::StaleRevision,
         }
     }

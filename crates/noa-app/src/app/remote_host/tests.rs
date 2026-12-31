@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs;
 use std::sync::atomic::AtomicBool;
 
@@ -560,6 +561,10 @@ fn sessions_over(
             next_request: Arc::default(),
             timeline: SharedService::new(boards),
             widgets: SharedService::new(widgets),
+            clients: OpenSessions {
+                snapshots: Arc::clone(&snapshots),
+                ..OpenSessions::new(events.clone())
+            },
         },
         broadcaster: Broadcaster::new(),
         open: OpenSessions {
@@ -613,6 +618,27 @@ fn a_session_gets_its_port_after_a_snapshot_made_for_it() {
         assert_eq!(client.list_panels().unwrap()[0].name, name);
         open.push(session);
     }
+}
+
+#[test]
+fn a_client_is_counted_and_greeted_once_the_ui_thread_has_published_for_it() {
+    let (sender, heard) = mpsc::channel();
+    let clients = OpenSessions::new(Arc::new(move |event| sender.send(event).is_ok()));
+    assert!(!clients.any());
+
+    let joining = clients.clone();
+    let (joined, client) = mpsc::channel();
+    std::thread::spawn(move || joined.send(joining.join()));
+    let changed = UserEvent::RemoteHost(RemoteHostEvent::SessionsChanged);
+    assert_eq!(heard.recv_timeout(DEADLINE).unwrap(), changed);
+    assert!(clients.any());
+    let published = Cell::new(false);
+    clients.snapshots.publish(|| published.set(true));
+    assert!(published.get());
+
+    drop(client.recv_timeout(DEADLINE).unwrap());
+    assert_eq!(heard.recv_timeout(DEADLINE).unwrap(), changed);
+    assert!(!clients.any());
 }
 
 #[test]

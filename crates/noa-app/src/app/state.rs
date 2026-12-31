@@ -281,16 +281,88 @@ impl HostFocus {
         }
     }
 
-    pub(super) fn for_tab_leaving_its_window(self, tab_has_keyboard: bool) -> Self {
-        if tab_has_keyboard {
-            Self::Follows
+    pub(super) fn after_float_toggle(
+        self,
+        toggled: PaneId,
+        now: crate::floating::FloatState,
+        focused: PaneId,
+        focused_is_collapsed: bool,
+        split_focus: PaneId,
+    ) -> Option<PaneId> {
+        if now == crate::floating::FloatState::Collapsed {
+            (focused == toggled).then_some(split_focus)
         } else {
-            self
+            (self == Self::Follows || focused_is_collapsed).then_some(toggled)
         }
     }
+}
 
-    pub(super) fn restores_after_close(self, closed_had_keyboard: bool) -> bool {
-        self == Self::Follows || closed_had_keyboard
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabPlace {
+    pub(super) tab: WindowId,
+    pub(super) group: WindowGroupId,
+}
+
+impl TabPlace {
+    pub(super) fn keyboard_follows_pane(
+        self,
+        pane_is_now_in: Self,
+        can_focus_a_window_behind: bool,
+    ) -> Option<WindowId> {
+        let stays_in_its_window = pane_is_now_in.group == self.group;
+        (pane_is_now_in != self && (stays_in_its_window || can_focus_a_window_behind))
+            .then_some(pane_is_now_in.tab)
+    }
+}
+
+pub(super) struct HeldFocus {
+    pane: PaneId,
+    place: TabPlace,
+    #[cfg(target_os = "macos")]
+    window: Arc<Window>,
+}
+
+impl App {
+    pub(super) fn held_focus(&self) -> Option<HeldFocus> {
+        let tab = self.focused?;
+        let state = self.windows.get(&tab)?;
+        Some(HeldFocus {
+            pane: state.focused_pane,
+            place: TabPlace {
+                tab,
+                group: state.group,
+            },
+            #[cfg(target_os = "macos")]
+            window: state.window.clone(),
+        })
+    }
+
+    pub(super) fn keep_held_focus(&mut self, held: HeldFocus) {
+        let follows_to = self
+            .windows
+            .iter()
+            .find(|(_, state)| state.surfaces.contains_key(&held.pane))
+            .and_then(|(&tab, state)| {
+                let group = state.group;
+                held.place
+                    .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
+            });
+        let Some(tab) = follows_to else {
+            return;
+        };
+        self.focus_pane(tab, held.pane);
+        if self
+            .windows
+            .get(&tab)
+            .is_some_and(|state| state.background_tab)
+        {
+            self.activate_tab(tab);
+        }
+        self.focused = Some(tab);
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self.windows.get(&tab) {
+            crate::macos_window::hand_keyboard_over_in_place(&held.window, &state.window);
+        }
     }
 }
 

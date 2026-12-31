@@ -927,13 +927,20 @@ impl App {
         tab: WindowId,
         focus: HostFocus,
     ) {
-        let focus = focus.for_tab_leaving_its_window(self.os_focused == Some(tab));
+        let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
         #[cfg(target_os = "macos")]
-        if self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native) {
+        let is_native = self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native);
+        #[cfg(not(target_os = "macos"))]
+        let is_native = false;
+        if is_native {
+            #[cfg(target_os = "macos")]
             self.move_native_tab_to_new_window(tab, focus);
-            return;
+        } else {
+            self.move_shared_tab_to_new_window(event_loop, tab, focus);
         }
-        self.move_shared_tab_to_new_window(event_loop, tab, focus);
+        if let Some(held) = held {
+            self.keep_held_focus(held);
+        }
     }
 
     /// [`Self::move_tab_to_new_window`] for a native macOS tab.
@@ -1931,7 +1938,6 @@ impl App {
         window_id: WindowId,
         focus: HostFocus,
     ) {
-        let restores_focus = focus.restores_after_close(self.os_focused == Some(window_id));
         // Before the surfaces are torn down and their keys are gone: a closed
         // tab's record must not outlive the tab.
         self.discard_window_records(window_id);
@@ -2039,7 +2045,7 @@ impl App {
                 self.focused = focused;
                 let target_exists = self.focused_window().is_some();
                 match tab_close_focus_decision(appkit_moves_focus, focused, target_exists) {
-                    _ if !restores_focus => {}
+                    _ if focus == HostFocus::Stays => {}
                     TabCloseFocusDecision::Deferred(window_id) => {
                         // AppKit transfers key/firstResponder after native-tab
                         // teardown, so re-focus on the next event-loop turn.

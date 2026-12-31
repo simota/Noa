@@ -1996,8 +1996,7 @@ impl App {
         let interrupted_review = self
             .confirm_dialog
             .take_if(|session| {
-                focus == HostFocus::Follows
-                    && session.window_id == window_id
+                session.window_id == window_id
                     && matches!(
                         session.action,
                         ConfirmAction::ReviewWindows { .. } | ConfirmAction::ReviewTab { .. }

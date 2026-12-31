@@ -147,12 +147,6 @@ impl App {
         None
     }
 
-    pub(in crate::app) fn overlay_has_the_keyboard(&self, tab: WindowId) -> bool {
-        self.modal_owns_input(tab)
-            || self.overview_active_for(tab)
-            || self.context_menu_open_in(tab)
-    }
-
     /// The composition text to append to `target`'s input-row display, when
     /// that modal is the one owning the live composition.
     pub(in crate::app) fn modal_preedit_for(

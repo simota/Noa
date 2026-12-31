@@ -663,16 +663,6 @@ fn the_keyboard_follows_a_moved_pane_and_leaves_no_window_it_need_not() {
 }
 
 #[test]
-fn an_overlay_keeps_the_keyboard_in_its_tab_when_the_pane_behind_it_moves() {
-    let (tab, moved_to) = (window(10), window(11));
-    let tab_of = |id| (id == pane(1)).then_some(moved_to);
-
-    let typing_in_the_pane = KeyboardOwner::Pane(pane(1));
-    assert_eq!(typing_in_the_pane.is_now_in(tab, tab_of), Some(moved_to));
-    assert_eq!(KeyboardOwner::Overlay.is_now_in(tab, tab_of), Some(tab));
-}
-
-#[test]
 fn a_float_hidden_under_the_host_hands_focus_where_the_local_command_does() {
     use FloatState::{Collapsed, Normal};
     use HostFocus::{Follows, Stays};

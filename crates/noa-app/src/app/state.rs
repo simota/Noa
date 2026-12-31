@@ -315,28 +315,8 @@ impl TabPlace {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyboardOwner {
-    Pane(PaneId),
-    Overlay,
-}
-
-impl KeyboardOwner {
-    pub(super) fn is_now_in(
-        self,
-        was_in: WindowId,
-        tab_of: impl FnOnce(PaneId) -> Option<WindowId>,
-    ) -> Option<WindowId> {
-        match self {
-            Self::Pane(pane) => tab_of(pane),
-            Self::Overlay => Some(was_in),
-        }
-    }
-}
-
 pub(super) struct HeldFocus {
     pane: PaneId,
-    pub(super) owner: KeyboardOwner,
     place: TabPlace,
     #[cfg(target_os = "macos")]
     window: Arc<Window>,
@@ -348,11 +328,6 @@ impl App {
         let state = self.windows.get(&tab)?;
         Some(HeldFocus {
             pane: state.focused_pane,
-            owner: if self.overlay_has_the_keyboard(tab) {
-                KeyboardOwner::Overlay
-            } else {
-                KeyboardOwner::Pane(state.focused_pane)
-            },
             place: TabPlace {
                 tab,
                 group: state.group,
@@ -363,16 +338,12 @@ impl App {
     }
 
     pub(super) fn keep_held_focus(&mut self, held: HeldFocus) {
-        let tab_of = |pane| {
-            let mut tabs = self.windows.iter();
-            let (tab, _) = tabs.find(|(_, state)| state.surfaces.contains_key(&pane))?;
-            Some(*tab)
-        };
-        let follows_to = held
-            .owner
-            .is_now_in(held.place.tab, tab_of)
-            .and_then(|tab| {
-                let group = self.windows.get(&tab)?.group;
+        let follows_to = self
+            .windows
+            .iter()
+            .find(|(_, state)| state.surfaces.contains_key(&held.pane))
+            .and_then(|(&tab, state)| {
+                let group = state.group;
                 held.place
                     .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
             });

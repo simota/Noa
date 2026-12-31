@@ -26,6 +26,8 @@ const NEW_PANE: u64 = 90;
 const QUEUE_CAP: usize = 256;
 const UNSUPPORTED: i64 = -32018;
 const STALE_REVISION: i64 = -32021;
+const HOST_BUSY: i64 = -32022;
+const BUSY_WINDOW: u64 = 8;
 const SCOPE_DENIED: i64 = -32003;
 const INVALID_PARAMS: i64 = -32602;
 
@@ -103,6 +105,9 @@ impl IpcBackend for Backend {
     ) -> Result<LayoutApplied, IpcError> {
         if expected_revision.is_some_and(|expected| expected != REVISION) {
             return Err(IpcError::StaleRevision { current: REVISION });
+        }
+        if window_group == BUSY_WINDOW {
+            return Err(IpcError::HostBusy);
         }
         let creates_pane = matches!(
             change,
@@ -872,6 +877,33 @@ fn a_stale_revision_is_refused_with_the_current_one() {
     ));
     params.expected_revision = None;
     assert_eq!(client.apply_layout(&params).unwrap().revision, REVISION + 1);
+}
+
+#[test]
+fn a_move_refused_for_something_open_at_the_host_has_its_own_error() {
+    let host = Host::start(true);
+    let change = json!({ "type": "moveTabToNewWindow", "windowId": "10" });
+    let reply = host.raw(&["control", "input"]).call(
+        "noa.layout.apply",
+        json!({ "windowGroupId": BUSY_WINDOW.to_string(), "change": change }),
+    );
+    assert_code(&reply, HOST_BUSY);
+
+    let refused = host
+        .client(&["control", "input"])
+        .apply_layout(&ApplyLayoutParams {
+            window_group_id: WireId(BUSY_WINDOW),
+            expected_revision: None,
+            change: LayoutChange::MoveTabToNewWindow {
+                window_id: WireId(10),
+            },
+        });
+    let Err(ClientError::Rpc { code, message }) = refused else {
+        panic!("the move was {refused:?}");
+    };
+    assert_eq!(code, HOST_BUSY);
+    assert_eq!(message, "busy: something is open at the host");
+    assert!(host.backend.applied.lock().unwrap().is_empty());
 }
 
 #[test]

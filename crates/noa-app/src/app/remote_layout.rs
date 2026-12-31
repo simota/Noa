@@ -9,6 +9,7 @@ use noa_ipc::layout::{
 };
 use noa_ipc::{IpcError, WireId};
 
+use super::keyboard_owner::move_sessions;
 use super::*;
 use crate::debounce::Throttle;
 use crate::floating::{Float, FloatAnchor, FloatState, MAX_PER_ANCHOR};
@@ -639,6 +640,9 @@ impl App {
             _ => None,
         };
         let created = self.change_layout(event_loop, group, change)?;
+        if let Some((window, _)) = created {
+            self.withdraw_close_question(window);
+        }
         let pane_id = created.map(|(window, pane)| WireId::from(self.mint_ipc_pane(window, pane)));
         self.publish_ipc_snapshots();
         let moved_to = moved_tab
@@ -679,7 +683,10 @@ impl App {
             }
             LayoutChange::MoveTabToNewWindow { window_id } => {
                 let window = self.remote_layout.tab(group, window_id)?;
-                self.move_tab_to_new_window(event_loop, window, HostFocus::Stays);
+                move_sessions(self, &[window], |app| {
+                    app.move_tab_to_new_window(event_loop, window, HostFocus::Stays);
+                    Ok(())
+                })?;
                 let group_of = |id| self.windows.get(&id).map(|state| state.group.0);
                 let has_siblings = self
                     .window_order
@@ -821,23 +828,21 @@ impl App {
             ));
         }
         let direction = direction_of(edge);
-        let moved = if source_window == target_window {
-            self.commit_pane_move(source_window, pane, target, direction, HostFocus::Stays)
-        } else {
-            self.move_pane_to_tab_at(
-                event_loop,
-                source_window,
-                pane,
-                target_window,
-                DestPlacement::Insert(target, direction),
-                HostFocus::Stays,
-            )
-        };
-        if moved {
-            Ok(())
-        } else {
-            Err(no_room_for_a_pane())
-        }
+        move_sessions(self, &[source_window, target_window], |app| {
+            let moved = if source_window == target_window {
+                app.commit_pane_move(source_window, pane, target, direction, HostFocus::Stays)
+            } else {
+                app.move_pane_to_tab_at(
+                    event_loop,
+                    source_window,
+                    pane,
+                    target_window,
+                    DestPlacement::Insert(target, direction),
+                    HostFocus::Stays,
+                )
+            };
+            moved.then_some(()).ok_or_else(no_room_for_a_pane)
+        })
     }
 
     fn open_tab_remotely(
@@ -913,6 +918,7 @@ impl App {
                 if let Some(target) = target() {
                     self.try_cycle_float_anchor(window, target)
                         .map_err(|_| no_room_for_a_float())?;
+                    self.withdraw_close_question(window);
                 }
             }
         }

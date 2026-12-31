@@ -323,10 +323,12 @@ impl Worker {
     }
 
     fn let_go_of_unused_links(&mut self, now: Instant) {
-        for name in self.held.take_ended(now) {
-            if let Ok(viewing) = &self.viewing {
-                viewing.disconnect(&name);
+        let ended = self.held.take_ended(now);
+        if let (Ok(viewing), false) = (&self.viewing, ended.is_empty()) {
+            for name in &ended {
+                viewing.disconnect(name);
             }
+            self.connect_held();
         }
     }
 

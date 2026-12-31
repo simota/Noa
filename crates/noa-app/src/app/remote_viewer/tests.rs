@@ -74,6 +74,7 @@ enum Did {
 struct Hub {
     listed: Vec<(DeviceName, char, bool)>,
     links: HashMap<DeviceName, LinkNow>,
+    slots: usize,
     notices: Option<Notices>,
 }
 
@@ -121,8 +122,11 @@ impl Viewing for Started {
             let _ = request.unwrap();
             return Err(Reason::NotTrusted);
         }
-        self.0.did.send(Did::Connect(name.to_string())).unwrap();
         let mut hub = self.0.hub.lock();
+        if !hub.links.contains_key(name) && hub.links.len() >= hub.slots {
+            return Err(reason_of(ConnectError::TooMany));
+        }
+        self.0.did.send(Did::Connect(name.to_string())).unwrap();
         let links = &mut hub.links;
         links
             .entry(name.clone())
@@ -173,6 +177,7 @@ impl World {
             hub: Arc::new(Mutex::new(Hub {
                 listed: Vec::new(),
                 links: HashMap::new(),
+                slots: noa_remote::viewer::MAX_CONNECTED,
                 notices: None,
             })),
             store: Arc::new(TrustStore::new(&directory.0)),
@@ -608,6 +613,27 @@ fn two_panes_of_a_device_share_one_link_until_both_are_closed() {
 
     drop(second);
     world.does(&[disconnect("home")]);
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn a_device_that_waits_for_a_slot_is_connected_once_another_lets_go() {
+    let mut world = World::with_home_approved(Duration::ZERO);
+    world.approve("studio", 'C');
+    world.lists(&[("home", 'B', true), ("studio", 'C', true)]);
+    world.fake.hub.lock().slots = 1;
+    let home = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    let studio = world.viewer.lease(&name("studio")).unwrap();
+    until("the reason", || {
+        studio.problem().as_deref() == Some("16 devices are connected")
+    });
+
+    drop(home);
+    world.does(&[disconnect("home"), connect("studio")]);
+    until("the next reason", || {
+        studio.problem().as_deref() == Some("connecting")
+    });
     world.ends(&[Did::End]);
 }
 

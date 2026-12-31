@@ -980,9 +980,12 @@ impl App {
             &surface.terminal,
             "Noa restarted there. Nothing is attached.",
         );
-        let is_last_pane = self.window_order == [window_id]
-            && window.pane_count() <= 1
-            && !window.is_float(pane_id);
+        let is_last_pane = self.window_order == [window_id] && window.pane_count() <= 1;
+        let closes = old_row_closes(
+            is_last_pane,
+            &window.floats,
+            &self.stowed_orphans(window_id, None),
+        );
         let source = match place {
             Ok(RemotePlace::Address(endpoint)) => Some(RemoteSource::Address(endpoint)),
             Ok(RemotePlace::Device(name)) => self.lease_device(&name).map(RemoteSource::Device),
@@ -991,7 +994,7 @@ impl App {
         let Some(source) = source else {
             return;
         };
-        if !is_last_pane {
+        if closes {
             self.close_pane_after_pty_exit(event_loop, window_id, pane_id);
         }
         let Some(window_id) = self.focused.filter(|id| self.windows.contains_key(id)) else {
@@ -1847,6 +1850,14 @@ fn remote_warning_message(endpoint: &crate::remote_attach::RemoteEndpoint) -> St
     )
 }
 
+fn old_row_closes(
+    is_last_pane: bool,
+    floats: &crate::floating::FloatSet,
+    workers_elsewhere: &[(WindowId, PaneId)],
+) -> bool {
+    !is_last_pane && floats.is_empty() && workers_elsewhere.is_empty()
+}
+
 fn write_remote_status(terminal: &Arc<Mutex<Terminal>>, message: &str) {
     let mut terminal = terminal.lock();
     let mut stream = noa_vt::Stream::new();
@@ -1925,6 +1936,39 @@ mod tests {
             );
             let asked = create_pane(&access, &again.server_instance, choice);
             assert!(asked.is_err_and(|error| error.starts_with("Remote pane creation failed")));
+        }
+    }
+
+    #[test]
+    fn a_float_opened_while_an_old_row_waits_keeps_its_tab() {
+        use crate::floating::{FloatLayout, FloatMetrics, FloatSet};
+        let (waiting, float) = (PaneId::new(1), PaneId::new(2));
+        let area = PaneRectApp::new(0, 0, 1000, 600);
+        let panes = [(waiting, area)];
+        let layout = FloatLayout {
+            tab: area,
+            window: area,
+            panes: &panes,
+            zoomed: None,
+            pane_anchors_hidden: false,
+        };
+        let metrics = FloatMetrics {
+            cell_w: 10,
+            cell_h: 20,
+            pad_w: 0,
+            pad_h: 0,
+            pad_left: 0,
+        };
+        let mut floats = FloatSet::default();
+        assert!(old_row_closes(false, &floats, &[]));
+        assert!(!old_row_closes(true, &floats, &[]));
+        let worker = (WindowId::from(1u64), float);
+        assert!(!old_row_closes(false, &floats, &[worker]));
+
+        floats.create(float, waiting, &layout, metrics).unwrap();
+        for _anchor in ["pane", "tab", "window"] {
+            assert!(!old_row_closes(false, &floats, &[]));
+            floats.cycle_anchor(float, &layout, metrics).unwrap();
         }
     }
 

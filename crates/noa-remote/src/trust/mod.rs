@@ -3,7 +3,7 @@ mod fingerprint;
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -171,16 +171,15 @@ impl TrustStore {
     }
 
     pub fn revision(&self) -> Result<Revision, TrustError> {
-        let found = metadata(&self.file)?;
-        Ok(Revision(found.map(|found| FileIdentity {
-            inode: found.ino(),
-            size: found.size(),
-            changed: (found.ctime(), found.ctime_nsec()),
-        })))
+        let Some((identity, bytes)) = read(&self.file)? else {
+            return Ok(Revision(None));
+        };
+        self.parse(&bytes)?;
+        Ok(Revision(Some(identity)))
     }
 
     fn load(&self) -> Result<Contents, TrustError> {
-        read(&self.file)?.map_or_else(|| Ok(Contents::default()), |bytes| self.parse(&bytes))
+        read(&self.file)?.map_or_else(|| Ok(Contents::default()), |(_, bytes)| self.parse(&bytes))
     }
 
     fn parse(&self, bytes: &[u8]) -> Result<Contents, TrustError> {
@@ -252,18 +251,20 @@ impl TrustStore {
     }
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
-    match fs::read(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        result => result.map(Some).doing("cannot read", path),
-    }
-}
-
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>, TrustError> {
-    match fs::metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        result => result.map(Some).doing("cannot read", path),
-    }
+fn read(path: &Path) -> Result<Option<(FileIdentity, Vec<u8>)>, TrustError> {
+    let mut file = match File::open(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result.doing("cannot read", path)?,
+    };
+    let found = file.metadata().doing("cannot read", path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).doing("cannot read", path)?;
+    let identity = FileIdentity {
+        inode: found.ino(),
+        size: found.size(),
+        changed: (found.ctime(), found.ctime_nsec()),
+    };
+    Ok(Some((identity, bytes)))
 }
 
 fn remove_if_present(path: &Path) -> Result<(), TrustError> {

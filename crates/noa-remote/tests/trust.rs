@@ -614,6 +614,7 @@ fn assert_grants_nothing_and_stays(directory: &Directory, text: &str, is_newer: 
     let office = name("office");
     let mut results = vec![
         ("list", store.list().map(drop)),
+        ("revision", store.revision().map(drop)),
         (
             "approved request",
             store.request(Role::Viewer, &office, &key(1)).map(drop),

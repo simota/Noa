@@ -1277,7 +1277,7 @@ pub(super) enum ConfirmAction {
         accepted: Vec<WindowId>,
     },
     /// Tell that a close question was withdrawn, until the next key is in.
-    CloseWithdrawn { is_over: bool },
+    CloseWithdrawn { goes_to: Option<WindowId> },
 }
 
 /// What a "Review Windows" pass is for.

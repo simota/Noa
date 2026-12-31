@@ -537,14 +537,13 @@ impl App {
         let Some(pending) = self.ipc_pending.lock().remove(&request_id) else {
             return;
         };
-        let asked_from = self.focused;
+        let asked_from = self.os_focused.or(self.focused);
         let result = self.execute_ipc_action(event_loop, pending.action);
-        let withdrawn = withdraw_close_question(&mut self.confirm_dialog, &result);
-        let now_in = result.as_ref().ok().and(self.focused);
-        let moved = notice_follows(&mut self.confirm_dialog, asked_from, now_in);
-        for window_id in withdrawn.into_iter().chain(moved) {
-            self.request_window_redraw(window_id);
+        withdraw_close_question(&mut self.confirm_dialog, &result);
+        if result.is_ok() {
+            notice_follows(&mut self.confirm_dialog, asked_from, self.focused);
         }
+        self.sync_notice();
         let _ = pending.reply.send(result);
     }
 

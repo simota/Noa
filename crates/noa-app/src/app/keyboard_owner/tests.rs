@@ -1,4 +1,4 @@
-use std::mem::discriminant;
+use std::{iter::repeat, mem::discriminant};
 
 use noa_grid::kitty_clipboard::KittyClipboardRequest;
 use noa_ipc::WireId;
@@ -358,7 +358,8 @@ fn what_names_a_pane_of_another_tab_refuses_a_move_there_too() {
     }
 }
 
-const NOTICE: ConfirmAction = ConfirmAction::CloseWithdrawn { is_over: false };
+const NOTICE: ConfirmAction = ConfirmAction::CloseWithdrawn { goes_to: None };
+const CHANGED: &str = "The windows changed. Close again if you still want to.";
 
 fn close_questions() -> Vec<(&'static str, ConfirmAction)> {
     questions_about_tab_1()
@@ -380,28 +381,14 @@ fn asked(action: ConfirmAction) -> Option<ConfirmDialogSession> {
 }
 
 fn carried_out_changes() -> [Result<IpcActionReply, IpcError>; 3] {
-    let changed = |pane_id| LayoutApplied {
-        pane_id,
-        revision: 8,
-    };
-    [
-        Ok(IpcActionReply::NewPane(5)),
-        Ok(IpcActionReply::LayoutApplied(changed(None))),
-        Ok(IpcActionReply::LayoutApplied(changed(Some(WireId(5))))),
-    ]
+    let revision = 8;
+    let changed = |pane_id| IpcActionReply::LayoutApplied(LayoutApplied { pane_id, revision });
+    let new_pane = IpcActionReply::NewPane(5);
+    [new_pane, changed(None), changed(Some(WireId(5)))].map(Ok)
 }
 
 fn typed(text: &str) -> Key {
     Key::Character(text.into())
-}
-
-fn is_a_notice(dialog: &Option<ConfirmDialogSession>) -> bool {
-    dialog.as_ref().is_some_and(|session| {
-        matches!(session.action, ConfirmAction::CloseWithdrawn { .. })
-            && session.window_id == tab(1)
-            && session.message == "The windows changed. Close again if you still want to."
-            && session.hint == "Press any key"
-    })
 }
 
 #[test]
@@ -410,50 +397,41 @@ fn a_carried_out_change_leaves_a_notice_in_place_of_each_close_question() {
     for change in carried_out_changes() {
         for (name, action) in close_questions() {
             let mut dialog = asked(action);
-            let redrawn = withdraw_close_question(&mut dialog, &change);
-            assert_eq!(redrawn, Some(tab(1)), "{name}");
-            assert!(is_a_notice(&dialog), "{name}");
-            assert_eq!(withdraw_close_question(&mut dialog, &change), None);
-            assert!(is_a_notice(&dialog), "{name}");
+            for _ in 0..2 {
+                withdraw_close_question(&mut dialog, &change);
+                assert!(notice(&mut dialog).is_some(), "{name}");
+                let shown = dialog.as_ref().unwrap();
+                let told = (shown.window_id, shown.message.as_str(), shown.hint.as_str());
+                assert_eq!(told, (tab(1), CHANGED, "Press any key"), "{name}");
+            }
         }
     }
 }
 
 #[test]
-fn a_close_question_stays_when_no_window_was_changed_from_afar() {
+fn a_question_stays_unless_it_would_close_what_was_changed_from_afar() {
     let unchanged = [
         Err(IpcError::HostBusy),
         Err(IpcError::StaleRevision { current: 7 }),
         Err(IpcError::Internal("failed to spawn tab".to_string())),
         Ok(IpcActionReply::Ok),
     ];
-    for reply in unchanged {
-        for (name, action) in close_questions() {
-            let asked_about = discriminant(&action);
-            let mut dialog = asked(action);
-            assert_eq!(withdraw_close_question(&mut dialog, &reply), None);
-            let session = dialog.unwrap();
-            assert_eq!(discriminant(&session.action), asked_about, "{name}");
-            assert_eq!(session.message, "Close it?", "{name}");
-        }
-    }
-}
-
-#[test]
-fn a_question_that_closes_nothing_outlives_a_change() {
     let mut others = questions_about_tab_1();
     others.retain(|(name, _)| !name.starts_with("close"));
     let text = String::new();
-    others.push((
-        "write the clipboard",
-        ConfirmAction::ClipboardWrite { text },
-    ));
-    for (name, action) in others {
+    others.push(("write a clipboard", ConfirmAction::ClipboardWrite { text }));
+    let close_questions = close_questions().into_iter().zip(repeat(&unchanged[..]));
+    let changes = carried_out_changes();
+    let others = others.into_iter().zip(repeat(&changes[..]));
+    for ((name, action), replies) in close_questions.chain(others) {
+        let asked_about = discriminant(&action);
         let mut dialog = asked(action);
-        for change in carried_out_changes() {
-            assert_eq!(withdraw_close_question(&mut dialog, &change), None);
+        for reply in replies {
+            withdraw_close_question(&mut dialog, reply);
         }
-        assert_eq!(dialog.unwrap().message, "Close it?", "{name}");
+        let session = dialog.unwrap();
+        assert_eq!(discriminant(&session.action), asked_about, "{name}");
+        assert_eq!(session.message, "Close it?", "{name}");
     }
 }
 
@@ -478,19 +456,12 @@ fn a_close_question_nobody_withdrew_takes_the_keys_it_always_took() {
 
 #[test]
 fn the_notice_goes_with_the_next_key_and_confirms_nothing() {
-    let notice = NOTICE;
-    for key in [
-        Key::Named(NamedKey::Enter),
-        Key::Named(NamedKey::Escape),
-        Key::Named(NamedKey::ArrowUp),
-        typed("y"),
-        typed("t"),
-        typed("x"),
-    ] {
-        assert_eq!(notice.answer_to(&key), Some((false, false)), "{key:?}");
+    let named = [NamedKey::Enter, NamedKey::Escape, NamedKey::ArrowUp].map(Key::Named);
+    for key in named.into_iter().chain(["y", "t", "x"].map(typed)) {
+        assert_eq!(NOTICE.answer_to(&key), Some((false, false)), "{key:?}");
     }
     for modifier in [NamedKey::Shift, NamedKey::Control, NamedKey::Super] {
-        assert_eq!(notice.answer_to(&Key::Named(modifier)), None);
+        assert_eq!(NOTICE.answer_to(&Key::Named(modifier)), None);
     }
 }
 
@@ -499,39 +470,50 @@ fn a_menu_shortcut_only_ends_the_notice_and_the_rest_of_its_key_reaches_no_shell
     assert!(NOTICE.ignores_key_repeat());
     let v = PhysicalKey::Code(KeyCode::KeyV);
     let (mut dialog, mut held) = (asked(NOTICE), HashSet::new());
-    for repeat in [true, false] {
-        let notice = notice_in(&mut dialog, Some(tab(1)));
-        assert!(notice_takes_shortcut(notice, &mut held, v, repeat));
-        assert_eq!(dialog.as_ref().unwrap().action.is_over(), !repeat);
+    for (typed_in, repeat, is_taken, is_over) in [
+        (2, false, false, false),
+        (1, true, true, false),
+        (1, false, true, true),
+        (1, true, true, true),
+    ] {
+        let typed_in = Some(tab(typed_in));
+        let taken = notice_takes_shortcut(&mut dialog, typed_in, &mut held, v, repeat);
+        assert_eq!((taken, dialog.is_none()), (is_taken, is_over));
     }
-    assert!(notice_takes_shortcut(None, &mut held, v, true));
     for (pressed, repeat, is_swallowed) in [(true, true, true), (false, false, true)] {
         let swallowed = swallow_held_pane_close_key(&mut held, v, pressed, repeat);
         assert_eq!(swallowed, is_swallowed);
     }
-    assert!(!notice_takes_shortcut(None, &mut held, v, false));
+    let pressed_anew = notice_takes_shortcut(&mut dialog, Some(tab(1)), &mut held, v, false);
+    assert!(!pressed_anew);
 }
 
 #[test]
-fn the_notice_goes_with_the_keyboard_to_each_tab_added_in_front() {
-    let mut dialog = asked(ConfirmAction::Quit);
-    notice_follows(&mut dialog, Some(tab(1)), Some(tab(2)));
+fn the_notice_goes_to_a_tab_added_in_front_once_that_tab_has_the_keyboard() {
+    let (host, added, last) = (Some(tab(1)), Some(tab(2)), Some(tab(3)));
+    let mut dialog = asked(NOTICE);
+    notice_follows(&mut dialog, last, added);
+    notice_arrives(&mut dialog, added);
     assert_eq!(dialog.as_ref().unwrap().window_id, tab(1));
-    withdraw_close_question(&mut dialog, &Ok(IpcActionReply::NewPane(5)));
-    for (was_in, is_in, shown_in) in [(1, 2, 2), (2, 3, 3), (1, 4, 3)] {
-        notice_follows(&mut dialog, Some(tab(was_in)), Some(tab(is_in)));
-        assert!(notice_in(&mut dialog, Some(tab(shown_in))).is_some());
+    notice_follows(&mut dialog, host, added);
+    notice_follows(&mut dialog, added, last);
+    for (keyboard_is_in, shown_in) in [(host, 1), (None, 1), (added, 1), (last, 3), (host, 3)] {
+        notice_arrives(&mut dialog, keyboard_is_in);
+        assert_eq!(dialog.as_ref().unwrap().window_id, tab(shown_in));
     }
 }
 
 #[test]
-fn an_input_method_that_takes_a_key_ends_the_notice_once_the_key_is_through() {
-    let event_loop = include_str!("../event_loop.rs");
-    for (path, call) in [
-        ("fn on_ime_event(", "CloseWithdrawn { is_over: true }"),
-        ("fn about_to_wait(", "self.end_notice()"),
+fn no_input_method_takes_a_key_from_the_notice() {
+    let (event_loop, ipc) = (include_str!("../event_loop.rs"), include_str!("../ipc.rs"));
+    let owner = include_str!("../keyboard_owner.rs");
+    for (source, path, call) in [
+        (event_loop, "fn window_event(", "self.sync_notice()"),
+        (event_loop, "fn about_to_wait(", "self.sync_notice()"),
+        (ipc, "fn handle_ipc_action(", "self.sync_notice()"),
+        (owner, "fn sync_notice(", "window.set_ime_allowed(false)"),
     ] {
-        let body = &event_loop[event_loop.find(path).unwrap()..];
+        let body = &source[source.find(path).unwrap()..];
         assert!(body[..body.find("\n    }\n").unwrap()].contains(call));
     }
 }

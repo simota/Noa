@@ -4,7 +4,7 @@
 use super::applescript::{
     closes_held_pane_exempt, ime_event_types_text, swallow_held_pane_close_key,
 };
-use super::keyboard_owner::{notice_in, notice_takes_shortcut};
+use super::keyboard_owner::notice_takes_shortcut;
 use super::*;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
@@ -238,9 +238,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_app_command(event_loop, command, CommandOrigin::App)
             }
             UserEvent::MenuShortcut(command, key, repeat) => {
-                let held_keys = &mut self.held_pane_close_keys;
-                let notice = notice_in(&mut self.confirm_dialog, self.os_focused);
-                if !notice_takes_shortcut(notice, held_keys, key, repeat) {
+                let (dialog, held) = (&mut self.confirm_dialog, &mut self.held_pane_close_keys);
+                if !notice_takes_shortcut(dialog, self.os_focused, held, key, repeat) {
                     self.user_event(event_loop, UserEvent::AppCommand(command));
                 }
             }
@@ -642,6 +641,7 @@ impl ApplicationHandler<UserEvent> for App {
         // closed must not inherit a held lead surrogate.
         #[cfg(target_os = "macos")]
         self.sync_ime_input_target(self.tab_hosts.get(&window_id).copied().unwrap_or(window_id));
+        self.sync_notice();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -653,12 +653,12 @@ impl ApplicationHandler<UserEvent> for App {
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).
         self.sync_applescript_snapshot();
-        self.end_notice();
         // Menus, IPC and scripts open modals outside a window event.
         #[cfg(target_os = "macos")]
         for window_id in self.windows.keys().copied().collect::<Vec<_>>() {
             self.sync_ime_input_target(window_id);
         }
+        self.sync_notice();
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
@@ -738,14 +738,6 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
-    fn end_notice(&mut self) {
-        let is_over = |notice: &mut ConfirmDialogSession| notice.action.is_over();
-        if let Some(notice) = self.confirm_dialog.take_if(is_over) {
-            self.drop_ime_composition(notice.window_id);
-            self.request_window_redraw(notice.window_id);
-        }
-    }
-
     /// End a composition `window_id` has open, in a modal or its focused
     /// pane, as it stops getting the keys: on a focus loss, or as it goes
     /// behind another tab of its OS window. Left open, it keeps
@@ -2522,11 +2514,6 @@ impl App {
             && let Some(state) = self.windows.get(&window_id)
         {
             self.sent_ime_cursor_areas.clear(state.window.id());
-        }
-        if ime_event_types_text(&event)
-            && let Some(notice) = notice_in(&mut self.confirm_dialog, Some(window_id))
-        {
-            notice.action = ConfirmAction::CloseWithdrawn { is_over: true };
         }
         // The modal layers own the keyboard in the same order as
         // `KeyboardInput`: confirm dialog → search prompt → palette → rename.

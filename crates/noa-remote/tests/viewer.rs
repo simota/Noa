@@ -46,7 +46,7 @@ impl TempDir {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         loop {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("v{}-{number}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("v'{}-{number}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -139,7 +139,7 @@ impl World {
     }
 
     fn open_the_hub(&mut self) {
-        self.open_the_hub_with(str::to_owned);
+        self.open_the_hub_with(&[], str::to_owned);
     }
 
     fn open_a_hub_that_never_stops_listing(&mut self) {
@@ -153,7 +153,7 @@ impl World {
         };
         let devices: Vec<Value> = self.devices.iter().map(device).collect();
         let list = serde_json::json!({ "event": "devices", "devices": devices });
-        self.open_the_hub_with(|forced| {
+        self.open_the_hub_with(&[], |forced| {
             format!(
                 "if [ \"$SSH_ORIGINAL_COMMAND\" = \"noa-hub list\" ]; \
                  then exec /usr/bin/yes '{list}'; else {forced}; fi"
@@ -163,16 +163,15 @@ impl World {
 
     fn open_a_hub_that_can_hold_its_list(&mut self) {
         let (hold, asked) = (self.path("hold"), self.path("asked"));
-        let (hold, asked) = (hold.display(), asked.display());
-        self.open_the_hub_with(|forced| {
+        self.open_the_hub_with(&[&hold, &asked], |forced| {
             format!(
                 "if [ \"$SSH_ORIGINAL_COMMAND\" = \"noa-hub list\" ]; \
-                 then while [ -e '{hold}' ]; do : > '{asked}'; /bin/sleep 0.05; done; fi; {forced}"
+                 then while [ -e \"$1\" ]; do : > \"$2\"; /bin/sleep 0.05; done; fi; {forced}"
             )
         });
     }
 
-    fn open_the_hub_with(&mut self, script: impl Fn(&str) -> String) {
+    fn open_the_hub_with(&mut self, paths: &[&Path], script: impl Fn(&str) -> String) {
         let home = self.path("hub");
         let lines = fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
         for (name, key) in &self.devices {
@@ -181,7 +180,9 @@ impl World {
                 .find(|line| line.ends_with(&key.public().to_string()));
             let forced = line.unwrap().split('"').nth(1).unwrap();
             let home_variable = format!("HOME={}", home.display());
-            let session = [&home_variable, "/bin/sh", "-c", &script(forced)];
+            let script = script(forced);
+            let mut session = vec![&home_variable, "/bin/sh", "-c", &script, "sh"];
+            session.extend(paths.iter().map(|path| path.to_str().unwrap()));
             let sshd = InnerSshd::install(
                 &PrivateDir::open(&home.join(name)).unwrap(),
                 &self.hub_key,

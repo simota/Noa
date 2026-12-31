@@ -44,6 +44,7 @@ pub const DEFAULT_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_SEED_TIMEOUT: Duration = Duration::from_secs(10);
+const SHORTEST_READ_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 // The server sends a capped `getText` response (up to ~1 MiB after JSON
 // wrapping) as a single unfragmented text frame, so the frame bound must be
@@ -204,7 +205,10 @@ impl Endpoint {
         match self {
             Self::Tcp { .. } => connect_websocket(attach_url, timeout),
             #[cfg(unix)]
-            Self::Unix(path) => connect_unix_websocket(path, ATTACH_PATH, timeout),
+            Self::Unix(path) => {
+                let deadline = Instant::now() + timeout;
+                unix_websocket(open_unix_by(path, deadline)?, ATTACH_PATH, deadline)
+            }
         }
     }
 
@@ -215,6 +219,12 @@ impl Endpoint {
             Self::Unix(_) => validate_attach_path(attach_url),
         }
     }
+}
+
+enum NotificationRead {
+    Kept,
+    Skipped,
+    Idle,
 }
 
 /// A connected JSON-RPC control client. Reconnect/backoff belongs to
@@ -258,14 +268,38 @@ impl Client {
         requested_scopes: ScopeSet,
     ) -> Result<Self, ClientError> {
         require_token(token)?;
-        if !path.is_absolute() {
-            return Err(ClientError::InvalidInput(
-                "Unix socket path must be absolute".to_string(),
-            ));
-        }
-        let socket = connect_unix_websocket(path, "/", CONNECT_TIMEOUT)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let stream = open_unix_by(path, deadline)?;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+    }
+
+    #[cfg(unix)]
+    pub fn open_unix(path: &Path, timeout: Duration) -> Result<UnixStream, ClientError> {
+        open_unix_by(path, Instant::now() + timeout)
+    }
+
+    #[cfg(unix)]
+    pub fn connect_unix_over(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+    ) -> Result<Self, ClientError> {
+        require_token(token)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+    }
+
+    #[cfg(unix)]
+    fn hello_over_unix(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+        deadline: Instant,
+    ) -> Result<Self, ClientError> {
         Self::hello(
-            socket,
+            unix_websocket(stream, "/", deadline)?,
             Endpoint::Unix(path.to_path_buf()),
             token,
             requested_scopes,
@@ -679,37 +713,60 @@ impl Client {
                 return Ok(None);
             }
             set_socket_read_timeout(&mut self.socket, remaining)?;
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    let value: Value = serde_json::from_str(&text).map_err(|_| {
-                        ClientError::Protocol("control message is not valid JSON".to_string())
-                    })?;
-                    // A late response to a request that already gave up has
-                    // no owner left; skip it.
-                    if let Ok(notification) = parse_notification(value) {
-                        self.push_notification(notification);
-                        return Ok(self.pop_notification());
-                    }
-                }
-                Ok(Message::Ping(payload)) => self
-                    .socket
-                    .send(Message::Pong(payload))
-                    .map_err(ClientError::transport)?,
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => return Err(ClientError::closed(frame)),
-                Ok(_) => {
-                    return Err(ClientError::Protocol(
-                        "control channel received a non-text data frame".to_string(),
-                    ));
-                }
-                Err(tungstenite::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(ClientError::transport(error)),
+            match self.read_notification()? {
+                NotificationRead::Kept => return Ok(self.pop_notification()),
+                NotificationRead::Skipped => {}
+                NotificationRead::Idle => return Ok(None),
             }
+        }
+    }
+
+    pub fn received_notification(&mut self) -> Result<Option<Notification>, ClientError> {
+        if let Some(notification) = self.pop_notification() {
+            return Ok(Some(notification));
+        }
+        set_socket_read_timeout(&mut self.socket, SHORTEST_READ_TIMEOUT)?;
+        loop {
+            match self.read_notification()? {
+                NotificationRead::Kept => return Ok(self.pop_notification()),
+                NotificationRead::Skipped => {}
+                NotificationRead::Idle => return Ok(None),
+            }
+        }
+    }
+
+    fn read_notification(&mut self) -> Result<NotificationRead, ClientError> {
+        match self.socket.read() {
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(&text).map_err(|_| {
+                    ClientError::Protocol("control message is not valid JSON".to_string())
+                })?;
+                // A late response to a request that already gave up has
+                // no owner left; skip it.
+                if let Ok(notification) = parse_notification(value) {
+                    self.push_notification(notification);
+                    return Ok(NotificationRead::Kept);
+                }
+                Ok(NotificationRead::Skipped)
+            }
+            Ok(Message::Ping(payload)) => {
+                self.socket
+                    .send(Message::Pong(payload))
+                    .map_err(ClientError::transport)?;
+                Ok(NotificationRead::Skipped)
+            }
+            Ok(Message::Pong(_)) => Ok(NotificationRead::Skipped),
+            Ok(Message::Close(frame)) => Err(ClientError::closed(frame)),
+            Ok(_) => Err(ClientError::Protocol(
+                "control channel received a non-text data frame".to_string(),
+            )),
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(NotificationRead::Idle)
+            }
+            Err(error) => Err(ClientError::transport(error)),
         }
     }
 
@@ -1240,17 +1297,25 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
 }
 
 #[cfg(unix)]
-fn connect_unix_websocket(
-    socket_path: &Path,
+fn open_unix_by(path: &Path, deadline: Instant) -> Result<UnixStream, ClientError> {
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidInput(
+            "Unix socket path must be absolute".to_string(),
+        ));
+    }
+    let path = path.to_path_buf();
+    run_with_deadline(deadline, "Unix socket connect", move || {
+        UnixStream::connect(path)
+    })
+}
+
+#[cfg(unix)]
+fn unix_websocket(
+    stream: UnixStream,
     url_path: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Socket, ClientError> {
-    let deadline = Instant::now() + timeout;
     let request = websocket_request(&format!("{UNIX_SOCKET_ORIGIN}{url_path}"))?;
-    let socket_path = socket_path.to_path_buf();
-    let stream = run_with_deadline(deadline, "Unix socket connect", move || {
-        UnixStream::connect(socket_path)
-    })?;
     websocket_handshake(request, Stream::Unix(stream), deadline)
 }
 
@@ -2633,6 +2698,53 @@ mod tests {
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
         assert_eq!(received, b"last words");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_that_arrived_together_are_received_without_a_wait_between_them() {
+        let (near, far) = UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut far = tungstenite::accept(far).unwrap();
+            let hello = far.read().unwrap().into_text().unwrap();
+            let id = serde_json::from_str::<Value>(&hello).unwrap()["id"].clone();
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "serverVersion": "0",
+                    "grantedScopes": [],
+                },
+            });
+            far.write(Message::Text(answer.to_string())).unwrap();
+            for method in ["noa.first", "noa.second"] {
+                let notification = serde_json::json!({ "jsonrpc": "2.0", "method": method });
+                far.write(Message::Text(notification.to_string())).unwrap();
+            }
+            far.flush().unwrap();
+            written_tx.send(()).unwrap();
+            far
+        });
+        let mut client =
+            Client::connect_unix_over(near, Path::new("/noa.sock"), "token", ScopeSet::empty())
+                .unwrap();
+        written_rx.recv().unwrap();
+        let mut received = || {
+            client
+                .received_notification()
+                .unwrap()
+                .map(|notification| match notification {
+                    Notification::Other { method, .. } => method,
+                    other => panic!("{other:?}"),
+                })
+        };
+        assert_eq!(received().as_deref(), Some("noa.first"));
+        assert_eq!(received().as_deref(), Some("noa.second"));
+        assert_eq!(received(), None);
+        drop(server.join().unwrap());
+        assert!(client.received_notification().is_err());
     }
 
     #[test]

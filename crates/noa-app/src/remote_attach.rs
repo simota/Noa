@@ -324,7 +324,7 @@ pub(crate) fn tab_title(
     }
 }
 
-fn reconnect_delay(attempt: u8) -> Duration {
+pub(crate) fn reconnect_delay(attempt: u8) -> Duration {
     debug_assert!(attempt >= 1);
     let exponent = u32::from(attempt.saturating_sub(1));
     INITIAL_RECONNECT_DELAY

@@ -1,0 +1,722 @@
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::{Broadcaster, IpcError};
+
+use super::*;
+use crate::remote_attach::device_tests::{
+    EchoShell, FakeLink, ForwardedServer, PATIENCE, wait_until,
+};
+
+const OTHER_INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+const END_AFTER_DROP: Duration = Duration::from_secs(2);
+const BEFORE_A_REQUEST_TIMES_OUT: Duration = Duration::from_secs(4);
+const DROPPED: &str =
+    r#"{"jsonrpc":"2.0","method":"noa.layout","params":{"dropped":true,"windows":[]}}"#;
+const UNREADABLE_LAYOUT: &str = r#"{"jsonrpc":"2.0","method":"noa.layout","params":{"windows":7}}"#;
+const NOT_JSON: &str = "layout";
+
+type OnApply =
+    Box<dyn Fn(Option<u64>, &LayoutChange) -> Result<LayoutApplied, IpcError> + Send + Sync>;
+
+struct Windows {
+    windows: Mutex<Vec<WindowLayout>>,
+    listings: AtomicUsize,
+    on_list: Box<dyn Fn() + Send + Sync>,
+    applied: Mutex<Vec<(u64, LayoutChange)>>,
+    on_apply: OnApply,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            windows: Mutex::new(vec![window(1, 1)]),
+            listings: AtomicUsize::new(0),
+            on_list: Box::new(|| {}),
+            applied: Mutex::default(),
+            on_apply: Box::new(|_, _| Ok(applied(2))),
+        }
+    }
+}
+
+impl Windows {
+    fn listings(&self) -> usize {
+        self.listings.load(Ordering::Acquire)
+    }
+
+    fn applied(&self) -> Vec<LayoutChange> {
+        let applied = self.applied.lock();
+        applied.iter().map(|(_, change)| change.clone()).collect()
+    }
+}
+
+impl IpcBackend for Windows {
+    fn capabilities(&self) -> Vec<&'static str> {
+        vec![CAPABILITY_REMOTE_WINDOWS_V1]
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        let windows = self.windows.lock().clone();
+        self.listings.fetch_add(1, Ordering::AcqRel);
+        (self.on_list)();
+        Ok(windows)
+    }
+
+    fn apply_layout(
+        &self,
+        group: WindowRef,
+        expected_revision: Option<u64>,
+        change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        self.applied.lock().push((group, change.clone()));
+        (self.on_apply)(expected_revision, &change)
+    }
+
+    fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
+        Arc::default()
+    }
+
+    fn get_text(
+        &self,
+        _: PaneRef,
+        _: noa_ipc::TextSource,
+        _: usize,
+    ) -> Result<TextResult, IpcError> {
+        Err(IpcError::Unsupported("get_text"))
+    }
+
+    fn get_grid(&self, _: PaneRef, _: u64, _: u64) -> Result<GridResult, IpcError> {
+        Err(IpcError::Unsupported("get_grid"))
+    }
+
+    fn send_text(&self, _: PaneRef, _: &str, _: bool, _: bool, _: bool) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("send_text"))
+    }
+
+    fn focus_pane(&self, _: PaneRef) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("focus_pane"))
+    }
+
+    fn new_tab(&self, _: Option<WindowRef>) -> Result<PaneRef, IpcError> {
+        Err(IpcError::Unsupported("new_tab"))
+    }
+
+    fn split(&self, _: PaneRef, _: noa_ipc::SplitDirection) -> Result<PaneRef, IpcError> {
+        Err(IpcError::Unsupported("split"))
+    }
+
+    fn close_pane(&self, _: PaneRef) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("close_pane"))
+    }
+}
+
+struct Host {
+    windows: Arc<Windows>,
+    broadcaster: Broadcaster,
+    forwarded: ForwardedServer,
+}
+
+impl Host {
+    fn start(name: &str) -> Self {
+        Self::with(name, Windows::default())
+    }
+
+    fn with(name: &str, windows: Windows) -> Self {
+        let instance = noa_ipc::server::server_instance_id();
+        Self::with_all(name, instance, windows, Broadcaster::new())
+    }
+
+    fn with_all(name: &str, instance: &str, windows: Windows, broadcaster: Broadcaster) -> Self {
+        let windows = Arc::new(windows);
+        let forwarded = ForwardedServer::start_as(
+            instance,
+            windows.clone(),
+            broadcaster.clone(),
+            &format!("ms-{name}"),
+            name,
+        );
+        Self {
+            windows,
+            broadcaster,
+            forwarded,
+        }
+    }
+
+    fn answers_on(&self, link: &FakeLink, token: &str) {
+        link.come_up(&self.forwarded.socket, token);
+    }
+
+    fn link(&self, token: &str) -> Arc<FakeLink> {
+        let link = FakeLink::down();
+        self.answers_on(&link, token);
+        link
+    }
+
+    fn sends_at_once(&self, times: usize, text: &str) {
+        let mut frame = vec![0x81, u8::try_from(text.len()).unwrap()];
+        assert!(text.len() < 126);
+        frame.extend_from_slice(text.as_bytes());
+        let relayed = self.forwarded.relayed.lock();
+        let mut near = relayed.last().unwrap();
+        near.write_all(&frame.repeat(times)).unwrap();
+    }
+
+    fn cuts_the_connection(&self) {
+        let relayed = self.forwarded.relayed.lock();
+        relayed.last().unwrap().shutdown(Shutdown::Both).unwrap();
+    }
+}
+
+fn window(group: u64, revision: u64) -> WindowLayout {
+    WindowLayout {
+        revision,
+        tabs: vec![noa_ipc::TabLayout {
+            auto_approve: false,
+            floats: Vec::new(),
+            operated_by: None,
+            root: noa_ipc::LayoutNode::Pane {
+                cols: 80,
+                pane_id: WireId(group * 10),
+                rows: 24,
+            },
+            title: "sh".to_owned(),
+            window_id: WireId(group),
+        }],
+        window_group_id: WireId(group),
+    }
+}
+
+fn applied(revision: u64) -> LayoutApplied {
+    LayoutApplied {
+        pane_id: None,
+        revision,
+    }
+}
+
+fn ratio(window: u64, path: &[SplitChild], ratio: f64) -> LayoutChange {
+    LayoutChange::SetRatio {
+        window_id: WireId(window),
+        path: path.to_vec(),
+        ratio,
+    }
+}
+
+fn equalize() -> LayoutChange {
+    LayoutChange::Equalize {
+        window_id: WireId(1),
+    }
+}
+
+fn replaced(windows: Vec<WindowLayout>) -> MirrorEvent {
+    MirrorEvent::Replaced {
+        instance: noa_ipc::server::server_instance_id().to_owned(),
+        windows,
+    }
+}
+
+fn away(reason: AwayReason) -> MirrorEvent {
+    MirrorEvent::Away { reason }
+}
+
+fn follow(link: &Arc<impl DeviceLink>) -> (MirrorSync, Receiver<MirrorEvent>) {
+    let (told, events) = crossbeam_channel::unbounded();
+    let sync = MirrorSync::start(link.clone(), move |event| {
+        let _ = told.send(event);
+    })
+    .unwrap();
+    (sync, events)
+}
+
+fn next<T>(received: &Receiver<T>) -> T {
+    received.recv_timeout(PATIENCE).unwrap()
+}
+
+type Answer = Receiver<Result<LayoutApplied, ApplyError>>;
+
+fn apply(sync: &MirrorSync, expected: Option<u64>, change: LayoutChange) -> Answer {
+    let (answer, answers) = crossbeam_channel::bounded(1);
+    sync.apply(
+        1,
+        expected,
+        change,
+        Box::new(move |result| answer.send(result).unwrap()),
+    );
+    answers
+}
+
+fn assert_ends_after_drop<L>(sync: MirrorSync, events: &Receiver<MirrorEvent>, link: &Arc<L>) {
+    let dropped = Instant::now();
+    drop(sync);
+    let has_ended = || {
+        Arc::strong_count(link) == 1
+            && events.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected)
+    };
+    while !has_ended() {
+        assert!(
+            dropped.elapsed() < END_AFTER_DROP,
+            "a thread is still there"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn gate() -> (Sender<()>, impl Fn() + Send + Sync + 'static) {
+    let (opens, opened) = crossbeam_channel::unbounded::<()>();
+    (opens, move || {
+        let _ = opened.recv();
+    })
+}
+
+#[test]
+fn a_change_between_the_subscription_and_the_list_follows_the_list() {
+    let broadcaster = Broadcaster::new();
+    let changes = broadcaster.clone();
+    let windows = Windows {
+        on_list: Box::new(move || changes.broadcast_layout(vec![window(1, 2)], vec![9])),
+        ..Windows::default()
+    };
+    let instance = noa_ipc::server::server_instance_id();
+    let host = Host::with_all("between", instance, windows, broadcaster);
+    let link = host.link("between");
+    let (sync, events) = follow(&link);
+
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Changed {
+            windows: vec![window(1, 2)],
+            removed: vec![9],
+        }
+    );
+    host.broadcaster.broadcast_layout(vec![], vec![1]);
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Changed {
+            windows: vec![],
+            removed: vec![1],
+        }
+    );
+    assert_ends_after_drop(sync, &events, &link);
+}
+
+#[test]
+fn a_loss_or_an_unreadable_message_lists_again_but_only_once_a_second() {
+    let host = Host::start("dropped");
+    let link = host.link("dropped");
+    let started = Instant::now();
+    let (_sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    for (revision, message) in (2..).zip([DROPPED, UNREADABLE_LAYOUT, NOT_JSON]) {
+        *host.windows.windows.lock() = vec![window(1, revision)];
+        host.sends_at_once(20, message);
+        assert_eq!(next(&events), replaced(vec![window(1, revision)]));
+    }
+    assert_eq!(host.windows.listings(), 4);
+    assert!(started.elapsed() >= 3 * LISTING_INTERVAL);
+    host.broadcaster
+        .broadcast_layout(vec![window(1, 5)], vec![]);
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Changed {
+            windows: vec![window(1, 5)],
+            removed: vec![],
+        }
+    );
+}
+
+#[test]
+fn a_connection_that_ends_is_made_again_to_the_same_instance() {
+    let host = Host::start("again");
+    let link = host.link("again");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    *host.windows.windows.lock() = vec![window(1, 5)];
+    host.cuts_the_connection();
+    assert!(matches!(
+        next(&events),
+        MirrorEvent::Away {
+            reason: AwayReason::ConnectionEnded(_)
+        }
+    ));
+    assert_eq!(next(&events), replaced(vec![window(1, 5)]));
+
+    link.go_down();
+    assert_eq!(next(&events), away(AwayReason::LinkDown));
+    let answer = apply(&sync, None, equalize());
+    assert_eq!(answer.try_recv(), Ok(Err(ApplyError::Away)));
+    host.answers_on(&link, "again");
+    assert_eq!(next(&events), replaced(vec![window(1, 5)]));
+    assert_eq!(host.windows.applied(), []);
+    assert_ends_after_drop(sync, &events, &link);
+}
+
+#[test]
+fn a_host_that_was_started_again_is_listed_under_its_new_instance() {
+    let host = Host::start("before");
+    let link = host.link("before");
+    let (_sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    link.go_down();
+    assert_eq!(next(&events), away(AwayReason::LinkDown));
+    drop(host);
+    let restarted = Host::with_all(
+        "after",
+        OTHER_INSTANCE,
+        Windows::default(),
+        Broadcaster::new(),
+    );
+    restarted.answers_on(&link, "after");
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Replaced {
+            instance: OTHER_INSTANCE.to_owned(),
+            windows: vec![window(1, 1)],
+        }
+    );
+}
+
+#[test]
+fn a_connection_that_still_answers_is_given_up_when_the_link_changes() {
+    let old = Host::start("old");
+    let new = Host::with(
+        "new",
+        Windows {
+            windows: Mutex::new(vec![window(2, 1)]),
+            ..Windows::default()
+        },
+    );
+    let link = old.link("old");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    new.answers_on(&link, "new");
+    assert_eq!(next(&events), away(AwayReason::LinkChanged));
+    assert_eq!(next(&events), replaced(vec![window(2, 1)]));
+    wait_until("the end of the old connection", || {
+        old.forwarded.server.control_connection_count() == 0
+    });
+    old.broadcaster.broadcast_layout(vec![window(1, 2)], vec![]);
+    new.broadcaster.broadcast_layout(vec![window(2, 2)], vec![]);
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Changed {
+            windows: vec![window(2, 2)],
+            removed: vec![],
+        }
+    );
+    assert_eq!(next(&apply(&sync, None, equalize())), Ok(applied(2)));
+    assert_eq!(old.windows.applied(), []);
+    assert_eq!(new.windows.applied(), [equalize()]);
+}
+
+#[test]
+fn a_change_of_the_link_also_ends_the_wait_for_an_answer() {
+    let (_opens, silence) = gate();
+    let silent = Host::with(
+        "quiet",
+        Windows {
+            on_list: Box::new(silence),
+            ..Windows::default()
+        },
+    );
+    let new = Host::start("loud");
+    let link = silent.link("quiet");
+    let (_sync, events) = follow(&link);
+    wait_until("the listing", || silent.windows.listings() == 1);
+
+    let changed = Instant::now();
+    new.answers_on(&link, "loud");
+    assert_eq!(next(&events), away(AwayReason::LinkChanged));
+    assert!(changed.elapsed() < BEFORE_A_REQUEST_TIMES_OUT);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+}
+
+#[test]
+fn a_change_is_answered_with_what_the_host_said() {
+    let host = Host::with(
+        "apply",
+        Windows {
+            on_apply: Box::new(|expected, change| match (expected, change) {
+                (_, LayoutChange::NewTab { .. }) => Ok(LayoutApplied {
+                    pane_id: Some(WireId(77)),
+                    revision: 8,
+                }),
+                (Some(7), _) => Ok(applied(8)),
+                (Some(_), _) => Err(IpcError::StaleRevision { current: 7 }),
+                (None, LayoutChange::MoveTab { .. }) => {
+                    Err(IpcError::OutcomeUnknown("too slow".to_owned()))
+                }
+                (None, _) => Err(IpcError::InvalidParams("nothing to equalize".to_owned())),
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("apply");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    let answer = |expected, change| next(&apply(&sync, expected, change));
+    let new_tab = LayoutChange::NewTab {
+        from_pane_id: WireId(10),
+    };
+    assert_eq!(
+        answer(None, new_tab),
+        Ok(LayoutApplied {
+            pane_id: Some(WireId(77)),
+            revision: 8,
+        })
+    );
+    assert_eq!(answer(Some(7), equalize()), Ok(applied(8)));
+    assert_eq!(
+        answer(Some(6), equalize()),
+        Err(ApplyError::Stale { current: 7 })
+    );
+    assert_eq!(
+        answer(None, equalize()),
+        Err(ApplyError::Refused {
+            message: "nothing to equalize".to_owned(),
+        })
+    );
+    assert_eq!(
+        answer(Some(7), ratio(1, &[], 2.0)),
+        Err(ApplyError::Refused {
+            message: "ratio must be within 0..1".to_owned(),
+        })
+    );
+    let move_tab = LayoutChange::MoveTab {
+        window_id: WireId(1),
+        by: 1,
+    };
+    assert_eq!(answer(None, move_tab), Err(ApplyError::Unknown));
+    assert_eq!(host.windows.applied().len(), 5);
+    assert!(events.is_empty());
+}
+
+#[test]
+fn a_change_without_an_answer_is_unknown_and_neither_it_nor_a_waiting_one_is_sent_later() {
+    let (opens, silence) = gate();
+    let host = Host::with(
+        "unknown",
+        Windows {
+            on_apply: Box::new(move |_, _| {
+                silence();
+                Ok(applied(2))
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("unknown");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    let sent = apply(&sync, None, equalize());
+    wait_until("the change", || host.windows.applied().len() == 1);
+    let waiting = apply(&sync, None, equalize());
+    link.go_down();
+    assert_eq!(next(&sent), Err(ApplyError::Unknown));
+    assert_eq!(next(&waiting), Err(ApplyError::Away));
+    assert_eq!(next(&events), away(AwayReason::LinkDown));
+
+    drop(opens);
+    host.answers_on(&link, "unknown");
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+    let last = ratio(1, &[], 0.5);
+    assert_eq!(next(&apply(&sync, Some(1), last.clone())), Ok(applied(2)));
+    assert_eq!(host.windows.applied(), [equalize(), last]);
+}
+
+#[test]
+fn waiting_ratios_of_one_divider_are_reduced_to_the_last() {
+    use SplitChild::{First, Second};
+    let (opens, silence) = gate();
+    let host = Host::with(
+        "ratios",
+        Windows {
+            on_apply: Box::new(move |_, _| {
+                silence();
+                Ok(applied(2))
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("ratios");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+
+    let set = |change| apply(&sync, Some(1), change);
+    let sent = set(ratio(1, &[First], 0.1));
+    wait_until("the first change", || host.windows.applied().len() == 1);
+    let second = set(ratio(1, &[First], 0.2));
+    let other_divider = set(ratio(1, &[Second], 0.3));
+    let other_tab = set(ratio(2, &[First], 0.4));
+    let third = set(ratio(1, &[First], 0.5));
+    assert_eq!(second.try_recv(), Ok(Err(ApplyError::Superseded)));
+    let structure = set(equalize());
+    let after_it = set(ratio(1, &[First], 0.6));
+    let last = set(ratio(1, &[First], 0.7));
+    assert_eq!(after_it.try_recv(), Ok(Err(ApplyError::Superseded)));
+
+    drop(opens);
+    for kept in [sent, other_divider, other_tab, third, structure, last] {
+        assert_eq!(next(&kept), Ok(applied(2)));
+    }
+    assert_eq!(
+        host.windows.applied(),
+        [
+            ratio(1, &[First], 0.1),
+            ratio(1, &[Second], 0.3),
+            ratio(2, &[First], 0.4),
+            ratio(1, &[First], 0.5),
+            equalize(),
+            ratio(1, &[First], 0.7),
+        ]
+    );
+}
+
+#[test]
+fn dropping_the_handle_ends_the_threads_while_the_host_is_silent() {
+    let (_opens, silence) = gate();
+    let silent = Host::with(
+        "silent",
+        Windows {
+            on_list: Box::new(silence),
+            ..Windows::default()
+        },
+    );
+    let link = silent.link("silent");
+    let (sync, events) = follow(&link);
+    wait_until("the listing", || silent.windows.listings() == 1);
+    assert_ends_after_drop(sync, &events, &link);
+
+    let directory = Scratch::new("handshake");
+    let socket = directory.0.join("s");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let link = FakeLink::up(socket.to_str().unwrap(), "token");
+    let (sync, events) = follow(&link);
+    let _accepted = listener.accept().unwrap();
+    assert_ends_after_drop(sync, &events, &link);
+
+    let link = FakeLink::down();
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), away(AwayReason::LinkDown));
+    assert_ends_after_drop(sync, &events, &link);
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("noa-ms-{}-{name}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_host_without_the_capability_is_unsupported_until_the_link_changes() {
+    let old = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        Arc::new(EchoShell::default()),
+        Broadcaster::new(),
+        "ms-older",
+        "older",
+    );
+    let link = FakeLink::down();
+    link.come_up(&old.socket, "older");
+    let (sync, events) = follow(&link);
+    assert_eq!(next(&events), MirrorEvent::Unsupported);
+    let answer = apply(&sync, None, equalize());
+    assert_eq!(answer.try_recv(), Ok(Err(ApplyError::Away)));
+
+    let updated = Host::start("updated");
+    updated.answers_on(&link, "updated");
+    assert_eq!(next(&events), away(AwayReason::LinkChanged));
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+}
+
+#[test]
+fn the_sink_and_a_reply_may_send_the_next_change() {
+    let host = Host::start("nested");
+    let link = host.link("nested");
+    let sync = Arc::new(OnceLock::<MirrorSync>::new());
+    let (answer, answers) = crossbeam_channel::unbounded();
+    let from_sink = Arc::downgrade(&sync);
+    let started = MirrorSync::start(link.clone(), move |event| {
+        if matches!(event, MirrorEvent::Replaced { .. }) {
+            let from_reply = from_sink.clone();
+            let answer = answer.clone();
+            from_sink.upgrade().unwrap().wait().apply(
+                1,
+                None,
+                equalize(),
+                Box::new(move |first| {
+                    answer.send(first).unwrap();
+                    from_reply.upgrade().unwrap().wait().apply(
+                        1,
+                        None,
+                        equalize(),
+                        Box::new(move |second| answer.send(second).unwrap()),
+                    );
+                }),
+            );
+        }
+    })
+    .unwrap();
+    assert!(sync.set(started).is_ok());
+    assert_eq!(next(&answers), Ok(applied(2)));
+    assert_eq!(next(&answers), Ok(applied(2)));
+}
+
+struct CountedLink {
+    link: Arc<FakeLink>,
+    asked: AtomicUsize,
+}
+
+impl DeviceLink for CountedLink {
+    fn access_if_up(&self) -> Option<LinkAccess> {
+        self.asked.fetch_add(1, Ordering::AcqRel);
+        self.link.access_if_up()
+    }
+
+    fn wake_on_change(&self, wake: Sender<()>) {
+        self.link.wake_on_change(wake);
+    }
+}
+
+#[test]
+fn an_idle_worker_sleeps() {
+    let host = Host::start("idle");
+    let [up, down] = [host.link("idle"), FakeLink::down()].map(|link| {
+        Arc::new(CountedLink {
+            link,
+            asked: AtomicUsize::new(0),
+        })
+    });
+    let (_up_sync, up_events) = follow(&up);
+    let (_down_sync, down_events) = follow(&down);
+    assert_eq!(next(&up_events), replaced(vec![window(1, 1)]));
+    assert_eq!(next(&down_events), away(AwayReason::LinkDown));
+
+    let asked = || [&up, &down].map(|link| link.asked.load(Ordering::Acquire));
+    let mut window = (Instant::now(), asked());
+    wait_until("a second with at most one wake", || {
+        std::thread::sleep(Duration::from_millis(10));
+        let now = asked();
+        if now.iter().zip(window.1).any(|(now, then)| now - then > 1) {
+            window = (Instant::now(), now);
+        }
+        window.0.elapsed() >= Duration::from_secs(1)
+    });
+}

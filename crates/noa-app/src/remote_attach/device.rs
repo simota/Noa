@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,13 +48,13 @@ impl fmt::Display for RemotePlace {
 }
 
 #[derive(Clone)]
-pub(crate) struct LinkAccess {
+pub struct LinkAccess {
     pub(crate) socket: PathBuf,
     pub(crate) token: RemoteToken,
 }
 
 impl LinkAccess {
-    fn is_same_as(&self, other: &Self) -> bool {
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
         self.socket == other.socket && self.token.expose() == other.token.expose()
     }
 
@@ -63,9 +64,17 @@ impl LinkAccess {
     ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
         noa_ipc::Client::connect_unix(&self.socket, self.token.expose(), scopes)
     }
+
+    pub(crate) fn connect_over(
+        &self,
+        stream: UnixStream,
+        scopes: noa_ipc::ScopeSet,
+    ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
+        noa_ipc::Client::connect_unix_over(stream, &self.socket, self.token.expose(), scopes)
+    }
 }
 
-pub(crate) trait DeviceLink: Send + Sync + 'static {
+pub trait DeviceLink: Send + Sync + 'static {
     fn access_if_up(&self) -> Option<LinkAccess>;
 
     fn wake_on_change(&self, wake: Sender<()>);

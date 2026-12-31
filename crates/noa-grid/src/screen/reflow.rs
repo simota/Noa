@@ -54,6 +54,14 @@ impl LineMove<'_> {
         (self.old_start..self.old_start + self.old_rows.len()).contains(&point.y)
     }
 
+    fn has_a_row_between(&self, first: SelectionPoint, last: SelectionPoint) -> bool {
+        first.y < self.old_start + self.old_rows.len() && self.old_start <= last.y
+    }
+
+    fn keeps_its_cells(&self) -> bool {
+        cells_to_the_last_filled(self.old_rows) == cells_to_the_last_filled(self.new_rows)
+    }
+
     fn land(&self, row: usize, x: usize) -> Landing {
         let above: usize = self.old_rows[..row].iter().map(content_width).sum();
         let mut offset = above + x;
@@ -80,7 +88,11 @@ impl LineMove<'_> {
     }
 
     fn top(&self, point: SelectionPoint) -> SelectionPoint {
-        self.land(point.y - self.old_start, 0).point
+        if self.keeps_its_cells() {
+            self.land(point.y - self.old_start, 0).point
+        } else {
+            SelectionPoint::new(0, self.new_start)
+        }
     }
 
     fn first_selected(&self, point: SelectionPoint) -> SelectionPoint {
@@ -110,6 +122,22 @@ impl LineMove<'_> {
 
 fn content_width(row: &Row) -> usize {
     row.cells.len() - usize::from(row.ends_with_wide_pad())
+}
+
+fn cells_to_the_last_filled(rows: &[Row]) -> usize {
+    let mut above = 0;
+    let mut filled = 0;
+    for row in rows {
+        let width = content_width(row);
+        let last = row.cells[..width]
+            .iter()
+            .rposition(|cell| !Screen::is_default_blank(cell));
+        if let Some(x) = last {
+            filled = above + x + 1;
+        }
+        above += width;
+    }
+    filled
 }
 
 impl Screen {
@@ -354,6 +382,12 @@ impl Screen {
                 });
                 if line.holds(read.top) {
                     view.top = line.top(read.top);
+                }
+                if let Some((old_first, old_last)) = read.selection
+                    && line.has_a_row_between(old_first, old_last)
+                    && !line.keeps_its_cells()
+                {
+                    view.selection = None;
                 }
                 if let (Some((old_first, old_last)), Some((first, last))) =
                     (read.selection, &mut view.selection)

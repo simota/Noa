@@ -362,6 +362,100 @@ fn a_kept_view_outlives_the_start_of_its_line() {
 }
 
 #[test]
+fn a_kept_selection_never_moves_to_other_text_when_wide_characters_do_not_fit() {
+    for limit_lines in [0, 5, 100] {
+        for narrow in [1, 2] {
+            let mut t = Terminal::new(GridSize::new(30, 10));
+            t.set_scrollback_limit_lines(limit_lines);
+            t.set_keeps_view_on_resize(true);
+            Stream::new().feed("東京駅abcdefghijklmnopqrstu".as_bytes(), &mut t);
+            assert_eq!(select(&mut t, (16, 0), (18, 0)).as_deref(), Some("klm"));
+            for cols in [narrow, 30] {
+                t.resize(GridSize::new(cols, 10));
+                let selected = t.selected_text();
+                let may_be_dropped = narrow == 1;
+                assert!(
+                    selected.as_deref() == Some("klm") || may_be_dropped && selected.is_none(),
+                    "{selected:?} at {cols} columns after {narrow}, history {limit_lines}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_kept_view_stays_at_the_start_of_a_line_whose_wide_characters_do_not_fit() {
+    let mut t = run_size(8, 2, "東京駅abcdefghijklmnopqrstu\r\n1\r\n2".as_bytes());
+    t.set_keeps_view_on_resize(true);
+    t.scroll_viewport_up(2);
+    assert_eq!(top_line(&t), "klmnopqr");
+    t.resize(GridSize::new(1, 2));
+    assert_eq!(t.viewport_offset(), t.scrollback_len());
+}
+
+struct FixedRandom(u64);
+
+impl FixedRandom {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % end as u64) as usize
+    }
+
+    fn text_without_repeats(&mut self) -> String {
+        let narrow = 'ᐁ' as u32;
+        let wide = '一' as u32;
+        (0..self.below(60) as u32 + 1)
+            .map(|i| match self.below(12) {
+                0 => "\r\n".to_owned(),
+                1 => " ".to_owned(),
+                2..=5 => char::from_u32(wide + i).unwrap().to_string(),
+                _ => char::from_u32(narrow + i).unwrap().to_string(),
+            })
+            .collect()
+    }
+}
+
+fn without_line_end_spaces(text: Option<String>) -> String {
+    let text = text.unwrap_or_default();
+    let lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
+    lines.join("\n")
+}
+
+#[test]
+fn a_kept_selection_is_never_more_than_was_selected() {
+    let mut random = FixedRandom(0x9E37_79B9_7F4A_7C15);
+    let mut kept = 0;
+    for case in 0..4000 {
+        let text = random.text_without_repeats();
+        let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
+        let limit_lines = [0, 5, 100][random.below(3)];
+        let mut t = Terminal::new(GridSize::new(cols as u16, rows as u16));
+        t.set_scrollback_limit_lines(limit_lines);
+        t.set_keeps_view_on_resize(true);
+        Stream::new().feed(text.as_bytes(), &mut t);
+        let total_rows = t.scrollback_len() + rows;
+        let anchor = (random.below(cols) as u16, random.below(total_rows));
+        let focus = (random.below(cols) as u16, random.below(total_rows));
+        let selected = without_line_end_spaces(select(&mut t, anchor, focus));
+        let mut sizes = vec![(cols, rows)];
+        for _ in 0..4 {
+            let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
+            sizes.push((cols, rows));
+            t.resize(GridSize::new(cols as u16, rows as u16));
+            let now = without_line_end_spaces(t.selected_text());
+            assert!(
+                selected.contains(&now),
+                "case {case}: {now:?} is not in {selected:?}; {text:?} {anchor:?} {focus:?} {sizes:?} history {limit_lines}"
+            );
+            kept += usize::from(!now.trim().is_empty());
+        }
+    }
+    assert!(kept > 4000, "{kept}");
+}
+
+#[test]
 fn a_kept_view_starts_with_the_same_line_at_every_size() {
     let text: String = (0..40)
         .map(|line| format!("line {line} is wider than a narrow pane\r\n"))

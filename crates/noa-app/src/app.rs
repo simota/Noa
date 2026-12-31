@@ -98,6 +98,7 @@ mod pane_drag_render;
 #[cfg(target_os = "macos")]
 mod permission_panel;
 mod quick_terminal;
+mod remote_devices;
 mod remote_host;
 mod remote_ui;
 mod remote_viewer;

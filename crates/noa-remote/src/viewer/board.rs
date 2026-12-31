@@ -555,6 +555,12 @@ pub(super) mod tests {
             }
         }
 
+        pub(in super::super) fn revoke(&self, name: &str, last: char) {
+            let store = TrustStore::new(&self.temp.0);
+            let approved = key(last).fingerprint();
+            store.revoke(Role::Host, &device(name), &approved).unwrap();
+        }
+
         pub(in super::super) fn hub_is_up(&self, devices: &[(&str, char, bool)]) {
             let link = Arc::clone(&self.link);
             let wakes = self.board.wakes();
@@ -730,8 +736,7 @@ pub(super) mod tests {
             &|| fixture.list(&[("home", 'C', true)]),
             &|| fixture.hub_is_up(&online),
             &|| {
-                let store = TrustStore::new(&fixture.temp.0);
-                store.revoke(Role::Host, &home).unwrap();
+                fixture.revoke("home", 'B');
                 fixture.board.read_trust();
             },
             &|| fixture.board.disconnect(&home),

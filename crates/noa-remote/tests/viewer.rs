@@ -625,8 +625,9 @@ fn a_host_that_is_not_trusted_or_has_another_key_is_never_dialled() {
 
     viewing.connect("home").unwrap();
     viewing.is_up("home");
+    let approved = world.key("home").public().fingerprint();
     TrustStore::new(world.path("office"))
-        .revoke(Role::Host, &name("home"))
+        .revoke(Role::Host, &name("home"), &approved)
         .unwrap();
     viewing.is_down("home", Reason::NotTrusted);
     assert_eq!(home.dials(), 1);
@@ -745,11 +746,12 @@ fn a_hub_that_never_stops_listing_delays_neither_a_revocation_nor_the_end() {
     let _host = world.host("home", Conduct::Serves);
     let viewing = world.view();
     let store = TrustStore::new(world.path("office"));
+    let approved = world.key("home").public().fingerprint();
     let (step, steps) = mpsc::channel();
     thread::spawn(move || {
         viewing.connect("home").unwrap();
         viewing.is_up("home");
-        store.revoke(Role::Host, &name("home")).unwrap();
+        store.revoke(Role::Host, &name("home"), &approved).unwrap();
         viewing.is_down("home", Reason::NotTrusted);
         step.send("revoked").unwrap();
         drop(viewing.handle);

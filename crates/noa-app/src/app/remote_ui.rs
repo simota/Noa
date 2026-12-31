@@ -6,6 +6,7 @@
 //! (or moved directly into the long-lived connection manager), never by
 //! [`crate::UserEvent`] or a render snapshot.
 
+use super::remote_devices::RemoteDevices;
 use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu, UnconnectedPane};
 use super::*;
 use crate::events::RemoteViewerEvent;
@@ -49,6 +50,7 @@ enum RemoteUiPhase {
     Error {
         message: String,
     },
+    HostDevices(Box<RemoteDevices>),
 }
 
 #[derive(Clone)]
@@ -162,6 +164,17 @@ impl RemoteUiSession {
         }
     }
 
+    pub(super) fn devices(window_id: WindowId, devices: RemoteDevices) -> Self {
+        Self::new(window_id, RemoteUiPhase::HostDevices(Box::new(devices)))
+    }
+
+    pub(super) fn devices_mut(&mut self) -> Option<&mut RemoteDevices> {
+        match &mut self.phase {
+            RemoteUiPhase::HostDevices(devices) => Some(devices),
+            _ => None,
+        }
+    }
+
     fn endpoint_input(window_id: WindowId, buffer: String, error: Option<String>) -> Self {
         Self {
             window_id,
@@ -173,7 +186,7 @@ impl RemoteUiSession {
         }
     }
 
-    fn loading(window_id: WindowId, request_id: u64, message: String) -> Self {
+    pub(super) fn loading(window_id: WindowId, request_id: u64, message: String) -> Self {
         Self {
             window_id,
             phase: RemoteUiPhase::Loading {
@@ -1229,6 +1242,9 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
+        if self.handle_remote_devices_key(window_id, event) {
+            return;
+        }
         if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             // Once a worker may have issued `noa.newTab`/`noa.split`, UI-only
             // cancellation can orphan the newly created remote process. Keep
@@ -1251,7 +1267,8 @@ impl App {
                 RemoteUiPhase::Retry { .. } => 2,
                 RemoteUiPhase::Loading { .. }
                 | RemoteUiPhase::Linking(_)
-                | RemoteUiPhase::Error { .. } => 3,
+                | RemoteUiPhase::Error { .. }
+                | RemoteUiPhase::HostDevices(_) => 3,
                 RemoteUiPhase::Devices(_) => 4,
                 RemoteUiPhase::Approval(_) => 5,
             })
@@ -1528,6 +1545,7 @@ impl App {
             RemoteUiPhase::Linking(lease) => status_snapshot(&link_problem(lease), "Esc to close"),
             RemoteUiPhase::Loading { message, .. } => status_snapshot(message, "Please wait"),
             RemoteUiPhase::Error { message } => status_snapshot(message, "Esc to close"),
+            RemoteUiPhase::HostDevices(devices) => self.remote_devices_snapshot(window_id, devices),
             RemoteUiPhase::Retry {
                 disabled_reason, ..
             } => {

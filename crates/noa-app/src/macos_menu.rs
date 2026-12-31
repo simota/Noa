@@ -394,6 +394,12 @@ impl MacosMenu {
                     true,
                     None,
                 ),
+                &MenuItem::with_id(
+                    AppCommand::OpenRemoteDevices.menu_id(),
+                    "Remote Devices\u{2026}",
+                    true,
+                    None,
+                ),
                 &open_theme_picker,
                 &quick_terminal,
                 &scratch_terminal,

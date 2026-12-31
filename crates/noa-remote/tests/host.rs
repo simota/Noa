@@ -920,30 +920,59 @@ fn a_wake_ends_every_wait() {
     assert!(started.elapsed() < without_a_wake);
 }
 
-fn count_the_answers_of(control: &Path) -> Receiver<()> {
-    let master = control.with_file_name("master");
-    fs::rename(control, &master).unwrap();
-    let listener = UnixListener::bind(control).unwrap();
-    let (answered, answers) = mpsc::channel();
-    thread::spawn(move || {
-        for asking in listener.incoming() {
-            let asking = asking.unwrap();
-            let Ok(master) = UnixStream::connect(&master) else {
-                return;
-            };
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    let _ = io::copy(&mut &master, &mut &asking);
-                });
-                let _ = io::copy(&mut &asking, &mut &master);
-                let _ = master.shutdown(Shutdown::Both);
-            });
-            if answered.send(()).is_err() {
-                return;
+struct Answers {
+    counted: Receiver<()>,
+    ending: Arc<AtomicBool>,
+    counting: Option<JoinHandle<()>>,
+}
+
+impl Answers {
+    fn of(control: &Path) -> Self {
+        let master = control.with_file_name("master");
+        fs::rename(control, &master).unwrap();
+        let listener = UnixListener::bind(control).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ending = Arc::new(AtomicBool::new(false));
+        let (answered, counted) = mpsc::channel();
+        let counting = thread::spawn({
+            let ending = Arc::clone(&ending);
+            move || {
+                while !ending.load(Ordering::Relaxed) {
+                    let Ok((asking, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    asking.set_nonblocking(false).unwrap();
+                    let Ok(master) = UnixStream::connect(&master) else {
+                        return;
+                    };
+                    thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let _ = io::copy(&mut &master, &mut &asking);
+                            let _ = asking.shutdown(Shutdown::Both);
+                        });
+                        let _ = io::copy(&mut &asking, &mut &master);
+                        let _ = master.shutdown(Shutdown::Both);
+                    });
+                    let _ = answered.send(());
+                }
             }
+        });
+        Self {
+            counted,
+            ending,
+            counting: Some(counting),
         }
-    });
-    answers
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::Relaxed);
+        if let Some(counting) = self.counting.take() {
+            let _ = counting.join();
+        }
+    }
 }
 
 #[test]
@@ -955,10 +984,10 @@ fn a_wake_is_used_up_once_the_link_has_proved_good() {
     });
     host.tells(&[Notice::Connecting, Notice::Online]);
     let run = fs::read_dir(world.path("run")).unwrap().next().unwrap();
-    let answers = count_the_answers_of(&run.unwrap().path().join("c"));
+    let answers = Answers::of(&run.unwrap().path().join("c"));
     host.wake();
     for _ in 0..2 {
-        answers.recv_timeout(DEADLINE).unwrap();
+        answers.counted.recv_timeout(DEADLINE).unwrap();
     }
     world.signal_the_outer_master("-KILL");
     assert_ne!(host.tells_an_error(), "");

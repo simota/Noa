@@ -67,6 +67,7 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabPanes {
     pub tree: SplitTree,
+    pub float_filling_the_tab: Option<FloatState>,
     pub floats: Vec<MirrorFloat>,
 }
 
@@ -132,11 +133,16 @@ pub struct HiddenPane {
 pub struct DeviceMirror {
     instance: String,
     windows: BTreeMap<HostWindowId, HeldWindow>,
-    hidden: BTreeSet<HostPaneId>,
-    floats_without_splits: BTreeSet<HostPaneId>,
+    hidden: BTreeMap<HostPaneId, HiddenBy>,
     shown: Shown,
     allocate: Box<dyn FnMut() -> PaneId + Send>,
     batches: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HiddenBy {
+    ItsOwnClose,
+    TheLastSplitOfItsTab,
 }
 
 struct HeldWindow {
@@ -152,8 +158,7 @@ impl DeviceMirror {
         Self {
             instance: instance.into(),
             windows: BTreeMap::new(),
-            hidden: BTreeSet::new(),
-            floats_without_splits: BTreeSet::new(),
+            hidden: BTreeMap::new(),
             shown: Shown::default(),
             allocate: Box::new(allocate),
             batches: 0,
@@ -190,15 +195,36 @@ impl DeviceMirror {
     }
 
     pub fn hide(&mut self, pane: HostPaneId) -> Vec<Step> {
-        if self.places().tab_of_pane.contains_key(&pane) {
-            self.hidden.insert(pane);
+        if let Some((splits, floats)) = self.panes_beside(pane) {
+            let shows_a_split = |mirror: &Self| {
+                splits
+                    .iter()
+                    .any(|split| !mirror.hidden.contains_key(split))
+            };
+            let had_a_split = shows_a_split(self);
+            self.hidden.insert(pane, HiddenBy::ItsOwnClose);
+            if had_a_split && !shows_a_split(self) {
+                for float in floats {
+                    self.hidden
+                        .entry(float)
+                        .or_insert(HiddenBy::TheLastSplitOfItsTab);
+                }
+            }
         }
         self.show()
     }
 
     pub fn reveal(&mut self, pane: HostPaneId) -> Vec<Step> {
         self.hidden.remove(&pane);
-        self.floats_without_splits.insert(pane);
+        if let Some((splits, floats)) = self.panes_beside(pane)
+            && splits.contains(&pane)
+        {
+            for float in floats {
+                if self.hidden.get(&float) == Some(&HiddenBy::TheLastSplitOfItsTab) {
+                    self.hidden.remove(&float);
+                }
+            }
+        }
         self.show()
     }
 
@@ -224,7 +250,7 @@ impl DeviceMirror {
         let mut hidden = Vec::new();
         for (window, tab_index, tab) in self.placed_tabs(&places) {
             for (pane_index, pane) in tab_panes(tab).into_iter().enumerate() {
-                if places.holds(tab, pane) && !self.shown.panes.contains_key(&pane) {
+                if places.holds(tab, pane) && self.hidden.contains_key(&pane) {
                     hidden.push(HiddenPane {
                         window,
                         tab: tab.window_id.0,
@@ -260,7 +286,7 @@ impl DeviceMirror {
         let shows_any = |node: &LayoutNode| {
             split_panes(node)
                 .into_iter()
-                .any(|pane| self.shows(&places, layout, pane))
+                .any(|pane| places.holds(layout, pane) && !self.hidden.contains_key(&pane))
         };
         let mut local_steps = local_path.iter();
         let mut path = Vec::new();
@@ -338,7 +364,7 @@ impl DeviceMirror {
             .flat_map(|window| &window.tabs)
             .flat_map(tab_panes)
             .collect();
-        self.hidden.retain(|pane| open.contains(pane));
+        self.hidden.retain(|pane, _| open.contains(pane));
     }
 
     fn places(&self) -> Places {
@@ -372,37 +398,30 @@ impl DeviceMirror {
         })
     }
 
-    fn shows(&self, places: &Places, tab: &TabLayout, pane: HostPaneId) -> bool {
-        places.holds(tab, pane) && !self.hidden.contains(&pane)
-    }
-
-    fn panes_to_show(&mut self, places: &Places) -> BTreeSet<HostPaneId> {
-        let mut panes = BTreeSet::new();
-        let mut floats_without_splits = BTreeSet::new();
-        for (_, _, tab) in self.placed_tabs(places) {
-            let shows = |pane: &HostPaneId| self.shows(places, tab, *pane);
-            let shown = tab_panes(tab).into_iter().filter(shows);
-            if split_panes(&tab.root).iter().any(shows) {
-                panes.extend(shown);
-            } else {
-                floats_without_splits
-                    .extend(shown.filter(|pane| self.floats_without_splits.contains(pane)));
-            }
-        }
-        panes.extend(&floats_without_splits);
-        self.floats_without_splits = floats_without_splits;
-        panes
+    fn panes_beside(&self, pane: HostPaneId) -> Option<(Vec<HostPaneId>, Vec<HostPaneId>)> {
+        let places = self.places();
+        let (_, _, tab) = self
+            .placed_tabs(&places)
+            .find(|(_, _, tab)| places.holds(tab, pane))?;
+        let mut splits = split_panes(&tab.root);
+        splits.retain(|split| places.holds(tab, *split));
+        let mut floats: Vec<HostPaneId> = tab.floats.iter().map(|float| float.pane_id.0).collect();
+        floats.retain(|float| places.holds(tab, *float));
+        Some((splits, floats))
     }
 
     fn show(&mut self) -> Vec<Step> {
         let places = self.places();
         let mut next = Shown::default();
-        for pane in self.panes_to_show(&places) {
-            let local = match self.shown.panes.get(&pane) {
+        for pane in places.tab_of_pane.keys() {
+            if self.hidden.contains_key(pane) {
+                continue;
+            }
+            let local = match self.shown.panes.get(pane) {
                 Some(local) => *local,
                 None => (self.allocate)(),
             };
-            next.panes.insert(pane, local);
+            next.panes.insert(*pane, local);
         }
         for (window, _, tab) in self.placed_tabs(&places) {
             let local = |pane: HostPaneId| {
@@ -416,15 +435,22 @@ impl DeviceMirror {
                 .iter()
                 .filter_map(|float| Some(local_float(float, local(float.pane_id.0)?)))
                 .collect();
-            let tree = match local_tree(&tab.root, &local) {
-                Some(tree) => tree,
+            let (tree, float_filling_the_tab) = match local_tree(&tab.root, &local) {
+                Some(tree) => (tree, None),
                 None if floats.is_empty() => continue,
-                None => SplitTree::leaf(floats.remove(0).pane),
+                None => {
+                    let float = floats.remove(0);
+                    (SplitTree::leaf(float.pane), Some(float.state))
+                }
             };
             next.tabs.insert(
                 tab.window_id.0,
                 ShownTab {
-                    panes: TabPanes { tree, floats },
+                    panes: TabPanes {
+                        tree,
+                        float_filling_the_tab,
+                        floats,
+                    },
                     title: tab.title.clone(),
                     operated_by: tab.operated_by.clone(),
                 },

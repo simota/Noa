@@ -527,6 +527,79 @@ fn a_listed_window_that_loses_its_last_subscribed_pane_is_reported_removed() {
 }
 
 #[test]
+fn a_listed_window_is_reported_removed_once_when_its_last_subscribed_float_closes() {
+    let host = Host::start(true);
+    let mut client = host.client(&["read"]);
+    client
+        .subscribe(&[EventKind::Layout], Some(&[14, 40]))
+        .unwrap();
+    client.list_windows().unwrap();
+    let marker = |revision| one_pane_window(40, revision);
+    let with_floats = |revision, floats| window(1, revision, vec![tab(10, pane(12), floats)]);
+    let send = |window| host.broadcaster.broadcast_layout(vec![window], vec![]);
+
+    send(with_floats(8, vec![float(14), float(15)]));
+    send(marker(1));
+    assert_eq!(next_layout(&mut client), (vec![marker(1)], vec![], false));
+
+    send(with_floats(9, vec![float(15)]));
+    send(marker(2));
+    assert_eq!(next_layout(&mut client), (vec![], vec![1], false));
+    assert_eq!(next_layout(&mut client), (vec![marker(2)], vec![], false));
+
+    send(with_floats(10, vec![]));
+    host.broadcaster.broadcast_layout(vec![], vec![1]);
+    send(marker(3));
+    assert_eq!(next_layout(&mut client), (vec![marker(3)], vec![], false));
+}
+
+#[test]
+fn a_subscribed_float_opened_after_the_listing_counts_when_it_closes() {
+    let host = Host::start(true);
+    let mut client = host.client(&["read"]);
+    client
+        .subscribe(&[EventKind::Layout], Some(&[30, 40]))
+        .unwrap();
+    client.list_windows().unwrap();
+    let with_floats = |revision, floats| window(1, revision, vec![tab(10, pane(12), floats)]);
+    for changed in [
+        with_floats(8, vec![float(30)]),
+        with_floats(9, vec![]),
+        one_pane_window(40, 1),
+    ] {
+        host.broadcaster.broadcast_layout(vec![changed], vec![]);
+    }
+    assert_eq!(next_layout(&mut client), (vec![], vec![1], false));
+    assert_eq!(
+        next_layout(&mut client),
+        (vec![one_pane_window(40, 1)], vec![], false)
+    );
+}
+
+#[test]
+fn a_window_left_with_only_a_subscribed_float_is_reported_removed_once() {
+    let host = Host::start(true);
+    let mut client = host.client(&["read"]);
+    client
+        .subscribe(&[EventKind::Layout], Some(&[11, 14, 40]))
+        .unwrap();
+    client.list_windows().unwrap();
+    let with_floats = |revision, floats| window(1, revision, vec![tab(10, pane(12), floats)]);
+    for changed in [
+        with_floats(8, vec![float(14)]),
+        with_floats(9, vec![]),
+        one_pane_window(40, 1),
+    ] {
+        host.broadcaster.broadcast_layout(vec![changed], vec![]);
+    }
+    assert_eq!(next_layout(&mut client), (vec![], vec![1], false));
+    assert_eq!(
+        next_layout(&mut client),
+        (vec![one_pane_window(40, 1)], vec![], false)
+    );
+}
+
+#[test]
 fn a_layout_broadcast_during_a_listing_is_compared_with_that_listing() {
     let host = Host::start(true);
     let with = |id| window(1, 8, vec![tab(10, pane(id), Vec::new())]);

@@ -382,7 +382,7 @@ Delivers panel-output updates as **only the visible rows that changed, coalesced
 
 Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. A newer layout of a window replaces one still queued for the connection.
 
-With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` when its last visible pane leaves it, or when it closes with one of those panes, floats included. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
+With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` once: when the last of those panes leaves its splits, when the last of them leaves its floats and none is in its splits, or when it closes with one of them. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
 
 `"dropped":true` means an older layout was lost: call `noa.windows.list` again. It is set only for a lost layout, and arrives in a `noa.layout` of its own, with no windows, when no other layout is queued.
 

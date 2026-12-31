@@ -89,15 +89,33 @@ impl WindowLayout {
         })
     }
 
-    pub(crate) fn has_pane(&self, shows: &impl Fn(u64) -> bool) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.root.visible_part(shows).is_some()
-                || tab.floats.iter().any(|float| shows(float.pane_id.0))
-        })
+    pub(crate) fn visibility(&self, shows: &impl Fn(u64) -> bool) -> Visibility {
+        self.tabs
+            .iter()
+            .map(|tab| tab.visibility(shows))
+            .max()
+            .unwrap_or(Visibility::Hidden)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Visibility {
+    Hidden,
+    FloatsOnly,
+    Shown,
+}
+
 impl TabLayout {
+    fn visibility(&self, shows: &impl Fn(u64) -> bool) -> Visibility {
+        if self.root.visible_part(shows).is_some() {
+            Visibility::Shown
+        } else if self.floats.iter().any(|float| shows(float.pane_id.0)) {
+            Visibility::FloatsOnly
+        } else {
+            Visibility::Hidden
+        }
+    }
+
     fn visible_part(&self, shows: &impl Fn(u64) -> bool) -> Option<Self> {
         let root = self.root.visible_part(shows)?;
         Some(Self {

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::attach::AttachRegistry;
 use crate::error::IpcError;
-use crate::layout::WindowLayout;
+use crate::layout::{Visibility, WindowLayout};
 use crate::protocol::{EventKind, FieldMask, Panel, Row};
 
 const DEFAULT_QUEUE_CAP: usize = 256;
@@ -293,21 +293,22 @@ impl ConnEntry {
         let mut removed = closed;
         removed.retain(|id| {
             let known = known_windows.remove(id);
-            unfiltered || known.is_some_and(|window| window.has_pane(&shows))
+            unfiltered || known.is_some_and(|window| window.visibility(&shows) > Visibility::Hidden)
         });
         let mut visible = Vec::with_capacity(windows.len());
         for window in windows {
             let id = window.window_group_id.0;
-            if let Some(part) = window.visible_part(&shows) {
-                visible.push(part);
-                known_windows.insert(id, window);
-            } else if known_windows
-                .get(&id)
-                .is_some_and(|known| known.visible_part(&shows).is_some())
+            let part = window.visible_part(&shows);
+            let known = known_windows.remove(&id);
+            if known
+                .as_ref()
+                .is_some_and(|known| window.visibility(&shows) < known.visibility(&shows))
             {
-                known_windows.remove(&id);
                 removed.push(id);
+            } else if known.is_some() || part.is_some() {
+                known_windows.insert(id, window);
             }
+            visible.extend(part);
         }
         if dropped || !visible.is_empty() || !removed.is_empty() {
             queue.push(QueuedNotification::Layout {

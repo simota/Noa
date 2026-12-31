@@ -436,6 +436,87 @@ fn a_moved_pane_changes_both_windows_and_no_other() {
 }
 
 #[test]
+fn a_moved_pane_stays_hidden_and_attached_whichever_window_was_sent_last() {
+    use crate::mirror::DeviceMirror;
+    let whole = beside(0.5, leaf(1), leaf(2));
+    let before = |title: &str, renamed: WindowGroupId| {
+        let mut tabs = [
+            FakeTab::new(FIRST, 10, whole.clone()),
+            FakeTab::new(SECOND, 20, leaf(3)),
+        ];
+        let renamed = tabs.iter_mut().find(|tab| tab.group == renamed).unwrap();
+        renamed.title = title.to_string();
+        tabs
+    };
+    let moves = [
+        [
+            FakeTab::new(FIRST, 10, leaf(1)),
+            FakeTab::new(SECOND, 20, beside(0.5, leaf(3), leaf(2))),
+        ]
+        .to_vec(),
+        [FakeTab::new(
+            SECOND,
+            20,
+            beside(0.5, leaf(3), whole.clone()),
+        )]
+        .to_vec(),
+    ];
+    for after in moves {
+        for sent_last in [FIRST, SECOND] {
+            let start = Instant::now();
+            let mut layout = RemoteLayout::default();
+            let mut mirror = DeviceMirror::new("start", PaneId::alloc);
+            refresh(&mut layout, &before("first", sent_last));
+            let events = layout.take_events(true, start);
+            mirror.receive(events.windows, &events.closed);
+            mirror.hide(102);
+            let local = [mirror.local_pane(101), mirror.local_pane(103)];
+
+            let renamed_at = start + EVENT_INTERVAL * 2;
+            refresh(&mut layout, &before("renamed", sent_last));
+            let events = layout.take_events(true, renamed_at);
+            assert_eq!(events.windows.len(), 1);
+            mirror.receive(events.windows, &events.closed);
+
+            refresh(&mut layout, &after);
+            let held = layout.take_events(true, renamed_at + EVENT_INTERVAL / 2);
+            assert!(held.windows.is_empty() && held.closed.is_empty());
+            let events =
+                layout.take_events(false, held.next.expect("the move is still to be sent"));
+            mirror.receive(events.windows, &events.closed);
+
+            let hidden: Vec<_> = mirror.hidden().iter().map(|hidden| hidden.pane).collect();
+            assert_eq!(hidden, [102], "{sent_last:?} was sent last");
+            assert_eq!(
+                [mirror.local_pane(101), mirror.local_pane(103)],
+                local,
+                "{sent_last:?} was sent last"
+            );
+            assert_eq!(mirror.windows().count(), after.len());
+        }
+    }
+}
+
+#[test]
+fn a_window_listed_again_before_the_next_event_is_not_reported_closed() {
+    let mut layout = RemoteLayout::default();
+    let start = Instant::now();
+    let shown = || FakeTab::new(FIRST, 10, leaf(1));
+    refresh(&mut layout, &[shown()]);
+    let _ = layout.take_events(true, start);
+
+    refresh(&mut layout, &[shown().with_remote_pane(1)]);
+    let held = layout.take_events(true, start);
+    assert!(held.closed.is_empty());
+    refresh(&mut layout, &[shown()]);
+    let _ = layout.take_events(true, start);
+
+    let events = layout.take_events(false, start + EVENT_INTERVAL);
+    assert!(events.closed.is_empty());
+    assert_eq!(events.windows.len(), 1);
+}
+
+#[test]
 fn a_drag_sends_one_event_per_interval_and_always_the_last_state() {
     let mut layout = RemoteLayout::default();
     let start = Instant::now();

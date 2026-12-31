@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noa_ipc::layout::{
@@ -351,7 +352,7 @@ struct WindowTrack {
     facts: u64,
     listed: Option<WindowLayout>,
     unsent: bool,
-    events: Throttle<()>,
+    is_queued: bool,
 }
 
 impl WindowTrack {
@@ -363,7 +364,7 @@ impl WindowTrack {
             facts: 0,
             listed: None,
             unsent: false,
-            events: Throttle::new(EVENT_INTERVAL),
+            is_queued: false,
         }
     }
 
@@ -415,12 +416,26 @@ struct LayoutEvents {
     next: Option<Instant>,
 }
 
-#[derive(Default)]
 pub(super) struct RemoteLayout {
     order: Vec<OrderedTab>,
     windows: Vec<WindowTrack>,
     closed: Vec<u64>,
+    queued_closed: BTreeSet<u64>,
+    events: Throttle<()>,
     is_published: bool,
+}
+
+impl Default for RemoteLayout {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            windows: Vec::new(),
+            closed: Vec::new(),
+            queued_closed: BTreeSet::new(),
+            events: Throttle::new(EVENT_INTERVAL),
+            is_published: false,
+        }
+    }
 }
 
 impl RemoteLayout {
@@ -489,26 +504,33 @@ impl RemoteLayout {
     }
 
     fn take_events(&mut self, has_subscribers: bool, now: Instant) -> LayoutEvents {
-        let mut events = LayoutEvents::default();
+        let has_new = has_subscribers && self.has_news();
         let closed = std::mem::take(&mut self.closed);
         if has_subscribers {
-            events.closed = closed;
+            self.queued_closed.extend(closed);
         }
         for window in &mut self.windows {
-            let is_new = std::mem::take(&mut window.unsent) && has_subscribers;
-            let due = if is_new {
-                window.events.submit((), now)
-            } else {
-                window.events.poll(now)
-            };
-            if due.is_some() {
-                events.windows.extend(window.listed.clone());
+            window.is_queued |= std::mem::take(&mut window.unsent) && has_subscribers;
+        }
+        let due = if has_new {
+            self.events.submit((), now)
+        } else {
+            self.events.poll(now)
+        };
+        let mut events = LayoutEvents {
+            next: self.events.next_deadline(),
+            ..LayoutEvents::default()
+        };
+        if due.is_some() {
+            for window in &mut self.windows {
+                if std::mem::take(&mut window.is_queued) {
+                    events.windows.extend(window.listed.clone());
+                }
             }
-            events.next = events
-                .next
+            events.closed = std::mem::take(&mut self.queued_closed)
                 .into_iter()
-                .chain(window.events.next_deadline())
-                .min();
+                .filter(|&group| self.listed(group).is_none())
+                .collect();
         }
         events
     }
@@ -593,13 +615,9 @@ impl App {
         let has_subscribers = layout.has_news() && self.ipc_broadcaster.has_layout_subscribers();
         let events = layout.take_events(has_subscribers, Instant::now());
         self.remote_layout = layout;
-        for window in events.windows {
+        if !(events.windows.is_empty() && events.closed.is_empty()) {
             self.ipc_broadcaster
-                .broadcast_layout(vec![window], Vec::new());
-        }
-        if !events.closed.is_empty() {
-            self.ipc_broadcaster
-                .broadcast_layout(Vec::new(), events.closed);
+                .broadcast_layout(events.windows, events.closed);
         }
         events.next
     }

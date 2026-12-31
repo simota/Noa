@@ -398,7 +398,7 @@ Delivers panel-output updates as **only the visible rows that changed, coalesced
 {"jsonrpc":"2.0","method":"noa.layout","params":{"windows":[WindowLayout],"removedWindowGroupIds":["3"],"dropped":false}}
 ```
 
-Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. A newer layout of a window replaces one still queued for the connection. When panes moved between the windows of the queued notification, its other windows are sent together with the newer layout.
+Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. The windows that a pane or tab leaves and comes to arrive in one notification. A newer layout of a window replaces one still queued for the connection. When panes moved between the windows of the queued notification, its other windows are sent together with the newer layout.
 
 With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` once: when the last of those panes leaves its splits, when the last of them leaves its floats and none is in its splits, or when it closes with one of them. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
 

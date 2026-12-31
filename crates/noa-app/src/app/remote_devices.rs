@@ -34,22 +34,43 @@ enum Entry {
     Agree,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    About,
+    State,
+    OldKeyLabel,
+    OldKey,
+    KeyLabel,
+    Key,
+    Advice,
+}
+
 #[derive(Clone, Debug)]
 struct Selection {
     entry: Entry,
-    line: usize,
+    part: Part,
+    piece: usize,
 }
 
 impl Selection {
-    fn first_line_of(entry: Entry) -> Self {
-        Self { entry, line: 0 }
-    }
-
-    fn last_line_of(entry: Entry) -> Self {
+    fn start_of(entry: Entry) -> Self {
         Self {
             entry,
-            line: usize::MAX,
+            part: Part::About,
+            piece: 0,
         }
+    }
+
+    fn key_of(entry: Entry) -> Self {
+        Self {
+            entry,
+            part: Part::Key,
+            piece: usize::MAX,
+        }
+    }
+
+    fn holds(&self, row: &Row) -> bool {
+        row.entry.as_ref() == Some(&self.entry) && row.part == self.part
     }
 }
 
@@ -101,6 +122,7 @@ impl Question {
         let (role, name) = self.device();
         let entry = Entry::Question;
         let fingerprint = self.fingerprint();
+        let shown = Some(&fingerprint);
         match self {
             Self::Approve(request) => {
                 let age = age(age_seconds(request, now_ms));
@@ -109,15 +131,15 @@ impl Question {
                     Role::Host => "This Noa operates a host.",
                 };
                 let asked = format!("The {role} {name} asked {age}. {effect}");
-                rows.entry(&entry, Some(&fingerprint), &[asked]);
+                rows.part(&entry, Part::About, shown, &asked);
                 rows.keys_of(&entry, request);
                 let compare = format!("Approve only when {name} shows the same fingerprint.");
-                rows.entry(&entry, Some(&fingerprint), &[compare]);
+                rows.part(&entry, Part::Advice, shown, &compare);
             }
             Self::Revoke(..) => {
-                let key = format!("The {role} {name} is approved with this key:");
-                let lines = [key, fingerprint.to_string()];
-                rows.entry(&entry, Some(&fingerprint), &lines);
+                let label = format!("The {role} {name} is approved with this key:");
+                rows.part(&entry, Part::KeyLabel, shown, &label);
+                rows.part(&entry, Part::Key, shown, &fingerprint.to_string());
             }
         }
     }
@@ -169,6 +191,7 @@ impl Standing {
 struct Notice {
     text: String,
     holds_while: Option<(Role, DeviceName, Option<Standing>)>,
+    is_pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +235,7 @@ fn state_text(config: &AppConfig, state: &HostState) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     entry: Option<Entry>,
+    part: Part,
     fingerprint: Option<Fingerprint>,
     text: String,
 }
@@ -225,31 +249,35 @@ impl Rows {
     fn header(&mut self, title: &str) {
         self.rows.push(Row {
             entry: None,
+            part: Part::About,
             fingerprint: None,
             text: title.to_owned(),
         });
     }
 
-    fn entry(&mut self, entry: &Entry, fingerprint: Option<&Fingerprint>, lines: &[String]) {
-        for line in lines {
-            self.rows
-                .extend(wrapped(line, self.columns).into_iter().map(|text| Row {
-                    entry: Some(entry.clone()),
-                    fingerprint: fingerprint.cloned(),
-                    text,
-                }));
-        }
+    fn part(&mut self, entry: &Entry, part: Part, fingerprint: Option<&Fingerprint>, text: &str) {
+        let pieces = wrapped(text, self.columns).into_iter();
+        self.rows.extend(pieces.map(|text| Row {
+            entry: Some(entry.clone()),
+            part,
+            fingerprint: fingerprint.cloned(),
+            text,
+        }));
     }
 
     fn keys_of(&mut self, entry: &Entry, request: &PendingDevice) {
-        let asks_with = request.key.fingerprint();
         if let Some(old) = &request.previously_approved {
-            let warning = "Warning: its key changed. Approved before:".to_owned();
-            self.entry(entry, Some(old), &[warning, old.to_string()]);
-            let other = "It asks now with another key:".to_owned();
-            self.entry(entry, Some(&asks_with), &[other]);
+            let warning = "Warning: its key changed. Approved before:";
+            self.part(entry, Part::OldKeyLabel, Some(old), warning);
+            self.part(entry, Part::OldKey, Some(old), &old.to_string());
         }
-        self.entry(entry, Some(&asks_with), &[asks_with.to_string()]);
+        let asks_with = request.key.fingerprint();
+        let shown = Some(&asks_with);
+        if request.previously_approved.is_some() {
+            let label = "It asks now with another key:";
+            self.part(entry, Part::KeyLabel, shown, label);
+        }
+        self.part(entry, Part::Key, shown, &asks_with.to_string());
     }
 }
 
@@ -300,7 +328,7 @@ impl RemoteDevices {
             trust: Err("no data directory".to_owned()),
             question: None,
             notice: None,
-            selection: Selection::first_line_of(Entry::ThisDevice),
+            selection: Selection::start_of(Entry::ThisDevice),
             _watch: directory.map(|directory| watch(directory, events)),
         };
         devices.reload();
@@ -327,7 +355,7 @@ impl RemoteDevices {
                 "Nothing is {nothing}: the {role} {name} changed meanwhile. Compare again."
             );
             self.notice = Some(self.notice_about(&question, text));
-            self.selection = Selection::last_line_of(question.entry());
+            self.selection = Selection::key_of(question.entry());
         }
         self.keep_the_selection_on_an_entry();
     }
@@ -342,6 +370,7 @@ impl RemoteDevices {
         Notice {
             text,
             holds_while: Some((role, name.clone(), self.standing(role, name))),
+            is_pinned: true,
         }
     }
 
@@ -365,7 +394,7 @@ impl RemoteDevices {
                 Some(_) => Entry::NotNow,
                 None => Entry::ThisDevice,
             };
-            self.selection = Selection::first_line_of(entry);
+            self.selection = Selection::start_of(entry);
         }
     }
 
@@ -375,14 +404,15 @@ impl RemoteDevices {
             rows: Vec::new(),
         };
         if let Some(notice) = &self.notice {
-            rows.entry(&Entry::Notice, None, std::slice::from_ref(&notice.text));
+            rows.part(&Entry::Notice, Part::About, None, &notice.text);
         }
         match &self.question {
             Some(question) => {
                 let fingerprint = question.fingerprint();
                 question.describe(&mut rows, now_ms);
-                rows.entry(&Entry::NotNow, Some(&fingerprint), &["Not now".to_owned()]);
-                rows.entry(&Entry::Agree, Some(&fingerprint), &[question.answer()]);
+                let shown = Some(&fingerprint);
+                rows.part(&Entry::NotNow, Part::About, shown, "Not now");
+                rows.part(&Entry::Agree, Part::About, shown, &question.answer());
             }
             None => self.list(&mut rows, now_ms),
         }
@@ -395,35 +425,36 @@ impl RemoteDevices {
             Some(name) => name.to_string(),
             None => "No name is set (remote-name)".to_owned(),
         };
-        let fingerprint = match &self.key {
+        let fingerprint = self.key.as_ref().and_then(|key| key.as_ref().ok());
+        let key = match &self.key {
             Some(Ok(fingerprint)) => fingerprint.to_string(),
             Some(Err(error)) => format!("No fingerprint: {error}"),
             None => "Reading the fingerprint\u{2026}".to_owned(),
         };
-        rows.entry(
-            &Entry::ThisDevice,
-            self.key.as_ref().and_then(|key| key.as_ref().ok()),
-            &[name, self.this.state.clone(), fingerprint],
-        );
+        let this = &Entry::ThisDevice;
+        rows.part(this, Part::About, fingerprint, &name);
+        rows.part(this, Part::State, fingerprint, &self.this.state);
+        rows.part(this, Part::Key, fingerprint, &key);
         let listing = match &self.trust {
             Ok(listing) => listing,
             Err(error) => {
                 rows.header("Approvals");
                 let nothing = "Nothing is approved: the approvals cannot be read.";
-                let lines = [nothing.to_owned(), error.clone()];
-                return rows.entry(&Entry::Trouble, None, &lines);
+                rows.part(&Entry::Trouble, Part::About, None, nothing);
+                return rows.part(&Entry::Trouble, Part::State, None, error);
             }
         };
         rows.header("Waiting for approval");
         if listing.pending.is_empty() {
-            rows.entry(&Entry::NoneOf("pending"), None, &["None".to_owned()]);
+            rows.part(&Entry::NoneOf("pending"), Part::About, None, "None");
         }
         for request in &listing.pending {
             let PendingDevice { role, name, .. } = request;
             let age = age(age_seconds(request, now_ms));
             let entry = Entry::Request(*role, name.clone());
             let asked = format!("{name} \u{b7} {role} \u{b7} asked {age}");
-            rows.entry(&entry, Some(&request.key.fingerprint()), &[asked]);
+            let fingerprint = request.key.fingerprint();
+            rows.part(&entry, Part::About, Some(&fingerprint), &asked);
             rows.keys_of(&entry, request);
         }
         for (title, role) in [
@@ -433,36 +464,44 @@ impl RemoteDevices {
             rows.header(title);
             let devices = approved(listing, role);
             if devices.is_empty() {
-                rows.entry(&Entry::NoneOf(title), None, &["None".to_owned()]);
+                rows.part(&Entry::NoneOf(title), Part::About, None, "None");
             }
             for ApprovedDevice { name, key } in devices {
                 let entry = Entry::Approved(role, name.clone());
                 let fingerprint = key.fingerprint();
-                let lines = [name.to_string(), fingerprint.to_string()];
-                rows.entry(&entry, Some(&fingerprint), &lines);
+                let shown = Some(&fingerprint);
+                rows.part(&entry, Part::About, shown, &name.to_string());
+                rows.part(&entry, Part::Key, shown, &fingerprint.to_string());
             }
         }
     }
 
     fn selected(&self, rows: &[Row]) -> usize {
+        let first = rows.iter().position(|row| self.selection.holds(row));
+        let last = rows.iter().rposition(|row| self.selection.holds(row));
+        if let Some((first, last)) = first.zip(last) {
+            return first.saturating_add(self.selection.piece).min(last);
+        }
         let entry = Some(&self.selection.entry);
-        let first = rows.iter().position(|row| row.entry.as_ref() == entry);
-        let last = rows.iter().rposition(|row| row.entry.as_ref() == entry);
-        first.zip(last).map_or(0, |(first, last)| {
-            first.saturating_add(self.selection.line).min(last)
-        })
+        rows.iter()
+            .rposition(|row| row.entry.as_ref() == entry)
+            .unwrap_or(0)
     }
 
     fn select(&mut self, rows: &[Row], at: usize) {
         if let Some(entry) = &rows[at].entry {
-            let first = rows
-                .iter()
-                .position(|row| row.entry.as_ref() == Some(entry))
-                .unwrap_or(at);
             self.selection = Selection {
                 entry: entry.clone(),
-                line: at - first,
+                part: rows[at].part,
+                piece: 0,
             };
+            self.selection.piece = at - self.selected(rows);
+        }
+    }
+
+    fn unpin_the_notice(&mut self) {
+        if let Some(notice) = &mut self.notice {
+            notice.is_pinned = false;
         }
     }
 
@@ -473,6 +512,7 @@ impl RemoteDevices {
                 None => return Pressed::Close,
             },
             Key::Named(NamedKey::ArrowUp) => {
+                self.unpin_the_notice();
                 let rows = self.rows(columns, now_ms);
                 let before = &rows[..self.selected(&rows)];
                 if let Some(at) = before.iter().rposition(|row| row.entry.is_some()) {
@@ -480,6 +520,7 @@ impl RemoteDevices {
                 }
             }
             Key::Named(NamedKey::ArrowDown) => {
+                self.unpin_the_notice();
                 let rows = self.rows(columns, now_ms);
                 let next = self.selected(&rows) + 1;
                 let after = &rows[next.min(rows.len())..];
@@ -494,7 +535,7 @@ impl RemoteDevices {
     }
 
     fn back_to(&mut self, question: &Question) {
-        self.selection = Selection::last_line_of(question.entry());
+        self.selection = Selection::key_of(question.entry());
         self.keep_the_selection_on_an_entry();
     }
 
@@ -514,7 +555,7 @@ impl RemoteDevices {
                 if let Some(question) = self.selected_device() {
                     self.question = Some(question);
                     self.notice = None;
-                    self.selection = Selection::first_line_of(Entry::NotNow);
+                    self.selection = Selection::start_of(Entry::NotNow);
                 }
             }
         }
@@ -558,12 +599,13 @@ impl RemoteDevices {
                 self.notice = Some(Notice {
                     text: format!("The {role} {name} is {done}."),
                     holds_while: Some((role, name.clone(), after)),
+                    is_pinned: true,
                 });
-                self.selection = Selection::last_line_of(Entry::Approved(role, name.clone()));
+                self.selection = Selection::key_of(Entry::Approved(role, name.clone()));
                 self.reload();
             }
             Err(error) => {
-                self.selection = Selection::last_line_of(question.entry());
+                self.selection = Selection::key_of(question.entry());
                 self.reload();
                 let text = format!("Nothing is {done}: {error}");
                 self.notice = Some(self.notice_about(question, text));
@@ -583,7 +625,7 @@ impl RemoteDevices {
         lines: usize,
         shown: &mut CommandPaletteSnapshot,
     ) {
-        let Some(notice) = &self.notice else {
+        let Some(notice) = self.notice.as_ref().filter(|notice| notice.is_pinned) else {
             return;
         };
         let notice = wrapped(&notice.text, columns).len();
@@ -740,6 +782,7 @@ impl App {
             devices.notice = Some(Notice {
                 text,
                 holds_while: None,
+                is_pinned: true,
             });
         }
         self.request_window_redraw(window_id);

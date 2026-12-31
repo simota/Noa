@@ -576,6 +576,59 @@ fn every_line_of_a_wrapped_fingerprint_copies_the_whole_of_it() {
     assert_eq!(pieces, 6);
 }
 
+#[test]
+fn a_fingerprint_stays_selected_while_its_request_grows_older() {
+    let columns = 30;
+    let mut screen = Screen::over(|store| {
+        approves(store, Role::Viewer, "office", KEY);
+        asks(store, Role::Viewer, "office", OTHER_KEY);
+    });
+    let asked_at = screen.store().list().unwrap().pending[0].requested_at_unix_ms;
+    let ages = [45, 60, 59 * 60, 3600].map(|seconds| asked_at + seconds * 1000);
+    for in_question in [false, true] {
+        if in_question {
+            screen.moves_to(OTHER_FINGERPRINT);
+            screen.press(&RETURN);
+        }
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut selected = 0;
+        for (before, after) in ages.into_iter().zip(ages.into_iter().skip(1)) {
+            let shown = screen.devices.rows(columns, before);
+            lengths.insert(shown.len());
+            for (at, row) in shown.iter().enumerate() {
+                if row.entry.is_none() || row.part == Part::About {
+                    continue;
+                }
+                screen.devices.select(&shown, at);
+                let later = screen.devices.rows(columns, after);
+                assert_eq!(later[screen.devices.selected(&later)], *row);
+                assert_eq!(
+                    screen.devices.fingerprint_to_copy(columns, after),
+                    row.fingerprint
+                );
+                selected += usize::from(row.part == Part::OldKey);
+            }
+        }
+        assert_eq!(selected, 6);
+        if !in_question {
+            assert!(lengths.len() > 1);
+        }
+        screen.devices.selection = Selection::key_of(Entry::ThisDevice);
+    }
+}
+
+#[test]
+fn a_selected_key_stays_selected_when_another_key_is_approved_before_it() {
+    let mut screen = Screen::over(|store| asks(store, Role::Viewer, "office", OTHER_KEY));
+    screen.moves_to(OTHER_FINGERPRINT);
+    approves(&screen.store(), Role::Viewer, "office", KEY);
+    asks(&screen.store(), Role::Viewer, "office", OTHER_KEY);
+    screen.devices.reload();
+    assert!(screen.shows("Warning: its key changed."));
+    assert_eq!(screen.selected(), OTHER_FINGERPRINT);
+    assert_eq!(screen.copied(COLUMNS).as_deref(), Some(OTHER_FINGERPRINT));
+}
+
 fn office_after(others: &[&str]) -> Screen {
     let mut screen = Screen::over(|store| {
         approves(store, Role::Viewer, "office", OTHER_KEY);
@@ -615,6 +668,7 @@ fn a_notice_longer_than_the_card_is_read_by_moving_up_into_it() {
         screen.devices.notice = Some(Notice {
             text: words.join(" "),
             holds_while: None,
+            is_pinned: true,
         });
         let (rows, selected) = screen.in_sight(COLUMNS, visible);
         assert_eq!(rows[0], words[0]);
@@ -625,6 +679,47 @@ fn a_notice_longer_than_the_card_is_read_by_moving_up_into_it() {
             read.insert(screen.in_sight(COLUMNS, visible).1);
         }
         assert!(words.iter().all(|word| read.contains(word)));
+    }
+}
+
+#[test]
+fn the_headings_are_read_after_a_notice_in_the_smallest_card() {
+    let pane = PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w: 300.0,
+        h: 200.0,
+    };
+    let columns = crate::macos_overlay::palette_columns(pane.w);
+    let visible: Visible = |shown| native_card(200.0, shown);
+    for prepare in [
+        |_: &TrustStore| {},
+        |store: &TrustStore| {
+            asks(store, Role::Viewer, "office", OTHER_KEY);
+            approves(store, Role::Viewer, "laptop", KEY);
+            approves(store, Role::Host, "studio", KEY);
+        },
+    ] {
+        let mut screen = Screen::over(prepare);
+        screen.devices.notice = Some(Notice {
+            text: "The fingerprint is on the clipboard.".to_owned(),
+            holds_while: None,
+            is_pinned: true,
+        });
+        let (rows, selected) = screen.in_sight(columns, visible);
+        assert_eq!(
+            rows,
+            ["The fingerprint is on", "the clipboard.", "home-mini"]
+        );
+        assert_eq!(selected, "home-mini");
+        let mut read = Vec::new();
+        for _ in 0..screen.devices.rows(columns, screen.now_ms).len() {
+            screen.devices.press(&DOWN, false, columns, screen.now_ms);
+            read.extend(screen.in_sight(columns, visible).0);
+        }
+        for heading in ["Waiting for approval", "Approved viewers", "Approved hosts"] {
+            assert!(read.iter().any(|row| row == heading), "{heading}: {read:?}");
+        }
     }
 }
 

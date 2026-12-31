@@ -162,6 +162,17 @@ pub enum UserEvent {
     /// `discussion.open`) exited unsuccessfully; the text says why, for a
     /// toast.
     HelperProgramFailed(String),
+    RemoteHost(RemoteHostEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteHostEvent {
+    Notice {
+        run: u64,
+        notice: noa_remote::host::Notice,
+    },
+    SessionsChanged,
+    SystemWoke,
 }
 
 /// How a pane's child exited: how long it ran and, when it reported one, its

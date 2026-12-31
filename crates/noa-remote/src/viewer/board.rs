@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use crate::trust::{Access, ApprovedDevice, Role, TrustError, TrustStore};
 
 pub(super) struct Board {
     pub(super) settings: Settings,
+    pub(super) stopping: Arc<AtomicBool>,
     store: TrustStore,
     state: Mutex<State>,
     changed: Arc<Condvar>,
@@ -203,6 +205,7 @@ impl Board {
         let store = TrustStore::new(&settings.directory);
         Self {
             settings,
+            stopping: Arc::default(),
             store,
             state: Mutex::new(State {
                 ending: false,
@@ -316,7 +319,9 @@ impl Board {
     }
 
     pub(super) fn end(&self) {
-        self.state().ending = true;
+        let mut state = self.state();
+        state.ending = true;
+        self.stopping.store(true, Ordering::Relaxed);
         self.changed.notify_all();
     }
 

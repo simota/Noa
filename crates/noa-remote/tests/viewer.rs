@@ -26,6 +26,7 @@ use serde_json::Value;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const WAIT_FOR_APPROVAL: Duration = Duration::from_secs(30);
+const WITHIN_THE_QUIT_OF_NOA: Duration = Duration::from_secs(2);
 const HUB: &str = env!("CARGO_BIN_EXE_noa-hub");
 
 fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -287,6 +288,10 @@ impl World {
     }
 
     fn kill_the_master_of(&self, alias: &str) {
+        self.signal_the_master_of(alias, "-KILL");
+    }
+
+    fn signal_the_master_of(&self, alias: &str, signal: &str) {
         let end = format!("-o ControlMaster=yes -N -- {alias}");
         let outer_end = format!("sock' -- {alias}");
         let masters: Vec<_> = self
@@ -300,11 +305,15 @@ impl World {
         let [(master, _)] = &masters[..] else {
             panic!("the masters of {alias} are {masters:?}");
         };
-        let killed = Command::new("/bin/kill")
-            .args(["-KILL", &master.to_string()])
-            .status();
-        assert!(killed.unwrap().success());
+        send_signal(signal, *master);
     }
+}
+
+fn send_signal(signal: &str, pid: u32) {
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
 }
 
 fn processes() -> Vec<(u32, u32, String)> {
@@ -673,6 +682,59 @@ fn a_link_comes_back_with_a_new_path_and_token_whatever_ended_it() {
     });
     viewing.connect("home").unwrap();
     viewing.is_up_anew("home", &fifth);
+}
+
+#[test]
+fn a_drop_does_not_wait_for_a_device_whose_master_never_answers() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let _host = world.host("home", Conduct::Serves);
+    let in_time = (0..5).any(|_| {
+        let viewing = world.view();
+        viewing.connect("home").unwrap();
+        viewing.is_up("home");
+        world.signal_the_master_of("noa-home", "-STOP");
+        let running = |end: &str| {
+            let processes = world.viewer_processes();
+            let found = processes.iter().find(|(_, command)| command.ends_with(end));
+            found.map(|(pid, _)| *pid)
+        };
+        send_signal("-KILL", running("-- noa-home hello").unwrap());
+        until("the question to the master", || {
+            running("-O check -- noa-home")
+        });
+        let dropped = Instant::now();
+        drop(viewing.handle);
+        let took = dropped.elapsed();
+        assert_eq!(world.viewer_processes(), []);
+        took < WITHIN_THE_QUIT_OF_NOA
+    });
+    assert!(
+        in_time,
+        "five drops took {WITHIN_THE_QUIT_OF_NOA:?} or more"
+    );
+}
+
+#[test]
+fn a_drop_does_not_wait_for_a_left_master_that_never_answers() {
+    let world = World::with_a_closed_hub(&[]);
+    let in_time = (0..5).any(|number| {
+        let left = PrivateDir::open(&world.path("r").join(format!("left{number}"))).unwrap();
+        fs::write(left.path().join("noa-viewer.lock"), "").unwrap();
+        let silent = UnixListener::bind(left.path().join("c")).unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let viewing = world.view();
+        let _asking = until("the question to the master", || silent.accept().ok());
+        let dropped = Instant::now();
+        drop(viewing.handle);
+        let took = dropped.elapsed();
+        assert_eq!(world.viewer_processes(), []);
+        took < WITHIN_THE_QUIT_OF_NOA
+    });
+    assert!(
+        in_time,
+        "five drops took {WITHIN_THE_QUIT_OF_NOA:?} or more"
+    );
 }
 
 #[test]

@@ -638,6 +638,34 @@ fn a_device_that_waits_for_a_slot_is_connected_once_another_lets_go() {
 }
 
 #[test]
+fn a_free_slot_goes_past_the_devices_whose_users_have_left() {
+    let later = Instant::now() + NEVER;
+    let mut held = HeldLinks::default();
+    let left = ["a", "b", "c", "d", "e"].map(name);
+    let waiting = name("studio");
+    for device in left.iter().chain([&waiting]) {
+        held.hold(device.clone(), Arc::new(SharedLink::new()));
+    }
+    held.connect(|_| Err(reason_of(ConnectError::TooMany)));
+    for device in &left {
+        held.release(device, later);
+    }
+    let mut tried = Vec::new();
+    held.connect(|device| {
+        tried.push(device.clone());
+        Ok(LinkNow::Up(access("/s")))
+    });
+    assert_eq!(tried, [waiting]);
+
+    held.hold(left[0].clone(), Arc::new(SharedLink::new()));
+    held.connect(|device| {
+        tried.push(device.clone());
+        Ok(LinkNow::Up(access("/a")))
+    });
+    assert_eq!(tried[1..], left[..1]);
+}
+
+#[test]
 fn an_unused_link_is_kept_a_minute_and_a_new_pane_takes_it_over() {
     assert_eq!(KEEP_UNUSED_LINK, Duration::from_secs(60));
     let now = Instant::now();

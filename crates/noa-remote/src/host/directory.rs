@@ -97,20 +97,25 @@ fn lock_of_a_dead_process(directory: &Path) -> Option<File> {
         .open(directory.join(MARK_FILE))
         .ok()?;
     lock.try_lock().ok()?;
-    let mut mark = String::new();
-    (&mut lock)
-        .take(MARK.len() as u64 + 1)
-        .read_to_string(&mut mark)
-        .ok()?;
-    let found = lock.metadata().ok()?;
+    is_a_marker(&mut lock).ok()?.then_some(lock)
+}
+
+fn is_a_marker(file: &mut File) -> std::io::Result<bool> {
+    let found = file.metadata()?;
     // SAFETY: geteuid takes no arguments and always succeeds.
     let is_ours = found.uid() == unsafe { libc::geteuid() };
-    let is_a_marker = found.is_file() && is_ours && found.nlink() > 0;
-    (mark == MARK && is_a_marker).then_some(lock)
+    let is_as_long = found.len() == MARK.len() as u64;
+    if !found.is_file() || !is_ours || found.nlink() == 0 || !is_as_long {
+        return Ok(false);
+    }
+    let mut mark = [0; MARK.len()];
+    file.read_exact(&mut mark)?;
+    Ok(mark == MARK.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
     use std::path::PathBuf;
 
     use super::*;
@@ -155,5 +160,19 @@ mod tests {
         assert_eq!(names(&parent), kept);
         drop(held);
         assert_eq!(names(&parent).len(), kept.len() - 2);
+    }
+
+    #[test]
+    fn what_is_no_file_keeps_its_data() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let data = format!("{MARK}more");
+        writer.write_all(data.as_bytes()).unwrap();
+        drop(writer);
+        let mut pipe = File::from(OwnedFd::from(reader));
+
+        assert!(!is_a_marker(&mut pipe).unwrap());
+        let mut kept = String::new();
+        pipe.read_to_string(&mut kept).unwrap();
+        assert_eq!(kept, data);
     }
 }

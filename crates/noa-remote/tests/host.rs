@@ -1264,13 +1264,21 @@ fn a_marker_that_is_no_file_of_a_host_neither_stops_the_start_nor_counts() {
         PrivateDir::open(&path).unwrap();
         path.join("owner")
     };
-    let [ours, fifo, link, long] = [0, 1, 2, 3].map(left);
+    let [ours, fifo, link, long, in_use] = [0, 1, 2, 3, 4].map(left);
     fs::write(&ours, MARK).unwrap();
-    let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status();
+    let made = Command::new("/usr/bin/mkfifo")
+        .args([&fifo, &in_use])
+        .status();
     assert!(made.unwrap().success());
     fs::write(world.path("mark"), MARK).unwrap();
     symlink(world.path("mark"), &link).unwrap();
     fs::write(&long, format!("{MARK}more")).unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&in_use)
+        .unwrap();
+    fs::write(&in_use, format!("{MARK}more")).unwrap();
 
     let host = world.start();
     host.tells(&[Notice::Connecting]);
@@ -1282,7 +1290,10 @@ fn a_marker_that_is_no_file_of_a_host_neither_stops_the_start_nor_counts() {
     assert!(matches!(told, Ok(Notice::Waiting { .. })), "{told:?}");
     drop(end_of_file_for_a_blocked_reader);
     assert!(!ours.parent().unwrap().exists());
-    for kept in [fifo, link, long] {
+    for kept in [fifo, link, long, in_use] {
         assert!(fs::symlink_metadata(&kept).is_ok(), "{}", kept.display());
     }
+    let mut unread = String::new();
+    reader.read_to_string(&mut unread).unwrap();
+    assert_eq!(unread, format!("{MARK}more"));
 }

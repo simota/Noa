@@ -27,8 +27,11 @@ mod tests;
 pub(crate) use model::cg;
 pub(crate) use model::{
     CaretPt, ChildExitedBar, NativeOverlayCache, OverlayColors, PaneRectPt, TITLE_PROMPT_HINT,
-    ToastTone, palette_query_caret, theme_settings_caret, title_prompt_caret,
+    ToastTone, overlay_scroll_window, palette_query_caret, theme_settings_caret,
+    title_prompt_caret,
 };
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use model::{PaletteCardLayout, palette_columns};
 #[cfg(target_os = "macos")]
 pub(crate) use sync::clear_overlays;
 pub(crate) use sync::{

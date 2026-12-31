@@ -266,6 +266,13 @@ impl World {
         self.approve("office", self.viewer_key.public());
     }
 
+    fn revoke_the_viewer(&self) {
+        let approved = self.viewer_key.public().fingerprint();
+        self.trust()
+            .revoke(Role::Viewer, &office(), &approved)
+            .unwrap();
+    }
+
     fn start(&self) -> Hosting {
         self.start_with(false, |_| {})
     }
@@ -666,7 +673,7 @@ fn a_revocation_ends_in_time(
     traffic_after_the_session: impl FnOnce() -> Traffic,
 ) {
     let deadline = Instant::now() + REVOCATION_TIME;
-    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    world.revoke_the_viewer();
     let ends_in_time = |what: &str, end: &Receiver<Instant>| {
         let ended = end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         let ended = ended.unwrap_or_else(|_| panic!("the {what} did not end in time"));
@@ -944,7 +951,7 @@ fn a_viewer_that_dials_again_right_after_its_login_is_told_of_once_a_session() {
             Notice::ViewerConnected(office()),
         ]);
     }
-    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    world.revoke_the_viewer();
     host.tells(&[Notice::ViewerGone(office())]);
 }
 

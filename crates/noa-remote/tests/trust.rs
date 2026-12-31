@@ -175,7 +175,7 @@ fn approving_in_one_role_never_grants_the_other() {
 
         store.dismiss(other, &mini).unwrap();
         assert!(matches!(
-            store.revoke(other, &mini),
+            store.revoke(other, &mini, &key(1).fingerprint()),
             Err(TrustError::NotApproved { .. })
         ));
         assert_eq!(
@@ -411,9 +411,11 @@ fn revoke_and_dismiss_take_away_only_what_they_name() {
         Access::Approved
     );
 
-    directory.store().revoke(Role::Viewer, &office).unwrap();
+    let fingerprint = key(1).fingerprint();
+    let revoke = |store: &TrustStore| store.revoke(Role::Viewer, &office, &fingerprint);
+    revoke(&directory.store()).unwrap();
     assert!(matches!(
-        store.revoke(Role::Viewer, &office),
+        revoke(&store),
         Err(TrustError::NotApproved { .. })
     ));
     assert_eq!(
@@ -526,7 +528,9 @@ fn revoking_keeps_the_pending_request_and_both_its_fingerprints() {
     approve(&store, Role::Viewer, "office", 1);
     assert_eq!(request(2), Access::KeyChanged);
     let pending = store.list().unwrap().pending;
-    store.revoke(Role::Viewer, &office).unwrap();
+    store
+        .revoke(Role::Viewer, &office, &key(1).fingerprint())
+        .unwrap();
     let listing = store.list().unwrap();
     assert_eq!((listing.viewers, listing.pending), (vec![], pending));
 
@@ -544,6 +548,39 @@ fn revoking_keeps_the_pending_request_and_both_its_fingerprints() {
     assert_eq!(request(3), Access::Approved);
 }
 
+#[test]
+fn revoking_takes_away_only_the_key_of_the_given_fingerprint() {
+    for role in ROLES {
+        let directory = Directory::new();
+        let store = directory.store();
+        let office = name("office");
+        approve(&store, role, "office", 1);
+        let shown = key(1).fingerprint();
+        approve(&store, role, "office", 2);
+        let before = directory.text();
+
+        let refused = store.revoke(role, &office, &shown).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the {role} office is now approved with another key; \
+                 compare its fingerprint again"
+            )
+        );
+        assert_eq!(directory.text(), before);
+        assert_eq!(
+            store.request(role, &office, &key(2)).unwrap(),
+            Access::Approved
+        );
+
+        store.revoke(role, &office, &key(2).fingerprint()).unwrap();
+        assert_eq!(
+            store.request(role, &office, &key(2)).unwrap(),
+            Access::Pending
+        );
+    }
+}
+
 type Operation = fn(&TrustStore) -> Result<(), TrustError>;
 
 const CHANGES: [(&str, Operation); 4] = [
@@ -556,7 +593,7 @@ const CHANGES: [(&str, Operation); 4] = [
         store.approve(Role::Viewer, &name("office"), &key(2).fingerprint())
     }),
     ("revoke", |store| {
-        store.revoke(Role::Viewer, &name("office"))
+        store.revoke(Role::Viewer, &name("office"), &key(1).fingerprint())
     }),
     ("dismiss", |store| {
         store.dismiss(Role::Viewer, &name("office"))
@@ -834,7 +871,9 @@ fn the_revision_changes_when_another_store_writes_and_only_then() {
     writing.list().unwrap();
     assert!(writing.dismiss(Role::Viewer, &office).is_err());
     assert_eq!(watching.revision().unwrap(), approved);
-    writing.revoke(Role::Viewer, &office).unwrap();
+    writing
+        .revoke(Role::Viewer, &office, &key(1).fingerprint())
+        .unwrap();
     expect_change("revoke");
     for number in 2..6 {
         let access = writing.request(Role::Host, &office, &key(number)).unwrap();

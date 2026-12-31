@@ -39,6 +39,7 @@ pub(crate) fn command_palette_title(command: AppCommand) -> &'static str {
         AppCommand::Copy => "Copy to Clipboard",
         AppCommand::Paste => "Paste from Clipboard",
         AppCommand::AttachRemote => "Attach Remote",
+        AppCommand::OpenRemoteDevices => "Remote Devices\u{2026}",
         AppCommand::SendSelectionToPane => "Send Selection to Pane",
         AppCommand::ExportScrollback => "Export Scrollback to File",
         AppCommand::DiscardRestoredHistory => "Discard Restored History",
@@ -177,6 +178,9 @@ pub(crate) fn command_palette_description(command: AppCommand) -> &'static str {
         AppCommand::Copy => "Copy the selected text to the clipboard.",
         AppCommand::Paste => "Paste the contents of the main clipboard.",
         AppCommand::AttachRemote => "Attach a pane to a session on a remote host.",
+        AppCommand::OpenRemoteDevices => {
+            "Compare fingerprints, then approve or revoke the devices of the remote hub."
+        }
         AppCommand::SendSelectionToPane => "Send the selected text to another pane.",
         AppCommand::ExportScrollback => "Write the scrollback to a temporary file.",
         AppCommand::DiscardRestoredHistory => {
@@ -360,6 +364,7 @@ pub(crate) fn command_palette_keywords_ja(command: AppCommand) -> &'static str {
         AppCommand::Copy => "コピー クリップボード",
         AppCommand::Paste => "貼り付け ペースト クリップボード",
         AppCommand::AttachRemote => "リモート 接続 アタッチ",
+        AppCommand::OpenRemoteDevices => "リモート 端末 許可",
         AppCommand::SendSelectionToPane => "選択 送る 送信 ペイン",
         AppCommand::ExportScrollback => "スクロールバック 書き出し 保存 履歴",
         AppCommand::DiscardRestoredHistory => "復元 履歴 破棄",
@@ -488,6 +493,7 @@ pub(crate) fn command_palette_entries() -> &'static [AppCommand] {
         AppCommand::Copy,
         AppCommand::Paste,
         AppCommand::AttachRemote,
+        AppCommand::OpenRemoteDevices,
         AppCommand::SendSelectionToPane,
         AppCommand::ExportScrollback,
         AppCommand::DiscardRestoredHistory,
@@ -934,6 +940,7 @@ pub(crate) fn command_category(command: AppCommand) -> CommandCategory {
         | AppCommand::EditConfigFile
         | AppCommand::EditConfigFileInNewWindow
         | AppCommand::AttachRemote
+        | AppCommand::OpenRemoteDevices
         | AppCommand::OpenThemePicker
         | AppCommand::OpenSettings
         | AppCommand::ReloadConfig
@@ -1364,6 +1371,7 @@ mod tests {
             AppCommand::Copy,
             AppCommand::Paste,
             AppCommand::AttachRemote,
+            AppCommand::OpenRemoteDevices,
             AppCommand::SendSelectionToPane,
             AppCommand::ExportScrollback,
             AppCommand::PipeScrollbackToPager,
@@ -2128,6 +2136,9 @@ mod session_and_state_tests {
             ("検索", AppCommand::Search(SearchAction::Find)),
             ("サイドバー", AppCommand::ToggleSidebar),
             ("承認待ち", AppCommand::NextNotification),
+            ("リモート", AppCommand::OpenRemoteDevices),
+            ("端末", AppCommand::OpenRemoteDevices),
+            ("許可", AppCommand::OpenRemoteDevices),
         ] {
             assert!(
                 command_palette_matches(&entries, query)

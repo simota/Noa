@@ -23,6 +23,10 @@ fn key(device: &str) -> String {
     )
 }
 
+fn base64(device: &str) -> String {
+    key(device).split_off("ssh-ed25519 ".len())
+}
+
 fn within<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, wait) = mpsc::channel();
     thread::spawn(move || done.send(work()));
@@ -58,7 +62,8 @@ impl Home {
             .iter()
             .map(|device| {
                 format!(
-                    "restrict,command=\"noa-hub session --device {device}\" {} {device}\n",
+                    "restrict,command=\"noa-hub session --device {device} --key {}\" {} {device}\n",
+                    base64(device),
                     key(device)
                 )
             })
@@ -74,7 +79,7 @@ impl Home {
 
     fn command(&self, device: &str, command: &str) -> Command {
         let mut hub = Command::new(env!("CARGO_BIN_EXE_noa-hub"));
-        hub.args(["session", "--device", device])
+        hub.args(["session", "--device", device, "--key", &base64(device)])
             .env("HOME", &self.0)
             .env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped())
@@ -119,7 +124,8 @@ impl Home {
 
     fn dial_by_hand(&self, from: &str, to: &str) -> UnixStream {
         let stream = self.connect(to);
-        let request = json!({"request": "dial", "from": from, "key": key(from)});
+        let from_peer = json!({"device": from, "epoch": 0});
+        let request = json!({"request": "dial", "from": from_peer, "key": key(from)});
         writeln!(&stream, "{request}").unwrap();
         stream
     }
@@ -564,8 +570,17 @@ fn any_other_command_exits_2_and_runs_nothing() {
     Session(no_command.spawn().unwrap()).fails(2, "refused");
     for arguments in [
         &["session"][..],
-        &["session", "--device", "../x"],
-        &["session", "--device", "home", "more"],
+        &["session", "--device", "home"],
+        &["session", "--device", "home", "--key", "AAAA"],
+        &["session", "--device", "../x", "--key", &base64("home")],
+        &[
+            "session",
+            "--device",
+            "home",
+            "--key",
+            &base64("home"),
+            "more",
+        ],
         &["register"],
     ] {
         let mut hub = Command::new(env!("CARGO_BIN_EXE_noa-hub"));

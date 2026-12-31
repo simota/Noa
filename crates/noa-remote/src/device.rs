@@ -61,6 +61,22 @@ pub struct PublicKey {
     base64: String,
 }
 
+impl PublicKey {
+    pub fn from_base64(base64: &str) -> Result<Self, InvalidPublicKey> {
+        let blob = decode_unpadded_base64(base64).ok_or(InvalidPublicKey)?;
+        if blob.len() != KEY_BLOB_LEN || !blob.starts_with(KEY_BLOB_HEADER) {
+            return Err(InvalidPublicKey);
+        }
+        Ok(Self {
+            base64: base64.to_owned(),
+        })
+    }
+
+    pub(crate) fn base64(&self) -> &str {
+        &self.base64
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a device key is `ssh-ed25519 <base64>` of a 32-byte ed25519 public key")]
 pub struct InvalidPublicKey;
@@ -76,13 +92,7 @@ impl FromStr for PublicKey {
         let base64 = rest
             .split_once([' ', '\t'])
             .map_or(rest, |(base64, _comment)| base64);
-        let blob = decode_unpadded_base64(base64).ok_or(InvalidPublicKey)?;
-        if blob.len() != KEY_BLOB_LEN || !blob.starts_with(KEY_BLOB_HEADER) {
-            return Err(InvalidPublicKey);
-        }
-        Ok(Self {
-            base64: base64.to_owned(),
-        })
+        Self::from_base64(base64)
     }
 }
 

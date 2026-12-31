@@ -455,7 +455,9 @@ mod linux {
         IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
     ];
 
-    pub(in crate::app) struct SystemWatch(Option<Watching>);
+    pub(in crate::app) struct SystemWatch {
+        _watching: Option<Watching>,
+    }
 
     impl SystemWatch {
         pub(in crate::app::remote_host) fn new(changed: Box<dyn Fn() + Send>) -> Self {
@@ -466,7 +468,9 @@ mod linux {
                 changed,
             }
             .watch();
-            Self(or_warn(watching))
+            Self {
+                _watching: or_warn(watching),
+            }
         }
     }
 
@@ -551,7 +555,7 @@ mod linux {
             clock().unwrap();
             network().unwrap();
             let watch = SystemWatch::new(Box::new(|| {}));
-            assert!(watch.0.is_some());
+            assert!(watch._watching.is_some());
         }
     }
 }

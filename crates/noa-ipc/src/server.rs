@@ -124,6 +124,9 @@ use crate::attach::{
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
 use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
+use crate::layout::{
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutChange, LayoutParams, WindowsListResult,
+};
 use crate::protocol::*;
 use crate::push::{
     AddSubscriptionError, Broadcaster, EventMask, PushQueue, QueuedNotification,
@@ -1359,6 +1362,22 @@ fn notification_text(item: QueuedNotification) -> String {
                 pane_id: WireId(pane_id),
             },
         }),
+        QueuedNotification::Layout {
+            windows,
+            removed_window_group_ids,
+            dropped,
+        } => serde_json::to_string(&NotificationEnvelope {
+            jsonrpc: "2.0",
+            method: "noa.layout",
+            params: LayoutParams {
+                dropped,
+                removed_window_group_ids: removed_window_group_ids
+                    .into_iter()
+                    .map(WireId)
+                    .collect(),
+                windows,
+            },
+        }),
     }
     .unwrap_or_default()
 }
@@ -1454,7 +1473,14 @@ fn parse_named_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T
 
 impl From<IpcError> for RpcFail {
     fn from(err: IpcError) -> Self {
-        RpcFail::new(err.code(), err.to_string())
+        let data = match &err {
+            IpcError::StaleRevision { current } => Some(serde_json::json!({ "revision": current })),
+            _ => None,
+        };
+        RpcFail {
+            data,
+            ..RpcFail::new(err.code(), err.to_string())
+        }
     }
 }
 
@@ -1750,6 +1776,17 @@ fn dispatch(
             "noa.unsubscribe" => {
                 require_scope(session, Scope::Read)?;
                 handle_unsubscribe(broadcaster, conn_id, req.params)
+            }
+            "noa.windows.list" => {
+                require_scope(session, Scope::Read)?;
+                require_remote_windows(backend)?;
+                let windows = backend.list_windows()?;
+                Ok(serde_json::to_value(WindowsListResult { windows }).unwrap())
+            }
+            "noa.layout.apply" => {
+                require_scope(session, Scope::Control)?;
+                require_remote_windows(backend)?;
+                handle_apply_layout(backend, session, req.params)
             }
             // Scope first, as for every other method: an unauthorized caller
             // gets -32003, not param validation details.
@@ -2086,6 +2123,38 @@ fn handle_close_pane(
         let _ = backend.detach_attach(identity.pane, identity.generation);
     }
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
+}
+
+fn require_remote_windows(backend: &Arc<dyn IpcBackend>) -> Result<(), RpcFail> {
+    if backend
+        .capabilities()
+        .contains(&CAPABILITY_REMOTE_WINDOWS_V1)
+    {
+        Ok(())
+    } else {
+        Err(RpcFail::new(
+            ErrorCode::Unsupported,
+            format!("this server does not have {CAPABILITY_REMOTE_WINDOWS_V1}"),
+        ))
+    }
+}
+
+fn handle_apply_layout(
+    backend: &Arc<dyn IpcBackend>,
+    session: &Session,
+    params: Value,
+) -> Result<Value, RpcFail> {
+    if !params.get("change").is_some_and(Value::is_object) {
+        return Err(RpcFail::invalid_params());
+    }
+    let p: ApplyLayoutParams = parse_named_params(params)?;
+    if matches!(p.change, LayoutChange::SetAutoApprove { on: true, .. }) {
+        require_scope(session, Scope::Input)?;
+    }
+    p.validate()
+        .map_err(|reason| RpcFail::new(ErrorCode::InvalidParams, reason))?;
+    let applied = backend.apply_layout(p.window_group_id.0, p.expected_revision, p.change)?;
+    Ok(serde_json::to_value(applied).unwrap())
 }
 
 fn handle_attach(
@@ -2453,6 +2522,24 @@ mod tests {
         }
     }
 
+    fn split_window() -> crate::WindowLayout {
+        serde_json::from_value(serde_json::json!({
+            "windowGroupId": "1", "revision": 2, "tabs": [{
+                "windowId": "3", "title": "t", "operatedBy": "office", "autoApprove": true,
+                "root": {
+                    "orientation": "vertical", "ratio": 0.25,
+                    "first": { "paneId": "5", "cols": 80, "rows": 6 },
+                    "second": { "paneId": "6", "cols": 80, "rows": 18 }
+                },
+                "floats": [{
+                    "paneId": "7", "cols": 20, "rows": 3,
+                    "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4, "state": "maximized"
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
     // A notification's bytes are the ones the `Value` path wrote.
     #[test]
     fn notification_bytes_match_the_value_path() {
@@ -2474,6 +2561,11 @@ mod tests {
                     pane_id: 9,
                     coordinate_generation: 2,
                     lines: rows.clone(),
+                    dropped,
+                });
+                items.push(QueuedNotification::Layout {
+                    windows: vec![split_window()],
+                    removed_window_group_ids: vec![4],
                     dropped,
                 });
             }
@@ -2506,6 +2598,22 @@ mod tests {
                         pane_id: WireId(pane_id),
                         coordinate_generation,
                         lines,
+                        dropped,
+                    },
+                }),
+                QueuedNotification::Layout {
+                    windows,
+                    removed_window_group_ids,
+                    dropped,
+                } => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "noa.layout",
+                    "params": LayoutParams {
+                        windows,
+                        removed_window_group_ids: removed_window_group_ids
+                            .into_iter()
+                            .map(WireId)
+                            .collect(),
                         dropped,
                     },
                 }),

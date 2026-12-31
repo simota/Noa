@@ -4237,7 +4237,7 @@ fn apply_notification(
             }
             dropped
         }
-        Notification::Other { dropped, .. } => dropped,
+        Notification::Layout { dropped, .. } | Notification::Other { dropped, .. } => dropped,
     }
 }
 

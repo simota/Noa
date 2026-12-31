@@ -603,10 +603,11 @@ pub enum SplitDirection {
 pub enum EventKind {
     StateChanged,
     Output,
+    Layout,
 }
 
 /// One `noa.updateSubscription` `events` element: an [`EventKind`] given as
-/// the string `"state_changed"` or `"output"`. Any other JSON value fails,
+/// the string `"state_changed"`, `"output"` or `"layout"`. Any other JSON value fails,
 /// including the map form that [`EventKind`]'s own `Deserialize` accepts,
 /// and the server answers that with -32602.
 struct EventKindName(EventKind);

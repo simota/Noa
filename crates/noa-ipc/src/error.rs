@@ -50,6 +50,7 @@ pub enum ErrorCode {
     WidgetConflict,
     /// A repository widget instance or definition is unknown.
     WidgetNotFound,
+    StaleRevision,
     Internal,
 }
 
@@ -81,6 +82,7 @@ impl ErrorCode {
             ErrorCode::Unsupported => -32018,
             ErrorCode::WidgetConflict => -32019,
             ErrorCode::WidgetNotFound => -32020,
+            ErrorCode::StaleRevision => -32021,
         }
     }
 }
@@ -131,6 +133,8 @@ pub enum IpcError {
     /// the message.
     #[error("{0}")]
     LimitReached(String),
+    #[error("stale revision; the window is at revision {current}")]
+    StaleRevision { current: u64 },
 }
 
 impl IpcError {
@@ -145,6 +149,7 @@ impl IpcError {
             IpcError::OutcomeUnknown(_) => ErrorCode::OutcomeUnknown,
             IpcError::NotReady(_) => ErrorCode::NotReady,
             IpcError::LimitReached(_) => ErrorCode::LimitReached,
+            IpcError::StaleRevision { .. } => ErrorCode::StaleRevision,
         }
     }
 }

@@ -448,6 +448,24 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_hub_setting_reaches_ssh_as_it_is_written() {
+        let fixture = Fixture::new("noa-admin_1.x+y@my_hub-2:65535");
+        let expected = [
+            "-l",
+            "noa-admin_1.x+y",
+            "-p",
+            "65535",
+            "-o",
+            "ControlMaster=yes",
+            "-N",
+            "--",
+            "my_hub-2",
+        ];
+        let master = fixture.arguments(&fixture.hub.master());
+        assert!(master.ends_with(&expected.map(str::to_owned)), "{master:?}");
+    }
+
+    #[test]
     fn the_hub_reads_back_each_command() {
         for command in [
             hub::Command::Register,

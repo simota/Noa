@@ -23,7 +23,7 @@ impl FromStr for UserName {
             && !text.starts_with('-')
             && text
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
         valid
             .then(|| Self(text.to_owned()))
             .ok_or(SshError::InvalidUserName)
@@ -42,7 +42,7 @@ mod tests {
 
     #[test]
     fn a_user_name_is_no_option_and_no_pattern() {
-        for good in ["noa", "First.Last", "a_b-c", "_www", "9"] {
+        for good in ["noa", "First.Last", "a_b-c", "_www", "9", "a+b"] {
             assert_eq!(good.parse::<UserName>().unwrap().to_string(), good);
         }
         for bad in ["", "-a", "a b", "a@b", "a*", "?", "!a", "a\n", "%h", "é"] {

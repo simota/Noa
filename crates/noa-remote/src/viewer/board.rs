@@ -413,6 +413,24 @@ impl Board {
         }
     }
 
+    pub(super) fn may_dial(
+        &self,
+        name: &DeviceName,
+        ticket: Ticket,
+        target: &Target,
+    ) -> Result<(), Reason> {
+        let mut state = self.state();
+        if !state.is_wanted(name, ticket) {
+            return Err(Reason::NotConnected);
+        }
+        let _ = state.read_trust(&self.store);
+        let now = state.target(name)?;
+        if (now.spur, &now.key) != (target.spur, &target.key) {
+            return Err(Reason::Connecting);
+        }
+        Ok(())
+    }
+
     pub(super) fn stays(
         &self,
         name: &DeviceName,
@@ -481,7 +499,7 @@ impl Board {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
     use std::thread;
 
@@ -491,14 +509,14 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(120);
 
-    struct Fixture {
-        temp: TempDir,
-        board: Board,
+    pub(in super::super) struct Fixture {
+        pub(in super::super) temp: TempDir,
+        pub(in super::super) board: Board,
         link: Arc<HubLink>,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(in super::super) fn new() -> Self {
             let temp = TempDir::new();
             let key = DeviceKey::load_or_create(&temp.0).unwrap();
             let hub = "hub.test".parse().unwrap();
@@ -514,7 +532,7 @@ mod tests {
                 hub,
                 known_hosts: "/known_hosts".into(),
                 directory: temp.0.clone(),
-                runtime_directory: temp.0.join("run"),
+                runtime_directory: temp.0.join("r"),
             };
             Self {
                 board: Board::new(settings),
@@ -523,7 +541,7 @@ mod tests {
             }
         }
 
-        fn approve(&self, name: &str, last: char) {
+        pub(in super::super) fn approve(&self, name: &str, last: char) {
             let store = TrustStore::new(&self.temp.0);
             let key = key(last);
             if store.request(Role::Host, &device(name), &key).unwrap() != Access::Approved {
@@ -532,7 +550,7 @@ mod tests {
             }
         }
 
-        fn hub_is_up(&self, devices: &[(&str, char, bool)]) {
+        pub(in super::super) fn hub_is_up(&self, devices: &[(&str, char, bool)]) {
             let link = Arc::clone(&self.link);
             let wakes = self.board.wakes();
             self.board.hub_is_up(wakes, link, listed(devices));
@@ -543,11 +561,11 @@ mod tests {
             self.board.hub_is_down(wakes, Reason::HubUnreachable);
         }
 
-        fn list(&self, devices: &[(&str, char, bool)]) {
+        pub(in super::super) fn list(&self, devices: &[(&str, char, bool)]) {
             self.board.list(self.board.wakes(), listed(devices));
         }
 
-        fn connect(&self, name: &str) -> Ticket {
+        pub(in super::super) fn connect(&self, name: &str) -> Ticket {
             self.board.connect(&device(name)).unwrap().unwrap()
         }
 
@@ -567,7 +585,7 @@ mod tests {
         }
     }
 
-    fn device(name: &str) -> DeviceName {
+    pub(in super::super) fn device(name: &str) -> DeviceName {
         name.parse().unwrap()
     }
 

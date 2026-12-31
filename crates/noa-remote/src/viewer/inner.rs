@@ -77,6 +77,23 @@ struct Connection {
     _directory: SessionDir,
 }
 
+impl Connection {
+    fn end(&mut self) -> Option<Reason> {
+        self.complaints.read();
+        if self.master.has_ended().unwrap_or(true) {
+            return Some(Reason::Lost);
+        }
+        let hello_ended = self.hello.has_ended().unwrap_or(true);
+        if self.lines.ignore_the_rest().is_err() || hello_ended {
+            return Some(match self.link.is_up() {
+                Ok(true) => Reason::EndedByHost,
+                _ => Reason::Lost,
+            });
+        }
+        None
+    }
+}
+
 impl Attempt<'_> {
     fn stays(&self, within: Duration) -> bool {
         self.board
@@ -94,6 +111,7 @@ impl Attempt<'_> {
             CONTROL,
         )?;
         let (mut complaints, stderr) = Complaints::new().map_err(no_socket)?;
+        self.board.may_dial(self.name, self.ticket, &self.target)?;
         let mut master = link.start(stderr)?;
         let up = wait_until_up(
             directory.path(),
@@ -125,16 +143,25 @@ impl Attempt<'_> {
             socket,
             token: Token(token),
         };
-        self.board
-            .is_up(self.name, self.ticket, &self.target, connected);
-        Ok(Connection {
+        let mut connection = Connection {
             hello,
             lines,
             master,
             complaints,
             link,
             _directory: directory,
-        })
+        };
+        self.publish(&mut connection, connected)?;
+        Ok(connection)
+    }
+
+    fn publish(&self, connection: &mut Connection, connected: Connected) -> Result<(), Reason> {
+        if let Some(reason) = connection.end() {
+            return Err(reason);
+        }
+        self.board
+            .is_up(self.name, self.ticket, &self.target, connected);
+        Ok(())
     }
 
     fn last_words(&self, complaints: &mut Complaints) -> Reason {
@@ -168,16 +195,8 @@ impl Attempt<'_> {
 
     fn watch(&self, connection: &mut Connection) -> Reason {
         while self.stays(POLL) {
-            connection.complaints.read();
-            if connection.master.has_ended().unwrap_or(true) {
-                return Reason::Lost;
-            }
-            let hello_ended = connection.hello.has_ended().unwrap_or(true);
-            if connection.lines.ignore_the_rest().is_err() || hello_ended {
-                return match connection.link.is_up() {
-                    Ok(true) => Reason::EndedByHost,
-                    _ => Reason::Lost,
-                };
+            if let Some(reason) = connection.end() {
+                return reason;
             }
         }
         Reason::Lost
@@ -212,7 +231,123 @@ impl Hello {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::process::Command;
+
+    use super::super::Link;
+    use super::super::board::tests::{Fixture, device};
     use super::*;
+    use crate::trust::{Role, TrustStore};
+
+    type Change = &'static dyn Fn(&Fixture);
+
+    const ONLINE: [(&str, char, bool); 1] = [("home", 'B', true)];
+    const OFFLINE: [(&str, char, bool); 1] = [("home", 'B', false)];
+
+    fn dialling(fixture: &Fixture) -> (DeviceName, Ticket, Target) {
+        fixture.approve("home", 'B');
+        fixture.hub_is_up(&ONLINE);
+        let (home, ticket) = (device("home"), fixture.connect("home"));
+        let target = fixture.board.wait_for_target(&home, ticket).unwrap();
+        (home, ticket, target)
+    }
+
+    #[test]
+    fn what_changes_while_a_dial_is_prepared_prevents_it() {
+        let changes: [(Change, Reason); 7] = [
+            (&|_| {}, Reason::Lost),
+            (
+                &|fixture| fixture.board.disconnect(&device("home")),
+                Reason::NotConnected,
+            ),
+            (&|fixture| fixture.board.end(), Reason::NotConnected),
+            (&|fixture| fixture.list(&OFFLINE), Reason::Offline),
+            (
+                &|fixture| {
+                    fixture.list(&OFFLINE);
+                    fixture.list(&ONLINE);
+                },
+                Reason::Connecting,
+            ),
+            (
+                &|fixture| {
+                    let store = TrustStore::new(&fixture.temp.0);
+                    store.revoke(Role::Host, &device("home")).unwrap();
+                },
+                Reason::NotTrusted,
+            ),
+            (
+                &|fixture| {
+                    fixture.approve("home", 'C');
+                    fixture.list(&[("home", 'C', true)]);
+                },
+                Reason::Connecting,
+            ),
+        ];
+        for (change, expected) in changes {
+            let fixture = Fixture::new();
+            let (home, ticket, target) = dialling(&fixture);
+            change(&fixture);
+            let attempt = Attempt {
+                board: &fixture.board,
+                name: &home,
+                ticket,
+                target,
+            };
+            assert_eq!(attempt.connect().err(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_hello_whose_session_has_ended_is_never_up() {
+        for (process_ends, stream_ends) in [(true, false), (false, true), (false, false)] {
+            let fixture = Fixture::new();
+            let (home, ticket, target) = dialling(&fixture);
+            let directory = SessionDir::create(&fixture.temp.0.join("r")).unwrap();
+            let private = directory.private();
+            let (user, key) = (&target.user, &target.key);
+            let link = DeviceLink::new(&target.hub, private, &home, user, key, CONTROL).unwrap();
+            let sleep = || Process::spawn(Command::new("/bin/sleep").arg("600")).unwrap();
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            (&theirs).write_all(b"hello\n").unwrap();
+            let theirs = (!stream_ends).then_some(theirs);
+            let mut hello = sleep();
+            if process_ends {
+                hello = Process::spawn(&mut Command::new("/usr/bin/true")).unwrap();
+                while !hello.has_ended().unwrap() {
+                    std::thread::yield_now();
+                }
+            }
+            let mut connection = Connection {
+                hello,
+                lines: Lines::new(ours, LONGEST_HELLO).unwrap(),
+                master: sleep(),
+                complaints: Complaints::new().unwrap().0,
+                link,
+                _directory: directory,
+            };
+            let attempt = Attempt {
+                board: &fixture.board,
+                name: &home,
+                ticket,
+                target,
+            };
+            assert_eq!(connection.lines.next().unwrap().unwrap(), b"hello");
+            let connected = Connected {
+                socket: "/s".into(),
+                token: Token("t".to_owned()),
+            };
+            let published = attempt.publish(&mut connection, connected.clone());
+            let (result, link) = if process_ends || stream_ends {
+                (Err(Reason::Lost), Link::Down(Reason::Connecting))
+            } else {
+                (Ok(()), Link::Up(connected))
+            };
+            assert_eq!((published, fixture.board.link(&home)), (result, link));
+            drop(theirs);
+        }
+    }
 
     #[test]
     fn a_host_that_has_to_approve_is_asked_every_half_a_minute() {

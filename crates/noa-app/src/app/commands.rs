@@ -528,4 +528,11 @@ mod tests {
         assert!(should_dismiss_remote_ui(AppCommand::NewTab, false));
         assert!(!should_dismiss_remote_ui(AppCommand::AttachRemote, false));
     }
+
+    #[test]
+    fn a_command_that_opens_the_title_prompt_closes_remote_devices_first() {
+        for command in [AppCommand::SetTabTitle, AppCommand::RenameSession] {
+            assert!(should_dismiss_remote_ui(command, false), "{command:?}");
+        }
+    }
 }

@@ -710,13 +710,54 @@ fn watch(directory: PathBuf, events: EventSink) -> mpsc::Sender<Infallible> {
     watched
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Opening {
+    Opens,
+    KeyboardIsTaken,
+    AttachRemoteRuns,
+}
+
+impl Opening {
+    fn over(
+        window_id: WindowId,
+        overlay: ActiveOverlay,
+        title_prompt: Option<&TabTitlePromptSession>,
+        remote_ui: Option<&RemoteUiSession>,
+    ) -> Self {
+        if overlay != ActiveOverlay::None
+            || title_prompt.is_some_and(|prompt| prompt.window_id == window_id)
+        {
+            Self::KeyboardIsTaken
+        } else if remote_ui.is_some_and(RemoteUiSession::is_loading) {
+            Self::AttachRemoteRuns
+        } else {
+            Self::Opens
+        }
+    }
+}
+
 impl App {
     pub(super) fn open_remote_devices(&mut self) {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.confirm_dialog.is_some() || self.active_overlay(window_id) != ActiveOverlay::None {
+        if self.confirm_dialog.is_some() {
             return;
+        }
+        match Opening::over(
+            window_id,
+            self.active_overlay(window_id),
+            self.tab_title_prompt.as_ref(),
+            self.remote_ui.as_ref(),
+        ) {
+            Opening::Opens => {}
+            Opening::KeyboardIsTaken => return,
+            Opening::AttachRemoteRuns => {
+                return self.show_error_toast(
+                    "Attach Remote is still running in another tab. Open Remote Devices when it ends."
+                        .to_owned(),
+                );
+            }
         }
         let this = ThisDevice::new(&self.config, self.remote_host.state());
         let devices = RemoteDevices::open(this, noa_config::remote_dir(), Arc::clone(&self.events));

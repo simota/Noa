@@ -957,3 +957,36 @@ fn an_open_screen_reads_the_key_and_hears_each_change_of_the_store() {
         Err(RecvTimeoutError::Disconnected)
     );
 }
+
+#[test]
+fn an_attach_remote_that_runs_in_another_tab_is_kept() {
+    let (here, elsewhere) = (WindowId::from(1), WindowId::from(2));
+    let over = |remote_ui: &RemoteUiSession| {
+        Opening::over(here, ActiveOverlay::None, None, Some(remote_ui))
+    };
+    let running = RemoteUiSession::loading(elsewhere, 7, "Creating remote tab".to_owned());
+    assert_eq!(over(&running), Opening::AttachRemoteRuns);
+
+    let devices = RemoteDevices::open(this(), None, Arc::new(|_| true));
+    let elsewhere = RemoteUiSession::devices(elsewhere, devices);
+    assert_eq!(over(&elsewhere), Opening::Opens);
+}
+
+#[test]
+fn the_title_prompt_keeps_the_keyboard_of_its_own_tab() {
+    let (here, elsewhere) = (WindowId::from(1), WindowId::from(2));
+    let over = |overlay, prompt_in: Option<WindowId>| {
+        let prompt = prompt_in.map(|window_id| TabTitlePromptSession {
+            window_id,
+            buffer: String::new(),
+        });
+        Opening::over(here, overlay, prompt.as_ref(), None)
+    };
+    assert_eq!(over(ActiveOverlay::None, None), Opening::Opens);
+    assert_eq!(
+        over(ActiveOverlay::None, Some(here)),
+        Opening::KeyboardIsTaken
+    );
+    assert_eq!(over(ActiveOverlay::None, Some(elsewhere)), Opening::Opens);
+    assert_eq!(over(ActiveOverlay::Search, None), Opening::KeyboardIsTaken);
+}

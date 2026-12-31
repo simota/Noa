@@ -72,7 +72,7 @@ impl RemoteUiSession {
         }
     }
 
-    fn loading(window_id: WindowId, request_id: u64, message: String) -> Self {
+    pub(super) fn loading(window_id: WindowId, request_id: u64, message: String) -> Self {
         Self {
             window_id,
             phase: RemoteUiPhase::Loading {

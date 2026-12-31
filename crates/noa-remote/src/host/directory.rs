@@ -1,6 +1,6 @@
-use std::fs::{self, DirBuilder};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process;
 
@@ -74,7 +74,23 @@ fn owner(name: &str) -> Option<libc::pid_t> {
 }
 
 fn is_marked(directory: &PrivateDir) -> bool {
-    fs::read(directory.path().join(MARK_FILE)).is_ok_and(|mark| mark == MARK.as_bytes())
+    read_mark(&directory.path().join(MARK_FILE)).is_ok_and(|mark| mark == MARK.as_bytes())
+}
+
+fn read_mark(path: &Path) -> io::Result<[u8; MARK.len()]> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let found = file.metadata()?;
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    let is_ours = found.uid() == unsafe { libc::geteuid() };
+    if !found.is_file() || !is_ours || found.len() != MARK.len() as u64 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut mark = [0; MARK.len()];
+    file.read_exact(&mut mark)?;
+    Ok(mark)
 }
 
 fn is_dead(pid: libc::pid_t) -> bool {

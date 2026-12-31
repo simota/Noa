@@ -644,7 +644,7 @@ trait ControlTransport {
         reservation: &Self::Reservation,
     ) -> Result<Self::Attach, AttachFailure>;
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure>;
-    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure>;
+    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure>;
     fn get_scrollback(
         &mut self,
         pane_id: u64,
@@ -719,9 +719,9 @@ impl ControlTransport for noa_ipc::Client {
         noa_ipc::Client::detach(self, pane_id).map_err(|_| TransportFailure)
     }
 
-    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+    fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
         noa_ipc::Client::resize_pane(self, pane_id, size.cols, size.rows)
-            .map_err(|_| TransportFailure)
+            .map_err(AttachFailure::from)
     }
 
     fn get_scrollback(
@@ -1350,10 +1350,10 @@ fn run_connection_manager<F, C, N>(
         store_generation(&generation, &generation_guard, next_generation);
         let latest_size = *desired_size.lock();
         if latest_size != established_size
-            && control.resize_pane(remote_pane_id, latest_size).is_err()
+            && let Err(failure) = control.resize_pane(remote_pane_id, latest_size)
         {
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-            let outcome = outcome_of_refused_request(&mut attach, &shutdown);
+            let outcome = outcome_of_refused_resize(failure, &mut attach, &shutdown);
             close_attached_connection(remote_pane_id, &mut control, &mut attach);
             if matches!(outcome, ConnectedOutcome::TakenOver) {
                 publish_state(&state, RemoteAttachState::Detached, &notifier);
@@ -1813,9 +1813,9 @@ where
     // winning attach generation.
     let reservation = control.reserve_attach(pane_id)?;
     let initial_size = *desired_size.lock();
-    if control.resize_pane(pane_id, initial_size).is_err() {
+    if let Err(failure) = control.resize_pane(pane_id, initial_size) {
         let _ = control.detach(pane_id);
-        return Err(EstablishFailure::Transport);
+        return Err(failure.into());
     }
     let mut attach = match control.open_reserved_attach(pane_id, &reservation) {
         Ok(attach) => attach,
@@ -1900,8 +1900,8 @@ where
                         && *command_generation == generation
                         && *size != applied_size
                     {
-                        if control.resize_pane(pane_id, *size).is_err() {
-                            return outcome_of_refused_request(attach, shutdown);
+                        if let Err(failure) = control.resize_pane(pane_id, *size) {
+                            return outcome_of_refused_resize(failure, attach, shutdown);
                         }
                         applied_size = *size;
                     }
@@ -1919,8 +1919,8 @@ where
         }
         let latest_size = *desired_size.lock();
         if latest_size != applied_size {
-            if control.resize_pane(pane_id, latest_size).is_err() {
-                return outcome_of_refused_request(attach, shutdown);
+            if let Err(failure) = control.resize_pane(pane_id, latest_size) {
+                return outcome_of_refused_resize(failure, attach, shutdown);
             }
             applied_size = latest_size;
         }
@@ -1968,6 +1968,17 @@ where
             Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
             Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
         }
+    }
+}
+
+fn outcome_of_refused_resize(
+    failure: AttachFailure,
+    attach: &mut impl AttachTransport,
+    shutdown: &AtomicBool,
+) -> ConnectedOutcome {
+    match failure {
+        AttachFailure::TakenOver => ConnectedOutcome::TakenOver,
+        AttachFailure::Transport => outcome_of_refused_request(attach, shutdown),
     }
 }
 
@@ -2438,7 +2449,7 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
             self.resizes.push((pane_id, size));
             Ok(())
         }
@@ -2579,11 +2590,11 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
             self.resizes.lock().push(size);
             self.resize_calls += 1;
             if self.fail_followup_resize && self.resize_calls > 1 {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(())
             }
@@ -2740,7 +2751,7 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
             self.events.lock().push("resize");
             Ok(())
         }
@@ -3344,6 +3355,7 @@ mod tests {
 
     #[test]
     fn resize_failure_after_seed_advances_the_current_retry_attempt() {
+        let patience = CLOSE_REASON_TIMEOUT * 30;
         let resizes = Arc::new(Mutex::new(Vec::new()));
         let (seed_started_tx, seed_started_rx) = crossbeam_channel::bounded(1);
         let (seed_release_tx, seed_release_rx) = crossbeam_channel::bounded(1);
@@ -3368,13 +3380,13 @@ mod tests {
 
         for size in [GridSize::new(100, 30), GridSize::new(101, 31)] {
             seed_started_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(patience)
                 .expect("seed application did not start");
             assert!(handle.resize(size));
             seed_release_tx.send(()).unwrap();
         }
         seed_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(patience)
             .expect("the second retry did not start");
 
         assert_eq!(
@@ -3586,7 +3598,7 @@ mod tests {
             Ok(())
         }
 
-        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+        fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
             Ok(())
         }
 

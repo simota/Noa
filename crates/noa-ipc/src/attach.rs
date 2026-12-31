@@ -6,7 +6,7 @@
 //! the synthetic seed under its own single terminal lock, then returns the
 //! seed before the server performs any WebSocket writes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -52,14 +52,32 @@ pub(crate) struct LeaseIdentity {
     pub generation: u64,
 }
 
-pub(crate) struct AttachReservation {
-    pub token: String,
+#[derive(Clone, Debug)]
+pub(crate) struct AttachLease {
     pub identity: LeaseIdentity,
+    taken_over: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl AttachLease {
+    pub fn was_taken_over(&self) -> bool {
+        self.taken_over.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for AttachLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+pub(crate) struct AttachReservation {
+    pub token: String,
+    pub lease: AttachLease,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReserveError {
-    Conflict,
+    Conflict { holder: Option<String> },
     ServerStopped,
 }
 
@@ -78,10 +96,12 @@ struct LeaseEntry {
     issuer: Arc<Issuer>,
     generation: u64,
     phase: LeasePhase,
+    taken_over: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct Issuer {
+    client_name: Option<String>,
     stopped: AtomicBool,
 }
 
@@ -89,7 +109,6 @@ struct Issuer {
 struct RegistryState {
     panes: HashMap<PaneRef, LeaseEntry>,
     tokens: HashMap<String, PaneRef>,
-    active_generations_taken_over: HashSet<u64>,
 }
 
 /// Server-owned single-attach registry. Every mutation is generation-aware so
@@ -101,10 +120,13 @@ pub(crate) struct AttachRegistry {
 }
 
 impl AttachRegistry {
-    pub fn for_server(&self) -> Self {
+    pub fn for_server(&self, client_name: Option<String>) -> Self {
         AttachRegistry {
             state: self.state.clone(),
-            issuer: Arc::default(),
+            issuer: Arc::new(Issuer {
+                client_name,
+                stopped: AtomicBool::new(false),
+            }),
         }
     }
 
@@ -150,8 +172,10 @@ impl AttachRegistry {
         }
         end_present_lease(&mut state, pane);
         cleanup_expired(&mut state, now);
-        if state.panes.contains_key(&pane) {
-            return Err(ReserveError::Conflict);
+        if let Some(present) = state.panes.get(&pane) {
+            return Err(ReserveError::Conflict {
+                holder: present.issuer.client_name.clone(),
+            });
         }
 
         let generation = next_attach_generation();
@@ -161,6 +185,7 @@ impl AttachRegistry {
                 break candidate;
             }
         };
+        let taken_over = Arc::<AtomicBool>::default();
         state.tokens.insert(token.clone(), pane);
         state.panes.insert(
             pane,
@@ -171,16 +196,20 @@ impl AttachRegistry {
                     token: token.clone(),
                     expires_at: now + ATTACH_TOKEN_TTL,
                 },
+                taken_over: taken_over.clone(),
             },
         );
 
         Ok(AttachReservation {
             token,
-            identity: LeaseIdentity { pane, generation },
+            lease: AttachLease {
+                identity: LeaseIdentity { pane, generation },
+                taken_over,
+            },
         })
     }
 
-    pub fn authenticate(&self, presented: &[u8]) -> Result<LeaseIdentity, AuthenticateError> {
+    pub fn authenticate(&self, presented: &[u8]) -> Result<AttachLease, AuthenticateError> {
         self.authenticate_at(presented, Instant::now())
     }
 
@@ -188,7 +217,7 @@ impl AttachRegistry {
         &self,
         presented: &[u8],
         now: Instant,
-    ) -> Result<LeaseIdentity, AuthenticateError> {
+    ) -> Result<AttachLease, AuthenticateError> {
         let mut state = self.state.lock();
 
         // The raw route is intentionally fixed (`/attach`), so the first
@@ -213,9 +242,16 @@ impl AttachRegistry {
         if !Arc::ptr_eq(&entry.issuer, &self.issuer) {
             return Err(AuthenticateError::Invalid);
         }
-        let (generation, expires_at) = match &entry.phase {
-            LeasePhase::Reserved { expires_at, .. } => (entry.generation, *expires_at),
+        let expires_at = match &entry.phase {
+            LeasePhase::Reserved { expires_at, .. } => *expires_at,
             LeasePhase::Active => return Err(AuthenticateError::Invalid),
+        };
+        let lease = AttachLease {
+            identity: LeaseIdentity {
+                pane,
+                generation: entry.generation,
+            },
+            taken_over: entry.taken_over.clone(),
         };
 
         if now >= expires_at {
@@ -230,7 +266,7 @@ impl AttachRegistry {
         if let Some(entry) = state.panes.get_mut(&pane) {
             entry.phase = LeasePhase::Active;
         }
-        Ok(LeaseIdentity { pane, generation })
+        Ok(lease)
     }
 
     pub fn release_pane(&self, pane: PaneRef) -> Option<LeaseIdentity> {
@@ -260,20 +296,6 @@ impl AttachRegistry {
             .is_some_and(|entry| {
                 entry.generation == identity.generation && matches!(entry.phase, LeasePhase::Active)
             })
-    }
-
-    pub fn was_taken_over(&self, active: LeaseIdentity) -> bool {
-        self.state
-            .lock()
-            .active_generations_taken_over
-            .contains(&active.generation)
-    }
-
-    pub fn forget_takeover(&self, active: LeaseIdentity) {
-        self.state
-            .lock()
-            .active_generations_taken_over
-            .remove(&active.generation);
     }
 
     /// `None` when `identity` does not own the pane's lease before
@@ -333,10 +355,8 @@ fn cleanup_expired(state: &mut RegistryState, now: Instant) {
 }
 
 fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
-    if let Some(entry) = state.panes.get(&pane)
-        && matches!(entry.phase, LeasePhase::Active)
-    {
-        state.active_generations_taken_over.insert(entry.generation);
+    if let Some(entry) = state.panes.get(&pane) {
+        entry.taken_over.store(true, Ordering::Release);
     }
     remove_pane(state, pane);
 }
@@ -716,7 +736,7 @@ mod tests {
         let first = registry.reserve_at(7, now).unwrap();
         assert!(matches!(
             registry.reserve_at(7, now),
-            Err(ReserveError::Conflict)
+            Err(ReserveError::Conflict { .. })
         ));
 
         assert_eq!(first.token.len(), 64);
@@ -736,13 +756,13 @@ mod tests {
         let registry = AttachRegistry::default();
         let current = registry.reserve(7).unwrap();
         assert_eq!(
-            registry.with_current_lease(current.identity, || "owned"),
+            registry.with_current_lease(current.lease.identity, || "owned"),
             Some("owned")
         );
 
-        assert!(registry.release_generation(current.identity));
+        assert!(registry.release_generation(current.lease.identity));
         assert_eq!(
-            registry.with_current_lease(current.identity, || "stale"),
+            registry.with_current_lease(current.lease.identity, || "stale"),
             None
         );
 
@@ -750,7 +770,7 @@ mod tests {
             .reserve_at(8, Instant::now() - ATTACH_TOKEN_TTL)
             .unwrap();
         assert_eq!(
-            registry.with_current_lease(expired.identity, || "expired"),
+            registry.with_current_lease(expired.lease.identity, || "expired"),
             None
         );
     }
@@ -763,8 +783,14 @@ mod tests {
             registry.authenticate(b"wrong"),
             Err(AuthenticateError::Invalid)
         );
-        assert!(matches!(registry.reserve(9), Err(ReserveError::Conflict)));
-        let identity = registry.authenticate(reservation.token.as_bytes()).unwrap();
+        assert!(matches!(
+            registry.reserve(9),
+            Err(ReserveError::Conflict { .. })
+        ));
+        let identity = registry
+            .authenticate(reservation.token.as_bytes())
+            .unwrap()
+            .identity;
         assert_eq!(
             registry.authenticate(reservation.token.as_bytes()),
             Err(AuthenticateError::Invalid)
@@ -776,11 +802,17 @@ mod tests {
     fn stale_generation_cleanup_cannot_release_a_new_lease() {
         let registry = AttachRegistry::default();
         let first = registry.reserve(3).unwrap();
-        let first_id = registry.authenticate(first.token.as_bytes()).unwrap();
+        let first_id = registry
+            .authenticate(first.token.as_bytes())
+            .unwrap()
+            .identity;
         assert!(registry.release_generation(first_id));
 
         let second = registry.reserve(3).unwrap();
-        let second_id = registry.authenticate(second.token.as_bytes()).unwrap();
+        let second_id = registry
+            .authenticate(second.token.as_bytes())
+            .unwrap()
+            .identity;
         assert!(!registry.release_generation(first_id));
         assert!(registry.is_active(second_id));
     }
@@ -788,10 +820,13 @@ mod tests {
     #[test]
     fn stopping_one_server_releases_its_leases_and_refuses_new_ones() {
         let stopped = AttachRegistry::default();
-        let running = stopped.for_server();
-        let reserved = stopped.reserve(1).unwrap().identity;
+        let running = stopped.for_server(None);
+        let reserved = stopped.reserve(1).unwrap().lease.identity;
         let active = stopped.reserve(2).unwrap();
-        let active = stopped.authenticate(active.token.as_bytes()).unwrap();
+        let active = stopped
+            .authenticate(active.token.as_bytes())
+            .unwrap()
+            .identity;
         let other = running.reserve(3).unwrap();
 
         let mut released = stopped.stop();
@@ -807,15 +842,15 @@ mod tests {
         assert!(running.reserve(2).is_ok());
         assert_eq!(
             running.authenticate(other.token.as_bytes()),
-            Ok(other.identity)
+            Ok(other.lease)
         );
     }
 
     #[test]
     fn a_lease_can_pass_to_another_server_while_its_operation_runs() {
         let stopped = AttachRegistry::default();
-        let running = stopped.for_server();
-        let old = stopped.reserve(1).unwrap().identity;
+        let running = stopped.for_server(None);
+        let old = stopped.reserve(1).unwrap().lease.identity;
 
         let mut new = None;
         let late = stopped.with_current_lease(old, || {
@@ -825,8 +860,8 @@ mod tests {
 
         assert_eq!(late, None);
         let new = new.unwrap();
-        assert!(new.identity.generation > old.generation);
-        assert_eq!(running.authenticate(new.token.as_bytes()), Ok(new.identity));
+        assert!(new.lease.identity.generation > old.generation);
+        assert_eq!(running.authenticate(new.token.as_bytes()), Ok(new.lease));
     }
 
     #[test]
@@ -855,10 +890,12 @@ mod tests {
 
         let first_identity = first
             .authenticate(first_reservation.token.as_bytes())
-            .unwrap();
+            .unwrap()
+            .identity;
         let second_identity = second
             .authenticate(second_reservation.token.as_bytes())
-            .unwrap();
+            .unwrap()
+            .identity;
 
         assert_ne!(first_identity.generation, second_identity.generation);
     }

@@ -1,10 +1,12 @@
-use std::io;
+use std::io::{self, BufRead, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{AttachOutputSender, Broadcaster, IpcError, Scope, ScopeSet, Server, ServerConfig};
+
+use parking_lot::Condvar;
 
 use super::device::{DeviceLink, LinkAccess};
 use super::*;
@@ -217,7 +219,7 @@ impl ControlTransport for FakeSocket {
         Ok(())
     }
 
-    fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+    fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
         Ok(())
     }
 
@@ -695,9 +697,50 @@ impl IpcBackend for EchoShell {
     }
 }
 
+#[derive(Default)]
+struct Gate {
+    is_shut: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn shut(&self) {
+        *self.is_shut.lock() = true;
+    }
+
+    fn open(&self) {
+        *self.is_shut.lock() = false;
+        self.opened.notify_all();
+    }
+
+    fn pass(&self) {
+        let mut is_shut = self.is_shut.lock();
+        while *is_shut {
+            self.opened.wait(&mut is_shut);
+        }
+    }
+}
+
+struct Gated<W> {
+    gate: Arc<Gate>,
+    to: W,
+}
+
+impl<W: io::Write> io::Write for Gated<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.gate.pass();
+        self.to.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
 struct ForwardedServer {
     socket: PathBuf,
     relayed: Arc<Mutex<Vec<UnixStream>>>,
+    raw_answers: Arc<Gate>,
     stopping: Arc<AtomicBool>,
     accepting: Option<std::thread::JoinHandle<()>>,
     _server: noa_ipc::ServerHandle,
@@ -723,9 +766,11 @@ impl ForwardedServer {
         let socket = std::env::temp_dir().join(format!("noa-{}-{name}.sock", std::process::id()));
         let listener = UnixListener::bind(&socket).unwrap();
         let relayed = Arc::<Mutex<Vec<UnixStream>>>::default();
+        let raw_answers = Arc::<Gate>::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let accepting = std::thread::spawn({
             let relayed = relayed.clone();
+            let raw_answers = raw_answers.clone();
             let stopping = stopping.clone();
             move || {
                 for near in listener.incoming() {
@@ -734,13 +779,15 @@ impl ForwardedServer {
                     }
                     let near = near.unwrap();
                     relayed.lock().push(near.try_clone().unwrap());
-                    relay(near, TcpStream::connect(("127.0.0.1", port)).unwrap());
+                    let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    relay(near, far, raw_answers.clone());
                 }
             }
         });
         Self {
             socket,
             relayed,
+            raw_answers,
             stopping,
             accepting: Some(accepting),
             _server: server,
@@ -751,6 +798,7 @@ impl ForwardedServer {
 impl Drop for ForwardedServer {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.raw_answers.open();
         let _ = UnixStream::connect(&self.socket);
         let _ = self.accepting.take().unwrap().join();
         for near in self.relayed.lock().iter() {
@@ -760,16 +808,25 @@ impl Drop for ForwardedServer {
     }
 }
 
-fn relay(near: UnixStream, far: TcpStream) {
-    let (mut near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+fn relay(near: UnixStream, far: TcpStream, raw_answers: Arc<Gate>) {
+    let (near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());
     std::thread::spawn(move || {
+        let mut near_read = io::BufReader::new(near_read);
+        let mut request_line = Vec::new();
+        let _ = near_read.read_until(b'\n', &mut request_line);
+        let gate = if request_line.starts_with(b"GET /attach ") {
+            raw_answers
+        } else {
+            Arc::default()
+        };
+        let (mut far_read, mut near_write) = (far, Gated { gate, to: near });
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut far_read, &mut near_write);
+            let _ = near_write.to.shutdown(Shutdown::Both);
+        });
+        let _ = far_write.write_all(&request_line);
         let _ = io::copy(&mut near_read, &mut far_write);
         let _ = far_write.shutdown(Shutdown::Write);
-    });
-    let (mut far_read, mut near_write) = (far, near);
-    std::thread::spawn(move || {
-        let _ = io::copy(&mut far_read, &mut near_write);
-        let _ = near_write.shutdown(Shutdown::Both);
     });
 }
 
@@ -866,6 +923,47 @@ fn a_device_pane_taken_over_stays_detached_until_a_manual_retry() {
     assert_joins(handle);
 }
 
+#[test]
+fn a_resize_refused_after_a_takeover_detaches_before_the_close_reason_arrives() {
+    let broadcaster = Broadcaster::new();
+    let server = ForwardedServer::start(Arc::default(), broadcaster, "refused", "token-a");
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let (clock, tick) = TickClock::new();
+    let handle = spawn_connection_manager(
+        target(&link),
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        IpcConnectionFactory,
+        clock.clone(),
+        SilentNotifier,
+    )
+    .unwrap();
+    wait_until("the first attach", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+
+    server.raw_answers.shut();
+    let connect =
+        || noa_ipc::Client::connect_unix(&server.socket, "token-a", requested_scopes()).unwrap();
+    let mut other = connect();
+    other.reserve_attach_takeover(PANE).unwrap();
+    assert_eq!(handle.state(), RemoteAttachState::Connected);
+    assert!(handle.resize(GridSize::new(100, 30)));
+    wait_until("the end by the refused resize", || {
+        handle.state() != RemoteAttachState::Connected
+    });
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+
+    other.detach(PANE).unwrap();
+    server.raw_answers.open();
+    link.announce_change();
+    let _ = tick.send(());
+    connect().reserve_attach(PANE).unwrap();
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+    assert_eq!(clock.waits(), []);
+    assert_joins(handle);
+}
+
 type Fetches = Arc<Mutex<Vec<(String, u64)>>>;
 type Sent = Arc<Mutex<Vec<(PathBuf, Vec<u8>)>>>;
 
@@ -959,7 +1057,7 @@ impl ControlTransport for StubbornSocket {
         Ok(())
     }
 
-    fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+    fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), AttachFailure> {
         Ok(())
     }
 

@@ -170,9 +170,9 @@ result:
 {"attachToken":"<opaque-one-time-token>","attachUrl":"ws://127.0.0.1:61771/attach"}
 ```
 
-Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`. The token is not embedded in the URL and must not be logged.
+Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`, with `"holder":"office-mbp"` added when the owner is attached through a server that Noa started for one remote device. A server that sends no `data` cannot hand the pane over. The token is not embedded in the URL and must not be logged.
 
-With `takeover`, an unredeemed token of the former owner stops working, and its active raw channel closes with policy code `1008` and the reason `attach taken over by another client`; a client does not reconnect by itself after that reason. From the moment the response is sent, the former owner's raw input and `noa.resizePane`, those accepted before and not applied yet included, have no effect. Input that the pane's PTY already accepted is not taken back; a bracketed paste cut off there is closed (`ESC[201~`) before the next input. Of simultaneous takeovers the last one granted holds the pane. A pane without a lease is attached as usual.
+With `takeover`, an unredeemed token of the former owner stops working, and its active raw channel closes with policy code `1008` and the reason `attach taken over by another client`; a client does not reconnect by itself after that reason. From the moment the response is sent, the former owner's raw input and `noa.resizePane`, those accepted before and not applied yet included, have no effect. Input that the pane's PTY already accepted is not taken back; a bracketed paste cut off there is closed (`ESC[201~`) before the next input. Of simultaneous takeovers the last one granted holds the pane. When the pane closes before it is handed over, the response is the error (`-32004` or `-32002`) and the caller holds no lease. A pane without a lease is attached as usual.
 
 Open `attachUrl` as a second WebSocket and send `attachToken` as the first **binary** frame within 10 seconds. A successful server sends the synthetic VT seed in one or more binary messages of at most 64 KiB, followed by an empty binary message that marks the seed boundary; later binary messages are live PTY bytes. A mismatched, expired, replayed, or non-binary token frame closes the WebSocket with policy code `1008` and the stable, non-secret reason `-32008 attach handshake failure`.
 
@@ -191,6 +191,8 @@ params: `{"paneId":"1","cols":120,"rows":40}` / result: `{"ok":true}`
 `cols` and `rows` must each be in `1..=4096`, and their product must not
 exceed 1,048,576 cells. Larger grids return `-32602` before reaching the pane
 backend.
+
+Without the pane's current lease the answer is `-32007`. Its `data` is `{"takenOver":true}` when a takeover ended the caller's lease; it can arrive before the raw channel's close reason and means the same, so the client does not reconnect by itself.
 
 Resizes the server-side terminal grid first and then updates the PTY winsize. A concurrent local GUI resize is last-writer-wins.
 
@@ -457,7 +459,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32004` | panel disappeared mid-execution |
 | `-32005` | payload exceeded (request/response) |
 | `-32006` | protocolVersion major mismatch |
-| `-32007` | attach conflict (the pane already has a reserved or active attach); from `noa.attach`, `data.takeover` is `true` when the request can be repeated with `takeover` |
+| `-32007` | attach conflict (the pane already has a reserved or active attach); from `noa.attach`, `data.takeover` is `true` when the request can be repeated with `takeover`, and `data.holder` is the owner's device name if known; from `noa.resizePane`, `data.takenOver` is `true` when a takeover ended the caller's lease |
 | `-32008` | attach handshake failure |
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
 | `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written |

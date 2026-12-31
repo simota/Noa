@@ -254,8 +254,9 @@ impl IpcAttachPane {
         self.raw_output.detach(generation);
     }
 
-    fn hand_over(&self, successor: u64) {
+    fn hand_over(&self, successor: u64) -> Result<(), IpcError> {
         self.raw_output.hand_over(successor);
+        self.validate()
     }
 
     pub(crate) fn shutdown(&self) {
@@ -559,8 +560,7 @@ impl IpcBackend for AppIpcBackend {
     }
 
     fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
-        self.resolve_attach_pane(pane)?.hand_over(successor);
-        Ok(())
+        self.resolve_attach_pane(pane)?.hand_over(successor)
     }
 
     fn resize_pane(
@@ -1594,6 +1594,35 @@ mod tests {
             noa_ipc::protocol::DEFAULT_TEXT_MAX_BYTES,
         );
         assert_eq!(second.text, at_bottom.text);
+    }
+
+    #[test]
+    fn a_pane_that_has_gone_is_not_handed_over() {
+        let terminal = Arc::new(Mutex::new(Terminal::new(noa_core::GridSize::new(80, 24))));
+        let (input, _typed) = crate::io_thread::input_channel();
+        let attach = IpcAttachPane::new(terminal, RawAttachTap::default(), input);
+        let mut shared = IpcShared::default();
+        let pane = shared.registry.mint(10, 1);
+        shared.attach_panes.insert((10, 1), attach.clone());
+        let backend = AppIpcBackend {
+            shared: Arc::new(Mutex::new(shared)),
+            events: Arc::new(|_| true),
+            pending: Arc::default(),
+            next_request: Arc::default(),
+            timeline: None,
+            widgets: None,
+        };
+        backend.hand_over_attach(pane, 2).unwrap();
+        attach.shutdown();
+        assert!(matches!(
+            backend.hand_over_attach(pane, 3),
+            Err(IpcError::PaneClosed)
+        ));
+        backend.shared.lock().registry.prune(&Default::default());
+        assert!(matches!(
+            backend.hand_over_attach(pane, 4),
+            Err(IpcError::UnknownPane)
+        ));
     }
 
     #[test]

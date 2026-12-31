@@ -1,7 +1,7 @@
 //! Deterministic protocol tests for the raw noa client-mode attach channel.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,7 @@ struct TestBackend {
     list_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     write_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     resize_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    closes_before_hand_over: AtomicBool,
 }
 
 impl TestBackend {
@@ -79,6 +80,7 @@ impl TestBackend {
             list_gate: Mutex::new(None),
             write_gate: Mutex::new(None),
             resize_gate: Mutex::new(None),
+            closes_before_hand_over: AtomicBool::new(false),
         }
     }
 
@@ -264,6 +266,10 @@ impl IpcBackend for TestBackend {
     }
 
     fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        if self.closes_before_hand_over.load(Ordering::SeqCst) {
+            self.closed.lock().unwrap().insert(pane);
+            return Err(IpcError::PaneClosed);
+        }
         self.successors.lock().unwrap().push((pane, successor));
         self.detach_attach(pane, successor - 1)
     }
@@ -373,6 +379,13 @@ fn recv_json(socket: &mut Socket) -> Value {
             Message::Pong(_) => {}
             other => panic!("unexpected control frame: {other:?}"),
         }
+    }
+}
+
+fn recv_request(socket: &mut WebSocket<std::net::TcpStream>) -> Value {
+    match socket.read().unwrap() {
+        Message::Text(text) => serde_json::from_str(&text).unwrap(),
+        other => panic!("unexpected control frame: {other:?}"),
     }
 }
 
@@ -1212,7 +1225,10 @@ fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
     let mut kept_raw = kept_control.attach(2).unwrap();
     assert!(matches!(
         kept_control.attach(1),
-        Err(ClientError::Rpc { code: -32007, .. })
+        Err(ClientError::AttachHeld {
+            holder: None,
+            can_take_over: true
+        })
     ));
     assert!(matches!(
         Client::connect(&dropped_url, "dropped-token", scopes),
@@ -1312,7 +1328,7 @@ fn a_takeover_moves_the_pane_between_two_servers_with_one_registry() {
     );
     assert!(matches!(
         former.resize_pane(1, 90, 30),
-        Err(ClientError::Rpc { code: -32007, .. })
+        Err(ClientError::AttachTakenOver)
     ));
     assert!(matches!(
         end_of_channel(&mut former_raw),
@@ -1562,6 +1578,169 @@ fn an_attach_without_takeover_leaves_the_owner_alone_and_names_the_parameter() {
     raw.send_raw(b"still-typing").unwrap();
     backend.input_rx.recv_timeout(PATIENCE).unwrap();
     assert!(backend.detached.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_held_pane_tells_the_name_that_its_owners_server_was_started_for() {
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let home = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let office = Server::start_for_client(
+        "office-mbp".to_string(),
+        ServerConfig {
+            port: 0,
+            bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+            token: "control-token".to_string(),
+            allowed_scopes: scopes,
+            hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
+            handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
+        },
+        backend,
+        broadcaster,
+    )
+    .unwrap();
+    let mut owner = attach_client(&office);
+    let mut other = attach_client(&home);
+    let held_by = |client: &mut Client| match client.reserve_attach(1) {
+        Err(ClientError::AttachHeld {
+            holder,
+            can_take_over: true,
+        }) => holder,
+        Err(error) => panic!("{error:?}"),
+        Ok(_) => panic!("the pane was free"),
+    };
+
+    owner.reserve_attach(1).unwrap();
+    assert_eq!(held_by(&mut other).as_deref(), Some("office-mbp"));
+    let _raw = {
+        let reservation = owner.reserve_attach_takeover(1).unwrap();
+        owner.open_reserved_attach(1, &reservation).unwrap()
+    };
+    assert_eq!(held_by(&mut other).as_deref(), Some("office-mbp"));
+
+    other.reserve_attach_takeover(1).unwrap();
+    assert_eq!(held_by(&mut owner), None);
+}
+
+#[test]
+fn a_conflict_of_a_server_without_takeover_is_held_and_not_offered() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let old_server = std::thread::spawn(move || {
+        let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        for answer in [
+            json!({ "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "grantedScopes": ["attach"],
+                "serverVersion": "0.1.0",
+            } }),
+            json!({ "error": { "code": -32007, "message": "pane already has an attach lease" } }),
+            json!({ "error": { "code": -32002, "message": "unknown pane or window" } }),
+            json!({ "error": {
+                "code": -32007,
+                "message": "control session does not own the current attach lease",
+            } }),
+        ] {
+            let mut answer = answer;
+            answer["jsonrpc"] = json!("2.0");
+            answer["id"] = recv_request(&mut socket)["id"].clone();
+            socket.send(Message::Text(answer.to_string())).unwrap();
+        }
+    });
+    let mut client = Client::connect(
+        &format!("ws://127.0.0.1:{port}/"),
+        "control-token",
+        ScopeSet::from_strings(["attach"]),
+    )
+    .unwrap();
+
+    let held = client.reserve_attach(1).err().unwrap();
+    assert!(matches!(
+        held,
+        ClientError::AttachHeld {
+            holder: None,
+            can_take_over: false
+        }
+    ));
+    assert_eq!(held.to_string(), "the pane is held by another client");
+    assert!(matches!(
+        client.reserve_attach_takeover(1),
+        Err(ClientError::Rpc { code: -32002, .. })
+    ));
+    assert!(matches!(
+        client.resize_pane(1, 80, 24),
+        Err(ClientError::Rpc { code: -32007, .. })
+    ));
+    old_server.join().unwrap();
+}
+
+#[test]
+fn a_former_owner_is_told_of_the_takeover_after_its_channel_and_its_successor_are_gone() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = attach_client(&office);
+    let mut former_raw = former.attach(1).unwrap();
+    let mut owner = attach_client(&home);
+    owner.reserve_attach_takeover(1).unwrap();
+    assert!(matches!(
+        end_of_channel(&mut former_raw),
+        ClientError::AttachTakenOver
+    ));
+    drop(former_raw);
+    let deadline = Instant::now() + PATIENCE;
+    while office.active_connection_count() > 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    owner.detach(1).unwrap();
+
+    assert!(matches!(
+        former.resize_pane(1, 90, 30),
+        Err(ClientError::AttachTakenOver)
+    ));
+    let _raw = former.attach(1).unwrap();
+    former.resize_pane(1, 90, 30).unwrap();
+    former.detach(1).unwrap();
+    assert!(matches!(
+        former.resize_pane(1, 91, 31),
+        Err(ClientError::Rpc { code: -32007, .. })
+    ));
+    assert_eq!(*backend.resizes.lock().unwrap(), [(1, 90, 30)]);
+}
+
+#[test]
+fn a_takeover_whose_handover_fails_is_an_error_and_holds_nothing() {
+    let (backend, handle) = start(ScopeSet::from_strings(["attach"]));
+    let mut former = attach_client(&handle);
+    former.reserve_attach(1).unwrap();
+    let mut caller = attach_client(&handle);
+    backend
+        .closes_before_hand_over
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        caller.reserve_attach_takeover(1),
+        Err(ClientError::Rpc { code: -32004, .. })
+    ));
+
+    backend.closed.lock().unwrap().clear();
+    let mut other = attach_client(&handle);
+    let raw = other.attach(1).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn opening_an_old_reservation_keeps_the_newer_one_of_the_same_client() {
+    let (_backend, handle) = start(ScopeSet::from_strings(["attach"]));
+    let mut client = attach_client(&handle);
+    let old = client.reserve_attach(1).unwrap();
+    let new = client.reserve_attach_takeover(1).unwrap();
+    assert!(matches!(
+        client.open_reserved_attach(1, &old),
+        Err(ClientError::AttachHandshakeFailure)
+    ));
+    let raw = client.open_reserved_attach(1, &new).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
 }
 
 #[test]

@@ -6,6 +6,10 @@
 //! (or moved directly into the long-lived connection manager), never by
 //! [`crate::UserEvent`] or a render snapshot.
 
+use std::borrow::Cow;
+
+use noa_remote::device::DeviceName;
+
 use super::remote_devices::RemoteDevices;
 use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu, UnconnectedPane};
 use super::*;
@@ -134,9 +138,16 @@ impl RemoteAccess {
     }
 }
 
-fn client_problem(error: &noa_ipc::ClientError) -> &'static str {
+fn client_problem(error: &noa_ipc::ClientError) -> Cow<'static, str> {
     use noa_ipc::ClientError;
-    match error {
+    let problem = match error {
+        ClientError::AttachHeld { holder, .. } => {
+            let holder = holder.as_deref().map(str::parse::<DeviceName>);
+            return match holder {
+                Some(Ok(holder)) => format!("{holder} has the pane").into(),
+                Some(Err(_)) | None => "another device has the pane".into(),
+            };
+        }
         ClientError::Timeout(_) => "the device did not answer in time",
         ClientError::Rpc { .. } => "the device refused it",
         ClientError::Protocol(_) | ClientError::MessageTooBig(_) => {
@@ -150,7 +161,8 @@ fn client_problem(error: &noa_ipc::ClientError) -> &'static str {
         | ClientError::HandshakeDropped(_)
         | ClientError::AttachHandshakeFailure
         | ClientError::Closed(_) => "the connection was lost",
-    }
+    };
+    problem.into()
 }
 
 fn link_problem(lease: &DeviceLease) -> String {
@@ -781,7 +793,7 @@ impl App {
         self.request_window_redraw(window_id);
     }
 
-    fn open_device(&mut self, window_id: WindowId, name: &noa_remote::device::DeviceName) {
+    fn open_device(&mut self, window_id: WindowId, name: &DeviceName) {
         let Some(lease) = self.lease_device(name) else {
             self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_HUB_MESSAGE));
             self.request_window_redraw(window_id);
@@ -2019,9 +2031,26 @@ mod tests {
             ClientError::TooManyConnections(sent()),
             ClientError::MessageTooBig(sent()),
             ClientError::Closed(sent()),
+            ClientError::AttachHeld {
+                holder: Some(sent()),
+                can_take_over: true,
+            },
         ] {
             assert!(!client_problem(&error).contains("peer"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_held_pane_names_the_device_that_has_it() {
+        let held = |holder: Option<&str>| {
+            client_problem(&noa_ipc::ClientError::AttachHeld {
+                holder: holder.map(str::to_owned),
+                can_take_over: false,
+            })
+        };
+        assert_eq!(held(Some("office-mbp")), "office-mbp has the pane");
+        assert_eq!(held(None), "another device has the pane");
+        assert_eq!(held(Some("Office MBP")), "another device has the pane");
     }
 
     #[test]

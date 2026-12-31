@@ -922,6 +922,58 @@ fn floats_that_went_with_the_last_split_stay_hidden_until_the_viewer_reveals_a_s
 }
 
 #[test]
+fn revealing_a_shown_split_leaves_the_floats_that_went_with_another_hidden() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab_with_float(10, pane(1), 3)])]);
+    bench.hide(1);
+    let grown = [window(
+        1,
+        2,
+        vec![tab_with_float(10, split(0.5, pane(1), pane(2)), 3)],
+    )];
+    bench.receive(grown.to_vec(), &[]);
+
+    assert_eq!(bench.reveal(2), []);
+    assert_eq!(bench.hidden_panes(), [1, 3]);
+    bench.reveal(1);
+    bench.assert_shows(&grown, &[]);
+}
+
+#[test]
+fn hiding_a_hidden_split_again_leaves_the_floats_as_they_are() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab_with_float(10, pane(1), 3)])]);
+    bench.hide(1);
+    bench.reveal(3);
+    assert_eq!(bench.hide(1), []);
+    assert_eq!(bench.hidden_panes(), [1]);
+
+    bench.reveal(1);
+    bench.hide(1);
+    let grown = [window(
+        1,
+        2,
+        vec![tab_with_float(10, split(0.5, pane(1), pane(2)), 3)],
+    )];
+    bench.receive(grown.to_vec(), &[]);
+    assert_eq!(bench.hide(1), []);
+    assert_eq!(bench.hidden_panes(), [1, 3]);
+    bench.reveal(1);
+    bench.assert_shows(&grown, &[]);
+}
+
+#[test]
+fn revealing_a_window_that_hides_nothing_does_nothing() {
+    let mut bench = Bench::showing(vec![
+        window(1, 1, vec![tab_with_float(10, pane(1), 3)]),
+        window(2, 1, vec![tab_with_float(20, pane(2), 4)]),
+    ]);
+    bench.hide(1);
+    for shown_or_unknown in [2, 9] {
+        assert_eq!(bench.mirror.reveal_window(shown_or_unknown), []);
+        assert_eq!(bench.hidden_panes(), [1, 3]);
+    }
+}
+
+#[test]
 fn a_float_that_fills_its_tab_follows_its_state_on_the_host() {
     let mut host = window(1, 1, vec![tab_with_float(10, pane(1), 3)]);
     let mut bench = Bench::showing(vec![host.clone()]);
@@ -1512,9 +1564,10 @@ impl Viewer {
     }
 
     fn reveal(&mut self, pane: HostPaneId, tab: &TabLayout) {
+        let was_hidden = self.hidden().contains(&pane);
         self.closed.remove(&pane);
         self.went_with_the_last_split.remove(&pane);
-        if node_panes(&tab.root).contains(&pane) {
+        if was_hidden && node_panes(&tab.root).contains(&pane) {
             for float in &tab.floats {
                 self.went_with_the_last_split.remove(&float.pane_id.0);
             }

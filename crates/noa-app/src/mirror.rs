@@ -215,8 +215,9 @@ impl DeviceMirror {
     }
 
     pub fn reveal(&mut self, pane: HostPaneId) -> Vec<Step> {
-        self.hidden.remove(&pane);
-        if let Some((splits, floats)) = self.panes_beside(pane)
+        let was_hidden = self.hidden.remove(&pane).is_some();
+        if was_hidden
+            && let Some((splits, floats)) = self.panes_beside(pane)
             && splits.contains(&pane)
         {
             for float in floats {

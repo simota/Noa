@@ -29,11 +29,12 @@ pub enum CliAction {
     Help,
     Ctl,
     Skills,
+    Remote,
 }
 
 impl CliAction {
     /// Every action, in the order `+list-actions` presents them.
-    pub const ALL: [CliAction; 10] = [
+    pub const ALL: [CliAction; 11] = [
         CliAction::Version,
         CliAction::ListThemes,
         CliAction::ListKeybinds,
@@ -44,6 +45,7 @@ impl CliAction {
         CliAction::Help,
         CliAction::Ctl,
         CliAction::Skills,
+        CliAction::Remote,
     ];
 
     /// The action name as typed after `+` on the command line.
@@ -59,6 +61,7 @@ impl CliAction {
             Self::Help => "help",
             Self::Ctl => "ctl",
             Self::Skills => "skills",
+            Self::Remote => "remote",
         }
     }
 
@@ -78,6 +81,9 @@ impl CliAction {
             Self::Help => "Alias for +list-actions.",
             Self::Ctl => "Drive worker panes from a script (see +ctl --help).",
             Self::Skills => "Install or update the built-in agent skills (see +skills --help).",
+            Self::Remote => {
+                "Join a hub and approve devices for remote control (see +remote --help)."
+            }
         }
     }
 }
@@ -185,6 +191,13 @@ pub fn run_action<S: AsRef<str>>(action: CliAction, args: &[S]) -> anyhow::Resul
         CliAction::Skills => {
             let args: Vec<String> = args.iter().map(|arg| arg.as_ref().to_string()).collect();
             let code = crate::skills::run(&args);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        CliAction::Remote => {
+            let args: Vec<String> = args.iter().map(|arg| arg.as_ref().to_string()).collect();
+            let code = crate::remote_cli::run(&args);
             if code != 0 {
                 std::process::exit(code);
             }

@@ -283,6 +283,15 @@ See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-ch
 
 These keys are read and checked, and nothing acts on them yet: setting them opens no connection. The design is [remote-control.md](specs/remote-control.md).
 
+`Noa +remote` registers this device on the hub and decides which devices are trusted; `Noa +remote --help` lists its commands. `join` prints the `remote-hub` and `remote-name` lines to add here and changes no config file.
+
+```bash
+Noa +remote join noa@hub.example --name home-mini
+Noa +remote devices
+Noa +remote approve viewer office-mbp
+Noa +remote revoke viewer office-mbp
+```
+
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
 | `remote-hub` | `[user@]host[:port]`, an IPv6 address in brackets, port `1..=65535` | unspecified | SSH destination of the hub that relays between your devices, e.g. `noa@hub.example:443` or `noa@[2001:db8::1]:22`. It is passed to `ssh`, so a value that starts with `-`, or has whitespace, control characters or shell metacharacters, is refused with a diagnostic and the key stays unset |

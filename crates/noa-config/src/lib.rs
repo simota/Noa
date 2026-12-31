@@ -2497,6 +2497,14 @@ pub fn timeline_visits_path_in(data_dir: &Path) -> PathBuf {
     data_dir.join("noa").join("timeline-visits.json")
 }
 
+pub fn remote_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|path| remote_dir_in(&path))
+}
+
+pub fn remote_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("noa").join("remote")
+}
+
 /// Every file the config at `path` includes via `config-file`, directly or
 /// transitively (optional includes that don't exist yet included), so a
 /// live-reload watcher can track edits to split-out config files. An
@@ -3139,6 +3147,18 @@ font-size = 15.5
         assert_eq!(
             timeline_visits_path_in(data_dir),
             dir.join("timeline-visits.json")
+        );
+    }
+
+    #[test]
+    fn remote_dir_sits_beside_the_session_state_file() {
+        let data_dir = Path::new("/tmp/data");
+        assert_eq!(
+            remote_dir_in(data_dir),
+            session_state_path_in(data_dir)
+                .parent()
+                .expect("session state lives in a directory")
+                .join("remote")
         );
     }
 

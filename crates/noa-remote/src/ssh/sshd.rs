@@ -47,14 +47,17 @@ impl InnerSshd {
         if !Path::new(SSHD).exists() {
             return Err(SshError::NoSshd);
         }
+        let user = UserName::current()?;
+        let stage = |keys: &Path| {
+            let text = config(key.file(), keys, &user, port, command)?;
+            directory.stage("sshd_config", &text)
+        };
+        let checked = stage(&directory.path().join("authorized_keys"))?;
+        output(Command::new(SSHD).args(["-t", "-f"]).arg(&checked.new), "")?;
         let keys: String = approved.iter().map(|key| format!("{key}\n")).collect();
-        let keys = directory.stage("authorized_keys", &keys)?;
-        let text = config(key.file(), &keys.path, &UserName::current()?, port, command)?;
-        let config = directory.stage("sshd_config", &text)?;
-        output(Command::new(SSHD).args(["-t", "-f"]).arg(&config.new), "")?;
-        keys.publish()?;
+        let keys = directory.keep("authorized_keys", &keys)?;
         Ok(Self {
-            config: config.publish()?,
+            config: stage(&keys)?.publish()?,
         })
     }
 
@@ -268,13 +271,40 @@ mod tests {
         }
     }
 
+    fn approved_by(config: &str) -> String {
+        let file = config.lines().find_map(|line| {
+            line.strip_prefix("AuthorizedKeysFile \"")?
+                .strip_suffix('"')
+        });
+        std::fs::read_to_string(file.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_config_keeps_its_own_approved_keys_after_a_later_install() {
+        let temp = TempDir::new();
+        let directory = PrivateDir::open(&temp.0).unwrap();
+        let key = DeviceKey::load_or_create(directory.path()).unwrap();
+        let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
+        let install = |approved: &[PublicKey]| {
+            let sshd = InnerSshd::install(&directory, &key, approved, 1, &command).unwrap();
+            std::fs::read_to_string(sshd.config).unwrap()
+        };
+        let first = install(&[key.public().clone()]);
+        let second = install(&[]);
+        assert_eq!(approved_by(&first), format!("{}\n", key.public()));
+        assert_eq!(approved_by(&second), "");
+    }
+
     #[test]
     fn installing_again_replaces_the_approved_keys() {
         let temp = TempDir::new();
         let directory = PrivateDir::open(&temp.0).unwrap();
         let key = DeviceKey::load_or_create(directory.path()).unwrap();
         let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
-        let keys = || std::fs::read_to_string(temp.0.join("authorized_keys")).unwrap();
+        let keys = || {
+            let config = std::fs::read_to_string(temp.0.join("sshd_config")).unwrap();
+            approved_by(&config)
+        };
         InnerSshd::install(&directory, &key, &[key.public().clone()], 1, &command).unwrap();
         assert_eq!(keys(), format!("{}\n", key.public()));
         InnerSshd::install(&directory, &key, &[], 1, &command).unwrap();

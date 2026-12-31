@@ -1,10 +1,10 @@
 use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::files::{PrivateDir, is_ours, unique};
+use super::files::{PrivateDir, is_private_file, unique};
 use super::{Doing, SSH_KEYGEN, SshError, output};
 use crate::device::PublicKey;
 
@@ -28,7 +28,7 @@ impl DeviceKey {
             }
             found => found.doing(inspecting())?,
         };
-        if !found.is_file() || !is_ours(&found) || found.mode() & 0o177 != 0 {
+        if !is_private_file(&found) {
             return Err(SshError::UnsafeKey(file));
         }
         let public = output(
@@ -89,7 +89,7 @@ pub fn fingerprint(key: &PublicKey) -> Result<String, SshError> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::thread;
 
     use super::super::testing::TempDir;

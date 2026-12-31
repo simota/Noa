@@ -277,8 +277,7 @@ impl DeviceLink {
         let control = directory.socket(control)?;
         let alias = format!("noa-{device}");
         let known_hosts = directory.keep(
-            &device.to_string(),
-            "known_hosts",
+            &format!("{device}.known_hosts"),
             &format!("{alias} {approved}\n"),
         )?;
         let mut link = Link::new(&hub.client, &known_hosts, &control, alias.clone())?;

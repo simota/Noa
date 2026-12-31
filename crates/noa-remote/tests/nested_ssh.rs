@@ -1,7 +1,7 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -488,6 +488,81 @@ fn an_install_that_fails_leaves_the_running_one_as_it_was() {
     assert!(install(&chain.viewer, 0).is_err());
     let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
     assert!(log.contains("Permission denied (publickey)"), "{log}");
+}
+
+#[cfg(target_os = "macos")]
+struct Locked(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Locked {
+    fn new(path: PathBuf) -> Self {
+        Self::change("uchg", &path);
+        Self(path)
+    }
+
+    fn change(flag: &str, path: &Path) {
+        let mut chflags = Command::new("/usr/bin/chflags");
+        assert!(chflags.arg(flag).arg(path).status().unwrap().success());
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Locked {
+    fn drop(&mut self) {
+        Self::change("nouchg", &self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_install_that_cannot_replace_the_config_leaves_its_approved_keys() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let stranger = Device::new(&temp.0, "stranger");
+    let install = |approved: &Device, port| {
+        InnerSshd::install(
+            &chain.host.directory,
+            &chain.host.key,
+            &[approved.key.public().clone()],
+            port,
+            &ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap(),
+        )
+    };
+    let sshd = install(&chain.viewer, 1).unwrap();
+    let locked = Locked::new(chain.host.path("sshd_config"));
+    let error = install(&stranger, 2).unwrap_err();
+    assert!(
+        matches!(error, noa_remote::ssh::SshError::Io { .. }),
+        "{error}"
+    );
+    drop(chain.mirror(&sshd));
+    drop(locked);
+
+    let sshd = install(&stranger, 1).unwrap();
+    let _locked = Locked::new(chain.host.path("sshd_config"));
+    let error = install(&chain.viewer, 2).unwrap_err();
+    assert!(
+        matches!(error, noa_remote::ssh::SshError::Io { .. }),
+        "{error}"
+    );
+    let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
+    assert!(log.contains("Permission denied (publickey)"), "{log}");
+}
+
+#[test]
+fn a_known_key_in_a_file_that_is_not_ours_alone_is_never_used() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let expected = Device::new(&temp.0, "expected");
+    let outside = temp.0.join("outside");
+    let know = |key: &PublicKey| fs::write(&outside, format!("noa-home {key}\n")).unwrap();
+    know(expected.key.public());
+    symlink(&outside, chain.viewer.path("home.known_hosts")).unwrap();
+    let link = chain.device_link(expected.key.public());
+    know(chain.host.key.public());
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
+    let log = chain.refused(&link, &sshd);
+    assert!(log.contains("Host key verification failed"), "{log}");
 }
 
 #[test]

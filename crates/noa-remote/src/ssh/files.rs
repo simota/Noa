@@ -32,7 +32,8 @@ impl PrivateDir {
         if !found.is_dir() || !is_ours(&found) || found.mode() & 0o777 != 0o700 {
             return Err(SshError::UnsafeDirectory(path));
         }
-        path.parent().map_or(Ok(()), check_parents)?;
+        path.parent()
+            .map_or(Ok(()), |parent| check_parents(parent, user()))?;
         Ok(Self(path))
     }
 
@@ -40,8 +41,8 @@ impl PrivateDir {
         &self.0
     }
 
-    pub(super) fn keep(&self, stem: &str, kind: &str, text: &str) -> Result<PathBuf, SshError> {
-        let staged = self.stage(&format!("{stem}.{kind}"), text)?;
+    pub(super) fn keep(&self, name: &str, text: &str) -> Result<PathBuf, SshError> {
+        let staged = self.stage(name, text)?;
         let mut path = staged.path.clone();
         for number in 2.. {
             match fs::hard_link(&staged.new, &path) {
@@ -51,29 +52,35 @@ impl PrivateDir {
                     break;
                 }
             }
-            let kept = fs::read(&path).doing(format!("cannot read {}", path.display()))?;
-            if kept == text.as_bytes() {
-                break;
+            let found =
+                fs::symlink_metadata(&path).doing(format!("cannot inspect {}", path.display()))?;
+            if is_private_file(&found) {
+                let kept = fs::read(&path).doing(format!("cannot read {}", path.display()))?;
+                if kept == text.as_bytes() {
+                    break;
+                }
             }
-            path = self.0.join(format!("{stem}.{number}.{kind}"));
+            path = self.0.join(match name.split_once('.') {
+                Some((stem, kind)) => format!("{stem}.{number}.{kind}"),
+                None => format!("{name}.{number}"),
+            });
         }
         Ok(path)
     }
 
     pub(super) fn stage(&self, name: &str, text: &str) -> Result<Staged, SshError> {
-        let staged = Staged {
-            new: self.0.join(unique(name)),
-            path: self.0.join(name),
+        let path = self.0.join(name);
+        let doing = format!("cannot write {}", path.display());
+        let (mut file, new) = loop {
+            let new = self.0.join(unique(name));
+            let mut options = OpenOptions::new();
+            match options.write(true).create_new(true).mode(0o600).open(&new) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                made => break (made.doing(&doing)?, new),
+            }
         };
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staged.new)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .doing(format!("cannot write {}", staged.path.display()))?;
+        let staged = Staged { new, path };
+        file.write_all(text.as_bytes()).doing(doing)?;
         Ok(staged)
     }
 
@@ -107,19 +114,22 @@ impl Drop for Staged {
     }
 }
 
-/// Whoever can write to a directory can rename what is in it, except in a sticky
-/// one (sticky(7)).
-fn check_parents(directory: &Path) -> Result<(), SshError> {
+/// Whoever can write to a directory can rename what is in it. In a sticky one, only
+/// the owner of an entry can, also when it is a symlink (sticky(7)).
+fn check_parents(directory: &Path, user: libc::uid_t) -> Result<(), SshError> {
+    let directory: PathBuf = directory.components().collect();
     for parent in directory.ancestors() {
         let inspecting = || format!("cannot inspect {}", parent.display());
         let found = fs::symlink_metadata(parent).doing(inspecting())?;
+        if ![user, 0].contains(&found.uid()) {
+            return Err(SshError::UnsafeParent(parent.to_owned()));
+        }
         if found.is_symlink() {
             let target = fs::read_link(parent).doing(inspecting())?;
-            check_parents(&parent.with_file_name("").join(target))?;
+            check_parents(&parent.with_file_name("").join(target), user)?;
             continue;
         }
-        let others_replace = found.mode() & 0o022 != 0 && found.mode() & 0o1000 == 0;
-        if others_replace || !(is_ours(&found) || found.uid() == 0) {
+        if found.mode() & 0o022 != 0 && found.mode() & 0o1000 == 0 {
             return Err(SshError::UnsafeParent(parent.to_owned()));
         }
     }
@@ -132,9 +142,17 @@ pub(super) fn unique(name: &str) -> String {
     format!(".{name}.{}-{number}", std::process::id())
 }
 
-pub(super) fn is_ours(found: &fs::Metadata) -> bool {
+fn user() -> libc::uid_t {
     // SAFETY: geteuid takes no arguments and always succeeds.
-    found.uid() == unsafe { libc::geteuid() }
+    unsafe { libc::geteuid() }
+}
+
+fn is_ours(found: &fs::Metadata) -> bool {
+    found.uid() == user()
+}
+
+pub(super) fn is_private_file(found: &fs::Metadata) -> bool {
+    found.is_file() && is_ours(found) && found.mode() & 0o177 == 0
 }
 
 pub(super) fn check_socket_path(path: &Path) -> Result<(), SshError> {
@@ -242,6 +260,21 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_its_owner_can_replace_is_refused() {
+        let temp = TempDir::new();
+        let link = temp.0.join("link");
+        symlink("/", &link).unwrap();
+        let us = fs::symlink_metadata(&link).unwrap().uid();
+        for path in [link.clone(), link.join(""), link.join("usr")] {
+            check_parents(&path, us).unwrap();
+            match check_parents(&path, us + 1) {
+                Err(SshError::UnsafeParent(parent)) => assert_eq!(parent, link),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_socket_is_a_name_in_the_directory() {
         let temp = TempDir::new();
         let directory = PrivateDir::open(&temp.0).unwrap();
@@ -274,11 +307,31 @@ mod tests {
             ("three", "a.3.k"),
             ("two", "a.2.k"),
         ] {
-            let path = directory.keep("a", "k", text).unwrap();
+            let path = directory.keep("a.k", text).unwrap();
             assert_eq!(path, temp.0.join(name));
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn only_a_private_file_is_used_again() {
+        let temp = TempDir::new();
+        let directory = PrivateDir::open(&temp.0.join("ours")).unwrap();
+        let outside = temp.0.join("outside");
+        fs::write(&outside, "text").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&outside, directory.path().join("a.k")).unwrap();
+        symlink("nothing", directory.path().join("a.2.k")).unwrap();
+        fs::create_dir(directory.path().join("a.3.k")).unwrap();
+        let loose = directory.path().join("a.4.k");
+        fs::write(&loose, "text").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o620)).unwrap();
+        for _ in 0..2 {
+            let path = directory.keep("a.k", "text").unwrap();
+            assert_eq!(path, directory.path().join("a.5.k"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "text");
+        }
     }
 
     #[test]

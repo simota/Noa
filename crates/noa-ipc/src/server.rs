@@ -177,6 +177,7 @@ pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     broadcaster: Broadcaster,
     connection_count: Arc<AtomicUsize>,
+    control_connection_count: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
     /// Shared with the accept thread. The handle keeps its own reference so
     /// the listener fd is guaranteed still open whenever
@@ -206,6 +207,10 @@ impl ServerHandle {
     /// Includes both control and raw attach WebSocket connections.
     pub fn active_connection_count(&self) -> usize {
         self.connection_count.load(Ordering::SeqCst)
+    }
+
+    pub fn control_connection_count(&self) -> usize {
+        self.control_connection_count.load(Ordering::SeqCst)
     }
 
     /// Stop the accept loop: set the shutdown flag, unblock the blocking
@@ -364,6 +369,8 @@ impl Server {
         let max_connections = config.max_connections;
         let connection_count = Arc::new(AtomicUsize::new(0));
         let connection_count_handle = connection_count.clone();
+        let control_connection_count = Arc::new(AtomicUsize::new(0));
+        let control_connection_count_handle = control_connection_count.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
         let attach_registry = broadcaster.attach_registry().for_server();
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
@@ -432,6 +439,7 @@ impl Server {
                         let broadcaster = broadcaster_loop.clone();
                         let shutdown_conn = shutdown_loop.clone();
                         let connection_count = connection_count.clone();
+                        let control_connection_count = control_connection_count.clone();
                         let per_ip_counts = per_ip_counts.clone();
                         let attach_registry = attach_registry.clone();
                         thread::spawn(move || {
@@ -453,6 +461,7 @@ impl Server {
                                 broadcaster,
                                 shutdown_conn,
                                 connection_count,
+                                control_connection_count,
                                 per_ip_counts,
                                 ip_slot,
                                 attach_registry,
@@ -488,6 +497,7 @@ impl Server {
             shutdown,
             broadcaster,
             connection_count: connection_count_handle,
+            control_connection_count: control_connection_count_handle,
             accept_thread: Some(accept_thread),
             listener,
         })
@@ -750,6 +760,21 @@ impl Drop for ConnectionGuard {
     }
 }
 
+struct ControlConnection(Arc<AtomicUsize>);
+
+impl ControlConnection {
+    fn begin(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for ControlConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn header_str<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
     req.headers()
         .get(name)
@@ -805,6 +830,7 @@ fn handle_connection(
     broadcaster: Broadcaster,
     shutdown: Arc<AtomicBool>,
     connection_count: Arc<AtomicUsize>,
+    control_connection_count: Arc<AtomicUsize>,
     per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip_slot: Option<IpAddr>,
     attach_registry: AttachRegistry,
@@ -876,6 +902,7 @@ fn handle_connection(
             ws.get_mut().mark_connected(connected_at + hello_deadline)?;
             let (conn_id, queue) = broadcaster.register_connection();
             guard.conn_id = Some(conn_id);
+            let _counted = ControlConnection::begin(control_connection_count);
             let mut session = Session {
                 hello_done: false,
                 header_authed: header_authed.load(Ordering::SeqCst),

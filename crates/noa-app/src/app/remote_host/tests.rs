@@ -3,11 +3,13 @@ use std::sync::atomic::AtomicBool;
 
 use noa_core::GridSize;
 use noa_grid::Terminal;
-use noa_ipc::{Client, IpcBackend};
+use noa_ipc::{Client, IpcBackend, ServerHandle};
 use noa_remote::trust::Fingerprint;
 use parking_lot::Mutex;
 
-use super::super::ipc::{PublishedSnapshot, SharedService, SnapshotStep, next_snapshot};
+use super::super::ipc::{
+    PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
+};
 use super::*;
 use crate::ipc_bridge::{IpcAttachPane, PanelSurfaceFacts, bare_panel};
 use crate::session_store::AgentKind;
@@ -406,6 +408,18 @@ fn sessions_over(
     (sessions, heard)
 }
 
+fn users_server(sessions: &ViewerSessions) -> ServerHandle {
+    Server::start(
+        ServerConfig {
+            allowed_scopes: ScopeSet::default_read_only(),
+            ..session_server("the user's token".into())
+        },
+        Arc::new(sessions.backends.backend()),
+        sessions.broadcaster.clone(),
+    )
+    .unwrap()
+}
+
 fn all_scopes() -> ScopeSet {
     ScopeSet::from_strings(["read", "control", "input", "attach"])
 }
@@ -426,15 +440,7 @@ fn a_session_server_is_on_the_loopback_with_every_scope_and_256_connections() {
 #[test]
 fn each_session_has_a_token_that_no_other_server_takes() {
     let (mut sessions, _heard) = sessions_over(None, None);
-    let users = Server::start(
-        ServerConfig {
-            allowed_scopes: ScopeSet::default_read_only(),
-            ..session_server("the user's token".into())
-        },
-        Arc::new(sessions.backends.backend()),
-        sessions.broadcaster.clone(),
-    )
-    .unwrap();
+    let users = users_server(&sessions);
     let office = sessions.open(&device("office")).unwrap();
     let laptop = sessions.open(&device("laptop")).unwrap();
     let servers = [
@@ -465,6 +471,23 @@ fn each_session_has_a_token_that_no_other_server_takes() {
     });
     connect(laptop.port, &laptop.token).unwrap();
     connect(users.port(), "the user's token").unwrap();
+}
+
+#[test]
+fn the_status_of_the_users_server_counts_no_viewer() {
+    let (mut sessions, _heard) = sessions_over(None, None);
+    let users = users_server(&sessions);
+    let session = sessions.open(&device("office")).unwrap();
+    let mut viewer = connect(session.port, &session.token).unwrap();
+    viewer.list_panels().unwrap();
+    let status = |clients| {
+        let port = users.port();
+        format!("Running (127.0.0.1:{port}, {clients} client(s))")
+    };
+    assert_eq!(server_status(Some(&users), None), status(0));
+    let mut user = connect(users.port(), "the user's token").unwrap();
+    user.list_panels().unwrap();
+    assert_eq!(server_status(Some(&users), None), status(1));
 }
 
 #[test]
@@ -564,6 +587,37 @@ fn the_services_of_the_server_run_while_a_session_does_and_start_again_at_once()
         drop((session, one, other));
         until("the end of the services", || running[0].upgrade().is_none());
     }
+}
+
+#[test]
+fn the_widgets_outlast_a_restart_of_the_users_server_and_end_with_the_last_session() {
+    let temp = TempDir::new();
+    let root = temp.0.join("widgets");
+    let (mut sessions, _heard) = sessions_over(None, Some(root.clone()));
+    let backends = sessions.backends.clone();
+    let running = || {
+        backends
+            .widgets
+            .running()
+            .map(|widgets| Arc::as_ptr(&widgets))
+    };
+
+    let mut users = Some(users_server(&sessions));
+    let started = running();
+    assert!(started.is_some());
+    backends.with_the_same_widgets(|| {
+        drop(users.take());
+        users = Some(users_server(&sessions));
+    });
+    assert_eq!(running(), started);
+
+    let session = sessions.open(&device("office")).unwrap();
+    backends.with_the_same_widgets(|| users = None);
+    assert_eq!(running(), started);
+    drop(session);
+    until("the end of the widgets", || running().is_none());
+    let store = fs::File::open(root.join("store.lock")).unwrap();
+    until("the release of the store", || store.try_lock().is_ok());
 }
 
 #[test]

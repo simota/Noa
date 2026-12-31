@@ -1099,6 +1099,34 @@ fn a_server_admits_its_own_max_connections_and_refuses_the_next() {
 }
 
 #[test]
+fn each_of_two_servers_counts_its_own_control_connections() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["read", "attach"]);
+    let start = |token| {
+        start_with_limit(
+            backend.clone(),
+            scopes,
+            broadcaster.clone(),
+            token,
+            ServerConfig::DEFAULT_MAX_CONNECTIONS,
+        )
+    };
+    let (idle, busy) = (start("idle-token"), start("busy-token"));
+    let url = format!("ws://127.0.0.1:{}/", busy.port());
+    let mut control = Client::connect(&url, "busy-token", scopes).unwrap();
+    let raw = control.attach(1).unwrap();
+    wait_for_connection_count(&busy, 2);
+    assert_eq!(busy.control_connection_count(), 1);
+    assert_eq!(idle.control_connection_count(), 0);
+
+    drop((raw, control));
+    wait_for_connection_count(&busy, 0);
+    assert_eq!(busy.control_connection_count(), 0);
+}
+
+#[test]
 fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
     let _qa_guard = QA_TEST_LOCK.lock().unwrap();
     let backend = Arc::new(TestBackend::new());

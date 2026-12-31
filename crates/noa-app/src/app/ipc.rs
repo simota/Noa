@@ -47,6 +47,13 @@ pub(super) struct BackendSource {
 }
 
 impl BackendSource {
+    pub(super) fn with_the_same_widgets<T>(&self, restart: impl FnOnce() -> T) -> T {
+        let running = self.widgets.running();
+        let restarted = restart();
+        drop(running);
+        restarted
+    }
+
     pub(super) fn backend(&self) -> AppIpcBackend {
         AppIpcBackend {
             shared: self.shared.clone(),
@@ -83,6 +90,10 @@ impl<T> SharedService<T> {
             root,
             running: Arc::default(),
         }
+    }
+
+    pub(super) fn running(&self) -> Option<Arc<T>> {
+        self.running.lock().upgrade()
     }
 
     fn running_or(&self, start: impl FnOnce(PathBuf) -> Option<T>) -> Option<Arc<T>> {
@@ -134,6 +145,20 @@ pub(super) fn next_snapshot(
     }
 }
 
+pub(super) fn server_status(
+    server: Option<&noa_ipc::ServerHandle>,
+    last_error: Option<&str>,
+) -> String {
+    let running = server.map(|handle| {
+        (
+            handle.bind_addr().to_string(),
+            handle.port(),
+            handle.control_connection_count(),
+        )
+    });
+    crate::theme_settings::format_server_status(running, last_error)
+}
+
 impl App {
     /// Start the `noa-ipc` server once, after the app is running
     /// (mirrors `install_applescript_if_needed`). A no-op when
@@ -182,9 +207,6 @@ impl App {
             .parse()
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         let backend = self.ipc_backends.backend();
-        if self.widget_service.is_none() {
-            self.widget_service = backend.widgets.clone();
-        }
         let config = noa_ipc::ServerConfig {
             port: self.config.server_port,
             bind_addr,
@@ -231,19 +253,12 @@ impl App {
     /// settings-panel-server-status: the `ServerStatus` row's display text
     /// for the server's *current* live state — running (with client count),
     /// stopped, or the last bind failure. A pure formatting call over
-    /// `self.ipc_server`/`self.ipc_broadcaster`/`self.ipc_last_error`, kept
+    /// `self.ipc_server`/`self.ipc_last_error`, kept
     /// as its own method so both `open_theme_settings_session` (seeding a
     /// freshly opened row) and [`Self::refresh_theme_settings_server_status`]
     /// (pushing an update into an already-open one) compute it identically.
     pub(super) fn server_status_display(&self) -> String {
-        let running = self.ipc_server.as_ref().map(|handle| {
-            (
-                handle.bind_addr().to_string(),
-                handle.port(),
-                self.ipc_broadcaster.connection_count(),
-            )
-        });
-        crate::theme_settings::format_server_status(running, self.ipc_last_error.as_deref())
+        server_status(self.ipc_server.as_ref(), self.ipc_last_error.as_deref())
     }
 
     /// settings-panel-server-status (liveness, R-3/AC-4a-equivalent): push a
@@ -280,9 +295,12 @@ impl App {
     /// so panes spawned before the restart keep pushing to whichever server
     /// currently owns the broadcaster's connections — no respawn needed.
     pub(super) fn restart_ipc_server(&mut self) {
-        self.ipc_server = None;
-        self.ipc_install_attempted = false;
-        self.install_ipc_server_if_needed();
+        let backends = self.ipc_backends.clone();
+        backends.with_the_same_widgets(|| {
+            self.ipc_server = None;
+            self.ipc_install_attempted = false;
+            self.install_ipc_server_if_needed();
+        });
     }
 
     /// Rebuild the IPC read snapshot (panels + pane-id registry + terminal

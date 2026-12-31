@@ -254,6 +254,153 @@ impl ChromeTextures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WindowGroupId(pub(super) u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostFocus {
+    Follows,
+    Stays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TabFocus {
+    pub(super) focused: PaneId,
+    pub(super) hovered: Option<PaneId>,
+    pub(super) zoomed: Option<PaneId>,
+    pub(super) zoom_anim: Option<split_tree::SplitZoomAnim>,
+}
+
+impl HostFocus {
+    pub(super) fn after_arrival(self, before: TabFocus, arrived: PaneId) -> TabFocus {
+        match self {
+            Self::Follows => TabFocus {
+                focused: arrived,
+                hovered: Some(arrived),
+                zoomed: None,
+                zoom_anim: None,
+            },
+            Self::Stays => before,
+        }
+    }
+
+    pub(super) fn after_float_toggle(
+        self,
+        toggled: PaneId,
+        now: crate::floating::FloatState,
+        focused: PaneId,
+        focused_is_collapsed: bool,
+        split_focus: PaneId,
+    ) -> Option<PaneId> {
+        if now == crate::floating::FloatState::Collapsed {
+            (focused == toggled).then_some(split_focus)
+        } else {
+            (self == Self::Follows || focused_is_collapsed).then_some(toggled)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabPlace {
+    pub(super) tab: WindowId,
+    pub(super) group: WindowGroupId,
+}
+
+impl TabPlace {
+    pub(super) fn keyboard_follows_pane(
+        self,
+        pane_is_now_in: Self,
+        can_focus_a_window_behind: bool,
+    ) -> Option<WindowId> {
+        let stays_in_its_window = pane_is_now_in.group == self.group;
+        (pane_is_now_in != self && (stays_in_its_window || can_focus_a_window_behind))
+            .then_some(pane_is_now_in.tab)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyboardOwner {
+    Pane(PaneId),
+    Overlay,
+}
+
+impl KeyboardOwner {
+    pub(super) fn is_now_in(
+        self,
+        was_in: WindowId,
+        tab_of: impl FnOnce(PaneId) -> Option<WindowId>,
+    ) -> Option<WindowId> {
+        match self {
+            Self::Pane(pane) => tab_of(pane),
+            Self::Overlay => Some(was_in),
+        }
+    }
+}
+
+pub(super) struct HeldFocus {
+    pane: PaneId,
+    pub(super) owner: KeyboardOwner,
+    place: TabPlace,
+    #[cfg(target_os = "macos")]
+    window: Arc<Window>,
+}
+
+impl App {
+    pub(super) fn held_focus(&self) -> Option<HeldFocus> {
+        let tab = self.focused?;
+        let state = self.windows.get(&tab)?;
+        Some(HeldFocus {
+            pane: state.focused_pane,
+            owner: if self.overlay_has_the_keyboard(tab) {
+                KeyboardOwner::Overlay
+            } else {
+                KeyboardOwner::Pane(state.focused_pane)
+            },
+            place: TabPlace {
+                tab,
+                group: state.group,
+            },
+            #[cfg(target_os = "macos")]
+            window: state.window.clone(),
+        })
+    }
+
+    pub(super) fn keep_held_focus(&mut self, held: HeldFocus) {
+        let tab_of = |pane| {
+            let mut tabs = self.windows.iter();
+            let (tab, _) = tabs.find(|(_, state)| state.surfaces.contains_key(&pane))?;
+            Some(*tab)
+        };
+        let follows_to = held
+            .owner
+            .is_now_in(held.place.tab, tab_of)
+            .and_then(|tab| {
+                let group = self.windows.get(&tab)?.group;
+                held.place
+                    .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
+            });
+        let Some(tab) = follows_to else {
+            return;
+        };
+        self.focus_pane(tab, held.pane);
+        if self
+            .windows
+            .get(&tab)
+            .is_some_and(|state| state.background_tab)
+        {
+            self.activate_tab(tab);
+        }
+        self.focused = Some(tab);
+        #[cfg(target_os = "macos")]
+        if let Some(state) = self.windows.get(&tab) {
+            crate::macos_window::hand_keyboard_over_in_place(&held.window, &state.window);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabOpening {
+    Front,
+    Behind { beside: WindowId },
+}
+
 /// Whether a spawned tab joins the focused window or opens a new one; the only
 /// difference between `New Tab` (`cmd+t`) and `New Window` (`cmd+n`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1472,6 +1619,26 @@ impl WindowState {
     pub(super) fn set_zoom_instant(&mut self, zoomed: Option<PaneId>) {
         self.zoomed = zoomed;
         self.split_zoom_anim = None;
+    }
+
+    pub(super) fn settle_focus(&mut self, focus: HostFocus, arrived: PaneId) {
+        let before = TabFocus {
+            focused: self.focused_pane,
+            hovered: self.last_mouse_pane,
+            zoomed: self.zoomed,
+            zoom_anim: self.split_zoom_anim,
+        };
+        let next = focus.after_arrival(before, arrived);
+        if next.focused != before.focused {
+            // End the old pane's composition, so its preedit isn't left
+            // drawn there.
+            let losing_preedit = self.end_pane_preedit(before.focused);
+            split_ops::reset_ime_for_focus_switch(&self.window, losing_preedit);
+        }
+        self.focused_pane = next.focused;
+        self.last_mouse_pane = next.hovered;
+        self.zoomed = next.zoomed;
+        self.split_zoom_anim = next.zoom_anim;
     }
 
     /// The split zoom tween, if one is in flight for a pane still in the tree.

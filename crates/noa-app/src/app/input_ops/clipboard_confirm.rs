@@ -636,7 +636,9 @@ impl App {
             ConfirmAction::ClosePane { window_id, pane_id } => {
                 self.close_pane(event_loop, window_id, pane_id)
             }
-            ConfirmAction::CloseTab { window_id } => self.close_tab(event_loop, window_id),
+            ConfirmAction::CloseTab { window_id } => {
+                self.close_tab(event_loop, window_id, HostFocus::Follows)
+            }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
             ConfirmAction::ReviewWindows { review, tabs } => {

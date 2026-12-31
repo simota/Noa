@@ -30,18 +30,7 @@ impl App {
     ) -> bool {
         self.windows
             .get(&window_id)
-            .and_then(|state| {
-                let rect = state.focused_surface()?.rect;
-                Some(
-                    can_create_split_in_direction(state.pane_count(), rect, direction)
-                        && can_add_pane_in_direction(
-                            &state.split_tree,
-                            state.focused_pane,
-                            direction,
-                        ),
-                )
-            })
-            .unwrap_or(false)
+            .is_some_and(|state| split_ops::can_split_pane(state, state.focused_pane, direction))
     }
 
     pub(super) fn handle_app_command(
@@ -194,8 +183,16 @@ impl App {
             AppCommand::SetTabTitle => self.open_tab_title_prompt(),
             AppCommand::NextTab => self.select_next_tab(),
             AppCommand::PrevTab => self.select_previous_tab(),
-            AppCommand::MoveTabToNewWindow => self.move_tab_to_new_window(event_loop),
-            AppCommand::MoveTab(amount) => self.move_tab(amount),
+            AppCommand::MoveTabToNewWindow => {
+                if let Some(window_id) = self.focused {
+                    self.move_tab_to_new_window(event_loop, window_id, HostFocus::Follows);
+                }
+            }
+            AppCommand::MoveTab(amount) => {
+                if let Some(window_id) = self.focused {
+                    self.move_tab(window_id, amount, HostFocus::Follows);
+                }
+            }
             AppCommand::Copy => {
                 if !self.copy_search_prompt_query()
                     && !self.copy_theme_settings_background_image_to_clipboard()

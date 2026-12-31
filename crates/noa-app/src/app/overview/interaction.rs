@@ -206,7 +206,7 @@ impl App {
         window_id: WindowId,
     ) {
         if self.tab_running_program_count(window_id) == 0 {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
         self.hide_tab_overview();

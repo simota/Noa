@@ -238,7 +238,6 @@ mod tests {
     use super::super::Link;
     use super::super::board::tests::{Fixture, device};
     use super::*;
-    use crate::trust::{Role, TrustStore};
 
     type Change = &'static dyn Fn(&Fixture);
 
@@ -270,13 +269,7 @@ mod tests {
                 },
                 Reason::Connecting,
             ),
-            (
-                &|fixture| {
-                    let store = TrustStore::new(&fixture.temp.0);
-                    store.revoke(Role::Host, &device("home")).unwrap();
-                },
-                Reason::NotTrusted,
-            ),
+            (&|fixture| fixture.revoke("home", 'B'), Reason::NotTrusted),
             (
                 &|fixture| {
                     fixture.approve("home", 'C');

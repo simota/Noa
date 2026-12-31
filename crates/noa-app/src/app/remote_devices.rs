@@ -354,10 +354,19 @@ impl RemoteDevices {
             let text = format!(
                 "Nothing is {nothing}: the {role} {name} changed meanwhile. Compare again."
             );
-            self.notice = Some(self.notice_about(&question, text));
-            self.selection = Selection::key_of(question.entry());
+            self.go_back_unanswered(&question, text);
         }
         self.keep_the_selection_on_an_entry();
+    }
+
+    fn go_back_unanswered(&mut self, question: &Question, why: String) {
+        self.back_to(question);
+        if let Some(Question::Revoke(_, now)) = self.selected_device()
+            && now.key.fingerprint() != question.fingerprint()
+        {
+            self.ask_about_the_selection();
+        }
+        self.notice = Some(self.notice_about(question, why));
     }
 
     fn standing(&self, role: Role, name: &DeviceName) -> Option<Standing> {
@@ -551,13 +560,15 @@ impl RemoteDevices {
                     self.carry_out(&question);
                 }
             }
-            _ => {
-                if let Some(question) = self.selected_device() {
-                    self.question = Some(question);
-                    self.notice = None;
-                    self.selection = Selection::start_of(Entry::NotNow);
-                }
-            }
+            _ => self.ask_about_the_selection(),
+        }
+    }
+
+    fn ask_about_the_selection(&mut self) {
+        if let Some(question) = self.selected_device() {
+            self.question = Some(question);
+            self.notice = None;
+            self.selection = Selection::start_of(Entry::NotNow);
         }
     }
 
@@ -587,7 +598,7 @@ impl RemoteDevices {
                 store.approve(role, name, &question.fingerprint()),
                 "approved",
             ),
-            Question::Revoke(..) => (store.revoke(role, name), "revoked"),
+            Question::Revoke(..) => (store.revoke(role, name, &question.fingerprint()), "revoked"),
         };
         match result {
             Ok(()) => {
@@ -605,10 +616,8 @@ impl RemoteDevices {
                 self.reload();
             }
             Err(error) => {
-                self.selection = Selection::key_of(question.entry());
                 self.reload();
-                let text = format!("Nothing is {done}: {error}");
-                self.notice = Some(self.notice_about(question, text));
+                self.go_back_unanswered(question, format!("Nothing is {done}: {error}"));
             }
         }
     }

@@ -84,6 +84,8 @@ pub enum TrustError {
     OtherFingerprint { role: Role, name: DeviceName },
     #[error("no {role} named {name} is approved")]
     NotApproved { role: Role, name: DeviceName },
+    #[error("the {role} {name} is now approved with another key; compare its fingerprint again")]
+    ApprovedWithOtherKey { role: Role, name: DeviceName },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,13 +148,21 @@ impl TrustStore {
         })
     }
 
-    pub fn revoke(&self, role: Role, name: &DeviceName) -> Result<(), TrustError> {
+    pub fn revoke(
+        &self,
+        role: Role,
+        name: &DeviceName,
+        fingerprint: &Fingerprint,
+    ) -> Result<(), TrustError> {
         self.change(|contents| {
             let name = name.clone();
-            contents
-                .revoke(role, &name)
-                .then_some(())
-                .ok_or(TrustError::NotApproved { role, name })
+            match contents.take_approved(role, &name) {
+                None => Err(TrustError::NotApproved { role, name }),
+                Some(key) if key.fingerprint() != *fingerprint => {
+                    Err(TrustError::ApprovedWithOtherKey { role, name })
+                }
+                Some(_) => Ok(()),
+            }
         })
     }
 

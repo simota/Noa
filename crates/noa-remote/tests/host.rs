@@ -261,6 +261,13 @@ impl World {
         self.approve("office", self.viewer_key.public());
     }
 
+    fn revoke_the_viewer(&self) {
+        let approved = self.viewer_key.public().fingerprint();
+        self.trust()
+            .revoke(Role::Viewer, &office(), &approved)
+            .unwrap();
+    }
+
     fn start(&self) -> Hosting {
         self.start_with(false, |_| {})
     }
@@ -694,7 +701,7 @@ fn a_revoked_viewer_is_gone_within_two_seconds() {
         host.tells(&[Notice::ViewerConnected(office())]);
         let opened = host.session();
         let revoked = Instant::now();
-        world.trust().revoke(Role::Viewer, &office()).unwrap();
+        world.revoke_the_viewer();
         host.tells(&[Notice::ViewerGone(office())]);
         assert!(opened.has_ended());
         let took = revoked.elapsed();
@@ -722,7 +729,7 @@ fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
     let mut route = viewer.connect();
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
-    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    world.revoke_the_viewer();
     until("the end of the viewer's ssh", || {
         route.has_ended().then_some(())
     });

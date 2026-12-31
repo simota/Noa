@@ -13,7 +13,8 @@ use noa_config::{RemoteHub, RemoteName};
 use noa_remote::device::{DeviceName, InvalidDeviceName};
 use noa_remote::ssh::{DeviceKey, UserName};
 use noa_remote::trust::{
-    ApprovedDevice, Fingerprint, InvalidFingerprint, PendingDevice, Role, TrustError, TrustStore,
+    ApprovedDevice, Fingerprint, InvalidFingerprint, Listing, PendingDevice, Role, TrustError,
+    TrustStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,7 +150,9 @@ fn execute(request: Request, directory: Option<PathBuf>, terminal: Terminal) -> 
             writeln!(out, "Approved the {role} {name}.")?;
         }
         Request::Revoke { role, name } => {
-            TrustStore::new(directory()?).revoke(role, &name)?;
+            let store = TrustStore::new(directory()?);
+            let approved = approved_fingerprint(&store, role, &name)?;
+            store.revoke(role, &name, &approved)?;
             writeln!(out, "Revoked the {role} {name}.")?;
         }
         Request::Dismiss { role, name } => {
@@ -559,6 +562,26 @@ pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn approved_fingerprint(
+    store: &TrustStore,
+    role: Role,
+    name: &DeviceName,
+) -> Result<Fingerprint, TrustError> {
+    let Listing { viewers, hosts, .. } = store.list()?;
+    let approved = match role {
+        Role::Viewer => viewers,
+        Role::Host => hosts,
+    };
+    approved
+        .iter()
+        .find(|device| device.name == *name)
+        .map(|device| device.key.fingerprint())
+        .ok_or_else(|| TrustError::NotApproved {
+            role,
+            name: name.clone(),
+        })
 }
 
 struct Waiting {
@@ -1287,6 +1310,31 @@ Waiting for approval
             Err(TrustError::OtherFingerprint { .. })
         ));
         assert_eq!(fixture.approved_viewers(), [""; 0]);
+    }
+
+    #[test]
+    fn a_key_that_is_approved_after_revoke_read_the_old_one_stays() {
+        let fixture = Fixture::new();
+        let office = "office".parse().unwrap();
+        let approve = |key: &str, fingerprint: &str| {
+            fixture.asks(Role::Viewer, "office", key);
+            fixture.succeeds(&format!(
+                "approve viewer office --fingerprint {fingerprint}"
+            ));
+        };
+        approve(KEY, FINGERPRINT);
+        let store = fixture.store();
+        let read = approved_fingerprint(&store, Role::Viewer, &office).unwrap();
+        assert_eq!(read.to_string(), FINGERPRINT);
+        approve(OTHER_KEY, OTHER_FINGERPRINT);
+        assert!(matches!(
+            store.revoke(Role::Viewer, &office, &read),
+            Err(TrustError::ApprovedWithOtherKey { .. })
+        ));
+        assert_eq!(
+            fixture.approved_viewers(),
+            [format!("office {OTHER_FINGERPRINT}")]
+        );
     }
 
     #[test]

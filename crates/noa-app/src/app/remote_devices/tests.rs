@@ -180,6 +180,11 @@ fn approves(store: &TrustStore, role: Role, name: &str, key: &str) {
     store.approve(role, &device(name), &fingerprint).unwrap();
 }
 
+fn revokes(store: &TrustStore, role: Role, name: &str, key: &str) {
+    let fingerprint = key.parse::<PublicKey>().unwrap().fingerprint();
+    store.revoke(role, &device(name), &fingerprint).unwrap();
+}
+
 #[test]
 fn the_list_shows_this_device_the_requests_and_both_kinds_of_approved_devices() {
     let mut screen = Screen::over(|store| {
@@ -378,6 +383,65 @@ fn an_approved_device_is_revoked_only_by_the_second_answer() {
     }
 }
 
+fn screen_about_to_revoke(role: Role) -> Screen {
+    let mut screen = Screen::over(|store| approves(store, role, "office", KEY));
+    screen.moves_to("office");
+    screen.press(&RETURN);
+    screen.press(&DOWN);
+    assert_eq!(screen.selected(), format!("Revoke the {role} office"));
+    screen
+}
+
+#[test]
+fn a_revocation_of_a_key_that_was_replaced_asks_again_with_the_new_one() {
+    for role in [Role::Viewer, Role::Host] {
+        for sees_it_first in [false, true] {
+            let mut screen = screen_about_to_revoke(role);
+            approves(&screen.store(), role, "office", OTHER_KEY);
+            if sees_it_first {
+                screen.devices.reload();
+            } else {
+                screen.press(&RETURN);
+            }
+            let new_key = format!("office {OTHER_FINGERPRINT}");
+            assert_eq!(screen.approved(role), [new_key]);
+            assert!(screen.shows("Nothing is revoked: "));
+            assert!(screen.shows(&format!("The {role} office is approved with this key:")));
+            assert!(screen.shows(OTHER_FINGERPRINT));
+            assert!(!screen.shows(FINGERPRINT));
+            assert_eq!(screen.selected(), "Not now");
+            screen.press(&DOWN);
+            assert_eq!(screen.selected(), format!("Revoke the {role} office"));
+            screen.press(&RETURN);
+            assert_eq!(screen.approved(role), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn a_revocation_that_fails_or_comes_too_late_goes_back_to_the_list() {
+    let mut failed = screen_about_to_revoke(Role::Viewer);
+    fs::create_dir(failed.temp.0.join("trust.json.new")).unwrap();
+    failed.press(&RETURN);
+    assert!(failed.shows("Nothing is revoked: "));
+    assert_eq!(failed.devices.question, None);
+    assert_eq!(failed.selected(), FINGERPRINT);
+    assert_eq!(failed.approved(Role::Viewer).len(), 1);
+
+    for sees_it_first in [false, true] {
+        let mut late = screen_about_to_revoke(Role::Viewer);
+        revokes(&late.store(), Role::Viewer, "office", KEY);
+        if sees_it_first {
+            late.devices.reload();
+        } else {
+            late.press(&RETURN);
+        }
+        assert!(late.shows("Nothing is revoked: "));
+        assert_eq!(late.devices.question, None);
+        assert_eq!(late.selected(), "home-mini");
+    }
+}
+
 #[test]
 fn a_refresh_keeps_the_selection_on_its_entry() {
     let mut screen = Screen::over(|store| {
@@ -388,7 +452,7 @@ fn a_refresh_keeps_the_selection_on_its_entry() {
     let store = screen.store();
     screen.moves_to("studio");
     asks(&store, Role::Viewer, "tablet", OTHER_KEY);
-    store.revoke(Role::Viewer, &device("laptop")).unwrap();
+    revokes(&store, Role::Viewer, "laptop", KEY);
     screen.devices.reload();
     assert_eq!(screen.selected(), "studio");
     assert!(screen.shows("tablet"));
@@ -735,7 +799,7 @@ fn the_word_of_an_approval_goes_when_the_device_is_revoked_elsewhere() {
         asks(&screen.store(), role, "laptop", OTHER_KEY);
         screen.devices.reload();
         assert!(screen.shows(&word));
-        screen.store().revoke(role, &device("office")).unwrap();
+        revokes(&screen.store(), role, "office", KEY);
         screen.devices.reload();
         assert!(!screen.shows(&word));
     }

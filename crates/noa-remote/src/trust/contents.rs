@@ -89,15 +89,14 @@ impl Contents {
     }
 
     pub(super) fn approve(&mut self, role: Role, device: ApprovedDevice) {
-        self.revoke(role, &device.name);
+        self.take_approved(role, &device.name);
         self.approved_mut(role).push(device);
     }
 
-    pub(super) fn revoke(&mut self, role: Role, name: &DeviceName) -> bool {
+    pub(super) fn take_approved(&mut self, role: Role, name: &DeviceName) -> Option<PublicKey> {
         let approved = self.approved_mut(role);
-        let before = approved.len();
-        approved.retain(|device| device.name != *name);
-        approved.len() < before
+        let at = approved.iter().position(|device| device.name == *name)?;
+        Some(approved.remove(at).key)
     }
 
     pub(super) fn into_listing(self) -> Listing {

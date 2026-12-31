@@ -425,6 +425,7 @@ fn settings(target: &Target) -> Result<Settings, String> {
             .parse()
             .map_err(|error| format!("remote-name: {error}"))?,
         known_hosts: home.join(".ssh").join("known_hosts"),
+        home,
         directory: data.join("noa").join("remote"),
         runtime: PathBuf::from(format!("/tmp/noa-remote-{user}")),
         program: program.into(),

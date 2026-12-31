@@ -32,6 +32,7 @@ const DEAD_LINK_ENDS_WITHIN: Duration = Duration::from_secs(20);
 pub struct Settings {
     pub hub: HubAddress,
     pub name: DeviceName,
+    pub home: PathBuf,
     pub known_hosts: PathBuf,
     pub directory: PathBuf,
     pub runtime: PathBuf,

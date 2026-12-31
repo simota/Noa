@@ -17,7 +17,10 @@ const KEYS_FILE: &str = "authorized_keys";
 const CONFIG_FILE: &str = "sshd_config";
 
 #[derive(Clone, Debug)]
-pub struct ForceCommandEndingWithStdin(String);
+pub struct ForceCommandEndingWithStdin {
+    line: String,
+    home: Option<String>,
+}
 
 impl ForceCommandEndingWithStdin {
     pub fn new(program: &Path, arguments: &[&str]) -> Result<Self, SshError> {
@@ -31,7 +34,17 @@ impl ForceCommandEndingWithStdin {
             .chain(arguments.iter().copied())
             .map(shell_word)
             .collect();
-        Ok(Self(words.join(" ")))
+        Ok(Self {
+            line: words.join(" "),
+            home: None,
+        })
+    }
+
+    /// sshd_config(5), SetEnv: it overrides the default environment, which the login
+    /// shell that runs the command gets too.
+    pub fn in_home(mut self, home: &Path) -> Result<Self, SshError> {
+        self.home = Some(plain(home)?.to_owned());
+        Ok(self)
     }
 }
 
@@ -105,7 +118,10 @@ fn config(
 ) -> Result<String, SshError> {
     let host_key = config_word(plain(host_key)?);
     let authorized_keys = config_word(&authorized_keys_path(authorized_keys)?);
-    let command = &command.0;
+    let set_home = command.home.as_ref().map_or_else(String::new, |home| {
+        format!("SetEnv {}\n", config_word(&format!("HOME={home}")))
+    });
+    let command = &command.line;
     Ok(format!(
         "HostKey {host_key}
 AuthorizedKeysFile {authorized_keys}
@@ -128,7 +144,7 @@ PermitUserEnvironment no
 PidFile none
 ClientAliveInterval 5
 ClientAliveCountMax 3
-ForceCommand {command}
+{set_home}ForceCommand {command}
 "
     ))
 }
@@ -251,6 +267,8 @@ mod tests {
         let program = directory.path().join("no a");
         let command =
             ForceCommandEndingWithStdin::new(&program, &["+remote", r#"it's "$HOME" %h \ #"#])
+                .unwrap()
+                .in_home(directory.path())
                 .unwrap();
         let approved = [key.public().clone()];
         InnerSshd::install(&directory, &key, &approved, 61771, &command)
@@ -270,6 +288,7 @@ mod tests {
             format!("hostkey {directory}/device_ed25519"),
             format!("authorizedkeysfile {}/authorized_keys", percent(directory)),
             format!("allowusers {user}"),
+            format!("setenv HOME={directory}"),
             format!(
                 "forcecommand {} '+remote' {}",
                 shell_word(&format!("{directory}/no a")),
@@ -353,6 +372,8 @@ mod tests {
         for (program, argument) in [("/a", "b\nPermitTTY yes"), ("/a\nb", "c"), ("a", "b")] {
             assert!(ForceCommandEndingWithStdin::new(Path::new(program), &[argument]).is_err());
         }
+        let command = ForceCommandEndingWithStdin::new(Path::new("/a"), &[]).unwrap();
+        assert!(command.in_home(Path::new("/a\nPermitTTY yes")).is_err());
     }
 
     #[test]

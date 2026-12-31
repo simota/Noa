@@ -272,12 +272,7 @@ impl PaletteCardLayout {
                 .sum::<f64>()
                 + LIST_PAD_V * 2.0
         };
-        // Never wider than the pane less an 8pt margin each side, so a
-        // narrow pane does not push the card over its neighbours (PAL-5).
-        let card_w = PALETTE_WIDTH
-            .min(pane.w - 32.0)
-            .max(280.0)
-            .min((pane.w - 16.0).max(0.0));
+        let card_w = palette_card_width(pane.w);
         let card_h = (QUERY_ROW_H + 1.0 + list_h + PALETTE_FOOTER_H).min(pane.h - 24.0);
         Self {
             card_w,
@@ -288,6 +283,21 @@ impl PaletteCardLayout {
             shown,
         }
     }
+}
+
+// Never wider than the pane less an 8pt margin each side, so a
+// narrow pane does not push the card over its neighbours (PAL-5).
+fn palette_card_width(pane_w: f64) -> f64 {
+    PALETTE_WIDTH
+        .min(pane_w - 32.0)
+        .max(280.0)
+        .min((pane_w - 16.0).max(0.0))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn palette_columns(pane_w: f64) -> usize {
+    const WIDE_CHARACTER_ADVANCE: f64 = 10.5;
+    ((palette_card_width(pane_w) - CARD_PAD_H * 2.0) / WIDE_CHARACTER_ADVANCE).max(1.0) as usize
 }
 
 /// The palette query row's caret after `query_chars` characters, including

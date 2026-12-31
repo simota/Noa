@@ -28,6 +28,7 @@ pub enum AppCommand {
     /// connection-UX entry in v1; deliberately has no default keybinding or
     /// native menu item.
     AttachRemote,
+    OpenRemoteDevices,
     SendSelectionToPane,
     ExportScrollback,
     PipeScrollbackToPager,
@@ -342,6 +343,7 @@ impl AppCommand {
     pub(crate) const OPEN_WIDGET_HOST_MENU_ID: &'static str = "noa.view.open-widget-host";
     pub(crate) const OPEN_AGENT_USAGE_MENU_ID: &'static str = "noa.view.open-agent-usage";
     pub(crate) const OPEN_SETTINGS_MENU_ID: &'static str = "noa.view.open-settings";
+    pub(crate) const OPEN_REMOTE_DEVICES_MENU_ID: &'static str = "noa.view.open-remote-devices";
 
     pub(crate) fn menu_id(self) -> &'static str {
         match self {
@@ -352,6 +354,7 @@ impl AppCommand {
             AppCommand::Copy => Self::COPY_MENU_ID,
             AppCommand::Paste => Self::PASTE_MENU_ID,
             AppCommand::AttachRemote => "",
+            AppCommand::OpenRemoteDevices => Self::OPEN_REMOTE_DEVICES_MENU_ID,
             AppCommand::SendSelectionToPane => Self::SEND_SELECTION_TO_PANE_MENU_ID,
             AppCommand::ExportScrollback => Self::EXPORT_SCROLLBACK_MENU_ID,
             AppCommand::PipeScrollbackToPager => Self::PIPE_SCROLLBACK_TO_PAGER_MENU_ID,
@@ -527,6 +530,7 @@ impl AppCommand {
             Self::OPEN_WIDGET_SETTINGS_MENU_ID => Some(Self::OpenWidgetSettings),
             Self::OPEN_AGENT_USAGE_MENU_ID => Some(Self::OpenAgentUsage),
             Self::OPEN_SETTINGS_MENU_ID => Some(Self::OpenSettings),
+            Self::OPEN_REMOTE_DEVICES_MENU_ID => Some(Self::OpenRemoteDevices),
             _ => None,
         }
     }
@@ -573,6 +577,7 @@ impl AppCommand {
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::AttachRemote => "remote.attach",
+            Self::OpenRemoteDevices => "remote-devices.open",
             Self::SendSelectionToPane => "pane.send-selection",
             Self::ExportScrollback => "terminal.export-scrollback",
             Self::PipeScrollbackToPager => "terminal.pipe-scrollback-to-pager",
@@ -690,6 +695,7 @@ impl AppCommand {
             "copy" => Some(Self::Copy),
             "paste" => Some(Self::Paste),
             "remote.attach" => Some(Self::AttachRemote),
+            "remote-devices.open" => Some(Self::OpenRemoteDevices),
             "pane.send-selection" => Some(Self::SendSelectionToPane),
             "terminal.export-scrollback" => Some(Self::ExportScrollback),
             "scrollback.discard-restored" => Some(Self::DiscardRestoredHistory),

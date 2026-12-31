@@ -6,6 +6,7 @@
 //! (or moved directly into the long-lived connection manager), never by
 //! [`crate::UserEvent`] or a render snapshot.
 
+use super::remote_devices::RemoteDevices;
 use super::*;
 use crate::remote_attach::{
     DeviceLinks, RemoteConnectionCredentials, RemotePlace, RemoteTarget, RemoteToken,
@@ -41,9 +42,25 @@ enum RemoteUiPhase {
     Error {
         message: String,
     },
+    Devices(Box<RemoteDevices>),
 }
 
 impl RemoteUiSession {
+    pub(super) fn devices(window_id: WindowId, devices: RemoteDevices) -> Self {
+        Self {
+            window_id,
+            phase: RemoteUiPhase::Devices(Box::new(devices)),
+            opened_at: Instant::now(),
+        }
+    }
+
+    pub(super) fn devices_mut(&mut self) -> Option<&mut RemoteDevices> {
+        match &mut self.phase {
+            RemoteUiPhase::Devices(devices) => Some(devices),
+            _ => None,
+        }
+    }
+
     fn endpoint_input(window_id: WindowId, buffer: String, error: Option<String>) -> Self {
         Self {
             window_id,
@@ -840,6 +857,9 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
+        if self.handle_remote_devices_key(window_id, event) {
+            return;
+        }
         if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
             // Once a worker may have issued `noa.newTab`/`noa.split`, UI-only
             // cancellation can orphan the newly created remote process. Keep
@@ -860,7 +880,9 @@ impl App {
                 RemoteUiPhase::EndpointInput { .. } => 0,
                 RemoteUiPhase::Picker { .. } => 1,
                 RemoteUiPhase::Retry { .. } => 2,
-                RemoteUiPhase::Loading { .. } | RemoteUiPhase::Error { .. } => 3,
+                RemoteUiPhase::Loading { .. }
+                | RemoteUiPhase::Error { .. }
+                | RemoteUiPhase::Devices(_) => 3,
             })
         });
         match phase_kind {
@@ -1120,6 +1142,7 @@ impl App {
             }
             RemoteUiPhase::Loading { message, .. } => status_snapshot(message, "Please wait"),
             RemoteUiPhase::Error { message } => status_snapshot(message, "Esc to close"),
+            RemoteUiPhase::Devices(devices) => self.remote_devices_snapshot(window_id, devices),
             RemoteUiPhase::Retry {
                 disabled_reason, ..
             } => {

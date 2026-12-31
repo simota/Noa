@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use crate::AttachOutputSender;
-use crate::auth::ScopeSet;
 use crate::error::IpcError;
 use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
 use crate::protocol::{Panel, Row, SpawnParams, SplitDirection, TextSource};
@@ -185,7 +184,6 @@ pub trait IpcBackend: Send + Sync + 'static {
         _window_group: WindowRef,
         _expected_revision: Option<u64>,
         _change: LayoutChange,
-        _scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
         Err(IpcError::Unsupported("apply_layout"))
     }

@@ -7,7 +7,7 @@ use noa_ipc::layout::{
     FloatAction, FloatLayout, FloatState as WireFloatState, LayoutApplied, LayoutChange,
     LayoutNode, PaneSide, SplitChild, SplitOrientation as WireOrientation, TabLayout, WindowLayout,
 };
-use noa_ipc::{IpcError, Scope, ScopeSet, WireId};
+use noa_ipc::{IpcError, WireId};
 
 use super::*;
 use crate::debounce::Throttle;
@@ -226,7 +226,7 @@ fn hash_facts(tab: &impl LiveTab, hasher: &mut DefaultHasher) {
 
 fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> Option<TabLayout> {
     let wire_id = |pane| WireId(pane_ids(tab.window(), pane));
-    let mut floats: Vec<_> = tab
+    let floats: Vec<_> = tab
         .floats()
         .iter()
         .map(FloatShape::of)
@@ -249,8 +249,10 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
             })
         })
         .collect();
-    let root = wire_node(tab, tab.root(), &wire_id)
-        .or_else(|| (!floats.is_empty()).then(|| root_of_a_tab_with_only(floats.remove(0))))?;
+    let root = wire_node(tab, tab.root(), &wire_id);
+    if root.is_none() && floats.is_empty() {
+        return None;
+    }
     Some(TabLayout {
         auto_approve: tab.auto_approves(),
         floats,
@@ -259,14 +261,6 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
         title: tab.title(),
         window_id: u64::from(tab.window()).into(),
     })
-}
-
-fn root_of_a_tab_with_only(float: FloatLayout) -> LayoutNode {
-    LayoutNode::Pane {
-        cols: float.cols,
-        pane_id: float.pane_id,
-        rows: float.rows,
-    }
 }
 
 fn wire_node(
@@ -561,18 +555,6 @@ fn direction_of(side: PaneSide) -> Direction {
     }
 }
 
-fn require_input_for_new_approvals(
-    approved_before: bool,
-    approved_after: impl IntoIterator<Item = bool>,
-    scopes: ScopeSet,
-) -> Result<(), IpcError> {
-    let turns_on = !approved_before && approved_after.into_iter().any(|is_on| is_on);
-    if turns_on && !scopes.contains(Scope::Input) {
-        return Err(IpcError::ScopeDenied(Scope::Input));
-    }
-    Ok(())
-}
-
 fn no_room_for_a_pane() -> IpcError {
     IpcError::LimitReached(format!(
         "no room for another pane there; a tab holds {MAX_PANES_PER_TAB}, a row or column {}",
@@ -645,7 +627,6 @@ impl App {
         group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
-        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
         self.refresh_remote_layout();
         let before = self.remote_layout.check(group, expected_revision)?;
@@ -657,7 +638,7 @@ impl App {
             LayoutChange::MoveTabToNewWindow { window_id } => Some(WindowId::from(window_id.0)),
             _ => None,
         };
-        let created = self.change_layout(event_loop, group, change, scopes)?;
+        let created = self.change_layout(event_loop, group, change)?;
         let pane_id = created.map(|(window, pane)| WireId::from(self.mint_ipc_pane(window, pane)));
         self.publish_ipc_snapshots();
         let moved_to = moved_tab
@@ -672,7 +653,6 @@ impl App {
         event_loop: &ActiveEventLoop,
         group: u64,
         change: LayoutChange,
-        scopes: ScopeSet,
     ) -> Result<Option<(WindowId, PaneId)>, IpcError> {
         match change {
             LayoutChange::SetRatio {
@@ -699,8 +679,6 @@ impl App {
             }
             LayoutChange::MoveTabToNewWindow { window_id } => {
                 let window = self.remote_layout.tab(group, window_id)?;
-                let takers = self.tabs_that_may_take_window_floats(window);
-                self.check_approvals_after_move(window, takers, scopes)?;
                 self.move_tab_to_new_window(event_loop, window, HostFocus::Stays);
                 let group_of = |id| self.windows.get(&id).map(|state| state.group.0);
                 let has_siblings = self
@@ -717,7 +695,7 @@ impl App {
                 edge,
             } => {
                 let (from, to) = (pane_id, target_pane_id);
-                self.move_pane_remotely(event_loop, group, from, to, edge, scopes)?
+                self.move_pane_remotely(event_loop, group, from, to, edge)?
             }
             LayoutChange::SetTitle { window_id, title } => {
                 let window = self.remote_layout.tab(group, window_id)?;
@@ -830,7 +808,6 @@ impl App {
         pane: WireId,
         target: WireId,
         edge: PaneSide,
-        scopes: ScopeSet,
     ) -> Result<(), IpcError> {
         let (source_window, pane) = self.split_pane_in_group(group, pane)?;
         let (target_window, target) = self.resolve_ipc_pane(target.0)?;
@@ -847,15 +824,6 @@ impl App {
         let moved = if source_window == target_window {
             self.commit_pane_move(source_window, pane, target, direction, HostFocus::Stays)
         } else {
-            let leaves_the_tab_empty = self
-                .windows
-                .get(&source_window)
-                .is_some_and(|state| state.pane_count() <= 1);
-            let mut takers = vec![target_window];
-            if leaves_the_tab_empty {
-                takers.extend(self.tabs_that_may_take_window_floats(source_window));
-            }
-            self.check_approvals_after_move(source_window, takers, scopes)?;
             self.move_pane_to_tab_at(
                 event_loop,
                 source_window,
@@ -870,30 +838,6 @@ impl App {
         } else {
             Err(no_room_for_a_pane())
         }
-    }
-
-    fn tabs_that_may_take_window_floats(&self, leaving: WindowId) -> Vec<WindowId> {
-        let Some(state) = self.windows.get(&leaving) else {
-            return Vec::new();
-        };
-        if state.floats.count_on(FloatAnchor::Window) == 0 {
-            return Vec::new();
-        }
-        self.windows
-            .iter()
-            .filter(|(tab, other)| **tab != leaving && other.group == state.group)
-            .map(|(tab, _)| *tab)
-            .collect()
-    }
-
-    fn check_approvals_after_move(
-        &self,
-        from: WindowId,
-        to: Vec<WindowId>,
-        scopes: ScopeSet,
-    ) -> Result<(), IpcError> {
-        let approves = |window| HostTab::of(self, window).is_some_and(|tab| tab.auto_approves());
-        require_input_for_new_approvals(approves(from), to.into_iter().map(approves), scopes)
     }
 
     fn open_tab_remotely(

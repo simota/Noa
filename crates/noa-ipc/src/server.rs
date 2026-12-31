@@ -125,7 +125,7 @@ use crate::auth::{Scope, ScopeSet, constant_time_eq};
 use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
 use crate::layout::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutChange, LayoutParams, WindowsListResult,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
 };
 use crate::protocol::*;
 use crate::push::{
@@ -2153,17 +2153,12 @@ fn handle_apply_layout(
         return Err(RpcFail::invalid_params());
     }
     let p: ApplyLayoutParams = parse_named_params(params)?;
-    if matches!(p.change, LayoutChange::SetAutoApprove { on: true, .. }) {
+    if p.change.can_turn_auto_approve_on() {
         require_scope(session, Scope::Input)?;
     }
     p.validate()
         .map_err(|reason| RpcFail::new(ErrorCode::InvalidParams, reason))?;
-    let applied = backend.apply_layout(
-        p.window_group_id.0,
-        p.expected_revision,
-        p.change,
-        session.granted_scopes,
-    )?;
+    let applied = backend.apply_layout(p.window_group_id.0, p.expected_revision, p.change)?;
     Ok(serde_json::to_value(applied).unwrap())
 }
 

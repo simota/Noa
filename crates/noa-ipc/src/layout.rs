@@ -25,7 +25,8 @@ pub struct TabLayout {
     pub floats: Vec<FloatLayout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operated_by: Option<String>,
-    pub root: LayoutNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<LayoutNode>,
     pub title: String,
     pub window_id: WireId,
 }
@@ -107,17 +108,19 @@ pub(crate) enum Visibility {
 
 impl TabLayout {
     fn visibility(&self, shows: &impl Fn(u64) -> bool) -> Visibility {
-        if self.root.visible_part(shows).is_some() {
-            Visibility::Shown
-        } else if self.floats.iter().any(|float| shows(float.pane_id.0)) {
-            Visibility::FloatsOnly
-        } else {
-            Visibility::Hidden
+        let shows_a_float = self.floats.iter().any(|float| shows(float.pane_id.0));
+        match &self.root {
+            Some(root) if root.visible_part(shows).is_some() => Visibility::Shown,
+            None if shows_a_float => Visibility::Shown,
+            Some(_) if shows_a_float => Visibility::FloatsOnly,
+            _ => Visibility::Hidden,
         }
     }
 
     fn visible_part(&self, shows: &impl Fn(u64) -> bool) -> Option<Self> {
-        let root = self.root.visible_part(shows)?;
+        if self.visibility(shows) != Visibility::Shown {
+            return None;
+        }
         Some(Self {
             auto_approve: self.auto_approve,
             floats: self
@@ -127,7 +130,7 @@ impl TabLayout {
                 .cloned()
                 .collect(),
             operated_by: self.operated_by.clone(),
-            root,
+            root: self.root.as_ref().and_then(|root| root.visible_part(shows)),
             title: self.title.clone(),
             window_id: self.window_id,
         })
@@ -234,6 +237,24 @@ pub enum LayoutChange {
         #[serde(deserialize_with = "variant_name")]
         side: PaneSide,
     },
+}
+
+impl LayoutChange {
+    pub(crate) fn can_turn_auto_approve_on(&self) -> bool {
+        match self {
+            Self::SetAutoApprove { on, .. } => *on,
+            Self::MovePane { .. }
+            | Self::MoveTab { .. }
+            | Self::MoveTabToNewWindow { .. }
+            | Self::Float { .. } => true,
+            Self::SetRatio { .. }
+            | Self::Equalize { .. }
+            | Self::SetTitle { .. }
+            | Self::NewTab { .. }
+            | Self::NewWindow { .. }
+            | Self::Split { .. } => false,
+        }
+    }
 }
 
 fn split_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SplitChild>, D::Error> {

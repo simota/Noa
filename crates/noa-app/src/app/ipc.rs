@@ -673,9 +673,8 @@ impl App {
                 window_group,
                 expected_revision,
                 change,
-                scopes,
             } => self
-                .apply_remote_layout(event_loop, window_group, expected_revision, change, scopes)
+                .apply_remote_layout(event_loop, window_group, expected_revision, change)
                 .map(IpcActionReply::LayoutApplied),
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)

@@ -12,8 +12,8 @@ use noa_ipc::protocol::UpdateSubscriptionParams;
 use noa_ipc::{
     ApplyLayoutParams, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, EventKind,
     GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, LayoutNode, Notification,
-    PROTOCOL_VERSION, Panel, Row, Scope, ScopeSet, Server, ServerConfig, ServerHandle,
-    SplitDirection, TabLayout, TextResult, TextSource, WindowLayout, WireId,
+    PROTOCOL_VERSION, Panel, Row, ScopeSet, Server, ServerConfig, ServerHandle, SplitDirection,
+    TabLayout, TextResult, TextSource, WindowLayout, WireId,
 };
 use serde_json::{Value, json};
 use tungstenite::stream::MaybeTlsStream;
@@ -41,7 +41,6 @@ struct Backend {
     windows: Vec<WindowLayout>,
     applied: Mutex<Vec<Applied>>,
     gate: Mutex<Option<Gate>>,
-    applying_scopes: Mutex<Vec<ScopeSet>>,
     sessions: Arc<AtomicUsize>,
 }
 
@@ -101,12 +100,7 @@ impl IpcBackend for Backend {
         window_group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
-        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
-        self.applying_scopes.lock().unwrap().push(scopes);
-        if matches!(change, LayoutChange::MovePane { .. }) && !scopes.contains(Scope::Input) {
-            return Err(IpcError::ScopeDenied(Scope::Input));
-        }
         if expected_revision.is_some_and(|expected| expected != REVISION) {
             return Err(IpcError::StaleRevision { current: REVISION });
         }
@@ -147,7 +141,6 @@ impl Host {
             windows: vec![split_window()],
             applied: Mutex::default(),
             gate: Mutex::default(),
-            applying_scopes: Mutex::default(),
             sessions: Arc::default(),
         });
         let broadcaster = Broadcaster::new();
@@ -294,12 +287,12 @@ fn float(id: u64) -> FloatLayout {
     }
 }
 
-fn tab(id: u64, root: LayoutNode, floats: Vec<FloatLayout>) -> TabLayout {
+fn tab(id: u64, root: impl Into<Option<LayoutNode>>, floats: Vec<FloatLayout>) -> TabLayout {
     TabLayout {
         auto_approve: false,
         floats,
         operated_by: None,
-        root,
+        root: root.into(),
         title: format!("tab {id}"),
         window_id: WireId(id),
     }
@@ -974,24 +967,50 @@ fn the_client_refuses_a_malformed_change_without_sending_it() {
 }
 
 #[test]
-fn a_backend_refuses_a_change_by_the_scopes_of_the_session() {
+fn a_change_that_can_turn_auto_approval_on_needs_input_too() {
     let host = Host::start(true);
-    let change =
-        || json!({ "type": "movePane", "paneId": "11", "targetPaneId": "21", "edge": "up" });
+    let changes = [
+        json!({ "type": "movePane", "paneId": "11", "targetPaneId": "21", "edge": "up" }),
+        json!({ "type": "moveTab", "windowId": "10", "by": 1 }),
+        json!({ "type": "moveTabToNewWindow", "windowId": "10" }),
+        json!({ "type": "float", "paneId": "11", "action": "float.new" }),
+        json!({ "type": "float", "paneId": "14", "action": "float.toggle-collapse" }),
+    ];
 
-    let refused = host.raw(&["read", "control"]).apply(change());
-    assert_code(&refused, SCOPE_DENIED);
-    assert_eq!(refused["error"]["message"], "missing scope: input");
-    let applied = host.raw(&["control", "input"]).apply(change());
-    assert_eq!(applied["result"]["revision"], REVISION + 1);
+    let mut without_input = host.raw(&["read", "control"]);
+    for change in &changes {
+        let refused = without_input.apply(change.clone());
+        assert_code(&refused, SCOPE_DENIED);
+        assert_eq!(refused["error"]["message"], "missing scope: input");
+    }
+    assert!(host.backend.applied.lock().unwrap().is_empty());
 
+    let mut without_control = host.raw(&["read", "input"]);
+    let mut with_both = host.raw(&["control", "input"]);
+    for change in changes {
+        assert_code(&without_control.apply(change.clone()), SCOPE_DENIED);
+        let applied = with_both.apply(change);
+        assert_eq!(applied["result"]["revision"], REVISION + 1);
+    }
+}
+
+#[test]
+fn a_tab_without_a_split_is_listed_and_filtered_by_its_floats() {
+    let floating = window(3, 1, vec![tab(30, None, vec![float(31)])]);
+    let wire = serde_json::to_value(&floating).unwrap();
+    assert!(wire["tabs"][0].get("root").is_none(), "{wire}");
     assert_eq!(
-        *host.backend.applying_scopes.lock().unwrap(),
-        [
-            ScopeSet::from_strings(["read", "control"]),
-            ScopeSet::from_strings(["control", "input"]),
-        ]
+        serde_json::from_value::<WindowLayout>(wire).unwrap(),
+        floating
     );
+
+    let host = Host::start(true);
+    let mut watcher = host.raw(&["read"]);
+    watcher.subscribe(json!({ "events": ["layout"], "paneIds": ["31"] }));
+    host.broadcaster
+        .broadcast_layout(vec![one_pane_window(4, 1), floating], Vec::new());
+    let heard = watcher.read();
+    assert_eq!(window_ids(&heard["params"]), ["3"], "{heard}");
 }
 
 #[test]

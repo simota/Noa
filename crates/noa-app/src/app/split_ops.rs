@@ -413,6 +413,9 @@ impl App {
         };
 
         let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
+        let an_overlay_composes = held
+            .as_ref()
+            .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
 
         // P2-2 (pane-dnd review round 4): the move is now guaranteed to
         // commit, so tear down the moved pane's own per-pane transient state
@@ -570,7 +573,9 @@ impl App {
         // exists for the same reason on an ordinary in-window focus switch.
         if source_state.focused_pane == pane {
             let losing_preedit = source_state.end_pane_preedit(pane);
-            reset_ime_for_focus_switch(&source_state.window, losing_preedit);
+            if !an_overlay_composes {
+                reset_ime_for_focus_switch(&source_state.window, losing_preedit);
+            }
         }
         // Atomicity (mirrors `move_pane`'s own clone-then-commit contract,
         // L2(e)): verify/remove the Surface *before* committing the
@@ -726,7 +731,11 @@ impl App {
             let overview_was_hosted_here = self
                 .overview_window
                 .as_ref()
-                .filter(|overview| self.overview_visible && overview.host == source_window)
+                .filter(|overview| {
+                    focus == HostFocus::Follows
+                        && self.overview_visible
+                        && overview.host == source_window
+                })
                 .map(|overview| (overview.search_query.clone(), overview.last_cursor_point));
             // Release the source window before the close so its native
             // teardown happens there, not after the Overview moved hosts.

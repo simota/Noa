@@ -192,7 +192,7 @@ fn a_nested_split_is_listed_with_its_ratios_grids_and_ipc_ids() {
                 auto_approve: true,
                 floats: Vec::new(),
                 operated_by: None,
-                root: LayoutNode::Split {
+                root: Some(LayoutNode::Split {
                     first: Box::new(wire_pane(1)),
                     orientation: WireOrientation::Horizontal,
                     ratio: 0.25,
@@ -206,7 +206,7 @@ fn a_nested_split_is_listed_with_its_ratios_grids_and_ipc_ids() {
                             rows: 7,
                         }),
                     }),
-                },
+                }),
                 title: "tab 10".to_string(),
                 window_id: WireId(10),
             }],
@@ -288,12 +288,12 @@ fn a_pane_that_cannot_be_attached_is_left_out_with_what_it_alone_fills() {
     assert_eq!(windows[0].tabs.len(), 1);
     assert_eq!(
         windows[0].tabs[0].root,
-        LayoutNode::Split {
+        Some(LayoutNode::Split {
             first: Box::new(wire_pane(2)),
             orientation: WireOrientation::Vertical,
             ratio: 0.5,
             second: Box::new(wire_pane(3)),
-        }
+        })
     );
 }
 
@@ -476,7 +476,7 @@ fn a_drag_sends_one_event_per_interval_and_always_the_last_state() {
     let (_, last) = sent.last().unwrap();
     assert_eq!(Some(last), layout.listed(1));
     assert_eq!(last.revision, 101);
-    let LayoutNode::Split { ratio, .. } = last.tabs[0].root else {
+    let Some(LayoutNode::Split { ratio, .. }) = last.tabs[0].root else {
         panic!("the tab is split");
     };
     assert_eq!(ratio, f64::from(0.2 + 99_f32 * 0.005));
@@ -663,6 +663,16 @@ fn the_keyboard_follows_a_moved_pane_and_leaves_no_window_it_need_not() {
 }
 
 #[test]
+fn an_overlay_keeps_the_keyboard_in_its_tab_when_the_pane_behind_it_moves() {
+    let (tab, moved_to) = (window(10), window(11));
+    let tab_of = |id| (id == pane(1)).then_some(moved_to);
+
+    let typing_in_the_pane = KeyboardOwner::Pane(pane(1));
+    assert_eq!(typing_in_the_pane.is_now_in(tab, tab_of), Some(moved_to));
+    assert_eq!(KeyboardOwner::Overlay.is_now_in(tab, tab_of), Some(tab));
+}
+
+#[test]
 fn a_float_hidden_under_the_host_hands_focus_where_the_local_command_does() {
     use FloatState::{Collapsed, Normal};
     use HostFocus::{Follows, Stays};
@@ -695,24 +705,6 @@ fn a_float_hidden_under_the_host_hands_focus_where_the_local_command_does() {
 }
 
 #[test]
-fn a_move_that_turns_auto_approval_on_needs_the_input_scope() {
-    let control = ScopeSet::from_strings(["read", "control"]);
-    let typing = ScopeSet::from_strings(["control", "input"]);
-    let check = |before, after: &[bool], scopes| {
-        require_input_for_new_approvals(before, after.iter().copied(), scopes)
-    };
-
-    for after in [&[true][..], &[false, true]] {
-        let refused = check(false, after, control);
-        assert!(matches!(refused, Err(IpcError::ScopeDenied(Scope::Input))));
-        assert!(check(false, after, typing).is_ok());
-        assert!(check(true, after, control).is_ok());
-    }
-    assert!(check(false, &[false], control).is_ok());
-    assert!(check(false, &[], control).is_ok());
-}
-
-#[test]
 fn a_change_answers_with_a_revision_also_when_its_window_is_listed_no_more() {
     let mut layout = RemoteLayout::default();
     let host_tab = || FakeTab::new(FIRST, 10, leaf(1));
@@ -731,24 +723,30 @@ fn a_change_answers_with_a_revision_also_when_its_window_is_listed_no_more() {
 }
 
 #[test]
-fn a_local_float_over_a_tab_that_mirrors_another_server_is_listed_as_its_root() {
+fn a_local_float_over_a_tab_that_mirrors_another_server_is_listed_without_a_split() {
     let mut layout = RemoteLayout::default();
+    let place = |float: &mut Float| {
+        float.origin = (0.5, 0.25);
+        float.size = (0.25, 0.5);
+    };
     let mirror = || FakeTab::new(FIRST, 10, leaf(1)).with_remote_pane(1);
-    let windows = refresh(
-        &mut layout,
-        &[mirror()
-            .with_float(2, FloatAnchor::Tab, |_| {})
-            .with_float(3, FloatAnchor::Tab, |_| {})],
-    )
-    .expect("published");
+    let mut tab = mirror().with_float(2, FloatAnchor::Tab, place);
+    let only_float = |windows: Option<Vec<WindowLayout>>| {
+        let tab = windows.expect("published")[0].tabs[0].clone();
+        assert_eq!((tab.root, tab.floats.len()), (None, 1));
+        tab.floats[0].clone()
+    };
 
-    let tab = &windows[0].tabs[0];
-    assert_eq!(tab.root, wire_pane(2));
-    let floats: Vec<_> = tab.floats.iter().map(|float| float.pane_id.0).collect();
-    assert_eq!(floats, [103]);
+    let open = only_float(refresh(&mut layout, std::slice::from_ref(&tab)));
+    assert_eq!((open.pane_id.0, open.state), (102, WireFloatState::Normal));
+    assert_area(&open, 0.5, 0.25, 0.25, 0.5);
     assert_eq!(layout.tab(1, WireId(10)).unwrap(), window(10));
-    let shown = &mirror().with_float(2, FloatAnchor::Tab, |_| {});
-    assert_eq!(path_in_tree(&shown, &[]), None);
+    assert_eq!(path_in_tree(&&tab, &[]), None);
+
+    tab.floats[0].state = FloatState::Collapsed;
+    let collapsed = only_float(refresh(&mut layout, &[tab]));
+    assert_eq!(collapsed.state, WireFloatState::Collapsed);
+    assert_eq!(layout.revision(1), Some(2));
 
     assert_eq!(refresh(&mut layout, &[mirror()]), Some(Vec::new()));
 }
@@ -883,12 +881,10 @@ fn a_change_takes_the_pending_action_path_and_returns_what_the_ui_thread_answers
                 window_group: 1,
                 expected_revision: Some(7),
                 change: LayoutChange::Equalize { window_id },
-                scopes,
             } = asked.action
             else {
                 panic!("another action was asked for");
             };
-            assert_eq!(scopes, ScopeSet::from_strings(["control"]));
             let applied = LayoutApplied {
                 pane_id: Some(window_id),
                 revision: 8,
@@ -902,9 +898,7 @@ fn a_change_takes_the_pending_action_path_and_returns_what_the_ui_thread_answers
         window_id: WireId(10),
     };
 
-    let control = ScopeSet::from_strings(["control"]);
-    let backend = source.backend();
-    let applied = backend.apply_layout(1, Some(7), change, control).unwrap();
+    let applied = source.backend().apply_layout(1, Some(7), change).unwrap();
 
     assert_eq!((applied.pane_id, applied.revision), (Some(WireId(10)), 8));
 }
@@ -927,7 +921,7 @@ fn a_pane_is_named_by_one_id_on_every_refresh() {
     .unwrap();
 
     assert_eq!(asked.get(), 1);
-    let LayoutNode::Pane { pane_id, .. } = windows[0].tabs[0].root else {
+    let Some(LayoutNode::Pane { pane_id, .. }) = windows[0].tabs[0].root else {
         panic!("the tab holds one pane");
     };
     assert_eq!(pane_id.0, listed_before);

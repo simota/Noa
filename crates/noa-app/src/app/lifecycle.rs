@@ -1124,11 +1124,10 @@ impl App {
                 state.sidebar_drag = None;
             }
         }
-        if self
-            .sidebar_rename
-            .as_ref()
-            .is_some_and(|session| affected.contains(&session.window_id))
-        {
+        if self.sidebar_rename.as_ref().is_some_and(|session| {
+            session.window_id == tab
+                || session.card == Self::session_card_id(tab, session.card.pane_id)
+        }) {
             self.cancel_sidebar_rename();
         }
         // The tab bar leaves both windows (a lone tab has none) with no
@@ -1996,7 +1995,8 @@ impl App {
         let interrupted_review = self
             .confirm_dialog
             .take_if(|session| {
-                session.window_id == window_id
+                focus == HostFocus::Follows
+                    && session.window_id == window_id
                     && matches!(
                         session.action,
                         ConfirmAction::ReviewWindows { .. } | ConfirmAction::ReviewTab { .. }

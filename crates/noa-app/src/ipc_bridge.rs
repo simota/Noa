@@ -23,8 +23,8 @@ use noa_grid::{Cell, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
     Attr, GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
-    PanelAgent, PanelExit, Row as WireRow, ScopeSet, SpawnParams, SpawnTarget, SplitDirection,
-    TextResult, TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
+    PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
+    TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
 };
 
 use crate::app::OpenSessions;
@@ -285,7 +285,6 @@ pub(crate) enum IpcActionKind {
         window_group: WindowRef,
         expected_revision: Option<u64>,
         change: LayoutChange,
-        scopes: ScopeSet,
     },
 }
 
@@ -570,13 +569,11 @@ impl IpcBackend for AppIpcBackend {
         window_group: WindowRef,
         expected_revision: Option<u64>,
         change: LayoutChange,
-        scopes: ScopeSet,
     ) -> Result<LayoutApplied, IpcError> {
         match self.submit(IpcActionKind::ApplyLayout {
             window_group,
             expected_revision,
             change,
-            scopes,
         })? {
             IpcActionReply::LayoutApplied(applied) => Ok(applied),
             _ => Err(IpcError::Internal("unexpected reply".to_string())),

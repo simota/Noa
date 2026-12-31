@@ -286,7 +286,7 @@ With `remote-host = true`, `remote-hub` and `remote-name` all set, Noa keeps an 
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
 | `remote-hub` | `[user@]host[:port]`, an IPv6 address in brackets, port `1..=65535` | unspecified | SSH destination of the hub that relays between your devices, e.g. `noa@hub.example:443` or `noa@[2001:db8::1]:22`. It is passed to `ssh`, so a value that starts with `-`, or has whitespace, control characters or shell metacharacters, is refused with a diagnostic and the key stays unset |
-| `remote-name` | 1–32 of `a-z`, `0-9` and `-`, first and last a letter or digit | unspecified | This device's name on the hub, e.g. `home-mini`. Any other value is refused with a diagnostic and the key stays unset |
+| `remote-name` | 1–32 of `a-z`, `0-9` and `-`, first and last a letter or digit | unspecified | This device's name on the hub, e.g. `home-mini`: the one its key is registered under. With another name Noa does not go online and says which name the hub has. Any other value is refused with a diagnostic and the key stays unset |
 | `remote-host` | `true`, `false` | `false` | Whether other approved devices may operate this Noa. A device that is not approved yet is announced by a desktop notification and gets no access |
 
 ## Quick Terminal and sidebar

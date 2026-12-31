@@ -298,17 +298,23 @@ impl Sessions for ViewerSessions {
     }
 }
 
-fn settings(hub: &RemoteHub) -> Result<Settings, String> {
+fn settings(target: &Target) -> Result<Settings, String> {
     let home = dirs::home_dir().ok_or("no home directory")?;
     let data = dirs::data_dir().ok_or("no data directory")?;
     let program = super::noa_bin_path().ok_or("cannot tell the path of this Noa")?;
     // SAFETY: geteuid takes no arguments and always succeeds.
     let user = unsafe { libc::geteuid() };
     Ok(Settings {
-        hub: hub
+        hub: target
+            .hub
             .to_string()
             .parse()
             .map_err(|error| format!("remote-hub: {error}"))?,
+        name: target
+            .name
+            .as_str()
+            .parse()
+            .map_err(|error| format!("remote-name: {error}"))?,
         known_hosts: home.join(".ssh").join("known_hosts"),
         directory: data.join("noa").join("remote"),
         runtime: PathBuf::from(format!("/tmp/noa-remote-{user}")),
@@ -344,7 +350,7 @@ impl RemoteHost {
                     open: sessions.clone(),
                 };
                 let events = events.clone();
-                let host = Host::start(settings(&target.hub)?, sessions, move |notice| {
+                let host = Host::start(settings(target)?, sessions, move |notice| {
                     events(UserEvent::RemoteHost(RemoteHostEvent::Notice {
                         run,
                         notice,

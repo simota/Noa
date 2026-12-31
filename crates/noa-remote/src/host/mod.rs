@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use crate::device::DeviceName;
-use crate::hub::{DialId, Event};
+use crate::device::{DeviceName, PublicKey};
+use crate::hub::{DialId, Event, ListedDevice};
 use crate::reconnect::Backoff;
 use crate::ssh::HubAddress;
 use crate::trust::{Access, ApprovedDevice, Fingerprint, PendingDevice, Role, TrustStore};
@@ -28,6 +28,7 @@ const IDLE_POLL: Duration = Duration::from_secs(5);
 
 pub struct Settings {
     pub hub: HubAddress,
+    pub name: DeviceName,
     pub known_hosts: PathBuf,
     pub directory: PathBuf,
     pub runtime: PathBuf,
@@ -207,13 +208,13 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
                 if let Err(error) = connection.check() {
                     break connection.explain(&error);
                 }
-                if let Err(error) = connection.register_when_up(&self.signal) {
+                if let Err(error) = connection.ask_for_the_name_when_up(&self.signal) {
                     break error.to_string();
                 }
                 next_check = Instant::now()
                     + match online_since {
                         Some(_) => IDLE_POLL,
-                        None if connection.is_registering() => POLL,
+                        None if connection.is_asking() => POLL,
                         None => MASTER_POLL,
                     };
             }
@@ -241,7 +242,20 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
                 Ok(Signal::HubSpoke) => {}
             }
             match connection.event() {
-                Some(Ok(Event::Registered)) if online_since.is_none() => {
+                Some(Ok(Event::Devices { devices })) if !connection.is_registering() => {
+                    let registered = check_name(&devices, connection.key.public(), &self.settings)
+                        .and_then(|()| {
+                            connection
+                                .register(&self.signal)
+                                .map_err(|error| error.to_string())
+                        });
+                    if let Err(error) = registered {
+                        break error;
+                    }
+                }
+                Some(Ok(Event::Registered))
+                    if connection.is_registering() && online_since.is_none() =>
+                {
                     online_since = Some(Instant::now());
                     connection.is_online();
                     self.tell(Notice::Online);
@@ -348,6 +362,22 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
     fn tell(&mut self, notice: Notice) {
         let notices = &mut self.notices;
         let _ = catch_unwind(AssertUnwindSafe(|| notices(notice)));
+    }
+}
+
+fn check_name(
+    devices: &[ListedDevice],
+    key: &PublicKey,
+    settings: &Settings,
+) -> Result<(), String> {
+    let name = &settings.name;
+    match devices.iter().find(|listed| listed.key == *key) {
+        Some(listed) if listed.device == *name => Ok(()),
+        Some(listed) => Err(format!(
+            "the hub has this device's key as {}, not as {name}",
+            listed.device
+        )),
+        None => Err("the hub does not list this device's key".to_owned()),
     }
 }
 

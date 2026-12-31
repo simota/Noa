@@ -223,6 +223,33 @@ fn a_reload_starts_restarts_and_stops_the_host_only_when_its_settings_change() {
 }
 
 #[test]
+fn a_reload_of_the_name_alone_starts_the_host_again() {
+    let mut world = World::new();
+    let named = |name| config(true, Some("one"), Some(name));
+    world.host.follow(&named("home-mini"));
+    world.hears(Notice::Online);
+
+    world.host.follow(&named("home-mni"));
+    assert_eq!(*world.state(), HostState::Connecting);
+    let refused = "the hub has this device's key as home-mini, not as home-mni";
+    world.hears(Notice::Waiting {
+        error: refused.into(),
+    });
+    assert_eq!(*world.state(), waiting(refused));
+
+    world.host.follow(&named("home-mini"));
+    world.hears(Notice::Online);
+    assert_eq!(*world.state(), HostState::Online);
+    world.does(&[
+        Did::Start(1, "one".into()),
+        Did::End(1),
+        Did::Start(2, "one".into()),
+        Did::End(2),
+        Did::Start(3, "one".into()),
+    ]);
+}
+
+#[test]
 fn notices_make_the_state_and_those_of_an_ended_run_do_not() {
     let mut world = World::new();
     world.host.follow(&complete("one"));
@@ -622,8 +649,12 @@ fn the_widgets_outlast_a_restart_of_the_users_server_and_end_with_the_last_sessi
 
 #[test]
 fn keys_stay_in_the_data_directory_and_sockets_in_a_short_one() {
-    let hub = RemoteHub::parse("noa+a@[2001:db8::1]:2222").unwrap();
-    let settings = settings(&hub).unwrap();
+    let target = Target {
+        hub: RemoteHub::parse("noa+a@[2001:db8::1]:2222").unwrap(),
+        name: RemoteName::parse("home-mini").unwrap(),
+    };
+    let settings = settings(&target).unwrap();
+    assert_eq!(settings.name, device("home-mini"));
     assert!(settings.directory.ends_with("noa/remote"));
     assert!(settings.known_hosts.ends_with(".ssh/known_hosts"));
     // SAFETY: geteuid takes no arguments and always succeeds.

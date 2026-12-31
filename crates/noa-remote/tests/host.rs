@@ -105,6 +105,12 @@ printf '%s\n' "$SSH_ORIGINAL_COMMAND" >> "$HOME/commands"
 exec /bin/sh -c "$1"
 "#;
 
+const LISTING_HUB: &str = r#"
+case "$SSH_ORIGINAL_COMMAND" in
+    *list) cat "$HOME/devices"; cat; exit;;
+esac
+"#;
+
 const NOA: &str = r#"#!/bin/sh
 [ "$SSH_ORIGINAL_COMMAND" = stay ] && exec tail -f "$3"
 printf '%s %s ' "$1" "$2"
@@ -147,6 +153,7 @@ impl World {
             let line = lines.lines().find(|line| line.ends_with(&key.to_string()));
             line.unwrap().split('"').nth(1).unwrap().to_owned()
         };
+        fs::write(home.join("devices"), world.listed_after_many()).unwrap();
         let script_file = home.join("hub.sh");
         fs::write(&script_file, script).unwrap();
         world.entrances = devices
@@ -188,6 +195,16 @@ impl World {
             entrances: Vec::new(),
             temp,
         }
+    }
+
+    fn listed_after_many(&self) -> String {
+        let user = UserName::current().unwrap().to_string();
+        let devices: Vec<Value> = (0..30)
+            .map(|number| (format!("other-{number}"), dialer(number % 26).1))
+            .chain([("home".to_owned(), self.host_key.public().to_string())])
+            .map(|(name, key)| json!({ "device": name, "key": key, "user": user, "online": false }))
+            .collect();
+        json!({ "event": "devices", "devices": devices }).to_string() + "\n"
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -248,13 +265,19 @@ impl World {
         self.start_with(false, |_| {})
     }
 
-    fn start_with(
+    fn start_with(&self, panics: bool, on_notice: impl FnMut(&Notice) + Send + 'static) -> Hosting {
+        self.start_as("home", panics, on_notice)
+    }
+
+    fn start_as(
         &self,
+        name: &str,
         panics: bool,
         mut on_notice: impl FnMut(&Notice) + Send + 'static,
     ) -> Hosting {
         let settings = Settings {
             hub: self.address("home"),
+            name: name.parse().unwrap(),
             known_hosts: self.path("known_hosts"),
             directory: self.path("home"),
             runtime: self.path("run"),
@@ -784,6 +807,23 @@ fn a_replaced_host_stays_away_until_it_is_woken() {
 }
 
 #[test]
+fn a_host_does_not_register_under_another_name_than_its_own() {
+    let world = World::new();
+    let misnamed = world.start_as("home-mni", false, |_| {});
+    for _ in 0..2 {
+        misnamed.tells(&[Notice::Connecting]);
+        assert_eq!(
+            misnamed.tells_an_error(),
+            "the hub has this device's key as home, not as home-mni"
+        );
+    }
+    assert_eq!(world.hub_has_run("register"), 0);
+    drop(misnamed);
+    let _host = world.start_online();
+    assert_eq!(world.hub_has_run("register"), 1);
+}
+
+#[test]
 fn a_wake_ends_every_wait() {
     let world = World::without_hub();
     let host = world.start();
@@ -813,7 +853,7 @@ fn a_line_that_is_no_event_ends_the_connection() {
         (dial(&id, "office", "ssh-ed25519 AAAA"), no_event),
     ] {
         let world = World::with_hub(&format!(
-            "printf '%s\\n' '{{\"event\":\"registered\"}}' '{line}'; cat"
+            "{LISTING_HUB}printf '%s\\n' '{{\"event\":\"registered\"}}' '{line}'; cat"
         ));
         let host = world.start_online();
         assert_eq!(host.tells_an_error(), error);
@@ -837,7 +877,7 @@ fn hub_that_dials(from: &[(String, String)]) -> World {
             json!({ "event": "dial", "id": id, "from": name, "key": key }).to_string()
         })
         .collect();
-    let world = World::with_hub(DIALING_HUB);
+    let world = World::with_hub(&format!("{LISTING_HUB}{DIALING_HUB}"));
     fs::write(world.path("hub/dials"), dials.join("\n") + "\n").unwrap();
     for (name, key) in from {
         world.approve(name, &key.parse().unwrap());
@@ -940,6 +980,7 @@ fn a_long_home_path_does_not_stop_the_host() {
     world.host_key = DeviceKey::load_or_create(&long).unwrap();
     let settings = Settings {
         hub: world.address("home"),
+        name: "home".parse().unwrap(),
         known_hosts: world.path("known_hosts"),
         directory: long,
         runtime: world.path("run"),

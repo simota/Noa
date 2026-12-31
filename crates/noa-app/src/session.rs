@@ -116,6 +116,7 @@ pub struct RemotePane {
     pub endpoint: String,
     pub pane_id: u64,
     pub cached_title: Option<String>,
+    pub server_instance: Option<String>,
 }
 
 /// Split axis, mirroring `split_tree::SplitOrientation` without depending on it.
@@ -391,6 +392,11 @@ fn serialize_remote(out: &mut String, remote: &RemotePane) {
         Some(title) => push_string(out, title),
         None => out.push_str("null"),
     }
+    if let Some(instance) = &remote.server_instance {
+        out.push(',');
+        push_key(out, "server_instance");
+        push_string(out, instance);
+    }
     out.push('}');
 }
 
@@ -630,10 +636,15 @@ fn parse_remote(value: &json::Value) -> Option<RemotePane> {
         None | Some(json::Value::Null) => None,
         Some(title) => Some(title.as_str()?.to_string()),
     };
+    let server_instance = match object.field("server_instance") {
+        None | Some(json::Value::Null) => None,
+        Some(instance) => Some(instance.as_str()?.to_string()),
+    };
     Some(RemotePane {
         endpoint: place.to_string(),
         pane_id,
         cached_title,
+        server_instance,
     })
 }
 
@@ -1270,6 +1281,7 @@ mod tests {
                             endpoint: "server.local:61771".to_string(),
                             pane_id: 42,
                             cached_title: Some("remote shell".to_string()),
+                            server_instance: None,
                         }),
                         scrollback: None,
                         floats: Vec::new(),
@@ -1402,6 +1414,19 @@ mod tests {
                 RemotePlace::parse(&endpoint),
                 Ok(RemotePlace::Device(_))
             ));
+        }
+    }
+
+    #[test]
+    fn the_server_that_listed_a_pane_is_saved_with_it_and_unknown_in_an_older_file() {
+        for (saved, expected) in [(r#","server_instance":"a\"b""#, Some("a\"b")), ("", None)] {
+            let state = parse(&with_remote(&format!(
+                r#"{{"endpoint":"device:home-mini","device":true,"pane_id":19{saved}}}"#
+            )))
+            .unwrap();
+            let remote = state.windows[0].tabs[0].split.first_leaf_remote().unwrap();
+            assert_eq!(remote.server_instance.as_deref(), expected);
+            assert_eq!(parse(&serialize(&state)), Some(state));
         }
     }
 

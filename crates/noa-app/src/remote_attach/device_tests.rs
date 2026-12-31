@@ -375,6 +375,7 @@ fn a_device_pane_keeps_reconnecting_past_the_address_limit() {
         endpoint: "device:home-mini".to_string(),
         pane_id: PANE,
         cached_title: None,
+        server_instance: None,
     };
     assert_eq!(
         tab_title(&identity, &state, "stale"),
@@ -556,11 +557,49 @@ fn a_pane_of_an_old_list_is_attached_only_to_the_server_that_listed_it() {
         handle.state() == RemoteAttachState::Detached
     });
     assert_eq!((told(), sockets.reserved.lock().len()), (2, 1));
+    assert_eq!(handle.attached_instance().as_deref(), Some("/a"));
     assert!(handle.manual_retry(target(&link)));
     wait_until("the attach that the person asked for", || {
         handle.state() == RemoteAttachState::Connected
     });
+    assert_eq!(handle.attached_instance().as_deref(), Some("/b"));
     assert_joins(handle);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub(crate) state: RemoteAttachState,
+    pub(crate) was_told_of_a_restart: bool,
+    pub(crate) attached: usize,
+}
+
+pub(crate) fn attempt_on(
+    server_instance: &str,
+    pane: impl FnOnce(RemoteTarget) -> ListedPane,
+) -> Attempt {
+    let link = FakeLink::up(&format!("{server_instance}/noa.sock"), "token");
+    let sockets = FakeSockets::new(&link, false);
+    let old_lists = OldLists::default();
+    let was_told = || old_lists.0.load(Ordering::Acquire) > 0;
+    let handle = spawn_connection_manager(
+        pane(target(&link)),
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        TickClock::new().0,
+        old_lists.clone(),
+    )
+    .unwrap();
+    wait_until("the end of the attempt", || {
+        was_told() || handle.state() == RemoteAttachState::Connected
+    });
+    let attempt = Attempt {
+        state: handle.state(),
+        was_told_of_a_restart: was_told(),
+        attached: sockets.reserved.lock().len(),
+    };
+    assert_joins(handle);
+    attempt
 }
 
 #[derive(Default)]
@@ -1042,6 +1081,7 @@ fn the_shown_attempt_goes_on_past_255_and_starts_again_after_an_attach() {
         endpoint: "device:home-mini".to_string(),
         pane_id: PANE,
         cached_title: Some("vim".to_string()),
+        server_instance: None,
     };
     let title = || {
         let past_largest = counted.0.load(Ordering::Acquire);
@@ -1086,6 +1126,7 @@ fn a_device_pane_has_its_device_in_the_title() {
         endpoint: "device:home-mini".to_string(),
         pane_id: PANE,
         cached_title: cached_title.map(str::to_string),
+        server_instance: None,
     };
     let title = |cached, state, live| tab_title(&identity(cached), &state, live);
     let connected = RemoteAttachState::Connected;

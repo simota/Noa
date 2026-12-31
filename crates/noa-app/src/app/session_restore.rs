@@ -204,11 +204,7 @@ impl App {
                     .and_then(|state| state.surfaces.get(pane))
                     .and_then(|surface| match &surface.transport {
                         SurfaceTransport::Local(_) => None,
-                        SurfaceTransport::Remote(remote) => Some(session::RemotePane {
-                            endpoint: remote.identity.endpoint.clone(),
-                            pane_id: remote.identity.pane_id,
-                            cached_title: remote.identity.cached_title.clone(),
-                        }),
+                        SurfaceTransport::Remote(remote) => Some(saved_remote(remote)),
                     }),
             },
             SplitTree::Split {
@@ -627,11 +623,23 @@ impl PaneMinter {
     }
 }
 
-fn saved_identity(remote: session::RemotePane) -> crate::remote_attach::RemotePaneIdentity {
+fn saved_remote(remote: &RemoteSurfaceTransport) -> session::RemotePane {
+    session::RemotePane {
+        endpoint: remote.identity.endpoint.clone(),
+        pane_id: remote.identity.pane_id,
+        cached_title: remote.identity.cached_title.clone(),
+        server_instance: remote.server_instance(),
+    }
+}
+
+pub(super) fn saved_identity(
+    remote: session::RemotePane,
+) -> crate::remote_attach::RemotePaneIdentity {
     crate::remote_attach::RemotePaneIdentity {
         endpoint: remote.endpoint,
         pane_id: remote.pane_id,
         cached_title: remote.cached_title,
+        server_instance: remote.server_instance,
     }
 }
 
@@ -853,6 +861,7 @@ mod tests {
             endpoint: "server.local:61771".to_string(),
             pane_id: 19,
             cached_title: Some("remote editor".to_string()),
+            server_instance: None,
         };
         let node = session::PaneNode::Split {
             orientation: session::Orientation::Horizontal,
@@ -884,6 +893,23 @@ mod tests {
         assert_eq!(leaves[0].remote, Some(remote));
         assert_eq!(leaves[1].cwd.as_deref(), Some("/local"));
         assert_eq!(leaves[1].remote, None);
+    }
+
+    #[test]
+    fn only_a_device_pane_is_saved_with_the_server_that_listed_it() {
+        let saved = |endpoint: &str| {
+            saved_remote(&RemoteSurfaceTransport::detached(
+                crate::remote_attach::RemotePaneIdentity {
+                    endpoint: endpoint.to_string(),
+                    pane_id: 19,
+                    cached_title: None,
+                    server_instance: Some("a".to_string()),
+                },
+            ))
+            .server_instance
+        };
+        assert_eq!(saved("device:home-mini").as_deref(), Some("a"));
+        assert_eq!(saved("server.local:61771"), None);
     }
 
     #[test]

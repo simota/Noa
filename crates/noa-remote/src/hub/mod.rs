@@ -15,6 +15,7 @@ use crate::registry::Registry;
 pub(crate) use events::Event;
 use run_dir::RunDir;
 pub use wire::DialId;
+pub(crate) use wire::wait_readable;
 
 const TAKEOVER_TIME: Duration = Duration::from_secs(5);
 

@@ -11,6 +11,7 @@ use super::files::PrivateDir;
 use super::quote::{authorized_keys_path, config_word, plain, shell_word};
 use super::{DeviceKey, Doing, Process, SSHD, SshError, UserName, output};
 use crate::device::PublicKey;
+use crate::wait::EndedByShutdown;
 
 const KEYS_FILE: &str = "authorized_keys";
 const CONFIG_FILE: &str = "sshd_config";
@@ -164,14 +165,14 @@ impl Relay {
         let to_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
             move || {
-                let _ = io::copy(&mut &*stream, &mut &*loopback);
+                let _ = io::copy(&mut EndedByShutdown(&*stream), &mut &*loopback);
                 let _ = loopback.shutdown(Shutdown::Write);
             }
         });
         let from_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
             move || {
-                let _ = io::copy(&mut &*loopback, &mut &*stream);
+                let _ = io::copy(&mut EndedByShutdown(&*loopback), &mut &*stream);
                 close(&loopback, &stream);
             }
         });

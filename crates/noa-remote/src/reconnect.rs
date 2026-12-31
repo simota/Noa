@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
+use crate::wait::EndedByShutdown;
+
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
@@ -28,14 +30,14 @@ impl Backoff {
 }
 
 pub(crate) struct JsonLines {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<EndedByShutdown<UnixStream>>,
     longest: usize,
 }
 
 impl JsonLines {
     pub(crate) fn new(stream: UnixStream, longest: usize) -> Self {
         Self {
-            stream: BufReader::new(stream),
+            stream: BufReader::new(EndedByShutdown(stream)),
             longest,
         }
     }

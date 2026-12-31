@@ -161,6 +161,17 @@ impl World {
         });
     }
 
+    fn open_a_hub_that_can_hold_its_list(&mut self) {
+        let (hold, asked) = (self.path("hold"), self.path("asked"));
+        let (hold, asked) = (hold.display(), asked.display());
+        self.open_the_hub_with(|forced| {
+            format!(
+                "if [ \"$SSH_ORIGINAL_COMMAND\" = \"noa-hub list\" ]; \
+                 then while [ -e '{hold}' ]; do : > '{asked}'; /bin/sleep 0.05; done; fi; {forced}"
+            )
+        });
+    }
+
     fn open_the_hub_with(&mut self, script: impl Fn(&str) -> String) {
         let home = self.path("hub");
         let lines = fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
@@ -557,8 +568,14 @@ fn two_hosts_are_reached_at_once_and_nothing_is_left_after_drop() {
     let of = |end: &str| running.iter().any(|(_, command)| command.ends_with(end));
     assert!(of("-- noa-home") && of("-- noa-studio") && of("-- noa-stuck"));
 
+    let mut told: Vec<Notice> = Vec::new();
+    until("the notice of a link", || {
+        told.extend(viewing.notices.try_iter());
+        told.contains(&Notice::LinkChanged(name("home")))
+            .then_some(())
+    });
     drop(viewing.handle);
-    let told: Vec<Notice> = viewing.notices.try_iter().collect();
+    told.extend(viewing.notices.try_iter());
     assert!(told.contains(&Notice::LinkChanged(name("home"))));
     assert_eq!(viewing.notices.try_recv(), Err(TryRecvError::Disconnected));
     assert_eq!(fs::read_dir(world.path("r")).unwrap().count(), 0);
@@ -681,25 +698,49 @@ fn a_hub_that_never_stops_listing_delays_neither_a_revocation_nor_the_end() {
 }
 
 #[test]
-fn a_notice_may_drop_the_handle() {
-    let world = World::with_a_closed_hub(&["home"]);
+fn a_wake_does_not_call_a_hub_that_answers_unreachable() {
+    let mut world = World::with_a_closed_hub(&["home"]);
+    world.approve_all();
+    world.open_a_hub_that_can_hold_its_list();
+    let viewing = world.view();
+    viewing.connect("home").unwrap();
+    viewing.is_down("home", Reason::Offline);
+
+    fs::write(world.path("hold"), "").unwrap();
+    viewing.handle.wake();
+    let offline = Link::Down(Reason::Offline);
+    let connecting = Link::Down(Reason::Connecting);
+    let next = viewing.reaches("home", "changed", |link| *link != offline);
+    assert_eq!(next, connecting);
+    until("the next request for the list", || {
+        world.path("asked").exists().then_some(())
+    });
+    assert_eq!(viewing.handle.link(&name("home")), connecting);
+
+    fs::remove_file(world.path("hold")).unwrap();
+    let next = viewing.reaches("home", "changed", |link| *link != connecting);
+    assert_eq!(next, offline);
+}
+
+#[test]
+fn a_notice_may_drop_the_handle_and_is_the_last_one() {
+    let world = World::new(&["home"]);
     let shared: Arc<Mutex<Option<ViewerHandle>>> = Arc::default();
-    let (dropped, drops) = mpsc::channel();
+    let (call, calls) = mpsc::channel();
     let mut slot = shared.lock().unwrap();
     let handle = Viewer::start(world.settings(), {
         let shared = Arc::clone(&shared);
         move |_| {
             let handle = shared.lock().unwrap().take();
-            if let Some(handle) = handle {
-                drop(handle);
-                dropped.send(()).unwrap();
-            }
+            let listed = handle.as_ref().map(|it| it.devices().unwrap().len());
+            drop(handle);
+            call.send(listed).unwrap();
         }
     });
     *slot = Some(handle);
     drop(slot);
-    assert_eq!(drops.recv_timeout(DEADLINE), Ok(()));
-    let after = drops.recv_timeout(DEADLINE);
+    assert_eq!(calls.recv_timeout(DEADLINE), Ok(Some(1)));
+    let after = calls.recv_timeout(DEADLINE);
     assert_eq!(after, Err(RecvTimeoutError::Disconnected));
     assert_eq!(fs::read_dir(world.path("r")).unwrap().count(), 0);
 }

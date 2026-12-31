@@ -33,7 +33,7 @@ pub(super) fn run(board: &Board) {
             Ok(()) => Reason::HubUnreachable,
             Err(error) => Reason::ThisDevice(error.to_string()),
         };
-        board.hub_is_down(reason);
+        board.hub_is_down(wakes, reason);
         let up = up_since.map_or(Duration::ZERO, |since: Instant| since.elapsed());
         match board.pause_hub(backoff.wait_after(up), wakes) {
             Paused::Passed => {}
@@ -91,9 +91,9 @@ fn serve(board: &Board, wakes: u64, up_since: &mut Option<Instant>) -> Result<()
             key.public(),
             |devices| {
                 if up_since.is_some() {
-                    board.list(devices);
+                    board.list(wakes, devices);
                 } else {
-                    board.hub_is_up(Arc::clone(&link), devices);
+                    board.hub_is_up(wakes, Arc::clone(&link), devices);
                     *up_since = Some(Instant::now());
                 }
             },

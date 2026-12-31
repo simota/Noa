@@ -323,10 +323,10 @@ impl Board {
     pub(super) fn next_notice(&self) -> Option<Notice> {
         let mut state = self.state();
         loop {
-            if let Some(notice) = state.notices.pop_front() {
-                return Some(notice);
-            } else if state.ending {
+            if state.ending {
                 return None;
+            } else if let Some(notice) = state.notices.pop_front() {
+                return Some(notice);
             }
             state = self
                 .changed
@@ -357,19 +357,27 @@ impl Board {
         }
     }
 
-    pub(super) fn hub_is_up(&self, link: Arc<HubLink>, devices: Vec<Listed>) {
+    pub(super) fn hub_is_up(&self, wakes: u64, link: Arc<HubLink>, devices: Vec<Listed>) {
         let mut state = self.state();
-        let number = state.number();
-        state.hub = Hub::Up { link, number };
-        state.list(devices);
+        if state.wakes == wakes {
+            let number = state.number();
+            state.hub = Hub::Up { link, number };
+            state.list(devices);
+        }
     }
 
-    pub(super) fn hub_is_down(&self, reason: Reason) {
-        self.state().hub_is_down(reason);
+    pub(super) fn hub_is_down(&self, wakes: u64, reason: Reason) {
+        let mut state = self.state();
+        if state.wakes == wakes {
+            state.hub_is_down(reason);
+        }
     }
 
-    pub(super) fn list(&self, devices: Vec<Listed>) {
-        self.state().list(devices);
+    pub(super) fn list(&self, wakes: u64, devices: Vec<Listed>) {
+        let mut state = self.state();
+        if state.wakes == wakes {
+            state.list(devices);
+        }
     }
 
     pub(super) fn read_trust(&self) {
@@ -455,8 +463,20 @@ impl Board {
         }
     }
 
-    pub(super) fn is_down(&self, name: &DeviceName, ticket: Ticket, reason: Reason) {
-        self.state().set_link(name, ticket, Link::Down(reason));
+    pub(super) fn is_down(
+        &self,
+        name: &DeviceName,
+        ticket: Ticket,
+        target: &Target,
+        reason: Reason,
+    ) {
+        let mut state = self.state();
+        let reason = if state.still_allows(name, target) {
+            reason
+        } else {
+            state.target(name).err().unwrap_or(Reason::Connecting)
+        };
+        state.set_link(name, ticket, Link::Down(reason));
     }
 }
 
@@ -514,7 +534,17 @@ mod tests {
 
         fn hub_is_up(&self, devices: &[(&str, char, bool)]) {
             let link = Arc::clone(&self.link);
-            self.board.hub_is_up(link, listed(devices));
+            let wakes = self.board.wakes();
+            self.board.hub_is_up(wakes, link, listed(devices));
+        }
+
+        fn hub_is_down(&self) {
+            let wakes = self.board.wakes();
+            self.board.hub_is_down(wakes, Reason::HubUnreachable);
+        }
+
+        fn list(&self, devices: &[(&str, char, bool)]) {
+            self.board.list(self.board.wakes(), listed(devices));
         }
 
         fn connect(&self, name: &str) -> Ticket {
@@ -579,10 +609,10 @@ mod tests {
         );
         assert_eq!(fixture.reason("other"), Reason::KeyChanged);
         assert_eq!(fixture.reason("new"), Reason::NotTrusted);
-        fixture.board.list(listed(&[("home", 'B', false)]));
+        fixture.list(&[("home", 'B', false)]);
         assert_eq!(fixture.reason("home"), Reason::Offline);
         assert_eq!(fixture.reason("other"), Reason::Offline);
-        fixture.board.hub_is_down(Reason::HubUnreachable);
+        fixture.hub_is_down();
         assert_eq!(fixture.reason("home"), Reason::HubUnreachable);
     }
 
@@ -641,14 +671,14 @@ mod tests {
         let offline = [("home", 'B', false)];
         fixture.hub_is_up(&online);
         let spurs: [&dyn Fn(); 4] = [
-            &|| fixture.board.list(listed(&offline)),
+            &|| fixture.list(&offline),
             &|| fixture.board.wake(),
             &|| {
-                fixture.board.list(listed(&offline));
-                fixture.board.list(listed(&online));
+                fixture.list(&offline);
+                fixture.list(&online);
             },
             &|| {
-                fixture.board.hub_is_down(Reason::HubUnreachable);
+                fixture.hub_is_down();
                 fixture.hub_is_up(&online);
             },
         ];
@@ -656,7 +686,7 @@ mod tests {
             fixture.hub_is_up(&online);
             let before = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
             let pause = |within| fixture.board.pause(&home, ticket, within, before.spur);
-            fixture.board.list(listed(&online));
+            fixture.list(&online);
             assert_eq!(pause(Duration::ZERO), Paused::Passed);
             spur();
             assert_eq!(pause(LONG), Paused::Spurred);
@@ -674,7 +704,7 @@ mod tests {
         let stays = |target: &Target| fixture.board.stays(&home, ticket, target, Duration::ZERO);
         let ends: [&dyn Fn(); 5] = [
             &|| fixture.board.wake(),
-            &|| fixture.board.list(listed(&[("home", 'C', true)])),
+            &|| fixture.list(&[("home", 'C', true)]),
             &|| fixture.hub_is_up(&online),
             &|| {
                 let store = TrustStore::new(&fixture.temp.0);
@@ -688,7 +718,7 @@ mod tests {
             fixture.board.read_trust();
             fixture.hub_is_up(&online);
             let target = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
-            fixture.board.list(listed(&[("home", 'B', false)]));
+            fixture.list(&[("home", 'B', false)]);
             assert!(stays(&target));
             end();
             assert!(!stays(&target));
@@ -706,13 +736,52 @@ mod tests {
     }
 
     #[test]
+    fn what_was_begun_before_a_wake_no_longer_counts() {
+        let fixture = Fixture::new();
+        fixture.approve("home", 'B');
+        let home = device("home");
+        let ticket = fixture.connect("home");
+        fixture.hub_is_up(&[("home", 'B', true)]);
+        let target = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
+        let before = fixture.board.wakes();
+        fixture.board.wake();
+        fixture.told();
+
+        let online = || listed(&[("home", 'B', true)]);
+        fixture.board.list(before, online());
+        let link = Arc::clone(&fixture.link);
+        fixture.board.hub_is_up(before, link, online());
+        fixture.board.hub_is_down(before, Reason::HubUnreachable);
+        fixture.board.is_down(&home, ticket, &target, Reason::Lost);
+        assert_eq!(fixture.reason("home"), Reason::Connecting);
+        assert_eq!(fixture.board.link(&home), Link::Down(Reason::Connecting));
+        assert!(!fixture.board.devices().unwrap()[0].online);
+        assert_eq!(fixture.told(), []);
+
+        fixture.hub_is_down();
+        assert_eq!(fixture.reason("home"), Reason::HubUnreachable);
+    }
+
+    #[test]
+    fn nothing_is_told_after_the_end() {
+        let fixture = Fixture::new();
+        for _ in 0..2 {
+            fixture.list(&[]);
+            assert_eq!(fixture.board.next_notice(), Some(Notice::DevicesChanged));
+        }
+        fixture.list(&[]);
+        fixture.board.end();
+        assert_eq!(fixture.board.next_notice(), None);
+    }
+
+    #[test]
     fn a_list_that_nobody_was_told_of_yet_is_told_once() {
         let fixture = Fixture::new();
         for online in [true, false].repeat(50) {
-            fixture.board.list(listed(&[("home", 'B', online)]));
+            fixture.list(&[("home", 'B', online)]);
         }
         assert_eq!(fixture.told(), [Notice::DevicesChanged]);
-        fixture.board.list(Vec::new());
+        fixture.list(&[]);
         assert_eq!(fixture.told(), [Notice::DevicesChanged]);
     }
 
@@ -724,6 +793,8 @@ mod tests {
         let ticket = fixture.connect("home");
         let before = fixture.board.link(&home);
         assert_eq!(before, Link::Down(Reason::Connecting));
+        fixture.hub_is_up(&[("home", 'B', true)]);
+        let target = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
         let unchanged = fixture
             .board
             .wait_for_change(&home, &before, Duration::ZERO);
@@ -732,7 +803,7 @@ mod tests {
         let after = thread::scope(|scope| {
             let waiting = scope.spawn(|| fixture.board.wait_for_change(&home, &before, LONG));
             for _ in 0..2 {
-                fixture.board.is_down(&home, ticket, Reason::Lost);
+                fixture.board.is_down(&home, ticket, &target, Reason::Lost);
             }
             waiting.join().unwrap()
         });
@@ -743,7 +814,7 @@ mod tests {
         assert_eq!(told, [Notice::LinkChanged(home.clone())]);
 
         fixture.board.disconnect(&home);
-        fixture.board.is_down(&home, ticket, Reason::Lost);
+        fixture.board.is_down(&home, ticket, &target, Reason::Lost);
         assert_eq!(fixture.board.link(&home), Link::Down(Reason::NotConnected));
     }
 }

@@ -45,7 +45,7 @@ pub(super) fn run(board: &Board, name: &DeviceName, ticket: Ticket) {
             Err(reason) => reason,
         };
         let wait = wait_after(&reason, up, &mut backoff);
-        board.is_down(name, ticket, reason);
+        board.is_down(name, ticket, &attempt.target, reason);
         match board.pause(name, ticket, wait, spur) {
             Paused::Passed => {}
             Paused::Spurred => backoff = Backoff::new(),

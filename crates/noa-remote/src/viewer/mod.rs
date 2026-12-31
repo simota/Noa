@@ -8,7 +8,6 @@ mod stream;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -130,17 +129,22 @@ impl Viewer {
         settings: Settings,
         mut notices: impl FnMut(Notice) + Send + 'static,
     ) -> ViewerHandle {
-        let (notice, queued) = mpsc::channel();
-        let teller = thread::spawn(move || queued.iter().for_each(&mut notices));
-        let board = Arc::new(Board::new(settings, notice));
+        let board = Arc::new(Board::new(settings));
+        let teller = thread::spawn({
+            let board = Arc::clone(&board);
+            move || {
+                while let Some(notice) = board.next_notice() {
+                    notices(notice);
+                }
+            }
+        });
         let hub = thread::spawn({
             let board = Arc::clone(&board);
             move || outer::run(&board)
         });
         ViewerHandle {
             board,
-            threads: Mutex::new(vec![hub]),
-            teller: Some(teller),
+            threads: Mutex::new(vec![hub, teller]),
         }
     }
 }
@@ -148,7 +152,6 @@ impl Viewer {
 pub struct ViewerHandle {
     board: Arc<Board>,
     threads: Mutex<Vec<JoinHandle<()>>>,
-    teller: Option<JoinHandle<()>>,
 }
 
 impl ViewerHandle {
@@ -189,11 +192,9 @@ impl Drop for ViewerHandle {
         self.board.end();
         let threads = self.threads.get_mut();
         for thread in threads.unwrap_or_else(PoisonError::into_inner).drain(..) {
-            let _ = thread.join();
-        }
-        self.board.end_notices();
-        if let Some(teller) = self.teller.take() {
-            let _ = teller.join();
+            if thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
         }
     }
 }

@@ -22,13 +22,14 @@ const POLL: Duration = Duration::from_millis(250);
 const TRUST_POLL: Duration = Duration::from_secs(1);
 const LONGEST_LINE: usize = 256 * 1024;
 const MOST_DEVICES: usize = 256;
+const LINES_AT_ONCE: usize = 16;
 
 pub(super) fn run(board: &Board) {
     let mut backoff = Backoff::new();
     loop {
         let wakes = board.wakes();
         let mut up_since = None;
-        let reason = match serve(board, &mut up_since) {
+        let reason = match serve(board, wakes, &mut up_since) {
             Ok(()) => Reason::HubUnreachable,
             Err(error) => Reason::ThisDevice(error.to_string()),
         };
@@ -42,7 +43,7 @@ pub(super) fn run(board: &Board) {
     }
 }
 
-fn serve(board: &Board, up_since: &mut Option<Instant>) -> Result<(), SshError> {
+fn serve(board: &Board, wakes: u64, up_since: &mut Option<Instant>) -> Result<(), SshError> {
     let settings = &board.settings;
     let key = DeviceKey::load_or_create(&settings.directory)?;
     let client = Client::new(&key)?;
@@ -69,7 +70,7 @@ fn serve(board: &Board, up_since: &mut Option<Instant>) -> Result<(), SshError> 
         directory.path(),
         &mut master,
         || link.is_up(),
-        || board.goes_on(START_POLL),
+        || board.goes_on(START_POLL, wakes),
         Instant::now() + LOGIN_TIME,
     );
     if up.is_err() {
@@ -85,27 +86,24 @@ fn serve(board: &Board, up_since: &mut Option<Instant>) -> Result<(), SshError> 
             board.read_trust();
             next_trust = Instant::now() + TRUST_POLL;
         }
-        loop {
-            let line = match lines.next() {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(_) => return Ok(()),
-            };
-            let Ok(devices) = parse(&line, key.public()) else {
-                return Ok(());
-            };
-            match (devices, &up_since) {
-                (None, _) => {}
-                (Some(devices), Some(_)) => board.list(devices),
-                (Some(devices), None) => {
+        let read = read_lists(
+            || lines.next(),
+            key.public(),
+            |devices| {
+                if up_since.is_some() {
+                    board.list(devices);
+                } else {
                     board.hub_is_up(Arc::clone(&link), devices);
                     *up_since = Some(Instant::now());
                 }
-            }
+            },
+        );
+        if read.is_err() {
+            return Ok(());
         }
         let is_late = up_since.is_none() && Instant::now() >= first_list_until;
         let has_ended = master.has_ended()? || list.has_ended()?;
-        if is_late || has_ended || !board.goes_on(POLL) {
+        if is_late || has_ended || !board.goes_on(POLL, wakes) {
             return Ok(());
         }
     }
@@ -133,7 +131,24 @@ struct ListedDevice {
     online: bool,
 }
 
+#[derive(Debug)]
 struct NotAList;
+
+fn read_lists(
+    mut next_line: impl FnMut() -> io::Result<Option<Vec<u8>>>,
+    own_key: &PublicKey,
+    mut take: impl FnMut(Vec<Listed>),
+) -> Result<(), NotAList> {
+    for _ in 0..LINES_AT_ONCE {
+        let Some(line) = next_line().map_err(|_| NotAList)? else {
+            break;
+        };
+        if let Some(devices) = parse(&line, own_key)? {
+            take(devices);
+        }
+    }
+    Ok(())
+}
 
 fn parse(line: &[u8], own_key: &PublicKey) -> Result<Option<Vec<Listed>>, NotAList> {
     let event: Event = serde_json::from_slice(line).map_err(|_| NotAList)?;
@@ -191,6 +206,21 @@ mod tests {
         assert_eq!(names(&line), Some(Some(vec!["home".to_owned()])));
         assert_eq!(names(&list(&[])), Some(Some(Vec::new())));
         assert_eq!(names(r#"{"event":"later","more":1}"#), Some(None));
+    }
+
+    #[test]
+    fn a_hub_that_never_stops_listing_is_read_a_part_at_a_time() {
+        let own_key = key('B').parse().unwrap();
+        let line = list(&[device("home", 'C')]);
+        let mut lines = 0;
+        let endless = || {
+            lines += 1;
+            assert!(lines < 10_000, "the reader does not return");
+            Ok(Some(line.clone().into_bytes()))
+        };
+        let mut taken = 0;
+        read_lists(endless, &own_key, |_| taken += 1).unwrap();
+        assert_eq!(taken, LINES_AT_ONCE);
     }
 
     #[test]

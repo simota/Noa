@@ -6,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -139,6 +139,29 @@ impl World {
     }
 
     fn open_the_hub(&mut self) {
+        self.open_the_hub_with(str::to_owned);
+    }
+
+    fn open_a_hub_that_never_stops_listing(&mut self) {
+        let device = |(name, key): &(&str, DeviceKey)| {
+            serde_json::json!({
+                "device": name,
+                "key": key.public().to_string(),
+                "user": UserName::current().unwrap().to_string(),
+                "online": true,
+            })
+        };
+        let devices: Vec<Value> = self.devices.iter().map(device).collect();
+        let list = serde_json::json!({ "event": "devices", "devices": devices });
+        self.open_the_hub_with(|forced| {
+            format!(
+                "if [ \"$SSH_ORIGINAL_COMMAND\" = \"noa-hub list\" ]; \
+                 then exec /usr/bin/yes '{list}'; else {forced}; fi"
+            )
+        });
+    }
+
+    fn open_the_hub_with(&mut self, script: impl Fn(&str) -> String) {
         let home = self.path("hub");
         let lines = fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
         for (name, key) in &self.devices {
@@ -147,7 +170,7 @@ impl World {
                 .find(|line| line.ends_with(&key.public().to_string()));
             let forced = line.unwrap().split('"').nth(1).unwrap();
             let home_variable = format!("HOME={}", home.display());
-            let session = [&home_variable, "/bin/sh", "-c", forced];
+            let session = [&home_variable, "/bin/sh", "-c", &script(forced)];
             let sshd = InnerSshd::install(
                 &PrivateDir::open(&home.join(name)).unwrap(),
                 &self.hub_key,
@@ -208,16 +231,19 @@ impl World {
         SmallHost::start(self, name, self.key(name), conduct)
     }
 
-    fn view(&self) -> Viewing {
-        let (notice, notices) = mpsc::channel();
-        let settings = Settings {
+    fn settings(&self) -> Settings {
+        Settings {
             hub: self.address("office"),
             known_hosts: self.path("known_hosts"),
             directory: self.path("office"),
             runtime_directory: self.path("r"),
-        };
+        }
+    }
+
+    fn view(&self) -> Viewing {
+        let (notice, notices) = mpsc::channel();
         Viewing {
-            handle: Viewer::start(settings, move |told| {
+            handle: Viewer::start(self.settings(), move |told| {
                 let _ = notice.send(told);
             }),
             notices,
@@ -618,13 +644,64 @@ fn a_link_comes_back_with_a_new_path_and_token_whatever_ended_it() {
     let fourth = viewing.is_up_anew("home", &third);
     assert_eq!(greeting(&fourth), "home");
 
+    viewing.handle.wake();
+    let fifth = viewing.is_up_anew("home", &fourth);
+    assert_eq!(greeting(&fifth), "home");
+
     viewing.handle.disconnect(&name("home"));
     viewing.is_down("home", Reason::NotConnected);
     until("the end of the socket", || {
-        (!fourth.socket.exists()).then_some(())
+        (!fifth.socket.exists()).then_some(())
     });
     viewing.connect("home").unwrap();
-    viewing.is_up_anew("home", &fourth);
+    viewing.is_up_anew("home", &fifth);
+}
+
+#[test]
+fn a_hub_that_never_stops_listing_delays_neither_a_revocation_nor_the_end() {
+    let mut world = World::with_a_closed_hub(&["home"]);
+    world.approve_all();
+    world.open_a_hub_that_never_stops_listing();
+    let _host = world.host("home", Conduct::Serves);
+    let viewing = world.view();
+    let store = TrustStore::new(world.path("office"));
+    let (step, steps) = mpsc::channel();
+    thread::spawn(move || {
+        viewing.connect("home").unwrap();
+        viewing.is_up("home");
+        store.revoke(Role::Host, &name("home")).unwrap();
+        viewing.is_down("home", Reason::NotTrusted);
+        step.send("revoked").unwrap();
+        drop(viewing.handle);
+        step.send("ended").unwrap();
+    });
+    assert_eq!(steps.recv_timeout(DEADLINE), Ok("revoked"));
+    assert_eq!(steps.recv_timeout(DEADLINE), Ok("ended"));
+    assert_eq!(fs::read_dir(world.path("r")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_notice_may_drop_the_handle() {
+    let world = World::with_a_closed_hub(&["home"]);
+    let shared: Arc<Mutex<Option<ViewerHandle>>> = Arc::default();
+    let (dropped, drops) = mpsc::channel();
+    let mut slot = shared.lock().unwrap();
+    let handle = Viewer::start(world.settings(), {
+        let shared = Arc::clone(&shared);
+        move |_| {
+            let handle = shared.lock().unwrap().take();
+            if let Some(handle) = handle {
+                drop(handle);
+                dropped.send(()).unwrap();
+            }
+        }
+    });
+    *slot = Some(handle);
+    drop(slot);
+    assert_eq!(drops.recv_timeout(DEADLINE), Ok(()));
+    let after = drops.recv_timeout(DEADLINE);
+    assert_eq!(after, Err(RecvTimeoutError::Disconnected));
+    assert_eq!(fs::read_dir(world.path("r")).unwrap().count(), 0);
 }
 
 #[test]

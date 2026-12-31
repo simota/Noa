@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::mpsc::Sender;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,7 @@ struct State {
     devices: Vec<Known>,
     trusted: Result<Vec<ApprovedDevice>, String>,
     links: HashMap<DeviceName, Slot>,
-    notices: Option<Sender<Notice>>,
+    notices: VecDeque<Notice>,
     changed: Arc<Condvar>,
 }
 
@@ -66,7 +65,6 @@ pub(super) struct Target {
 pub(super) struct Spur {
     hub: u64,
     arrival: u64,
-    wakes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +80,9 @@ impl State {
         self.last_number
     }
 
-    fn tell(&self, notice: Notice) {
-        if let Some(notices) = &self.notices {
-            let _ = notices.send(notice);
+    fn tell(&mut self, notice: Notice) {
+        if !self.notices.contains(&notice) {
+            self.notices.push_back(notice);
         }
         self.changed.notify_all();
     }
@@ -167,9 +165,19 @@ impl State {
             spur: Spur {
                 hub: number,
                 arrival: known.arrival,
-                wakes: self.wakes,
             },
         })
+    }
+
+    fn hub_is_down(&mut self, reason: Reason) {
+        if matches!(&self.hub, Hub::Down(before) if *before == reason) {
+            return;
+        }
+        self.hub = Hub::Down(reason);
+        for known in &mut self.devices {
+            known.listed.online = false;
+        }
+        self.tell(Notice::DevicesChanged);
     }
 
     fn is_wanted(&self, name: &DeviceName, ticket: Ticket) -> bool {
@@ -190,7 +198,7 @@ impl State {
 }
 
 impl Board {
-    pub(super) fn new(settings: Settings, notices: Sender<Notice>) -> Self {
+    pub(super) fn new(settings: Settings) -> Self {
         let changed = Arc::new(Condvar::new());
         let store = TrustStore::new(&settings.directory);
         Self {
@@ -204,7 +212,7 @@ impl Board {
                 devices: Vec::new(),
                 trusted: Ok(Vec::new()),
                 links: HashMap::new(),
-                notices: Some(notices),
+                notices: VecDeque::new(),
                 changed: Arc::clone(&changed),
             }),
             changed,
@@ -280,7 +288,7 @@ impl Board {
     }
 
     pub(super) fn wait_for_change(&self, name: &DeviceName, from: &Link, within: Duration) -> Link {
-        let deadline = Instant::now() + within;
+        let since = Instant::now();
         let not_connected = Link::Down(Reason::NotConnected);
         let mut state = self.state();
         loop {
@@ -288,7 +296,7 @@ impl Board {
                 .links
                 .get(name)
                 .map_or(&not_connected, |slot| &slot.link);
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = within.saturating_sub(since.elapsed());
             if link != from || left.is_zero() {
                 return link.clone();
             }
@@ -297,7 +305,9 @@ impl Board {
     }
 
     pub(super) fn wake(&self) {
-        self.state().wakes += 1;
+        let mut state = self.state();
+        state.wakes += 1;
+        state.hub_is_down(Reason::Connecting);
         self.changed.notify_all();
     }
 
@@ -310,13 +320,25 @@ impl Board {
         self.changed.notify_all();
     }
 
-    pub(super) fn end_notices(&self) {
-        self.state().notices = None;
+    pub(super) fn next_notice(&self) -> Option<Notice> {
+        let mut state = self.state();
+        loop {
+            if let Some(notice) = state.notices.pop_front() {
+                return Some(notice);
+            } else if state.ending {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
-    pub(super) fn goes_on(&self, within: Duration) -> bool {
+    pub(super) fn goes_on(&self, within: Duration, wakes: u64) -> bool {
+        let goes_on = |state: &State| !state.ending && state.wakes == wakes;
         let state = self.state();
-        !state.ending && !self.wait(state, within).ending
+        goes_on(&state) && goes_on(&self.wait(state, within))
     }
 
     pub(super) fn pause_hub(&self, within: Duration, wakes: u64) -> Paused {
@@ -343,15 +365,7 @@ impl Board {
     }
 
     pub(super) fn hub_is_down(&self, reason: Reason) {
-        let mut state = self.state();
-        if matches!(&state.hub, Hub::Down(before) if *before == reason) {
-            return;
-        }
-        state.hub = Hub::Down(reason);
-        for known in &mut state.devices {
-            known.listed.online = false;
-        }
-        state.tell(Notice::DevicesChanged);
+        self.state().hub_is_down(reason);
     }
 
     pub(super) fn list(&self, devices: Vec<Listed>) {
@@ -449,7 +463,6 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
     use super::*;
@@ -461,7 +474,6 @@ mod tests {
     struct Fixture {
         temp: TempDir,
         board: Board,
-        notices: Receiver<Notice>,
         link: Arc<HubLink>,
     }
 
@@ -478,7 +490,6 @@ mod tests {
                 "c",
             )
             .unwrap();
-            let (notice, notices) = mpsc::channel();
             let settings = Settings {
                 hub,
                 known_hosts: "/known_hosts".into(),
@@ -486,9 +497,8 @@ mod tests {
                 runtime_directory: temp.0.join("run"),
             };
             Self {
-                board: Board::new(settings, notice),
+                board: Board::new(settings),
                 temp,
-                notices,
                 link: Arc::new(link),
             }
         }
@@ -513,6 +523,10 @@ mod tests {
 
         fn target(&self, name: &str) -> Result<Target, Reason> {
             self.board.state().target(&device(name))
+        }
+
+        fn told(&self) -> Vec<Notice> {
+            self.board.state().notices.drain(..).collect()
         }
 
         fn reason(&self, name: &str) -> Reason {
@@ -658,7 +672,8 @@ mod tests {
         fixture.hub_is_up(&online);
         let ticket = fixture.connect("home");
         let stays = |target: &Target| fixture.board.stays(&home, ticket, target, Duration::ZERO);
-        let ends: [&dyn Fn(); 4] = [
+        let ends: [&dyn Fn(); 5] = [
+            &|| fixture.board.wake(),
             &|| fixture.board.list(listed(&[("home", 'C', true)])),
             &|| fixture.hub_is_up(&online),
             &|| {
@@ -681,6 +696,27 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_ends_what_the_hub_thread_was_doing() {
+        let fixture = Fixture::new();
+        let before = fixture.board.wakes();
+        assert!(fixture.board.goes_on(Duration::ZERO, before));
+        fixture.board.wake();
+        assert!(!fixture.board.goes_on(Duration::ZERO, before));
+        assert!(fixture.board.goes_on(Duration::ZERO, fixture.board.wakes()));
+    }
+
+    #[test]
+    fn a_list_that_nobody_was_told_of_yet_is_told_once() {
+        let fixture = Fixture::new();
+        for online in [true, false].repeat(50) {
+            fixture.board.list(listed(&[("home", 'B', online)]));
+        }
+        assert_eq!(fixture.told(), [Notice::DevicesChanged]);
+        fixture.board.list(Vec::new());
+        assert_eq!(fixture.told(), [Notice::DevicesChanged]);
+    }
+
+    #[test]
     fn a_change_is_waited_for_and_told_once() {
         let fixture = Fixture::new();
         fixture.approve("home", 'B');
@@ -692,7 +728,7 @@ mod tests {
             .board
             .wait_for_change(&home, &before, Duration::ZERO);
         assert_eq!(unchanged, before);
-        while fixture.notices.try_recv().is_ok() {}
+        fixture.told();
         let after = thread::scope(|scope| {
             let waiting = scope.spawn(|| fixture.board.wait_for_change(&home, &before, LONG));
             for _ in 0..2 {
@@ -701,7 +737,9 @@ mod tests {
             waiting.join().unwrap()
         });
         assert_eq!(after, Link::Down(Reason::Lost));
-        let told: Vec<_> = fixture.notices.try_iter().collect();
+        let changed_before = fixture.board.wait_for_change(&home, &before, Duration::MAX);
+        assert_eq!(changed_before, after);
+        let told = fixture.told();
         assert_eq!(told, [Notice::LinkChanged(home.clone())]);
 
         fixture.board.disconnect(&home);

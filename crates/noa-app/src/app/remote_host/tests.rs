@@ -5,6 +5,7 @@ use noa_core::GridSize;
 use noa_grid::Terminal;
 use noa_ipc::{Client, IpcBackend, ServerHandle};
 use noa_remote::device::PublicKey;
+use noa_remote::trust::Access;
 
 use super::super::ipc::{
     PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
@@ -383,6 +384,41 @@ fn a_request_held_back_by_the_overall_limit_is_told_when_the_limit_allows_it() {
     let soon = due + Duration::from_secs(1);
     assert_eq!(world.host.hear(run, request("office"), soon), None);
     assert!(world.host.release_held_requests(&pending, soon).is_empty());
+}
+
+#[test]
+fn a_held_request_is_told_once_the_store_can_be_read() {
+    let temp = TempDir::new();
+    let store = TrustStore::new(&temp.0);
+    let key: PublicKey = KEY.parse().unwrap();
+    let access = store.request(Role::Viewer, &device("office"), &key);
+    assert_eq!(access.unwrap(), Access::Pending);
+    let file = temp.0.join("trust.json");
+    let readable = fs::read(&file).unwrap();
+
+    let start = Instant::now();
+    let mut world = world_at_its_limit(start);
+    let run = world.host.run;
+    assert_eq!(world.host.hear(run, request("office"), start), None);
+    let due = start + REQUEST_NOTIFICATION_INTERVAL;
+    let early = due - Duration::from_millis(1);
+    let none = [""; 0];
+    assert_eq!(world.host.tell_held_requests(&store, early), none);
+
+    fs::write(&file, "{").unwrap();
+    assert_eq!(world.host.tell_held_requests(&store, due), none);
+    let again = world.host.next_held_request().unwrap();
+    assert!(again > due);
+    assert!(world.host.hear(run, request("laptop"), due).is_some());
+    assert_eq!(world.host.next_held_request(), Some(again));
+
+    fs::write(&file, readable).unwrap();
+    assert_eq!(
+        world.host.tell_held_requests(&store, again),
+        ["home-mini: office asks to operate this Noa. \
+             Compare the fingerprint in Remote Devices"]
+    );
+    assert_eq!(world.host.next_held_request(), None);
 }
 
 #[test]

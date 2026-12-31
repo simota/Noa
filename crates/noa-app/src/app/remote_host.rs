@@ -31,6 +31,7 @@ const MAX_SESSION_CONNECTIONS: usize = 256;
 const REQUEST_NOTIFICATION_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL: usize = 32;
 const MAX_HELD_REQUESTS: usize = 32;
+const UNREADABLE_STORE_RETRY: Duration = Duration::from_secs(5);
 const QUIT_TIME: Duration = Duration::from_secs(2);
 const SNAPSHOT_TIME: Duration = Duration::from_secs(5);
 
@@ -180,6 +181,7 @@ impl Quitting {
 struct RequestLimit {
     told: HashMap<DeviceName, Instant>,
     held: Vec<(DeviceName, Fingerprint)>,
+    release_at: Option<Instant>,
 }
 
 impl RequestLimit {
@@ -191,6 +193,10 @@ impl RequestLimit {
         }
         self.held.retain(|(held, _)| held != device);
         if self.told.len() >= MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL {
+            if self.held.is_empty() {
+                let oldest = self.told.values().min();
+                self.release_at = oldest.map(|told| *told + REQUEST_NOTIFICATION_INTERVAL);
+            }
             if self.held.len() >= MAX_HELD_REQUESTS {
                 self.held.remove(0);
             }
@@ -202,8 +208,7 @@ impl RequestLimit {
     }
 
     fn next_release(&self) -> Option<Instant> {
-        let oldest = self.told.values().min()?;
-        (!self.held.is_empty()).then(|| *oldest + REQUEST_NOTIFICATION_INTERVAL)
+        self.release_at.filter(|_| !self.held.is_empty())
     }
 
     fn release(&mut self, pending: &[PendingDevice], now: Instant) -> Vec<DeviceName> {
@@ -579,6 +584,20 @@ impl RemoteHost {
         self.requests.next_release()
     }
 
+    fn tell_held_requests(&mut self, store: &TrustStore, now: Instant) -> Vec<String> {
+        if self.next_held_request().is_none_or(|due| now < due) {
+            return Vec::new();
+        }
+        match store.list() {
+            Ok(listing) => self.release_held_requests(&listing.pending, now),
+            Err(error) => {
+                log::debug!("remote host: held requests wait for the approvals: {error}");
+                self.requests.release_at = Some(now + UNREADABLE_STORE_RETRY);
+                Vec::new()
+            }
+        }
+    }
+
     fn release_held_requests(&mut self, pending: &[PendingDevice], now: Instant) -> Vec<String> {
         let Wanted::Host(Target { name, .. }) = &self.wanted else {
             self.requests.held.clear();
@@ -643,15 +662,9 @@ impl App {
     }
 
     pub(super) fn tick_held_remote_requests(&mut self) -> Option<Instant> {
-        let due = self.remote_host.next_held_request()?;
-        let now = Instant::now();
-        if now < due {
-            return Some(due);
-        }
-        let pending = noa_config::remote_dir()
-            .and_then(|directory| TrustStore::new(directory).list().ok())
-            .map_or_else(Vec::new, |listing| listing.pending);
-        for body in self.remote_host.release_held_requests(&pending, now) {
+        self.remote_host.next_held_request()?;
+        let store = TrustStore::new(noa_config::remote_dir()?);
+        for body in self.remote_host.tell_held_requests(&store, Instant::now()) {
             crate::notification::post_notification(None, &body);
         }
         self.remote_host.next_held_request()

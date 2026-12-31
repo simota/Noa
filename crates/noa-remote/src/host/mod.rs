@@ -333,13 +333,13 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
 
     fn end_viewers(&mut self, viewers: &mut Vec<Viewer>, ends: impl FnMut(&mut Viewer) -> bool) {
         let ended: Vec<Viewer> = viewers.extract_if(.., ends).collect();
-        for viewer in ended {
-            let gone = viewer
-                .is_told
-                .then(|| Notice::ViewerGone(viewer.name.clone()));
-            drop(viewer);
-            if let Some(gone) = gone {
-                self.tell(gone);
+        for mut viewer in ended {
+            let logged_in = viewer.end();
+            if logged_in && !viewer.is_told {
+                self.tell(Notice::ViewerConnected(viewer.name.clone()));
+            }
+            if logged_in {
+                self.tell(Notice::ViewerGone(viewer.name.clone()));
             }
         }
     }

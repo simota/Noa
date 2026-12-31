@@ -782,6 +782,29 @@ fn a_second_dial_of_a_device_replaces_its_session() {
 }
 
 #[test]
+fn a_viewer_that_dials_again_right_after_its_login_is_told_of_once_a_session() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let host = world.start_online();
+    let viewer = world.viewer();
+    let mut routes = Vec::new();
+    for _ in 0..5 {
+        let route = viewer.connect();
+        route.reads_the_session_of(&host.session());
+        routes.push(route);
+    }
+    host.tells(&[Notice::ViewerConnected(office())]);
+    for _ in 1..routes.len() {
+        host.tells(&[
+            Notice::ViewerGone(office()),
+            Notice::ViewerConnected(office()),
+        ]);
+    }
+    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    host.tells(&[Notice::ViewerGone(office())]);
+}
+
+#[test]
 fn a_replaced_host_stays_away_until_it_is_woken() {
     let world = World::new();
     let host = world.start_online();

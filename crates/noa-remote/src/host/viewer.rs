@@ -36,7 +36,7 @@ pub(super) struct Viewer {
     pub(super) id: ThreadId,
     pub(super) is_told: bool,
     stop: Option<Sender<Infallible>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<bool>>,
 }
 
 impl Viewer {
@@ -108,14 +108,17 @@ impl Viewer {
             .as_ref()
             .is_some_and(|thread| !thread.is_finished())
     }
+
+    pub(super) fn end(&mut self) -> bool {
+        self.stop = None;
+        let thread = self.thread.take();
+        thread.is_some_and(|thread| thread.join().unwrap_or(self.is_told))
+    }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.stop = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.end();
     }
 }
 
@@ -141,7 +144,7 @@ struct Watch {
 }
 
 impl Watch {
-    fn run(mut self, mut serving: Serving) {
+    fn run(mut self, mut serving: Serving) -> bool {
         let id = thread::current().id();
         let mut unread = Some(Vec::new());
         loop {
@@ -154,7 +157,9 @@ impl Watch {
             }
         }
         drop(serving);
+        self.finds_a_login(&mut unread);
         let _ = self.signals.send(Signal::ViewerEnded(id));
+        unread.is_none()
     }
 
     fn finds_a_login(&mut self, unread: &mut Option<Vec<u8>>) -> bool {

@@ -21,6 +21,8 @@ const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
+const HUB_OUTPUT_LIMIT: u64 = 64 * 1024;
+
 const USAGE: &str = "Usage: Noa +remote <command>
 
 Commands:
@@ -281,22 +283,25 @@ impl fmt::Display for ShellProgram {
 
 impl ShellProgram {
     fn new(path: &str) -> Result<Self, String> {
-        let (home, rest) = path
-            .strip_prefix("~/")
-            .map_or(("", path), |rest| ("~/", rest));
-        if rest.is_empty() || rest.contains(|c: char| c.is_control() || "'\"\\".contains(c)) {
+        let unquotable = |c: char| c.is_control() || "'\"\\".contains(c);
+        if matches!(path, "" | "~/") || path.contains(unquotable) {
             return Err(
                 "--noa-hub needs a path without quotes, backslashes and control characters"
                     .to_owned(),
             );
         }
-        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-        Ok(Self(if rest.chars().all(plain) {
-            format!("{home}{rest}")
-        } else {
-            format!("{home}'{rest}'")
-        }))
+        Ok(Self(shell_word(path)))
     }
+}
+
+fn shell_word(text: &str) -> String {
+    let home = if text.starts_with("~/") { "~/" } else { "" };
+    let rest = &text[home.len()..];
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
+    if rest.chars().all(plain) {
+        return text.to_owned();
+    }
+    format!("{home}'{rest}'")
 }
 
 #[derive(Debug)]
@@ -304,6 +309,7 @@ struct Joined {
     hub: RemoteHub,
     name: DeviceName,
     fingerprint: Fingerprint,
+    proxy: Option<String>,
 }
 
 impl Joined {
@@ -312,8 +318,9 @@ impl Joined {
             hub,
             name,
             fingerprint,
+            proxy,
         } = self;
-        format!(
+        let mut text = format!(
             "This device is registered on the hub.
   Name:        {name}
   Fingerprint: {fingerprint}
@@ -323,148 +330,109 @@ Add these lines to {}:
   remote-name = {name}
 ",
             config.display()
-        )
+        );
+        if let Some(proxy) = proxy {
+            text += &format!(
+                "
+Your ssh config reaches the hub with `{proxy}`. Noa's own connection does
+not use it: {hub} has to be reachable directly.
+"
+            );
+        }
+        text
     }
 }
 
 fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Joined> {
     let key = DeviceKey::load_or_create(directory)?;
-    let user = UserName::current()?;
-    let login = HubLogin {
-        ssh,
-        hub: &request.hub,
-        directory,
-        control: format!("join-{:016x}", rand::random::<u64>()),
-    };
-    let hub = login.address_in_ssh_config()?;
-    login.open()?;
-    login.enroll(request, key.public(), &user)?;
+    let (hub, proxy) = ssh_route(ssh, &request.hub)?;
+    enroll(ssh, request, key.public())?;
     Ok(Joined {
         hub,
         name: request.name.clone(),
         fingerprint: key.public().fingerprint(),
+        proxy,
     })
 }
 
-/// ssh(1) writes what a remote command prints to stderr as it is, together with
-/// its own messages. `open` runs no remote command, so its stderr is only ssh's
-/// own and goes to the person; `enroll` then shows nothing the hub wrote.
-///
-/// ssh runs in the private `directory` and gets `control` as a relative name.
-/// macOS `sys/un.h` has room for a socket path of 103 bytes, and a home can take
-/// more. ssh_config(5), ControlPersist: the master outlives the join and removes
-/// the socket by its name, so that name stays where only this user can write.
-struct HubLogin<'a> {
-    ssh: &'a [OsString],
-    hub: &'a RemoteHub,
-    directory: &'a Path,
-    control: String,
+fn ssh_to(ssh: &[OsString], hub: &RemoteHub, options: &[&str]) -> Command {
+    let mut command = Command::new(&ssh[0]);
+    command.args(&ssh[1..]).args(options);
+    if let Some(port) = hub.port() {
+        command.args(["-p", &port.to_string()]);
+    }
+    let user = hub.user().map(|user| format!("{user}@"));
+    command.arg(user.unwrap_or_default() + hub.host());
+    command
 }
 
-impl HubLogin<'_> {
-    fn command(&self, options: &[&str]) -> Command {
-        let mut command = Command::new(&self.ssh[0]);
-        command
-            .current_dir(self.directory)
-            .args(&self.ssh[1..])
-            .args(["-T", "-o", "RemoteCommand=none"])
-            .args(["-o", "ClearAllForwardings=yes"])
-            .args(options);
-        if let Some(user) = self.hub.user() {
-            command.args(["-l", user]);
-        }
-        if let Some(port) = self.hub.port() {
-            command.args(["-p", &port.to_string()]);
-        }
-        command.args(["--", self.hub.host()]);
-        command
+fn ssh_route(ssh: &[OsString], hub: &RemoteHub) -> anyhow::Result<(RemoteHub, Option<String>)> {
+    let output = ssh_to(ssh, hub, &["-G", "-T"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("cannot run ssh")?;
+    if !output.status.success() {
+        bail!("ssh cannot read its configuration for {hub}");
     }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let value = |key: &str| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find_map(|(found, value)| (found == key).then_some(value))
+            .with_context(|| format!("ssh -G names no {key} for {hub}"))
+    };
+    let (user, host, port) = (value("user")?, value("hostname")?, value("port")?);
+    let address = if host.contains(':') {
+        format!("{user}@[{host}]:{port}")
+    } else {
+        format!("{user}@{host}:{port}")
+    };
+    let address = address.strip_suffix(":22").unwrap_or(&address);
+    let route = RemoteHub::parse(address).with_context(|| {
+        format!("your ssh config makes {address:?} of the hub, and remote-hub cannot hold that")
+    })?;
+    let proxy = output
+        .lines()
+        .find(|line| line.starts_with("proxyjump ") || line.starts_with("proxycommand "));
+    Ok((route, proxy.map(str::to_owned)))
+}
 
-    fn address_in_ssh_config(&self) -> anyhow::Result<RemoteHub> {
-        let output = self
-            .command(&["-G"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("cannot run ssh")?;
-        if !output.status.success() {
-            bail!("ssh cannot read its configuration for {}", self.hub);
-        }
-        let output = String::from_utf8_lossy(&output.stdout);
-        let value = |key: &str| {
-            output
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .find_map(|(found, value)| (found == key).then_some(value))
-                .with_context(|| format!("ssh -G names no {key} for {}", self.hub))
-        };
-        let (user, host, port) = (value("user")?, value("hostname")?, value("port")?);
-        let host = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.to_owned()
-        };
-        let port = match port {
-            "22" => String::new(),
-            port => format!(":{port}"),
-        };
-        let address = format!("{user}@{host}{port}");
-        RemoteHub::parse(&address).with_context(|| {
-            format!("your ssh config makes {address:?} of the hub, and remote-hub cannot hold that")
-        })
+fn enroll(ssh: &[OsString], request: &Join, key: &PublicKey) -> anyhow::Result<()> {
+    let Join { hub, name, noa_hub } = request;
+    let (key, user) = (shell_word(&key.to_string()), UserName::current()?);
+    let enroll = format!("{noa_hub} enroll --name {name} --key {key} --user {user}");
+    let mut ssh = ssh_to(ssh, hub, &[])
+        .args(["--", &enroll])
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("cannot run ssh")?;
+    if let Some(output) = ssh.stdout.take() {
+        io::copy(&mut output.take(HUB_OUTPUT_LIMIT), &mut io::sink())?;
     }
-
-    fn open(&self) -> anyhow::Result<()> {
-        let status = self
-            .command(&[
-                "-N",
-                "-S",
-                &self.control,
-                "-o",
-                "ControlMaster=yes",
-                "-o",
-                "ControlPersist=10",
-            ])
-            .stdout(Stdio::null())
-            .status()
-            .context("cannot run ssh")?;
-        if !status.success() {
-            bail!("ssh could not log in to {}", self.hub);
-        }
-        Ok(())
-    }
-
-    fn enroll(&self, request: &Join, key: &PublicKey, user: &UserName) -> anyhow::Result<()> {
-        let Join { hub, name, noa_hub } = request;
-        let enroll = format!("{noa_hub} enroll --name {name} --key '{key}' --user {user}");
-        let status = self
-            .command(&["-S", &self.control, "-o", "ControlMaster=no"])
-            .arg(&enroll)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .context("cannot run ssh")?;
-        match status.code() {
-            Some(0) => Ok(()),
-            Some(1) => bail!(
-                "noa-hub on {hub} did not register {name}.
+    match ssh.wait()?.code() {
+        Some(0) => Ok(()),
+        Some(1) => bail!(
+            "noa-hub on {hub} did not register {name}. Its reason is above.
   - When {name} belongs to another key, choose another --name. When it is an old key
     of this device, run `noa-hub revoke {name}` on the hub, then join again.
   - When this device is registered under an earlier name, run `noa-hub revoke` with
     that name on the hub, then join again. Its key may be there only once.
-To read the reason noa-hub gives, run this on the hub:
+To register it on the hub itself, run this there:
   {enroll}"
-            ),
-            Some(2) => bail!(
-                "noa-hub on {hub} does not know this request: install the noa-hub of version {} there",
-                env!("CARGO_PKG_VERSION")
-            ),
-            Some(126 | 127) => bail!(
-                "{hub} cannot run {noa_hub}: install noa-hub there, or name its path with --noa-hub PATH"
-            ),
-            _ => bail!("the connection to {hub} broke before noa-hub answered: join again"),
-        }
+        ),
+        Some(2) => bail!(
+            "noa-hub on {hub} does not know this request: install the noa-hub of version {} there",
+            env!("CARGO_PKG_VERSION")
+        ),
+        Some(126 | 127) => bail!(
+            "{hub} cannot run {noa_hub}: install noa-hub there, or name its path with --noa-hub PATH"
+        ),
+        _ => bail!(
+            "ssh could not log in to {hub}, or the connection broke before noa-hub answered.
+The message of ssh is above. When plain ssh logs in from this directory, join again"
+        ),
     }
 }
 
@@ -626,14 +594,19 @@ impl Waiting {
     fn ask(&self, now_ms: u64, input: &mut dyn BufRead, out: &mut dyn Write) -> anyhow::Result<()> {
         let PendingDevice { role, name, .. } = &self.request;
         let age = age(age_seconds(&self.request, now_ms));
-        writeln!(out, "The {role} {name} asked {age} with this key:")?;
-        writeln!(out, "  {}", self.fingerprint)?;
+        let asked = &self.fingerprint;
+        writeln!(
+            out,
+            "The {role} {name} asked {age} with this key:\n  {asked}"
+        )?;
+        let mut compared = "it".to_owned();
         if let Some(old) = &self.request.previously_approved {
             writeln!(out, "Its key changed. Approved before:\n  {old}")?;
+            compared = format!("the new fingerprint, {asked}, not the old one,");
         }
         writeln!(
             out,
-            "Compare it with the fingerprint that `Noa +remote devices` shows on {name}."
+            "Compare {compared} with the fingerprint that `Noa +remote devices` shows on {name}."
         )?;
         write!(out, "Type yes when they are equal: ")?;
         out.flush()?;
@@ -703,6 +676,7 @@ fn read_session_file(path: &Path) -> anyhow::Result<SessionFile> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, Permissions};
     use std::io::BufReader;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -728,7 +702,6 @@ mod tests {
 
     struct Fixture {
         root: PathBuf,
-        remote: PathBuf,
     }
 
     impl Fixture {
@@ -736,14 +709,11 @@ mod tests {
             let path = std::env::temp_dir().join(format!("nrc-{:016x}", rand::random::<u64>()));
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
-            Self {
-                remote: path.join("remote"),
-                root: path,
-            }
+            Self { root: path }
         }
 
         fn directory(&self) -> PathBuf {
-            self.remote.clone()
+            self.root.join("remote")
         }
 
         fn store(&self) -> TrustStore {
@@ -792,15 +762,15 @@ mod tests {
                 .collect()
         }
 
-        fn ssh(&self, resolved: &str, open: i32, enroll: i32) -> Vec<OsString> {
+        fn ssh(&self, resolved: &str, enroll: &str) -> Vec<OsString> {
             let script = self.root.join("ssh");
             let log = self.root.join("log");
             let text = format!(
-                "printf '<%s>' \"$@\" >>'{}'; echo >>'{0}'
+                "#!/bin/sh
+                printf '<%s>' \"$@\" >>'{}'; echo >>'{0}'
                 case \" $* \" in
                 *' -G '*) printf '{resolved}';;
-                *' -N '*) : >\"$8\"; exit {open};;
-                *) printf '\\033]0;hub\\007'; printf '\\033]0;hub\\007' >&2; exit {enroll};;
+                *) printf '\\033]0;hub\\007'; {enroll};;
                 esac",
                 log.display()
             );
@@ -818,12 +788,6 @@ mod tests {
         fn ssh_log(&self) -> Vec<String> {
             let log = fs::read_to_string(self.root.join("log")).unwrap();
             log.lines().map(str::to_owned).collect()
-        }
-
-        fn control_socket(&self) -> PathBuf {
-            let log = self.ssh_log();
-            let (_, rest) = log[1].split_once("<-S><").unwrap();
-            rest.split_once('>').unwrap().0.into()
         }
 
         fn session_file(&self, text: &str) -> PathBuf {
@@ -935,35 +899,74 @@ mod tests {
     }
 
     #[test]
-    fn join_logs_in_and_then_enrolls_through_that_login() {
+    fn join_runs_the_ssh_on_path_once_as_the_person_would() {
+        const HUB: &str = "NOA_TEST_JOIN_HUB";
+        if let Ok(hub) = env::var(HUB) {
+            let line = format!("join|{hub}|--name|home|--noa-hub|~/my $(id)/noa-hub");
+            let args: Vec<String> = line.split('|').map(str::to_owned).collect();
+            return assert_eq!(run(&args), EXIT_OK);
+        }
         let fixture = Fixture::new();
-        let ssh = fixture.ssh("user noa\\nhostname hub.example\\nport 2222\\n", 0, 0);
-        let joined = fixture
-            .joins("join me@myhub:22 --name home --noa-hub ~/noa-hub", &ssh)
-            .unwrap();
-        let key = DeviceKey::load_or_create(&fixture.directory()).unwrap();
-        let control = fixture.control_socket();
-        let control = control.display();
-        let common = "<-T><-o><RemoteCommand=none><-o><ClearAllForwardings=yes>";
-        let hub = "<-l><me><-p><22><--><myhub>";
-        assert_eq!(
-            fixture.ssh_log(),
-            [
-                format!("{common}<-G>{hub}"),
-                format!(
-                    "{common}<-N><-S><{control}><-o><ControlMaster=yes><-o><ControlPersist=10>{hub}"
-                ),
-                format!(
-                    "{common}<-S><{control}><-o><ControlMaster=no>{hub}<~/noa-hub enroll --name home --key '{}' --user {}>",
-                    key.public(),
-                    UserName::current().unwrap()
-                ),
-            ]
+        let root = &fixture.root;
+        fixture.ssh(
+            "user noa\\nhostname hub.example\\nport 2222\\n",
+            "cat keys/login >&2; shift 4; exec /bin/sh -c \"$*\"",
         );
-        assert_eq!(
-            joined.text(Path::new("/me/config")),
-            format!(
-                "This device is registered on the hub.
+        let hub = format!("#!/bin/sh\nprintf '<%s>' \"$@\" ${HUB} \"$(cat)\" >&2");
+        fs::write(root.join("noa-hub"), hub).unwrap();
+        let bin = root.join("my $(id)");
+        fs::create_dir(&bin).unwrap();
+        // execve(2), ETXTBSY: this process may not write a program that it runs.
+        let mut install = Command::new("install");
+        install.args(["-m", "755", "ssh", "noa-hub", "my $(id)"]);
+        assert!(install.current_dir(root).status().unwrap().success());
+        let project = root.join("project");
+        fs::create_dir_all(project.join("keys")).unwrap();
+        fs::write(project.join("keys/login"), "typed").unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("remote_cli::tests::join_runs_the_ssh_on_path_once_as_the_person_would")
+            .current_dir(&project)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .envs(["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"].map(|name| (name, root)))
+            .env(HUB, "me@myhub:22")
+            .stdin(fs::File::open(project.join("keys/login")).unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stdout}{stderr}");
+        let log = fixture.ssh_log();
+        let key = log[1].split('\'').nth(3).unwrap();
+        let user = UserName::current().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], "<-G><-T><-p><22><me@myhub>");
+        let line = format!("enroll --name home --key '{key}' --user {user}>");
+        let line = format!("<-p><22><me@myhub><--><~/'my $(id)/noa-hub' {line}");
+        assert_eq!(log[1], line);
+        let words = format!("<--name><home><--key><{key}><--user><{user}><me@myhub:22><typed>");
+        assert!(
+            stderr.contains(&format!("typed<enroll>{words}")),
+            "{stderr}"
+        );
+        let fingerprint = key.parse::<PublicKey>().unwrap().fingerprint();
+        assert!(stdout.contains(&fingerprint.to_string()), "{stdout}");
+        assert!(stdout.contains("= noa@hub.example:2222\n"), "{stdout}");
+        assert!(!stdout.contains('\x1b'), "{stdout:?}");
+    }
+
+    #[test]
+    fn join_names_a_proxy_that_its_own_connection_does_not_use() {
+        let fixture = Fixture::new();
+        let joined = |route: &str| {
+            let resolved = format!("user noa\\nhostname hub.example\\nport 2222\\n{route}");
+            let ssh = fixture.ssh(&resolved, "exit 0");
+            let joined = fixture.joins("join myhub --name home", &ssh).unwrap();
+            joined.text(Path::new("/me/config"))
+        };
+        let key = DeviceKey::load_or_create(&fixture.directory()).unwrap();
+        let direct = format!(
+            "This device is registered on the hub.
   Name:        home
   Fingerprint: {}
 
@@ -971,29 +974,17 @@ Add these lines to /me/config:
   remote-hub = noa@hub.example:2222
   remote-name = home
 ",
-                key.public().fingerprint()
-            )
+            key.public().fingerprint()
         );
-    }
-
-    #[test]
-    fn the_control_socket_of_a_join_stays_in_the_private_directory_with_any_home() {
-        for (open, enroll) in [(0, 0), (0, 1), (255, 0)] {
-            let mut fixture = Fixture::new();
-            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", open, enroll);
-            fixture.remote = fixture.root.join("x".repeat(120));
-            let joined = fixture.joins("join hub --name home", &ssh);
-            assert_eq!(joined.is_ok(), (open, enroll) == (0, 0), "{joined:?}");
-            let control = fixture.control_socket();
-            // OpenSSH muxserver_listen binds this name plus 17 characters, and
-            // macOS sys/un.h has room for 103.
-            assert!(control.as_os_str().len() + 17 <= 103, "{control:?}");
-            // ssh_config(5), ControlPersist: the master removes this name after
-            // the join, so nobody else may get to its directory until then.
-            assert!(control.is_relative(), "{control:?}");
-            assert!(fixture.directory().join(&control).exists(), "{control:?}");
-            let mode = fs::metadata(fixture.directory()).unwrap().mode();
-            assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(joined(""), direct);
+        for proxy in ["proxyjump bastion", "proxycommand nc hub 22"] {
+            let text = format!(
+                "{direct}
+Your ssh config reaches the hub with `{proxy}`. Noa's own connection does
+not use it: noa@hub.example:2222 has to be reachable directly.
+"
+            );
+            assert_eq!(joined(&format!("{proxy}\\n")), text);
         }
     }
 
@@ -1007,12 +998,12 @@ Add these lines to /me/config:
             ),
         ] {
             let fixture = Fixture::new();
-            let ssh = fixture.ssh(resolved, 0, 0);
+            let ssh = fixture.ssh(resolved, "exit 0");
             let joined = fixture.joins("join hub --name home", &ssh).unwrap();
             assert_eq!(joined.hub.to_string(), address);
         }
         let fixture = Fixture::new();
-        let ssh = fixture.ssh("user a b\\nhostname hub\\nport 22\\n", 0, 0);
+        let ssh = fixture.ssh("user a b\\nhostname hub\\nport 22\\n", "exit 0");
         let error = fixture.joins("join hub --name home", &ssh).unwrap_err();
         assert!(error.contains("remote-hub cannot hold that"), "{error}");
         assert_eq!(fixture.ssh_log().len(), 1);
@@ -1020,11 +1011,11 @@ Add these lines to /me/config:
 
     #[test]
     fn a_failed_join_says_what_to_do_and_repeats_nothing_of_the_hub() {
-        for (open, enroll, texts) in [
-            (255, 0, &["ssh could not log in to noa@hub"][..]),
+        for (enroll, texts) in [
+            ("exit 255", &["ssh could not log in to noa@hub"][..]),
+            ("exit 255", &["broke before noa-hub answered"]),
             (
-                0,
-                1,
+                "exit 1",
                 &[
                     "did not register home",
                     "choose another --name",
@@ -1032,15 +1023,15 @@ Add these lines to /me/config:
                     "noa-hub enroll --name home --key 'ssh-ed25519 ",
                 ],
             ),
-            (0, 2, &["install the noa-hub of version"]),
-            (0, 127, &["cannot run noa-hub", "--noa-hub PATH"]),
-            (0, 255, &["broke before noa-hub answered"]),
+            ("exit 2", &["install the noa-hub of version"]),
+            ("exit 127", &["cannot run noa-hub", "--noa-hub PATH"]),
+            ("exec cat /dev/zero", &["broke before noa-hub answered"]),
         ] {
             let fixture = Fixture::new();
-            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", open, enroll);
+            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", enroll);
             let error = fixture.joins("join noa@hub --name home", &ssh).unwrap_err();
             for text in texts {
-                assert!(error.contains(text), "{open} {enroll}: {error}");
+                assert!(error.contains(text), "{enroll}: {error}");
             }
             assert!(!error.contains('\x1b'), "{error:?}");
         }
@@ -1208,6 +1199,8 @@ Waiting for approval
         let (_, out) = fixture.run("approve viewer office", Some("no\n"));
         let changed = format!("Its key changed. Approved before:\n  {FINGERPRINT}\n");
         assert!(out.contains(&changed), "{out}");
+        let new = format!("Compare the new fingerprint, {OTHER_FINGERPRINT}, not the old one,");
+        assert!(out.contains(&new), "{out}");
     }
 
     #[test]

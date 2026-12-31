@@ -8,6 +8,7 @@ use crate::wait::EndedByShutdown;
 
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const GOOD_AFTER: Duration = Duration::from_secs(2);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 
 pub(crate) struct Backoff {
@@ -20,6 +21,9 @@ impl Backoff {
     }
 
     pub(crate) fn wait_after(&mut self, online: Duration) -> Duration {
+        if (GOOD_AFTER..STABLE_AFTER).contains(&online) {
+            return self.next;
+        }
         if online >= STABLE_AFTER {
             self.next = FIRST_WAIT;
         }
@@ -78,6 +82,19 @@ mod tests {
         assert_eq!(waits(59, 1), [30]);
         assert_eq!(waits(60, 1), [1]);
         assert_eq!(waits(0, 2), [2, 4]);
+    }
+
+    #[test]
+    fn the_loss_of_a_link_that_was_good_is_no_failure_to_connect() {
+        let mut backoff = Backoff::new();
+        let mut waits = |online, count| -> Vec<u64> {
+            (0..count)
+                .map(|_| backoff.wait_after(Duration::from_secs(online)).as_secs())
+                .collect()
+        };
+        assert_eq!(waits(2, 5), [1, 1, 1, 1, 1]);
+        assert_eq!(waits(1, 2), [1, 2]);
+        assert_eq!(waits(10, 3), [4, 4, 4]);
     }
 
     fn read(bytes: &[u8]) -> Vec<Result<u32, ErrorKind>> {

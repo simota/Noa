@@ -15,7 +15,9 @@ mod writer;
 pub use data::PtyData;
 pub use metrics::{PaneMetrics, ProcRecord, ProcSnapshot, foreground_tree};
 pub use pty::{ForegroundProcessProbe, ProcessStart, Pty, PtyConfig};
-pub use writer::{BudgetedWrite, PtyWriteBudget, PtyWriter, WRITE_BYTE_CAP, WRITE_MIN_CHARGE};
+pub use writer::{
+    BudgetedWrite, PtyWriteBudget, PtyWriter, WRITE_BYTE_CAP, WRITE_MIN_CHARGE, WriteGate,
+};
 
 /// An event emitted by the PTY reader thread.
 #[derive(Debug)]

@@ -132,18 +132,23 @@ impl PtyInputQueue {
     /// main-thread input fast path — keystrokes must not wait out the io
     /// thread's output batch). `None` means the pane is at
     /// [`PTY_INPUT_PENDING_BYTE_CAP`] and the input must be dropped, exactly
-    /// as [`queue`](Self::queue) would return [`QueueInputResult::Dropped`].
-    /// The returned wrapper shares this pane's budget with `queue`, so both
+    /// as raw attach input would be. The returned wrapper shares this pane's
+    /// budget with [`queue_reserved`](Self::queue_reserved), so both
     /// paths are capped together.
     pub(crate) fn reserve(&self, input: PtyInput) -> Option<QueuedPtyInput> {
         self.budget.reserve(input).ok()
     }
 
-    /// Queue `input` behind every byte accepted before it, blocking never.
+    #[cfg(test)]
     pub(crate) fn queue(&self, input: PtyInput) -> QueueInputResult {
-        let Ok(input) = self.budget.reserve(input) else {
-            return QueueInputResult::Dropped;
-        };
+        match self.reserve(input) {
+            Some(input) => self.queue_reserved(input),
+            None => QueueInputResult::Dropped,
+        }
+    }
+
+    /// Queue `input` behind every byte accepted before it, blocking never.
+    pub(super) fn queue_reserved(&self, input: QueuedPtyInput) -> QueueInputResult {
         let mut overflow = self.overflow.lock();
         if overflow.drainer_active {
             overflow.park(input);

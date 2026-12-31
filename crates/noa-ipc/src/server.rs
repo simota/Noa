@@ -31,10 +31,8 @@ pub const TOO_MANY_CONNECTIONS_REASON: &str = "too many connections";
 /// or message is over [`MAX_WS_FRAME_SIZE`]/[`MAX_WS_MESSAGE_SIZE`].
 pub const MESSAGE_TOO_BIG_REASON: &str = "message too big";
 
-/// How long a connection closed for an oversized frame keeps reading (and
-/// discarding) the rest of it, so closing the socket with unread input does
-/// not reset the connection before the client reads the close frame.
-const OVERSIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long [`close_and_drain`] keeps reading.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Most pane ids one `noa.subscribe` may filter on. Each id is kept per
 /// subscription and scanned on every broadcast while the connection map is
@@ -93,6 +91,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// channel never carries JSON-RPC frames, so the noa error code is surfaced in
 /// a policy-violation close frame instead.
 pub const ATTACH_HANDSHAKE_CLOSE_REASON: &str = "-32008 attach handshake failure";
+
+pub const ATTACH_TAKEN_OVER_CLOSE_REASON: &str = "attach taken over by another client";
 
 const ATTACH_PATH: &str = "/attach";
 const ATTACH_READ_POLL: Duration = Duration::from_millis(1);
@@ -1063,25 +1063,35 @@ fn refuse_connection(stream: TcpStream, handshake_timeout: Duration) -> io::Resu
     Ok(())
 }
 
-/// Ends a control connection whose client sent a frame or message over the
-/// size bounds: close with 1009 Message Too Big, then discard the rest of
-/// the oversized frame (for at most [`OVERSIZE_DRAIN_TIMEOUT`]) so closing
-/// with unread input does not reset the socket before the client has read
-/// the close frame.
 fn close_too_big(ws: &mut tungstenite::WebSocket<DeadlineStream>) -> io::Result<()> {
+    close_and_drain(ws, CloseCode::Size, MESSAGE_TOO_BIG_REASON)
+}
+
+fn close_taken_over(ws: &mut tungstenite::WebSocket<DeadlineStream>) -> io::Result<()> {
+    close_and_drain(ws, CloseCode::Policy, ATTACH_TAKEN_OVER_CLOSE_REASON)
+}
+
+/// Closes a connection whose client may still be sending, then discards its
+/// input (for at most [`CLOSE_DRAIN_TIMEOUT`]) so closing with unread input
+/// does not reset the socket before the client has read the close frame.
+fn close_and_drain(
+    ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    code: CloseCode,
+    reason: &'static str,
+) -> io::Result<()> {
     let frame = CloseFrame {
-        code: CloseCode::Size,
-        reason: Cow::Borrowed(MESSAGE_TOO_BIG_REASON),
+        code,
+        reason: Cow::Borrowed(reason),
     };
     match ws.close(Some(frame)) {
         Ok(()) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {}
         Err(err) => return Err(ws_err_to_io(err)),
     }
     // Read the raw socket, not through the `DeadlineStream`, whose expired
-    // hello deadline would fail every read at once; its 50 ms read timeout
-    // paces the loop.
+    // hello deadline would fail every read at once; its read timeout paces
+    // the loop.
     let mut raw = &*ws.get_ref().inner;
-    let deadline = Instant::now() + OVERSIZE_DRAIN_TIMEOUT;
+    let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
     let mut buf = [0u8; 64 * 1024];
     while Instant::now() < deadline {
         match io::Read::read(&mut raw, &mut buf) {
@@ -1104,6 +1114,7 @@ struct ActiveAttachGuard {
 
 impl Drop for ActiveAttachGuard {
     fn drop(&mut self) {
+        self.registry.forget_takeover(self.identity);
         if self.registry.release_generation(self.identity) {
             let _ = self
                 .backend
@@ -1136,14 +1147,21 @@ fn run_attach_connection(
     });
     let Some(opened) = opened else {
         let _ = backend.detach_attach(identity.pane, identity.generation);
-        return close_attach_failure(ws);
+        return if registry.was_taken_over(identity) {
+            close_taken_over(ws)
+        } else {
+            close_attach_failure(ws)
+        };
     };
     let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
-    send_attach_seed(ws, &seed)?;
-
-    run_raw_loop(ws, backend, registry, shutdown, identity, receiver)
+    let served = send_attach_seed(ws, &seed)
+        .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver));
+    if registry.was_taken_over(identity) {
+        return close_taken_over(ws);
+    }
+    served
 }
 
 fn authenticate_attach(
@@ -2166,20 +2184,25 @@ fn handle_attach(
 ) -> Result<Value, RpcFail> {
     let p: AttachParams = serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
     backend.validate_attach(p.pane_id.0)?;
-    let reservation = attach_registry
-        .reserve(p.pane_id.0)
-        .map_err(|err| match err {
-            ReserveError::Conflict => RpcFail::new(
-                ErrorCode::AttachConflict,
-                "pane already has an attach lease",
-            ),
-            ReserveError::ServerStopped => {
-                RpcFail::new(ErrorCode::Internal, "server is shutting down")
-            }
-        })?;
+    let reserved = if p.takeover {
+        attach_registry.take_over(p.pane_id.0)
+    } else {
+        attach_registry.reserve(p.pane_id.0)
+    };
+    let reservation = reserved.map_err(|err| match err {
+        ReserveError::Conflict => RpcFail {
+            code: ErrorCode::AttachConflict,
+            message: "pane already has an attach lease".to_string(),
+            data: Some(serde_json::json!({ "takeover": true })),
+        },
+        ReserveError::ServerStopped => RpcFail::new(ErrorCode::Internal, "server is shutting down"),
+    })?;
     session
         .attach_leases
         .insert(p.pane_id.0, reservation.identity);
+    if p.takeover {
+        let _ = backend.hand_over_attach(p.pane_id.0, reservation.identity.generation);
+    }
     let attach_url = format!("ws://{}{ATTACH_PATH}", session.attach_authority);
     Ok(serde_json::to_value(AttachResult {
         attach_token: reservation.token,
@@ -2232,7 +2255,7 @@ fn handle_resize_pane(
             )
         })?;
     let resize = attach_registry.with_current_lease(identity, || {
-        backend.resize_pane(p.pane_id.0, p.cols, p.rows)
+        backend.resize_pane(p.pane_id.0, identity.generation, p.cols, p.rows)
     });
     let Some(resize) = resize else {
         return Err(RpcFail::new(

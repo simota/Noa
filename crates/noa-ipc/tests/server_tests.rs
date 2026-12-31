@@ -166,7 +166,13 @@ impl IpcBackend for MockBackend {
         Ok(())
     }
 
-    fn resize_pane(&self, pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        pane: PaneRef,
+        _generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.resized.lock().unwrap().push((pane, cols, rows));
         Ok(())
     }

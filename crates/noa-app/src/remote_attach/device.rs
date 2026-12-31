@@ -9,8 +9,9 @@ use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 
 use super::{
-    AttachTransport, ConnectionFactory, ControlTransport, RemoteConnectionCredentials,
-    RemoteEndpoint, RemoteToken, TransportFailure, is_another_instance,
+    AttachFailure, AttachTransport, ConnectionFactory, ControlTransport,
+    RemoteConnectionCredentials, RemoteEndpoint, RemoteToken, TransportFailure,
+    is_another_instance,
 };
 
 const DEVICE_PREFIX: &str = "device:";
@@ -242,7 +243,7 @@ impl<A: AttachTransport> AttachTransport for AttachOverRoute<'_, A> {
         self.attach_if_route_holds()?.send_raw(bytes)
     }
 
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         self.attach_if_route_holds()?.poll_raw()
     }
 

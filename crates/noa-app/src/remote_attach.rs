@@ -42,6 +42,7 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 2;
 /// Bounds the connection manager's idle raw read so queued input is serviced
 /// at the same cadence as the server-side attach reader.
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
+const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DISCONNECTED_GENERATION: u64 = 0;
 const MAX_COMMANDS_PER_POLL: usize = 64;
@@ -560,6 +561,27 @@ impl ConnectionNotifier for WinitConnectionNotifier {
 
 struct TransportFailure;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachFailure {
+    Transport,
+    TakenOver,
+}
+
+impl From<TransportFailure> for AttachFailure {
+    fn from(_: TransportFailure) -> Self {
+        Self::Transport
+    }
+}
+
+impl From<noa_ipc::ClientError> for AttachFailure {
+    fn from(error: noa_ipc::ClientError) -> Self {
+        match error {
+            noa_ipc::ClientError::AttachTakenOver => Self::TakenOver,
+            _ => Self::Transport,
+        }
+    }
+}
+
 enum ScrollbackFetchFailure {
     Transient,
     ReadScopeDenied,
@@ -620,7 +642,7 @@ trait ControlTransport {
         &mut self,
         pane_id: u64,
         reservation: &Self::Reservation,
-    ) -> Result<Self::Attach, TransportFailure>;
+    ) -> Result<Self::Attach, AttachFailure>;
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure>;
     fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), TransportFailure>;
     fn get_scrollback(
@@ -632,7 +654,7 @@ trait ControlTransport {
 trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure>;
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
@@ -688,9 +710,9 @@ impl ControlTransport for noa_ipc::Client {
         &mut self,
         pane_id: u64,
         reservation: &Self::Reservation,
-    ) -> Result<Self::Attach, TransportFailure> {
+    ) -> Result<Self::Attach, AttachFailure> {
         noa_ipc::Client::open_reserved_attach(self, pane_id, reservation)
-            .map_err(|_| TransportFailure)
+            .map_err(AttachFailure::from)
     }
 
     fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure> {
@@ -725,8 +747,8 @@ impl AttachTransport for noa_ipc::AttachClient {
         noa_ipc::AttachClient::send_raw(self, bytes).map_err(|_| TransportFailure)
     }
 
-    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
-        noa_ipc::AttachClient::poll_raw(self).map_err(|_| TransportFailure)
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
+        noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
@@ -1305,6 +1327,10 @@ fn run_connection_manager<F, C, N>(
                 scheduled_retry = true;
                 continue;
             }
+            Err(EstablishFailure::TakenOver) => {
+                publish_state(&state, RemoteAttachState::Detached, &notifier);
+                continue;
+            }
             Err(EstablishFailure::Transport) => {
                 if scheduled_retry {
                     retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
@@ -1327,7 +1353,12 @@ fn run_connection_manager<F, C, N>(
             && control.resize_pane(remote_pane_id, latest_size).is_err()
         {
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
+            let outcome = outcome_of_refused_request(&mut attach, &shutdown);
             close_attached_connection(remote_pane_id, &mut control, &mut attach);
+            if matches!(outcome, ConnectedOutcome::TakenOver) {
+                publish_state(&state, RemoteAttachState::Detached, &notifier);
+                continue;
+            }
             if scheduled_retry {
                 retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
             } else {
@@ -1369,6 +1400,10 @@ fn run_connection_manager<F, C, N>(
         }
         if matches!(outcome, ConnectedOutcome::Shutdown) || shutdown.load(Ordering::Acquire) {
             break;
+        }
+        if matches!(outcome, ConnectedOutcome::TakenOver) {
+            publish_state(&state, RemoteAttachState::Detached, &notifier);
+            continue;
         }
         publish_state(&state, RemoteAttachState::disconnected(), &notifier);
         scheduled_retry = true;
@@ -1716,11 +1751,21 @@ enum EstablishFailure {
     /// process from the one `expected_instance` was attached under. Nothing
     /// was reserved or resized; the caller must stop auto-reconnecting.
     ServerReplaced,
+    TakenOver,
 }
 
 impl From<TransportFailure> for EstablishFailure {
     fn from(_: TransportFailure) -> Self {
         Self::Transport
+    }
+}
+
+impl From<AttachFailure> for EstablishFailure {
+    fn from(failure: AttachFailure) -> Self {
+        match failure {
+            AttachFailure::Transport => Self::Transport,
+            AttachFailure::TakenOver => Self::TakenOver,
+        }
     }
 }
 
@@ -1856,13 +1901,15 @@ where
                         && *size != applied_size
                     {
                         if control.resize_pane(pane_id, *size).is_err() {
-                            return ConnectedOutcome::Disconnected;
+                            return outcome_of_refused_request(attach, shutdown);
                         }
                         applied_size = *size;
                     }
                     match service_connected_command(command, generation, pane_id, control, attach) {
                         CommandOutcome::Continue => {}
-                        CommandOutcome::Disconnected => return ConnectedOutcome::Disconnected,
+                        CommandOutcome::Disconnected => {
+                            return outcome_of_refused_request(attach, shutdown);
+                        }
                         CommandOutcome::Shutdown => return ConnectedOutcome::Shutdown,
                     }
                 }
@@ -1873,7 +1920,7 @@ where
         let latest_size = *desired_size.lock();
         if latest_size != applied_size {
             if control.resize_pane(pane_id, latest_size).is_err() {
-                return ConnectedOutcome::Disconnected;
+                return outcome_of_refused_request(attach, shutdown);
             }
             applied_size = latest_size;
         }
@@ -1911,16 +1958,32 @@ where
                         HeartbeatAction::Wait => {}
                         HeartbeatAction::SendPing => {
                             if attach.send_ping().is_err() {
-                                return ConnectedOutcome::Disconnected;
+                                return outcome_of_refused_request(attach, shutdown);
                             }
                         }
                         HeartbeatAction::TimedOut => return ConnectedOutcome::Disconnected,
                     }
                 }
             }
-            Err(_) => return ConnectedOutcome::Disconnected,
+            Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
+            Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
         }
     }
+}
+
+fn outcome_of_refused_request(
+    attach: &mut impl AttachTransport,
+    shutdown: &AtomicBool,
+) -> ConnectedOutcome {
+    let deadline = Instant::now() + CLOSE_REASON_TIMEOUT;
+    while Instant::now() < deadline && !shutdown.load(Ordering::Acquire) {
+        match attach.poll_raw() {
+            Ok(_) => {}
+            Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
+            Err(AttachFailure::Transport) => break,
+        }
+    }
+    ConnectedOutcome::Disconnected
 }
 
 /// Redraw decision for one fed remote batch: whether to paint now, and the
@@ -1953,6 +2016,7 @@ fn remote_redraw_decision(
 
 enum ConnectedOutcome {
     Disconnected,
+    TakenOver,
     Shutdown,
 }
 
@@ -2253,6 +2317,7 @@ mod tests {
         poll_timeout: Option<Duration>,
         raw: VecDeque<Vec<u8>>,
         fail_poll: bool,
+        is_taken_over: bool,
         closed: bool,
         events: Option<Arc<Mutex<Vec<&'static str>>>>,
         ping_count: usize,
@@ -2272,15 +2337,20 @@ mod tests {
         }
 
         fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure> {
+            if self.is_taken_over {
+                return Err(TransportFailure);
+            }
             self.sent.push(bytes.to_vec());
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             if let Some(bytes) = self.raw.pop_front() {
                 Ok(Some(bytes))
+            } else if self.is_taken_over {
+                Err(AttachFailure::TakenOver)
             } else if self.fail_poll {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(None)
             }
@@ -2359,8 +2429,8 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            self.attach.take().ok_or(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            self.attach.take().ok_or(AttachFailure::Transport)
         }
 
         fn detach(&mut self, pane_id: u64) -> Result<(), TransportFailure> {
@@ -2501,8 +2571,8 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            self.attach.take().ok_or(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            self.attach.take().ok_or(AttachFailure::Transport)
         }
 
         fn detach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
@@ -2538,7 +2608,7 @@ mod tests {
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             Ok(None)
         }
 
@@ -2657,7 +2727,7 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
+        ) -> Result<Self::Attach, AttachFailure> {
             self.events.lock().push("raw_open");
             Ok(ConnectedRecordingAttach {
                 events: Arc::clone(&self.events),
@@ -2694,9 +2764,9 @@ mod tests {
             Ok(())
         }
 
-        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
             if self.disconnect_on_poll {
-                Err(TransportFailure)
+                Err(AttachFailure::Transport)
             } else {
                 Ok(None)
             }
@@ -3508,8 +3578,8 @@ mod tests {
             &mut self,
             _pane_id: u64,
             _reservation: &Self::Reservation,
-        ) -> Result<Self::Attach, TransportFailure> {
-            Err(TransportFailure)
+        ) -> Result<Self::Attach, AttachFailure> {
+            Err(AttachFailure::Transport)
         }
 
         fn detach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
@@ -3971,6 +4041,46 @@ mod tests {
             ConnectedOutcome::Disconnected
         ));
         assert_eq!(*events.lock(), ["resize", "input"]);
+    }
+
+    #[test]
+    fn a_request_refused_after_a_takeover_does_not_hide_the_reason() {
+        let mut attach = FakeAttach {
+            raw: VecDeque::from([b"output before the close".to_vec()]),
+            is_taken_over: true,
+            ..FakeAttach::default()
+        };
+        let size = GridSize::new(80, 24);
+        let (command_tx, command_rx) = crossbeam_channel::bounded(1);
+        command_tx
+            .send(RemoteCommand::Input {
+                generation: 1,
+                size,
+                bytes: test_budgeted(b"typed"),
+            })
+            .unwrap();
+
+        assert!(matches!(
+            run_connected(
+                7,
+                1,
+                &mut FakeControl::default(),
+                &mut attach,
+                &terminal(),
+                &mut noa_vt::Stream::new(),
+                &FakeNotifier::default(),
+                &command_rx,
+                &AtomicU64::new(1),
+                &Mutex::new(()),
+                &AtomicBool::new(false),
+                &Arc::new(Mutex::new(None)),
+                &AtomicU64::new(DISCONNECTED_GENERATION),
+                &crossbeam_channel::bounded(1).0,
+                &Mutex::new(size),
+                size,
+            ),
+            ConnectedOutcome::TakenOver
+        ));
     }
 
     #[test]

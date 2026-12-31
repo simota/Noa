@@ -654,8 +654,14 @@ impl App {
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)
                 .map(IpcActionReply::NewPane),
-            IpcActionKind::ResizePane { pane, cols, rows } => {
+            IpcActionKind::ResizePane {
+                pane,
+                generation,
+                cols,
+                rows,
+            } => {
                 let (window_id, pane_id) = self.resolve_ipc_pane(pane)?;
+                let attach = self.ipc_shared.lock().resolve_attach_pane(pane)?;
                 let surface = self
                     .windows
                     .get_mut(&window_id)
@@ -670,7 +676,8 @@ impl App {
                     }
                 };
                 apply_attach_grid_first_resize(
-                    &surface.terminal,
+                    &attach,
+                    generation,
                     &mut surface.grid_size,
                     GridSize::new(cols, rows),
                     |size| {
@@ -1675,17 +1682,24 @@ fn stale_registry_keys<'a>(
 }
 
 fn apply_attach_grid_first_resize(
-    terminal: &Arc<Mutex<Terminal>>,
+    attach: &crate::ipc_bridge::IpcAttachPane,
+    generation: u64,
     current_size: &mut GridSize,
     new_size: GridSize,
     dispatch_pty_resize: impl FnOnce(GridSize) -> Result<(), noa_ipc::IpcError>,
 ) -> Result<(), noa_ipc::IpcError> {
-    if *current_size == new_size {
-        return Ok(());
+    let resized = attach.apply_to_terminal(generation, |terminal| {
+        if *current_size == new_size {
+            return false;
+        }
+        *current_size = new_size;
+        terminal.resize(new_size);
+        true
+    })?;
+    if resized {
+        dispatch_pty_resize(new_size)?;
     }
-    *current_size = new_size;
-    terminal.lock().resize(new_size);
-    dispatch_pty_resize(new_size)
+    Ok(())
 }
 
 /// Map a pty input queue outcome onto the `noa.sendText` reply. `Queued` and
@@ -1713,14 +1727,28 @@ mod attach_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    fn attach_pane(
+        terminal: &Arc<Mutex<Terminal>>,
+    ) -> (
+        crate::ipc_bridge::IpcAttachPane,
+        crate::io_thread::RawAttachTap,
+    ) {
+        let tap = crate::io_thread::RawAttachTap::default();
+        let (input, _) = crate::io_thread::input_channel();
+        let attach = crate::ipc_bridge::IpcAttachPane::new(terminal.clone(), tap.clone(), input);
+        (attach, tap)
+    }
+
     #[test]
     fn attach_resize_dispatch_observes_grid_already_resized() {
         let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
         let mut current_size = GridSize::new(80, 24);
         let dispatched = AtomicBool::new(false);
+        let (attach, _tap) = attach_pane(&terminal);
 
         apply_attach_grid_first_resize(
-            &terminal,
+            &attach,
+            1,
             &mut current_size,
             GridSize::new(120, 40),
             |size| {
@@ -1733,6 +1761,36 @@ mod attach_tests {
 
         assert!(dispatched.load(Ordering::SeqCst));
         assert_eq!(current_size, GridSize::new(120, 40));
+    }
+
+    #[test]
+    fn a_queued_resize_of_an_older_generation_leaves_the_grid_as_it_is() {
+        let size = GridSize::new(80, 24);
+        let terminal = Arc::new(Mutex::new(Terminal::new(size)));
+        let (attach, tap) = attach_pane(&terminal);
+        let mut current_size = size;
+        let queued = |generation, current_size: &mut GridSize| {
+            apply_attach_grid_first_resize(
+                &attach,
+                generation,
+                current_size,
+                GridSize::new(120, 40),
+                |_| Ok(()),
+            )
+        };
+
+        tap.detach(2);
+        for former in [1, 2] {
+            assert!(matches!(
+                queued(former, &mut current_size),
+                Err(noa_ipc::IpcError::PaneClosed)
+            ));
+            assert_eq!(current_size, size);
+            assert_eq!(terminal.lock().size, size);
+        }
+
+        queued(3, &mut current_size).unwrap();
+        assert_eq!(terminal.lock().size, GridSize::new(120, 40));
     }
 
     #[test]

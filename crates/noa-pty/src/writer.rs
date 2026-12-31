@@ -8,6 +8,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, TryRecvError};
+use parking_lot::{Mutex, MutexGuard};
 
 /// How recently the last pty write must have completed for the writer
 /// thread to spin-poll before parking. Mirrors the io thread's hot-traffic
@@ -47,10 +48,70 @@ impl Drop for WriteReservation {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct WriteGate {
+    oldest_admitted_generation: Arc<Mutex<u64>>,
+}
+
+impl WriteGate {
+    pub fn revoke_before(&self, generation: u64) {
+        let mut oldest = self.oldest_admitted_generation.lock();
+        *oldest = generation.max(*oldest);
+    }
+}
+
+#[derive(Clone)]
+struct WritePass {
+    gate: WriteGate,
+    generation: u64,
+}
+
+impl WritePass {
+    fn hold_unless_revoked(&self) -> Option<MutexGuard<'_, u64>> {
+        let oldest = self.gate.oldest_admitted_generation.lock();
+        (self.generation >= *oldest).then_some(oldest)
+    }
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Default)]
+struct SentPaste {
+    is_open: bool,
+    pass: Option<WritePass>,
+    tail: Vec<u8>,
+}
+
+impl SentPaste {
+    fn record(&mut self, pass: Option<&WritePass>, written: &[u8]) {
+        let mut sent = std::mem::take(&mut self.tail);
+        sent.extend_from_slice(written);
+        for marker in sent.windows(PASTE_START.len()) {
+            if marker == PASTE_START {
+                self.is_open = true;
+                self.pass = pass.cloned();
+            } else if marker == PASTE_END {
+                self.is_open = false;
+            }
+        }
+        self.tail = sent.split_off(sent.len().saturating_sub(PASTE_START.len() - 1));
+    }
+
+    fn is_cut_off(&self) -> bool {
+        self.is_open
+            && self
+                .pass
+                .as_ref()
+                .is_some_and(|pass| pass.hold_unless_revoked().is_none())
+    }
+}
+
 /// Keeps a byte reservation alive through upstream queues and the real write.
 pub struct BudgetedWrite<T> {
     data: T,
     reservation: WriteReservation,
+    pass: Option<WritePass>,
 }
 
 impl<T: AsRef<[u8]>> AsRef<[u8]> for BudgetedWrite<T> {
@@ -64,6 +125,17 @@ impl<T> BudgetedWrite<T> {
         BudgetedWrite {
             data: f(self.data),
             reservation: self.reservation,
+            pass: self.pass,
+        }
+    }
+
+    pub fn revocable_by(self, gate: &WriteGate, generation: u64) -> Self {
+        BudgetedWrite {
+            pass: Some(WritePass {
+                gate: gate.clone(),
+                generation,
+            }),
+            ..self
         }
     }
 }
@@ -94,7 +166,11 @@ impl PtyWriteBudget {
 
     pub fn reserve<T: AsRef<[u8]>>(&self, data: T) -> Result<BudgetedWrite<T>, T> {
         match self.reserve_len(data.as_ref().len()) {
-            Some(reservation) => Ok(BudgetedWrite { data, reservation }),
+            Some(reservation) => Ok(BudgetedWrite {
+                data,
+                reservation,
+                pass: None,
+            }),
             None => Err(data),
         }
     }
@@ -151,6 +227,20 @@ impl PtyWriter {
             .name("noa-pty-writer".into())
             .spawn(move || {
                 let mut last_write_at: Option<Instant> = None;
+                let mut sent_paste = SentPaste::default();
+                let mut write = |bytes: &[u8], pass: Option<&WritePass>| {
+                    let written = write_all_pollout(
+                        &mut writer,
+                        &poll_fd,
+                        bytes,
+                        pass,
+                        &thread_stopped,
+                        #[cfg(unix)]
+                        std::os::fd::AsRawFd::as_raw_fd(&cancel),
+                    )?;
+                    writer.flush()?;
+                    io::Result::Ok(written)
+                };
                 while !thread_stopped.load(Ordering::Acquire) {
                     let request = match rx.try_recv() {
                         Ok(request) => request,
@@ -182,15 +272,19 @@ impl PtyWriter {
                     let Some(request) = request else {
                         return;
                     };
-                    if let Err(err) = write_all_pollout(
-                        &mut writer,
-                        &poll_fd,
-                        request.as_ref(),
-                        &thread_stopped,
-                        #[cfg(unix)]
-                        std::os::fd::AsRawFd::as_raw_fd(&cancel),
-                    )
-                    .and_then(|()| writer.flush())
+                    let end_of_cut_off_paste: &[u8] = if sent_paste.is_cut_off() {
+                        PASTE_END
+                    } else {
+                        &[]
+                    };
+                    let pass = request.0.pass.as_ref();
+                    if let Err(err) = [(end_of_cut_off_paste, None), (request.as_ref(), pass)]
+                        .into_iter()
+                        .try_for_each(|(bytes, pass)| {
+                            let written = write(bytes, pass)?;
+                            sent_paste.record(pass, &bytes[..written]);
+                            Ok::<_, io::Error>(())
+                        })
                     {
                         if !thread_stopped.load(Ordering::Acquire) {
                             log::warn!("pty writer thread stopping: {err}");
@@ -220,6 +314,7 @@ impl PtyWriter {
         self.send(WriteRequest(BudgetedWrite {
             data: Box::new(Box::<[u8]>::from(data)),
             reservation,
+            pass: None,
         }))
     }
 
@@ -303,10 +398,12 @@ fn queue_full() -> io::Error {
 fn write_all_pollout(
     writer: &mut Box<dyn Write + Send>,
     #[cfg_attr(not(unix), allow(unused_variables))] poll_fd: &Option<std::os::fd::OwnedFd>,
-    mut buf: &[u8],
+    bytes: &[u8],
+    pass: Option<&WritePass>,
     stopped: &AtomicBool,
     #[cfg(unix)] cancel: std::os::fd::RawFd,
-) -> io::Result<()> {
+) -> io::Result<usize> {
+    let mut buf = bytes;
     while !buf.is_empty() {
         if stopped.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -314,7 +411,14 @@ fn write_all_pollout(
                 "pty writer stopped",
             ));
         }
-        match writer.write(buf) {
+        let result = {
+            let held = pass.map(WritePass::hold_unless_revoked);
+            if matches!(held, Some(None)) {
+                break;
+            }
+            writer.write(buf)
+        };
+        match result {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -338,7 +442,7 @@ fn write_all_pollout(
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(bytes.len() - buf.len())
 }
 
 impl std::fmt::Debug for PtyWriter {
@@ -480,29 +584,110 @@ mod tests {
         assert_eq!(budget.0.load(Ordering::Acquire), 0);
     }
 
+    #[cfg(unix)]
+    struct FullSocket {
+        stream: std::os::unix::net::UnixStream,
+        blocked: Sender<()>,
+    }
+
+    #[cfg(unix)]
+    impl Write for FullSocket {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let result = self.stream.write(bytes);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            {
+                let _ = self.blocked.try_send(());
+            }
+            result
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn socket_writer() -> (PtyWriter, Receiver<()>, std::os::unix::net::UnixStream) {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let fd = stream.try_clone().unwrap().into();
+        let (blocked, is_blocked) = bounded(1);
+        let writer = PtyWriter::spawn(Box::new(FullSocket { stream, blocked }), Some(fd)).unwrap();
+        (writer, is_blocked, peer)
+    }
+
+    #[cfg(unix)]
+    fn read_until(peer: &mut std::os::unix::net::UnixStream, end: &[u8]) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut chunk = [0; 65536];
+        while !received.ends_with(end) {
+            let count = io::Read::read(peer, &mut chunk).unwrap();
+            assert!(count > 0);
+            received.extend_from_slice(&chunk[..count]);
+        }
+        received
+    }
+
+    #[cfg(unix)]
+    fn write_for(writer: &PtyWriter, gate: &WriteGate, generation: u64, bytes: Vec<u8>) {
+        let reserved = writer.budget().reserve(bytes).ok().unwrap();
+        writer
+            .write_reserved(reserved.revocable_by(gate, generation))
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_revoked_write_stops_where_it_is_and_later_writers_follow_a_closed_paste() {
+        let (writer, is_blocked, mut peer) = socket_writer();
+        let gate = WriteGate::default();
+        let paste = [PASTE_START, &[b'a'; WRITE_BYTE_CAP / 2]].concat();
+        write_for(&writer, &gate, 1, paste.clone());
+        write_for(&writer, &gate, 1, b"rest".to_vec());
+        is_blocked.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        gate.revoke_before(2);
+        writer.write(b"local").unwrap();
+        write_for(&writer, &gate, 2, b"owner".to_vec());
+
+        let received = read_until(&mut peer, b"localowner");
+        let kept = received
+            .strip_suffix(&[PASTE_END, b"localowner"].concat()[..])
+            .expect("the paste was left open");
+        assert!(paste.starts_with(kept));
+        assert!(kept.len() < paste.len());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_paste_is_closed_once_and_only_when_it_was_revoked_while_open() {
+        let (writer, _is_blocked, mut peer) = socket_writer();
+        let gate = WriteGate::default();
+        write_for(&writer, &gate, 1, b"\x1b[20".to_vec());
+        write_for(&writer, &gate, 1, b"0~first half".to_vec());
+        read_until(&mut peer, b"first half");
+        writer.write(b"reply").unwrap();
+        assert_eq!(read_until(&mut peer, b"reply"), b"reply");
+
+        gate.revoke_before(2);
+        write_for(&writer, &gate, 1, b"second half\x1b[201~".to_vec());
+        write_for(&writer, &gate, 2, b"owner".to_vec());
+        write_for(&writer, &gate, 2, b"typed".to_vec());
+        assert_eq!(read_until(&mut peer, b"typed"), b"\x1b[201~ownertyped");
+
+        write_for(&writer, &gate, 2, b"\x1b[200~whole\x1b[201~".to_vec());
+        read_until(&mut peer, PASTE_END);
+        gate.revoke_before(3);
+        write_for(&writer, &gate, 3, b"next".to_vec());
+        assert_eq!(read_until(&mut peer, b"next"), b"next");
+    }
+
     #[test]
     #[cfg(unix)]
     fn shutdown_releases_bytes_even_when_a_peer_keeps_the_slave_open() {
-        struct FullSocket {
-            stream: std::os::unix::net::UnixStream,
-            blocked: Sender<()>,
-        }
-        impl Write for FullSocket {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let result = self.stream.write(bytes);
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-                {
-                    let _ = self.blocked.try_send(());
-                }
-                result
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         let (mut stream, _held_peer) = std::os::unix::net::UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         // Fill the kernel buffer first so cancellation must wake POLLOUT,

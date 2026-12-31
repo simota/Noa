@@ -6,7 +6,7 @@
 //! the synthetic seed under its own single terminal lock, then returns the
 //! seed before the server performs any WebSocket writes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -89,6 +89,7 @@ struct Issuer {
 struct RegistryState {
     panes: HashMap<PaneRef, LeaseEntry>,
     tokens: HashMap<String, PaneRef>,
+    active_generations_taken_over: HashSet<u64>,
 }
 
 /// Server-owned single-attach registry. Every mutation is generation-aware so
@@ -129,11 +130,25 @@ impl AttachRegistry {
         self.reserve_at(pane, Instant::now())
     }
 
+    pub fn take_over(&self, pane: PaneRef) -> Result<AttachReservation, ReserveError> {
+        self.grant_at(pane, Instant::now(), end_lease_for_takeover)
+    }
+
     fn reserve_at(&self, pane: PaneRef, now: Instant) -> Result<AttachReservation, ReserveError> {
+        self.grant_at(pane, now, |_, _| ())
+    }
+
+    fn grant_at(
+        &self,
+        pane: PaneRef,
+        now: Instant,
+        end_present_lease: impl FnOnce(&mut RegistryState, PaneRef),
+    ) -> Result<AttachReservation, ReserveError> {
         let mut state = self.state.lock();
         if self.issuer.stopped.load(Ordering::Relaxed) {
             return Err(ReserveError::ServerStopped);
         }
+        end_present_lease(&mut state, pane);
         cleanup_expired(&mut state, now);
         if state.panes.contains_key(&pane) {
             return Err(ReserveError::Conflict);
@@ -247,6 +262,20 @@ impl AttachRegistry {
             })
     }
 
+    pub fn was_taken_over(&self, active: LeaseIdentity) -> bool {
+        self.state
+            .lock()
+            .active_generations_taken_over
+            .contains(&active.generation)
+    }
+
+    pub fn forget_takeover(&self, active: LeaseIdentity) {
+        self.state
+            .lock()
+            .active_generations_taken_over
+            .remove(&active.generation);
+    }
+
     /// `None` when `identity` does not own the pane's lease before
     /// `operation`, which then does not run, or no longer owns it after.
     pub fn with_current_lease<T>(
@@ -301,6 +330,15 @@ fn cleanup_expired(state: &mut RegistryState, now: Instant) {
     for pane in expired {
         remove_pane(state, pane);
     }
+}
+
+fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
+    if let Some(entry) = state.panes.get(&pane)
+        && matches!(entry.phase, LeasePhase::Active)
+    {
+        state.active_generations_taken_over.insert(entry.generation);
+    }
+    remove_pane(state, pane);
 }
 
 fn remove_pane(state: &mut RegistryState, pane: PaneRef) {

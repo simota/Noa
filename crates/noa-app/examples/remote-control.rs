@@ -245,11 +245,17 @@ impl IpcBackend for EchoPane {
     }
 
     fn detach_attach(&self, _pane: PaneRef, generation: u64) -> Result<(), IpcError> {
-        self.change(|screen| screen.output.take_if(|(current, _)| *current == generation));
+        self.change(|screen| screen.output.take_if(|(current, _)| *current <= generation));
         Ok(())
     }
 
-    fn resize_pane(&self, _pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.change(|screen| (screen.cols, screen.rows) = (cols, rows));
         self.print(format!("size {cols}x{rows}\r\n").into_bytes())
     }

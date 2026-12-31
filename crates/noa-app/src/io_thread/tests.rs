@@ -244,6 +244,30 @@ fn raw_attach_late_registration_cannot_replace_a_newer_generation() {
 }
 
 #[test]
+fn raw_attach_detach_ends_every_older_generation_for_good() {
+    let raw_attach = RawAttachTap::default();
+    let output = Arc::new(RecordingRawOutput::default());
+    let (input, rx) = input_channel();
+    raw_attach.register_test(1, output.clone()).unwrap();
+
+    assert!(raw_attach.detach(2));
+
+    assert!(output.closed.load(Ordering::SeqCst));
+    assert_eq!(raw_attach.queue_input(1, &input, b"former"), Err(()));
+    assert!(rx.try_recv().is_err(), "a former owner typed");
+    for ended in [1, 2] {
+        assert!(
+            raw_attach
+                .register_test(ended, Arc::new(RecordingRawOutput::default()))
+                .is_err()
+        );
+    }
+    raw_attach
+        .register_test(3, Arc::new(RecordingRawOutput::default()))
+        .unwrap();
+}
+
+#[test]
 fn raw_attach_pane_shutdown_rejects_every_later_generation() {
     let raw_attach = RawAttachTap::default();
     let output = Arc::new(RecordingRawOutput::default());

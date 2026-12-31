@@ -136,7 +136,7 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// both operations under one terminal lock acquisition. This method must
     /// return before any WebSocket write occurs. It can run after the lease
     /// moved on, so it must refuse a `generation` lower than the registered
-    /// one.
+    /// one, or one that [`Self::detach_attach`] ended.
     fn open_attach(
         &self,
         _pane: PaneRef,
@@ -158,14 +158,31 @@ pub trait IpcBackend: Send + Sync + 'static {
         Err(IpcError::Unsupported("write_attach"))
     }
 
-    /// Releases application-owned tap/input state for one generation. The
-    /// default is intentionally idempotent so legacy backends stay compatible.
+    /// Releases application-owned tap/input state for `generation` and every
+    /// older one: of two takeovers in a row, the later may be reported first.
+    /// The default is intentionally idempotent so legacy backends stay
+    /// compatible.
     fn detach_attach(&self, _pane: PaneRef, _generation: u64) -> Result<(), IpcError> {
         Ok(())
     }
 
-    /// Applies grid-first remote resize for an attached pane.
-    fn resize_pane(&self, _pane: PaneRef, _cols: u16, _rows: u16) -> Result<(), IpcError> {
+    /// A takeover gave the pane to `successor`: every older generation ends as
+    /// in [`Self::detach_attach`], and its input that the PTY has not accepted
+    /// is dropped, which a plain detach leaves queued.
+    fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
+        self.detach_attach(pane, successor - 1)
+    }
+
+    /// Applies grid-first remote resize for an attached pane. A backend that
+    /// queues it compares `generation` when it applies the size: the lease
+    /// may have ended since.
+    fn resize_pane(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(), IpcError> {
         Err(IpcError::Unsupported("resize_pane"))
     }
 

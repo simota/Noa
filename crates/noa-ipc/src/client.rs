@@ -31,7 +31,7 @@ use crate::protocol::{
     PanelField, SpawnConfig, SpawnParams, SplitDirection, SplitPlacement, TextSource,
     UpdateSubscriptionParams, WireId,
 };
-use crate::server::ATTACH_HANDSHAKE_CLOSE_REASON;
+use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
 
 type Socket = WebSocket<Stream>;
@@ -740,14 +740,25 @@ impl Client {
         self.request("noa.attach", serde_json::json!({ "paneId": WireId(pane) }))
     }
 
+    /// [`Self::reserve_attach`] for a pane that may have an owner, whose raw
+    /// channel then ends with [`ClientError::AttachTakenOver`]. A server that
+    /// predates takeover answers -32007.
+    pub fn reserve_attach_takeover(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
+        self.request(
+            "noa.attach",
+            serde_json::json!({ "paneId": WireId(pane), "takeover": true }),
+        )
+    }
+
     pub fn attach(&mut self, pane: u64) -> Result<AttachClient, ClientError> {
         let reservation = self.reserve_attach(pane)?;
         self.open_reserved_attach(pane, &reservation)
     }
 
     /// Opens the raw channel for a lease already obtained with
-    /// [`Self::reserve_attach`]. The reservation remains owned by this control
-    /// connection, and a failed raw handshake releases it before returning.
+    /// [`Self::reserve_attach`] or [`Self::reserve_attach_takeover`]. The
+    /// reservation remains owned by this control connection, and a failed raw
+    /// handshake releases it before returning.
     pub fn open_reserved_attach(
         &mut self,
         pane: u64,
@@ -1534,6 +1545,8 @@ pub enum ClientError {
     StaleRevision { current: u64 },
     #[error("{ATTACH_HANDSHAKE_CLOSE_REASON}")]
     AttachHandshakeFailure,
+    #[error("{ATTACH_TAKEN_OVER_CLOSE_REASON}")]
+    AttachTakenOver,
     /// The server is at its connection limit and closed this connection
     /// with 1013 (Try Again Later); retrying later can succeed.
     #[error("the server has too many connections open (websocket closed: {0})")]
@@ -1561,6 +1574,9 @@ impl ClientError {
         match frame {
             Some(frame) if frame.reason.starts_with("-32008") => {
                 ClientError::AttachHandshakeFailure
+            }
+            Some(frame) if frame.reason == ATTACH_TAKEN_OVER_CLOSE_REASON => {
+                ClientError::AttachTakenOver
             }
             Some(frame) if frame.code == CloseCode::Again => {
                 ClientError::TooManyConnections(format!("{} {}", frame.code, frame.reason))

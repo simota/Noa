@@ -6,6 +6,8 @@ use std::any::Any;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -28,6 +30,7 @@ pub struct Settings {
     pub hub: HubAddress,
     pub known_hosts: PathBuf,
     pub directory: PathBuf,
+    pub runtime: PathBuf,
     pub program: PathBuf,
 }
 
@@ -71,6 +74,7 @@ impl Host {
         notices: impl FnMut(Notice) + Send + 'static,
     ) -> HostHandle {
         let (signal, signals) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
         let running = Running {
             trust: TrustStore::new(&settings.directory),
             settings,
@@ -80,9 +84,11 @@ impl Host {
             signals,
             woken: false,
             asked: Vec::new(),
+            stopping: Arc::clone(&stopping),
         };
         HostHandle {
             signal,
+            stopping,
             thread: Some(thread::spawn(move || running.run())),
         }
     }
@@ -90,6 +96,7 @@ impl Host {
 
 pub struct HostHandle {
     signal: Sender<Signal>,
+    stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -101,6 +108,7 @@ impl HostHandle {
 
 impl Drop for HostHandle {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
         let _ = self.signal.send(Signal::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -131,6 +139,7 @@ struct Running<S, N> {
     signals: Receiver<Signal>,
     woken: bool,
     asked: Vec<PendingDevice>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
@@ -172,7 +181,7 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
     }
 
     fn connect(&mut self) -> End {
-        let mut connection = match Connection::start(&self.settings) {
+        let mut connection = match Connection::start(&self.settings, &self.stopping) {
             Ok(connection) => connection,
             Err(error) => {
                 return End::Lost {

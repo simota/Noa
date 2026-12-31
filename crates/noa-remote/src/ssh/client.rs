@@ -5,6 +5,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -103,6 +105,7 @@ fn parse_host(text: &str) -> Option<(String, Option<u16>)> {
 #[derive(Clone, Debug)]
 pub struct Client {
     arguments: Vec<String>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -128,7 +131,14 @@ impl Client {
         }
         let file = config_word(&client_path(key.file())?);
         push_option(&mut arguments, &format!("IdentityFile={file}"));
-        Ok(Self { arguments })
+        Ok(Self {
+            arguments,
+            stopping: Arc::default(),
+        })
+    }
+
+    pub(crate) fn asking_until(self, stopping: Arc<AtomicBool>) -> Self {
+        Self { stopping, ..self }
     }
 }
 
@@ -142,6 +152,7 @@ struct Link {
     host: String,
     control: PathBuf,
     proxy: Option<String>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -161,6 +172,7 @@ impl Link {
             host,
             control: control.to_owned(),
             proxy: None,
+            stopping: Arc::clone(&client.stopping),
         })
     }
 
@@ -216,7 +228,7 @@ impl Link {
             if let Some(status) = process.status()? {
                 break status;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || self.stopping.load(Ordering::Relaxed) {
                 return Err(SshError::NoAnswer(self.control.clone()));
             }
             thread::sleep(ANSWER_POLL);

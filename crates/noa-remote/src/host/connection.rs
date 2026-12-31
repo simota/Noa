@@ -3,6 +3,8 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,7 +13,7 @@ use super::directory::TemporaryDir;
 use super::{Settings, Signal};
 use crate::hub::{self, Event};
 use crate::reconnect::JsonLines;
-use crate::ssh::{Client, DeviceKey, HubLink, PrivateDir, Process, SshError};
+use crate::ssh::{Client, DeviceKey, HubLink, InnerSshd, PrivateDir, Process, SshError};
 
 const CONTROL: &str = "c";
 const LONGEST_EVENT: usize = 4096;
@@ -25,14 +27,16 @@ pub(super) struct Connection {
     pub(super) key: DeviceKey,
     complaints: Complaints,
     next_ask: Option<Instant>,
-    pub(super) directory: TemporaryDir,
+    pub(super) runtime: PrivateDir,
+    directory: TemporaryDir,
 }
 
 impl Connection {
-    pub(super) fn start(settings: &Settings) -> Result<Self, SshError> {
-        let parent = PrivateDir::open(&settings.directory)?;
-        let key = DeviceKey::load_or_create(parent.path())?;
-        let client = Client::new(&key)?;
+    pub(super) fn start(settings: &Settings, stopping: &Arc<AtomicBool>) -> Result<Self, SshError> {
+        InnerSshd::check_program()?;
+        let runtime = PrivateDir::open(&settings.runtime)?;
+        let key = DeviceKey::load_or_create(&settings.directory)?;
+        let client = Client::new(&key)?.asking_until(Arc::clone(stopping));
         let link = |directory: &TemporaryDir| {
             let known_hosts = &settings.known_hosts;
             HubLink::new(
@@ -43,10 +47,12 @@ impl Connection {
                 CONTROL,
             )
         };
-        for left in TemporaryDir::left_by_dead_processes(&parent) {
-            let _ = link(&left).and_then(|link| link.stop());
+        for left in TemporaryDir::left_by_dead_processes(&runtime) {
+            if left.path().join(CONTROL).exists() {
+                let _ = link(&left).and_then(|link| link.stop());
+            }
         }
-        let directory = TemporaryDir::of_this_process(&parent)?;
+        let directory = TemporaryDir::create(&runtime)?;
         let link = link(&directory)?;
         let complaints = Complaints::new()?;
         Ok(Self {
@@ -56,6 +62,7 @@ impl Connection {
             key,
             complaints,
             next_ask: None,
+            runtime,
             directory,
         })
     }

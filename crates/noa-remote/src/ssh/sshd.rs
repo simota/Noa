@@ -41,6 +41,13 @@ pub struct InnerSshd {
 }
 
 impl InnerSshd {
+    pub(crate) fn check_program() -> Result<(), SshError> {
+        if !Path::new(SSHD).exists() {
+            return Err(SshError::NoSshd);
+        }
+        Ok(())
+    }
+
     pub fn install(
         directory: &PrivateDir,
         key: &DeviceKey,
@@ -48,9 +55,7 @@ impl InnerSshd {
         port: u16,
         command: &ForceCommandEndingWithStdin,
     ) -> Result<Self, SshError> {
-        if !Path::new(SSHD).exists() {
-            return Err(SshError::NoSshd);
-        }
+        Self::check_program()?;
         let user = UserName::current()?;
         let path = |name| directory.path().join(name);
         let text = config(key.file(), &path(KEYS_FILE), &user, port, command)?;

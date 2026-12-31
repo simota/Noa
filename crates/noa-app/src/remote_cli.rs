@@ -929,6 +929,11 @@ mod tests {
 
     const HUB: &str = "NOA_TEST_JOIN_HUB";
 
+    fn is_executable(path: &Path) -> bool {
+        fs::metadata(path)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o100 != 0)
+    }
+
     fn hub_for_the_child_of_a_test(var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
         let hub = var(HUB)?.into_string().ok()?;
         let home = var("HOME")?;
@@ -940,7 +945,7 @@ mod tests {
             .all(|name| var(name).as_ref() == Some(&home));
         let first_on_path = env::split_paths(&var("PATH")?).next()?;
         let finds_the_stand_in =
-            first_on_path.starts_with(root) && first_on_path.join("ssh").is_file();
+            first_on_path.starts_with(root) && is_executable(&first_on_path.join("ssh"));
         (is_temporary && is_only_home && finds_the_stand_in).then_some(hub)
     }
 
@@ -952,7 +957,9 @@ mod tests {
         for directory in [&bin, &outside] {
             fs::create_dir(directory).unwrap();
         }
-        fs::write(bin.join("ssh"), "").unwrap();
+        let ssh = bin.join("ssh");
+        fs::write(&ssh, "").unwrap();
+        fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap();
         let path = |first: &Path| env::join_paths([first, Path::new("/usr/bin")]).unwrap();
         let complete = [
             (HUB, OsString::from("me@myhub:22")),
@@ -979,6 +986,8 @@ mod tests {
         }
         assert_eq!(hub_with("PATH", Some(path(&outside))), None);
         assert_eq!(hub_with("PATH", Some("/usr/bin:/bin".into())), None);
+        fs::set_permissions(&ssh, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(hub_with("", None), None);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use super::super::applescript::is_modifier_key;
 use super::super::*;
 
 impl App {
@@ -494,15 +495,11 @@ impl App {
             self.request_window_redraw(replaced.window_id);
             self.cancel_confirm_action(replaced.action);
         }
-        let named = close_question::Closing::of(&action)
-            .map(|closing| self.sessions_ended_by(closing))
-            .unwrap_or_default();
         self.confirm_dialog = Some(ConfirmDialogSession {
             window_id,
             message,
             hint,
             action,
-            named,
             armed_at,
         });
         self.request_window_redraw(window_id);
@@ -538,26 +535,15 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
-        let remembers = self
-            .confirm_dialog
-            .as_ref()
-            .is_some_and(|session| confirm_action_can_remember(&session.action));
         // Prompts that end sessions: a held key's repeat must not answer the
         // next prompt the previous press just opened ("Review Windows" opens
         // one prompt from another, and falls back to the plain quit or
         // close prompt).
         if event.repeat
-            && self.confirm_dialog.as_ref().is_some_and(|session| {
-                matches!(
-                    session.action,
-                    ConfirmAction::ReviewWindows { .. }
-                        | ConfirmAction::ReviewTab { .. }
-                        | ConfirmAction::Quit
-                        | ConfirmAction::CloseWindow { .. }
-                        | ConfirmAction::CloseTab { .. }
-                        | ConfirmAction::ClosePane { .. }
-                )
-            })
+            && self
+                .confirm_dialog
+                .as_ref()
+                .is_some_and(|session| session.action.ignores_key_repeat())
         {
             return;
         }
@@ -573,21 +559,18 @@ impl App {
                 .confirm_dialog
                 .take_if(|session| matches!(session.action, ConfirmAction::ReviewWindows { .. }))
         {
-            if let Some(closing) = self.outgrown_close_question(&session) {
-                self.ask_to_close(event_loop, closing);
-            } else if let ConfirmAction::ReviewWindows { review, .. } = session.action {
+            if let ConfirmAction::ReviewWindows { review, .. } = session.action {
                 self.end_reviewed_tabs(event_loop, review);
             }
             self.request_window_redraw(window_id);
             return;
         }
-        let (confirm, remember) = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => (true, false),
-            Key::Named(NamedKey::Escape) => (false, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("y") => (true, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("n") => (false, false),
-            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => (true, true),
-            _ => return, // swallow anything else while modal
+        let Some((confirm, remember)) = self
+            .confirm_dialog
+            .as_ref()
+            .and_then(|session| session.action.answer_to(&event.logical_key))
+        else {
+            return;
         };
         if confirm
             && let Some(session) = &self.confirm_dialog
@@ -598,13 +581,13 @@ impl App {
         let Some(session) = self.confirm_dialog.take() else {
             return;
         };
+        if matches!(session.action, ConfirmAction::CloseWithdrawn) {
+            self.held_pane_close_keys.insert(event.physical_key);
+        }
         if remember {
             self.confirm_kitty_clipboard(session.action, true);
         } else if confirm {
-            match self.outgrown_close_question(&session) {
-                Some(closing) => self.ask_to_close(event_loop, closing),
-                None => self.run_confirm_action(event_loop, session.action),
-            }
+            self.run_confirm_action(event_loop, session.action);
         } else {
             self.cancel_confirm_action(session.action);
         }
@@ -650,6 +633,7 @@ impl App {
             }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
+            ConfirmAction::CloseWithdrawn => {}
             ConfirmAction::ReviewWindows { review, tabs } => {
                 self.start_review(event_loop, review, tabs)
             }
@@ -659,6 +643,24 @@ impl App {
                 rest,
                 accepted,
             } => self.accept_reviewed_tab(event_loop, review, tab, rest, accepted),
+        }
+    }
+}
+
+impl ConfirmAction {
+    pub(in crate::app) fn answer_to(&self, key: &Key) -> Option<(bool, bool)> {
+        if matches!(self, Self::CloseWithdrawn) {
+            let is_modifier = matches!(key, Key::Named(named) if is_modifier_key(*named));
+            return (!is_modifier).then_some((false, false));
+        }
+        let remembers = confirm_action_can_remember(self);
+        match key {
+            Key::Named(NamedKey::Enter) => Some((true, false)),
+            Key::Named(NamedKey::Escape) => Some((false, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("y") => Some((true, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("n") => Some((false, false)),
+            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => Some((true, true)),
+            _ => None,
         }
     }
 }

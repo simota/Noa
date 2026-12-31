@@ -233,14 +233,14 @@ impl App {
     /// Ask again for the quit or window close `review` was for, from the
     /// current state of the tabs. Always asks: a window close whose tabs
     /// now run nothing still gets its plain confirmation.
-    pub(super) fn restart_review_request(
+    fn restart_review_request(
         &mut self,
         event_loop: &ActiveEventLoop,
         review: Review,
         after_close: bool,
     ) {
         match review {
-            Review::Quit => self.request_quit(event_loop, close_question::QuitRequest::AskAgain),
+            Review::Quit => self.request_quit(event_loop),
             Review::CloseWindow { group } => {
                 // The focused tab when it is one of the window's, else its
                 // first, brought forward: its prompt must be drawn and get

@@ -4,6 +4,7 @@ mod tests;
 use noa_ipc::IpcError;
 
 use super::*;
+use crate::ipc_bridge::IpcActionReply;
 
 #[derive(Clone, Copy)]
 pub(super) enum KeyboardOwner<'a> {
@@ -72,8 +73,43 @@ fn asks_about(action: &ConfirmAction, place: TabPlace) -> bool {
             }
         }
         ConfirmAction::Quit => true,
-        ConfirmAction::ClipboardWrite { .. } => false,
+        ConfirmAction::ClipboardWrite { .. } | ConfirmAction::CloseWithdrawn => false,
     }
+}
+
+impl ConfirmAction {
+    fn asks_to_close(&self) -> bool {
+        matches!(
+            self,
+            Self::ReviewWindows { .. }
+                | Self::ReviewTab { .. }
+                | Self::Quit
+                | Self::CloseWindow { .. }
+                | Self::CloseTab { .. }
+                | Self::ClosePane { .. }
+        )
+    }
+
+    pub(super) fn ignores_key_repeat(&self) -> bool {
+        self.asks_to_close() || matches!(self, Self::CloseWithdrawn)
+    }
+}
+
+pub(super) fn withdraw_close_question(
+    dialog: &mut Option<ConfirmDialogSession>,
+    change: &Result<IpcActionReply, IpcError>,
+) -> Option<WindowId> {
+    let is_carried_out = matches!(
+        change,
+        Ok(IpcActionReply::NewPane(_) | IpcActionReply::LayoutApplied(_))
+    );
+    let question = dialog
+        .as_mut()
+        .filter(|session| is_carried_out && session.action.asks_to_close())?;
+    question.message = "The windows changed. Close again if you still want to.".to_string();
+    question.hint = "Press any key".to_string();
+    question.action = ConfirmAction::CloseWithdrawn;
+    Some(question.window_id)
 }
 
 pub(super) trait KeyboardHost {

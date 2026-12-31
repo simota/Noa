@@ -264,7 +264,7 @@ A change is carried out whatever the host has focused. One that does not touch t
 
 `movePane` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
 
-A close question at the host ends only the panes that would have ended when it was asked. When a change since then, by any method, would make it end another pane, its confirmation closes nothing and the host asks again.
+A question about closing a pane, a tab, a window or the app that is open at the host is withdrawn when `noa.layout.apply` carries out any change or `noa.newTab` or `noa.split` adds a pane: nothing closes, and a notice takes its place until the next key, which does nothing else. A refused change leaves the question open.
 
 `moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
 

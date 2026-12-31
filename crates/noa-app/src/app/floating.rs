@@ -138,20 +138,6 @@ pub(super) fn workers_closing_with<K: Copy + PartialEq>(
     }
 }
 
-pub(super) fn ending_with_orphans<K: Copy + PartialEq>(
-    mut own: Vec<K>,
-    orphans: Vec<K>,
-    workers: &[(K, K)],
-) -> Vec<K> {
-    let theirs = workers_closing_with(&orphans, workers);
-    for pane in orphans.into_iter().chain(theirs) {
-        if !own.contains(&pane) {
-            own.push(pane);
-        }
-    }
-    own
-}
-
 /// Whether a stowed worker's program ends when window group `closing`
 /// closes: its board sits in group `board`, its orchestrator in
 /// `orchestrator` (`None` when gone), and closing its board would hand it
@@ -169,7 +155,7 @@ pub(super) fn stowed_ends_with_group<G: PartialEq>(
 
 /// [`admit_heirs`] for boards in several tabs closing one after another, in
 /// `per_tab`'s order: the room a tab's workers take is gone for the next.
-pub(super) fn admit_heirs_across<K: Copy + PartialEq>(
+fn admit_heirs_across<K: Copy + PartialEq>(
     per_tab: Vec<Vec<(PaneId, K)>>,
     held: impl Fn(K) -> usize,
 ) -> Vec<(PaneId, K)> {
@@ -1734,23 +1720,8 @@ impl App {
         &self,
         closing: &[(WindowId, PaneId)],
     ) -> Vec<(WindowId, PaneId)> {
-        workers_closing_with(closing, &self.float_workers())
-    }
-
-    pub(super) fn ending_with_tabs(
-        &self,
-        own: Vec<(WindowId, PaneId)>,
-        tabs: &[WindowId],
-    ) -> Vec<(WindowId, PaneId)> {
-        let orphans = tabs
-            .iter()
-            .flat_map(|tab| self.stowed_orphans(*tab, None))
-            .collect();
-        ending_with_orphans(own, orphans, &self.float_workers())
-    }
-
-    fn float_workers(&self) -> Vec<((WindowId, PaneId), (WindowId, PaneId))> {
-        self.windows
+        let workers: Vec<((WindowId, PaneId), (WindowId, PaneId))> = self
+            .windows
             .iter()
             .flat_map(|(tab, state)| {
                 state.floats.floats().iter().filter_map(move |float| {
@@ -1764,7 +1735,8 @@ impl App {
                 })
             })
             .filter_map(|(worker, parent)| Some((worker, self.resolve_ipc_pane(parent).ok()?)))
-            .collect()
+            .collect();
+        workers_closing_with(closing, &workers)
     }
 
     /// Close the stowed workers [`Self::stowed_orphans`] names, before

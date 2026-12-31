@@ -1183,7 +1183,6 @@ pub(super) struct ConfirmDialogSession {
     pub(super) message: String,
     pub(super) hint: String,
     pub(super) action: ConfirmAction,
-    pub(super) named: HashSet<PaneId>,
     /// Keys arriving before this instant are swallowed. Set for dialogs that
     /// terminal output can raise (OSC 52 reads), so an Enter the user was
     /// already typing for the shell cannot answer a prompt they never saw.
@@ -1252,21 +1251,30 @@ pub(super) enum ConfirmAction {
         write: noa_grid::kitty_clipboard::KittyClipboardWrite,
     },
     /// Apply an OSC 52 write under `clipboard-write = ask`.
-    ClipboardWrite { text: String },
+    ClipboardWrite {
+        text: String,
+    },
     /// Close one split pane, discarding its PTY.
     ClosePane {
         window_id: WindowId,
         pane_id: PaneId,
     },
     /// Close one native tab/session, discarding every pane in it.
-    CloseTab { window_id: WindowId },
+    CloseTab {
+        window_id: WindowId,
+    },
     /// Close every tab in one logical window group.
-    CloseWindow { group: WindowGroupId },
+    CloseWindow {
+        group: WindowGroupId,
+    },
     /// Quit the app, discarding every live session.
     Quit,
     /// Several tabs run programs: review them one by one (confirm), end
     /// them all now (`T`), or cancel. Ghostty 1.4.0's "Review Windows".
-    ReviewWindows { review: Review, tabs: Vec<WindowId> },
+    ReviewWindows {
+        review: Review,
+        tabs: Vec<WindowId>,
+    },
     /// One step of the review: accept `tab` (confirm) and go on to `rest`,
     /// or cancel the rest. Closing a window closes an accepted tab at once;
     /// quitting keeps it, so the session saved at exit still has it.
@@ -1277,6 +1285,7 @@ pub(super) enum ConfirmAction {
         /// Tabs this review already accepted (kept open while quitting).
         accepted: Vec<WindowId>,
     },
+    CloseWithdrawn,
 }
 
 /// What a "Review Windows" pass is for.

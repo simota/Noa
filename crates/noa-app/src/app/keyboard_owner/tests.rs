@@ -1,6 +1,10 @@
 use noa_grid::kitty_clipboard::KittyClipboardRequest;
+use noa_ipc::WireId;
+use noa_ipc::layout::LayoutApplied;
+use winit::keyboard::KeyCode;
 
 use super::*;
+use crate::app::applescript::swallow_held_pane_close_key;
 use crate::split_tree::extract_pane;
 
 const HOST_WINDOW: WindowGroupId = WindowGroupId(1);
@@ -350,5 +354,159 @@ fn what_names_a_pane_of_another_tab_refuses_a_move_there_too() {
         assert_refused(name, open, &TOUCHING_TAB_1);
         assert_refused(name, open, &TOUCHING_TAB_2_BESIDE_IT);
         assert_carried_out(name, Some(open), &IN_THE_OTHER_WINDOW);
+    }
+}
+
+fn close_questions() -> Vec<(&'static str, ConfirmAction)> {
+    questions_about_tab_1()
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("close"))
+        .chain(questions_about_the_window())
+        .chain(questions_about_everything())
+        .collect()
+}
+
+fn asked(action: ConfirmAction) -> Option<ConfirmDialogSession> {
+    Some(ConfirmDialogSession {
+        window_id: tab(1),
+        message: "Close it?".to_string(),
+        hint: "Enter: confirm    Esc: cancel".to_string(),
+        action,
+        armed_at: None,
+    })
+}
+
+fn carried_out_changes() -> [Result<IpcActionReply, IpcError>; 3] {
+    let changed = |pane_id| LayoutApplied {
+        pane_id,
+        revision: 8,
+    };
+    [
+        Ok(IpcActionReply::NewPane(5)),
+        Ok(IpcActionReply::LayoutApplied(changed(None))),
+        Ok(IpcActionReply::LayoutApplied(changed(Some(WireId(5))))),
+    ]
+}
+
+fn typed(text: &str) -> Key {
+    Key::Character(text.into())
+}
+
+fn is_a_notice(dialog: &Option<ConfirmDialogSession>) -> bool {
+    dialog.as_ref().is_some_and(|session| {
+        matches!(session.action, ConfirmAction::CloseWithdrawn)
+            && session.window_id == tab(1)
+            && session.message == "The windows changed. Close again if you still want to."
+            && session.hint == "Press any key"
+    })
+}
+
+#[test]
+fn a_carried_out_change_leaves_a_notice_in_place_of_each_close_question() {
+    assert_eq!(close_questions().len(), 8);
+    for change in carried_out_changes() {
+        for (name, action) in close_questions() {
+            let mut dialog = asked(action);
+            let redrawn = withdraw_close_question(&mut dialog, &change);
+            assert_eq!(redrawn, Some(tab(1)), "{name}");
+            assert!(is_a_notice(&dialog), "{name}");
+            assert_eq!(withdraw_close_question(&mut dialog, &change), None);
+            assert!(is_a_notice(&dialog), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_close_question_stays_when_no_window_was_changed_from_afar() {
+    let unchanged = [
+        Err(IpcError::HostBusy),
+        Err(IpcError::StaleRevision { current: 7 }),
+        Err(IpcError::Internal("failed to spawn tab".to_string())),
+        Ok(IpcActionReply::Ok),
+    ];
+    for reply in unchanged {
+        for (name, action) in close_questions() {
+            let asked_about = std::mem::discriminant(&action);
+            let mut dialog = asked(action);
+            assert_eq!(withdraw_close_question(&mut dialog, &reply), None);
+            let session = dialog.unwrap();
+            assert_eq!(
+                std::mem::discriminant(&session.action),
+                asked_about,
+                "{name}"
+            );
+            assert_eq!(session.message, "Close it?", "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_question_that_closes_nothing_outlives_a_change() {
+    let mut others = questions_about_tab_1();
+    others.retain(|(name, _)| !name.starts_with("close"));
+    let text = String::new();
+    others.push((
+        "write the clipboard",
+        ConfirmAction::ClipboardWrite { text },
+    ));
+    for (name, action) in others {
+        let mut dialog = asked(action);
+        for change in carried_out_changes() {
+            assert_eq!(withdraw_close_question(&mut dialog, &change), None);
+        }
+        assert_eq!(dialog.unwrap().message, "Close it?", "{name}");
+    }
+}
+
+#[test]
+fn a_close_question_nobody_withdrew_takes_the_keys_it_always_took() {
+    let answers = [
+        (Key::Named(NamedKey::Enter), Some((true, false))),
+        (typed("y"), Some((true, false))),
+        (Key::Named(NamedKey::Escape), Some((false, false))),
+        (typed("N"), Some((false, false))),
+        (typed("a"), None),
+        (typed("x"), None),
+        (Key::Named(NamedKey::Shift), None),
+    ];
+    for (name, action) in close_questions() {
+        assert!(action.ignores_key_repeat(), "{name}");
+        for (key, answer) in &answers {
+            assert_eq!(action.answer_to(key), *answer, "{name}: {key:?}");
+        }
+    }
+}
+
+#[test]
+fn the_notice_goes_with_the_next_key_and_confirms_nothing() {
+    let notice = ConfirmAction::CloseWithdrawn;
+    for key in [
+        Key::Named(NamedKey::Enter),
+        Key::Named(NamedKey::Escape),
+        Key::Named(NamedKey::ArrowUp),
+        typed("y"),
+        typed("t"),
+        typed("x"),
+    ] {
+        assert_eq!(notice.answer_to(&key), Some((false, false)), "{key:?}");
+    }
+    for modifier in [NamedKey::Shift, NamedKey::Control, NamedKey::Super] {
+        assert_eq!(notice.answer_to(&Key::Named(modifier)), None);
+    }
+}
+
+#[test]
+fn the_rest_of_the_key_that_ended_the_notice_reaches_no_shell() {
+    assert!(ConfirmAction::CloseWithdrawn.ignores_key_repeat());
+    let enter = PhysicalKey::Code(KeyCode::Enter);
+    let mut held = HashSet::from([enter]);
+    for (pressed, repeat, is_swallowed) in [
+        (true, true, true),
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        let swallowed = swallow_held_pane_close_key(&mut held, enter, pressed, repeat);
+        assert_eq!(swallowed, is_swallowed);
     }
 }

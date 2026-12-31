@@ -253,10 +253,12 @@ impl Noa for IpcNoa {
                 removed: removed_pane_ids,
                 dropped,
             })),
-            Some(Notification::Other { dropped, .. }) => Ok(dropped.then(|| Changes {
-                dropped: true,
-                ..Changes::default()
-            })),
+            Some(Notification::Layout { dropped, .. } | Notification::Other { dropped, .. }) => {
+                Ok(dropped.then(|| Changes {
+                    dropped: true,
+                    ..Changes::default()
+                }))
+            }
         }
     }
 

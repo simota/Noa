@@ -603,20 +603,28 @@ pub enum SplitDirection {
 pub enum EventKind {
     StateChanged,
     Output,
+    Layout,
 }
 
 /// One `noa.updateSubscription` `events` element: an [`EventKind`] given as
-/// the string `"state_changed"` or `"output"`. Any other JSON value fails,
+/// the string `"state_changed"`, `"output"` or `"layout"`. Any other JSON value fails,
 /// including the map form that [`EventKind`]'s own `Deserialize` accepts,
 /// and the server answers that with -32602.
 struct EventKindName(EventKind);
 
 impl<'de> Deserialize<'de> for EventKindName {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        EventKind::deserialize(de::IntoDeserializer::<D::Error>::into_deserializer(name))
-            .map(EventKindName)
+        variant_name(deserializer).map(EventKindName)
     }
+}
+
+pub(crate) fn variant_name<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    T::deserialize(de::IntoDeserializer::<D::Error>::into_deserializer(name))
 }
 
 // ---- noa.hello ----

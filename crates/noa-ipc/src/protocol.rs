@@ -786,6 +786,8 @@ pub struct PaneIdParams {
 #[serde(rename_all = "camelCase")]
 pub struct AttachParams {
     pub pane_id: WireId,
+    #[serde(default)]
+    pub takeover: bool,
 }
 
 /// Connection information for one reserved raw attach channel. Deliberately

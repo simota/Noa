@@ -52,8 +52,8 @@ pub use protocol::{
 };
 pub use push::{Broadcaster, ChangedPanel, EventMask, PushQueue};
 pub use server::{
-    ATTACH_HANDSHAKE_CLOSE_REASON, MESSAGE_TOO_BIG_REASON, Server, ServerConfig, ServerHandle,
-    TOO_MANY_CONNECTIONS_REASON,
+    ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, MESSAGE_TOO_BIG_REASON, Server,
+    ServerConfig, ServerHandle, TOO_MANY_CONNECTIONS_REASON,
 };
 pub use timeline::{Seq, TimelineCall, TimelineError, TimelineErrorKind};
 pub use widget::{CAPABILITY_REPO_WIDGETS_V1, WidgetCall, WidgetError, WidgetErrorKind};

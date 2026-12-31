@@ -144,6 +144,7 @@ fn client_problem(error: &noa_ipc::ClientError) -> &'static str {
         }
         ClientError::StaleRevision { .. } => "the windows of the device changed meanwhile",
         ClientError::TooManyConnections(_) => "the device has too many connections open",
+        ClientError::AttachTakenOver => "another device took the pane over",
         ClientError::InvalidInput(_)
         | ClientError::Transport(_)
         | ClientError::HandshakeDropped(_)

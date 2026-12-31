@@ -684,7 +684,13 @@ impl IpcBackend for EchoShell {
             .map_err(|_| IpcError::PaneClosed)
     }
 
-    fn resize_pane(&self, _pane: PaneRef, _cols: u16, _rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(), IpcError> {
         Ok(())
     }
 }

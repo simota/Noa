@@ -174,6 +174,14 @@ impl IpcShared {
             .cloned()
             .ok_or(IpcError::PaneClosed)
     }
+
+    pub(crate) fn resolve_attach_pane(&self, pane: PaneRef) -> Result<IpcAttachPane, IpcError> {
+        let key = self.registry.resolve(pane).ok_or(IpcError::UnknownPane)?;
+        self.attach_panes
+            .get(&key)
+            .cloned()
+            .ok_or(IpcError::PaneClosed)
+    }
 }
 
 /// The local pane resources needed by the raw attach backend. Clones retain
@@ -231,6 +239,17 @@ impl IpcAttachPane {
         }
     }
 
+    pub(crate) fn apply_to_terminal<T>(
+        &self,
+        generation: u64,
+        apply: impl FnOnce(&mut Terminal) -> T,
+    ) -> Result<T, IpcError> {
+        let mut terminal = self.terminal.lock();
+        self.raw_output
+            .apply_to_terminal(generation, &mut terminal, apply)
+            .map_err(|()| IpcError::PaneClosed)
+    }
+
     fn detach(&self, generation: u64) {
         self.raw_output.detach(generation);
     }
@@ -271,6 +290,7 @@ pub(crate) enum IpcActionKind {
     },
     ResizePane {
         pane: PaneRef,
+        generation: u64,
         cols: u16,
         rows: u16,
     },
@@ -404,13 +424,7 @@ impl AppIpcBackend {
     }
 
     fn resolve_attach_pane(&self, pane: PaneRef) -> Result<IpcAttachPane, IpcError> {
-        let shared = self.shared.lock();
-        let key = shared.registry.resolve(pane).ok_or(IpcError::UnknownPane)?;
-        shared
-            .attach_panes
-            .get(&key)
-            .cloned()
-            .ok_or(IpcError::PaneClosed)
+        self.shared.lock().resolve_attach_pane(pane)
     }
 
     /// Submit a mutation to the main thread and block for its reply
@@ -540,10 +554,21 @@ impl IpcBackend for AppIpcBackend {
         Ok(())
     }
 
-    fn resize_pane(&self, pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        pane: PaneRef,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.resolve_attach_pane(pane)?.validate()?;
-        self.submit(IpcActionKind::ResizePane { pane, cols, rows })
-            .map(|_| ())
+        self.submit(IpcActionKind::ResizePane {
+            pane,
+            generation,
+            cols,
+            rows,
+        })
+        .map(|_| ())
     }
 
     /// Answered by the timeline service thread, never the main thread: the

@@ -40,7 +40,19 @@ struct ActiveAttach {
 #[derive(Default)]
 struct RawAttachState {
     closed: bool,
+    newest_ended_generation: u64,
     active: Option<ActiveAttach>,
+}
+
+impl RawAttachState {
+    fn admits(&self, generation: u64) -> bool {
+        !self.closed
+            && generation > self.newest_ended_generation
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| active.generation <= generation)
+    }
 }
 
 /// Pane-owned raw attach state shared by the app backend and the PTY io
@@ -76,12 +88,7 @@ impl RawAttachTap {
     fn register_output(&self, generation: u64, output: Arc<dyn RawAttachOutput>) -> Result<(), ()> {
         let replaced = {
             let mut state = self.state.lock();
-            if state.closed
-                || state
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.generation > generation)
-            {
+            if !state.admits(generation) {
                 return Err(());
             }
             state.active.replace(ActiveAttach { generation, output })
@@ -141,18 +148,29 @@ impl RawAttachTap {
         Ok(input.queue(bytes.to_vec().into_boxed_slice()))
     }
 
+    /// Runs `apply` unless a newer generation has the pane, and lets none
+    /// take it meanwhile. The caller holds the pane's Terminal lock, as for
+    /// [`Self::register_and_seed`].
+    pub(crate) fn apply_to_terminal<T>(
+        &self,
+        generation: u64,
+        terminal: &mut Terminal,
+        apply: impl FnOnce(&mut Terminal) -> T,
+    ) -> Result<T, ()> {
+        let state = self.state.lock();
+        if !state.admits(generation) {
+            return Err(());
+        }
+        Ok(apply(terminal))
+    }
+
     pub(crate) fn detach(&self, generation: u64) -> bool {
         let detached = {
             let mut state = self.state.lock();
-            if state
+            state.newest_ended_generation = state.newest_ended_generation.max(generation);
+            state
                 .active
-                .as_ref()
-                .is_some_and(|active| active.generation == generation)
-            {
-                state.active.take()
-            } else {
-                None
-            }
+                .take_if(|active| active.generation <= generation)
         };
         if let Some(detached) = detached {
             detached.output.close();

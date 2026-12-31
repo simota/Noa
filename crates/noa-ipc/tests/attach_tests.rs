@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::client::{Client, ClientError};
 use noa_ipc::error::IpcError;
 use noa_ipc::protocol::{Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
-    ATTACH_HANDSHAKE_CLOSE_REASON, AttachOutputSender, Broadcaster, PROTOCOL_VERSION, ScopeSet,
-    Server, ServerConfig,
+    ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, AttachClient,
+    AttachOutputSender, Broadcaster, PROTOCOL_VERSION, ScopeSet, Server, ServerConfig,
 };
 use serde_json::{Value, json};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -36,6 +36,7 @@ struct TestBackend {
     input_event: Sender<Instant>,
     input_rx: Receiver<Instant>,
     detached: Mutex<Vec<(PaneRef, u64)>>,
+    newest_ended: Mutex<HashMap<PaneRef, u64>>,
     detach_event: Sender<()>,
     detach_rx: Receiver<()>,
     resizes: Mutex<Vec<(PaneRef, u16, u16)>>,
@@ -46,12 +47,14 @@ struct TestBackend {
     /// released, to hold the server between authentication and registration.
     open_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     list_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    write_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    resize_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl TestBackend {
     fn new() -> Self {
         let (input_event, input_rx) = bounded(8);
-        let (detach_event, detach_rx) = bounded(8);
+        let (detach_event, detach_rx) = unbounded();
         let (resize_event, resize_rx) = bounded(8);
         TestBackend {
             seed: Mutex::new(b"synthetic-seed".to_vec()),
@@ -63,6 +66,7 @@ impl TestBackend {
             input_event,
             input_rx,
             detached: Mutex::new(Vec::new()),
+            newest_ended: Mutex::new(HashMap::new()),
             detach_event,
             detach_rx,
             resizes: Mutex::new(Vec::new()),
@@ -71,6 +75,8 @@ impl TestBackend {
             resize_rx,
             open_gate: Mutex::new(None),
             list_gate: Mutex::new(None),
+            write_gate: Mutex::new(None),
+            resize_gate: Mutex::new(None),
         }
     }
 
@@ -82,6 +88,21 @@ impl TestBackend {
             .next()
             .expect("attach output should be registered before seed returns")
             .clone()
+    }
+}
+
+fn arm(gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>) -> (Receiver<()>, Sender<()>) {
+    let (started_tx, started_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    *gate.lock().unwrap() = Some((started_tx, release_rx));
+    (started_rx, release_tx)
+}
+
+fn pass(gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>) {
+    let armed = gate.lock().unwrap().take();
+    if let Some((started, release)) = armed {
+        started.send(()).unwrap();
+        release.recv().unwrap();
     }
 }
 
@@ -207,6 +228,7 @@ impl IpcBackend for TestBackend {
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        pass(&self.write_gate);
         if !self
             .outputs
             .lock()
@@ -224,14 +246,39 @@ impl IpcBackend for TestBackend {
     }
 
     fn detach_attach(&self, pane: PaneRef, generation: u64) -> Result<(), IpcError> {
-        self.outputs.lock().unwrap().remove(&(pane, generation));
+        self.outputs
+            .lock()
+            .unwrap()
+            .retain(|&(attached, current), _| attached != pane || current > generation);
+        self.newest_ended
+            .lock()
+            .unwrap()
+            .entry(pane)
+            .and_modify(|ended| *ended = generation.max(*ended))
+            .or_insert(generation);
         self.detached.lock().unwrap().push((pane, generation));
         let _ = self.detach_event.send(());
         Ok(())
     }
 
-    fn resize_pane(&self, pane: PaneRef, cols: u16, rows: u16) -> Result<(), IpcError> {
+    fn resize_pane(
+        &self,
+        pane: PaneRef,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), IpcError> {
         self.validate_attach(pane)?;
+        pass(&self.resize_gate);
+        if self
+            .newest_ended
+            .lock()
+            .unwrap()
+            .get(&pane)
+            .is_some_and(|&ended| generation <= ended)
+        {
+            return Err(IpcError::PaneClosed);
+        }
         self.resizes.lock().unwrap().push((pane, cols, rows));
         let _ = self.resize_event.send(());
         Ok(())
@@ -1214,6 +1261,283 @@ fn an_attach_token_is_redeemed_only_on_the_server_that_issued_it() {
 
     let raw = control.open_reserved_attach(1, &reservation).unwrap();
     assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+fn two_servers_with_one_registry() -> (Arc<TestBackend>, [noa_ipc::ServerHandle; 2]) {
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let servers =
+        [(); 2].map(|()| start_with_broadcaster(backend.clone(), scopes, broadcaster.clone()));
+    (backend, servers)
+}
+
+fn attach_client(server: &noa_ipc::ServerHandle) -> Client {
+    Client::connect(
+        &format!("ws://127.0.0.1:{}/", server.port()),
+        "control-token",
+        ScopeSet::from_strings(["attach"]),
+    )
+    .unwrap()
+}
+
+fn end_of_channel(raw: &mut AttachClient) -> ClientError {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Err(error) = read_output(raw, deadline) {
+            return error;
+        }
+    }
+}
+
+#[test]
+fn a_takeover_moves_the_pane_between_two_servers_with_one_registry() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = attach_client(&office);
+    let mut former_raw = former.attach(1).unwrap();
+    backend.output().send(b"for-the-former".to_vec()).unwrap();
+
+    let mut owner = attach_client(&home);
+    let reservation = owner.reserve_attach_takeover(1).unwrap();
+    assert!(
+        backend.outputs.lock().unwrap().is_empty(),
+        "the former owner was still registered when the lease was granted"
+    );
+    assert!(matches!(
+        former.resize_pane(1, 90, 30),
+        Err(ClientError::Rpc { code: -32007, .. })
+    ));
+    assert!(matches!(
+        end_of_channel(&mut former_raw),
+        ClientError::AttachTakenOver
+    ));
+
+    let mut raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+    backend.output().send(b"for-the-owner".to_vec()).unwrap();
+    assert_eq!(
+        read_output(&mut raw, Instant::now() + PATIENCE).unwrap(),
+        b"for-the-owner"
+    );
+
+    former.detach(1).unwrap();
+    drop((former_raw, former));
+    wait_for_connection_count(&office, 0);
+    raw.send_raw(b"typed").unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    owner.resize_pane(1, 120, 40).unwrap();
+    assert_eq!(*backend.resizes.lock().unwrap(), [(1, 120, 40)]);
+}
+
+#[test]
+fn a_takeover_closes_the_former_channel_with_its_own_reason() {
+    let (_backend, handle) = start(ScopeSet::from_strings(["attach"]));
+    let mut former = connect_control(handle.port(), &["attach"]);
+    let (url, token) = reserve(&mut former, 2);
+    let mut former_raw = connect_attach(&url, token);
+
+    let mut owner = connect_control(handle.port(), &["attach"]);
+    send_rpc(
+        &mut owner,
+        2,
+        "noa.attach",
+        json!({ "paneId": "1", "takeover": true }),
+    );
+    assert!(recv_json(&mut owner)["result"]["attachToken"].is_string());
+
+    let frame = match former_raw.read().unwrap() {
+        Message::Close(Some(frame)) => frame,
+        other => panic!("expected close frame, got {other:?}"),
+    };
+    assert_eq!(frame.code, CloseCode::Policy);
+    assert_eq!(frame.reason, ATTACH_TAKEN_OVER_CLOSE_REASON);
+}
+
+#[test]
+fn input_of_a_former_owner_is_dropped_and_does_not_hide_the_reason() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = attach_client(&office);
+    let mut former_raw = former.attach(1).unwrap();
+    let (started, release) = arm(&backend.write_gate);
+    former_raw.send_raw(b"accepted-before").unwrap();
+    started.recv_timeout(PATIENCE).unwrap();
+    for _ in 0..64 {
+        former_raw.send_raw(&[b'x'; 1024]).unwrap();
+    }
+
+    let mut owner = attach_client(&home);
+    let reservation = owner.reserve_attach_takeover(1).unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        end_of_channel(&mut former_raw),
+        ClientError::AttachTakenOver
+    ));
+
+    let mut raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    raw.send_raw(b"owner").unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    let typed: Vec<_> = backend
+        .inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, bytes)| bytes.clone())
+        .collect();
+    assert_eq!(typed, [b"owner"]);
+}
+
+#[test]
+fn a_queued_resize_of_a_former_owner_is_refused() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = connect_control(office.port(), &["attach"]);
+    let (url, token) = reserve(&mut former, 2);
+    let _former_raw = connect_attach(&url, token);
+    let (started, release) = arm(&backend.resize_gate);
+    send_rpc(
+        &mut former,
+        3,
+        "noa.resizePane",
+        json!({ "paneId": "1", "cols": 90, "rows": 30 }),
+    );
+    started.recv_timeout(PATIENCE).unwrap();
+
+    let mut owner = attach_client(&home);
+    owner.reserve_attach_takeover(1).unwrap();
+    owner.resize_pane(1, 120, 40).unwrap();
+    release.send(()).unwrap();
+
+    assert_eq!(recv_json(&mut former)["error"]["code"], -32007);
+    assert_eq!(*backend.resizes.lock().unwrap(), [(1, 120, 40)]);
+}
+
+#[test]
+fn a_takeover_of_an_unredeemed_reservation_makes_its_token_worthless() {
+    let (_backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = attach_client(&office);
+    let stale = former.reserve_attach(1).unwrap();
+    let mut owner = attach_client(&home);
+    let reservation = owner.reserve_attach_takeover(1).unwrap();
+
+    assert!(matches!(
+        former.open_reserved_attach(1, &stale),
+        Err(ClientError::AttachHandshakeFailure)
+    ));
+    let raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn a_takeover_while_the_former_channel_opens_ends_it() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let mut former = attach_client(&office);
+    let stale = former.reserve_attach(1).unwrap();
+    let mut owner = attach_client(&home);
+    let (started, release) = arm(&backend.open_gate);
+
+    let (opened, reservation) = std::thread::scope(|scope| {
+        let opening = scope.spawn(|| former.open_reserved_attach(1, &stale));
+        started.recv_timeout(PATIENCE).unwrap();
+        let reservation = owner.reserve_attach_takeover(1);
+        release.send(()).unwrap();
+        (opening.join().unwrap(), reservation.unwrap())
+    });
+
+    assert!(matches!(opened, Err(ClientError::AttachTakenOver)));
+    assert!(backend.outputs.lock().unwrap().is_empty());
+    let raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn ten_takeovers_at_once_leave_exactly_one_owner() {
+    let (backend, servers) = two_servers_with_one_registry();
+    let mut first = attach_client(&servers[0]);
+    let mut first_raw = first.attach(1).unwrap();
+    let gate = std::sync::Barrier::new(10);
+    let mut clients: Vec<Client> = (0..10).map(|i| attach_client(&servers[i % 2])).collect();
+
+    let opened: Vec<Result<AttachClient, ClientError>> = std::thread::scope(|scope| {
+        let racing: Vec<_> = clients
+            .iter_mut()
+            .map(|client| {
+                scope.spawn(|| {
+                    gate.wait();
+                    let reservation = client.reserve_attach_takeover(1).unwrap();
+                    client.open_reserved_attach(1, &reservation)
+                })
+            })
+            .collect();
+        racing
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+
+    assert!(matches!(
+        end_of_channel(&mut first_raw),
+        ClientError::AttachTakenOver
+    ));
+    assert_eq!(backend.outputs.lock().unwrap().len(), 1);
+    backend.output().send(b"for-the-owner".to_vec()).unwrap();
+    let mut owners = 0;
+    for result in opened {
+        let end = match result {
+            Ok(mut raw) => match read_output(&mut raw, Instant::now() + PATIENCE) {
+                Ok(bytes) => {
+                    assert_eq!(bytes, b"for-the-owner");
+                    owners += 1;
+                    continue;
+                }
+                Err(end) => end,
+            },
+            Err(end) => end,
+        };
+        assert!(
+            matches!(
+                end,
+                ClientError::AttachTakenOver | ClientError::AttachHandshakeFailure
+            ),
+            "{end:?}"
+        );
+    }
+    assert_eq!(owners, 1);
+}
+
+#[test]
+fn an_attach_without_takeover_leaves_the_owner_alone_and_names_the_parameter() {
+    let (backend, handle) = start(ScopeSet::from_strings(["read", "attach"]));
+    let mut owner = attach_client(&handle);
+    let mut raw = owner.attach(1).unwrap();
+    let mut other = connect_control(handle.port(), &["attach"]);
+    for (id, params) in [
+        (2, json!({ "paneId": "1" })),
+        (3, json!({ "paneId": "1", "takeover": false })),
+        (4, json!(["1"])),
+    ] {
+        send_rpc(&mut other, id, "noa.attach", params);
+        let error = &recv_json(&mut other)["error"];
+        assert_eq!(error["code"], -32007);
+        assert_eq!(error["data"], json!({ "takeover": true }));
+    }
+    send_rpc(
+        &mut other,
+        5,
+        "noa.attach",
+        json!({ "paneId": "1", "takeover": "yes" }),
+    );
+    assert_eq!(recv_json(&mut other)["error"]["code"], -32602);
+    let mut reader = connect_control(handle.port(), &["read"]);
+    send_rpc(
+        &mut reader,
+        2,
+        "noa.attach",
+        json!({ "paneId": "1", "takeover": true }),
+    );
+    assert_eq!(recv_json(&mut reader)["error"]["code"], -32003);
+
+    raw.send_raw(b"still-typing").unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    assert!(backend.detached.lock().unwrap().is_empty());
 }
 
 #[test]

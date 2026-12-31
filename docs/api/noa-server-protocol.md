@@ -159,7 +159,10 @@ The `control` scope is treated as authorized automation, so the pane closes imme
 
 ### noa.attach (requires attach)
 
-params: `{"paneId":"1"}`
+| params | type | required | description |
+|--------|----|------|------|
+| `paneId` | string | ✓ | the pane |
+| `takeover` | boolean | — | default `false`. `true` ends the pane's present lease and grants the caller a new one, in one step |
 
 result:
 
@@ -167,7 +170,9 @@ result:
 {"attachToken":"<opaque-one-time-token>","attachUrl":"ws://127.0.0.1:61771/attach"}
 ```
 
-Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The token is not embedded in the URL and must not be logged.
+Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`. The token is not embedded in the URL and must not be logged.
+
+With `takeover`, an unredeemed token of the former owner stops working, and its active raw channel closes with policy code `1008` and the reason `attach taken over by another client`; a client does not reconnect by itself after that reason. From the moment the response is sent, the former owner's raw input and `noa.resizePane`, those accepted before and not applied yet included, have no effect. Input that already reached the pane's PTY queue is not taken back. Of simultaneous takeovers the last one granted holds the pane. A pane without a lease is attached as usual.
 
 Open `attachUrl` as a second WebSocket and send `attachToken` as the first **binary** frame within 10 seconds. A successful server sends the synthetic VT seed in one or more binary messages of at most 64 KiB, followed by an empty binary message that marks the seed boundary; later binary messages are live PTY bytes. A mismatched, expired, replayed, or non-binary token frame closes the WebSocket with policy code `1008` and the stable, non-secret reason `-32008 attach handshake failure`.
 
@@ -452,7 +457,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32004` | panel disappeared mid-execution |
 | `-32005` | payload exceeded (request/response) |
 | `-32006` | protocolVersion major mismatch |
-| `-32007` | attach conflict (the pane already has a reserved or active attach) |
+| `-32007` | attach conflict (the pane already has a reserved or active attach); from `noa.attach`, `data.takeover` is `true` when the request can be repeated with `takeover` |
 | `-32008` | attach handshake failure |
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
 | `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written |
@@ -462,7 +467,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32020` | widget instance or owner pane not found |
 | `-32021` | stale layout revision; `data.revision` is the window's current one |
 
-WebSocket close codes: `1008` (an `Origin` that is not allowed, or an attach handshake failure), `1009` (a frame or message over the size limit), `1013` (the connection limit).
+WebSocket close codes: `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 
 ## 10. Full session example
 

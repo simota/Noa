@@ -102,8 +102,11 @@ fn lock_of_a_dead_process(directory: &Path) -> Option<File> {
         .take(MARK.len() as u64 + 1)
         .read_to_string(&mut mark)
         .ok()?;
-    let is_linked = lock.metadata().is_ok_and(|found| found.nlink() > 0);
-    (mark == MARK && is_linked).then_some(lock)
+    let found = lock.metadata().ok()?;
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    let is_ours = found.uid() == unsafe { libc::geteuid() };
+    let is_a_marker = found.is_file() && is_ours && found.nlink() > 0;
+    (mark == MARK && is_a_marker).then_some(lock)
 }
 
 #[cfg(test)]

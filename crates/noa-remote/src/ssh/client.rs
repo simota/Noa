@@ -411,11 +411,18 @@ mod tests {
 
     impl Fixture {
         fn new(address: &str) -> Self {
+            Self::with_client(address, |key| Client::with_keystroke_option(key, true))
+        }
+
+        fn with_client(
+            address: &str,
+            client: impl FnOnce(&DeviceKey) -> Result<Client, SshError>,
+        ) -> Self {
             let temp = TempDir::new();
             let directory = PrivateDir::open(&temp.0.join("a %b")).unwrap();
             let key = DeviceKey::load_or_create(directory.path()).unwrap();
             let hub = HubLink::new(
-                &Client::with_keystroke_option(&key, true).unwrap(),
+                &client(&key).unwrap(),
                 &address.parse().unwrap(),
                 Path::new("/home/me/.ssh/known_hosts"),
                 &directory,
@@ -541,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_master_that_never_answers_counts_as_lost() {
-        let fixture = Fixture::new("hub.example");
+        let fixture = Fixture::with_client("hub.example", Client::new);
         let device = fixture.device();
         let _hung: Vec<_> = ["hub", "device"]
             .map(|name| UnixListener::bind(fixture.directory.path().join(name)).unwrap())

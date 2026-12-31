@@ -1780,7 +1780,7 @@ fn dispatch(
             "noa.windows.list" => {
                 require_scope(session, Scope::Read)?;
                 require_remote_windows(backend)?;
-                let windows = backend.list_windows()?;
+                let windows = broadcaster.list_windows_for(conn_id, || backend.list_windows())?;
                 Ok(serde_json::to_value(WindowsListResult { windows }).unwrap())
             }
             "noa.layout.apply" => {

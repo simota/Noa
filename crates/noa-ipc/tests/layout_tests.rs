@@ -42,12 +42,18 @@ struct Backend {
     gate: Mutex<Option<Gate>>,
 }
 
-impl IpcBackend for Backend {
-    fn list_panels(&self) -> Arc<Vec<Panel>> {
+impl Backend {
+    fn pass_gate(&self) {
         if let Some(gate) = self.gate.lock().unwrap().take() {
             gate.entered.send(()).unwrap();
             gate.release.recv_timeout(DEADLINE).unwrap();
         }
+    }
+}
+
+impl IpcBackend for Backend {
+    fn list_panels(&self) -> Arc<Vec<Panel>> {
+        self.pass_gate();
         Arc::new(Vec::new())
     }
     fn get_text(&self, _: u64, _: TextSource, _: usize) -> Result<TextResult, IpcError> {
@@ -72,6 +78,7 @@ impl IpcBackend for Backend {
         Err(IpcError::UnknownPane)
     }
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        self.pass_gate();
         Ok(self.windows.clone())
     }
     fn apply_layout(
@@ -172,17 +179,27 @@ impl Host {
     }
 
     fn while_connection_is_busy(&self, raw: &mut RawClient, broadcast: impl FnOnce()) {
+        let reply = self.while_call_is_pending(raw, "noa.listPanels", broadcast);
+        assert!(reply["result"]["panels"].is_array());
+    }
+
+    fn while_call_is_pending(
+        &self,
+        raw: &mut RawClient,
+        method: &str,
+        broadcast: impl FnOnce(),
+    ) -> Value {
         let (entered_tx, entered) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         *self.backend.gate.lock().unwrap() = Some(Gate {
             entered: entered_tx,
             release: release_rx,
         });
-        raw.send("noa.listPanels", json!({}));
+        raw.send(method, json!({}));
         entered.recv_timeout(DEADLINE).unwrap();
         broadcast();
         release.send(()).unwrap();
-        assert!(raw.read()["result"]["panels"].is_array());
+        raw.read()
     }
 }
 
@@ -489,6 +506,91 @@ fn a_pane_filter_hides_every_other_pane_of_a_layout() {
 }
 
 #[test]
+fn a_listed_window_that_loses_its_last_subscribed_pane_is_reported_removed() {
+    let host = Host::start(true);
+    let mut client = host.client(&["read"]);
+    client.subscribe(&[EventKind::Layout], Some(&[11])).unwrap();
+    client.list_windows().unwrap();
+    let without_11 = window(1, 8, vec![tab(10, pane(12), Vec::new())]);
+    host.broadcaster
+        .broadcast_layout(vec![without_11.clone()], vec![]);
+    assert_eq!(next_layout(&mut client), (vec![], vec![1], false));
+
+    host.broadcaster.broadcast_layout(vec![without_11], vec![]);
+    host.broadcaster.broadcast_layout(vec![], vec![1]);
+    host.broadcaster
+        .broadcast_layout(vec![one_pane_window(11, 1)], vec![]);
+    assert_eq!(
+        next_layout(&mut client),
+        (vec![one_pane_window(11, 1)], vec![], false)
+    );
+}
+
+#[test]
+fn a_layout_broadcast_during_a_listing_is_compared_with_that_listing() {
+    let host = Host::start(true);
+    let with = |id| window(1, 8, vec![tab(10, pane(id), Vec::new())]);
+    let removed = json!({ "windows": [], "removedWindowGroupIds": ["1"], "dropped": false });
+
+    let mut raw = host.raw(&["read"]);
+    raw.subscribe(json!({ "events": ["layout"], "paneIds": ["11"] }));
+    let listing = host.while_call_is_pending(&mut raw, "noa.windows.list", || {
+        host.broadcaster.broadcast_layout(vec![with(12)], vec![]);
+    });
+    assert_eq!(window_ids(&listing["result"]), ["1"]);
+    assert_eq!(raw.read()["params"], removed);
+
+    let mut raw = host.raw(&["read"]);
+    raw.subscribe(json!({ "events": ["layout"], "paneIds": ["30"] }));
+    host.while_call_is_pending(&mut raw, "noa.windows.list", || {
+        host.broadcaster.broadcast_layout(vec![with(30)], vec![]);
+    });
+    assert_eq!(window_ids(&raw.read()["params"]), ["1"]);
+    host.broadcaster.broadcast_layout(vec![with(12)], vec![]);
+    assert_eq!(raw.read()["params"], removed);
+}
+
+#[test]
+fn a_closed_window_is_reported_only_to_a_subscription_that_covers_one_of_its_panes() {
+    let host = Host::start(true);
+    let mut on_split = host.client(&["read"]);
+    let mut on_float = host.client(&["read"]);
+    let mut on_nothing = host.client(&["read"]);
+    let mut on_all = host.client(&["read"]);
+    for (client, panes) in [
+        (&mut on_split, Some(&[11, 40][..])),
+        (&mut on_float, Some(&[14, 40][..])),
+        (&mut on_nothing, Some(&[][..])),
+        (&mut on_all, None),
+    ] {
+        client.subscribe(&[EventKind::Layout], panes).unwrap();
+        client.list_windows().unwrap();
+    }
+    let broadcaster = &host.broadcaster;
+    let other = one_pane_window(2, 1);
+    let last = one_pane_window(40, 1);
+    broadcaster.broadcast_layout(vec![other.clone()], vec![]);
+    broadcaster.broadcast_layout(vec![], vec![2]);
+    broadcaster.broadcast_layout(vec![], vec![1]);
+    broadcaster.broadcast_layout(vec![last.clone()], vec![]);
+
+    for client in [&mut on_split, &mut on_float] {
+        assert_eq!(next_layout(client), (vec![], vec![1], false));
+        assert_eq!(next_layout(client), (vec![last.clone()], vec![], false));
+    }
+    let mut seen = next_layout(&mut on_all);
+    if seen.0 == [other] {
+        seen = next_layout(&mut on_all);
+    }
+    assert_eq!(seen, (vec![], vec![2], false));
+    assert_eq!(next_layout(&mut on_all), (vec![], vec![1], false));
+
+    on_nothing.subscribe(&[EventKind::Layout], None).unwrap();
+    broadcaster.broadcast_layout(vec![last.clone()], vec![]);
+    assert_eq!(next_layout(&mut on_nothing), (vec![last], vec![], false));
+}
+
+#[test]
 fn every_change_reaches_the_backend_decoded() {
     let id = WireId;
     let new_pane = Some(NEW_PANE.to_string());
@@ -718,6 +820,11 @@ fn malformed_changes_are_refused_before_the_backend() {
         json!({ "type": "movePane", "paneId": "11", "targetPaneId": "12", "edge": "center" }),
         json!({ "type": "float", "paneId": "14", "action": "explode" }),
         json!({ "type": "split", "fromPaneId": "11", "side": "auto" }),
+        path(json!([{ "first": null }])),
+        json!({ "type": "movePane", "paneId": "11", "targetPaneId": "12", "edge": { "left": null } }),
+        json!({ "type": "float", "paneId": "14", "action": { "float.new": null } }),
+        json!({ "type": "split", "fromPaneId": "11", "side": { "left": null } }),
+        json!({ "type": { "equalize": null }, "windowId": "10" }),
         json!({ "type": "newTab", "fromPaneId": { "id": 11 } }),
         json!({ "type": "newTab" }),
         json!({ "type": "explode", "windowId": "10" }),

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::attach::AttachRegistry;
+use crate::error::IpcError;
 use crate::layout::WindowLayout;
 use crate::protocol::{EventKind, FieldMask, Panel, Row};
 
@@ -243,6 +244,10 @@ impl SubFilter {
             .is_none_or(|ids| ids.contains(&pane_id))
     }
 
+    fn takes_layouts(&self) -> bool {
+        self.events.contains(EventMask::LAYOUT)
+    }
+
     fn takes_state_changed_for(&self, pane_id: u64) -> bool {
         self.events.contains(EventMask::STATE_CHANGED) && self.covers_pane(pane_id)
     }
@@ -258,7 +263,74 @@ impl SubFilter {
 struct ConnEntry {
     queue: Arc<PushQueue>,
     subs: Vec<SubFilter>,
-    shown_window_groups: HashSet<u64>,
+    known_windows: HashMap<u64, WindowLayout>,
+    held_layouts: Option<PushQueue>,
+}
+
+impl ConnEntry {
+    fn take_layout(&mut self, windows: Vec<WindowLayout>, closed: Vec<u64>, dropped: bool) {
+        if let Some(held) = &self.held_layouts {
+            held.push(QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids: closed,
+                dropped,
+            });
+            return;
+        }
+        let Self {
+            queue,
+            subs,
+            known_windows,
+            ..
+        } = self;
+        let shows = |pane_id| {
+            subs.iter()
+                .any(|sub| sub.takes_layouts() && sub.covers_pane(pane_id))
+        };
+        let unfiltered = subs
+            .iter()
+            .any(|sub| sub.takes_layouts() && sub.pane_ids.is_none());
+        let mut removed = closed;
+        removed.retain(|id| {
+            let known = known_windows.remove(id);
+            unfiltered || known.is_some_and(|window| window.has_pane(&shows))
+        });
+        let mut visible = Vec::with_capacity(windows.len());
+        for window in windows {
+            let id = window.window_group_id.0;
+            if let Some(part) = window.visible_part(&shows) {
+                visible.push(part);
+                known_windows.insert(id, window);
+            } else if known_windows
+                .get(&id)
+                .is_some_and(|known| known.visible_part(&shows).is_some())
+            {
+                known_windows.remove(&id);
+                removed.push(id);
+            }
+        }
+        if dropped || !visible.is_empty() || !removed.is_empty() {
+            queue.push(QueuedNotification::Layout {
+                windows: visible,
+                removed_window_group_ids: removed,
+                dropped,
+            });
+        }
+    }
+
+    fn release_held_layouts(&mut self) {
+        let held = self.held_layouts.take();
+        for item in held.iter().flat_map(PushQueue::drain) {
+            if let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                dropped,
+            } = item
+            {
+                self.take_layout(windows, removed_window_group_ids, dropped);
+            }
+        }
+    }
 }
 
 /// The server-wide push handle. Cheap to clone; every clone shares the same
@@ -320,7 +392,8 @@ impl Broadcaster {
             ConnEntry {
                 queue: queue.clone(),
                 subs: Vec::new(),
-                shown_window_groups: HashSet::new(),
+                known_windows: HashMap::new(),
+                held_layouts: None,
             },
         );
         (id, queue)
@@ -567,44 +640,32 @@ impl Broadcaster {
     }
 
     pub fn broadcast_layout(&self, windows: Vec<WindowLayout>, removed_window_group_ids: Vec<u64>) {
-        let mut conns = self.conns.lock();
-        for entry in conns.values_mut() {
-            if !entry
-                .subs
-                .iter()
-                .any(|sub| sub.events.contains(EventMask::LAYOUT))
-            {
-                continue;
+        for entry in self.conns.lock().values_mut() {
+            if entry.subs.iter().any(SubFilter::takes_layouts) {
+                entry.take_layout(windows.clone(), removed_window_group_ids.clone(), false);
             }
-            let shows = |pane_id| {
-                entry
-                    .subs
-                    .iter()
-                    .any(|sub| sub.events.contains(EventMask::LAYOUT) && sub.covers_pane(pane_id))
-            };
-            let mut visible = Vec::with_capacity(windows.len());
-            let mut removed = removed_window_group_ids.clone();
-            for id in &removed {
-                entry.shown_window_groups.remove(id);
-            }
-            for window in &windows {
-                let id = window.window_group_id.0;
-                if let Some(part) = window.visible_part(&shows) {
-                    entry.shown_window_groups.insert(id);
-                    visible.push(part);
-                } else if entry.shown_window_groups.remove(&id) {
-                    removed.push(id);
-                }
-            }
-            if visible.is_empty() && removed.is_empty() {
-                continue;
-            }
-            entry.queue.push(QueuedNotification::Layout {
-                windows: visible,
-                removed_window_group_ids: removed,
-                dropped: false,
-            });
         }
+    }
+
+    pub(crate) fn list_windows_for(
+        &self,
+        conn_id: u64,
+        list: impl FnOnce() -> Result<Vec<WindowLayout>, IpcError>,
+    ) -> Result<Vec<WindowLayout>, IpcError> {
+        if let Some(entry) = self.conns.lock().get_mut(&conn_id) {
+            entry.held_layouts = Some(PushQueue::new(DEFAULT_QUEUE_CAP));
+        }
+        let listed = list();
+        if let Some(entry) = self.conns.lock().get_mut(&conn_id) {
+            if let Ok(windows) = &listed {
+                entry.known_windows = windows
+                    .iter()
+                    .map(|window| (window.window_group_id.0, window.clone()))
+                    .collect();
+            }
+            entry.release_held_layouts();
+        }
+        listed
     }
 
     /// Enqueues at most one `noa.output` per connection per broadcast (R-5,

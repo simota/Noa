@@ -1,9 +1,10 @@
 //! The window layout on the wire (`docs/specs/remote-control.md` §5.1):
 //! `noa.windows.list`, `noa.layout.apply` and the `noa.layout` notification.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::WireId;
+use crate::protocol::variant_name;
 
 pub const CAPABILITY_REMOTE_WINDOWS_V1: &str = "remoteWindowsV1";
 pub const MAX_SPLIT_PATH_LEN: usize = 32;
@@ -87,6 +88,13 @@ impl WindowLayout {
             window_group_id: self.window_group_id,
         })
     }
+
+    pub(crate) fn has_pane(&self, shows: &impl Fn(u64) -> bool) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.root.visible_part(shows).is_some()
+                || tab.floats.iter().any(|float| shows(float.pane_id.0))
+        })
+    }
 }
 
 impl TabLayout {
@@ -163,6 +171,7 @@ pub struct ApplyLayoutParams {
 pub enum LayoutChange {
     SetRatio {
         window_id: WireId,
+        #[serde(deserialize_with = "split_path")]
         path: Vec<SplitChild>,
         ratio: f64,
     },
@@ -179,6 +188,7 @@ pub enum LayoutChange {
     MovePane {
         pane_id: WireId,
         target_pane_id: WireId,
+        #[serde(deserialize_with = "variant_name")]
         edge: PaneSide,
     },
     SetTitle {
@@ -192,6 +202,7 @@ pub enum LayoutChange {
     },
     Float {
         pane_id: WireId,
+        #[serde(deserialize_with = "variant_name")]
         action: FloatAction,
     },
     NewTab {
@@ -202,8 +213,17 @@ pub enum LayoutChange {
     },
     Split {
         from_pane_id: WireId,
+        #[serde(deserialize_with = "variant_name")]
         side: PaneSide,
     },
+}
+
+fn split_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SplitChild>, D::Error> {
+    #[derive(Deserialize)]
+    struct Step(#[serde(deserialize_with = "variant_name")] SplitChild);
+
+    let steps = Vec::<Step>::deserialize(deserializer)?;
+    Ok(steps.into_iter().map(|Step(child)| child).collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

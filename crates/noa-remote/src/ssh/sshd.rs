@@ -1,10 +1,10 @@
-use std::io;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use super::files::PrivateDir;
@@ -89,7 +89,7 @@ impl InnerSshd {
         )?;
         Ok(SshdSession {
             process,
-            _relay: Relay::start(ours, stream),
+            relay: Relay::start(ours, stream),
         })
     }
 }
@@ -160,15 +160,17 @@ fn accept_from(listener: &TcpListener, ours: &TcpStream) -> io::Result<TcpStream
     }
 }
 
-struct Relay {
+pub(crate) struct Relay {
     loopback: Arc<TcpStream>,
     stream: Arc<UnixStream>,
+    last_words: Arc<OnceLock<&'static [u8]>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Relay {
     fn start(loopback: TcpStream, stream: UnixStream) -> Self {
         let (loopback, stream) = (Arc::new(loopback), Arc::new(stream));
+        let last_words = Arc::<OnceLock<&'static [u8]>>::default();
         let to_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
             move || {
@@ -178,14 +180,19 @@ impl Relay {
         });
         let from_sshd = thread::spawn({
             let (loopback, stream) = (Arc::clone(&loopback), Arc::clone(&stream));
+            let last_words = Arc::clone(&last_words);
             move || {
                 let _ = io::copy(&mut EndedByShutdown(&*loopback), &mut &*stream);
+                if let Some(last_words) = last_words.get() {
+                    let _ = (&*stream).write_all(last_words);
+                }
                 close(&loopback, &stream);
             }
         });
         Self {
             loopback,
             stream,
+            last_words,
             threads: vec![to_sshd, from_sshd],
         }
     }
@@ -207,7 +214,7 @@ fn close(loopback: &TcpStream, stream: &UnixStream) {
 
 pub struct SshdSession {
     process: Process,
-    _relay: Relay,
+    relay: Relay,
 }
 
 impl SshdSession {
@@ -218,11 +225,19 @@ impl SshdSession {
     pub fn has_ended(&mut self) -> Result<bool, SshError> {
         self.process.has_ended()
     }
+
+    pub(crate) fn end_with(self, last_words: &'static [u8]) -> Relay {
+        let Self { process, relay } = self;
+        let _ = relay.last_words.set(last_words);
+        drop(process);
+        let _ = relay.loopback.shutdown(Shutdown::Both);
+        relay
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::sync::mpsc;
     use std::time::Instant;
 

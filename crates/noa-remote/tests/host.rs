@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::net::{Ipv4Addr, Shutdown, TcpListener};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +24,11 @@ use noa_remote::trust::{Access, Role, TrustStore};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
+const REVOCATION_TIME: Duration = Duration::from_secs(2);
+const NO_ROOM_FOR: Duration = Duration::from_secs(1);
+/// OpenSSH `CHAN_TCP_WINDOW_DEFAULT`: one connection fills 2 MiB, and the two outer
+/// connections of a route hold more than that.
+const CONNECTIONS_THAT_FILL_A_ROUTE: usize = 8;
 
 fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + DEADLINE;
@@ -328,10 +333,7 @@ impl World {
         let master = self.processes_of_the_host().into_iter().find(|process| {
             process.1.starts_with("/usr/bin/ssh ") && process.1.contains("ControlMaster=yes")
         });
-        let sent = Command::new("/bin/kill")
-            .args([signal, &master.unwrap().0.to_string()])
-            .status();
-        assert!(sent.unwrap().success());
+        send_signal(signal, master.unwrap().0);
     }
 
     fn files_of_the_host(&self) -> Vec<String> {
@@ -401,6 +403,7 @@ struct Opened {
     token: String,
     listener: TcpListener,
     alive: Weak<()>,
+    ended: Receiver<Instant>,
 }
 
 impl Opened {
@@ -422,12 +425,14 @@ struct TestSessions {
 
 struct Guard {
     alive: Option<Arc<()>>,
+    ended: Sender<Instant>,
     panics: bool,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         self.alive = None;
+        let _ = self.ended.send(Instant::now());
         assert!(!self.panics, "a guard panics");
     }
 }
@@ -444,15 +449,18 @@ impl Sessions for TestSessions {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let token = format!("secret-{}-{port}", self.count);
+        let (ended, end) = mpsc::channel();
         let opened = Opened {
             device: device.clone(),
             token: token.clone(),
             listener,
             alive: Arc::downgrade(&alive),
+            ended: end,
         };
         self.opened.send(opened).unwrap();
         let guard = Guard {
             alive: Some(alive),
+            ended,
             panics: self.panics,
         };
         Ok(Session {
@@ -574,6 +582,106 @@ impl Route {
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         stream
     }
+
+    fn talks_to(&self, opened: &Opened, then: Then) -> Traffic {
+        let mut near = self.forward("s", opened.port());
+        let (far, _) = until("the session's connection", || opened.listener.accept().ok());
+        far.set_nonblocking(false).unwrap();
+        thread::spawn(move || io::copy(&mut &far, &mut &far));
+        near.write_all(b"x").unwrap();
+        near.read_exact(&mut [0]).unwrap();
+        if then == Then::KeepsTyping {
+            let mut typing = near.try_clone().unwrap();
+            thread::spawn(move || {
+                while typing.write_all(b"x").is_ok() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
+        Traffic::read_from(vec![near])
+    }
+
+    fn is_filled_by(&self, opened: &Opened) -> Vec<UnixStream> {
+        let (near, far): (Vec<_>, Vec<_>) = (0..CONNECTIONS_THAT_FILL_A_ROUTE)
+            .map(|number| {
+                let near = self.forward(&format!("s{number}"), opened.port());
+                let accepted = || opened.listener.accept().ok();
+                let (far, _) = until("the session's connection", accepted);
+                far.set_nonblocking(false).unwrap();
+                far.set_write_timeout(Some(NO_ROOM_FOR)).unwrap();
+                (near, far)
+            })
+            .unzip();
+        self.signal("-STOP");
+        let full = far.into_iter().map(|mut far| {
+            let (full, is_full) = mpsc::channel();
+            thread::spawn(move || {
+                loop {
+                    match far.write(&[b'x'; 64 * 1024]) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            let _ = full.send(());
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            is_full
+        });
+        for is_full in full.collect::<Vec<_>>() {
+            is_full.recv_timeout(DEADLINE).unwrap();
+        }
+        near
+    }
+
+    fn signal(&self, signal: &str) {
+        send_signal(signal, self.master.id());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    KeepsTyping,
+    IsSilent,
+}
+
+struct Traffic(Receiver<Instant>);
+
+impl Traffic {
+    fn read_from(near: Vec<UnixStream>) -> Self {
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || {
+            for mut near in near {
+                let _ = io::copy(&mut near, &mut io::sink());
+            }
+            let _ = ended.send(Instant::now());
+        });
+        Self(end)
+    }
+}
+
+fn a_revocation_ends_in_time(
+    world: &World,
+    opened: &Opened,
+    traffic_after_the_session: impl FnOnce() -> Traffic,
+) {
+    let deadline = Instant::now() + REVOCATION_TIME;
+    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    let ends_in_time = |what: &str, end: &Receiver<Instant>| {
+        let ended = end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let ended = ended.unwrap_or_else(|_| panic!("the {what} did not end in time"));
+        let late = ended.saturating_duration_since(deadline);
+        assert_eq!(late, Duration::ZERO, "the {what} ended late");
+    };
+    ends_in_time("session", &opened.ended);
+    ends_in_time("traffic", &traffic_after_the_session().0);
+}
+
+fn send_signal(signal: &str, pid: u32) {
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
 }
 
 fn office() -> DeviceName {
@@ -684,30 +792,44 @@ fn a_refused_viewer_is_told_of_once(world: &World, key_changed: bool) {
 }
 
 #[test]
-fn a_revoked_viewer_is_gone_within_two_seconds() {
+fn each_revoked_viewer_that_types_is_gone_within_two_seconds() {
+    each_revoked_viewer_is_gone_within_two_seconds(Then::KeepsTyping);
+}
+
+#[test]
+fn each_revoked_viewer_that_is_silent_is_gone_within_two_seconds() {
+    each_revoked_viewer_is_gone_within_two_seconds(Then::IsSilent);
+}
+
+fn each_revoked_viewer_is_gone_within_two_seconds(then: Then) {
     let world = World::new();
     let host = world.start_online();
     let viewer = world.viewer();
-    let in_time = (0..5).any(|_| {
+    for _ in 0..5 {
         world.approve_the_viewer();
         let mut route = viewer.connect();
         host.tells(&[Notice::ViewerConnected(office())]);
         let opened = host.session();
-        let revoked = Instant::now();
-        world.trust().revoke(Role::Viewer, &office()).unwrap();
+        let traffic = route.talks_to(&opened, then);
+        a_revocation_ends_in_time(&world, &opened, || traffic);
         host.tells(&[Notice::ViewerGone(office())]);
-        assert!(opened.has_ended());
-        let took = revoked.elapsed();
         until("the end of the viewer's ssh", || {
             route.has_ended().then_some(())
         });
-        took < Duration::from_secs(2)
-    });
-    assert!(in_time, "five revocations took 2 s or more");
+    }
 }
 
 #[test]
-fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
+fn a_revoked_viewer_that_types_is_gone_within_two_seconds_while_a_notice_is_held() {
+    a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(Then::KeepsTyping);
+}
+
+#[test]
+fn a_revoked_viewer_that_is_silent_is_gone_within_two_seconds_while_a_notice_is_held() {
+    a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(Then::IsSilent);
+}
+
+fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(then: Then) {
     let world = World::new();
     world.approve_the_viewer();
     let (release, held) = mpsc::channel::<()>();
@@ -722,16 +844,34 @@ fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
     let mut route = viewer.connect();
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
-    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    let traffic = route.talks_to(&opened, then);
+    a_revocation_ends_in_time(&world, &opened, || traffic);
     until("the end of the viewer's ssh", || {
         route.has_ended().then_some(())
-    });
-    until("the end of the session", || {
-        opened.has_ended().then_some(())
     });
     assert_eq!(host.notices.try_recv(), Err(TryRecvError::Empty));
     drop(release);
     host.tells(&[Notice::ViewerGone(office())]);
+}
+
+#[test]
+fn a_revoked_viewer_that_reads_on_after_its_route_was_full_is_gone_within_two_seconds() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let host = world.start_online();
+    let viewer = world.viewer();
+    let mut route = viewer.connect();
+    host.tells(&[Notice::ViewerConnected(office())]);
+    let opened = host.session();
+    let unread = route.is_filled_by(&opened);
+    a_revocation_ends_in_time(&world, &opened, || {
+        route.signal("-CONT");
+        Traffic::read_from(unread)
+    });
+    host.tells(&[Notice::ViewerGone(office())]);
+    until("the end of the viewer's ssh", || {
+        route.has_ended().then_some(())
+    });
 }
 
 #[test]
@@ -786,6 +926,29 @@ fn a_second_dial_of_a_device_replaces_its_session() {
 }
 
 #[test]
+fn a_viewer_that_dials_again_right_after_its_login_is_told_of_once_a_session() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let host = world.start_online();
+    let viewer = world.viewer();
+    let mut routes = Vec::new();
+    for _ in 0..5 {
+        let route = viewer.connect();
+        route.reads_the_session_of(&host.session());
+        routes.push(route);
+    }
+    host.tells(&[Notice::ViewerConnected(office())]);
+    for _ in 1..routes.len() {
+        host.tells(&[
+            Notice::ViewerGone(office()),
+            Notice::ViewerConnected(office()),
+        ]);
+    }
+    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    host.tells(&[Notice::ViewerGone(office())]);
+}
+
+#[test]
 fn a_replaced_host_stays_away_until_it_is_woken() {
     let world = World::new();
     let host = world.start_online();
@@ -836,6 +999,92 @@ fn a_wake_ends_every_wait() {
     }
     host.tells(&[Notice::Connecting]);
     assert!(started.elapsed() < without_a_wake);
+}
+
+struct Answers {
+    counted: Receiver<()>,
+    ending: Arc<AtomicBool>,
+    counting: Option<JoinHandle<()>>,
+}
+
+impl Answers {
+    fn of(control: &Path) -> Self {
+        let master = control.with_file_name("master");
+        fs::rename(control, &master).unwrap();
+        let listener = UnixListener::bind(control).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ending = Arc::new(AtomicBool::new(false));
+        let (answered, counted) = mpsc::channel();
+        let counting = thread::spawn({
+            let ending = Arc::clone(&ending);
+            move || {
+                while !ending.load(Ordering::Relaxed) {
+                    let Ok((asking, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    asking.set_nonblocking(false).unwrap();
+                    let Ok(master) = UnixStream::connect(&master) else {
+                        return;
+                    };
+                    thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let _ = io::copy(&mut &master, &mut &asking);
+                            let _ = asking.shutdown(Shutdown::Both);
+                        });
+                        let _ = io::copy(&mut &asking, &mut &master);
+                        let _ = master.shutdown(Shutdown::Both);
+                    });
+                    let _ = answered.send(());
+                }
+            }
+        });
+        Self {
+            counted,
+            ending,
+            counting: Some(counting),
+        }
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::Relaxed);
+        if let Some(counting) = self.counting.take() {
+            let _ = counting.join();
+        }
+    }
+}
+
+#[test]
+fn a_wake_is_used_up_once_the_link_has_proved_good() {
+    let world = World::new();
+    let (tell, told) = mpsc::channel();
+    let host = world.start_with(false, move |notice| {
+        let _ = tell.send((notice.clone(), Instant::now()));
+    });
+    host.tells(&[Notice::Connecting, Notice::Online]);
+    let run = fs::read_dir(world.path("run")).unwrap().next().unwrap();
+    let answers = Answers::of(&run.unwrap().path().join("c"));
+    host.wake();
+    for _ in 0..2 {
+        answers.counted.recv_timeout(DEADLINE).unwrap();
+    }
+    world.signal_the_outer_master("-KILL");
+    assert_ne!(host.tells_an_error(), "");
+    host.tells(&[Notice::Connecting, Notice::Online]);
+    let told: Vec<_> = told.try_iter().collect();
+    let [
+        _,
+        _,
+        (Notice::Waiting { .. }, lost),
+        (Notice::Connecting, again),
+        ..,
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert!(*again - *lost >= Duration::from_secs(1), "{told:?}");
 }
 
 #[test]
@@ -1004,4 +1253,47 @@ fn a_long_home_path_does_not_stop_the_host() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_marker_that_is_no_file_of_a_host_neither_stops_the_start_nor_counts() {
+    const MARK: &str = "noa-remote host\n";
+    let world = World::without_hub();
+    let left = |number: u32| {
+        let path = world.path("run").join(format!("left-{number}"));
+        PrivateDir::open(&path).unwrap();
+        path.join("owner")
+    };
+    let [ours, fifo, link, long, in_use] = [0, 1, 2, 3, 4].map(left);
+    fs::write(&ours, MARK).unwrap();
+    let made = Command::new("/usr/bin/mkfifo")
+        .args([&fifo, &in_use])
+        .status();
+    assert!(made.unwrap().success());
+    fs::write(world.path("mark"), MARK).unwrap();
+    symlink(world.path("mark"), &link).unwrap();
+    fs::write(&long, format!("{MARK}more")).unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&in_use)
+        .unwrap();
+    fs::write(&in_use, format!("{MARK}more")).unwrap();
+
+    let host = world.start();
+    host.tells(&[Notice::Connecting]);
+    let told = host.notices.recv_timeout(DEADLINE);
+    let end_of_file_for_a_blocked_reader = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo);
+    assert!(matches!(told, Ok(Notice::Waiting { .. })), "{told:?}");
+    drop(end_of_file_for_a_blocked_reader);
+    assert!(!ours.parent().unwrap().exists());
+    for kept in [fifo, link, long, in_use] {
+        assert!(fs::symlink_metadata(&kept).is_ok(), "{}", kept.display());
+    }
+    let mut unread = String::new();
+    reader.read_to_string(&mut unread).unwrap();
+    assert_eq!(unread, format!("{MARK}more"));
 }

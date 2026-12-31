@@ -579,6 +579,7 @@ fn refresh(held: &mut WindowLayout, update: &WindowLayout) {
         {
             tab.title.clone_from(&new.title);
             tab.operated_by.clone_from(&new.operated_by);
+            tab.auto_approve = new.auto_approve;
         }
         if let Some(root) = &mut tab.root {
             resize_split_panes(root, &sizes);

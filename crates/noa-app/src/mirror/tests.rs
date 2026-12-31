@@ -667,6 +667,24 @@ fn an_older_revision_is_ignored_and_the_same_one_changes_no_structure() {
 }
 
 #[test]
+fn auto_approval_is_taken_over_under_the_same_revision() {
+    let mut bench = Bench::showing(vec![window(1, 5, vec![tab(10, pane(1))])]);
+    for on in [true, false] {
+        let update = |on| {
+            let switched = TabLayout {
+                auto_approve: on,
+                ..tab(10, pane(1))
+            };
+            window(1, 5, vec![switched])
+        };
+        assert_eq!(bench.receive(vec![update(on)], &[]), []);
+        assert_eq!(bench.mirror.windows().collect::<Vec<_>>(), [&update(on)]);
+        assert_eq!(bench.replace(vec![update(!on)], INSTANCE), []);
+        assert_eq!(bench.mirror.windows().collect::<Vec<_>>(), [&update(!on)]);
+    }
+}
+
+#[test]
 fn a_hidden_pane_gives_its_space_to_the_sibling_until_it_is_revealed() {
     let host = [window(
         1,

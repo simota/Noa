@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::num::NonZeroU16;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use noa_config::{RemoteHub, RemoteName};
 use noa_remote::device::{DeviceName, InvalidDeviceName, PublicKey};
-use noa_remote::ssh::{DeviceKey, UserName};
+use noa_remote::ssh::{DeviceKey, PrivateDir, SshError, UserName};
 use noa_remote::trust::{
     ApprovedDevice, Fingerprint, InvalidFingerprint, PendingDevice, Role, TrustError, TrustStore,
 };
@@ -333,7 +333,7 @@ fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Jo
     let login = HubLogin {
         ssh,
         hub: &request.hub,
-        control: control_path(directory)?,
+        control: ControlDir::create()?,
     };
     let hub = login.address_in_ssh_config()?;
     login.open()?;
@@ -351,7 +351,7 @@ fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Jo
 struct HubLogin<'a> {
     ssh: &'a [OsString],
     hub: &'a RemoteHub,
-    control: String,
+    control: ControlDir,
 }
 
 impl HubLogin<'_> {
@@ -411,7 +411,7 @@ impl HubLogin<'_> {
             .command(&[
                 "-N",
                 "-S",
-                &self.control,
+                &self.control.socket(),
                 "-o",
                 "ControlMaster=yes",
                 "-o",
@@ -430,7 +430,7 @@ impl HubLogin<'_> {
         let Join { hub, name, noa_hub } = request;
         let enroll = format!("{noa_hub} enroll --name {name} --key '{key}' --user {user}");
         let status = self
-            .command(&["-S", &self.control, "-o", "ControlMaster=no"])
+            .command(&["-S", &self.control.socket(), "-o", "ControlMaster=no"])
             .arg(&enroll)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -460,13 +460,25 @@ To read the reason noa-hub gives, run this on the hub:
     }
 }
 
-/// ssh_config(5), ControlPath and TOKENS: `%%` is a literal `%`.
-fn control_path(directory: &Path) -> anyhow::Result<String> {
-    let path = directory.join(format!("join-{}", std::process::id()));
-    let path = path
-        .to_str()
-        .with_context(|| format!("{} is not UTF-8", path.display()))?;
-    Ok(path.replace('%', "%%"))
+/// macOS `sys/un.h` has room for a socket path of 103 bytes. A home, or the
+/// TMPDIR of the person, can take more than that.
+struct ControlDir(PrivateDir);
+
+impl ControlDir {
+    fn create() -> Result<Self, SshError> {
+        let name = format!("/tmp/noa-join-{:016x}", rand::random::<u64>());
+        PrivateDir::open(Path::new(&name)).map(Self)
+    }
+
+    fn socket(&self) -> String {
+        format!("{}/s", self.0.path().display())
+    }
+}
+
+impl Drop for ControlDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.path());
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -695,15 +707,16 @@ fn read_session_file(path: &Path) -> anyhow::Result<SessionFile> {
     file.read_to_string(&mut text)
         .with_context(|| format!("cannot read {shown}"))?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
+    let is_one_object = line.trim_start().starts_with('{') && !line.contains('\n');
     serde_json::from_str(line)
         .ok()
-        .filter(|session: &SessionFile| !line.contains('\n') && !session.token.is_empty())
+        .filter(|session: &SessionFile| is_one_object && !session.token.is_empty())
         .with_context(|| format!("{shown} is not the session file of a remote connection"))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, Permissions};
+    use std::fs::Permissions;
     use std::io::BufReader;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixStream;
@@ -726,18 +739,24 @@ mod tests {
     const OTHER_FINGERPRINT: &str = "SHA256:AT3U6F37IodF3pJaQqaoawaFWtfaRL5NkVzR+Yif0sM";
     const SESSION: &str = r#"{"port":61771,"token":"t0ken","version":1}"#;
 
-    struct Fixture(PathBuf);
+    struct Fixture {
+        root: PathBuf,
+        remote: PathBuf,
+    }
 
     impl Fixture {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!("nrc-{:016x}", rand::random::<u64>()));
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
-            Self(path)
+            Self {
+                remote: path.join("remote"),
+                root: path,
+            }
         }
 
         fn directory(&self) -> PathBuf {
-            self.0.join("remote")
+            self.remote.clone()
         }
 
         fn store(&self) -> TrustStore {
@@ -787,13 +806,13 @@ mod tests {
         }
 
         fn ssh(&self, resolved: &str, open: i32, enroll: i32) -> Vec<OsString> {
-            let script = self.0.join("ssh");
-            let log = self.0.join("log");
+            let script = self.root.join("ssh");
+            let log = self.root.join("log");
             let text = format!(
                 "printf '<%s>' \"$@\" >>'{}'; echo >>'{0}'
                 case \" $* \" in
                 *' -G '*) printf '{resolved}';;
-                *' -N '*) exit {open};;
+                *' -N '*) : >\"$8\"; exit {open};;
                 *) printf '\\033]0;hub\\007'; printf '\\033]0;hub\\007' >&2; exit {enroll};;
                 esac",
                 log.display()
@@ -810,12 +829,18 @@ mod tests {
         }
 
         fn ssh_log(&self) -> Vec<String> {
-            let log = fs::read_to_string(self.0.join("log")).unwrap();
+            let log = fs::read_to_string(self.root.join("log")).unwrap();
             log.lines().map(str::to_owned).collect()
         }
 
+        fn control_socket(&self) -> PathBuf {
+            let log = self.ssh_log();
+            let (_, rest) = log[1].split_once("<-S><").unwrap();
+            rest.split_once('>').unwrap().0.into()
+        }
+
         fn session_file(&self, text: &str) -> PathBuf {
-            let file = self.0.join("session");
+            let file = self.root.join("session");
             fs::write(&file, text).unwrap();
             fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
             file
@@ -824,7 +849,7 @@ mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -930,9 +955,7 @@ mod tests {
             .joins("join me@myhub:22 --name home --noa-hub ~/noa-hub", &ssh)
             .unwrap();
         let key = DeviceKey::load_or_create(&fixture.directory()).unwrap();
-        let control = fixture
-            .directory()
-            .join(format!("join-{}", std::process::id()));
+        let control = fixture.control_socket();
         let control = control.display();
         let common = "<-T><-o><RemoteCommand=none><-o><ClearAllForwardings=yes>";
         let hub = "<-l><me><-p><22><--><myhub>";
@@ -964,6 +987,22 @@ Add these lines to /me/config:
                 key.public().fingerprint()
             )
         );
+    }
+
+    #[test]
+    fn the_control_socket_of_a_join_fits_with_any_home_and_is_removed() {
+        for open in [0, 255] {
+            let mut fixture = Fixture::new();
+            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", open, 0);
+            fixture.remote = fixture.root.join("x".repeat(120));
+            let joined = fixture.joins("join hub --name home", &ssh);
+            assert_eq!(joined.is_ok(), open == 0, "{joined:?}");
+            let control = fixture.control_socket();
+            // OpenSSH muxserver_listen binds this name plus 17 characters, and
+            // macOS sys/un.h has room for 103.
+            assert!(control.as_os_str().len() + 17 <= 103, "{control:?}");
+            assert!(!control.parent().unwrap().exists(), "{control:?}");
+        }
     }
 
     #[test]
@@ -1266,11 +1305,11 @@ Waiting for approval
             assert!(error.contains("with mode 0600"), "{mode:o}: {error}");
         }
         fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
-        let link = fixture.0.join("link");
+        let link = fixture.root.join("link");
         symlink(&file, &link).unwrap();
         assert!(refused(&link).starts_with("cannot open"));
-        assert!(refused(&fixture.0).contains("must be a regular file"));
-        assert!(refused(&fixture.0.join("none")).starts_with("cannot open"));
+        assert!(refused(&fixture.root).contains("must be a regular file"));
+        assert!(refused(&fixture.root.join("none")).starts_with("cannot open"));
     }
 
     #[test]
@@ -1280,6 +1319,8 @@ Waiting for approval
             "",
             "t0ken",
             "[]",
+            r#"[61771,"t0ken",1]"#,
+            r#" [61771,"t0ken",1]"#,
             r#"{"port":61771,"token":"t0ken"}"#,
             r#"{"port":0,"token":"t0ken","version":1}"#,
             r#"{"port":65536,"token":"t0ken","version":1}"#,

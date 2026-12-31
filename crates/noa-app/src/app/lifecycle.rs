@@ -1682,13 +1682,22 @@ impl App {
             .is_some_and(surface_has_running_program)
     }
 
-    /// Running programs in the floats that close with split pane `pane_id`
+    fn with_running_program(&self, mut panes: Vec<(WindowId, PaneId)>) -> Vec<(WindowId, PaneId)> {
+        panes.retain(|(tab, pane)| self.pane_has_running_program(*tab, *pane));
+        panes
+    }
+
+    /// The floats that close with split pane `pane_id`
     /// (floating-panes REQ-013): its own, or — when it is the tab's last
     /// split pane, so the tab closes — every float of the tab. Workers that
     /// go back to their orchestrator (agent-orchestration D10) do not close.
-    fn pane_float_running_program_count(&self, window_id: WindowId, pane_id: PaneId) -> usize {
+    pub(super) fn floats_closing_with_pane(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Vec<(WindowId, PaneId)> {
         let survive = self.window_floats_survive_tab(window_id);
-        self.windows.get(&window_id).map_or(0, |state| {
+        self.windows.get(&window_id).map_or(Vec::new(), |state| {
             let last_split_pane = !state.is_float(pane_id) && state.pane_count() <= 1;
             let closing = (!last_split_pane).then_some(pane_id);
             let heirs = self.surviving_heirs(window_id, closing, floating::CloseScope::Tab);
@@ -1720,13 +1729,12 @@ impl App {
                 .chain(orphans.iter().copied())
                 .collect();
             let workers = self.float_workers_closing_with(&closing_floats);
-            running_program_count(floats.iter().filter_map(|id| state.surfaces.get(id)))
-                + running_program_count(
-                    orphans
-                        .into_iter()
-                        .chain(workers)
-                        .filter_map(|(tab, id)| self.windows.get(&tab)?.surfaces.get(&id)),
-                )
+            floats
+                .into_iter()
+                .map(|id| (window_id, id))
+                .chain(orphans)
+                .chain(workers)
+                .collect()
         })
     }
 
@@ -1743,12 +1751,13 @@ impl App {
         window_id: WindowId,
         scope: floating::CloseScope,
     ) -> usize {
-        self.tab_closing_running_panes(window_id, scope).len()
+        self.with_running_program(self.panes_closing_with_tab(window_id, scope))
+            .len()
     }
 
-    /// The panes running a program that end with tab `window_id`: the one
-    /// set the close confirmation counts and names.
-    fn tab_closing_running_panes(
+    /// The panes that end with tab `window_id`: the one set the close
+    /// confirmation counts and names.
+    pub(super) fn panes_closing_with_tab(
         &self,
         window_id: WindowId,
         scope: floating::CloseScope,
@@ -1790,21 +1799,20 @@ impl App {
             own.into_iter()
                 .map(|pane| (window_id, pane))
                 .chain(orphans)
-                .filter(|(tab, id)| {
-                    self.windows
-                        .get(tab)
-                        .and_then(|state| state.surfaces.get(id))
-                        .is_some_and(surface_has_running_program)
-                })
                 .collect()
         })
     }
 
-    /// Running programs that end when window group `group` closes: its own,
+    pub(super) fn group_running_program_count(&self, group: WindowGroupId) -> usize {
+        self.with_running_program(self.panes_closing_with_group(group))
+            .len()
+    }
+
+    /// The panes that end when window group `group` closes: its own,
     /// and the stowed workers that end with it wherever their board is
     /// (agent-orchestration D10), less those that go back to an
     /// orchestrator in another window.
-    pub(super) fn group_running_program_count(&self, group: WindowGroupId) -> usize {
+    pub(super) fn panes_closing_with_group(&self, group: WindowGroupId) -> Vec<(WindowId, PaneId)> {
         let group_of = |tab: WindowId| self.windows.get(&tab).map(|state| state.group);
         // Only a board in the closing group hands its workers on, and its
         // tabs close in turn (`close_group`), sharing the room left.
@@ -1812,18 +1820,19 @@ impl App {
         let heirs = self.stowed_heirs_across(&tabs, None);
         self.window_order
             .iter()
-            .filter_map(|tab| self.windows.get(tab))
-            .map(|state| {
+            .filter_map(|tab| Some((tab, self.windows.get(tab)?)))
+            .flat_map(|(tab, state)| {
+                let ends = |(pane, surface): &(&PaneId, &Surface)| {
+                    self.surface_ends_with_group(state, **pane, surface, group, &heirs)
+                };
                 state
                     .surfaces
                     .iter()
-                    .filter(|(pane, surface)| {
-                        self.surface_ends_with_group(state, **pane, surface, group, &heirs)
-                    })
-                    .filter(|(_, surface)| surface_has_running_program(surface))
-                    .count()
+                    .filter(ends)
+                    .map(|(pane, _)| (*tab, *pane))
+                    .collect::<Vec<_>>()
             })
-            .sum()
+            .collect()
     }
 
     /// Whether `surface` (pane `pane` of `state`) ends when window group
@@ -1892,23 +1901,29 @@ impl App {
     }
 
     pub(super) fn request_close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
-        let running = self.tab_closing_running_panes(window_id, floating::CloseScope::Tab);
-        if !running.is_empty() {
-            // Only the front tab of a shared OS window draws the
-            // dialog and receives its keys, so a background tab closed from
-            // the tab bar must come forward first.
-            if self
-                .windows
-                .get(&window_id)
-                .is_some_and(|state| state.background_tab)
-            {
-                self.focus_tab(window_id);
-            }
-            let message = self.close_tab_confirm_text(window_id, &running);
-            self.open_confirm_dialog(window_id, message, ConfirmAction::CloseTab { window_id });
+        if self.tab_running_program_count(window_id) > 0 {
+            self.ask_to_close_tab(window_id);
             return;
         }
         self.close_tab(event_loop, window_id, HostFocus::Follows);
+    }
+
+    pub(super) fn ask_to_close_tab(&mut self, window_id: WindowId) {
+        let running = self.with_running_program(
+            self.panes_closing_with_tab(window_id, floating::CloseScope::Tab),
+        );
+        // Only the front tab of a shared OS window draws the
+        // dialog and receives its keys, so a background tab closed from
+        // the tab bar must come forward first.
+        if self
+            .windows
+            .get(&window_id)
+            .is_some_and(|state| state.background_tab)
+        {
+            self.focus_tab(window_id);
+        }
+        let message = self.close_tab_confirm_text(window_id, &running);
+        self.open_confirm_dialog(window_id, message, ConfirmAction::CloseTab { window_id });
     }
 
     /// [`close_tab_confirm_message`] for `window_id`: its title and the
@@ -2292,26 +2307,34 @@ impl App {
     ) {
         // floating-panes REQ-013: the pane's floats close with it, so their
         // running programs count too.
-        let float_programs = self.pane_float_running_program_count(window_id, pane_id);
-        let own_program = usize::from(self.pane_has_running_program(window_id, pane_id));
-        if own_program + float_programs > 0 {
-            let message = if float_programs == 0 {
-                close_confirm_message(CloseConfirmTarget::Pane, 1)
-            } else {
-                close_confirm_plural(
-                    own_program + float_programs,
-                    "this pane and its floating panes",
-                    "Close them?",
-                )
-            };
-            self.open_confirm_dialog(
-                window_id,
-                message,
-                ConfirmAction::ClosePane { window_id, pane_id },
-            );
+        let floats = self.floats_closing_with_pane(window_id, pane_id);
+        if self.pane_has_running_program(window_id, pane_id)
+            || !self.with_running_program(floats).is_empty()
+        {
+            self.ask_to_close_pane(window_id, pane_id);
             return;
         }
         self.close_pane(event_loop, window_id, pane_id);
+    }
+
+    pub(super) fn ask_to_close_pane(&mut self, window_id: WindowId, pane_id: PaneId) {
+        let floats = self.floats_closing_with_pane(window_id, pane_id);
+        let float_programs = self.with_running_program(floats).len();
+        let own_program = usize::from(self.pane_has_running_program(window_id, pane_id));
+        let message = match (own_program, float_programs) {
+            (0, 0) => "Close this pane and its floating panes?".to_string(),
+            (_, 0) => close_confirm_message(CloseConfirmTarget::Pane, 1),
+            _ => close_confirm_plural(
+                own_program + float_programs,
+                "this pane and its floating panes",
+                "Close them?",
+            ),
+        };
+        self.open_confirm_dialog(
+            window_id,
+            message,
+            ConfirmAction::ClosePane { window_id, pane_id },
+        );
     }
 
     pub(super) fn close_pane(

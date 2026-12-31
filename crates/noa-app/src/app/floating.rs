@@ -155,7 +155,7 @@ pub(super) fn stowed_ends_with_group<G: PartialEq>(
 
 /// [`admit_heirs`] for boards in several tabs closing one after another, in
 /// `per_tab`'s order: the room a tab's workers take is gone for the next.
-fn admit_heirs_across<K: Copy + PartialEq>(
+pub(super) fn admit_heirs_across<K: Copy + PartialEq>(
     per_tab: Vec<Vec<(PaneId, K)>>,
     held: impl Fn(K) -> usize,
 ) -> Vec<(PaneId, K)> {

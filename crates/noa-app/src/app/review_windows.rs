@@ -233,7 +233,7 @@ impl App {
     /// Ask again for the quit or window close `review` was for, from the
     /// current state of the tabs. Always asks: a window close whose tabs
     /// now run nothing still gets its plain confirmation.
-    fn restart_review_request(
+    pub(super) fn restart_review_request(
         &mut self,
         event_loop: &ActiveEventLoop,
         review: Review,

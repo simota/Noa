@@ -494,11 +494,15 @@ impl App {
             self.request_window_redraw(replaced.window_id);
             self.cancel_confirm_action(replaced.action);
         }
+        let named = close_question::Closing::of(&action)
+            .map(|closing| self.sessions_ended_by(closing))
+            .unwrap_or_default();
         self.confirm_dialog = Some(ConfirmDialogSession {
             window_id,
             message,
             hint,
             action,
+            named,
             armed_at,
         });
         self.request_window_redraw(window_id);
@@ -569,7 +573,9 @@ impl App {
                 .confirm_dialog
                 .take_if(|session| matches!(session.action, ConfirmAction::ReviewWindows { .. }))
         {
-            if let ConfirmAction::ReviewWindows { review, .. } = session.action {
+            if let Some(closing) = self.outgrown_close_question(&session) {
+                self.ask_to_close(event_loop, closing);
+            } else if let ConfirmAction::ReviewWindows { review, .. } = session.action {
                 self.end_reviewed_tabs(event_loop, review);
             }
             self.request_window_redraw(window_id);
@@ -595,7 +601,10 @@ impl App {
         if remember {
             self.confirm_kitty_clipboard(session.action, true);
         } else if confirm {
-            self.run_confirm_action(event_loop, session.action);
+            match self.outgrown_close_question(&session) {
+                Some(closing) => self.ask_to_close(event_loop, closing),
+                None => self.run_confirm_action(event_loop, session.action),
+            }
         } else {
             self.cancel_confirm_action(session.action);
         }

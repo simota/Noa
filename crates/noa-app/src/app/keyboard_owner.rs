@@ -20,6 +20,7 @@ pub(super) enum KeyboardOwner<'a> {
     CopyMode,
     ContextMenu,
     Overview,
+    Composition,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +47,8 @@ impl OpenAtHost<'_> {
             | KeyboardOwner::ProcessMonitor
             | KeyboardOwner::CopyMode
             | KeyboardOwner::ContextMenu
-            | KeyboardOwner::Overview => false,
+            | KeyboardOwner::Overview
+            | KeyboardOwner::Composition => false,
         };
         is_about_the_tab || self.shown_in == place.tab
     }
@@ -72,31 +74,6 @@ fn asks_about(action: &ConfirmAction, place: TabPlace) -> bool {
         ConfirmAction::Quit => true,
         ConfirmAction::ClipboardWrite { .. } => false,
     }
-}
-
-fn ends_sessions(action: &ConfirmAction) -> bool {
-    match action {
-        ConfirmAction::ClosePane { .. }
-        | ConfirmAction::CloseTab { .. }
-        | ConfirmAction::CloseWindow { .. }
-        | ConfirmAction::Quit
-        | ConfirmAction::ReviewWindows { .. }
-        | ConfirmAction::ReviewTab { .. } => true,
-        ConfirmAction::AttachRemote { .. }
-        | ConfirmAction::RetryDetachedRemote { .. }
-        | ConfirmAction::Paste { .. }
-        | ConfirmAction::ClipboardRead { .. }
-        | ConfirmAction::KittyClipboardRead { .. }
-        | ConfirmAction::KittyClipboardWrite { .. }
-        | ConfirmAction::ClipboardWrite { .. } => false,
-    }
-}
-
-fn take_close_question(
-    dialog: &mut Option<ConfirmDialogSession>,
-    grown: TabPlace,
-) -> Option<ConfirmDialogSession> {
-    dialog.take_if(|session| ends_sessions(&session.action) && asks_about(&session.action, grown))
 }
 
 pub(super) trait KeyboardHost {
@@ -167,10 +144,19 @@ impl KeyboardHost for App {
             .windows
             .iter()
             .filter_map(|(tab, state)| Some((Owner::SidebarMenu(state.sidebar_menu?), *tab)));
+        let compositions = self
+            .windows
+            .iter()
+            .filter(|(_, state)| {
+                let mut surfaces = state.surfaces.values();
+                surfaces.any(|surface| surface.ime_state.preedit_active())
+            })
+            .map(|(tab, _)| (Owner::Composition, *tab));
         sessions
             .into_iter()
             .flatten()
             .chain(sidebar_menus)
+            .chain(compositions)
             .map(|(owner, shown_in)| OpenAtHost { owner, shown_in })
             .collect()
     }
@@ -178,16 +164,5 @@ impl KeyboardHost for App {
     fn place_of(&self, tab: WindowId) -> Option<TabPlace> {
         let group = self.windows.get(&tab)?.group;
         Some(TabPlace { tab, group })
-    }
-}
-
-impl App {
-    pub(super) fn withdraw_close_question(&mut self, grown: WindowId) {
-        let Some(place) = self.place_of(grown) else {
-            return;
-        };
-        if let Some(withdrawn) = take_close_question(&mut self.confirm_dialog, place) {
-            self.request_window_redraw(withdrawn.window_id);
-        }
     }
 }

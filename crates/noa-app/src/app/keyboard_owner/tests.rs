@@ -284,6 +284,7 @@ fn whatever_is_open_in_a_tab_refuses_a_move_from_or_into_it_and_no_other() {
         ("copy mode", KeyboardOwner::CopyMode),
         ("a context menu", KeyboardOwner::ContextMenu),
         ("the overview", KeyboardOwner::Overview),
+        ("an IME composition", KeyboardOwner::Composition),
     ];
     for (name, owner) in owners {
         let open = OpenAtHost {
@@ -350,49 +351,4 @@ fn what_names_a_pane_of_another_tab_refuses_a_move_there_too() {
         assert_refused(name, open, &TOUCHING_TAB_2_BESIDE_IT);
         assert_carried_out(name, Some(open), &IN_THE_OTHER_WINDOW);
     }
-}
-
-fn is_withdrawn(action: ConfirmAction, grown: TabPlace) -> bool {
-    let mut dialog = Some(ConfirmDialogSession {
-        window_id: tab(1),
-        message: String::new(),
-        hint: String::new(),
-        action,
-        armed_at: None,
-    });
-    let withdrawn = take_close_question(&mut dialog, grown);
-    assert_eq!(withdrawn.is_some(), dialog.is_none());
-    withdrawn.is_some_and(|session| session.window_id == tab(1))
-}
-
-#[test]
-fn a_close_question_is_withdrawn_when_a_pane_it_did_not_name_would_end_with_it() {
-    let its_tab = place(1, HOST_WINDOW);
-    let new_tab_beside_it = place(5, HOST_WINDOW);
-    let new_window = place(6, WindowGroupId(9));
-
-    for (name, action) in questions_about_tab_1() {
-        let closes = name.starts_with("close");
-        assert_eq!(is_withdrawn(action, its_tab), closes, "{name}");
-    }
-    for (name, action) in questions_about_tab_1() {
-        assert!(!is_withdrawn(action, new_tab_beside_it), "{name}");
-    }
-    for grown in [its_tab, new_tab_beside_it] {
-        for (name, action) in questions_about_the_window() {
-            assert!(is_withdrawn(action, grown), "{name}");
-        }
-    }
-    for (name, action) in questions_about_the_window() {
-        assert!(!is_withdrawn(action, new_window), "{name}");
-    }
-    for grown in [its_tab, new_tab_beside_it, new_window] {
-        for (name, action) in questions_about_everything() {
-            assert!(is_withdrawn(action, grown), "{name}");
-        }
-    }
-    let clipboard_write = ConfirmAction::ClipboardWrite {
-        text: String::new(),
-    };
-    assert!(!is_withdrawn(clipboard_write, its_tab));
 }

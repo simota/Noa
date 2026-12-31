@@ -640,9 +640,6 @@ impl App {
             _ => None,
         };
         let created = self.change_layout(event_loop, group, change)?;
-        if let Some((window, _)) = created {
-            self.withdraw_close_question(window);
-        }
         let pane_id = created.map(|(window, pane)| WireId::from(self.mint_ipc_pane(window, pane)));
         self.publish_ipc_snapshots();
         let moved_to = moved_tab
@@ -918,7 +915,6 @@ impl App {
                 if let Some(target) = target() {
                     self.try_cycle_float_anchor(window, target)
                         .map_err(|_| no_room_for_a_float())?;
-                    self.withdraw_close_question(window);
                 }
             }
         }

@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -48,27 +48,18 @@ fn stream(hub: UnixStream, request: &Request, register: &DeviceName) -> Result<(
 fn relay_stdio(hub: UnixStream) -> io::Result<()> {
     let (stdin, stdout) = take_stdio()?;
     let hub = Arc::new(hub);
-    let (finished, output) = mpsc::channel();
-    let from_hub = Arc::clone(&hub);
-    thread::spawn(move || {
-        let result = wire::copy(&*from_hub, &stdout);
-        let broken = result.is_err();
-        close_output(stdout);
-        let _ = finished.send(result);
-        if broken {
-            let _ = wire::copy(&*from_hub, io::sink());
-        }
-    });
+    let to_hub = Arc::clone(&hub);
     let input = thread::spawn(move || {
-        let result = wire::copy(&stdin, &*hub);
-        let _ = hub.shutdown(Shutdown::Write);
+        let result = wire::copy(&stdin, &*to_hub);
+        let _ = to_hub.shutdown(Shutdown::Write);
         result
     });
-    let output = output.recv().map_err(io::Error::other)?;
-    let input = input
+    let output = wire::copy(&*hub, &stdout);
+    close_output(stdout);
+    output?;
+    input
         .join()
-        .map_err(|_| io::Error::other("the input thread panicked"))?;
-    output.and(input)
+        .map_err(|_| io::Error::other("the input thread panicked"))?
 }
 
 fn take_stdio() -> io::Result<(File, File)> {

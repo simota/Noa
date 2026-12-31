@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
@@ -35,15 +35,22 @@ struct Home(PathBuf);
 impl Home {
     fn new(devices: &[&str]) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name = format!(
-            "nh{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let home = Self(std::env::temp_dir().join(name));
-        fs::create_dir_all(home.0.join(".ssh")).unwrap();
+        let home = Self::create_in(&std::env::temp_dir(), &NEXT);
+        fs::create_dir(home.0.join(".ssh")).unwrap();
         home.authorize(devices);
         home
+    }
+
+    fn create_in(parent: &Path, next: &AtomicU32) -> Self {
+        loop {
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("nh{}-{number}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create {}: {error}", path.display()),
+            }
+        }
     }
 
     fn authorize(&self, devices: &[&str]) {
@@ -258,6 +265,20 @@ fn read_to_end(mut pipe: ChildStdout) -> Vec<u8> {
 }
 
 #[test]
+fn a_test_home_is_never_a_directory_that_was_there_before() {
+    let parent = Home::new(&[]);
+    let taken = |number: u32| parent.0.join(format!("nh{}-{number}", std::process::id()));
+    fs::create_dir(taken(0)).unwrap();
+    fs::write(taken(0).join("theirs"), "kept").unwrap();
+    symlink(taken(0), taken(1)).unwrap();
+    let home = Home::create_in(&parent.0, &AtomicU32::new(0));
+    assert_eq!(home.0, taken(2));
+    drop(home);
+    assert!(!taken(2).exists());
+    assert_eq!(fs::read(taken(1).join("theirs")).unwrap(), b"kept");
+}
+
+#[test]
 fn twenty_mib_pass_both_ways_at_once() {
     const LEN: usize = 20 * 1024 * 1024;
     let home = Home::new(&["home", "office"]);
@@ -370,6 +391,28 @@ fn a_peer_that_dies_ends_a_stream_that_is_being_written() {
 }
 
 #[test]
+fn a_broken_stdout_ends_the_stream_while_stdin_is_still_open() {
+    let home = Home::new(&["home", "office"]);
+    let register = home.register("home");
+    for dialer_breaks in [true, false] {
+        let (dial, accept) = home.joined(&register, "office", "home");
+        let (mut broken, mut sender) = if dialer_breaks {
+            (dial, accept)
+        } else {
+            (accept, dial)
+        };
+        let _open = broken.stdin();
+        drop(broken.stdout());
+        let mut stdin = sender.stdin();
+        within("the write to the side with no reader", move || {
+            while stdin.write_all(&[0; 64 * 1024]).is_ok() {}
+        });
+        broken.fails(1, "the stream broke");
+        sender.fails(1, "the stream broke");
+    }
+}
+
+#[test]
 fn a_dial_to_an_offline_device_exits_3() {
     let home = Home::new(&["home", "office"]);
     let dial = |target: &str| home.start("office", &format!("noa-hub dial {target}"));
@@ -440,6 +483,21 @@ fn a_register_starts_after_the_first_was_killed() {
     let second = home.register("home");
     let _dial = home.start("office", "noa-hub dial home");
     second.dial_id("office");
+}
+
+#[test]
+fn a_register_keeps_a_file_that_stands_in_the_place_of_its_socket() {
+    let home = Home::new(&["home"]);
+    let mut register = home.register("home");
+    let socket = home.run_dir().join("home.sock");
+    fs::remove_file(&socket).unwrap();
+    fs::write(&socket, "kept").unwrap();
+    drop(register.session.stdin());
+    register.session.fails(1, "is not a socket");
+    assert_eq!(fs::read(&socket).unwrap(), b"kept");
+    home.start("home", "noa-hub register")
+        .fails(1, "is not a socket");
+    assert_eq!(fs::read(&socket).unwrap(), b"kept");
 }
 
 #[test]

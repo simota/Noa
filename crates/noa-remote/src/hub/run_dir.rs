@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -103,9 +103,14 @@ impl Claim {
     }
 
     pub(super) fn remove_socket(&self) -> io::Result<()> {
-        match fs::remove_file(&self.socket) {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+        match fs::symlink_metadata(&self.socket) {
+            Ok(found) if found.file_type().is_socket() => fs::remove_file(&self.socket),
+            Ok(_) => Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} is not a socket", self.socket.display()),
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }

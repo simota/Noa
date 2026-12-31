@@ -131,6 +131,10 @@ pub enum UserEvent {
     RemoteRequestCompleted {
         request_id: u64,
     },
+    RemoteListIsOld {
+        window_id: WindowId,
+        pane_id: PaneId,
+    },
     /// Deferred focus restore after a macOS native-tab close. Calling
     /// `focus_window()` synchronously from `close_tab` collides with AppKit
     /// still transferring key/firstResponder to the sibling tab, leaving the

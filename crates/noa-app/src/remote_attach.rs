@@ -26,10 +26,12 @@ use crate::split_tree::PaneId;
 
 mod device;
 #[cfg(test)]
-mod device_tests;
+pub(crate) mod device_tests;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
-pub(crate) use device::{DeviceLink, DeviceLinks, LinkAccess, RemotePlace, RemoteTarget};
+pub(crate) use device::{
+    DeviceLink, DeviceLinks, LinkAccess, ListedPane, RemotePlace, RemoteTarget,
+};
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -391,6 +393,8 @@ trait ConnectionNotifier: Send + Sync + 'static {
 
     fn attempts_past_largest(&self, _count: u64) {}
 
+    fn listed_server_is_gone(&self) {}
+
     fn publish_overview(&self, _terminal: &Terminal) {}
 
     fn flush_overview_if_due(&self, _terminal: &Arc<Mutex<Terminal>>) -> bool {
@@ -486,6 +490,13 @@ struct WinitConnectionNotifier {
 impl ConnectionNotifier for WinitConnectionNotifier {
     fn attempts_past_largest(&self, count: u64) {
         self.attempts_past_largest.store(count, Ordering::Release);
+    }
+
+    fn listed_server_is_gone(&self) {
+        let _ = self.proxy.send_event(UserEvent::RemoteListIsOld {
+            window_id: self.window_id,
+            pane_id: self.pane_id,
+        });
     }
 
     fn redraw(&self) {
@@ -1012,7 +1023,7 @@ impl<T> Drop for RemoteConnectionHandle<T> {
 /// shared terminal/state/overview objects stored on its remote surface.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection(
-    target: RemoteTarget,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     attempts_past_largest: Arc<AtomicU64>,
@@ -1022,7 +1033,7 @@ pub(crate) fn spawn_remote_connection(
     pane_id: PaneId,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_remote_connection_with_clock(
-        target,
+        pane,
         terminal,
         state,
         attempts_past_largest,
@@ -1037,7 +1048,7 @@ pub(crate) fn spawn_remote_connection(
 /// Clock-injectable production seam used by deterministic reconnect tests.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
-    target: RemoteTarget,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     attempts_past_largest: Arc<AtomicU64>,
@@ -1048,7 +1059,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
     clock: C,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_connection_manager(
-        target,
+        pane,
         terminal,
         state,
         IpcConnectionFactory,
@@ -1064,7 +1075,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
 }
 
 fn spawn_connection_manager<F, C, N>(
-    target: impl Into<RemoteTarget>,
+    pane: impl Into<ListedPane>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     factory: F,
@@ -1083,7 +1094,10 @@ where
     let (done_tx, done_rx) = crossbeam_channel::bounded(COMPLETION_CHANNEL_CAPACITY);
     let generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let generation_guard = Arc::new(Mutex::new(()));
-    let target = target.into();
+    let ListedPane {
+        target,
+        server_instance,
+    } = pane.into();
     target.wake_on_change(&wake_tx);
     let credentials = Arc::new(Mutex::new(target));
     let desired_size = Arc::new(Mutex::new(terminal.lock().size));
@@ -1138,6 +1152,7 @@ where
         .spawn(move || {
             run_connection_manager(
                 manager_credentials,
+                server_instance,
                 terminal,
                 state,
                 factory,
@@ -1186,6 +1201,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn run_connection_manager<F, C, N>(
     target: Arc<Mutex<RemoteTarget>>,
+    listed_instance: Option<String>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     mut factory: F,
@@ -1210,12 +1226,14 @@ fn run_connection_manager<F, C, N>(
     let mut next_generation = DISCONNECTED_GENERATION;
     let mut scheduled_retry = false;
     let mut attempts_past_largest = 0;
-    // Server instance the current credentials were last attached under. An
+    // Server instance the current credentials were listed or last attached under. An
     // automatic reconnect that lands on a *different* instance must not
     // re-attach: the server restarted, its pane ids restarted from 1, and
     // `credentials.pane_id` may now name an unrelated pane (B01, 2026-09
-    // audit). Only a manual retry (fresh user intent) adopts a new instance.
-    let mut attached_instance: Option<String> = None;
+    // audit). Only a manual retry (fresh user intent) of a pane that was attached
+    // adopts a new instance.
+    let mut is_only_listed = listed_instance.is_some();
+    let mut expected_instance = listed_instance;
     publish_state(&state, RemoteAttachState::disconnected(), &notifier);
 
     loop {
@@ -1228,7 +1246,9 @@ fn run_connection_manager<F, C, N>(
             if !wait_for_manual_retry(&state, &command_rx, &shutdown, &notifier) {
                 break;
             }
-            attached_instance = None;
+            if !is_only_listed {
+                expected_instance = None;
+            }
             scheduled_retry = true;
         }
 
@@ -1260,7 +1280,7 @@ fn run_connection_manager<F, C, N>(
             &desired_size,
             &mut stream,
             &notifier,
-            attached_instance.as_deref(),
+            expected_instance.as_deref(),
         );
         let EstablishedConnection {
             mut control,
@@ -1270,6 +1290,9 @@ fn run_connection_manager<F, C, N>(
             Ok(connection) => connection,
             Err(EstablishFailure::ServerReplaced) => {
                 publish_state(&state, RemoteAttachState::Detached, &notifier);
+                if is_only_listed {
+                    notifier.listed_server_is_gone();
+                }
                 scheduled_retry = true;
                 continue;
             }
@@ -1285,7 +1308,8 @@ fn run_connection_manager<F, C, N>(
         };
         let instance = control.server_instance_id();
         *scrollback_instance.lock() = instance.clone();
-        attached_instance = Some(instance);
+        expected_instance = Some(instance);
+        is_only_listed = false;
 
         next_generation = next_nonzero_generation(next_generation);
         store_generation(&generation, &generation_guard, next_generation);
@@ -1691,7 +1715,7 @@ impl From<TransportFailure> for EstablishFailure {
     }
 }
 
-fn is_another_instance(expected: &str, found: &str) -> bool {
+pub(crate) fn is_another_instance(expected: &str, found: &str) -> bool {
     !expected.is_empty() && !found.is_empty() && expected != found
 }
 

@@ -10,8 +10,8 @@ use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu, Unco
 use super::*;
 use crate::events::RemoteViewerEvent;
 use crate::remote_attach::{
-    DeviceLink, DeviceLinks, RemoteConnectionCredentials, RemoteEndpoint, RemotePlace,
-    RemoteTarget, RemoteToken,
+    DeviceLink, DeviceLinks, ListedPane, RemoteConnectionCredentials, RemoteEndpoint, RemotePlace,
+    RemoteTarget, RemoteToken, is_another_instance,
 };
 
 const MISSING_TOKEN_MESSAGE: &str = "Set client-token or client-token-file in config.";
@@ -39,6 +39,7 @@ enum RemoteUiPhase {
     },
     Picker {
         source: RemoteSource,
+        list: ListOrigin,
         picker: RemotePicker,
     },
     Retry {
@@ -470,9 +471,93 @@ fn remote_target(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadBecause {
+    Asked,
+    ServerRestarted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListOrigin {
+    server_instance: String,
+    because: ReadBecause,
+}
+
+impl ListOrigin {
+    fn heading(&self, panel_count: usize) -> &'static str {
+        match (self.because, panel_count) {
+            (ReadBecause::Asked, 0) => "No remote panes found — create one below",
+            (ReadBecause::Asked, _) => "Select a remote pane",
+            (ReadBecause::ServerRestarted, 0) => {
+                "Noa restarted there, nothing attached. Create one"
+            }
+            (ReadBecause::ServerRestarted, _) => {
+                "Noa restarted there, nothing attached. Select again"
+            }
+        }
+    }
+}
+
 struct RemoteDiscovery {
+    origin: ListOrigin,
     panels: Vec<noa_ipc::Panel>,
     granted: noa_ipc::ScopeSet,
+}
+
+fn discover(
+    client: &mut noa_ipc::Client,
+    access: &RemoteAccess,
+    because: ReadBecause,
+) -> Result<RemoteWorkerPayload, String> {
+    let granted = client.granted_scopes();
+    // `control + attach` is sufficient for Create New Tab.
+    // A server may legitimately grant that subset without
+    // `read`; only existing-pane discovery depends on read.
+    let panels = if granted.contains(noa_ipc::Scope::Read) {
+        client
+            .list_panels()
+            .map_err(|error| access.problem("Remote pane discovery", &error))?
+    } else {
+        Vec::new()
+    };
+    Ok(RemoteWorkerPayload::Discovery(RemoteDiscovery {
+        origin: ListOrigin {
+            server_instance: client.server_instance_id().to_owned(),
+            because,
+        },
+        panels,
+        granted,
+    }))
+}
+
+fn create_pane(
+    access: &RemoteAccess,
+    listed_by: &str,
+    choice: RemotePickerChoice,
+) -> Result<RemoteWorkerPayload, String> {
+    let mut client = access.connect()?;
+    if is_another_instance(listed_by, client.server_instance_id()) {
+        return discover(&mut client, access, ReadBecause::ServerRestarted);
+    }
+    if !client.granted_scopes().contains(noa_ipc::Scope::Attach) {
+        return Err("Attach scope was not granted.".to_string());
+    }
+    if !client.granted_scopes().contains(noa_ipc::Scope::Control) {
+        return Err("Control scope was not granted.".to_string());
+    }
+    let pane_id = match choice {
+        RemotePickerChoice::CreateNewTab => client.new_tab(None),
+        RemotePickerChoice::CreateSplit { pane_id } => {
+            client.split(pane_id, noa_ipc::SplitDirection::Vertical)
+        }
+        RemotePickerChoice::ExistingPane { .. } => unreachable!(),
+    }
+    .map_err(|error| access.problem("Remote pane creation", &error))?;
+    Ok(RemoteWorkerPayload::PaneReady {
+        pane_id,
+        cached_title: None,
+        cleanup_client: Box::new(client),
+    })
 }
 
 enum RemoteWorkerPayload {
@@ -856,6 +941,66 @@ impl App {
     }
 
     fn start_remote_discovery(&mut self, window_id: WindowId, source: RemoteSource) {
+        self.read_remote_list(window_id, source, ReadBecause::Asked);
+    }
+
+    pub(in crate::app) fn read_the_remote_list_again(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) {
+        let Some(window_id) = self.resolve_pane_window(window_id, pane_id) else {
+            return;
+        };
+        let Some(window) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(surface) = window.surfaces.get(&pane_id) else {
+            return;
+        };
+        let SurfaceTransport::Remote(remote) = &surface.transport else {
+            return;
+        };
+        let place = RemotePlace::parse(&remote.identity.endpoint);
+        write_remote_status(
+            &surface.terminal,
+            "Noa restarted there. Nothing is attached.",
+        );
+        let is_last_pane = self.window_order == [window_id]
+            && window.pane_count() <= 1
+            && !window.is_float(pane_id);
+        let source = match place {
+            Ok(RemotePlace::Address(endpoint)) => Some(RemoteSource::Address(endpoint)),
+            Ok(RemotePlace::Device(name)) => self.lease_device(&name).map(RemoteSource::Device),
+            Err(_) => None,
+        };
+        let Some(source) = source else {
+            return;
+        };
+        if !is_last_pane {
+            self.close_pane_after_pty_exit(event_loop, window_id, pane_id);
+        }
+        let Some(window_id) = self.focused.filter(|id| self.windows.contains_key(id)) else {
+            return;
+        };
+        if self.remote_ui.is_some()
+            || self.confirm_dialog.is_some()
+            || self.active_overlay(window_id) != ActiveOverlay::None
+        {
+            let label = source.label();
+            self.show_error_toast(format!("Noa restarted on {label}. Nothing is attached."));
+            return;
+        }
+        self.read_remote_list(window_id, source, ReadBecause::ServerRestarted);
+    }
+
+    fn read_remote_list(
+        &mut self,
+        window_id: WindowId,
+        source: RemoteSource,
+        because: ReadBecause,
+    ) {
         let access = match source.access(self.config.client_token.as_deref()) {
             Ok(access) => access,
             Err(message) => {
@@ -877,24 +1022,9 @@ impl App {
         let spawn = std::thread::Builder::new()
             .name("noa-remote-discovery".to_string())
             .spawn(move || {
-                let outcome = (|| {
-                    let mut client = access.connect()?;
-                    let granted = client.granted_scopes();
-                    // `control + attach` is sufficient for Create New Tab.
-                    // A server may legitimately grant that subset without
-                    // `read`; only existing-pane discovery depends on read.
-                    let panels = if granted.contains(noa_ipc::Scope::Read) {
-                        client
-                            .list_panels()
-                            .map_err(|error| access.problem("Remote pane discovery", &error))?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(RemoteWorkerPayload::Discovery(RemoteDiscovery {
-                        panels,
-                        granted,
-                    }))
-                })();
+                let outcome = access
+                    .connect()
+                    .and_then(|mut client| discover(&mut client, &access, because));
                 let unpublished = publish_pending_result(
                     pending.as_ref(),
                     request_id,
@@ -929,6 +1059,7 @@ impl App {
         &mut self,
         window_id: WindowId,
         source: RemoteSource,
+        listed_by: String,
         choice: RemotePickerChoice,
     ) {
         let access = match source.access(self.config.client_token.as_deref()) {
@@ -957,28 +1088,7 @@ impl App {
         let spawn = std::thread::Builder::new()
             .name("noa-remote-create".to_string())
             .spawn(move || {
-                let outcome = (|| {
-                    let mut client = access.connect()?;
-                    if !client.granted_scopes().contains(noa_ipc::Scope::Attach) {
-                        return Err("Attach scope was not granted.".to_string());
-                    }
-                    if !client.granted_scopes().contains(noa_ipc::Scope::Control) {
-                        return Err("Control scope was not granted.".to_string());
-                    }
-                    let pane_id = match choice {
-                        RemotePickerChoice::CreateNewTab => client.new_tab(None),
-                        RemotePickerChoice::CreateSplit { pane_id } => {
-                            client.split(pane_id, noa_ipc::SplitDirection::Vertical)
-                        }
-                        RemotePickerChoice::ExistingPane { .. } => unreachable!(),
-                    }
-                    .map_err(|error| access.problem("Remote pane creation", &error))?;
-                    Ok(RemoteWorkerPayload::PaneReady {
-                        pane_id,
-                        cached_title: None,
-                        cleanup_client: Box::new(client),
-                    })
-                })();
+                let outcome = create_pane(&access, &listed_by, choice);
                 let unpublished = publish_pending_result(
                     pending.as_ref(),
                     request_id,
@@ -1043,6 +1153,7 @@ impl App {
                         window_id: result.window_id,
                         phase: RemoteUiPhase::Picker {
                             source: result.source,
+                            list: discovery.origin,
                             picker: RemotePicker::new(discovery.panels, discovery.granted),
                         },
                         opened_at: Instant::now(),
@@ -1059,6 +1170,7 @@ impl App {
                     event_loop,
                     result.window_id,
                     result.source,
+                    cleanup_client.server_instance_id().to_owned(),
                     pane_id,
                     cached_title,
                 );
@@ -1312,12 +1424,16 @@ impl App {
                     .remote_ui
                     .as_ref()
                     .and_then(|session| match &session.phase {
-                        RemoteUiPhase::Picker { source, picker } => picker
+                        RemoteUiPhase::Picker {
+                            source,
+                            list,
+                            picker,
+                        } => picker
                             .selected_choice()
-                            .map(|choice| (source.clone(), choice)),
+                            .map(|choice| (source.clone(), list.server_instance.clone(), choice)),
                         _ => None,
                     });
-                let Some((source, choice)) = selected else {
+                let Some((source, listed_by, choice)) = selected else {
                     return;
                 };
                 match choice {
@@ -1329,13 +1445,14 @@ impl App {
                             event_loop,
                             window_id,
                             source,
+                            listed_by,
                             pane_id,
                             cached_title,
                         );
                     }
                     choice @ (RemotePickerChoice::CreateNewTab
                     | RemotePickerChoice::CreateSplit { .. }) => {
-                        self.start_remote_create(window_id, source, choice)
+                        self.start_remote_create(window_id, source, listed_by, choice)
                     }
                 }
             }
@@ -1431,12 +1548,8 @@ impl App {
                     query_caret: None,
                 }
             }
-            RemoteUiPhase::Picker { picker, .. } => CommandPaletteSnapshot {
-                query: if picker.panel_count == 0 {
-                    "No remote panes found — create one below".to_string()
-                } else {
-                    "Select a remote pane".to_string()
-                },
+            RemoteUiPhase::Picker { list, picker, .. } => CommandPaletteSnapshot {
+                query: list.heading(picker.panel_count).to_string(),
                 rows: picker
                     .items
                     .iter()
@@ -1590,6 +1703,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         source_window_id: WindowId,
         source: RemoteSource,
+        listed_by: String,
         remote_pane_id: u64,
         cached_title: Option<String>,
     ) -> RemoteSurfaceLaunchOutcome {
@@ -1655,7 +1769,10 @@ impl App {
         };
         write_remote_status(&terminal, "Connecting to remote pane…");
         let connection = match crate::remote_attach::spawn_remote_connection(
-            target,
+            ListedPane {
+                target,
+                server_instance: Some(listed_by),
+            },
             Arc::clone(&terminal),
             remote_state,
             attempts_past_largest,
@@ -1743,6 +1860,53 @@ mod tests {
             parent_pane_id: None,
             label: None,
             spawn: None,
+        }
+    }
+
+    #[test]
+    fn a_row_of_a_list_from_before_a_restart_creates_nothing_and_reads_the_list_again() {
+        use crate::remote_attach::device_tests::EchoShell;
+        let token = "token";
+        let server = noa_ipc::Server::start(
+            noa_ipc::ServerConfig {
+                port: 0,
+                bind_addr: noa_ipc::ServerConfig::DEFAULT_BIND_ADDR,
+                token: token.to_owned(),
+                allowed_scopes: requested_discovery_scopes(),
+                hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
+                handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
+            },
+            Arc::new(EchoShell::default()),
+            noa_ipc::Broadcaster::new(),
+        )
+        .unwrap();
+        let access = RemoteAccess::Address {
+            endpoint: RemoteEndpoint::parse(&format!("127.0.0.1:{}", server.port())).unwrap(),
+            token: token.to_owned(),
+        };
+        let mut client = access.connect().unwrap();
+        let read = |result: Result<RemoteWorkerPayload, String>| match result {
+            Ok(RemoteWorkerPayload::Discovery(discovery)) => discovery.origin,
+            Ok(RemoteWorkerPayload::PaneReady { .. }) => panic!("a pane was created"),
+            Err(error) => panic!("{error}"),
+        };
+        let first = read(discover(&mut client, &access, ReadBecause::Asked));
+        assert_eq!(first.server_instance, client.server_instance_id());
+        assert_eq!(first.heading(1), "Select a remote pane");
+
+        for choice in [
+            RemotePickerChoice::CreateSplit { pane_id: 7 },
+            RemotePickerChoice::CreateNewTab,
+        ] {
+            let again = read(create_pane(&access, "before the restart", choice.clone()));
+            assert_eq!(again.server_instance, first.server_instance);
+            assert_eq!(
+                again.heading(1),
+                "Noa restarted there, nothing attached. Select again"
+            );
+            let asked = create_pane(&access, &again.server_instance, choice);
+            assert!(asked.is_err_and(|error| error.starts_with("Remote pane creation failed")));
         }
     }
 

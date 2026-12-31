@@ -120,6 +120,26 @@ impl From<RemoteConnectionCredentials> for RemoteTarget {
     }
 }
 
+pub(crate) struct ListedPane {
+    pub(crate) target: RemoteTarget,
+    pub(crate) server_instance: Option<String>,
+}
+
+impl From<RemoteTarget> for ListedPane {
+    fn from(target: RemoteTarget) -> Self {
+        Self {
+            target,
+            server_instance: None,
+        }
+    }
+}
+
+impl From<RemoteConnectionCredentials> for ListedPane {
+    fn from(credentials: RemoteConnectionCredentials) -> Self {
+        RemoteTarget::from(credentials).into()
+    }
+}
+
 pub(super) enum RemoteRoute {
     Address(RemoteConnectionCredentials),
     Device {

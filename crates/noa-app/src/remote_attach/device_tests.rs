@@ -504,7 +504,67 @@ fn another_server_instance_detaches_a_device_pane_until_a_manual_retry() {
     assert_joins(handle);
 }
 
-struct EchoShell {
+#[derive(Clone, Default)]
+struct OldLists(Arc<AtomicUsize>);
+
+impl ConnectionNotifier for OldLists {
+    fn redraw(&self) {}
+
+    fn listed_server_is_gone(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn a_pane_of_an_old_list_is_attached_only_to_the_server_that_listed_it() {
+    let link = FakeLink::up("/b/noa.sock", "token-a");
+    let sockets = FakeSockets::new(&link, true);
+    let old_lists = OldLists::default();
+    let told = || old_lists.0.load(Ordering::Acquire);
+    let (clock, tick) = TickClock::new();
+    let handle = spawn_connection_manager(
+        ListedPane {
+            target: target(&link),
+            server_instance: Some("/a".to_owned()),
+        },
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        clock.clone(),
+        old_lists.clone(),
+    )
+    .unwrap();
+    wait_until("the wait after a lost attempt", || clock.waits().len() == 1);
+    assert_eq!(told(), 0);
+
+    sockets.refuse.store(false, Ordering::Release);
+    tick.send(()).unwrap();
+    wait_until("the news of the restart", || told() == 1);
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the same news after a retry", || told() == 2);
+    assert_eq!(*sockets.reserved.lock(), [0; 0]);
+
+    link.come_up("/a/noa.sock", "token-b");
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the attach to the server of the list", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    link.come_up("/b/noa.sock", "token-c");
+    wait_until("the detach", || {
+        handle.state() == RemoteAttachState::Detached
+    });
+    assert_eq!((told(), sockets.reserved.lock().len()), (2, 1));
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the attach that the person asked for", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_joins(handle);
+}
+
+#[derive(Default)]
+pub(crate) struct EchoShell {
     seed: Mutex<&'static [u8]>,
     output: Mutex<Option<AttachOutputSender>>,
 }

@@ -943,10 +943,10 @@ mod tests {
         let is_only_home = ["XDG_DATA_HOME", "XDG_CONFIG_HOME"]
             .iter()
             .all(|name| var(name).as_ref() == Some(&home));
-        let first_on_path = env::split_paths(&var("PATH")?).next()?;
-        let finds_the_stand_in =
-            first_on_path.starts_with(root) && is_executable(&first_on_path.join("ssh"));
-        (is_temporary && is_only_home && finds_the_stand_in).then_some(hub)
+        let path: Vec<PathBuf> = env::split_paths(&var("PATH")?).collect();
+        let finds_only_the_stand_in = matches!(&path[..], [only]
+            if only.starts_with(root) && is_executable(&only.join("ssh")));
+        (is_temporary && is_only_home && finds_only_the_stand_in).then_some(hub)
     }
 
     #[test]
@@ -960,13 +960,13 @@ mod tests {
         let ssh = bin.join("ssh");
         fs::write(&ssh, "").unwrap();
         fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap();
-        let path = |first: &Path| env::join_paths([first, Path::new("/usr/bin")]).unwrap();
+        let path = |directories: &[&Path]| env::join_paths(directories).unwrap();
         let complete = [
             (HUB, OsString::from("me@myhub:22")),
             ("HOME", root.into()),
             ("XDG_DATA_HOME", root.into()),
             ("XDG_CONFIG_HOME", root.into()),
-            ("PATH", path(&bin)),
+            ("PATH", path(&[&bin])),
         ];
         let hub_with = |changed: &str, value: Option<OsString>| {
             hub_for_the_child_of_a_test(|name| {
@@ -984,8 +984,16 @@ mod tests {
         for name in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
             assert_eq!(hub_with(name, Some(outside.clone().into())), None, "{name}");
         }
-        assert_eq!(hub_with("PATH", Some(path(&outside))), None);
-        assert_eq!(hub_with("PATH", Some("/usr/bin:/bin".into())), None);
+        let system = Path::new("/usr/bin");
+        for directories in [
+            &[&*outside][..],
+            &[system],
+            &[&bin, system],
+            &[system, &bin],
+        ] {
+            let changed = hub_with("PATH", Some(path(directories)));
+            assert_eq!(changed, None, "{directories:?}");
+        }
         fs::set_permissions(&ssh, Permissions::from_mode(0o644)).unwrap();
         assert_eq!(hub_with("", None), None);
     }
@@ -1001,9 +1009,9 @@ mod tests {
         let root = &fixture.root;
         fixture.ssh(
             "user noa\\nhostname hub.example\\nport 2222\\n",
-            "cat keys/login >&2; shift 4; exec /bin/sh -c \"$*\"",
+            "/bin/cat keys/login >&2; shift 4; exec /bin/sh -c \"$*\"",
         );
-        let hub = format!("#!/bin/sh\nprintf '<%s>' \"$@\" ${HUB} \"$(cat)\" >&2");
+        let hub = format!("#!/bin/sh\nprintf '<%s>' \"$@\" ${HUB} \"$(/bin/cat)\" >&2");
         fs::write(root.join("noa-hub"), hub).unwrap();
         let bin = root.join("my $(id)");
         fs::create_dir(&bin).unwrap();
@@ -1018,7 +1026,7 @@ mod tests {
             .args(["--exact", "--nocapture"])
             .arg("remote_cli::tests::join_runs_the_ssh_on_path_once_as_the_person_would")
             .current_dir(&project)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", &bin)
             .envs(["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"].map(|name| (name, root)))
             .env(HUB, "me@myhub:22")
             .stdin(fs::File::open(project.join("keys/login")).unwrap())

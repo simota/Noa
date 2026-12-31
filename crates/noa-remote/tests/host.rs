@@ -105,6 +105,12 @@ printf '%s\n' "$SSH_ORIGINAL_COMMAND" >> "$HOME/commands"
 exec /bin/sh -c "$1"
 "#;
 
+const LISTING_HUB: &str = r#"
+case "$SSH_ORIGINAL_COMMAND" in
+    *list) cat "$HOME/devices"; cat; exit;;
+esac
+"#;
+
 const NOA: &str = r#"#!/bin/sh
 [ "$SSH_ORIGINAL_COMMAND" = stay ] && exec tail -f "$3"
 printf '%s %s ' "$1" "$2"
@@ -147,6 +153,7 @@ impl World {
             let line = lines.lines().find(|line| line.ends_with(&key.to_string()));
             line.unwrap().split('"').nth(1).unwrap().to_owned()
         };
+        fs::write(home.join("devices"), world.listed_after_many()).unwrap();
         let script_file = home.join("hub.sh");
         fs::write(&script_file, script).unwrap();
         world.entrances = devices
@@ -188,6 +195,16 @@ impl World {
             entrances: Vec::new(),
             temp,
         }
+    }
+
+    fn listed_after_many(&self) -> String {
+        let user = UserName::current().unwrap().to_string();
+        let devices: Vec<Value> = (0..30)
+            .map(|number| (format!("other-{number}"), dialer(number % 26).1))
+            .chain([("home".to_owned(), self.host_key.public().to_string())])
+            .map(|(name, key)| json!({ "device": name, "key": key, "user": user, "online": false }))
+            .collect();
+        json!({ "event": "devices", "devices": devices }).to_string() + "\n"
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -248,15 +265,22 @@ impl World {
         self.start_with(false, |_| {})
     }
 
-    fn start_with(
+    fn start_with(&self, panics: bool, on_notice: impl FnMut(&Notice) + Send + 'static) -> Hosting {
+        self.start_as("home", panics, on_notice)
+    }
+
+    fn start_as(
         &self,
+        name: &str,
         panics: bool,
         mut on_notice: impl FnMut(&Notice) + Send + 'static,
     ) -> Hosting {
         let settings = Settings {
             hub: self.address("home"),
+            name: name.parse().unwrap(),
             known_hosts: self.path("known_hosts"),
             directory: self.path("home"),
+            runtime: self.path("run"),
             program: self.path("Noa"),
         };
         let (opened, sessions) = mpsc::channel();
@@ -311,8 +335,9 @@ impl World {
     }
 
     fn files_of_the_host(&self) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(self.path("home"))
-            .unwrap()
+        let mut names: Vec<_> = ["home", "run"]
+            .iter()
+            .flat_map(|directory| fs::read_dir(self.path(directory)).unwrap())
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
@@ -320,10 +345,14 @@ impl World {
     }
 
     fn processes_of_the_host(&self) -> Vec<(u32, String)> {
-        let home = self.path("home");
-        let marks = [home.to_str().unwrap().to_owned(), {
-            home.to_str().unwrap().replace('%', "%%")
-        }];
+        let marks = ["home", "run"].map(|directory| {
+            let path = self.path(directory).into_os_string().into_string();
+            path.unwrap()
+        });
+        let marks = marks
+            .iter()
+            .flat_map(|path| [path.clone(), path.replace('%', "%%")]);
+        let marks: Vec<String> = marks.collect();
         let processes = processes();
         let mut pids = Vec::new();
         for (pid, parent, command) in &processes {
@@ -577,9 +606,17 @@ fn an_approved_viewer_reaches_its_session_and_a_drop_leaves_nothing() {
     let _ = refused.read_to_end(&mut Vec::new());
     assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
-    let run = world.files_of_the_host();
-    let run = run.iter().find(|name| name.starts_with('h')).unwrap();
-    let file = world.path("home").join(run).join("v-0/session.json");
+    let made: Vec<_> = fs::read_dir(world.path("run"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(made.len(), 2, "one for the connection, one for the session");
+    for directory in &made {
+        let mode = fs::metadata(directory).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    let mut files = made.iter().map(|directory| directory.join("session.json"));
+    let file = files.find(|file| file.exists()).unwrap();
     let mode = fs::metadata(file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 
@@ -770,6 +807,23 @@ fn a_replaced_host_stays_away_until_it_is_woken() {
 }
 
 #[test]
+fn a_host_does_not_register_under_another_name_than_its_own() {
+    let world = World::new();
+    let misnamed = world.start_as("home-mni", false, |_| {});
+    for _ in 0..2 {
+        misnamed.tells(&[Notice::Connecting]);
+        assert_eq!(
+            misnamed.tells_an_error(),
+            "the hub has this device's key as home, not as home-mni"
+        );
+    }
+    assert_eq!(world.hub_has_run("register"), 0);
+    drop(misnamed);
+    let _host = world.start_online();
+    assert_eq!(world.hub_has_run("register"), 1);
+}
+
+#[test]
 fn a_wake_ends_every_wait() {
     let world = World::without_hub();
     let host = world.start();
@@ -799,7 +853,7 @@ fn a_line_that_is_no_event_ends_the_connection() {
         (dial(&id, "office", "ssh-ed25519 AAAA"), no_event),
     ] {
         let world = World::with_hub(&format!(
-            "printf '%s\\n' '{{\"event\":\"registered\"}}' '{line}'; cat"
+            "{LISTING_HUB}printf '%s\\n' '{{\"event\":\"registered\"}}' '{line}'; cat"
         ));
         let host = world.start_online();
         assert_eq!(host.tells_an_error(), error);
@@ -823,7 +877,7 @@ fn hub_that_dials(from: &[(String, String)]) -> World {
             json!({ "event": "dial", "id": id, "from": name, "key": key }).to_string()
         })
         .collect();
-    let world = World::with_hub(DIALING_HUB);
+    let world = World::with_hub(&format!("{LISTING_HUB}{DIALING_HUB}"));
     fs::write(world.path("hub/dials"), dials.join("\n") + "\n").unwrap();
     for (name, key) in from {
         world.approve(name, &key.parse().unwrap());
@@ -882,12 +936,10 @@ fn a_panic_in_the_sessions_or_the_notices_does_not_stop_the_host() {
 #[test]
 fn what_a_killed_noa_left_behind_is_ended_and_removed() {
     let world = World::new();
-    let mut dead = Command::new("/usr/bin/true").spawn().unwrap();
-    dead.wait().unwrap();
-    let left = world.path("home").join(format!("h{}-0", dead.id()));
+    let left = world.path("run").join("left");
     let directory = PrivateDir::open(&left).unwrap();
     fs::write(left.join("owner"), "noa-remote host\n").unwrap();
-    let unrelated = world.path("home").join(format!("h{}-1", dead.id()));
+    let unrelated = world.path("run").join("unrelated");
     PrivateDir::open(&unrelated).unwrap();
     fs::write(unrelated.join("owner"), "me").unwrap();
     let link = world.hub_link("home", &world.host_key, &directory);
@@ -900,4 +952,56 @@ fn what_a_killed_noa_left_behind_is_ended_and_removed() {
     });
     assert!(!left.exists());
     assert_eq!(fs::read_to_string(unrelated.join("owner")).unwrap(), "me");
+}
+
+#[test]
+fn a_drop_does_not_wait_for_an_ssh_master_that_never_answers() {
+    let world = World::without_hub();
+    let in_time = (0..5).any(|number| {
+        let left = world.path("run").join(format!("left-{number}"));
+        PrivateDir::open(&left).unwrap();
+        fs::write(left.join("owner"), "noa-remote host\n").unwrap();
+        let silent = UnixListener::bind(left.join("c")).unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let host = world.start();
+        let _asking = until("the question to the master", || silent.accept().ok());
+        let dropped = Instant::now();
+        drop(host);
+        assert!(!left.exists());
+        dropped.elapsed() < Duration::from_secs(2)
+    });
+    assert!(in_time, "five drops took 2 s or more");
+}
+
+#[test]
+fn a_long_home_path_does_not_stop_the_host() {
+    let mut world = World::new();
+    let long = world.path("home").join("x".repeat(100));
+    world.host_key = DeviceKey::load_or_create(&long).unwrap();
+    let settings = Settings {
+        hub: world.address("home"),
+        name: "home".parse().unwrap(),
+        known_hosts: world.path("known_hosts"),
+        directory: long,
+        runtime: world.path("run"),
+        program: world.path("Noa"),
+    };
+    let (notice, notices) = mpsc::channel();
+    let (opened, _sessions) = mpsc::channel();
+    let sessions = TestSessions {
+        opened,
+        alive: HashMap::new(),
+        count: 0,
+        panics: false,
+    };
+    let _host = Host::start(settings, sessions, move |told| {
+        let _ = notice.send(told);
+    });
+    assert_eq!(notices.recv_timeout(DEADLINE), Ok(Notice::Connecting));
+    match notices.recv_timeout(DEADLINE).unwrap() {
+        Notice::Waiting { error } => {
+            assert!(error.contains("Permission denied"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

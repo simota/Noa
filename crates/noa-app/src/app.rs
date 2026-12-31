@@ -98,6 +98,7 @@ mod pane_drag_render;
 #[cfg(target_os = "macos")]
 mod permission_panel;
 mod quick_terminal;
+mod remote_host;
 mod remote_ui;
 mod render;
 mod review_windows;
@@ -524,8 +525,6 @@ pub struct App {
     /// `server-enable` is true and the loopback bind succeeded. Dropping it
     /// stops the accept loop; kept alive for the app's lifetime otherwise.
     ipc_server: Option<noa_ipc::ServerHandle>,
-    /// Kept across listener reloads: one writer and one set of native hosts.
-    widget_service: Option<crate::widget::WidgetHandle>,
     /// The single `Broadcaster` for the app's lifetime (independent of any
     /// one `ipc_server` instance): panes wire their `IpcOutputTap` to a
     /// clone of this, so a config-reload server restart (which drops and
@@ -539,18 +538,17 @@ pub struct App {
     ipc_shared: Arc<Mutex<crate::ipc_bridge::IpcShared>>,
     /// In-flight IPC mutations awaiting a main-thread reply (DEC-C).
     ipc_pending: crate::ipc_bridge::IpcPendingTable,
-    /// Monotonic `UserEvent::IpcAction` request-id source.
-    ipc_next_request: Arc<AtomicU64>,
     /// Guards the one-time `noa-ipc` server startup to the first `resumed`,
     /// mirroring `applescript_install_attempted`.
     ipc_install_attempted: bool,
-    /// The cheap structural signature of the last IPC snapshot rebuild
-    /// (mirrors `applescript_snapshot_sig`), so `about_to_wait` skips the
-    /// full per-pane rebuild when nothing relevant changed.
-    ipc_snapshot_sig: u64,
-    /// When the IPC snapshot was last rebuilt, for the coarse time-based
-    /// refresh (mirrors `applescript_snapshot_at`).
-    ipc_snapshot_at: Option<Instant>,
+    /// The cheap structural signature and the time of the last IPC snapshot
+    /// rebuild (mirrors `applescript_snapshot_sig`/`_at`), so `about_to_wait`
+    /// skips the full per-pane rebuild when nothing relevant changed.
+    ipc_snapshot: Option<ipc::PublishedSnapshot>,
+    ipc_backends: ipc::BackendSource,
+    events: crate::ipc_bridge::EventSink,
+    remote_host: remote_host::RemoteHost,
+    system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
     /// failed (settings-panel-server-status), or `None` while the server is
     /// running, stopped-because-disabled, or has never failed to bind. Never
@@ -901,6 +899,25 @@ impl App {
                 }),
             }
         });
+        let events: crate::ipc_bridge::EventSink = Arc::new({
+            let proxy = proxy.clone();
+            move |event| proxy.send_event(event).is_ok()
+        });
+        let widgets_dir = dirs::data_local_dir().map(|data| data.join("noa").join("widgets"));
+        let ipc_backends = ipc::BackendSource {
+            shared: Arc::default(),
+            events: events.clone(),
+            pending: Arc::default(),
+            next_request: Arc::new(AtomicU64::new(1)),
+            timeline: ipc::SharedService::new(noa_config::timeline_boards_dir()),
+            widgets: ipc::SharedService::new(widgets_dir),
+        };
+        let ipc_broadcaster = noa_ipc::Broadcaster::new();
+        let remote_host = remote_host::RemoteHost::new(
+            ipc_backends.clone(),
+            ipc_broadcaster.clone(),
+            events.clone(),
+        );
         App {
             config_watcher: ConfigWatcher::new(config.config_default_files),
             // Corrected once the first window exists and can report
@@ -1019,14 +1036,15 @@ impl App {
             applescript_snapshot_sig: 0,
             applescript_snapshot_at: None,
             ipc_server: None,
-            widget_service: None,
-            ipc_broadcaster: noa_ipc::Broadcaster::new(),
-            ipc_shared: Arc::new(Mutex::new(crate::ipc_bridge::IpcShared::default())),
-            ipc_pending: Arc::new(Mutex::new(HashMap::new())),
-            ipc_next_request: Arc::new(AtomicU64::new(1)),
+            ipc_broadcaster,
+            ipc_shared: ipc_backends.shared.clone(),
+            ipc_pending: ipc_backends.pending.clone(),
             ipc_install_attempted: false,
-            ipc_snapshot_sig: 0,
-            ipc_snapshot_at: None,
+            ipc_snapshot: None,
+            ipc_backends,
+            events,
+            remote_host,
+            system_watch: None,
             ipc_last_error: None,
             remote_pending: Arc::new(Mutex::new(HashMap::new())),
             remote_workers: Vec::new(),

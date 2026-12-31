@@ -5,14 +5,15 @@
 //! `UserEvent::IpcAction` (DEC-C).
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use super::applescript::{ScriptSpawn, usable_cwd};
 use super::state::{IpcSpawn, Orchestration};
 use super::*;
 use crate::ipc_bridge::{
-    AppIpcBackend, IpcActionKind, IpcActionReply, PanelSurfaceFacts, bare_panel, card_to_panel,
-    registry_key,
+    AppIpcBackend, EventSink, IpcActionKind, IpcActionReply, IpcPendingTable, IpcShared,
+    PanelSurfaceFacts, bare_panel, card_to_panel, registry_key,
 };
 use crate::session_store::SessionCardId;
 use noa_ipc::{ChangedPanel, FieldMask, Panel};
@@ -22,24 +23,140 @@ use noa_ipc::{ChangedPanel, FieldMask, Panel};
 const IPC_SNAPSHOT_REFRESH: Duration = Duration::from_millis(500);
 
 /// Starts the board timeline service on `<data-dir>/noa/boards/`
-/// (`docs/specs/board-timeline.md` L2-5). This runs on the UI thread, so it
-/// only resolves the path and starts the service thread, which creates the
-/// directory. `None`, logged once, when the data dir cannot be resolved or
-/// the thread cannot start; a directory the service cannot open is logged
-/// there. Either way the server answers `noa.timeline.*` as `unsupported`
-/// and advertises no `boardTimelineV1`.
-fn start_timeline() -> Option<crate::timeline::TimelineHandle> {
-    let Some(root) = noa_config::timeline_boards_dir() else {
-        log::warn!("timeline: cannot resolve the data dir, board timeline disabled");
-        return None;
-    };
-    match crate::timeline::start(root) {
-        Ok(handle) => Some(handle),
-        Err(err) => {
+/// (`docs/specs/board-timeline.md` L2-5). This can run on the UI thread, so it
+/// only starts the service thread, which creates the directory. `None`,
+/// logged once, when the thread cannot start; a directory the service cannot
+/// open is logged there. Either way the server answers `noa.timeline.*` as
+/// `unsupported` and advertises no `boardTimelineV1`.
+fn start_timeline(root: PathBuf) -> Option<crate::timeline::TimelineHandle> {
+    crate::timeline::start(root)
+        .inspect_err(|err| {
             log::warn!("timeline: service not started, board timeline disabled: {err}");
-            None
+        })
+        .ok()
+}
+
+#[derive(Clone)]
+pub(super) struct BackendSource {
+    pub(super) shared: Arc<Mutex<IpcShared>>,
+    pub(super) events: EventSink,
+    pub(super) pending: IpcPendingTable,
+    pub(super) next_request: Arc<AtomicU64>,
+    pub(super) timeline: SharedService<crate::timeline::TimelineHandle>,
+    pub(super) widgets: SharedService<crate::widget::WidgetHandle>,
+}
+
+impl BackendSource {
+    pub(super) fn with_the_same_widgets<T>(&self, restart: impl FnOnce() -> T) -> T {
+        let running = self.widgets.running();
+        let restarted = restart();
+        drop(running);
+        restarted
+    }
+
+    pub(super) fn backend(&self) -> AppIpcBackend {
+        AppIpcBackend {
+            shared: self.shared.clone(),
+            events: self.events.clone(),
+            pending: self.pending.clone(),
+            next_request: self.next_request.clone(),
+            timeline: self.timeline.running_or(start_timeline),
+            widgets: self.widgets.running_or(|root| {
+                crate::widget::start(root, self.shared.clone())
+                    .inspect_err(|err| log::warn!("widgets: service not started: {err}"))
+                    .ok()
+            }),
         }
     }
+}
+
+pub(super) struct SharedService<T> {
+    root: Option<PathBuf>,
+    running: Arc<Mutex<Weak<T>>>,
+}
+
+impl<T> Clone for SharedService<T> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            running: Arc::clone(&self.running),
+        }
+    }
+}
+
+impl<T> SharedService<T> {
+    pub(super) fn new(root: Option<PathBuf>) -> Self {
+        Self {
+            root,
+            running: Arc::default(),
+        }
+    }
+
+    pub(super) fn running(&self) -> Option<Arc<T>> {
+        self.running.lock().upgrade()
+    }
+
+    fn running_or(&self, start: impl FnOnce(PathBuf) -> Option<T>) -> Option<Arc<T>> {
+        let mut slot = self.running.lock();
+        if let Some(running) = slot.upgrade() {
+            return Some(running);
+        }
+        let Some(root) = self.root.clone() else {
+            log::warn!("noa-ipc: no data directory, a service of the server is disabled");
+            return None;
+        };
+        let started = Arc::new(start(root)?);
+        *slot = Arc::downgrade(&started);
+        Some(started)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SnapshotStep {
+    Unserved,
+    Current,
+    Build(PublishedSnapshot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PublishedSnapshot {
+    signature: Option<u64>,
+    at: Instant,
+}
+
+pub(super) fn next_snapshot(
+    last: Option<PublishedSnapshot>,
+    is_served: bool,
+    signature: impl FnOnce() -> u64,
+    now: Instant,
+) -> SnapshotStep {
+    if !is_served {
+        return SnapshotStep::Unserved;
+    }
+    let signature = Some(signature());
+    match last {
+        Some(last)
+            if last.signature == signature
+                && now.saturating_duration_since(last.at) < IPC_SNAPSHOT_REFRESH =>
+        {
+            SnapshotStep::Current
+        }
+        _ => SnapshotStep::Build(PublishedSnapshot { signature, at: now }),
+    }
+}
+
+pub(super) fn server_status(
+    server: Option<&noa_ipc::ServerHandle>,
+    last_error: Option<&str>,
+) -> String {
+    let running = server.map(|handle| {
+        (
+            handle.bind_addr().to_string(),
+            handle.port(),
+            handle.control_connection_count(),
+        )
+    });
+    crate::theme_settings::format_server_status(running, last_error)
 }
 
 impl App {
@@ -89,22 +206,7 @@ impl App {
             .server_bind
             .parse()
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        if self.widget_service.is_none()
-            && let Some(root) = dirs::data_local_dir().map(|d| d.join("noa").join("widgets"))
-        {
-            match crate::widget::start(root, self.ipc_shared.clone()) {
-                Ok(handle) => self.widget_service = Some(handle),
-                Err(err) => log::warn!("widgets: service not started: {err}"),
-            }
-        }
-        let backend = AppIpcBackend {
-            shared: self.ipc_shared.clone(),
-            proxy: self.proxy.clone(),
-            pending: self.ipc_pending.clone(),
-            next_request: self.ipc_next_request.clone(),
-            timeline: start_timeline(),
-            widgets: self.widget_service.clone(),
-        };
+        let backend = self.ipc_backends.backend();
         let config = noa_ipc::ServerConfig {
             port: self.config.server_port,
             bind_addr,
@@ -151,19 +253,12 @@ impl App {
     /// settings-panel-server-status: the `ServerStatus` row's display text
     /// for the server's *current* live state — running (with client count),
     /// stopped, or the last bind failure. A pure formatting call over
-    /// `self.ipc_server`/`self.ipc_broadcaster`/`self.ipc_last_error`, kept
+    /// `self.ipc_server`/`self.ipc_last_error`, kept
     /// as its own method so both `open_theme_settings_session` (seeding a
     /// freshly opened row) and [`Self::refresh_theme_settings_server_status`]
     /// (pushing an update into an already-open one) compute it identically.
     pub(super) fn server_status_display(&self) -> String {
-        let running = self.ipc_server.as_ref().map(|handle| {
-            (
-                handle.bind_addr().to_string(),
-                handle.port(),
-                self.ipc_broadcaster.connection_count(),
-            )
-        });
-        crate::theme_settings::format_server_status(running, self.ipc_last_error.as_deref())
+        server_status(self.ipc_server.as_ref(), self.ipc_last_error.as_deref())
     }
 
     /// settings-panel-server-status (liveness, R-3/AC-4a-equivalent): push a
@@ -200,9 +295,12 @@ impl App {
     /// so panes spawned before the restart keep pushing to whichever server
     /// currently owns the broadcaster's connections — no respawn needed.
     pub(super) fn restart_ipc_server(&mut self) {
-        self.ipc_server = None;
-        self.ipc_install_attempted = false;
-        self.install_ipc_server_if_needed();
+        let backends = self.ipc_backends.clone();
+        backends.with_the_same_widgets(|| {
+            self.ipc_server = None;
+            self.ipc_install_attempted = false;
+            self.install_ipc_server_if_needed();
+        });
     }
 
     /// Rebuild the IPC read snapshot (panels + pane-id registry + terminal
@@ -211,22 +309,26 @@ impl App {
     /// pane set, busy, attention, or display name) rebuilds immediately —
     /// the coarser `IPC_SNAPSHOT_REFRESH` tick still runs on top of that to
     /// catch cwd/preview staleness the cheap signature doesn't cover.
-    /// Gated on the server actually running so a disabled server costs
-    /// nothing (spec "Zero overhead when disabled").
+    /// Gated on the server or a remote viewer's session actually running, so a
+    /// disabled server costs nothing (spec "Zero overhead when disabled").
     pub(super) fn sync_ipc_snapshot(&mut self) {
-        if self.ipc_server.is_none() {
-            return;
+        let is_served = self.ipc_server.is_some() || self.remote_host.has_session();
+        match next_snapshot(
+            self.ipc_snapshot,
+            is_served,
+            || self.ipc_structural_signature(),
+            Instant::now(),
+        ) {
+            SnapshotStep::Unserved => {
+                if self.ipc_snapshot.take().is_some() {
+                    let unread = std::mem::take(&mut self.ipc_shared.lock().terminals);
+                    drop(unread);
+                }
+                return;
+            }
+            SnapshotStep::Current => return,
+            SnapshotStep::Build(published) => self.ipc_snapshot = Some(published),
         }
-
-        let sig = self.ipc_structural_signature();
-        let due = self
-            .ipc_snapshot_at
-            .is_none_or(|at| at.elapsed() >= IPC_SNAPSHOT_REFRESH);
-        if sig == self.ipc_snapshot_sig && !due {
-            return;
-        }
-        self.ipc_snapshot_sig = sig;
-        self.ipc_snapshot_at = Some(Instant::now());
 
         let mut panels = Vec::new();
         let mut terminals = HashMap::new();
@@ -378,6 +480,12 @@ impl App {
         }
     }
 
+    fn expire_ipc_snapshot(&mut self) {
+        if let Some(published) = &mut self.ipc_snapshot {
+            published.signature = None;
+        }
+    }
+
     /// A lock-free signature over the IPC snapshot's cheap, frequently
     /// changing fields (pane set, busy, attention, display name, and the
     /// agent-orchestration state a waiter blocks on: agent report count,
@@ -492,8 +600,7 @@ impl App {
                 self.close_pane(event_loop, window_id, pane_id);
                 // Like a spawn: a client listing right after this reply must
                 // no longer see the pane.
-                self.ipc_snapshot_sig = 0;
-                self.ipc_snapshot_at = None;
+                self.expire_ipc_snapshot();
                 self.sync_ipc_snapshot();
                 Ok(IpcActionReply::Ok)
             }
@@ -538,8 +645,7 @@ impl App {
                     // answers. The drop is pushed now, before the pane's reply
                     // can come back as a later event on this thread.
                     if self.acknowledge_session_card(window_id, pane_id) {
-                        self.ipc_snapshot_sig = 0;
-                        self.ipc_snapshot_at = None;
+                        self.expire_ipc_snapshot();
                         self.sync_ipc_snapshot();
                     }
                 }
@@ -682,8 +788,7 @@ impl App {
         }
         // Rebuild the snapshot before replying, so a client that lists panes
         // right after this reply already sees the new worker.
-        self.ipc_snapshot_sig = 0;
-        self.ipc_snapshot_at = None;
+        self.expire_ipc_snapshot();
         self.sync_ipc_snapshot();
         Ok(ipc_id)
     }

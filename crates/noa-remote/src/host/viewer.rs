@@ -50,7 +50,7 @@ impl Viewer {
     ) -> Result<Self, SshError> {
         let Session { port, token, guard } = session;
         let guard = Guard(Some(guard));
-        let directory = TemporaryDir::create(connection.directory.private(), "v")?;
+        let directory = TemporaryDir::create(&connection.runtime)?;
         let file = directory.path().join(SESSION_FILE);
         let contents = SessionFile {
             port,

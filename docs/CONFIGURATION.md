@@ -281,7 +281,7 @@ See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-ch
 
 ### Remote control through an SSH hub
 
-These keys are read and checked, and nothing acts on them yet: setting them opens no connection. The design is [remote-control.md](specs/remote-control.md).
+With `remote-host = true`, `remote-hub` and `remote-name` all set, Noa keeps an `ssh` connection to the hub open and lets approved devices operate it, whether or not `server-enable` is set. All three hot reload. It needs `/usr/sbin/sshd` (part of macOS; `openssh-server` on Linux), a hub whose host key is in `~/.ssh/known_hosts`, and this device's key registered on the hub. The key and the approved devices are in `<data dir>/noa/remote/`, sockets and session files in `/tmp/noa-remote-<uid>/`. While a device is connected, the machine does not go to sleep on its own; the display does. The design is [remote-control.md](specs/remote-control.md).
 
 `Noa +remote` registers this device on the hub and decides which devices are trusted; `Noa +remote --help` lists its commands. `join` prints the `remote-hub` and `remote-name` lines to add here and changes no config file.
 
@@ -295,8 +295,8 @@ Noa +remote revoke viewer office-mbp
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
 | `remote-hub` | `[user@]host[:port]`, an IPv6 address in brackets, port `1..=65535` | unspecified | SSH destination of the hub that relays between your devices, e.g. `noa@hub.example:443` or `noa@[2001:db8::1]:22`. It is passed to `ssh`, so a value that starts with `-`, or has whitespace, control characters or shell metacharacters, is refused with a diagnostic and the key stays unset |
-| `remote-name` | 1–32 of `a-z`, `0-9` and `-`, first and last a letter or digit | unspecified | This device's name on the hub, e.g. `home-mini`. Any other value is refused with a diagnostic and the key stays unset |
-| `remote-host` | `true`, `false` | `false` | Whether other approved devices may operate this Noa |
+| `remote-name` | 1–32 of `a-z`, `0-9` and `-`, first and last a letter or digit | unspecified | This device's name on the hub, e.g. `home-mini`: the one its key is registered under. With another name Noa does not go online and says which name the hub has. Any other value is refused with a diagnostic and the key stays unset |
+| `remote-host` | `true`, `false` | `false` | Whether other approved devices may operate this Noa. A device that is not approved yet is announced by a desktop notification and gets no access |
 
 ## Quick Terminal and sidebar
 

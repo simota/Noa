@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey, InvalidUserName};
 use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
 pub use admin::{devices, enroll, revoke};
-pub(crate) use events::Event;
+pub(crate) use events::{Event, ListedDevice};
 use run_dir::RunDir;
 pub use wire::DialId;
 use wire::Peer;

@@ -183,6 +183,7 @@ impl ApplicationHandler<UserEvent> for App {
         // later resume can't double-register, independent of the windows check.
         self.install_applescript_if_needed();
         self.install_ipc_server_if_needed();
+        self.follow_remote_host_settings();
         if !self.windows.is_empty() {
             return;
         }
@@ -205,6 +206,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let remote_host = self.remote_host.quit();
         // Release Secure Keyboard Entry if we still hold it, so the process
         // never leaves the process-global switch enabled for the rest of the
         // system after quitting.
@@ -220,6 +222,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.capture_scrollback_snapshots(false);
         self.persist_session();
         self.shutdown_remote_requests();
+        remote_host.wait();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -486,6 +489,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
+            UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.

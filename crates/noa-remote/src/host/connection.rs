@@ -3,6 +3,8 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,28 +13,32 @@ use super::directory::TemporaryDir;
 use super::{Settings, Signal};
 use crate::hub::{self, Event};
 use crate::reconnect::JsonLines;
-use crate::ssh::{Client, DeviceKey, HubLink, PrivateDir, Process, SshError};
+use crate::ssh::{Client, DeviceKey, HubLink, InnerSshd, PrivateDir, Process, SshError};
 
 const CONTROL: &str = "c";
 const LONGEST_EVENT: usize = 4096;
+const LONGEST_LIST: usize = 1024 * 1024;
 const LAST_WORDS_TIME: Duration = Duration::from_secs(1);
 const ASK_EVERY: Duration = Duration::from_secs(15);
 
 pub(super) struct Connection {
-    register: Option<Register>,
+    channel: Option<Channel>,
+    is_registering: bool,
     master: Process,
     pub(super) link: HubLink,
     pub(super) key: DeviceKey,
     complaints: Complaints,
     next_ask: Option<Instant>,
-    pub(super) directory: TemporaryDir,
+    pub(super) runtime: PrivateDir,
+    directory: TemporaryDir,
 }
 
 impl Connection {
-    pub(super) fn start(settings: &Settings) -> Result<Self, SshError> {
-        let parent = PrivateDir::open(&settings.directory)?;
-        let key = DeviceKey::load_or_create(parent.path())?;
-        let client = Client::new(&key)?;
+    pub(super) fn start(settings: &Settings, stopping: &Arc<AtomicBool>) -> Result<Self, SshError> {
+        InnerSshd::check_program()?;
+        let runtime = PrivateDir::open(&settings.runtime)?;
+        let key = DeviceKey::load_or_create(&settings.directory)?;
+        let client = Client::new(&key)?.asking_until(Arc::clone(stopping));
         let link = |directory: &TemporaryDir| {
             let known_hosts = &settings.known_hosts;
             HubLink::new(
@@ -43,19 +49,23 @@ impl Connection {
                 CONTROL,
             )
         };
-        for left in TemporaryDir::left_by_dead_processes(&parent) {
-            let _ = link(&left).and_then(|link| link.stop());
+        for left in TemporaryDir::left_by_dead_processes(&runtime) {
+            if left.path().join(CONTROL).exists() {
+                let _ = link(&left).and_then(|link| link.stop());
+            }
         }
-        let directory = TemporaryDir::of_this_process(&parent)?;
+        let directory = TemporaryDir::create(&runtime)?;
         let link = link(&directory)?;
         let complaints = Complaints::new()?;
         Ok(Self {
-            register: None,
+            channel: None,
+            is_registering: false,
             master: link.start(complaints.stdio()?)?,
             link,
             key,
             complaints,
             next_ask: None,
+            runtime,
             directory,
         })
     }
@@ -77,21 +87,44 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn is_registering(&self) -> bool {
-        self.register.is_some()
+    pub(super) fn is_asking(&self) -> bool {
+        self.channel.is_some()
     }
 
-    pub(super) fn register_when_up(&mut self, signals: &Sender<Signal>) -> Result<(), SshError> {
-        if self.register.is_none() && self.directory.path().join(CONTROL).exists() {
-            let stderr = self.complaints.stdio()?;
-            let (process, stream) = self.link.open(&hub::Command::Register, stderr)?;
-            self.register = Some(Register::start(process, stream, signals.clone())?);
+    pub(super) fn is_registering(&self) -> bool {
+        self.is_registering
+    }
+
+    pub(super) fn ask_for_the_name_when_up(
+        &mut self,
+        signals: &Sender<Signal>,
+    ) -> Result<(), SshError> {
+        if self.channel.is_none() && self.directory.path().join(CONTROL).exists() {
+            self.open(&hub::Command::List, LONGEST_LIST, signals)?;
         }
         Ok(())
     }
 
+    pub(super) fn register(&mut self, signals: &Sender<Signal>) -> Result<(), SshError> {
+        self.open(&hub::Command::Register, LONGEST_EVENT, signals)?;
+        self.is_registering = true;
+        Ok(())
+    }
+
+    fn open(
+        &mut self,
+        command: &hub::Command,
+        longest: usize,
+        signals: &Sender<Signal>,
+    ) -> Result<(), SshError> {
+        self.channel = None;
+        let (process, stream) = self.link.open(command, self.complaints.stdio()?)?;
+        self.channel = Some(Channel::start(process, stream, longest, signals.clone())?);
+        Ok(())
+    }
+
     pub(super) fn event(&mut self) -> Option<io::Result<Event>> {
-        self.register.as_ref()?.events.as_ref()?.try_recv().ok()
+        self.channel.as_ref()?.events.as_ref()?.try_recv().ok()
     }
 
     pub(super) fn is_online(&mut self) {
@@ -104,8 +137,8 @@ impl Connection {
             return error.to_string();
         }
         let deadline = Instant::now() + LAST_WORDS_TIME;
-        while let Some(register) = &mut self.register
-            && !register.process.has_ended().unwrap_or(true)
+        while let Some(channel) = &mut self.channel
+            && !channel.process.has_ended().unwrap_or(true)
             && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(10));
@@ -116,20 +149,21 @@ impl Connection {
     }
 }
 
-struct Register {
+struct Channel {
     process: Process,
     stream: UnixStream,
     events: Option<Receiver<io::Result<Event>>>,
     reader: Option<JoinHandle<()>>,
 }
 
-impl Register {
+impl Channel {
     fn start(
         process: Process,
         stream: UnixStream,
+        longest: usize,
         signals: Sender<Signal>,
     ) -> Result<Self, SshError> {
-        let mut lines = JsonLines::new(clone(&stream)?, LONGEST_EVENT);
+        let mut lines = JsonLines::new(clone(&stream)?, longest);
         let (event, events) = mpsc::sync_channel(1);
         let reader = thread::spawn(move || {
             loop {
@@ -149,7 +183,7 @@ impl Register {
     }
 }
 
-impl Drop for Register {
+impl Drop for Channel {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
         self.events = None;

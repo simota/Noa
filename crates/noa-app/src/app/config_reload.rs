@@ -351,6 +351,7 @@ impl App {
         if server_restart == ServerRestartAction::Restart {
             self.restart_ipc_server();
         }
+        self.follow_remote_host_settings();
         if palette_entries_changed {
             let (entries, diagnostics) = crate::command_palette::resolve_palette_entries(
                 &self.config.command_palette_entries,

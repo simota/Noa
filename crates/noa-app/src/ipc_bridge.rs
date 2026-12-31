@@ -367,19 +367,21 @@ fn terminal_grid_result(terminal: &Terminal, start_row: u64, row_count: u64) -> 
     }
 }
 
+pub(crate) type EventSink = Arc<dyn Fn(UserEvent) -> bool + Send + Sync>;
+
 /// The `noa-ipc` backend implementation wired to a running `App`. Cheap to
 /// clone; every clone shares the same registry/snapshot/pending-table state.
 #[derive(Clone)]
 pub(crate) struct AppIpcBackend {
     pub(crate) shared: Arc<Mutex<IpcShared>>,
-    pub(crate) proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    pub(crate) events: EventSink,
     pub(crate) pending: IpcPendingTable,
     pub(crate) next_request: Arc<AtomicU64>,
     /// The board timeline service (`docs/specs/board-timeline.md` D2/D5);
     /// `None` when it did not start. The capability is absent then, and
     /// while its store did not open.
-    pub(crate) timeline: Option<crate::timeline::TimelineHandle>,
-    pub(crate) widgets: Option<crate::widget::WidgetHandle>,
+    pub(crate) timeline: Option<Arc<crate::timeline::TimelineHandle>>,
+    pub(crate) widgets: Option<Arc<crate::widget::WidgetHandle>>,
 }
 
 impl AppIpcBackend {
@@ -388,7 +390,9 @@ impl AppIpcBackend {
     /// not start does). Waits for the service's first answer, on the
     /// connection thread.
     fn open_timeline(&self) -> Option<&crate::timeline::TimelineHandle> {
-        self.timeline.as_ref().filter(|timeline| timeline.opened())
+        self.timeline
+            .as_deref()
+            .filter(|timeline| timeline.opened())
     }
 
     /// Resolve a pane's ipc id to its live `terminals` read handle under a
@@ -418,11 +422,7 @@ impl AppIpcBackend {
         self.pending
             .lock()
             .insert(request_id, PendingIpcAction { action, reply: tx });
-        if self
-            .proxy
-            .send_event(UserEvent::IpcAction { request_id })
-            .is_err()
-        {
+        if !(self.events)(UserEvent::IpcAction { request_id }) {
             self.pending.lock().remove(&request_id);
             return Err(IpcError::Internal("event loop gone".to_string()));
         }

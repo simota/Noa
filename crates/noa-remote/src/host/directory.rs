@@ -1,37 +1,41 @@
-use std::fs::{self, DirBuilder};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::process;
 
 use crate::ssh::{PrivateDir, SshError};
 
-const PREFIX: &str = "h";
 const MARK_FILE: &str = "owner";
 const MARK: &str = "noa-remote host\n";
 
-pub(super) struct TemporaryDir(PrivateDir);
+pub(super) struct TemporaryDir {
+    directory: PrivateDir,
+    _lock: File,
+}
 
 impl TemporaryDir {
-    pub(super) fn of_this_process(parent: &PrivateDir) -> Result<Self, SshError> {
-        let directory = Self::create(parent, &format!("{PREFIX}{}", process::id()))?;
-        directory.private().write_new(&[(MARK_FILE, MARK)])?;
-        Ok(directory)
-    }
-
-    pub(super) fn create(parent: &PrivateDir, name: &str) -> Result<Self, SshError> {
-        let mut number = 0u32;
+    pub(super) fn create(parent: &PrivateDir) -> Result<Self, SshError> {
         loop {
-            let path = parent.path().join(format!("{name}-{number}"));
+            let path = parent.path().join(random_name()?);
+            let failed = |source| SshError::Io {
+                doing: format!("cannot create {}", path.display()),
+                source,
+            };
             match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return PrivateDir::open(&path).map(Self),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
-                Err(source) => {
-                    return Err(SshError::Io {
-                        doing: format!("cannot create {}", path.display()),
-                        source,
+                Ok(()) => {
+                    let made = lock_and_mark(&path).map_err(failed).and_then(|lock| {
+                        Ok(Self {
+                            directory: PrivateDir::open(&path)?,
+                            _lock: lock,
+                        })
                     });
+                    if made.is_err() {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                    return made;
                 }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(failed(source)),
             }
         }
     }
@@ -39,25 +43,22 @@ impl TemporaryDir {
     pub(super) fn left_by_dead_processes(parent: &PrivateDir) -> Vec<Self> {
         let entries = fs::read_dir(parent.path()).into_iter().flatten().flatten();
         entries
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .and_then(owner)
-                    .is_some_and(is_dead)
+            .filter_map(|entry| {
+                let lock = lock_of_a_dead_process(&entry.path())?;
+                Some(Self {
+                    directory: PrivateDir::open(&entry.path()).ok()?,
+                    _lock: lock,
+                })
             })
-            .filter_map(|entry| PrivateDir::open(&entry.path()).ok())
-            .filter(is_marked)
-            .map(Self)
             .collect()
     }
 
     pub(super) fn private(&self) -> &PrivateDir {
-        &self.0
+        &self.directory
     }
 
     pub(super) fn path(&self) -> &Path {
-        self.0.path()
+        self.directory.path()
     }
 }
 
@@ -67,41 +68,89 @@ impl Drop for TemporaryDir {
     }
 }
 
-fn owner(name: &str) -> Option<libc::pid_t> {
-    let (pid, number) = name.strip_prefix(PREFIX)?.split_once('-')?;
-    number.parse::<u32>().ok()?;
-    pid.parse().ok().filter(|pid| *pid > 0)
+fn random_name() -> Result<String, SshError> {
+    let mut bits = [0; 6];
+    File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bits))
+        .map_err(|source| SshError::Io {
+            doing: "cannot read /dev/urandom".to_owned(),
+            source,
+        })?;
+    Ok(bits.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn is_marked(directory: &PrivateDir) -> bool {
-    fs::read(directory.path().join(MARK_FILE)).is_ok_and(|mark| mark == MARK.as_bytes())
+fn lock_and_mark(directory: &Path) -> std::io::Result<File> {
+    let mut mark = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(MARK_FILE))?;
+    mark.lock()?;
+    mark.write_all(MARK.as_bytes())?;
+    Ok(mark)
 }
 
-fn is_dead(pid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    let found = unsafe { libc::kill(pid, 0) } == 0;
-    !found && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+fn lock_of_a_dead_process(directory: &Path) -> Option<File> {
+    let mut lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(MARK_FILE))
+        .ok()?;
+    lock.try_lock().ok()?;
+    let mut mark = String::new();
+    (&mut lock)
+        .take(MARK.len() as u64 + 1)
+        .read_to_string(&mut mark)
+        .ok()?;
+    let is_linked = lock.metadata().is_ok_and(|found| found.nlink() > 0);
+    (mark == MARK && is_linked).then_some(lock)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::ssh::testing::TempDir;
+
+    fn names(parent: &PrivateDir) -> Vec<PathBuf> {
+        let mut names: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        names.sort();
+        names
+    }
 
     #[test]
-    fn only_a_directory_named_after_a_process_has_an_owner() {
-        assert_eq!(owner("h12-0"), Some(12));
-        for other in [
-            "",
-            "h",
-            "h12",
-            "h12-",
-            "h-1-0",
-            "h0-0",
-            "12-0",
-            "trust.json",
-            "h12-x",
-        ] {
-            assert_eq!(owner(other), None, "{other:?}");
-        }
+    fn only_a_marked_directory_whose_lock_is_free_was_left_behind() {
+        let temp = TempDir::new();
+        let parent = PrivateDir::open(&temp.0).unwrap();
+        let held = [
+            TemporaryDir::create(&parent).unwrap(),
+            TemporaryDir::create(&parent).unwrap(),
+        ];
+        assert_ne!(held[0].path(), held[1].path());
+        let left = |name: &str, mark: Option<&str>| {
+            let directory = PrivateDir::open(&temp.0.join(name)).unwrap();
+            if let Some(mark) = mark {
+                directory.write_new(&[(MARK_FILE, mark)]).unwrap();
+            }
+        };
+        left("unmarked", None);
+        left("empty mark", Some(""));
+        left("other mark", Some("noa-remote host\nand more"));
+        std::os::unix::fs::symlink("unmarked", temp.0.join("link")).unwrap();
+        let kept = names(&parent);
+        left("dead", Some(MARK));
+
+        let found = TemporaryDir::left_by_dead_processes(&parent);
+        let paths: Vec<_> = found.iter().map(TemporaryDir::path).collect();
+        assert_eq!(paths, [temp.0.join("dead")]);
+        assert!(TemporaryDir::left_by_dead_processes(&parent).is_empty());
+        drop(found);
+        assert_eq!(names(&parent), kept);
+        drop(held);
+        assert_eq!(names(&parent).len(), kept.len() - 2);
     }
 }

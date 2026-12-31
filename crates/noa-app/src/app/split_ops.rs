@@ -1367,6 +1367,7 @@ mod tests {
                 state: Arc::new(Mutex::new(
                     crate::remote_attach::RemoteAttachState::connected(),
                 )),
+                attempts_past_largest: Arc::default(),
                 connection: None,
                 card_seq: 1,
             }),

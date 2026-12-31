@@ -163,6 +163,13 @@ pub enum UserEvent {
     /// toast.
     HelperProgramFailed(String),
     RemoteHost(RemoteHostEvent),
+    RemoteViewer(RemoteViewerEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteViewerEvent {
+    Changed,
+    ApprovalFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

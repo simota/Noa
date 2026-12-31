@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
 use noa_grid::Terminal;
+use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
@@ -27,10 +28,8 @@ mod device;
 #[cfg(test)]
 mod device_tests;
 
-use device::RemoteRoute;
-#[cfg(test)]
-pub(crate) use device::{DeviceLink, LinkAccess};
-pub(crate) use device::{DeviceLinks, RemotePlace, RemoteTarget};
+use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
+pub(crate) use device::{DeviceLink, DeviceLinks, LinkAccess, RemotePlace, RemoteTarget};
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -75,10 +74,14 @@ pub(crate) struct RemotePaneIdentity {
 
 impl RemotePaneIdentity {
     pub(crate) fn is_device(&self) -> bool {
-        matches!(
-            RemotePlace::parse(&self.endpoint),
-            Ok(RemotePlace::Device(_))
-        )
+        self.device().is_some()
+    }
+
+    pub(crate) fn device(&self) -> Option<DeviceName> {
+        match RemotePlace::parse(&self.endpoint) {
+            Ok(RemotePlace::Device(name)) => Some(name),
+            _ => None,
+        }
     }
 }
 
@@ -245,16 +248,63 @@ impl RemoteAttachState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ShownState {
+    pub(crate) state: RemoteAttachState,
+    pub(crate) attempt: u64,
+}
+
+impl ShownState {
+    pub(crate) fn new(state: &RemoteAttachState, attempts_past_largest: u64) -> Self {
+        let mut shown = Self::from(state);
+        if shown.attempt == u64::from(u8::MAX) {
+            shown.attempt += attempts_past_largest;
+        }
+        shown
+    }
+}
+
+impl From<&RemoteAttachState> for ShownState {
+    fn from(state: &RemoteAttachState) -> Self {
+        let attempt = match state {
+            RemoteAttachState::Reconnecting { attempt, .. } => u64::from(*attempt),
+            RemoteAttachState::Connected | RemoteAttachState::Detached => 0,
+        };
+        Self {
+            state: state.clone(),
+            attempt,
+        }
+    }
+}
+
 pub(crate) fn tab_title(
     identity: &RemotePaneIdentity,
-    state: &RemoteAttachState,
+    shown: impl Into<ShownState>,
     live_title: &str,
 ) -> String {
-    let fallback = identity
+    let shown = shown.into();
+    let state = &shown.state;
+    let cached_title = identity
         .cached_title
         .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or(&identity.endpoint);
+        .filter(|title| !title.trim().is_empty());
+    if let Some(device) = identity.device() {
+        let live_title = Some(live_title)
+            .filter(|title| !title.trim().is_empty())
+            .filter(|_| matches!(state, RemoteAttachState::Connected));
+        let base = match live_title.or(cached_title) {
+            Some(title) => format!("{title} · {device}"),
+            None => identity.endpoint.clone(),
+        };
+        return match state {
+            RemoteAttachState::Connected => base,
+            RemoteAttachState::Reconnecting { .. } => {
+                format!("{base} · Reconnecting {}", shown.attempt)
+            }
+            RemoteAttachState::Detached => format!("{base} · Detached"),
+        };
+    }
+    let fallback = cached_title.unwrap_or(&identity.endpoint);
     let base = if matches!(state, RemoteAttachState::Connected) {
         Some(live_title)
             .filter(|title| !title.trim().is_empty())
@@ -264,9 +314,6 @@ pub(crate) fn tab_title(
     };
     match state {
         RemoteAttachState::Connected => format!("{base} · Remote"),
-        RemoteAttachState::Reconnecting { attempt, .. } if identity.is_device() => {
-            format!("{base} · Reconnecting {attempt}")
-        }
         RemoteAttachState::Reconnecting { attempt, .. } => {
             format!("{base} · Reconnecting {attempt}/{MAX_RECONNECT_ATTEMPTS}")
         }
@@ -341,6 +388,8 @@ impl Clock for SystemClock {
 
 trait ConnectionNotifier: Send + Sync + 'static {
     fn redraw(&self);
+
+    fn attempts_past_largest(&self, _count: u64) {}
 
     fn publish_overview(&self, _terminal: &Terminal) {}
 
@@ -431,9 +480,14 @@ struct WinitConnectionNotifier {
     window_id: WindowId,
     pane_id: PaneId,
     overview: RemoteOverviewPublisher,
+    attempts_past_largest: Arc<AtomicU64>,
 }
 
 impl ConnectionNotifier for WinitConnectionNotifier {
+    fn attempts_past_largest(&self, count: u64) {
+        self.attempts_past_largest.store(count, Ordering::Release);
+    }
+
     fn redraw(&self) {
         let _ = self
             .proxy
@@ -961,6 +1015,7 @@ pub(crate) fn spawn_remote_connection(
     target: RemoteTarget,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
+    attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
     proxy: EventLoopProxy<UserEvent>,
     window_id: WindowId,
@@ -970,6 +1025,7 @@ pub(crate) fn spawn_remote_connection(
         target,
         terminal,
         state,
+        attempts_past_largest,
         overview,
         proxy,
         window_id,
@@ -984,6 +1040,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
     target: RemoteTarget,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
+    attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
     proxy: EventLoopProxy<UserEvent>,
     window_id: WindowId,
@@ -1001,6 +1058,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
             window_id,
             pane_id,
             overview: RemoteOverviewPublisher::new(overview),
+            attempts_past_largest,
         },
     )
 }
@@ -1037,7 +1095,11 @@ where
     let thread_shutdown = Arc::clone(&shutdown);
     let handle_state = Arc::clone(&state);
     let scrollback_credentials = Arc::clone(&credentials);
-    let scrollback_factory = factory.clone();
+    let attached_instance = Arc::new(Mutex::new(String::new()));
+    let scrollback_factory = AttachedInstanceOnly {
+        factory: factory.clone(),
+        attached: Arc::clone(&attached_instance),
+    };
     let scrollback_generation = Arc::clone(&generation);
     let scrollback_generation_guard = Arc::clone(&generation_guard);
     let worker_requested_generation = Arc::clone(&scrollback_requested_generation);
@@ -1090,6 +1152,7 @@ where
                 thread_shutdown,
                 manager_desired_size,
                 manager_scrollback,
+                attached_instance,
             );
             let _ = manager_done_tx.try_send(());
         }) {
@@ -1137,6 +1200,7 @@ fn run_connection_manager<F, C, N>(
     shutdown: Arc<AtomicBool>,
     desired_size: Arc<Mutex<GridSize>>,
     scrollback: Arc<Mutex<Option<CachedRemoteScrollback>>>,
+    scrollback_instance: Arc<Mutex<String>>,
 ) where
     F: ConnectionFactory,
     C: Clock,
@@ -1145,6 +1209,7 @@ fn run_connection_manager<F, C, N>(
     let mut stream = noa_vt::Stream::new();
     let mut next_generation = DISCONNECTED_GENERATION;
     let mut scheduled_retry = false;
+    let mut attempts_past_largest = 0;
     // Server instance the current credentials were last attached under. An
     // automatic reconnect that lands on a *different* instance must not
     // re-attach: the server restarted, its pane ids restarted from 1, and
@@ -1187,6 +1252,7 @@ fn run_connection_manager<F, C, N>(
             break;
         };
         let remote_pane_id = route.pane_id();
+        let watch = route.watch();
         let connection = establish_connection(
             &mut factory,
             route,
@@ -1209,7 +1275,7 @@ fn run_connection_manager<F, C, N>(
             }
             Err(EstablishFailure::Transport) => {
                 if scheduled_retry {
-                    retry_failed(&state, &target, &notifier);
+                    retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
                 } else {
                     publish_state(&state, RemoteAttachState::disconnected(), &notifier);
                 }
@@ -1217,7 +1283,9 @@ fn run_connection_manager<F, C, N>(
                 continue;
             }
         };
-        attached_instance = Some(control.server_instance_id());
+        let instance = control.server_instance_id();
+        *scrollback_instance.lock() = instance.clone();
+        attached_instance = Some(instance);
 
         next_generation = next_nonzero_generation(next_generation);
         store_generation(&generation, &generation_guard, next_generation);
@@ -1228,7 +1296,7 @@ fn run_connection_manager<F, C, N>(
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
             close_attached_connection(remote_pane_id, &mut control, &mut attach);
             if scheduled_retry {
-                retry_failed(&state, &target, &notifier);
+                retry_failed(&state, &target, &mut attempts_past_largest, &notifier);
             } else {
                 publish_state(&state, RemoteAttachState::disconnected(), &notifier);
             }
@@ -1245,7 +1313,10 @@ fn run_connection_manager<F, C, N>(
             remote_pane_id,
             next_generation,
             &mut control,
-            &mut attach,
+            &mut AttachOverRoute {
+                attach: &mut attach,
+                route: &watch,
+            },
             &terminal,
             &mut stream,
             &notifier,
@@ -1260,7 +1331,9 @@ fn run_connection_manager<F, C, N>(
             latest_size,
         );
         store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-        close_attached_connection(remote_pane_id, &mut control, &mut attach);
+        if watch.holds() {
+            close_attached_connection(remote_pane_id, &mut control, &mut attach);
+        }
         if matches!(outcome, ConnectedOutcome::Shutdown) || shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -1618,6 +1691,10 @@ impl From<TransportFailure> for EstablishFailure {
     }
 }
 
+fn is_another_instance(expected: &str, found: &str) -> bool {
+    !expected.is_empty() && !found.is_empty() && expected != found
+}
+
 fn establish_connection<F, N>(
     factory: &mut F,
     route: impl Into<RemoteRoute>,
@@ -1645,9 +1722,7 @@ where
     // dropping `control` here closes the control socket without a reserve.
     let instance = control.server_instance_id();
     if let Some(expected) = expected_instance
-        && !expected.is_empty()
-        && !instance.is_empty()
-        && expected != instance
+        && is_another_instance(expected, &instance)
     {
         log::warn!(
             "remote attach: server at {} restarted (instance {expected} -> {instance}); pane {pane_id} may now be a different pane, not re-attaching automatically",
@@ -1689,7 +1764,7 @@ fn run_connected<C, N>(
     pane_id: u64,
     generation: u64,
     control: &mut C,
-    attach: &mut C::Attach,
+    attach: &mut impl AttachTransport,
     terminal: &Arc<Mutex<Terminal>>,
     stream: &mut noa_vt::Stream,
     notifier: &N,
@@ -1903,7 +1978,7 @@ fn service_connected_command<C: ControlTransport>(
     current_generation: u64,
     _pane_id: u64,
     _control: &mut C,
-    attach: &mut C::Attach,
+    attach: &mut impl AttachTransport,
 ) -> CommandOutcome {
     match command {
         RemoteCommand::Input {
@@ -2033,12 +2108,24 @@ fn close_attached_connection<C: ControlTransport>(
 fn retry_failed<N: ConnectionNotifier>(
     state: &Mutex<RemoteAttachState>,
     target: &Mutex<RemoteTarget>,
+    attempts_past_largest: &mut u64,
     notifier: &N,
 ) {
+    let mut state = state.lock();
     match *target.lock() {
-        RemoteTarget::Address(_) => state.lock().retry_failed(),
-        RemoteTarget::Device { .. } => state.lock().device_retry_failed(),
+        RemoteTarget::Address(_) => state.retry_failed(),
+        RemoteTarget::Device { .. } => {
+            *attempts_past_largest = match *state {
+                RemoteAttachState::Reconnecting {
+                    attempt: u8::MAX, ..
+                } => *attempts_past_largest + 1,
+                _ => 0,
+            };
+            notifier.attempts_past_largest(*attempts_past_largest);
+            state.device_retry_failed();
+        }
     }
+    drop(state);
     notifier.redraw();
 }
 

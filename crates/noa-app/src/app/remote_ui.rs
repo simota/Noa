@@ -6,12 +6,16 @@
 //! (or moved directly into the long-lived connection manager), never by
 //! [`crate::UserEvent`] or a render snapshot.
 
+use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu};
 use super::*;
+use crate::events::RemoteViewerEvent;
 use crate::remote_attach::{
-    DeviceLinks, RemoteConnectionCredentials, RemotePlace, RemoteTarget, RemoteToken,
+    DeviceLink, DeviceLinks, RemoteConnectionCredentials, RemoteEndpoint, RemotePlace,
+    RemoteTarget, RemoteToken,
 };
 
 const MISSING_TOKEN_MESSAGE: &str = "Set client-token or client-token-file in config.";
+const MISSING_HUB_MESSAGE: &str = "Set remote-hub and remote-name in config.";
 
 pub(super) type RemotePendingTable = Arc<Mutex<HashMap<u64, RemoteWorkerResult>>>;
 
@@ -22,6 +26,9 @@ pub(super) struct RemoteUiSession {
 }
 
 enum RemoteUiPhase {
+    Devices(DeviceMenu),
+    Approval(Approval),
+    Linking(Arc<DeviceLease>),
     EndpointInput {
         buffer: String,
         validation_error: Option<String>,
@@ -31,7 +38,7 @@ enum RemoteUiPhase {
         message: String,
     },
     Picker {
-        endpoint: crate::remote_attach::RemoteEndpoint,
+        source: RemoteSource,
         picker: RemotePicker,
     },
     Retry {
@@ -43,7 +50,117 @@ enum RemoteUiPhase {
     },
 }
 
+#[derive(Clone)]
+enum RemoteSource {
+    Address(RemoteEndpoint),
+    Device(Arc<DeviceLease>),
+}
+
+impl RemoteSource {
+    fn place(&self) -> RemotePlace {
+        match self {
+            Self::Address(endpoint) => RemotePlace::Address(endpoint.clone()),
+            Self::Device(lease) => RemotePlace::Device(lease.name().clone()),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Address(endpoint) => endpoint.authority().to_owned(),
+            Self::Device(lease) => lease.name().to_string(),
+        }
+    }
+
+    fn links(&self) -> DeviceLinks {
+        match self {
+            Self::Address(_) => DeviceLinks::new(),
+            Self::Device(lease) => links_of(lease),
+        }
+    }
+
+    fn access(&self, token: Option<&str>) -> Result<RemoteAccess, String> {
+        match self {
+            Self::Address(endpoint) => {
+                let token = token
+                    .filter(|token| nonempty(token).is_some())
+                    .ok_or(MISSING_TOKEN_MESSAGE)?;
+                Ok(RemoteAccess::Address {
+                    endpoint: endpoint.clone(),
+                    token: token.to_owned(),
+                })
+            }
+            Self::Device(lease) => Ok(RemoteAccess::Device(Arc::clone(lease))),
+        }
+    }
+}
+
+fn links_of(lease: &Arc<DeviceLease>) -> DeviceLinks {
+    let link: Arc<dyn DeviceLink> = Arc::clone(lease) as _;
+    DeviceLinks::from([(lease.name().clone(), link)])
+}
+
+enum RemoteAccess {
+    Address {
+        endpoint: RemoteEndpoint,
+        token: String,
+    },
+    Device(Arc<DeviceLease>),
+}
+
+impl RemoteAccess {
+    fn connect(&self) -> Result<noa_ipc::Client, String> {
+        let scopes = requested_discovery_scopes();
+        let connected = match self {
+            Self::Address { endpoint, token } => {
+                noa_ipc::Client::connect(&endpoint.control_url(), token, scopes)
+            }
+            Self::Device(lease) => match lease.access_if_up() {
+                Some(access) => access.connect(scopes),
+                None => return Err(link_problem(lease)),
+            },
+        };
+        connected.map_err(|error| self.problem("Remote connection", &error))
+    }
+
+    fn problem(&self, doing: &str, error: &noa_ipc::ClientError) -> String {
+        match self {
+            Self::Address { .. } => format!("{doing} failed: {error}"),
+            Self::Device(_) => format!("{doing} failed: {}.", client_problem(error)),
+        }
+    }
+}
+
+fn client_problem(error: &noa_ipc::ClientError) -> &'static str {
+    use noa_ipc::ClientError;
+    match error {
+        ClientError::Timeout(_) => "the device did not answer in time",
+        ClientError::Rpc { .. } => "the device refused it",
+        ClientError::Protocol(_) | ClientError::MessageTooBig(_) => {
+            "the device answered in a way that this Noa does not understand"
+        }
+        ClientError::TooManyConnections(_) => "the device has too many connections open",
+        ClientError::InvalidInput(_)
+        | ClientError::Transport(_)
+        | ClientError::HandshakeDropped(_)
+        | ClientError::AttachHandshakeFailure
+        | ClientError::Closed(_) => "the connection was lost",
+    }
+}
+
+fn link_problem(lease: &DeviceLease) -> String {
+    let problem = lease.problem().unwrap_or_else(|| "connecting".to_owned());
+    format!("{}: {problem}", lease.name())
+}
+
 impl RemoteUiSession {
+    fn new(window_id: WindowId, phase: RemoteUiPhase) -> Self {
+        Self {
+            window_id,
+            phase,
+            opened_at: Instant::now(),
+        }
+    }
+
     fn endpoint_input(window_id: WindowId, buffer: String, error: Option<String>) -> Self {
         Self {
             window_id,
@@ -366,7 +483,7 @@ impl RemoteSurfaceLaunchOutcome {
 
 pub(super) struct RemoteWorkerResult {
     window_id: WindowId,
-    endpoint: crate::remote_attach::RemoteEndpoint,
+    source: RemoteSource,
     outcome: Result<RemoteWorkerPayload, String>,
 }
 
@@ -467,25 +584,133 @@ impl App {
         if self.confirm_dialog.is_some() || self.active_overlay(window_id) != ActiveOverlay::None {
             return;
         }
-        if let Some((pane_id, state)) = self.windows.get(&window_id).and_then(|window| {
+        if let Some((pane_id, state, problem)) = self.windows.get(&window_id).and_then(|window| {
             let pane_id = window.focused_pane;
             let surface = window.focused_surface()?;
             let SurfaceTransport::Remote(remote) = &surface.transport else {
                 return None;
             };
-            Some((pane_id, remote.state.lock().clone()))
+            let problem = remote
+                .identity
+                .device()
+                .and_then(|device| self.remote_viewer.problem(&device));
+            Some((pane_id, remote.state.lock().clone(), problem))
         }) {
             self.remote_ui = Some(RemoteUiSession {
                 window_id,
                 phase: RemoteUiPhase::Retry {
                     pane_id,
-                    disabled_reason: retry_disabled_reason(&state).map(str::to_string),
+                    disabled_reason: retry_disabled_reason(&state).map(|reason| match problem {
+                        Some(problem) => format!("{reason} Now: {problem}."),
+                        None => reason.to_string(),
+                    }),
                 },
                 opened_at: Instant::now(),
             });
             self.request_window_redraw(window_id);
             return;
         }
+        if self.remote_viewer.is_configured() {
+            self.open_device_menu(window_id);
+        } else {
+            self.begin_attach_by_address(window_id);
+        }
+    }
+
+    fn open_device_menu(&mut self, window_id: WindowId) {
+        let list = self.list_devices();
+        let menu = DeviceMenu::new(&list, self.config.client_remote.clone());
+        self.show_remote_ui(window_id, RemoteUiPhase::Devices(menu));
+    }
+
+    fn show_remote_ui(&mut self, window_id: WindowId, phase: RemoteUiPhase) {
+        self.remote_ui = Some(RemoteUiSession::new(window_id, phase));
+        self.request_window_redraw(window_id);
+    }
+
+    pub(in crate::app) fn on_remote_viewer_event(&mut self, event: RemoteViewerEvent) {
+        let Some(session) = &mut self.remote_ui else {
+            return;
+        };
+        let window_id = session.window_id;
+        match (event, &mut session.phase) {
+            (RemoteViewerEvent::ApprovalFailed(error), RemoteUiPhase::Devices(_)) => {
+                self.remote_ui = Some(RemoteUiSession::error(window_id, error));
+            }
+            (RemoteViewerEvent::Changed, RemoteUiPhase::Devices(menu)) => {
+                menu.refresh(&self.remote_viewer.known_list());
+            }
+            (RemoteViewerEvent::Changed, RemoteUiPhase::Linking(lease)) => {
+                if lease.problem().is_none() {
+                    let source = RemoteSource::Device(Arc::clone(lease));
+                    self.start_remote_discovery(window_id, source);
+                }
+            }
+            _ => return,
+        }
+        self.request_window_redraw(window_id);
+    }
+
+    fn open_device(&mut self, window_id: WindowId, name: &noa_remote::device::DeviceName) {
+        let Some(lease) = self.lease_device(name) else {
+            self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_HUB_MESSAGE));
+            self.request_window_redraw(window_id);
+            return;
+        };
+        if lease.problem().is_none() {
+            self.start_remote_discovery(window_id, RemoteSource::Device(lease));
+        } else {
+            self.show_remote_ui(window_id, RemoteUiPhase::Linking(lease));
+        }
+    }
+
+    fn handle_device_menu_key(&mut self, window_id: WindowId, event: &KeyEvent) {
+        let Some(RemoteUiPhase::Devices(menu)) =
+            self.remote_ui.as_mut().map(|session| &mut session.phase)
+        else {
+            return;
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => menu.move_up(),
+            Key::Named(NamedKey::ArrowDown) => menu.move_down(),
+            Key::Named(NamedKey::Enter) => match menu.choice() {
+                Some(DeviceChoice::Open(name)) => self.open_device(window_id, &name),
+                Some(DeviceChoice::Approve(approval)) => {
+                    self.show_remote_ui(window_id, RemoteUiPhase::Approval(approval));
+                }
+                Some(DeviceChoice::Address) => {
+                    self.remote_ui = None;
+                    self.begin_attach_by_address(window_id);
+                }
+                None => {}
+            },
+            _ => return,
+        }
+        self.request_window_redraw(window_id);
+    }
+
+    fn handle_approval_key(&mut self, window_id: WindowId, event: &KeyEvent) {
+        let Some(RemoteUiPhase::Approval(approval)) =
+            self.remote_ui.as_mut().map(|session| &mut session.phase)
+        else {
+            return;
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::ArrowUp) => approval.choose(false),
+            Key::Named(NamedKey::ArrowDown) => approval.choose(true),
+            Key::Named(NamedKey::Enter) => {
+                if approval.approves() {
+                    let (name, fingerprint) = (approval.name.clone(), approval.fingerprint.clone());
+                    self.remote_viewer.approve(name, fingerprint);
+                }
+                self.open_device_menu(window_id);
+            }
+            _ => return,
+        }
+        self.request_window_redraw(window_id);
+    }
+
+    fn begin_attach_by_address(&mut self, window_id: WindowId) {
         match remote_start_gate(
             self.config.client_remote.as_deref(),
             self.config.client_token.as_deref(),
@@ -499,7 +724,9 @@ impl App {
                 self.request_window_redraw(window_id);
             }
             RemoteStartGate::Warn(endpoint) => self.open_remote_warning(window_id, endpoint),
-            RemoteStartGate::Start(endpoint) => self.start_remote_discovery(window_id, endpoint),
+            RemoteStartGate::Start(endpoint) => {
+                self.start_remote_discovery(window_id, RemoteSource::Address(endpoint));
+            }
         }
     }
 
@@ -543,7 +770,7 @@ impl App {
         endpoint: crate::remote_attach::RemoteEndpoint,
     ) {
         if let Some(endpoint) = warning_worker_endpoint(true, endpoint) {
-            self.start_remote_discovery(window_id, endpoint);
+            self.start_remote_discovery(window_id, RemoteSource::Address(endpoint));
         }
     }
 
@@ -562,42 +789,30 @@ impl App {
         }
     }
 
-    fn start_remote_discovery(
-        &mut self,
-        window_id: WindowId,
-        endpoint: crate::remote_attach::RemoteEndpoint,
-    ) {
-        let Some(token) = self
-            .config
-            .client_token
-            .clone()
-            .filter(|value| nonempty(value).is_some())
-        else {
-            self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_TOKEN_MESSAGE));
-            self.request_window_redraw(window_id);
-            return;
+    fn start_remote_discovery(&mut self, window_id: WindowId, source: RemoteSource) {
+        let access = match source.access(self.config.client_token.as_deref()) {
+            Ok(access) => access,
+            Err(message) => {
+                self.remote_ui = Some(RemoteUiSession::error(window_id, message));
+                self.request_window_redraw(window_id);
+                return;
+            }
         };
         let request_id = self.next_remote_request_id();
         self.remote_ui = Some(RemoteUiSession::loading(
             window_id,
             request_id,
-            format!("Connecting to {}…", endpoint.authority()),
+            format!("Connecting to {}…", source.label()),
         ));
         self.request_window_redraw(window_id);
 
-        let worker_endpoint = endpoint.clone();
         let pending = Arc::clone(&self.remote_pending);
         let proxy = self.proxy.clone();
         let spawn = std::thread::Builder::new()
             .name("noa-remote-discovery".to_string())
             .spawn(move || {
                 let outcome = (|| {
-                    let mut client = noa_ipc::Client::connect(
-                        &worker_endpoint.control_url(),
-                        &token,
-                        requested_discovery_scopes(),
-                    )
-                    .map_err(|error| format!("Remote connection failed: {error}"))?;
+                    let mut client = access.connect()?;
                     let granted = client.granted_scopes();
                     // `control + attach` is sufficient for Create New Tab.
                     // A server may legitimately grant that subset without
@@ -605,7 +820,7 @@ impl App {
                     let panels = if granted.contains(noa_ipc::Scope::Read) {
                         client
                             .list_panels()
-                            .map_err(|error| format!("Remote pane discovery failed: {error}"))?
+                            .map_err(|error| access.problem("Remote pane discovery", &error))?
                     } else {
                         Vec::new()
                     };
@@ -619,7 +834,7 @@ impl App {
                     request_id,
                     RemoteWorkerResult {
                         window_id,
-                        endpoint: worker_endpoint,
+                        source,
                         outcome,
                     },
                     || {
@@ -647,18 +862,16 @@ impl App {
     fn start_remote_create(
         &mut self,
         window_id: WindowId,
-        endpoint: crate::remote_attach::RemoteEndpoint,
+        source: RemoteSource,
         choice: RemotePickerChoice,
     ) {
-        let Some(token) = self
-            .config
-            .client_token
-            .clone()
-            .filter(|value| nonempty(value).is_some())
-        else {
-            self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_TOKEN_MESSAGE));
-            self.request_window_redraw(window_id);
-            return;
+        let access = match source.access(self.config.client_token.as_deref()) {
+            Ok(access) => access,
+            Err(message) => {
+                self.remote_ui = Some(RemoteUiSession::error(window_id, message));
+                self.request_window_redraw(window_id);
+                return;
+            }
         };
         let request_id = self.next_remote_request_id();
         let label = match choice {
@@ -673,19 +886,13 @@ impl App {
         ));
         self.request_window_redraw(window_id);
 
-        let worker_endpoint = endpoint.clone();
         let pending = Arc::clone(&self.remote_pending);
         let proxy = self.proxy.clone();
         let spawn = std::thread::Builder::new()
             .name("noa-remote-create".to_string())
             .spawn(move || {
                 let outcome = (|| {
-                    let mut client = noa_ipc::Client::connect(
-                        &worker_endpoint.control_url(),
-                        &token,
-                        requested_discovery_scopes(),
-                    )
-                    .map_err(|error| format!("Remote connection failed: {error}"))?;
+                    let mut client = access.connect()?;
                     if !client.granted_scopes().contains(noa_ipc::Scope::Attach) {
                         return Err("Attach scope was not granted.".to_string());
                     }
@@ -699,7 +906,7 @@ impl App {
                         }
                         RemotePickerChoice::ExistingPane { .. } => unreachable!(),
                     }
-                    .map_err(|error| format!("Remote pane creation failed: {error}"))?;
+                    .map_err(|error| access.problem("Remote pane creation", &error))?;
                     Ok(RemoteWorkerPayload::PaneReady {
                         pane_id,
                         cached_title: None,
@@ -711,7 +918,7 @@ impl App {
                     request_id,
                     RemoteWorkerResult {
                         window_id,
-                        endpoint: worker_endpoint,
+                        source,
                         outcome,
                     },
                     || {
@@ -769,7 +976,7 @@ impl App {
                     self.remote_ui = Some(RemoteUiSession {
                         window_id: result.window_id,
                         phase: RemoteUiPhase::Picker {
-                            endpoint: result.endpoint,
+                            source: result.source,
                             picker: RemotePicker::new(discovery.panels, discovery.granted),
                         },
                         opened_at: Instant::now(),
@@ -785,7 +992,7 @@ impl App {
                 let outcome = self.launch_remote_surface(
                     event_loop,
                     result.window_id,
-                    result.endpoint,
+                    result.source,
                     pane_id,
                     cached_title,
                 );
@@ -860,7 +1067,11 @@ impl App {
                 RemoteUiPhase::EndpointInput { .. } => 0,
                 RemoteUiPhase::Picker { .. } => 1,
                 RemoteUiPhase::Retry { .. } => 2,
-                RemoteUiPhase::Loading { .. } | RemoteUiPhase::Error { .. } => 3,
+                RemoteUiPhase::Loading { .. }
+                | RemoteUiPhase::Linking(_)
+                | RemoteUiPhase::Error { .. } => 3,
+                RemoteUiPhase::Devices(_) => 4,
+                RemoteUiPhase::Approval(_) => 5,
             })
         });
         match phase_kind {
@@ -868,6 +1079,8 @@ impl App {
             Some(1) => self.handle_remote_picker_key(event_loop, window_id, event),
             Some(2) => self.handle_remote_retry_key(window_id, event),
             Some(3) | None => {}
+            Some(4) => self.handle_device_menu_key(window_id, event),
+            Some(5) => self.handle_approval_key(window_id, event),
             Some(_) => unreachable!(),
         }
     }
@@ -971,7 +1184,7 @@ impl App {
                         return;
                     }
                     RemoteStartGate::Start(endpoint) => {
-                        self.start_remote_discovery(window_id, endpoint);
+                        self.start_remote_discovery(window_id, RemoteSource::Address(endpoint));
                         return;
                     }
                 }
@@ -1026,12 +1239,12 @@ impl App {
                     .remote_ui
                     .as_ref()
                     .and_then(|session| match &session.phase {
-                        RemoteUiPhase::Picker { endpoint, picker } => picker
+                        RemoteUiPhase::Picker { source, picker } => picker
                             .selected_choice()
-                            .map(|choice| (endpoint.clone(), choice)),
+                            .map(|choice| (source.clone(), choice)),
                         _ => None,
                     });
-                let Some((endpoint, choice)) = selected else {
+                let Some((source, choice)) = selected else {
                     return;
                 };
                 match choice {
@@ -1042,14 +1255,14 @@ impl App {
                         let _ = self.launch_remote_surface(
                             event_loop,
                             window_id,
-                            endpoint,
+                            source,
                             pane_id,
                             cached_title,
                         );
                     }
                     choice @ (RemotePickerChoice::CreateNewTab
                     | RemotePickerChoice::CreateSplit { .. }) => {
-                        self.start_remote_create(window_id, endpoint, choice)
+                        self.start_remote_create(window_id, source, choice)
                     }
                 }
             }
@@ -1118,6 +1331,9 @@ impl App {
                     query_caret: None,
                 }
             }
+            RemoteUiPhase::Devices(menu) => menu.snapshot(),
+            RemoteUiPhase::Approval(approval) => approval.snapshot(),
+            RemoteUiPhase::Linking(lease) => status_snapshot(&link_problem(lease), "Esc to close"),
             RemoteUiPhase::Loading { message, .. } => status_snapshot(message, "Please wait"),
             RemoteUiPhase::Error { message } => status_snapshot(message, "Esc to close"),
             RemoteUiPhase::Retry {
@@ -1187,14 +1403,21 @@ impl App {
                         Arc::clone(&surface.terminal),
                         Arc::clone(&surface.overview_snapshot),
                         Arc::clone(&remote.state),
+                        Arc::clone(&remote.attempts_past_largest),
                         remote.identity.pane_id,
                         remote.connection.is_some(),
                     ))
                 }
                 SurfaceTransport::Remote(_) | SurfaceTransport::Local(_) => None,
             });
-        let Some((terminal, overview_snapshot, remote_state, remote_pane_id, has_connection)) =
-            remote_parts
+        let Some((
+            terminal,
+            overview_snapshot,
+            remote_state,
+            attempts_past_largest,
+            remote_pane_id,
+            has_connection,
+        )) = remote_parts
         else {
             self.remote_ui = Some(RemoteUiSession::error(
                 window_id,
@@ -1204,11 +1427,22 @@ impl App {
             return;
         };
 
+        let links = match &place {
+            RemotePlace::Address(_) => DeviceLinks::new(),
+            RemotePlace::Device(name) => match self.lease_device(name) {
+                Some(lease) => links_of(&lease),
+                None => {
+                    self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_HUB_MESSAGE));
+                    self.request_window_redraw(window_id);
+                    return;
+                }
+            },
+        };
         let target = match remote_target(
             place,
             remote_pane_id,
             self.config.client_token.as_deref(),
-            &self.device_links,
+            &links,
         ) {
             Ok(target) => target,
             Err(message) => {
@@ -1243,6 +1477,7 @@ impl App {
             target,
             Arc::clone(&terminal),
             remote_state,
+            attempts_past_largest,
             crate::io_thread::OverviewPublish {
                 slot: overview_snapshot,
                 visible: Arc::clone(&self.overview_visible_gate),
@@ -1279,7 +1514,7 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         source_window_id: WindowId,
-        endpoint: crate::remote_attach::RemoteEndpoint,
+        source: RemoteSource,
         remote_pane_id: u64,
         cached_title: Option<String>,
     ) -> RemoteSurfaceLaunchOutcome {
@@ -1290,29 +1525,21 @@ impl App {
         else {
             return RemoteSurfaceLaunchOutcome::FailedBeforeSurface;
         };
-        let token = match self.config.client_token.clone() {
-            Some(token) => match crate::remote_attach::RemoteToken::new(token) {
-                Ok(token) => token,
-                Err(_) => {
-                    self.remote_ui = Some(RemoteUiSession::error(
-                        source_window_id,
-                        MISSING_TOKEN_MESSAGE,
-                    ));
-                    self.request_window_redraw(source_window_id);
-                    return RemoteSurfaceLaunchOutcome::FailedBeforeSurface;
-                }
-            },
-            None => {
-                self.remote_ui = Some(RemoteUiSession::error(
-                    source_window_id,
-                    MISSING_TOKEN_MESSAGE,
-                ));
+        let target = match remote_target(
+            source.place(),
+            remote_pane_id,
+            self.config.client_token.as_deref(),
+            &source.links(),
+        ) {
+            Ok(target) => target,
+            Err(message) => {
+                self.remote_ui = Some(RemoteUiSession::error(source_window_id, message));
                 self.request_window_redraw(source_window_id);
                 return RemoteSurfaceLaunchOutcome::FailedBeforeSurface;
             }
         };
         let identity = crate::remote_attach::RemotePaneIdentity {
-            endpoint: RemotePlace::Address(endpoint.clone()).to_string(),
+            endpoint: source.place().to_string(),
             pane_id: remote_pane_id,
             cached_title,
         };
@@ -1343,19 +1570,20 @@ impl App {
                     Arc::clone(&surface.terminal),
                     Arc::clone(&surface.overview_snapshot),
                     Arc::clone(&remote.state),
+                    Arc::clone(&remote.attempts_past_largest),
                 )),
                 SurfaceTransport::Local(_) => None,
             });
-        let Some((terminal, overview_snapshot, remote_state)) = remote_parts else {
+        let Some((terminal, overview_snapshot, remote_state, attempts_past_largest)) = remote_parts
+        else {
             return RemoteSurfaceLaunchOutcome::FailedBeforeSurface;
         };
         write_remote_status(&terminal, "Connecting to remote pane…");
-        let credentials =
-            crate::remote_attach::RemoteConnectionCredentials::new(endpoint, token, remote_pane_id);
         let connection = match crate::remote_attach::spawn_remote_connection(
-            credentials.into(),
+            target,
             Arc::clone(&terminal),
             remote_state,
+            attempts_past_largest,
             crate::io_thread::OverviewPublish {
                 slot: overview_snapshot,
                 visible: Arc::clone(&self.overview_visible_gate),
@@ -1440,6 +1668,29 @@ mod tests {
             parent_pane_id: None,
             label: None,
             spawn: None,
+        }
+    }
+
+    #[test]
+    fn a_problem_with_a_device_repeats_nothing_that_the_device_sent() {
+        use noa_ipc::ClientError;
+        let sent = || "\x1b[31mtoken-of-the-peer".to_string();
+        for error in [
+            ClientError::InvalidInput(sent()),
+            ClientError::Transport(sent()),
+            ClientError::HandshakeDropped(sent()),
+            ClientError::Timeout(sent()),
+            ClientError::Protocol(sent()),
+            ClientError::Rpc {
+                code: -32000,
+                message: sent(),
+            },
+            ClientError::AttachHandshakeFailure,
+            ClientError::TooManyConnections(sent()),
+            ClientError::MessageTooBig(sent()),
+            ClientError::Closed(sent()),
+        ] {
+            assert!(!client_problem(&error).contains("peer"), "{error}");
         }
     }
 

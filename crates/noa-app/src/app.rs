@@ -100,6 +100,7 @@ mod permission_panel;
 mod quick_terminal;
 mod remote_host;
 mod remote_ui;
+mod remote_viewer;
 mod render;
 mod review_windows;
 mod scratch_terminal;
@@ -548,6 +549,7 @@ pub struct App {
     ipc_backends: ipc::BackendSource,
     events: crate::ipc_bridge::EventSink,
     remote_host: remote_host::RemoteHost,
+    remote_viewer: remote_viewer::RemoteViewer,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
     /// failed (settings-panel-server-status), or `None` while the server is
@@ -566,7 +568,6 @@ pub struct App {
     /// pending table before orphan cleanup drains it.
     remote_workers: Vec<std::thread::JoinHandle<()>>,
     remote_next_request: Arc<AtomicU64>,
-    device_links: crate::remote_attach::DeviceLinks,
     /// A pty + default shell spawned concurrently at construction so the
     /// first tab's shell boots in parallel with font discovery, window
     /// creation, and GPU init instead of serialized after them (startup
@@ -918,6 +919,7 @@ impl App {
             ipc_broadcaster.clone(),
             events.clone(),
         );
+        let remote_viewer = remote_viewer::RemoteViewer::new(events.clone());
         App {
             config_watcher: ConfigWatcher::new(config.config_default_files),
             // Corrected once the first window exists and can report
@@ -1044,12 +1046,12 @@ impl App {
             ipc_backends,
             events,
             remote_host,
+            remote_viewer,
             system_watch: None,
             ipc_last_error: None,
             remote_pending: Arc::new(Mutex::new(HashMap::new())),
             remote_workers: Vec::new(),
             remote_next_request: Arc::new(AtomicU64::new(1)),
-            device_links: HashMap::new(),
             prespawned_pty: Mutex::new(prespawned_pty),
             startup_tasks: Some(startup_tasks),
             initial_command: Mutex::new(initial_command),

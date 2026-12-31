@@ -425,10 +425,10 @@ impl App {
                 // A remote pane's cwd/process aren't tracked locally; the
                 // remote `tab_title` helper carries its own fallback, so the
                 // dynamic path stays out of it (pass `None`).
-                let remote_state = remote.state.lock().clone();
+                let shown = remote.shown_state();
                 let term = surface.terminal.lock();
                 let remote_title =
-                    crate::remote_attach::tab_title(&remote.identity, &remote_state, &term.title);
+                    crate::remote_attach::tab_title(&remote.identity, shown, &term.title);
                 resolved_tab_title(title_override, &remote_title, None, None, None)
             }
             SurfaceTransport::Local(_) => {

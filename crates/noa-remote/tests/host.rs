@@ -25,6 +25,10 @@ use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const REVOCATION_TIME: Duration = Duration::from_secs(2);
+const NO_ROOM_FOR: Duration = Duration::from_secs(1);
+/// OpenSSH `CHAN_TCP_WINDOW_DEFAULT`: one connection fills 2 MiB, and the two outer
+/// connections of a route hold more than that.
+const CONNECTIONS_THAT_FILL_A_ROUTE: usize = 8;
 
 fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + DEADLINE;
@@ -329,10 +333,7 @@ impl World {
         let master = self.processes_of_the_host().into_iter().find(|process| {
             process.1.starts_with("/usr/bin/ssh ") && process.1.contains("ControlMaster=yes")
         });
-        let sent = Command::new("/bin/kill")
-            .args([signal, &master.unwrap().0.to_string()])
-            .status();
-        assert!(sent.unwrap().success());
+        send_signal(signal, master.unwrap().0);
     }
 
     fn files_of_the_host(&self) -> Vec<String> {
@@ -597,10 +598,44 @@ impl Route {
                 }
             });
         }
-        Traffic(thread::spawn(move || {
-            let _ = near.read_to_end(&mut Vec::new());
-            Instant::now()
-        }))
+        Traffic::read_from(vec![near])
+    }
+
+    fn is_filled_by(&self, opened: &Opened) -> Vec<UnixStream> {
+        let (near, far): (Vec<_>, Vec<_>) = (0..CONNECTIONS_THAT_FILL_A_ROUTE)
+            .map(|number| {
+                let near = self.forward(&format!("s{number}"), opened.port());
+                let accepted = || opened.listener.accept().ok();
+                let (far, _) = until("the session's connection", accepted);
+                far.set_nonblocking(false).unwrap();
+                far.set_write_timeout(Some(NO_ROOM_FOR)).unwrap();
+                (near, far)
+            })
+            .unzip();
+        self.signal("-STOP");
+        let full = far.into_iter().map(|mut far| {
+            let (full, is_full) = mpsc::channel();
+            thread::spawn(move || {
+                loop {
+                    match far.write(&[b'x'; 64 * 1024]) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            let _ = full.send(());
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            is_full
+        });
+        for is_full in full.collect::<Vec<_>>() {
+            is_full.recv_timeout(DEADLINE).unwrap();
+        }
+        near
+    }
+
+    fn signal(&self, signal: &str) {
+        send_signal(signal, self.master.id());
     }
 }
 
@@ -610,17 +645,43 @@ enum Then {
     IsSilent,
 }
 
-struct Traffic(JoinHandle<Instant>);
+struct Traffic(Receiver<Instant>);
 
-fn a_revocation_ends_in_time(world: &World, opened: &Opened, traffic: Traffic) {
+impl Traffic {
+    fn read_from(near: Vec<UnixStream>) -> Self {
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || {
+            for mut near in near {
+                let _ = io::copy(&mut near, &mut io::sink());
+            }
+            let _ = ended.send(Instant::now());
+        });
+        Self(end)
+    }
+}
+
+fn a_revocation_ends_in_time(
+    world: &World,
+    opened: &Opened,
+    traffic_after_the_session: impl FnOnce() -> Traffic,
+) {
     let deadline = Instant::now() + REVOCATION_TIME;
     world.trust().revoke(Role::Viewer, &office()).unwrap();
-    let session = opened.ended.recv_timeout(DEADLINE).unwrap();
-    let traffic = traffic.0.join().unwrap();
-    for (what, ended) in [("session", session), ("traffic", traffic)] {
+    let ends_in_time = |what: &str, end: &Receiver<Instant>| {
+        let ended = end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let ended = ended.unwrap_or_else(|_| panic!("the {what} did not end in time"));
         let late = ended.saturating_duration_since(deadline);
         assert_eq!(late, Duration::ZERO, "the {what} ended late");
-    }
+    };
+    ends_in_time("session", &opened.ended);
+    ends_in_time("traffic", &traffic_after_the_session().0);
+}
+
+fn send_signal(signal: &str, pid: u32) {
+    let sent = Command::new("/bin/kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
 }
 
 fn office() -> DeviceName {
@@ -750,7 +811,7 @@ fn each_revoked_viewer_is_gone_within_two_seconds(then: Then) {
         host.tells(&[Notice::ViewerConnected(office())]);
         let opened = host.session();
         let traffic = route.talks_to(&opened, then);
-        a_revocation_ends_in_time(&world, &opened, traffic);
+        a_revocation_ends_in_time(&world, &opened, || traffic);
         host.tells(&[Notice::ViewerGone(office())]);
         until("the end of the viewer's ssh", || {
             route.has_ended().then_some(())
@@ -784,13 +845,33 @@ fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(then: Then
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
     let traffic = route.talks_to(&opened, then);
-    a_revocation_ends_in_time(&world, &opened, traffic);
+    a_revocation_ends_in_time(&world, &opened, || traffic);
     until("the end of the viewer's ssh", || {
         route.has_ended().then_some(())
     });
     assert_eq!(host.notices.try_recv(), Err(TryRecvError::Empty));
     drop(release);
     host.tells(&[Notice::ViewerGone(office())]);
+}
+
+#[test]
+fn a_revoked_viewer_that_reads_on_after_its_route_was_full_is_gone_within_two_seconds() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let host = world.start_online();
+    let viewer = world.viewer();
+    let mut route = viewer.connect();
+    host.tells(&[Notice::ViewerConnected(office())]);
+    let opened = host.session();
+    let unread = route.is_filled_by(&opened);
+    a_revocation_ends_in_time(&world, &opened, || {
+        route.signal("-CONT");
+        Traffic::read_from(unread)
+    });
+    host.tells(&[Notice::ViewerGone(office())]);
+    until("the end of the viewer's ssh", || {
+        route.has_ended().then_some(())
+    });
 }
 
 #[test]

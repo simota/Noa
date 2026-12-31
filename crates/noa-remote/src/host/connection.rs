@@ -260,7 +260,7 @@ pub(super) fn no_socket(source: io::Error) -> SshError {
     }
 }
 
-pub(super) fn clone(stream: &UnixStream) -> Result<UnixStream, SshError> {
+fn clone(stream: &UnixStream) -> Result<UnixStream, SshError> {
     stream.try_clone().map_err(|source| SshError::Io {
         doing: "cannot copy a socket".to_owned(),
         source,

@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::convert::Infallible;
-use std::io::{self, ErrorKind, Read};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Stdio;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::connection::{Connection, clone, no_socket, socket_pair};
+use super::connection::{Connection, no_socket, socket_pair};
 use super::directory::TemporaryDir;
 use super::{POLL, Session, Settings, Signal};
 use crate::device::DeviceName;
@@ -28,7 +28,6 @@ const READS_AT_ONCE: usize = 16;
 /// at a length over 256 KiB (`PACKET_MAX_SIZE`). A packet that was cut off needs up to
 /// 32 KiB more (`CHAN_TCP_PACKET_DEFAULT`) before ssh finds it broken.
 static NO_PACKET: [u8; 64 * 1024] = [0xff; 64 * 1024];
-const BREAK_TIME: Duration = Duration::from_millis(250);
 const HANGUP_TIME: Duration = Duration::from_secs(1);
 const HANGUP_POLL: Duration = Duration::from_millis(5);
 
@@ -89,7 +88,6 @@ impl Viewer {
             .open(&hub::Command::Accept(id), Stdio::null())?;
         let name = device.name.clone();
         let serving = Serving {
-            to_viewer: clone(&stream)?,
             sshd: sshd.serve_with_log(stream, OwnedFd::from(theirs))?,
             accept,
             guard,
@@ -132,7 +130,6 @@ impl Drop for Viewer {
 }
 
 struct Serving {
-    to_viewer: UnixStream,
     sshd: SshdSession,
     accept: Process,
     guard: Guard,
@@ -146,14 +143,12 @@ impl Serving {
 
     fn end_with_the_viewers_ssh(self, stopped: &Receiver<Infallible>) {
         let Self {
-            to_viewer,
             sshd,
             mut accept,
             guard,
             _directory,
         } = self;
-        break_the_stream(&to_viewer);
-        drop(sshd);
+        let _last_words = sshd.end_with(&NO_PACKET);
         drop(guard);
         let deadline = Instant::now() + HANGUP_TIME;
         while !accept.has_ended().unwrap_or(true)
@@ -161,26 +156,6 @@ impl Serving {
             && stopped.recv_timeout(HANGUP_POLL) == Err(RecvTimeoutError::Timeout)
         {}
     }
-}
-
-fn break_the_stream(to_viewer: &UnixStream) {
-    let deadline = Instant::now() + BREAK_TIME;
-    let mut left = &NO_PACKET[..];
-    while !left.is_empty() && Instant::now() < deadline {
-        match send_now(to_viewer, left) {
-            Ok(sent) => left = &left[sent..],
-            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(HANGUP_POLL),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
-}
-
-fn send_now(stream: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
-    let (start, flags) = (bytes.as_ptr().cast(), libc::MSG_DONTWAIT);
-    // SAFETY: `start` points to `bytes.len()` readable bytes for the whole call.
-    let sent = unsafe { libc::send(stream.as_raw_fd(), start, bytes.len(), flags) };
-    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
 struct Watch {

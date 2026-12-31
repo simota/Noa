@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::backoff::Backoff;
 use super::board::{Board, Paused, Target, Ticket};
 use super::directory::SessionDir;
 use super::master::{CONTROL, NotUp, wait_until_up};
 use super::stream::{Complaints, Lines};
 use super::{Connected, Reason, Token};
 use crate::device::DeviceName;
+use crate::reconnect::Backoff;
 use crate::ssh::{DeviceLink, Process, SshError};
 
 const LOGIN_TIME: Duration = Duration::from_secs(45);

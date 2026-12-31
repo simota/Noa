@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::Reason;
-use super::backoff::Backoff;
 use super::board::{Board, Listed, Paused};
 use super::directory::SessionDir;
 use super::master::{CONTROL, wait_until_up};
 use super::stream::Lines;
 use crate::device::{DeviceName, PublicKey};
 use crate::hub::Command;
+use crate::reconnect::Backoff;
 use crate::ssh::{Client, DeviceKey, HubLink, SshError};
 
 const LOGIN_TIME: Duration = Duration::from_secs(30);

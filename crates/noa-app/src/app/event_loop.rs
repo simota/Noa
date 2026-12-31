@@ -686,6 +686,7 @@ impl ApplicationHandler<UserEvent> for App {
         let permission_panel_deadline = self.tick_permission_panel();
         #[cfg(not(target_os = "macos"))]
         let permission_panel_deadline: Option<Instant> = None;
+        let held_remote_request_deadline = self.tick_held_remote_requests();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -705,6 +706,7 @@ impl ApplicationHandler<UserEvent> for App {
             scrollback_checkpoint_deadline,
             split_zoom_deadline,
             permission_panel_deadline,
+            held_remote_request_deadline,
         ]
         .into_iter()
         .flatten()

@@ -4,8 +4,7 @@ use std::sync::atomic::AtomicBool;
 use noa_core::GridSize;
 use noa_grid::Terminal;
 use noa_ipc::{Client, IpcBackend, ServerHandle};
-use noa_remote::trust::Fingerprint;
-use parking_lot::Mutex;
+use noa_remote::device::PublicKey;
 
 use super::super::ipc::{
     PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
@@ -44,12 +43,26 @@ fn device(name: &str) -> DeviceName {
     name.parse().unwrap()
 }
 
+const KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+const OTHER_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIzn5xo5TsdRcSIzwXFsC4M8HMM8jcvBOkp06kaTHpZO";
+
 fn request(name: &str) -> Notice {
-    let fingerprint: Fingerprint = format!("SHA256:{}", "A".repeat(43)).parse().unwrap();
     Notice::Request {
         device: device(name),
-        fingerprint,
+        fingerprint: KEY.parse::<PublicKey>().unwrap().fingerprint(),
         key_changed: false,
+    }
+}
+
+fn pending(role: Role, name: &str, key: &str) -> PendingDevice {
+    PendingDevice {
+        role,
+        name: device(name),
+        key: key.parse().unwrap(),
+        previously_approved: None,
+        requested_at_unix_ms: 0,
     }
 }
 
@@ -324,6 +337,82 @@ fn a_flood_of_requests_is_one_notification_a_device_in_ten_minutes() {
     assert!(world.host.requests.told.len() <= MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL);
 }
 
+fn world_at_its_limit(now: Instant) -> World {
+    let mut world = World::new();
+    world.host.follow(&complete("one"));
+    let run = world.host.run;
+    for number in 0..MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL {
+        let told = world.host.hear(run, request(&format!("v{number}")), now);
+        assert!(told.is_some());
+    }
+    assert_eq!(world.host.next_held_request(), None);
+    world
+}
+
+#[test]
+fn a_request_held_back_by_the_overall_limit_is_told_when_the_limit_allows_it() {
+    let start = Instant::now();
+    let mut world = world_at_its_limit(start);
+    let run = world.host.run;
+    for name in ["office", "gone", "other-key", "host-only", "laptop"] {
+        assert_eq!(world.host.hear(run, request(name), start), None);
+    }
+    let due = start + REQUEST_NOTIFICATION_INTERVAL;
+    assert_eq!(world.host.next_held_request(), Some(due));
+
+    let pending = [
+        pending(Role::Viewer, "laptop", KEY),
+        pending(Role::Viewer, "office", KEY),
+        pending(Role::Viewer, "other-key", OTHER_KEY),
+        pending(Role::Host, "host-only", KEY),
+    ];
+    let early = due - Duration::from_millis(1);
+    assert!(
+        world
+            .host
+            .release_held_requests(&pending[1..], early)
+            .is_empty()
+    );
+    assert_eq!(world.host.next_held_request(), Some(due));
+    assert_eq!(
+        world.host.release_held_requests(&pending, due),
+        ["home-mini: office asks to operate this Noa. \
+             Compare the fingerprint in Remote Devices"]
+    );
+    assert_eq!(world.host.next_held_request(), None);
+    let soon = due + Duration::from_secs(1);
+    assert_eq!(world.host.hear(run, request("office"), soon), None);
+    assert!(world.host.release_held_requests(&pending, soon).is_empty());
+}
+
+#[test]
+fn held_requests_stay_within_the_limit_and_in_order_and_end_with_the_host() {
+    let start = Instant::now();
+    let mut world = world_at_its_limit(start);
+    let run = world.host.run;
+    let names: Vec<_> = (0..MAX_HELD_REQUESTS + 2)
+        .map(|n| format!("w{n}"))
+        .collect();
+    for name in &names {
+        assert_eq!(world.host.hear(run, request(name), start), None);
+    }
+    let pending: Vec<_> = names
+        .iter()
+        .map(|name| pending(Role::Viewer, name, KEY))
+        .collect();
+    let due = start + REQUEST_NOTIFICATION_INTERVAL;
+    let told = world.host.release_held_requests(&pending, due);
+    assert_eq!(told.len(), MAX_HELD_REQUESTS);
+    assert!(told[0].contains(": w2 asks"), "{}", told[0]);
+
+    assert_eq!(world.host.hear(run, request("late"), due), None);
+    assert!(world.host.next_held_request().is_some());
+    world.host.follow(&config(false, None, None));
+    let later = due + REQUEST_NOTIFICATION_INTERVAL;
+    assert!(world.host.release_held_requests(&pending, later).is_empty());
+    assert_eq!(world.host.next_held_request(), None);
+}
+
 #[test]
 fn the_limit_on_notifications_outlives_a_reload() {
     let mut world = World::new();
@@ -419,7 +508,14 @@ fn sessions_over(
 ) -> (ViewerSessions, Receiver<UserEvent>) {
     let (sender, heard) = mpsc::channel();
     let sender = Mutex::new(sender);
-    let events: EventSink = Arc::new(move |event| sender.lock().send(event).is_ok());
+    let snapshots = Arc::<Snapshots>::default();
+    let events: EventSink = Arc::new({
+        let snapshots = Arc::clone(&snapshots);
+        move |event| {
+            snapshots.publish(|| {});
+            sender.lock().send(event).is_ok()
+        }
+    });
     let sessions = ViewerSessions {
         backends: BackendSource {
             shared: Arc::default(),
@@ -430,9 +526,75 @@ fn sessions_over(
             widgets: SharedService::new(widgets),
         },
         broadcaster: Broadcaster::new(),
-        open: OpenSessions::new(events),
+        open: OpenSessions {
+            snapshots,
+            ..OpenSessions::new(events)
+        },
     };
     (sessions, heard)
+}
+
+fn sessions_without_a_publisher() -> (ViewerSessions, Receiver<UserEvent>) {
+    let (mut sessions, _) = sessions_over(None, None);
+    let (sender, heard) = mpsc::channel();
+    sessions.open = OpenSessions::new(Arc::new(move |event| sender.send(event).is_ok()));
+    (sessions, heard)
+}
+
+#[test]
+fn a_session_gets_its_port_after_a_snapshot_made_for_it() {
+    let (mut sessions, heard) = sessions_without_a_publisher();
+    let snapshots = Arc::clone(&sessions.open.snapshots);
+    let shared = Arc::clone(&sessions.backends.shared);
+    let show = |name: &str| {
+        let mut shared = shared.lock();
+        let pane = shared.registry.mint(1, 1);
+        let facts = PanelSurfaceFacts::default();
+        let mut panel = bare_panel(pane, 1, 1, true, AgentKind::default(), facts);
+        panel.name = name.to_owned();
+        shared.panels = Arc::new(vec![panel]);
+    };
+    show("old");
+    snapshots.publish(|| panic!("a snapshot is made for no session"));
+
+    let (opened, sessions_opened) = mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            opened.send(sessions.open(&device("office"))).unwrap();
+        }
+    });
+    let mut open = Vec::new();
+    for name in ["first", "second"] {
+        let event = heard.recv_timeout(DEADLINE).unwrap();
+        assert_eq!(
+            event,
+            UserEvent::RemoteHost(RemoteHostEvent::SessionsChanged)
+        );
+        assert!(sessions_opened.try_recv().is_err());
+        snapshots.publish(|| show(name));
+        let session = sessions_opened.recv_timeout(DEADLINE).unwrap().unwrap();
+        let mut client = connect(session.port, &session.token).unwrap();
+        assert_eq!(client.list_panels().unwrap()[0].name, name);
+        open.push(session);
+    }
+}
+
+#[test]
+fn a_session_without_a_snapshot_is_refused_when_noa_quits() {
+    let (mut sessions, heard) = sessions_without_a_publisher();
+    let open = sessions.open.clone();
+    let mut host = RemoteHost::with(
+        Box::new(|_, _| Err("not launched".into())),
+        Box::new(RecordedBlocker::default()),
+        open.clone(),
+        no_events(),
+    );
+    let opening = std::thread::spawn(move || sessions.open(&device("office")).map(drop));
+    heard.recv_timeout(DEADLINE).unwrap();
+    host.quit().wait();
+    let refused = opening.join().unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), "this Noa is quitting");
+    assert!(!open.any());
 }
 
 fn users_server(sessions: &ViewerSessions) -> ServerHandle {

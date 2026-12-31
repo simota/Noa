@@ -17,6 +17,8 @@ use noa_config::{RemoteHub, RemoteName};
 use noa_ipc::{Broadcaster, Scope, ScopeSet, Server, ServerConfig};
 use noa_remote::device::DeviceName;
 use noa_remote::host::{Host, HostHandle, Notice, Session, Sessions, Settings};
+use noa_remote::trust::{Fingerprint, PendingDevice, Role, TrustStore};
+use parking_lot::{Condvar, Mutex};
 
 use super::ipc::BackendSource;
 use super::{App, AppConfig};
@@ -28,7 +30,9 @@ use system::{IdleSleepAssertion, SleepBlocker};
 const MAX_SESSION_CONNECTIONS: usize = 256;
 const REQUEST_NOTIFICATION_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL: usize = 32;
+const MAX_HELD_REQUESTS: usize = 32;
 const QUIT_TIME: Duration = Duration::from_secs(2);
+const SNAPSHOT_TIME: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
@@ -175,20 +179,51 @@ impl Quitting {
 #[derive(Default)]
 struct RequestLimit {
     told: HashMap<DeviceName, Instant>,
+    held: Vec<(DeviceName, Fingerprint)>,
 }
 
 impl RequestLimit {
-    fn allows(&mut self, device: &DeviceName, now: Instant) -> bool {
+    fn allows(&mut self, device: &DeviceName, fingerprint: &Fingerprint, now: Instant) -> bool {
         self.told
             .retain(|_, at| now.saturating_duration_since(*at) < REQUEST_NOTIFICATION_INTERVAL);
-        if self.told.contains_key(device)
-            || self.told.len() >= MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL
-        {
+        if self.told.contains_key(device) {
+            return false;
+        }
+        self.held.retain(|(held, _)| held != device);
+        if self.told.len() >= MAX_REQUEST_NOTIFICATIONS_PER_INTERVAL {
+            if self.held.len() >= MAX_HELD_REQUESTS {
+                self.held.remove(0);
+            }
+            self.held.push((device.clone(), fingerprint.clone()));
             return false;
         }
         self.told.insert(device.clone(), now);
         true
     }
+
+    fn next_release(&self) -> Option<Instant> {
+        let oldest = self.told.values().min()?;
+        (!self.held.is_empty()).then(|| *oldest + REQUEST_NOTIFICATION_INTERVAL)
+    }
+
+    fn release(&mut self, pending: &[PendingDevice], now: Instant) -> Vec<DeviceName> {
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .filter(|(device, fingerprint)| {
+                pending.iter().any(|request| {
+                    request.role == Role::Viewer
+                        && request.name == *device
+                        && request.key.fingerprint() == *fingerprint
+                })
+            })
+            .filter(|(device, fingerprint)| self.allows(device, fingerprint, now))
+            .map(|(device, _)| device)
+            .collect()
+    }
+}
+
+fn request_notification(name: &RemoteName, device: &DeviceName) -> String {
+    format!("{name}: {device} asks to operate this Noa. Compare the fingerprint in Remote Devices")
 }
 
 struct KeepAwake {
@@ -218,9 +253,65 @@ impl Drop for KeepAwake {
     }
 }
 
+#[derive(Default)]
+struct Snapshots {
+    counts: Mutex<SnapshotCounts>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct SnapshotCounts {
+    asked: u64,
+    published: u64,
+    is_closed: bool,
+}
+
+impl Snapshots {
+    fn ask(&self) -> u64 {
+        let mut counts = self.counts.lock();
+        counts.asked += 1;
+        counts.asked
+    }
+
+    fn publish(&self, snapshot: impl FnOnce()) {
+        let asked = {
+            let counts = self.counts.lock();
+            if counts.asked == counts.published {
+                return;
+            }
+            counts.asked
+        };
+        snapshot();
+        self.counts.lock().published = asked;
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        self.counts.lock().is_closed = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for(&self, asked: u64) -> io::Result<()> {
+        let deadline = Instant::now() + SNAPSHOT_TIME;
+        let mut counts = self.counts.lock();
+        while counts.published < asked {
+            if counts.is_closed {
+                return Err(io::Error::other("this Noa is quitting"));
+            }
+            if self.changed.wait_until(&mut counts, deadline).timed_out()
+                && counts.published < asked
+            {
+                return Err(io::Error::other("this Noa did not list its panes in time"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct OpenSessions {
     count: Arc<AtomicUsize>,
+    snapshots: Arc<Snapshots>,
     events: EventSink,
 }
 
@@ -228,14 +319,18 @@ impl OpenSessions {
     fn new(events: EventSink) -> Self {
         Self {
             count: Arc::default(),
+            snapshots: Arc::default(),
             events,
         }
     }
 
-    fn begin(&self) -> OpenSession {
+    fn begin(&self) -> io::Result<OpenSession> {
         self.count.fetch_add(1, Ordering::SeqCst);
+        let session = OpenSession(self.clone());
+        let asked = self.snapshots.ask();
         self.tell();
-        OpenSession(self.clone())
+        self.snapshots.wait_for(asked)?;
+        Ok(session)
     }
 
     fn any(&self) -> bool {
@@ -284,7 +379,7 @@ impl Sessions for ViewerSessions {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let session = self.open.begin();
+        let session = self.open.begin()?;
         let server = Server::start(
             session_server(token.clone()),
             Arc::new(self.backends.backend()),
@@ -452,13 +547,15 @@ impl RemoteHost {
                     reason: "another Noa with this device's key took the place on the hub".into(),
                 };
             }
-            Notice::Request { device, .. } => {
-                return self.requests.allows(&device, now).then(|| {
-                    format!(
-                        "{name}: {device} asks to operate this Noa. \
-                         Compare the fingerprint in Remote Devices"
-                    )
-                });
+            Notice::Request {
+                device,
+                fingerprint,
+                ..
+            } => {
+                return self
+                    .requests
+                    .allows(&device, &fingerprint, now)
+                    .then(|| request_notification(name, &device));
             }
             Notice::ViewerConnected(device) => {
                 if !status.viewers.contains(&device) {
@@ -474,6 +571,22 @@ impl RemoteHost {
         None
     }
 
+    fn next_held_request(&self) -> Option<Instant> {
+        self.requests.next_release()
+    }
+
+    fn release_held_requests(&mut self, pending: &[PendingDevice], now: Instant) -> Vec<String> {
+        let Wanted::Host(Target { name, .. }) = &self.wanted else {
+            self.requests.held.clear();
+            return Vec::new();
+        };
+        let released = self.requests.release(pending, now);
+        released
+            .iter()
+            .map(|device| request_notification(name, device))
+            .collect()
+    }
+
     fn show(&mut self, status: RemoteHostStatus) {
         self.awake.set(!status.viewers.is_empty());
         if status != self.status {
@@ -484,6 +597,7 @@ impl RemoteHost {
 
     pub(super) fn quit(&mut self) -> Quitting {
         self.awake.set(false);
+        self.sessions.snapshots.close();
         Quitting {
             ended: self.worker.take().map(|worker| worker.ended),
             deadline: Instant::now() + QUIT_TIME,
@@ -511,8 +625,29 @@ impl App {
                     crate::notification::post_notification(None, &body);
                 }
             }
-            RemoteHostEvent::SessionsChanged => {}
+            RemoteHostEvent::SessionsChanged => {
+                let snapshots = Arc::clone(&self.remote_host.sessions.snapshots);
+                snapshots.publish(|| {
+                    self.expire_ipc_snapshot();
+                    self.sync_ipc_snapshot();
+                });
+            }
             RemoteHostEvent::SystemWoke => self.remote_host.wake(),
         }
+    }
+
+    pub(super) fn tick_held_remote_requests(&mut self) -> Option<Instant> {
+        let due = self.remote_host.next_held_request()?;
+        let now = Instant::now();
+        if now < due {
+            return Some(due);
+        }
+        let pending = noa_config::remote_dir()
+            .and_then(|directory| TrustStore::new(directory).list().ok())
+            .map_or_else(Vec::new, |listing| listing.pending);
+        for body in self.remote_host.release_held_requests(&pending, now) {
+            crate::notification::post_notification(None, &body);
+        }
+        self.remote_host.next_held_request()
     }
 }

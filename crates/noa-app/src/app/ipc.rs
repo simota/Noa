@@ -480,7 +480,7 @@ impl App {
         }
     }
 
-    fn expire_ipc_snapshot(&mut self) {
+    pub(super) fn expire_ipc_snapshot(&mut self) {
         if let Some(published) = &mut self.ipc_snapshot {
             published.signature = None;
         }

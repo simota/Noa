@@ -30,7 +30,7 @@ pub(crate) mod device_tests;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
 pub(crate) use device::{
-    DeviceLink, DeviceLinks, LinkAccess, ListedPane, RemotePlace, RemoteTarget,
+    DeviceLink, DeviceLinks, LinkAccess, LinkWake, ListedPane, RemotePlace, RemoteTarget,
 };
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;

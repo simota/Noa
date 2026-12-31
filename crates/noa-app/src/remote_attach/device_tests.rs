@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{AttachOutputSender, Broadcaster, IpcError, Scope, ScopeSet, Server, ServerConfig};
 
-use super::device::{DeviceLink, LinkAccess};
+use super::device::{DeviceLink, LinkAccess, LinkWake};
 use super::*;
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
@@ -23,7 +23,7 @@ pub(crate) fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
 #[derive(Default)]
 pub(crate) struct FakeLink {
     access: Mutex<Option<(PathBuf, String)>>,
-    wakes: Mutex<Vec<Sender<()>>>,
+    wakes: Mutex<Vec<LinkWake>>,
     asked_while_down: AtomicUsize,
 }
 
@@ -49,9 +49,18 @@ impl FakeLink {
     }
 
     fn announce_change(&self) {
-        for wake in self.wakes.lock().iter() {
-            let _ = wake.try_send(());
-        }
+        let access = self.access();
+        self.wakes
+            .lock()
+            .retain(|wake| wake(access.as_ref()).is_continue());
+    }
+
+    fn access(&self) -> Option<LinkAccess> {
+        let access = self.access.lock().clone();
+        access.map(|(socket, token)| LinkAccess {
+            socket,
+            token: RemoteToken::new(token).unwrap(),
+        })
     }
 
     fn asked_while_down(&self) -> usize {
@@ -61,17 +70,14 @@ impl FakeLink {
 
 impl DeviceLink for FakeLink {
     fn access_if_up(&self) -> Option<LinkAccess> {
-        let access = self.access.lock().clone();
+        let access = self.access();
         if access.is_none() {
             self.asked_while_down.fetch_add(1, Ordering::AcqRel);
         }
-        access.map(|(socket, token)| LinkAccess {
-            socket,
-            token: RemoteToken::new(token).unwrap(),
-        })
+        access
     }
 
-    fn wake_on_change(&self, wake: Sender<()>) {
+    fn wake_on_change(&self, wake: LinkWake) {
         self.wakes.lock().push(wake);
     }
 }
@@ -692,6 +698,7 @@ impl IpcBackend for EchoShell {
 pub(crate) struct ForwardedServer {
     pub(crate) socket: PathBuf,
     pub(crate) relayed: Arc<Mutex<Vec<UnixStream>>>,
+    pub(crate) writing: Arc<Mutex<()>>,
     stopping: Arc<AtomicBool>,
     accepting: Option<std::thread::JoinHandle<()>>,
     pub(crate) server: noa_ipc::ServerHandle,
@@ -731,9 +738,11 @@ impl ForwardedServer {
         let socket = std::env::temp_dir().join(format!("noa-{}-{name}.sock", std::process::id()));
         let listener = UnixListener::bind(&socket).unwrap();
         let relayed = Arc::<Mutex<Vec<UnixStream>>>::default();
+        let writing = Arc::<Mutex<()>>::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let accepting = std::thread::spawn({
             let relayed = relayed.clone();
+            let writing = writing.clone();
             let stopping = stopping.clone();
             move || {
                 for near in listener.incoming() {
@@ -743,13 +752,14 @@ impl ForwardedServer {
                     let near = near.unwrap();
                     relayed.lock().push(near.try_clone().unwrap());
                     let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                    relay(near, far, instance.clone());
+                    relay(near, far, instance.clone(), writing.clone());
                 }
             }
         });
         Self {
             socket,
             relayed,
+            writing,
             stopping,
             accepting: Some(accepting),
             server,
@@ -769,7 +779,7 @@ impl Drop for ForwardedServer {
     }
 }
 
-fn relay(near: UnixStream, far: TcpStream, instance: String) {
+fn relay(near: UnixStream, far: TcpStream, instance: String, writing: Arc<Mutex<()>>) {
     let (mut near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());
     std::thread::spawn(move || {
         let _ = io::copy(&mut near_read, &mut far_write);
@@ -787,6 +797,7 @@ fn relay(near: UnixStream, far: TcpStream, instance: String) {
             {
                 sent[at..][..instance.len()].copy_from_slice(instance.as_bytes());
             }
+            let _turn = writing.lock();
             if near_write.write_all(sent).is_err() {
                 break;
             }

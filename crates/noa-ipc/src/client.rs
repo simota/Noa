@@ -244,6 +244,7 @@ pub struct Client {
     notifications: VecDeque<Notification>,
     notifications_dropped: bool,
     layouts_dropped: bool,
+    unreadable_message: bool,
 }
 
 impl Client {
@@ -345,6 +346,7 @@ impl Client {
             notifications: VecDeque::new(),
             notifications_dropped: false,
             layouts_dropped: false,
+            unreadable_message: false,
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -722,17 +724,27 @@ impl Client {
     }
 
     pub fn received_notification(&mut self) -> Result<Option<Notification>, ClientError> {
-        if let Some(notification) = self.pop_notification() {
-            return Ok(Some(notification));
-        }
         set_socket_read_timeout(&mut self.socket, SHORTEST_READ_TIMEOUT)?;
         loop {
-            match self.read_notification()? {
-                NotificationRead::Kept => return Ok(self.pop_notification()),
-                NotificationRead::Skipped => {}
-                NotificationRead::Idle => return Ok(None),
+            if std::mem::take(&mut self.unreadable_message) {
+                return Err(ClientError::Protocol(
+                    "control message is neither a notification nor an answer".to_string(),
+                ));
+            }
+            if let Some(notification) = self.pop_notification() {
+                return Ok(Some(notification));
+            }
+            if let NotificationRead::Idle = self.read_notification()? {
+                return Ok(None);
             }
         }
+    }
+
+    pub fn discard_received_notifications(&mut self) {
+        self.notifications.clear();
+        self.notifications_dropped = false;
+        self.layouts_dropped = false;
+        self.unreadable_message = false;
     }
 
     fn read_notification(&mut self) -> Result<NotificationRead, ClientError> {
@@ -743,11 +755,16 @@ impl Client {
                 })?;
                 // A late response to a request that already gave up has
                 // no owner left; skip it.
-                if let Ok(notification) = parse_notification(value) {
-                    self.push_notification(notification);
-                    return Ok(NotificationRead::Kept);
+                match parse_notification(value) {
+                    Ok(notification) => {
+                        self.push_notification(notification);
+                        Ok(NotificationRead::Kept)
+                    }
+                    Err(value) => {
+                        self.unreadable_message |= !is_answer(&value);
+                        Ok(NotificationRead::Skipped)
+                    }
                 }
-                Ok(NotificationRead::Skipped)
             }
             Ok(Message::Ping(payload)) => {
                 self.socket
@@ -927,7 +944,10 @@ impl Client {
                     }
                     // Notifications and responses for a different owner are
                     // outside this request's contract.
-                    ResponseStep::Skip => {}
+                    ResponseStep::Skip => {
+                        self.unreadable_message |=
+                            !serde_json::from_str(&text).is_ok_and(|value| is_answer(&value));
+                    }
                     ResponseStep::Done(result) => return result,
                 },
                 Message::Ping(payload) => self
@@ -1445,6 +1465,11 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
         Ok(result) => ResponseStep::Done(Ok(result)),
         Err(_) => protocol_error("control result has an invalid shape"),
     }
+}
+
+fn is_answer(message: &Value) -> bool {
+    message.get("id").is_some_and(Value::is_u64)
+        && (message.get("result").is_some() || message.get("error").is_some())
 }
 
 /// A JSON-RPC notification (a `method` and no `id`), or the value back for
@@ -2701,8 +2726,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn notifications_that_arrived_together_are_received_without_a_wait_between_them() {
+    fn client_that_was_sent(messages: Vec<Value>) -> (Client, tungstenite::WebSocket<UnixStream>) {
         let (near, far) = UnixStream::pair().unwrap();
         let (written_tx, written_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
@@ -2719,18 +2743,44 @@ mod tests {
                 },
             });
             far.write(Message::Text(answer.to_string())).unwrap();
-            for method in ["noa.first", "noa.second"] {
-                let notification = serde_json::json!({ "jsonrpc": "2.0", "method": method });
-                far.write(Message::Text(notification.to_string())).unwrap();
+            for message in messages {
+                far.write(Message::Text(message.to_string())).unwrap();
             }
             far.flush().unwrap();
             written_tx.send(()).unwrap();
             far
         });
-        let mut client =
+        let client =
             Client::connect_unix_over(near, Path::new("/noa.sock"), "token", ScopeSet::empty())
                 .unwrap();
         written_rx.recv().unwrap();
+        (client, server.join().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_that_is_no_notification_and_no_answer_is_reported_once() {
+        let late_answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        let nameless = serde_json::json!({ "jsonrpc": "2.0", "method": 7 });
+        let last = serde_json::json!({ "jsonrpc": "2.0", "method": "noa.last" });
+        let (mut client, _server) = client_that_was_sent(vec![late_answer, nameless, last]);
+        assert!(matches!(
+            client.received_notification(),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            client.received_notification(),
+            Ok(Some(Notification::Other { method, .. })) if method == "noa.last"
+        ));
+        assert!(matches!(client.received_notification(), Ok(None)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_that_arrived_together_are_received_without_a_wait_between_them() {
+        let notifications = ["noa.first", "noa.second"]
+            .map(|method| serde_json::json!({ "jsonrpc": "2.0", "method": method }));
+        let (mut client, server) = client_that_was_sent(notifications.into());
         let mut received = || {
             client
                 .received_notification()
@@ -2743,7 +2793,7 @@ mod tests {
         assert_eq!(received().as_deref(), Some("noa.first"));
         assert_eq!(received().as_deref(), Some("noa.second"));
         assert_eq!(received(), None);
-        drop(server.join().unwrap());
+        drop(server);
         assert!(client.received_notification().is_err());
     }
 

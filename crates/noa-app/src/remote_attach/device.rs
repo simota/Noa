@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 
@@ -74,10 +75,19 @@ impl LinkAccess {
     }
 }
 
+pub type LinkWake = Box<dyn Fn(Option<&LinkAccess>) -> ControlFlow<()> + Send>;
+
+pub(crate) fn wake_channel(wake: Sender<()>) -> LinkWake {
+    Box::new(move |_| match wake.try_send(()) {
+        Err(TrySendError::Disconnected(())) => ControlFlow::Break(()),
+        Ok(()) | Err(TrySendError::Full(())) => ControlFlow::Continue(()),
+    })
+}
+
 pub trait DeviceLink: Send + Sync + 'static {
     fn access_if_up(&self) -> Option<LinkAccess>;
 
-    fn wake_on_change(&self, wake: Sender<()>);
+    fn wake_on_change(&self, wake: LinkWake);
 }
 
 pub(crate) type DeviceLinks = HashMap<DeviceName, Arc<dyn DeviceLink>>;
@@ -111,7 +121,7 @@ impl RemoteTarget {
 
     pub(super) fn wake_on_change(&self, wake: &Sender<()>) {
         if let Self::Device { link, .. } = self {
-            link.wake_on_change(wake.clone());
+            link.wake_on_change(wake_channel(wake.clone()));
         }
     }
 

@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
 use noa_ipc::layout::SplitChild;
 use noa_ipc::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ErrorCode, EventKind,
@@ -25,6 +25,7 @@ mod tests;
 
 const LISTING_INTERVAL: Duration = Duration::from_secs(1);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_SKIPPED_BEFORE_A_LISTING: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MirrorEvent {
@@ -62,7 +63,6 @@ pub type Reply = Box<dyn FnOnce(Result<LayoutApplied, ApplyError>) + Send>;
 
 pub struct MirrorSync {
     shared: Arc<Shared>,
-    _ends_the_link_watch: Sender<Infallible>,
 }
 
 impl MirrorSync {
@@ -73,22 +73,24 @@ impl MirrorSync {
         let (wakes, waker) = UnixStream::pair()?;
         wakes.set_nonblocking(true)?;
         waker.set_nonblocking(true)?;
-        let (change_tx, changes) = crossbeam_channel::bounded(1);
-        link.wake_on_change(change_tx);
         let shared = Arc::new(Shared {
             link,
             waker,
             state: Mutex::default(),
         });
-        let (ends_the_link_watch, ended) = crossbeam_channel::bounded(0);
+        let woken = Arc::downgrade(&shared);
+        shared
+            .link
+            .wake_on_change(Box::new(move |access| match woken.upgrade() {
+                Some(shared) => {
+                    shared.link_changed_to(access);
+                    ControlFlow::Continue(())
+                }
+                None => ControlFlow::Break(()),
+            }));
         let sync = Self {
             shared: Arc::clone(&shared),
-            _ends_the_link_watch: ends_the_link_watch,
         };
-        let watched = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("noa-mirror-link".to_owned())
-            .spawn(move || watched.watch_link(&changes, &ended))?;
         let worker = Worker {
             shared,
             wakes,
@@ -156,6 +158,23 @@ impl Order {
             _ => None,
         }
     }
+
+    fn may_reshape(&self, group: WireId, tab: WireId) -> bool {
+        match &self.params.change {
+            LayoutChange::SetRatio { .. }
+            | LayoutChange::SetTitle { .. }
+            | LayoutChange::SetAutoApprove { .. }
+            | LayoutChange::MoveTab { .. }
+            | LayoutChange::NewTab { .. }
+            | LayoutChange::NewWindow { .. } => false,
+            LayoutChange::Equalize { window_id }
+            | LayoutChange::MoveTabToNewWindow { window_id } => *window_id == tab,
+            LayoutChange::Float { .. } | LayoutChange::Split { .. } => {
+                self.params.window_group_id == group
+            }
+            LayoutChange::MovePane { .. } => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -164,12 +183,13 @@ struct Waiting(VecDeque<Order>);
 impl Waiting {
     fn push(&mut self, order: Order) -> Option<Order> {
         let superseded = order.divider().and_then(|divider| {
+            let (group, tab, _) = divider;
             self.0
                 .iter()
                 .enumerate()
                 .rev()
-                .map_while(|(at, earlier)| Some((at, earlier.divider()?)))
-                .find(|(_, earlier)| *earlier == divider)
+                .take_while(|(_, earlier)| !earlier.may_reshape(group, tab))
+                .find(|(_, earlier)| earlier.divider() == Some(divider))
                 .map(|(at, _)| at)
         });
         let superseded = superseded.and_then(|at| self.0.remove(at));
@@ -220,25 +240,15 @@ impl Shared {
             .is_some_and(|now| now.is_same_as(access))
     }
 
-    fn watch_link(&self, changes: &Receiver<()>, ended: &Receiver<Infallible>) {
-        loop {
-            crossbeam_channel::select! {
-                recv(changes) -> change => if change.is_err() {
-                    return;
-                },
-                recv(ended) -> _ => return,
-            }
-            let connection = self
-                .state
-                .lock()
-                .connection
-                .as_ref()
-                .map(|c| c.access.clone());
-            if connection.is_some_and(|access| !self.link_still_gives(&access)) {
-                self.state.lock().hang_up();
-            }
-            self.wake();
+    fn link_changed_to(&self, now: Option<&LinkAccess>) {
+        let state = self.state.lock();
+        if let Some(connection) = &state.connection
+            && !now.is_some_and(|now| now.is_same_as(&connection.access))
+        {
+            state.hang_up();
         }
+        drop(state);
+        self.wake();
     }
 }
 
@@ -298,20 +308,25 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
 
         client.subscribe(&[EventKind::Layout], None)?;
         let mut must_list = true;
+        let mut last_listing_was_unreadable = false;
         loop {
             self.check_wanted(access)?;
             if must_list && self.may_list() {
-                let arrived_before = readable_changes(&mut client)?;
-                let windows = client.list_windows()?;
-                must_list = false;
-                self.failures = 0;
-                self.shared.state.lock().takes_orders = true;
-                self.tell(MirrorEvent::Replaced {
-                    instance: client.server_instance_id().to_owned(),
-                    windows,
-                });
-                for change in arrived_before {
-                    self.tell(change);
+                match self.list(&mut client) {
+                    Ok(windows) => {
+                        must_list = false;
+                        last_listing_was_unreadable = false;
+                        self.failures = 0;
+                        self.shared.state.lock().takes_orders = true;
+                        self.tell(MirrorEvent::Replaced {
+                            instance: client.server_instance_id().to_owned(),
+                            windows,
+                        });
+                    }
+                    Err(ClientError::Protocol(_)) if !last_listing_was_unreadable => {
+                        last_listing_was_unreadable = true;
+                    }
+                    Err(error) => return Err(error),
                 }
                 continue;
             }
@@ -320,13 +335,8 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
             if let Some(order) = order {
                 must_list |= send(&mut client, order)?;
             }
-            if must_list {
-                if !sent {
-                    self.sleep(None, self.next_listing);
-                }
-                continue;
-            }
             match client.received_notification() {
+                Ok(Some(_)) if must_list => {}
                 Ok(Some(Notification::Layout {
                     windows,
                     removed_window_group_ids: removed,
@@ -334,7 +344,10 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                 })) => self.tell(MirrorEvent::Changed { windows, removed }),
                 Ok(Some(notification)) => must_list = notification.dropped(),
                 Ok(None) if sent => {}
-                Ok(None) => self.sleep(Some(&socket), None),
+                Ok(None) => {
+                    let until = self.next_listing.filter(|_| must_list);
+                    self.sleep(Some(&socket), until);
+                }
                 Err(ClientError::Protocol(_)) => must_list = true,
                 Err(error) => return Err(error),
             }
@@ -349,13 +362,22 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
         }
     }
 
-    fn may_list(&mut self) -> bool {
-        let now = Instant::now();
-        let may = self.next_listing.is_none_or(|next| next <= now);
-        if may {
-            self.next_listing = Some(now + LISTING_INTERVAL);
+    fn may_list(&self) -> bool {
+        self.next_listing.is_none_or(|next| next <= Instant::now())
+    }
+
+    fn list(&mut self, client: &mut Client) -> Result<Vec<WindowLayout>, ClientError> {
+        for _ in 0..MAX_SKIPPED_BEFORE_A_LISTING {
+            match client.received_notification() {
+                Ok(Some(_)) | Err(ClientError::Protocol(_)) => {}
+                Ok(None) => break,
+                Err(error) => return Err(error),
+            }
         }
-        may
+        let listed = client.list_windows();
+        self.next_listing = Some(Instant::now() + LISTING_INTERVAL);
+        client.discard_received_notifications();
+        listed
     }
 
     fn give_up_connection(&self) {
@@ -426,22 +448,6 @@ fn scopes() -> ScopeSet {
 
 fn lost(error: io::Error) -> ClientError {
     ClientError::Transport(error.to_string())
-}
-
-fn readable_changes(client: &mut Client) -> Result<Vec<MirrorEvent>, ClientError> {
-    let mut changes = Vec::new();
-    loop {
-        match client.received_notification() {
-            Ok(Some(Notification::Layout {
-                windows,
-                removed_window_group_ids: removed,
-                dropped: false,
-            })) => changes.push(MirrorEvent::Changed { windows, removed }),
-            Ok(Some(_)) | Err(ClientError::Protocol(_)) => {}
-            Ok(None) => return Ok(changes),
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 fn send(client: &mut Client, order: Order) -> Result<bool, ClientError> {

@@ -1,13 +1,15 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
-use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use noa_remote::device::PublicKey;
@@ -29,6 +31,43 @@ fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
         }
         assert!(Instant::now() < deadline, "{what} took over {DEADLINE:?}");
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct Running {
+    child: Child,
+    stdout: UnixStream,
+}
+
+impl Running {
+    fn start(mut command: Command) -> Self {
+        let (stdout, theirs) = UnixStream::pair().unwrap();
+        stdout.set_read_timeout(Some(DEADLINE)).unwrap();
+        let child = command.stdout(OwnedFd::from(theirs)).spawn().unwrap();
+        Self { child, stdout }
+    }
+
+    fn line(&self) -> String {
+        let mut line = String::new();
+        BufReader::new(&self.stdout).read_line(&mut line).unwrap();
+        line
+    }
+
+    fn end(&mut self) -> ExitStatus {
+        until("the end of a child", || self.child.try_wait().unwrap())
+    }
+
+    fn output(mut self) -> (String, ExitStatus) {
+        let mut text = Vec::new();
+        self.stdout.read_to_end(&mut text).unwrap();
+        (String::from_utf8_lossy(&text).into_owned(), self.end())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -81,6 +120,12 @@ impl Device {
         self.directory.path().join(name)
     }
 
+    fn new_directory(&self) -> PrivateDir {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        PrivateDir::open(&self.path(&number.to_string())).unwrap()
+    }
+
     fn log(&self, name: &str) -> Stdio {
         File::create(self.path(name)).unwrap().into()
     }
@@ -99,6 +144,7 @@ struct Online {
 struct Hub {
     home: PathBuf,
     key: DeviceKey,
+    address: TcpListener,
 }
 
 impl Hub {
@@ -118,7 +164,19 @@ impl Hub {
             .collect();
         fs::write(home.join(".ssh/authorized_keys"), lines).unwrap();
         let key = DeviceKey::load_or_create(&home).unwrap();
-        Self { home, key }
+        let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        address.set_nonblocking(true).unwrap();
+        Self { home, key, address }
+    }
+
+    fn was_called_directly(&self) -> bool {
+        match self.address.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            called => {
+                called.unwrap();
+                true
+            }
+        }
     }
 
     fn connect(&self, device: &Device) -> Online {
@@ -141,11 +199,12 @@ impl Hub {
         .unwrap_or_else(|error| panic!("{error}"));
 
         let known_hosts = device.path("hubs");
-        let known = format!("[hub.test]:2222 {}\n", self.key.public());
+        let port = self.address.local_addr().unwrap().port();
+        let known = format!("[127.0.0.1]:{port} {}\n", self.key.public());
         fs::write(&known_hosts, known).unwrap();
         let link = HubLink::new(
             &Client::new(&device.key).unwrap(),
-            &format!("{}@hub.test:2222", UserName::current().unwrap())
+            &format!("{}@127.0.0.1:{port}", UserName::current().unwrap())
                 .parse()
                 .unwrap(),
             &known_hosts,
@@ -191,6 +250,24 @@ struct Chain {
     viewer_online: Online,
     register: (Process, UnixStream),
     events: Receiver<Value>,
+    hub: Hub,
+}
+
+struct Route {
+    directory: PrivateDir,
+    link: DeviceLink,
+}
+
+impl Route {
+    fn ssh(&self, arguments: &[&str]) -> Command {
+        let control = self.directory.path().join("i");
+        let control = control.to_str().unwrap().replace('%', "%%");
+        let mut ssh = Command::new("/usr/bin/ssh");
+        ssh.args(["-F", "none", "-o", "ProxyCommand=false", "-S", &control])
+            .args(arguments)
+            .stdin(Stdio::null());
+        ssh
+    }
 }
 
 struct Accepted {
@@ -199,7 +276,6 @@ struct Accepted {
 }
 
 struct Mirror {
-    link: DeviceLink,
     master: Process,
     accepted: Accepted,
 }
@@ -223,6 +299,7 @@ impl Chain {
             viewer_online,
             register,
             events,
+            hub,
         };
         assert_eq!(chain.event()["event"], "registered");
         chain
@@ -234,21 +311,23 @@ impl Chain {
             .unwrap_or_else(|_| panic!("no event: {}", self.host.read_log("register.log")))
     }
 
-    fn device_link(&self, host_key: &PublicKey) -> DeviceLink {
-        DeviceLink::new(
+    fn route(&self, host_key: &PublicKey) -> Route {
+        let directory = self.viewer.new_directory();
+        let link = DeviceLink::new(
             &self.viewer_online.link,
-            &self.viewer.directory,
+            &directory,
             &"home".parse().unwrap(),
             &UserName::current().unwrap(),
             host_key,
             "i",
         )
-        .unwrap()
+        .unwrap();
+        Route { directory, link }
     }
 
     fn inner_sshd(&self, approved: &PublicKey, port: u16, script: &str) -> InnerSshd {
         InnerSshd::install(
-            &self.host.directory,
+            &self.host.new_directory(),
             &self.host.key,
             std::slice::from_ref(approved),
             port,
@@ -271,42 +350,29 @@ impl Chain {
         Accepted { session, sshd }
     }
 
-    fn mirror(&self, sshd: &InnerSshd) -> Mirror {
-        let link = self.device_link(self.host.key.public());
-        let mut master = link.start(self.viewer.log("inner.log")).unwrap();
+    fn mirror(&self, route: &Route, sshd: &InnerSshd) -> Mirror {
+        let mut master = route.link.start(self.viewer.log("inner.log")).unwrap();
         let accepted = self.accept(sshd);
         until("the inner master", || {
             let log = || self.viewer.read_log("inner.log");
             assert!(!master.has_ended().unwrap(), "{}", log());
-            link.is_up().unwrap().then_some(())
+            route.link.is_up().unwrap().then_some(())
         });
-        Mirror {
-            link,
-            master,
-            accepted,
-        }
+        Mirror { master, accepted }
     }
 
-    fn refused(&self, link: &DeviceLink, sshd: &InnerSshd) -> String {
-        let mut verbose = with_options(&link.master(), &["-v"]);
+    fn connects(&self, route: &Route, sshd: &InnerSshd) -> (bool, String) {
+        let mut verbose = with_options(&route.link.master(), &["-v"]);
         verbose.stderr(self.viewer.log("inner.log"));
         let mut master = Process::spawn(&mut verbose).unwrap();
         let _accepted = self.accept(sshd);
-        until("the end of a refused connection", || {
-            assert!(!link.is_up().unwrap());
-            master.has_ended().unwrap().then_some(())
+        let connected = until("a connection or its end", || {
+            if master.has_ended().unwrap() {
+                return Some(false);
+            }
+            route.link.is_up().unwrap().then_some(true)
         });
-        self.viewer.read_log("inner.log")
-    }
-
-    fn inner_ssh(&self, arguments: &[&str]) -> Command {
-        let control = self.viewer.path("i");
-        let control = control.to_str().unwrap().replace('%', "%%");
-        let mut ssh = Command::new("/usr/bin/ssh");
-        ssh.args(["-F", "none", "-o", "ProxyCommand=false", "-S", &control])
-            .args(arguments)
-            .stdin(Stdio::null());
-        ssh
+        (connected, self.viewer.read_log("inner.log"))
     }
 }
 
@@ -330,21 +396,59 @@ fn json_lines(stream: UnixStream) -> Receiver<Value> {
     events
 }
 
-fn echo_server() -> (u16, Receiver<()>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let (connected, connections): (Sender<()>, _) = mpsc::channel();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let stream = stream.unwrap();
-            let _ = connected.send(());
-            thread::spawn(move || {
-                let _ = std::io::copy(&mut &stream, &mut &stream);
-                let _ = stream.shutdown(Shutdown::Write);
-            });
+struct EchoServer {
+    port: u16,
+    ending: Arc<AtomicBool>,
+    accepting: Option<JoinHandle<()>>,
+}
+
+impl EchoServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ending = Arc::new(AtomicBool::new(false));
+        let accepting = thread::spawn({
+            let ending = Arc::clone(&ending);
+            move || {
+                let mut served = Vec::new();
+                while !ending.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let stream = Arc::new(stream);
+                    let echo = thread::spawn({
+                        let stream = Arc::clone(&stream);
+                        move || {
+                            let _ = std::io::copy(&mut &*stream, &mut &*stream);
+                            let _ = stream.shutdown(Shutdown::Write);
+                        }
+                    });
+                    served.push((stream, echo));
+                }
+                for (stream, echo) in served {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    let _ = echo.join();
+                }
+            }
+        });
+        Self {
+            port,
+            ending,
+            accepting: Some(accepting),
         }
-    });
-    (port, connections)
+    }
+}
+
+impl Drop for EchoServer {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::Relaxed);
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.join();
+        }
+    }
 }
 
 fn echoed(socket: &Path, sent: &[u8]) -> Vec<u8> {
@@ -370,17 +474,12 @@ fn echoed(socket: &Path, sent: &[u8]) -> Vec<u8> {
     }
 }
 
-fn stdout(output: Output) -> String {
-    assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
-}
-
 fn processes() -> Vec<(u32, u32, String)> {
-    let output = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,stat=,command="])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&output.stdout)
+    let mut ps = Command::new("ps");
+    ps.args(["-A", "-o", "pid=,ppid=,stat=,command="]);
+    let (listed, status) = Running::start(ps).output();
+    assert!(status.success(), "{listed}");
+    listed
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -413,42 +512,46 @@ fn tree(roots: &[u32]) -> Vec<(u32, String)> {
 fn an_echo_comes_back_through_both_layers_and_only_from_the_permitted_port() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
-    let (port, _connections) = echo_server();
-    let (other_port, other_connections) = echo_server();
-    let sshd = chain.inner_sshd(chain.viewer.key.public(), port, FORCED);
-    let mirror = chain.mirror(&sshd);
+    let echo = EchoServer::start();
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), echo.port, FORCED);
+    let route = chain.route(chain.host.key.public());
+    let mut mirror = chain.mirror(&route, &sshd);
+    let Route { directory, link } = &route;
 
     let sent: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
-    let directory = &chain.viewer.directory;
-    let socket = chain.viewer.path("e");
-    mirror.link.forward(directory, "e", port).unwrap();
+    let socket = directory.path().join("e");
+    link.forward(directory, "e", echo.port).unwrap();
     assert!(echoed(&socket, &sent) == sent);
 
-    let other = chain.viewer.path("o");
-    mirror.link.forward(directory, "o", other_port).unwrap();
-    assert_eq!(echoed(&other, b"refused"), b"");
-    assert!(other_connections.try_recv().is_err());
+    let refused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    refused.set_nonblocking(true).unwrap();
+    let port = refused.local_addr().unwrap().port();
+    link.forward(directory, "o", port).unwrap();
+    assert_eq!(echoed(&directory.path().join("o"), b"refused"), b"");
+    assert_eq!(refused.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     assert_eq!(echoed(&socket, b"still up"), b"still up");
 
-    let mut master = mirror.master;
-    mirror.link.stop().unwrap();
+    link.stop().unwrap();
     until("the end of a stopped master", || {
-        master.has_ended().unwrap().then_some(())
+        mirror.master.has_ended().unwrap().then_some(())
     });
-    assert!(!mirror.link.is_up().unwrap());
+    assert!(!link.is_up().unwrap());
 }
 
 #[test]
 fn a_link_comes_up_again_on_the_sockets_of_a_dropped_one() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
-    let (port, _connections) = echo_server();
-    let sshd = chain.inner_sshd(chain.viewer.key.public(), port, FORCED);
-    let socket = chain.viewer.path("e");
+    let echo = EchoServer::start();
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), echo.port, FORCED);
+    let route = chain.route(chain.host.key.public());
+    let socket = route.directory.path().join("e");
     for text in [b"first", b"again"] {
-        let mirror = chain.mirror(&sshd);
-        let directory = &chain.viewer.directory;
-        mirror.link.forward(directory, "e", port).unwrap();
+        let mirror = chain.mirror(&route, &sshd);
+        route
+            .link
+            .forward(&route.directory, "e", echo.port)
+            .unwrap();
         assert_eq!(echoed(&socket, text), text);
         drop(mirror);
         assert!(socket.exists());
@@ -460,123 +563,29 @@ fn a_key_that_is_not_approved_is_refused() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     let stranger = Device::new(&temp.0, "stranger");
-    let sshd = chain.inner_sshd(stranger.key.public(), 1, FORCED);
-    let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
-    assert!(log.contains("Offering public key"), "{log}");
-    assert!(log.contains("Permission denied (publickey)"), "{log}");
-}
-
-#[test]
-fn an_install_that_fails_leaves_the_running_one_as_it_was() {
-    let temp = TempDir::new();
-    let chain = Chain::new(&temp.0);
-    let stranger = Device::new(&temp.0, "stranger");
-    let install = |approved: &Device, port| {
-        InnerSshd::install(
-            &chain.host.directory,
-            &chain.host.key,
-            &[approved.key.public().clone()],
-            port,
-            &ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap(),
-        )
-    };
-    let sshd = install(&chain.viewer, 1).unwrap();
-    assert!(install(&stranger, 0).is_err());
-    drop(chain.mirror(&sshd));
-
-    let sshd = install(&stranger, 1).unwrap();
-    assert!(install(&chain.viewer, 0).is_err());
-    let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
-    assert!(log.contains("Permission denied (publickey)"), "{log}");
-}
-
-#[cfg(target_os = "macos")]
-struct Locked(PathBuf);
-
-#[cfg(target_os = "macos")]
-impl Locked {
-    fn new(path: PathBuf) -> Self {
-        Self::change("uchg", &path);
-        Self(path)
-    }
-
-    fn change(flag: &str, path: &Path) {
-        let mut chflags = Command::new("/usr/bin/chflags");
-        assert!(chflags.arg(flag).arg(path).status().unwrap().success());
+    let route = chain.route(chain.host.key.public());
+    for (approved, expected) in [(&stranger, false), (&chain.viewer, true)] {
+        let sshd = chain.inner_sshd(approved.key.public(), 1, FORCED);
+        let (connected, log) = chain.connects(&route, &sshd);
+        assert_eq!(connected, expected, "{log}");
     }
 }
 
-#[cfg(target_os = "macos")]
-impl Drop for Locked {
-    fn drop(&mut self) {
-        Self::change("nouchg", &self.0);
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn an_install_that_cannot_replace_the_config_leaves_its_approved_keys() {
-    let temp = TempDir::new();
-    let chain = Chain::new(&temp.0);
-    let stranger = Device::new(&temp.0, "stranger");
-    let install = |approved: &Device, port| {
-        InnerSshd::install(
-            &chain.host.directory,
-            &chain.host.key,
-            &[approved.key.public().clone()],
-            port,
-            &ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap(),
-        )
-    };
-    let sshd = install(&chain.viewer, 1).unwrap();
-    let locked = Locked::new(chain.host.path("sshd_config"));
-    let error = install(&stranger, 2).unwrap_err();
-    assert!(
-        matches!(error, noa_remote::ssh::SshError::Io { .. }),
-        "{error}"
-    );
-    drop(chain.mirror(&sshd));
-    drop(locked);
-
-    let sshd = install(&stranger, 1).unwrap();
-    let _locked = Locked::new(chain.host.path("sshd_config"));
-    let error = install(&chain.viewer, 2).unwrap_err();
-    assert!(
-        matches!(error, noa_remote::ssh::SshError::Io { .. }),
-        "{error}"
-    );
-    let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
-    assert!(log.contains("Permission denied (publickey)"), "{log}");
-}
-
-#[test]
-fn a_known_key_in_a_file_that_is_not_ours_alone_is_never_used() {
-    let temp = TempDir::new();
-    let chain = Chain::new(&temp.0);
-    let expected = Device::new(&temp.0, "expected");
-    let outside = temp.0.join("outside");
-    let know = |key: &PublicKey| fs::write(&outside, format!("noa-home {key}\n")).unwrap();
-    know(expected.key.public());
-    symlink(&outside, chain.viewer.path("home.known_hosts")).unwrap();
-    let link = chain.device_link(expected.key.public());
-    know(chain.host.key.public());
-    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
-    let log = chain.refused(&link, &sshd);
-    assert!(log.contains("Host key verification failed"), "{log}");
-}
+/// RFC 4253, section 7.3: what a client sends after the key exchange, its user name and
+/// key included, comes after this message.
+const KEYS_TAKEN_INTO_USE: &str = "SSH2_MSG_NEWKEYS sent";
 
 #[test]
 fn a_host_with_another_key_is_refused_before_anything_is_sent() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
-    let expected = Device::new(&temp.0, "expected");
+    let other = Device::new(&temp.0, "other");
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
-    let link = chain.device_link(expected.key.public());
-    let _later = chain.device_link(chain.host.key.public());
-    let log = chain.refused(&link, &sshd);
-    assert!(log.contains("Host key verification failed"), "{log}");
-    assert!(!log.contains("Offering public key"), "{log}");
-    assert!(!log.contains("Authentications that can continue"), "{log}");
+    for (host, expected) in [(&other, false), (&chain.host, true)] {
+        let (connected, log) = chain.connects(&chain.route(host.key.public()), &sshd);
+        assert_eq!(connected, expected, "{log}");
+        assert_eq!(log.contains(KEYS_TAKEN_INTO_USE), expected, "{log}");
+    }
 }
 
 #[test]
@@ -584,14 +593,18 @@ fn every_inner_command_is_the_forced_one() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
-    let _mirror = chain.mirror(&sshd);
-    let touched = chain.host.path("touched");
-    let asked = format!("touch '{}'", touched.file_name().unwrap().display());
-    let run = |arguments: &[&str]| stdout(chain.inner_ssh(arguments).output().unwrap());
-    assert_eq!(run(&["-T", "home", &asked]), format!("forced {asked}"));
-    assert_eq!(run(&["-T", "home"]), "forced ");
-    let subsystem = chain.inner_ssh(&["-s", "home", "sftp"]).output().unwrap();
-    assert!(!subsystem.status.success(), "{subsystem:?}");
+    let route = chain.route(chain.host.key.public());
+    let _mirror = chain.mirror(&route, &sshd);
+    let run = |arguments: &[&str]| Running::start(route.ssh(arguments)).output();
+    let (text, status) = run(&["-T", "home", "echo the viewer chose this"]);
+    assert_eq!(text, "forced echo the viewer chose this");
+    assert!(status.success());
+    let (text, status) = run(&["-T", "home"]);
+    assert_eq!(text, "forced ");
+    assert!(status.success());
+    let (text, status) = run(&["-s", "home", "sftp"]);
+    assert_eq!(text, "");
+    assert!(!status.success());
 }
 
 #[test]
@@ -599,34 +612,36 @@ fn a_session_on_the_hub_never_connects_without_the_master() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     drop(chain.viewer_online.master);
-    let (mut session, _stream) = chain
+    let (mut session, mut stream) = chain
         .viewer_online
         .link
         .open(&hub::Command::List, chain.viewer.log("list.log"))
         .unwrap();
     until("the end of a session without a master", || {
+        assert!(!chain.hub.was_called_directly());
         session.has_ended().unwrap().then_some(())
     });
-    let log = chain.viewer.read_log("list.log");
-    assert!(log.contains("Connection closed"), "{log}");
+    assert!(!chain.hub.was_called_directly());
+    stream.set_nonblocking(true).unwrap();
+    let received = until("the end of the stream", || match stream.read(&mut [0]) {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => None,
+        read => Some(read.unwrap()),
+    });
+    assert_eq!(received, 0);
 }
 
 struct ForcedSession {
-    viewer: Child,
+    viewer: Running,
     _stdin: ChildStdin,
     running: Vec<(u32, String)>,
 }
 
-fn session_reading_stdin_to_its_end(chain: &Chain, mirror: &Mirror) -> ForcedSession {
-    let mut viewer = chain.inner_ssh(&["-T", "home"]);
-    viewer.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut viewer = viewer.spawn().unwrap();
-    let stdin = viewer.stdin.take().unwrap();
-    let mut line = String::new();
-    BufReader::new(viewer.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line, "started\n");
+fn session_reading_stdin_to_its_end(route: &Route, mirror: &Mirror) -> ForcedSession {
+    let mut viewer = route.ssh(&["-T", "home"]);
+    viewer.stdin(Stdio::piped());
+    let mut viewer = Running::start(viewer);
+    let stdin = viewer.child.stdin.take().unwrap();
+    assert_eq!(viewer.line(), "started\n");
     let running = until("the forced command", || {
         let inner = tree(&[mirror.accepted.sshd.id()]);
         inner
@@ -648,11 +663,12 @@ fn a_viewer_that_leaves_first_ends_sshd_and_the_forced_command() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, READS_STDIN_TO_ITS_END);
-    let mut mirror = chain.mirror(&sshd);
-    let mut session = session_reading_stdin_to_its_end(&chain, &mirror);
+    let route = chain.route(chain.host.key.public());
+    let mut mirror = chain.mirror(&route, &sshd);
+    let mut session = session_reading_stdin_to_its_end(&route, &mirror);
 
-    mirror.link.stop().unwrap();
-    session.viewer.wait().unwrap();
+    route.link.stop().unwrap();
+    session.viewer.end();
     until("the end of the inner sshd", || {
         mirror.accepted.sshd.has_ended().unwrap().then_some(())
     });
@@ -664,13 +680,14 @@ fn a_host_that_drops_first_ends_sshd_and_the_forced_command() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, READS_STDIN_TO_ITS_END);
-    let mirror = chain.mirror(&sshd);
-    let mut session = session_reading_stdin_to_its_end(&chain, &mirror);
+    let route = chain.route(chain.host.key.public());
+    let mirror = chain.mirror(&route, &sshd);
+    let mut session = session_reading_stdin_to_its_end(&route, &mirror);
 
     drop(mirror.accepted.sshd);
     gone(&session.running);
     drop(mirror.master);
-    session.viewer.wait().unwrap();
+    session.viewer.end();
 }
 
 #[test]
@@ -679,16 +696,11 @@ fn dropping_the_handles_leaves_no_child() {
     let chain = Chain::new(&temp.0);
     let script = "echo started; sleep 600; echo no";
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, script);
-    let mirror = chain.mirror(&sshd);
+    let route = chain.route(chain.host.key.public());
+    let mirror = chain.mirror(&route, &sshd);
 
-    let mut session = chain.inner_ssh(&["-T", "home"]);
-    session.stdout(Stdio::piped());
-    let mut session = session.spawn().unwrap();
-    let mut line = String::new();
-    BufReader::new(session.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line, "started\n");
+    let mut session = Running::start(route.ssh(&["-T", "home"]));
+    assert_eq!(session.line(), "started\n");
 
     let running = until("the forced command", || {
         let inner = tree(&[mirror.accepted.sshd.id()]);
@@ -714,7 +726,7 @@ fn dropping_the_handles_leaves_no_child() {
     assert!(rest.iter().any(|(_, command)| command.starts_with(hub)));
     drop((mirror.master, mirror.accepted.session, chain));
     gone(&rest);
-    session.wait().unwrap();
+    session.end();
 }
 
 fn gone(before: &[(u32, String)]) {

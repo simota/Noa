@@ -12,6 +12,9 @@ use super::quote::{authorized_keys_path, config_word, plain, shell_word};
 use super::{DeviceKey, Doing, Process, SSHD, SshError, UserName, output};
 use crate::device::PublicKey;
 
+const KEYS_FILE: &str = "authorized_keys";
+const CONFIG_FILE: &str = "sshd_config";
+
 #[derive(Clone, Debug)]
 pub struct ForceCommandEndingWithStdin(String);
 
@@ -48,16 +51,13 @@ impl InnerSshd {
             return Err(SshError::NoSshd);
         }
         let user = UserName::current()?;
-        let stage = |keys: &Path| {
-            let text = config(key.file(), keys, &user, port, command)?;
-            directory.stage("sshd_config", &text)
-        };
-        let checked = stage(&directory.path().join("authorized_keys"))?;
-        output(Command::new(SSHD).args(["-t", "-f"]).arg(&checked.new), "")?;
+        let path = |name| directory.path().join(name);
+        let text = config(key.file(), &path(KEYS_FILE), &user, port, command)?;
+        output(Command::new(SSHD).args(["-t", "-f", "/dev/stdin"]), &text)?;
         let keys: String = approved.iter().map(|key| format!("{key}\n")).collect();
-        let keys = directory.keep("authorized_keys", &keys)?;
+        directory.write_new(&[(KEYS_FILE, &keys), (CONFIG_FILE, &text)])?;
         Ok(Self {
-            config: stage(&keys)?.publish()?,
+            config: path(CONFIG_FILE),
         })
     }
 
@@ -202,13 +202,11 @@ impl SshdSession {
 mod tests {
     use std::io::{Read, Write};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::super::quote::percent;
-    use super::super::testing::TempDir;
+    use super::super::testing::{DEADLINE, TempDir, printed};
     use super::*;
-
-    const DEADLINE: Duration = Duration::from_secs(120);
 
     fn install(temp: &TempDir) -> InnerSshd {
         let directory = PrivateDir::open(&temp.0.join(r#"a %h "b" 'c' $d #f"#)).unwrap();
@@ -226,20 +224,9 @@ mod tests {
     fn sshd_reads_the_config_as_it_was_meant() {
         let temp = TempDir::new();
         let sshd = install(&temp);
-        let checked = Command::new(SSHD)
-            .args(["-t", "-f"])
-            .arg(&sshd.config)
-            .output()
-            .unwrap();
-        assert!(checked.status.success(), "{checked:?}");
-        assert_eq!(String::from_utf8(checked.stderr).unwrap(), "");
-
-        let printed = Command::new(SSHD)
-            .args(["-T", "-f"])
-            .arg(&sshd.config)
-            .output()
-            .unwrap();
-        let printed = String::from_utf8(printed.stdout).unwrap();
+        let read = |mode| printed(Command::new(SSHD).args([mode, "-f"]).arg(&sshd.config));
+        assert_eq!(read("-t"), "");
+        let printed = read("-T");
         let directory = sshd.config.parent().unwrap().to_str().unwrap();
         let user = UserName::current().unwrap();
         for expected in [
@@ -271,66 +258,55 @@ mod tests {
         }
     }
 
-    fn approved_by(config: &str) -> String {
-        let file = config.lines().find_map(|line| {
-            line.strip_prefix("AuthorizedKeysFile \"")?
-                .strip_suffix('"')
-        });
-        std::fs::read_to_string(file.unwrap()).unwrap()
+    fn files(directory: &PrivateDir) -> Vec<(PathBuf, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read_to_string(path).unwrap()))
+            .collect();
+        files.sort();
+        files
     }
 
     #[test]
-    fn a_config_keeps_its_own_approved_keys_after_a_later_install() {
+    fn installing_twice_in_one_directory_fails_and_changes_nothing() {
         let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0).unwrap();
-        let key = DeviceKey::load_or_create(directory.path()).unwrap();
+        let key = DeviceKey::load_or_create(&temp.0.join("key")).unwrap();
         let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
-        let install = |approved: &[PublicKey]| {
-            let sshd = InnerSshd::install(&directory, &key, approved, 1, &command).unwrap();
-            std::fs::read_to_string(sshd.config).unwrap()
-        };
-        let first = install(&[key.public().clone()]);
-        let second = install(&[]);
-        assert_eq!(approved_by(&first), format!("{}\n", key.public()));
-        assert_eq!(approved_by(&second), "");
+        let directory = PrivateDir::open(&temp.0.join("first")).unwrap();
+        let first = [key.public().clone()];
+        InnerSshd::install(&directory, &key, &first, 1, &command).unwrap();
+        let before = files(&directory);
+        let expected = (
+            directory.path().join("authorized_keys"),
+            format!("{}\n", key.public()),
+        );
+        assert_eq!(before[0], expected);
+        for (approved, port) in [(&first[..], 1), (&[], 1), (&first, 2)] {
+            let error = InnerSshd::install(&directory, &key, approved, port, &command).unwrap_err();
+            assert!(
+                matches!(&error, SshError::Io { source, .. }
+                    if source.kind() == io::ErrorKind::AlreadyExists),
+                "{error}"
+            );
+            assert_eq!(files(&directory), before);
+        }
+
+        let other = PrivateDir::open(&temp.0.join("second")).unwrap();
+        InnerSshd::install(&other, &key, &[], 1, &command).unwrap();
+        assert_eq!(files(&other)[0].1, "");
+        assert_eq!(files(&directory), before);
     }
 
     #[test]
-    fn installing_again_replaces_the_approved_keys() {
+    fn a_config_that_sshd_refuses_is_never_written() {
         let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0).unwrap();
-        let key = DeviceKey::load_or_create(directory.path()).unwrap();
+        let key = DeviceKey::load_or_create(&temp.0.join("key")).unwrap();
         let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
-        let keys = || {
-            let config = std::fs::read_to_string(temp.0.join("sshd_config")).unwrap();
-            approved_by(&config)
-        };
-        InnerSshd::install(&directory, &key, &[key.public().clone()], 1, &command).unwrap();
-        assert_eq!(keys(), format!("{}\n", key.public()));
-        InnerSshd::install(&directory, &key, &[], 1, &command).unwrap();
-        assert_eq!(keys(), "");
-    }
-
-    #[test]
-    fn an_install_that_fails_changes_nothing() {
-        let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0).unwrap();
-        let key = DeviceKey::load_or_create(directory.path()).unwrap();
-        let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
-        let files = || {
-            let mut files: Vec<_> = std::fs::read_dir(&temp.0)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .map(|path| (std::fs::read(&path).unwrap(), path))
-                .collect();
-            files.sort();
-            files
-        };
-        InnerSshd::install(&directory, &key, &[key.public().clone()], 1, &command).unwrap();
-        let before = files();
+        let directory = PrivateDir::open(&temp.0.join("sshd")).unwrap();
         let error = InnerSshd::install(&directory, &key, &[], 0, &command).unwrap_err();
         assert!(matches!(error, SshError::Failed { .. }), "{error}");
-        assert_eq!(files(), before);
+        assert_eq!(files(&directory), []);
     }
 
     #[test]

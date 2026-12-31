@@ -41,47 +41,23 @@ impl PrivateDir {
         &self.0
     }
 
-    pub(super) fn keep(&self, name: &str, text: &str) -> Result<PathBuf, SshError> {
-        let staged = self.stage(name, text)?;
-        let mut path = staged.path.clone();
-        for number in 2.. {
-            match fs::hard_link(&staged.new, &path) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                kept => {
-                    kept.doing(format!("cannot write {}", path.display()))?;
-                    break;
-                }
+    pub(super) fn write_new(&self, files: &[(&str, &str)]) -> Result<(), SshError> {
+        let writing = |name| format!("cannot write {}", self.0.join(name).display());
+        for (name, _) in files {
+            if fs::symlink_metadata(self.0.join(name)).is_ok() {
+                return Err(ErrorKind::AlreadyExists.into()).doing(writing(name));
             }
-            let found =
-                fs::symlink_metadata(&path).doing(format!("cannot inspect {}", path.display()))?;
-            if is_private_file(&found) {
-                let kept = fs::read(&path).doing(format!("cannot read {}", path.display()))?;
-                if kept == text.as_bytes() {
-                    break;
-                }
-            }
-            path = self.0.join(match name.split_once('.') {
-                Some((stem, kind)) => format!("{stem}.{number}.{kind}"),
-                None => format!("{name}.{number}"),
-            });
         }
-        Ok(path)
-    }
-
-    pub(super) fn stage(&self, name: &str, text: &str) -> Result<Staged, SshError> {
-        let path = self.0.join(name);
-        let doing = format!("cannot write {}", path.display());
-        let (mut file, new) = loop {
-            let new = self.0.join(unique(name));
-            let mut options = OpenOptions::new();
-            match options.write(true).create_new(true).mode(0o600).open(&new) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                made => break (made.doing(&doing)?, new),
-            }
-        };
-        let staged = Staged { new, path };
-        file.write_all(text.as_bytes()).doing(doing)?;
-        Ok(staged)
+        for (name, text) in files {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.0.join(name))
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .doing(writing(name))?;
+        }
+        Ok(())
     }
 
     pub(super) fn socket(&self, name: &str) -> Result<PathBuf, SshError> {
@@ -92,25 +68,6 @@ impl PrivateDir {
             });
         }
         Ok(self.0.join(name))
-    }
-}
-
-pub(super) struct Staged {
-    pub(super) new: PathBuf,
-    pub(super) path: PathBuf,
-}
-
-impl Staged {
-    pub(super) fn publish(self) -> Result<PathBuf, SshError> {
-        let doing = format!("cannot write {}", self.path.display());
-        fs::rename(&self.new, &self.path).doing(doing)?;
-        Ok(self.path.clone())
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.new);
     }
 }
 
@@ -198,9 +155,9 @@ pub(super) fn remove_stale_socket(path: &Path) -> Result<(), SshError> {
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use super::super::testing::TempDir;
+    use super::super::testing::{DEADLINE, TempDir};
     use super::*;
 
     #[test]
@@ -285,52 +242,39 @@ mod tests {
     }
 
     #[test]
-    fn a_written_file_is_private_and_replaces_the_old_one() {
+    fn files_are_new_and_private_or_nothing_is_written() {
         let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0).unwrap();
-        let write = |text| directory.stage("file", text).unwrap().publish().unwrap();
-        write("a long first text");
-        let path = write("second");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn a_kept_file_never_changes_and_is_used_again_for_the_same_text() {
-        let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0).unwrap();
-        for (text, name) in [
-            ("one", "a.k"),
-            ("two", "a.2.k"),
-            ("one", "a.k"),
-            ("three", "a.3.k"),
-            ("two", "a.2.k"),
-        ] {
-            let path = directory.keep("a.k", text).unwrap();
-            assert_eq!(path, temp.0.join(name));
-            assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        }
-        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 3);
-    }
-
-    #[test]
-    fn only_a_private_file_is_used_again() {
-        let temp = TempDir::new();
-        let directory = PrivateDir::open(&temp.0.join("ours")).unwrap();
         let outside = temp.0.join("outside");
-        fs::write(&outside, "text").unwrap();
-        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&outside, directory.path().join("a.k")).unwrap();
-        symlink("nothing", directory.path().join("a.2.k")).unwrap();
-        fs::create_dir(directory.path().join("a.3.k")).unwrap();
-        let loose = directory.path().join("a.4.k");
-        fs::write(&loose, "text").unwrap();
-        fs::set_permissions(&loose, fs::Permissions::from_mode(0o620)).unwrap();
-        for _ in 0..2 {
-            let path = directory.keep("a.k", "text").unwrap();
-            assert_eq!(path, directory.path().join("a.5.k"));
-            assert_eq!(fs::read_to_string(&path).unwrap(), "text");
+        fs::write(&outside, "kept").unwrap();
+        let take = |kind, path: &Path| match kind {
+            "file" => fs::write(path, "kept"),
+            "link" => symlink(&outside, path),
+            "dangling link" => symlink("nothing", path),
+            _ => fs::create_dir(path),
+        };
+        for kind in ["file", "link", "dangling link", "directory"] {
+            for name in ["a", "b"] {
+                let directory = PrivateDir::open(&temp.0.join(kind).join(name)).unwrap();
+                take(kind, &directory.path().join(name)).unwrap();
+                let error = directory
+                    .write_new(&[("a", "one"), ("b", "two")])
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, SshError::Io { source, .. }
+                        if source.kind() == ErrorKind::AlreadyExists),
+                    "{error}"
+                );
+                assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+                assert_eq!(fs::read_to_string(&outside).unwrap(), "kept");
+            }
+        }
+
+        let directory = PrivateDir::open(&temp.0.join("new")).unwrap();
+        directory.write_new(&[("a", "one"), ("b", "two")]).unwrap();
+        for (name, text) in [("a", "one"), ("b", "two")] {
+            let path = directory.path().join(name);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         }
     }
 
@@ -360,7 +304,7 @@ mod tests {
             Err(SshError::SocketInUse(_))
         ));
         drop(listener);
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + DEADLINE;
         while let Err(error) = remove_stale_socket(&path) {
             let held_by_a_forked_child = matches!(error, SshError::SocketInUse(_));
             assert!(held_by_a_forked_child, "{error}");

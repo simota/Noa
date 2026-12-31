@@ -92,7 +92,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::thread;
 
-    use super::super::testing::TempDir;
+    use super::super::testing::{TempDir, printed};
     use super::*;
 
     #[test]
@@ -174,12 +174,7 @@ mod tests {
         let temp = TempDir::new();
         let key = DeviceKey::load_or_create(&temp.0).unwrap();
         let print = fingerprint(key.public()).unwrap();
-        let printed = Command::new(SSH_KEYGEN)
-            .arg("-lf")
-            .arg(key.file())
-            .output()
-            .unwrap();
-        let printed = String::from_utf8(printed.stdout).unwrap();
+        let printed = printed(Command::new(SSH_KEYGEN).arg("-lf").arg(key.file()));
         assert_eq!(printed.split(' ').nth(1), Some(print.as_str()));
 
         let known =

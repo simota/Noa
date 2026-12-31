@@ -67,6 +67,7 @@ pub(super) fn proxy_command(command: &Command) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::printed;
     use super::*;
 
     const HOSTILE: &str = r#"a b'c"d$HOME`id`%h%%\e\\f;g|h&*?~#!:"#;
@@ -74,11 +75,9 @@ mod tests {
     #[test]
     fn a_shell_word_comes_back_from_the_shell_unchanged() {
         for text in ["", "plain", "'", "\\", "'\\'", "\\'", "-n", HOSTILE] {
-            let output = Command::new("/bin/sh")
-                .args(["-c", &format!("printf %s {}", shell_word(text))])
-                .output()
-                .unwrap();
-            assert_eq!(String::from_utf8(output.stdout).unwrap(), text);
+            let script = format!("printf %s {}", shell_word(text));
+            let printed = printed(Command::new("/bin/sh").args(["-c", &script]));
+            assert_eq!(printed, text);
         }
         assert_eq!(shell_word(r"it's a\b"), r"'it'\''s a'\\'b'");
     }
@@ -96,13 +95,12 @@ mod tests {
     #[test]
     fn openssh_reads_back_a_quoted_word() {
         let path = format!("/{}", HOSTILE.replace('%', ""));
-        let output = Command::new(super::super::SSH)
-            .args(["-G", "-F", "none", "-o"])
-            .arg(format!("UserKnownHostsFile={}", config_word(&path)))
-            .arg("host")
-            .output()
-            .unwrap();
-        let printed = String::from_utf8(output.stdout).unwrap();
+        let printed = printed(
+            Command::new(super::super::SSH)
+                .args(["-G", "-F", "none", "-o"])
+                .arg(format!("UserKnownHostsFile={}", config_word(&path)))
+                .arg("host"),
+        );
         let expected = format!("userknownhostsfile {path}");
         assert!(printed.lines().any(|line| line == expected), "{printed}");
     }

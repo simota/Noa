@@ -113,13 +113,13 @@ fn parent_in_stat(stat: &str) -> Option<libc::pid_t> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
+    use super::super::testing::DEADLINE;
     use super::*;
-
-    const DEADLINE: Duration = Duration::from_secs(120);
 
     fn is_alive(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
@@ -134,12 +134,12 @@ mod tests {
             wait
         "#;
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", script]).stdout(Stdio::piped());
+        let (stdout, theirs) = UnixStream::pair().unwrap();
+        stdout.set_read_timeout(Some(DEADLINE)).unwrap();
+        command.args(["-c", script]).stdout(OwnedFd::from(theirs));
         let mut process = Process::spawn(&mut command).unwrap();
         let mut line = String::new();
-        BufReader::new(process.0.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
         let child: libc::pid_t = line.trim().parse().unwrap();
         let deadline = Instant::now() + DEADLINE;
         let grandchild = loop {

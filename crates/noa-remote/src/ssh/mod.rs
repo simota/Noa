@@ -95,10 +95,32 @@ fn output(command: &mut Command, input: &str) -> Result<String, SshError> {
 #[cfg(test)]
 mod testing {
     use std::fs::{self, DirBuilder};
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use super::Process;
+
+    pub(super) const DEADLINE: Duration = Duration::from_secs(120);
+
+    pub(super) fn printed(command: &mut Command) -> String {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_read_timeout(Some(DEADLINE)).unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stderr(OwnedFd::from(theirs));
+        let _process = Process::spawn(command).unwrap();
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut text = String::new();
+        ours.read_to_string(&mut text).unwrap();
+        text
+    }
 
     pub(super) struct TempDir(pub(super) PathBuf);
 

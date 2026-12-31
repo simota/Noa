@@ -21,6 +21,7 @@ const COMMON_OPTIONS: [&str; 7] = [
     "ServerAliveCountMax=3",
 ];
 const KEYSTROKE_OPTION: &str = "ObscureKeystrokeTiming=no";
+const KNOWN_HOSTS_FILE: &str = "known_hosts";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubAddress {
@@ -179,6 +180,9 @@ impl Link {
     }
 }
 
+/// ssh_config(5), GlobalKnownHostsFile: the hub's host key is accepted from the user's
+/// known hosts, which the caller names, and from the system's, as the person's own ssh
+/// does.
 #[derive(Debug)]
 pub struct HubLink {
     client: Client,
@@ -276,10 +280,7 @@ impl DeviceLink {
     ) -> Result<Self, SshError> {
         let control = directory.socket(control)?;
         let alias = format!("noa-{device}");
-        let known_hosts = directory.keep(
-            &format!("{device}.known_hosts"),
-            &format!("{alias} {approved}\n"),
-        )?;
+        let known_hosts = directory.path().join(KNOWN_HOSTS_FILE);
         let mut link = Link::new(&hub.client, &known_hosts, &control, alias.clone())?;
         let dial = hub.session(&hub::Command::Dial(device.clone()));
         for option in [
@@ -290,6 +291,7 @@ impl DeviceLink {
             push_option(&mut link.arguments, &option);
         }
         link.arguments.extend(["-l".to_owned(), user.to_string()]);
+        directory.write_new(&[(KNOWN_HOSTS_FILE, &format!("{alias} {approved}\n"))])?;
         Ok(Self { link })
     }
 
@@ -326,7 +328,7 @@ impl DeviceLink {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::TempDir;
+    use super::super::testing::{TempDir, printed};
     use super::*;
 
     const APPROVED: &str =
@@ -360,19 +362,22 @@ mod tests {
         }
 
         fn device(&self) -> DeviceLink {
-            self.device_with_key(APPROVED)
+            self.device_in(&self.directory, APPROVED).unwrap()
         }
 
-        fn device_with_key(&self, approved: &str) -> DeviceLink {
+        fn device_in(
+            &self,
+            directory: &PrivateDir,
+            approved: &str,
+        ) -> Result<DeviceLink, SshError> {
             DeviceLink::new(
                 &self.hub,
-                &self.directory,
+                directory,
                 &"home-mini".parse().unwrap(),
                 &"owner".parse().unwrap(),
                 &approved.parse().unwrap(),
                 "device",
             )
-            .unwrap()
         }
 
         fn arguments(&self, command: &Command) -> Vec<String> {
@@ -459,7 +464,7 @@ mod tests {
     fn the_device_link_goes_through_the_hub_and_knows_one_key() {
         let fixture = Fixture::new("hub.example");
         let device = fixture.device();
-        let known_hosts = fixture.directory.path().join("home-mini.known_hosts");
+        let known_hosts = fixture.directory.path().join("known_hosts");
         assert_eq!(
             std::fs::read_to_string(known_hosts).unwrap(),
             format!("noa-home-mini {APPROVED}\n")
@@ -482,7 +487,7 @@ mod tests {
         .collect();
         let proxy = format!("ProxyCommand='/usr/bin/ssh' {}", dial.join(" "));
         let base = with(
-            common("TEMP/a %%b/home-mini.known_hosts", "TEMP/a %%b/device"),
+            common("TEMP/a %%b/known_hosts", "TEMP/a %%b/device"),
             &[
                 "-o",
                 "GlobalKnownHostsFile=/dev/null",
@@ -532,7 +537,12 @@ mod tests {
         };
         let other = APPROVED.replace("Hh8g", "Hh8h");
         let first = fixture.device();
-        let second = fixture.device_with_key(&other);
+        let error = fixture.device_in(&fixture.directory, &other).unwrap_err();
+        assert!(matches!(error, SshError::Io { .. }), "{error}");
+        assert_eq!(known_hosts(&first), format!("noa-home-mini {APPROVED}\n"));
+
+        let directory = PrivateDir::open(&fixture.temp.0.join("second")).unwrap();
+        let second = fixture.device_in(&directory, &other).unwrap();
         assert_eq!(known_hosts(&first), format!("noa-home-mini {APPROVED}\n"));
         assert_eq!(known_hosts(&second), format!("noa-home-mini {other}\n"));
     }
@@ -549,13 +559,13 @@ mod tests {
         };
         assert!(!given(&Client::with_keystroke_option(&key, false).unwrap()));
 
-        let accepted = Command::new(SSH)
-            .args(["-G", "-F", "none"])
-            .args(Client::new(&key).unwrap().arguments)
-            .arg("host")
-            .output()
-            .unwrap();
-        assert!(accepted.status.success(), "{accepted:?}");
+        let read = printed(
+            Command::new(SSH)
+                .args(["-G", "-F", "none"])
+                .args(Client::new(&key).unwrap().arguments)
+                .arg("host"),
+        );
+        assert!(read.lines().any(|line| line == "hostname host"), "{read}");
     }
 
     #[test]

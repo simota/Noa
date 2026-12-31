@@ -1101,14 +1101,14 @@ fn run_attach_connection(
     // The backend performs raw-tap registration and seed snapshot atomically.
     // Only after it returns do we touch the socket, so a Terminal lock held by
     // the application can never include a WebSocket write.
-    // Registration runs under the registry lock, like `noa.resizePane`: the
-    // control session can end between authentication and this call, and its
-    // release must either see the tap registered (and detach it) or win the
-    // lock first so a stale generation is never registered at all.
     let opened = registry.with_current_lease(identity, || {
         backend.open_attach(identity.pane, identity.generation, output)
     });
-    let Some(Ok(seed)) = opened else {
+    let Some(opened) = opened else {
+        let _ = backend.detach_attach(identity.pane, identity.generation);
+        return close_attach_failure(ws);
+    };
+    let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
     send_attach_seed(ws, &seed)?;

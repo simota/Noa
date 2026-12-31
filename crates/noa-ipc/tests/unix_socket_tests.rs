@@ -4,7 +4,6 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -162,10 +161,6 @@ impl Forwarder {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
-        Self::bind(path, port)
-    }
-
-    fn bind(path: PathBuf, port: u16) -> Self {
         let listener = UnixListener::bind(&path).unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -301,8 +296,10 @@ fn attach_seeds_echoes_answers_pings_and_closes_through_the_socket() {
     assert_eq!(raw.poll_raw().unwrap(), None);
     raw.send_raw(&seed).unwrap();
     let mut echoed = Vec::new();
+    let deadline = Instant::now() + PATIENCE;
     while echoed.len() < seed.len() {
-        echoed.extend(raw.read_raw().unwrap());
+        assert!(Instant::now() < deadline, "the echo stopped arriving");
+        echoed.extend(raw.poll_raw().unwrap().unwrap_or_default());
     }
     assert_eq!(echoed, seed);
 
@@ -339,37 +336,13 @@ fn an_attach_url_naming_another_port_still_attaches_through_the_socket() {
 }
 
 #[test]
-fn a_relative_path_names_the_same_socket_after_the_working_directory_changes() {
-    const TEST: &str = "a_relative_path_names_the_same_socket_after_the_working_directory_changes";
-    const DIRECTORIES: &str = "NOA_IPC_TEST_DIRECTORIES";
-    let Some(root) = std::env::var_os(DIRECTORIES).map(PathBuf::from) else {
-        let root = std::env::temp_dir().join(format!("noa-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("a")).unwrap();
-        std::fs::create_dir_all(root.join("b")).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST])
-            .env(DIRECTORIES, &root)
-            .current_dir(root.join("a"))
-            .status()
-            .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(status.success());
-        return;
-    };
-
-    let (handle, _) = serve(
-        EchoBackend::new(b"seed".to_vec()),
-        Broadcaster::new(),
-        ServerConfig::DEFAULT_MAX_CONNECTIONS,
-    );
-    let connected = Forwarder::bind(root.join("a/v.sock"), handle.port());
-    let other = Forwarder::bind(root.join("b/v.sock"), handle.port());
-    let mut control = Client::connect_unix(Path::new("v.sock"), TOKEN, attach_scopes()).unwrap();
-
-    std::env::set_current_dir(root.join("b")).unwrap();
-    assert_eq!(control.attach(1).unwrap().seed(), b"seed");
-    assert_eq!(connected.accepted.load(Ordering::SeqCst), 2);
-    assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
+fn a_relative_socket_path_is_refused() {
+    for relative in ["", "v.sock", "./v.sock", "../v.sock"] {
+        assert!(matches!(
+            Client::connect_unix(Path::new(relative), TOKEN, attach_scopes()),
+            Err(ClientError::InvalidInput(_))
+        ));
+    }
 }
 
 #[test]

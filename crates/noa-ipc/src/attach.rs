@@ -247,22 +247,27 @@ impl AttachRegistry {
             })
     }
 
-    /// Runs `operation` only while `identity` owns the current reservation or
-    /// active attach lease. The registry lock stays held through the operation
-    /// so a concurrent raw disconnect cannot invalidate the lease between the
-    /// ownership check and the protected action.
+    /// `None` when `identity` does not own the pane's lease before
+    /// `operation`, which then does not run, or no longer owns it after.
     pub fn with_current_lease<T>(
         &self,
         identity: LeaseIdentity,
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
+        if !self.is_current(identity) {
+            return None;
+        }
+        let result = operation();
+        self.is_current(identity).then_some(result)
+    }
+
+    fn is_current(&self, identity: LeaseIdentity) -> bool {
         let mut state = self.state.lock();
         cleanup_expired(&mut state, Instant::now());
         state
             .panes
             .get(&identity.pane)
             .is_some_and(|entry| entry.generation == identity.generation)
-            .then(operation)
     }
 }
 
@@ -766,6 +771,24 @@ mod tests {
             running.authenticate(other.token.as_bytes()),
             Ok(other.identity)
         );
+    }
+
+    #[test]
+    fn a_lease_can_pass_to_another_server_while_its_operation_runs() {
+        let stopped = AttachRegistry::default();
+        let running = stopped.for_server();
+        let old = stopped.reserve(1).unwrap().identity;
+
+        let mut new = None;
+        let late = stopped.with_current_lease(old, || {
+            assert_eq!(stopped.stop(), [old]);
+            new = Some(running.reserve(1).unwrap());
+        });
+
+        assert_eq!(late, None);
+        let new = new.unwrap();
+        assert!(new.identity.generation > old.generation);
+        assert_eq!(running.authenticate(new.token.as_bytes()), Ok(new.identity));
     }
 
     #[test]

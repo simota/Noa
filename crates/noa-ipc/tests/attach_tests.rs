@@ -21,6 +21,9 @@ use tungstenite::{Message, WebSocket};
 
 type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
+const PATIENCE: Duration = Duration::from_secs(30);
+const RELEASE_LIMIT: Duration = Duration::from_secs(2);
+
 static QA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestBackend {
@@ -278,8 +281,14 @@ fn start_with_limit(
     .unwrap()
 }
 
+fn connect(url: &str) -> Socket {
+    let (mut socket, _) = tungstenite::connect(url).unwrap();
+    set_read_timeout(&mut socket, PATIENCE);
+    socket
+}
+
 fn connect_control(port: u16, scopes: &[&str]) -> Socket {
-    let (mut socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/")).unwrap();
+    let mut socket = connect(&format!("ws://127.0.0.1:{port}/"));
     send_rpc(
         &mut socket,
         1,
@@ -347,7 +356,7 @@ fn reserve_pane(socket: &mut Socket, id: i64, pane: u64) -> (String, String) {
 }
 
 fn connect_attach(url: &str, token: String) -> Socket {
-    let (mut raw, _) = tungstenite::connect(url).unwrap();
+    let mut raw = connect(url);
     raw.send(Message::Binary(token.into_bytes())).unwrap();
     assert_eq!(read_seed(&mut raw), b"synthetic-seed");
     raw
@@ -381,7 +390,9 @@ fn wait_until_readable(socket: &mut Socket) {
 fn wait_until_replies_stall(backend: &TestBackend) {
     let mut listed = backend.listed.load(Ordering::SeqCst);
     let mut changed_at = Instant::now();
+    let deadline = changed_at + PATIENCE;
     while listed == 0 || changed_at.elapsed() < Duration::from_millis(300) {
+        assert!(Instant::now() < deadline, "replies never stalled");
         std::thread::sleep(Duration::from_millis(10));
         let now_listed = backend.listed.load(Ordering::SeqCst);
         if now_listed != listed {
@@ -402,6 +413,22 @@ fn read_binary(socket: &mut Socket) -> Vec<u8> {
             other => panic!("unexpected raw attach frame: {other:?}"),
         }
     }
+}
+
+fn read_output(raw: &mut noa_ipc::AttachClient, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+    loop {
+        assert!(Instant::now() < deadline, "the raw channel stayed silent");
+        if let Some(bytes) = raw.poll_raw()? {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn wait_for_detach(backend: &TestBackend, deadline: Instant) {
+    backend
+        .detach_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("no lease was detached in time");
 }
 
 fn read_seed(socket: &mut Socket) -> Vec<u8> {
@@ -1058,7 +1085,7 @@ fn a_server_admits_its_own_max_connections_and_refuses_the_next() {
         .collect::<Vec<_>>();
     assert_eq!(handle.active_connection_count(), 40);
 
-    let (mut refused, _) = tungstenite::connect(&url).unwrap();
+    let mut refused = connect(&url);
     match refused.read() {
         Ok(Message::Close(Some(frame))) => {
             assert_eq!(frame.code, CloseCode::Again);
@@ -1110,27 +1137,27 @@ fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
         Err(ClientError::TooManyConnections(_))
     ));
 
-    let dropped_at = Instant::now();
+    let deadline = Instant::now() + RELEASE_LIMIT;
     drop(dropped);
-    backend
-        .detach_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
+    wait_for_detach(&backend, deadline);
     assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
-    assert!(dropped_raw.read_raw().is_err());
+    let reservation = kept_control.reserve_attach(1).unwrap();
+    assert!(read_output(&mut dropped_raw, deadline).is_err());
     while dropped_control.list_panels().is_ok() {
-        assert!(dropped_at.elapsed() < Duration::from_secs(2));
+        assert!(Instant::now() < deadline);
     }
+    assert!(Instant::now() < deadline);
 
     assert_eq!(kept_control.list_panels().unwrap().len(), 1);
     backend.output().send(b"still-here".to_vec()).unwrap();
-    assert_eq!(kept_raw.read_raw().unwrap(), b"still-here");
+    assert_eq!(
+        read_output(&mut kept_raw, Instant::now() + PATIENCE).unwrap(),
+        b"still-here"
+    );
     kept_raw.send_raw(b"still-typing").unwrap();
-    backend
-        .input_rx
-        .recv_timeout(Duration::from_secs(30))
-        .unwrap();
-    assert_eq!(kept_control.attach(1).unwrap().seed(), b"synthetic-seed");
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    let raw = kept_control.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
 }
 
 #[test]
@@ -1177,16 +1204,64 @@ fn dropping_a_server_releases_leases_while_a_request_is_still_running() {
     let (release_tx, release_rx) = bounded(1);
     *backend.list_gate.lock().unwrap() = Some((started_tx, release_rx));
     send_rpc(&mut dropped_control, 3, "noa.listPanels", json!({}));
-    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    started_rx.recv_timeout(PATIENCE).unwrap();
 
+    let deadline = Instant::now() + RELEASE_LIMIT;
     drop(dropped);
-    backend
-        .detach_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
+    wait_for_detach(&backend, deadline);
     let (url, token) = reserve(&mut kept_control, 2);
+    assert!(Instant::now() < deadline);
     let _raw = connect_attach(&url, token);
     release_tx.send(()).unwrap();
+}
+
+#[test]
+fn dropping_a_server_releases_leases_while_a_raw_channel_is_still_opening() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let kept = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let dropped = start_with_broadcaster(backend.clone(), scopes, broadcaster);
+    let mut kept_control = connect_control(kept.port(), &["attach"]);
+    let mut dropped_control = connect_control(dropped.port(), &["attach"]);
+    reserve_pane(&mut dropped_control, 2, 1);
+    let (stale_url, stale_token) = reserve_pane(&mut dropped_control, 3, 2);
+
+    let (started_tx, started_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    *backend.open_gate.lock().unwrap() = Some((started_tx, release_rx));
+    let mut stale_raw = connect(&stale_url);
+    stale_raw
+        .send(Message::Binary(stale_token.into_bytes()))
+        .unwrap();
+    started_rx.recv_timeout(PATIENCE).unwrap();
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(dropped);
+    wait_for_detach(&backend, deadline);
+    wait_for_detach(&backend, deadline);
+    let (first_url, first_token) = reserve_pane(&mut kept_control, 2, 1);
+    let (second_url, second_token) = reserve_pane(&mut kept_control, 3, 2);
+    assert!(Instant::now() < deadline);
+    let _first_raw = connect_attach(&first_url, first_token);
+    let mut second_raw = connect_attach(&second_url, second_token);
+
+    release_tx.send(()).unwrap();
+    wait_for_detach(&backend, Instant::now() + PATIENCE);
+    let mut registered = backend
+        .outputs
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|&(pane, _)| pane)
+        .collect::<Vec<_>>();
+    registered.sort_unstable();
+    assert_eq!(registered, [1, 2], "the stopped server left its output");
+    second_raw
+        .send(Message::Binary(b"still-typing".to_vec()))
+        .unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
 }
 
 #[test]
@@ -1201,11 +1276,9 @@ fn dropping_a_server_releases_leases_of_clients_that_stopped_reading() {
     }
     wait_until_replies_stall(&backend);
 
+    let deadline = Instant::now() + RELEASE_LIMIT;
     drop(handle);
-    backend
-        .detach_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
+    wait_for_detach(&backend, deadline);
     assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
 }
 

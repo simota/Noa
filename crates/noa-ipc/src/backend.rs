@@ -133,7 +133,9 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// Atomically registers `output` as the pane's raw PTY tap and snapshots
     /// the synthetic VT seed. The application implementation must perform
     /// both operations under one terminal lock acquisition. This method must
-    /// return before any WebSocket write occurs.
+    /// return before any WebSocket write occurs. It can run after the lease
+    /// moved on, so it must refuse a `generation` lower than the registered
+    /// one.
     fn open_attach(
         &self,
         _pane: PaneRef,

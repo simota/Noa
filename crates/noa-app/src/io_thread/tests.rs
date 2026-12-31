@@ -227,6 +227,23 @@ fn raw_attach_stale_generation_cannot_write_or_detach_the_new_generation() {
 }
 
 #[test]
+fn raw_attach_late_registration_cannot_replace_a_newer_generation() {
+    let raw_attach = RawAttachTap::default();
+    let newer = Arc::new(RecordingRawOutput::default());
+    raw_attach.register_test(2, newer.clone()).unwrap();
+
+    assert!(
+        raw_attach
+            .register_test(1, Arc::new(RecordingRawOutput::default()))
+            .is_err()
+    );
+
+    assert!(!newer.closed.load(Ordering::SeqCst));
+    raw_attach.sink().unwrap().send(&raw_attach, b"live");
+    assert_eq!(newer.chunks.lock().as_slice(), &[b"live".to_vec()]);
+}
+
+#[test]
 fn raw_attach_pane_shutdown_rejects_every_later_generation() {
     let raw_attach = RawAttachTap::default();
     let output = Arc::new(RecordingRawOutput::default());

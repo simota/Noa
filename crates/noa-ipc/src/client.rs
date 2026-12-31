@@ -236,11 +236,15 @@ impl Client {
         requested_scopes: ScopeSet,
     ) -> Result<Self, ClientError> {
         require_token(token)?;
-        let path = std::path::absolute(path).map_err(io_error)?;
-        let socket = connect_unix_websocket(&path, "/", CONNECT_TIMEOUT)?;
+        if !path.is_absolute() {
+            return Err(ClientError::InvalidInput(
+                "Unix socket path must be absolute".to_string(),
+            ));
+        }
+        let socket = connect_unix_websocket(path, "/", CONNECT_TIMEOUT)?;
         Self::hello(
             socket,
-            Endpoint::Unix(path),
+            Endpoint::Unix(path.to_path_buf()),
             token,
             requested_scopes,
             CONTROL_REQUEST_TIMEOUT,

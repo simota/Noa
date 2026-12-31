@@ -6,6 +6,7 @@ use noa_remote::device::PublicKey;
 use noa_remote::trust::Access;
 
 use super::*;
+use crate::macos_overlay::{PaletteCardLayout, PaneRectPt};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const COLUMNS: usize = 50;
@@ -109,6 +110,29 @@ impl Screen {
         }
     }
 
+    fn copied(&self, columns: usize) -> Option<String> {
+        let fingerprint = self.devices.fingerprint_to_copy(columns, self.now_ms);
+        fingerprint.map(|fingerprint| fingerprint.to_string())
+    }
+
+    fn in_sight(&self, columns: usize, visible: Visible) -> (Vec<String>, String) {
+        let mut shown = self.devices.snapshot(columns, self.now_ms, None);
+        let lines = visible(&shown).len();
+        self.devices
+            .keep_the_notice_in_sight(columns, lines, &mut shown);
+        let text = |row: &PaletteRow| match row {
+            PaletteRow::Entry { title, .. } => title.clone(),
+            PaletteRow::Header { label } => label.clone(),
+        };
+        let range = visible(&shown);
+        assert_eq!(range.len(), lines);
+        assert!(range.contains(&shown.selected));
+        (
+            shown.rows[range].iter().map(text).collect(),
+            text(&shown.rows[shown.selected]),
+        )
+    }
+
     fn approved(&self, role: Role) -> Vec<String> {
         let listing = self.store().list().unwrap();
         approved(&listing, role)
@@ -117,6 +141,31 @@ impl Screen {
             .collect()
     }
 }
+
+type Visible = fn(&CommandPaletteSnapshot) -> std::ops::Range<usize>;
+
+fn native_card(height: f64, shown: &CommandPaletteSnapshot) -> std::ops::Range<usize> {
+    let pane = PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w: 1200.0,
+        h: height,
+    };
+    let card = PaletteCardLayout::new(pane, shown);
+    card.offset..card.offset + card.shown
+}
+
+fn grid_card(rows: u16, shown: &CommandPaletteSnapshot) -> std::ops::Range<usize> {
+    let card = noa_render::command_palette_layout(shown, 80, rows).unwrap();
+    card.offset..card.offset + card.shown
+}
+
+const CARDS: [Visible; 4] = [
+    |shown| native_card(900.0, shown),
+    |shown| native_card(320.0, shown),
+    |shown| grid_card(40, shown),
+    |shown| grid_card(9, shown),
+];
 
 fn asks(store: &TrustStore, role: Role, name: &str, key: &str) {
     let access = store
@@ -463,7 +512,7 @@ fn the_fingerprint_of_what_is_selected_is_copied() {
         asks(store, Role::Viewer, "office", OTHER_KEY);
     });
     let copied = |screen: &Screen| {
-        let fingerprint = screen.devices.fingerprint_to_copy();
+        let fingerprint = screen.devices.fingerprint_to_copy(COLUMNS, screen.now_ms);
         fingerprint.map(|fingerprint| fingerprint.to_string())
     };
     assert_eq!(copied(&screen), None);
@@ -477,6 +526,171 @@ fn the_fingerprint_of_what_is_selected_is_copied() {
     screen.press(&ESCAPE);
     screen.moves_to("laptop");
     assert_eq!(copied(&screen).as_deref(), Some(FINGERPRINT));
+}
+
+#[test]
+fn each_fingerprint_of_a_changed_key_is_copied_from_its_own_lines() {
+    let mut screen = Screen::over(|store| {
+        approves(store, Role::Viewer, "office", KEY);
+        asks(store, Role::Viewer, "office", OTHER_KEY);
+    });
+    for in_question in [false, true] {
+        if in_question {
+            screen.moves_to(OTHER_FINGERPRINT);
+            screen.press(&RETURN);
+            assert_eq!(screen.copied(COLUMNS).as_deref(), Some(OTHER_FINGERPRINT));
+            while !screen.selected().starts_with("Warning") {
+                screen.press(&UP);
+            }
+        }
+        screen.moves_to("Warning: its key changed. Approved before:");
+        assert_eq!(screen.copied(COLUMNS).as_deref(), Some(FINGERPRINT));
+        screen.moves_to(FINGERPRINT);
+        assert_eq!(screen.copied(COLUMNS).as_deref(), Some(FINGERPRINT));
+        screen.moves_to("It asks now with another key:");
+        assert_eq!(screen.copied(COLUMNS).as_deref(), Some(OTHER_FINGERPRINT));
+        screen.moves_to(OTHER_FINGERPRINT);
+        assert_eq!(screen.copied(COLUMNS).as_deref(), Some(OTHER_FINGERPRINT));
+    }
+}
+
+#[test]
+fn every_line_of_a_wrapped_fingerprint_copies_the_whole_of_it() {
+    let mut screen = Screen::over(|store| {
+        approves(store, Role::Viewer, "office", KEY);
+        asks(store, Role::Viewer, "office", OTHER_KEY);
+    });
+    let columns = 23;
+    let request = Entry::Request(Role::Viewer, device("office"));
+    let rows = screen.devices.rows(columns, screen.now_ms);
+    let mut pieces = 0;
+    for (at, row) in rows.iter().enumerate() {
+        for whole in [FINGERPRINT, OTHER_FINGERPRINT] {
+            if row.entry.as_ref() == Some(&request) && whole.contains(&row.text) {
+                screen.devices.select(&rows, at);
+                assert_eq!(screen.copied(columns).as_deref(), Some(whole));
+                pieces += 1;
+            }
+        }
+    }
+    assert_eq!(pieces, 6);
+}
+
+fn office_after(others: &[&str]) -> Screen {
+    let mut screen = Screen::over(|store| {
+        approves(store, Role::Viewer, "office", OTHER_KEY);
+        for name in others {
+            asks(store, Role::Viewer, name, OTHER_KEY);
+        }
+        asks(store, Role::Viewer, "office", KEY);
+    });
+    screen.moves_to(FINGERPRINT);
+    screen.press(&RETURN);
+    screen.press(&DOWN);
+    screen
+}
+
+#[test]
+fn a_failed_approval_below_the_first_screenful_shows_its_error_and_the_device() {
+    for visible in CARDS {
+        let mut screen = office_after(&["laptop", "studio", "tablet"]);
+        fs::create_dir(screen.temp.0.join("trust.json.new")).unwrap();
+        screen.press(&RETURN);
+        assert!(screen.approved(Role::Viewer)[0].ends_with(OTHER_FINGERPRINT));
+        let error = wrapped(&screen.devices.notice.as_ref().unwrap().text, COLUMNS);
+        let (rows, selected) = screen.in_sight(COLUMNS, visible);
+        assert!(rows[0].starts_with("Nothing is approved:"), "{rows:?}");
+        let expected = error.len().min(rows.len() - rows.len().div_ceil(4));
+        assert_eq!(rows[..expected], error[..expected]);
+        assert_eq!(selected, FINGERPRINT);
+    }
+}
+
+#[test]
+fn a_notice_longer_than_the_card_is_read_by_moving_up_into_it() {
+    for visible in CARDS {
+        let mut screen = office_after(&["laptop", "studio", "tablet"]);
+        screen.press(&ESCAPE);
+        let words: Vec<String> = (0..40).map(|number| format!("{number:030}")).collect();
+        screen.devices.notice = Some(Notice {
+            text: words.join(" "),
+            holds_while: None,
+        });
+        let (rows, selected) = screen.in_sight(COLUMNS, visible);
+        assert_eq!(rows[0], words[0]);
+        assert_eq!(selected, FINGERPRINT);
+        let mut read = std::collections::BTreeSet::new();
+        for _ in 0..screen.texts().len() {
+            screen.press(&UP);
+            read.insert(screen.in_sight(COLUMNS, visible).1);
+        }
+        assert!(words.iter().all(|word| read.contains(word)));
+    }
+}
+
+#[test]
+fn the_word_of_an_approval_goes_when_the_device_is_revoked_elsewhere() {
+    for role in [Role::Viewer, Role::Host] {
+        let mut screen = Screen::over(|store| asks(store, role, "office", KEY));
+        screen.moves_to(FINGERPRINT);
+        screen.press(&RETURN);
+        screen.press(&DOWN);
+        screen.press(&RETURN);
+        let word = format!("The {role} office is approved.");
+        asks(&screen.store(), role, "laptop", OTHER_KEY);
+        screen.devices.reload();
+        assert!(screen.shows(&word));
+        screen.store().revoke(role, &device("office")).unwrap();
+        screen.devices.reload();
+        assert!(!screen.shows(&word));
+    }
+}
+
+#[test]
+fn the_word_of_a_revocation_goes_when_the_device_is_approved_elsewhere() {
+    for role in [Role::Viewer, Role::Host] {
+        let mut screen = Screen::over(|store| approves(store, role, "office", KEY));
+        screen.moves_to("office");
+        screen.press(&RETURN);
+        screen.press(&DOWN);
+        screen.press(&RETURN);
+        let word = format!("The {role} office is revoked.");
+        screen.devices.reload();
+        assert!(screen.shows(&word));
+        approves(&screen.store(), role, "office", OTHER_KEY);
+        screen.devices.reload();
+        assert!(!screen.shows(&word));
+        assert!(screen.shows(OTHER_FINGERPRINT));
+    }
+}
+
+#[test]
+fn the_word_that_nothing_is_approved_goes_when_the_device_is_approved_elsewhere() {
+    let mut screen = screen_about_to_approve();
+    let staging = screen.temp.0.join("trust.json.new");
+    fs::create_dir(&staging).unwrap();
+    screen.press(&RETURN);
+    fs::remove_dir(&staging).unwrap();
+    asks(&screen.store(), Role::Viewer, "laptop", OTHER_KEY);
+    screen.devices.reload();
+    assert!(screen.shows("Nothing is approved:"));
+    let fingerprint = FINGERPRINT.parse().unwrap();
+    let office = device("office");
+    let store = screen.store();
+    store.approve(Role::Viewer, &office, &fingerprint).unwrap();
+    screen.devices.reload();
+    assert!(!screen.shows("Nothing is approved:"));
+}
+
+#[test]
+fn a_damaged_store_takes_back_the_word_of_an_approval() {
+    let mut screen = screen_about_to_approve();
+    screen.press(&RETURN);
+    assert!(screen.shows("The viewer office is approved."));
+    fs::write(screen.temp.0.join("trust.json"), "{").unwrap();
+    screen.devices.reload();
+    assert!(!screen.shows("is approved."));
+    assert!(screen.shows("Nothing is approved: the approvals cannot be"));
 }
 
 #[test]

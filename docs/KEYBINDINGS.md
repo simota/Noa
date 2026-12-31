@@ -260,7 +260,7 @@ pty.
 |---|---|
 | ↑ / ↓ | Move selection |
 | Enter | On a device: ask whether to approve or revoke it. In the question: take the selected answer (Not now at first) |
-| ⌘C | Copy the fingerprint of the selected device |
+| ⌘C | Copy the fingerprint of the selected line; the other lines of a device copy the key that it uses or asks with |
 | Escape | Back from the question to the list, then close |
 
 ### Session Overview (⌘⇧O)

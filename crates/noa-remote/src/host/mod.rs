@@ -15,7 +15,7 @@ use crate::hub::{DialId, Event};
 use crate::reconnect::Backoff;
 use crate::ssh::HubAddress;
 use crate::trust::{Access, ApprovedDevice, Fingerprint, PendingDevice, Role, TrustStore};
-use connection::Connection;
+use connection::{Connection, Master};
 use viewer::Viewer;
 
 const MAX_VIEWERS: usize = 8;
@@ -23,6 +23,9 @@ const CONNECT_TIME: Duration = Duration::from_secs(30);
 const MASTER_POLL: Duration = Duration::from_millis(20);
 const POLL: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_secs(5);
+/// ssh_config(5), ServerAliveCountMax: with an interval of 5 s and a count of 3, the
+/// master of a dead link ends when the fourth interval is over.
+const DEAD_LINK_ENDS_WITHIN: Duration = Duration::from_secs(20);
 
 pub struct Settings {
     pub hub: HubAddress,
@@ -78,7 +81,7 @@ impl Host {
             notices,
             signal: signal.clone(),
             signals,
-            woken: false,
+            woken: None,
             asked: Vec::new(),
         };
         HostHandle {
@@ -129,7 +132,7 @@ struct Running<S, N> {
     notices: N,
     signal: Sender<Signal>,
     signals: Receiver<Signal>,
-    woken: bool,
+    woken: Option<Instant>,
     asked: Vec<PendingDevice>,
 }
 
@@ -141,7 +144,7 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
             let goes_on = match self.connect() {
                 End::Stopped => false,
                 End::Replaced => {
-                    self.woken = false;
+                    self.woken = None;
                     self.tell(Notice::Replaced);
                     self.wait(None)
                 }
@@ -157,7 +160,7 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
     }
 
     fn wait(&mut self, deadline: Option<Instant>) -> bool {
-        while !std::mem::take(&mut self.woken) {
+        while self.woken.take().is_none() {
             let signal = match deadline {
                 None => self.signals.recv().map_err(RecvTimeoutError::from),
                 Some(deadline) => self.signals.recv_timeout(until(deadline)),
@@ -195,8 +198,13 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
         let mut next_check = Instant::now();
         let error = loop {
             if Instant::now() >= next_check {
-                if let Err(error) = connection.check() {
-                    break connection.explain(&error);
+                match connection.check() {
+                    Ok(Master::Answered) => {
+                        self.woken
+                            .take_if(|woken| woken.elapsed() >= DEAD_LINK_ENDS_WITHIN);
+                    }
+                    Ok(Master::Runs) => {}
+                    Err(error) => break connection.explain(&error),
                 }
                 if let Err(error) = connection.register_when_up(&self.signal) {
                     break error.to_string();
@@ -214,7 +222,7 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
             match self.signals.recv_timeout(until(next_check)) {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Ok(Signal::Wake) => {
-                    self.woken = true;
+                    self.woken = Some(Instant::now());
                     continue;
                 }
                 Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return End::Stopped,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -815,6 +815,64 @@ fn a_wake_ends_every_wait() {
     }
     host.tells(&[Notice::Connecting]);
     assert!(started.elapsed() < without_a_wake);
+}
+
+fn count_the_answers_of(control: &Path) -> Receiver<()> {
+    let master = control.with_file_name("master");
+    fs::rename(control, &master).unwrap();
+    let listener = UnixListener::bind(control).unwrap();
+    let (answered, answers) = mpsc::channel();
+    thread::spawn(move || {
+        for asking in listener.incoming() {
+            let asking = asking.unwrap();
+            let Ok(master) = UnixStream::connect(&master) else {
+                return;
+            };
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = io::copy(&mut &master, &mut &asking);
+                });
+                let _ = io::copy(&mut &asking, &mut &master);
+                let _ = master.shutdown(Shutdown::Both);
+            });
+            if answered.send(()).is_err() {
+                return;
+            }
+        }
+    });
+    answers
+}
+
+#[test]
+fn a_wake_is_used_up_once_the_link_has_proved_good() {
+    let world = World::new();
+    let (tell, told) = mpsc::channel();
+    let host = world.start_with(false, move |notice| {
+        let _ = tell.send((notice.clone(), Instant::now()));
+    });
+    host.tells(&[Notice::Connecting, Notice::Online]);
+    let run = world.files_of_the_host();
+    let run = run.iter().find(|name| name.starts_with('h')).unwrap();
+    let answers = count_the_answers_of(&world.path("home").join(run).join("c"));
+    host.wake();
+    for _ in 0..2 {
+        answers.recv_timeout(DEADLINE).unwrap();
+    }
+    world.signal_the_outer_master("-KILL");
+    assert_ne!(host.tells_an_error(), "");
+    host.tells(&[Notice::Connecting, Notice::Online]);
+    let told: Vec<_> = told.try_iter().collect();
+    let [
+        _,
+        _,
+        (Notice::Waiting { .. }, lost),
+        (Notice::Connecting, again),
+        ..,
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert!(*again - *lost >= Duration::from_secs(1), "{told:?}");
 }
 
 #[test]

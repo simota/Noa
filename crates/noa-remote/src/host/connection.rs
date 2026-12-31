@@ -28,6 +28,11 @@ pub(super) struct Connection {
     pub(super) directory: TemporaryDir,
 }
 
+pub(super) enum Master {
+    Runs,
+    Answered,
+}
+
 impl Connection {
     pub(super) fn start(settings: &Settings) -> Result<Self, SshError> {
         let parent = PrivateDir::open(&settings.directory)?;
@@ -60,7 +65,7 @@ impl Connection {
         })
     }
 
-    pub(super) fn check(&mut self) -> io::Result<()> {
+    pub(super) fn check(&mut self) -> io::Result<Master> {
         self.complaints.read();
         if self.master.has_ended().unwrap_or(true) {
             return Err(ErrorKind::UnexpectedEof.into());
@@ -73,8 +78,9 @@ impl Connection {
                 ));
             }
             self.next_ask = Some(Instant::now() + ASK_EVERY);
+            return Ok(Master::Answered);
         }
-        Ok(())
+        Ok(Master::Runs)
     }
 
     pub(super) fn is_registering(&self) -> bool {

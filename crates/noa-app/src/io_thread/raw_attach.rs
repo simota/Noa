@@ -76,7 +76,12 @@ impl RawAttachTap {
     fn register_output(&self, generation: u64, output: Arc<dyn RawAttachOutput>) -> Result<(), ()> {
         let replaced = {
             let mut state = self.state.lock();
-            if state.closed {
+            if state.closed
+                || state
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.generation > generation)
+            {
                 return Err(());
             }
             state.active.replace(ActiveAttach { generation, output })

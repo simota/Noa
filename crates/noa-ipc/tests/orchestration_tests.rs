@@ -139,6 +139,7 @@ fn start(scopes: &[&str]) -> (Arc<SpawnBackend>, Broadcaster, noa_ipc::ServerHan
             allowed_scopes: ScopeSet::from_strings(scopes.iter().copied()),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend.clone(),
         broadcaster.clone(),

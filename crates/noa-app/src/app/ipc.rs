@@ -112,6 +112,7 @@ impl App {
             allowed_scopes,
             hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         match noa_ipc::Server::start(
             config,

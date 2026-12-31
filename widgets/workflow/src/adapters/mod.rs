@@ -1684,6 +1684,7 @@ mod tests {
                 allowed_scopes: noa_ipc::ScopeSet::from_strings(["read", "control", "input"]),
                 hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
             backend.clone(),
             noa_ipc::Broadcaster::new(),

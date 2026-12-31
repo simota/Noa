@@ -5,9 +5,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,19 +17,14 @@ use tungstenite::handshake::server::{Request, Response};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
-/// Hard cap on concurrent connections (F-3 / DoS bound): a proxy flood
-/// (Omen ④) closes excess accepts immediately rather than spawning an
-/// unbounded number of connection threads.
-const MAX_CONNECTIONS: usize = 32;
-
-/// Connections over [`MAX_CONNECTIONS`] that may be refused at once with a
-/// close frame rather than dropped unanswered. Each refusal is bounded by the
-/// handshake timeout; past this many, excess accepts are dropped as before,
-/// so a flood still costs a bounded number of threads.
+/// Connections over [`ServerConfig::max_connections`] that may be refused at
+/// once with a close frame rather than dropped unanswered. Each refusal is
+/// bounded by the handshake timeout; past this many, excess accepts are
+/// dropped as before, so a flood still costs a bounded number of threads.
 const MAX_REFUSING_CONNECTIONS: usize = 4;
 
 /// Close reason sent with code 1013 (Try Again Later) to a connection
-/// refused at [`MAX_CONNECTIONS`].
+/// refused at [`ServerConfig::max_connections`].
 pub const TOO_MANY_CONNECTIONS_REASON: &str = "too many connections";
 
 /// Close reason sent with code 1009 (Message Too Big) when a control frame
@@ -47,10 +42,10 @@ const OVERSIZE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SUBSCRIBE_PANE_IDS: usize = 1024;
 
 /// Per-remote-source-IP cap on concurrent connections, a subset of the global
-/// [`MAX_CONNECTIONS`] budget (LAN-exposure hardening). On a non-loopback
-/// (`server-bind = 0.0.0.0`) server, a single remote host — authenticated or
-/// not — otherwise races the whole 32-slot pool to exhaustion by opening
-/// connections faster than the hello deadline reclaims them, denying every
+/// [`ServerConfig::max_connections`] budget (LAN-exposure hardening). On a
+/// non-loopback (`server-bind = 0.0.0.0`) server, a single remote host —
+/// authenticated or not — otherwise races the whole pool to exhaustion by
+/// opening connections faster than the hello deadline reclaims them, denying every
 /// other client. Capping per source IP keeps one host from monopolizing the
 /// pool while still admitting one fully populated nine-pane Client Mode tab:
 /// every attached pane holds control + raw sockets and briefly opens a third
@@ -91,6 +86,8 @@ const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// again, and its connection slot + broadcaster registration leak for the
 /// life of the process.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Stable close reason for attach authentication/protocol failures. The raw
 /// channel never carries JSON-RPC frames, so the noa error code is surfaced in
@@ -160,9 +157,12 @@ pub struct ServerConfig {
     /// tests shorten this to make the deadline observable without a real
     /// wait.
     pub handshake_timeout: Duration,
+    /// Counts control and raw attach connections together (F-3 / DoS bound).
+    pub max_connections: usize,
 }
 
 impl ServerConfig {
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 32;
     pub const DEFAULT_HELLO_DEADLINE: Duration = Duration::from_secs(10);
     pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
     pub const DEFAULT_BIND_ADDR: std::net::IpAddr =
@@ -361,10 +361,11 @@ impl Server {
         let allowed_scopes = config.allowed_scopes;
         let hello_deadline = config.hello_deadline;
         let handshake_timeout = config.handshake_timeout;
+        let max_connections = config.max_connections;
         let connection_count = Arc::new(AtomicUsize::new(0));
         let connection_count_handle = connection_count.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
-        let attach_registry = broadcaster.attach_registry();
+        let attach_registry = broadcaster.attach_registry().for_server();
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -372,6 +373,7 @@ impl Server {
         let broadcaster_loop = broadcaster.clone();
         let listener_loop = listener.clone();
         let accept_thread = thread::spawn(move || {
+            let mut open_streams: Vec<Weak<TcpStream>> = Vec::new();
             while !shutdown_loop.load(Ordering::SeqCst) {
                 match listener_loop.accept() {
                     Ok((stream, addr)) => {
@@ -387,7 +389,7 @@ impl Server {
                         // "gone"; past the few refusals allowed at once,
                         // close immediately rather than spawning a thread
                         // for them (F-3).
-                        if connection_count.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                        if connection_count.fetch_add(1, Ordering::SeqCst) >= max_connections {
                             connection_count.fetch_sub(1, Ordering::SeqCst);
                             if refusing_count.fetch_add(1, Ordering::SeqCst)
                                 >= MAX_REFUSING_CONNECTIONS
@@ -422,6 +424,9 @@ impl Server {
                                 continue;
                             }
                         };
+                        let stream = Arc::new(stream);
+                        open_streams.retain(|open| open.strong_count() > 0);
+                        open_streams.push(Arc::downgrade(&stream));
                         let backend = backend.clone();
                         let token = token.clone();
                         let broadcaster = broadcaster_loop.clone();
@@ -473,6 +478,8 @@ impl Server {
                     }
                 }
             }
+            disconnect_after_grace(open_streams);
+            release_leases(attach_registry, backend);
         });
 
         Ok(ServerHandle {
@@ -485,6 +492,29 @@ impl Server {
             listener,
         })
     }
+}
+
+fn release_leases(registry: AttachRegistry, backend: Arc<dyn IpcBackend>) {
+    thread::spawn(move || {
+        for identity in registry.stop() {
+            let _ = backend.detach_attach(identity.pane, identity.generation);
+        }
+    });
+}
+
+fn disconnect_after_grace(mut open_streams: Vec<Weak<TcpStream>>) {
+    open_streams.retain(|open| open.strong_count() > 0);
+    if open_streams.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        thread::sleep(SHUTDOWN_GRACE);
+        for stream in open_streams.iter().filter_map(Weak::upgrade) {
+            if let Err(err) = stream.shutdown(Shutdown::Both) {
+                log::debug!("noa-ipc: connection already closed at shutdown: {err}");
+            }
+        }
+    });
 }
 
 /// Outcome of reserving a per-remote-IP connection slot in the accept loop.
@@ -588,14 +618,14 @@ enum StreamMode {
 /// read-poll (50ms) and write (`WRITE_TIMEOUT`, R-4) timeouts, set once
 /// rather than recomputed per call.
 struct DeadlineStream {
-    inner: TcpStream,
+    inner: Arc<TcpStream>,
     mode: StreamMode,
 }
 
 impl DeadlineStream {
-    fn new_handshake(inner: TcpStream, timeout: Duration) -> Self {
+    fn new_handshake(inner: impl Into<Arc<TcpStream>>, timeout: Duration) -> Self {
         DeadlineStream {
-            inner,
+            inner: inner.into(),
             mode: StreamMode::Handshake {
                 deadline: Instant::now() + timeout,
             },
@@ -668,7 +698,7 @@ impl io::Read for DeadlineStream {
             }
             StreamMode::AwaitingHello { .. } | StreamMode::Connected => {}
         }
-        self.inner.read(buf)
+        (&*self.inner).read(buf)
     }
 }
 
@@ -677,11 +707,11 @@ impl io::Write for DeadlineStream {
         if let StreamMode::Handshake { deadline } = self.mode {
             self.arm_handshake(deadline)?;
         }
-        self.inner.write(buf)
+        (&*self.inner).write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        (&*self.inner).flush()
     }
 }
 
@@ -766,7 +796,7 @@ fn authority_host(authority: &str) -> &str {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     backend: Arc<dyn IpcBackend>,
     token: Arc<String>,
     allowed_scopes: ScopeSet,
@@ -980,8 +1010,8 @@ fn run_connection_loop(
     }
 }
 
-/// Answers a connection over [`MAX_CONNECTIONS`]: complete the handshake
-/// (bounded by `handshake_timeout`), close with 1013 Try Again Later, and
+/// Answers a connection over [`ServerConfig::max_connections`]: complete the
+/// handshake (bounded by `handshake_timeout`), close with 1013 Try Again Later, and
 /// read until the client's close reply so the request it already sent does
 /// not reset the socket under the close frame.
 fn refuse_connection(stream: TcpStream, handshake_timeout: Duration) -> io::Result<()> {
@@ -1020,11 +1050,11 @@ fn close_too_big(ws: &mut tungstenite::WebSocket<DeadlineStream>) -> io::Result<
     // Read the raw socket, not through the `DeadlineStream`, whose expired
     // hello deadline would fail every read at once; its 50 ms read timeout
     // paces the loop.
-    let raw = &mut ws.get_mut().inner;
+    let mut raw = &*ws.get_ref().inner;
     let deadline = Instant::now() + OVERSIZE_DRAIN_TIMEOUT;
     let mut buf = [0u8; 64 * 1024];
     while Instant::now() < deadline {
-        match io::Read::read(raw, &mut buf) {
+        match io::Read::read(&mut raw, &mut buf) {
             Ok(0) => break,
             Ok(_) => {}
             Err(err)
@@ -1071,14 +1101,14 @@ fn run_attach_connection(
     // The backend performs raw-tap registration and seed snapshot atomically.
     // Only after it returns do we touch the socket, so a Terminal lock held by
     // the application can never include a WebSocket write.
-    // Registration runs under the registry lock, like `noa.resizePane`: the
-    // control session can end between authentication and this call, and its
-    // release must either see the tap registered (and detach it) or win the
-    // lock first so a stale generation is never registered at all.
     let opened = registry.with_current_lease(identity, || {
         backend.open_attach(identity.pane, identity.generation, output)
     });
-    let Some(Ok(seed)) = opened else {
+    let Some(opened) = opened else {
+        let _ = backend.detach_attach(identity.pane, identity.generation);
+        return close_attach_failure(ws);
+    };
+    let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
     send_attach_seed(ws, &seed)?;
@@ -2046,6 +2076,9 @@ fn handle_attach(
                 ErrorCode::AttachConflict,
                 "pane already has an attach lease",
             ),
+            ReserveError::ServerStopped => {
+                RpcFail::new(ErrorCode::Internal, "server is shutting down")
+            }
         })?;
     session
         .attach_leases
@@ -2780,6 +2813,7 @@ mod tests {
                 allowed_scopes: ScopeSet::empty(),
                 hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
             Arc::new(NoopBackend),
             Broadcaster::new(),
@@ -2815,6 +2849,7 @@ mod tests {
                 allowed_scopes: ScopeSet::empty(),
                 hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
             Arc::new(NoopBackend),
             Broadcaster::new(),

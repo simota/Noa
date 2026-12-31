@@ -185,6 +185,7 @@ fn start_test_server(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -206,6 +207,7 @@ fn start_test_server_with_broadcaster(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         broadcaster,
@@ -227,6 +229,7 @@ fn start_test_server_with_hello_deadline(
             allowed_scopes: scopes,
             hello_deadline,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -248,6 +251,7 @@ fn start_test_server_with_handshake_timeout(
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1074,6 +1078,7 @@ fn server_start_refuses_empty_token() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1095,6 +1100,7 @@ fn server_start_refuses_whitespace_only_token() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1115,6 +1121,7 @@ fn bind_addr_explicit_loopback_still_works() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1144,6 +1151,7 @@ fn bind_addr_inaddr_any_is_reachable_via_loopback() {
             allowed_scopes: ScopeSet::default_read_only(),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
         },
         backend,
         Broadcaster::new(),
@@ -1223,7 +1231,7 @@ fn r2_slot_freed_by_a_reaped_connection_is_available_to_a_new_client() {
 
     // A fresh connection can still complete a full hello -> request
     // round-trip, proving the server isn't wedged (and, if this were run at
-    // MAX_CONNECTIONS, that the reaped slot was released).
+    // max_connections, that the reaped slot was released).
     let mut fresh = connect_plain(handle.port());
     let resp = hello(&mut fresh, 1, PROTOCOL_VERSION, Some("tok"), &["read"]);
     assert_eq!(resp["result"]["grantedScopes"], json!(["read"]));

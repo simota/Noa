@@ -4,7 +4,12 @@
 //! application owns those concerns while reusing this typed, sync transport.
 
 use std::collections::VecDeque;
+use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -13,7 +18,6 @@ use serde_json::Value;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::attach::{ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES};
@@ -26,7 +30,7 @@ use crate::protocol::{
 use crate::server::ATTACH_HANDSHAKE_CLOSE_REASON;
 use crate::timeline;
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocket<Stream>;
 
 /// Default raw-socket poll bound used by a dedicated sync connection-manager
 /// thread. It keeps input/resize/shutdown command handling responsive without
@@ -43,6 +47,8 @@ const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 // rejected on receipt.
 pub(crate) const MAX_WS_FRAME_SIZE: usize = MAX_WS_MESSAGE_SIZE;
 const ATTACH_PATH: &str = "/attach";
+#[cfg(unix)]
+const UNIX_SOCKET_ORIGIN: &str = "ws://localhost";
 
 /// Largest `text` one `noa.sendText` may carry, measured as its JSON-encoded
 /// string (`serde_json::to_string(text)`, quotes and escapes included). The
@@ -102,6 +108,94 @@ fn board_tab_params(
     params
 }
 
+enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_read_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Self::Unix(stream) => accept_disconnected_peer(stream.set_read_timeout(Some(timeout))),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_write_timeout(Some(timeout)),
+            #[cfg(unix)]
+            Self::Unix(stream) => accept_disconnected_peer(stream.set_write_timeout(Some(timeout))),
+        }
+    }
+}
+
+/// XNU's `sosetoptlock` answers EINVAL for a Unix socket whose peer has
+/// closed, although the data the peer sent first is still there to read.
+#[cfg(unix)]
+fn accept_disconnected_peer(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
+    }
+}
+
+impl io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.flush(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+        }
+    }
+}
+
+enum Endpoint {
+    Tcp {
+        origin: (String, u16),
+    },
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl Endpoint {
+    fn open_attach(&self, attach_url: &str, timeout: Duration) -> Result<Socket, ClientError> {
+        match self {
+            Self::Tcp { .. } => connect_websocket(attach_url, timeout),
+            #[cfg(unix)]
+            Self::Unix(path) => connect_unix_websocket(path, ATTACH_PATH, timeout),
+        }
+    }
+
+    fn validate_attach_url(&self, attach_url: &str) -> Result<(), ClientError> {
+        match self {
+            Self::Tcp { origin } => validate_attach_url(attach_url, origin),
+            #[cfg(unix)]
+            Self::Unix(_) => validate_attach_path(attach_url),
+        }
+    }
+}
+
 /// A connected JSON-RPC control client. Reconnect/backoff belongs to
 /// `noa-app`; this type represents one live transport attempt.
 /// Requests that exceed the server's frame limit are rejected locally with
@@ -114,7 +208,7 @@ pub struct Client {
     server_version: String,
     /// `noa.hello`'s `capabilities` (empty from a server predating them).
     capabilities: Vec<String>,
-    control_origin: (String, u16),
+    endpoint: Endpoint,
     /// Notifications that arrived while a request waited for its response.
     notifications: VecDeque<Notification>,
     notifications_dropped: bool,
@@ -135,6 +229,28 @@ impl Client {
         )
     }
 
+    #[cfg(unix)]
+    pub fn connect_unix(
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+    ) -> Result<Self, ClientError> {
+        require_token(token)?;
+        if !path.is_absolute() {
+            return Err(ClientError::InvalidInput(
+                "Unix socket path must be absolute".to_string(),
+            ));
+        }
+        let socket = connect_unix_websocket(path, "/", CONNECT_TIMEOUT)?;
+        Self::hello(
+            socket,
+            Endpoint::Unix(path.to_path_buf()),
+            token,
+            requested_scopes,
+            CONTROL_REQUEST_TIMEOUT,
+        )
+    }
+
     fn connect_with_timeouts(
         control_url: &str,
         token: &str,
@@ -142,13 +258,25 @@ impl Client {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<Self, ClientError> {
-        if token.trim().is_empty() {
-            return Err(ClientError::InvalidInput(
-                "control token must not be empty".to_string(),
-            ));
-        }
-        let control_origin = websocket_origin(control_url)?;
-        let mut socket = connect_websocket(control_url, connect_timeout)?;
+        require_token(token)?;
+        let origin = websocket_origin(control_url)?;
+        let socket = connect_websocket(control_url, connect_timeout)?;
+        Self::hello(
+            socket,
+            Endpoint::Tcp { origin },
+            token,
+            requested_scopes,
+            request_timeout,
+        )
+    }
+
+    fn hello(
+        mut socket: Socket,
+        endpoint: Endpoint,
+        token: &str,
+        requested_scopes: ScopeSet,
+        request_timeout: Duration,
+    ) -> Result<Self, ClientError> {
         set_socket_io_timeout(&mut socket, request_timeout)?;
         let mut client = Client {
             socket,
@@ -157,7 +285,7 @@ impl Client {
             server_instance_id: String::new(),
             server_version: String::new(),
             capabilities: Vec::new(),
-            control_origin,
+            endpoint,
             notifications: VecDeque::new(),
             notifications_dropped: false,
         };
@@ -582,8 +710,14 @@ impl Client {
         pane: u64,
         reservation: &AttachResult,
     ) -> Result<AttachClient, ClientError> {
-        validate_attach_url(&reservation.attach_url, &self.control_origin)?;
-        match AttachClient::connect(pane, reservation) {
+        self.endpoint.validate_attach_url(&reservation.attach_url)?;
+        let opened = self
+            .endpoint
+            .open_attach(&reservation.attach_url, CONNECT_TIMEOUT)
+            .and_then(|socket| {
+                AttachClient::redeem(pane, reservation, socket, ATTACH_SEED_TIMEOUT)
+            });
+        match opened {
             Ok(client) => Ok(client),
             Err(err) => {
                 let _ = self.detach(pane);
@@ -737,7 +871,16 @@ impl AttachClient {
         seed_timeout: Duration,
     ) -> Result<Self, ClientError> {
         validate_attach_path(&reservation.attach_url)?;
-        let mut socket = connect_websocket(reservation.attach_url.as_str(), connect_timeout)?;
+        let socket = connect_websocket(reservation.attach_url.as_str(), connect_timeout)?;
+        Self::redeem(pane, reservation, socket, seed_timeout)
+    }
+
+    fn redeem(
+        pane: u64,
+        reservation: &AttachResult,
+        mut socket: Socket,
+        seed_timeout: Duration,
+    ) -> Result<Self, ClientError> {
         set_socket_io_timeout(&mut socket, seed_timeout)?;
         let seed_deadline = Instant::now() + seed_timeout;
         socket
@@ -912,25 +1055,14 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
 }
 
 fn set_socket_read_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| ClientError::Transport(error.to_string())),
-        _ => Err(ClientError::InvalidInput(
-            "raw attach polling currently requires a ws:// endpoint".to_string(),
-        )),
-    }
+    socket.get_mut().set_read_timeout(timeout).map_err(io_error)
 }
 
 fn set_socket_write_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| ClientError::Transport(error.to_string())),
-        _ => Err(ClientError::InvalidInput(
-            "client mode currently requires a ws:// endpoint".to_string(),
-        )),
-    }
+    socket
+        .get_mut()
+        .set_write_timeout(timeout)
+        .map_err(io_error)
 }
 
 fn set_socket_io_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
@@ -947,6 +1079,19 @@ fn remaining_until(deadline: Instant) -> Result<Duration, ClientError> {
     } else {
         Ok(remaining)
     }
+}
+
+fn io_error(error: io::Error) -> ClientError {
+    ClientError::Transport(error.to_string())
+}
+
+fn require_token(token: &str) -> Result<(), ClientError> {
+    if token.trim().is_empty() {
+        return Err(ClientError::InvalidInput(
+            "control token must not be empty".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn client_ws_config() -> WebSocketConfig {
@@ -1022,7 +1167,7 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
     let addresses = if let Ok(ip) = host.parse() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        resolve_socket_addrs_with_deadline(deadline, move || {
+        run_with_deadline(deadline, "DNS resolution", move || {
             (host.as_str(), port)
                 .to_socket_addrs()
                 .map(|addresses| addresses.collect())
@@ -1047,18 +1192,33 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
                 .unwrap_or_else(|| "websocket endpoint resolved to no addresses".to_string()),
         )
     })?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
-    let remaining = remaining_until(deadline)?;
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
-    stream
-        .set_write_timeout(Some(remaining))
-        .map_err(|error| ClientError::Transport(error.to_string()))?;
+    stream.set_nodelay(true).map_err(io_error)?;
+    websocket_handshake(request, Stream::Tcp(stream), deadline)
+}
 
-    let stream = MaybeTlsStream::Plain(stream);
+#[cfg(unix)]
+fn connect_unix_websocket(
+    socket_path: &Path,
+    url_path: &str,
+    timeout: Duration,
+) -> Result<Socket, ClientError> {
+    let deadline = Instant::now() + timeout;
+    let request = websocket_request(&format!("{UNIX_SOCKET_ORIGIN}{url_path}"))?;
+    let socket_path = socket_path.to_path_buf();
+    let stream = run_with_deadline(deadline, "Unix socket connect", move || {
+        UnixStream::connect(socket_path)
+    })?;
+    websocket_handshake(request, Stream::Unix(stream), deadline)
+}
+
+fn websocket_handshake(
+    request: tungstenite::http::Request<()>,
+    stream: Stream,
+    deadline: Instant,
+) -> Result<Socket, ClientError> {
+    let remaining = remaining_until(deadline)?;
+    stream.set_read_timeout(remaining).map_err(io_error)?;
+    stream.set_write_timeout(remaining).map_err(io_error)?;
     let (socket, _) =
         tungstenite::client::client_with_config(request, stream, Some(client_ws_config()))
             .map_err(handshake_error)?;
@@ -1097,37 +1257,32 @@ fn handshake_error<Role: tungstenite::handshake::HandshakeRole>(
     }
 }
 
-fn resolve_socket_addrs_with_deadline<F>(
+/// `ToSocketAddrs` and `UnixStream::connect` take no timeout, and the latter
+/// waits on Linux while the listen backlog is full (unix(7)).
+fn run_with_deadline<T: Send + 'static>(
     deadline: Instant,
-    resolver: F,
-) -> Result<Vec<SocketAddr>, ClientError>
-where
-    F: FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-{
-    // `ToSocketAddrs` is synchronous and exposes no timeout. Isolate it from
-    // the caller so the same overall deadline covers DNS and every following
-    // TCP/WebSocket step. A resolver that ignores cancellation may finish in
-    // the detached thread later, but it can no longer stall the client worker.
+    operation: &str,
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, ClientError> {
     remaining_until(deadline)?;
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
-        .name("noa-ipc-dns".to_string())
+        .name("noa-ipc-connect".to_string())
         .spawn(move || {
-            let _ = result_tx.send(resolver());
+            let _ = result_tx.send(call());
         })
         .map_err(|error| {
-            ClientError::Transport(format!("failed to start DNS resolver: {error}"))
+            ClientError::Transport(format!("failed to start websocket {operation}: {error}"))
         })?;
 
     let remaining = remaining_until(deadline)?;
     match result_rx.recv_timeout(remaining) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(error)) => Err(ClientError::Transport(error.to_string())),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ClientError::Transport(
-            "websocket DNS resolution deadline exceeded".to_string(),
-        )),
+        Ok(result) => result.map_err(io_error),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ClientError::Transport(format!(
+            "websocket {operation} deadline exceeded"
+        ))),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ClientError::Transport(
-            "websocket DNS resolver stopped unexpectedly".to_string(),
+            format!("websocket {operation} stopped unexpectedly"),
         )),
     }
 }
@@ -2285,11 +2440,27 @@ mod tests {
         assert!(validate_attach_url("ws://127.0.0.1:61771/attach?x=1", &origin).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_stream_whose_peer_has_closed_still_yields_what_it_sent() {
+        use std::io::{Read, Write};
+        let (near, mut far) = UnixStream::pair().unwrap();
+        far.write_all(b"last words").unwrap();
+        drop(far);
+
+        let mut stream = Stream::Unix(near);
+        stream.set_read_timeout(Duration::from_secs(1)).unwrap();
+        stream.set_write_timeout(Duration::from_secs(1)).unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"last words");
+    }
+
     #[test]
     fn dns_resolution_is_bounded_by_the_connect_deadline() {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(25);
-        let result = resolve_socket_addrs_with_deadline(deadline, || {
+        let result = run_with_deadline(deadline, "DNS resolution", || {
             thread::sleep(Duration::from_millis(500));
             Ok(Vec::<SocketAddr>::new())
         });

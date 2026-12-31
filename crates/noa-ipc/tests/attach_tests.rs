@@ -1,6 +1,7 @@
 //! Deterministic protocol tests for the raw noa client-mode attach channel.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,15 @@ use tungstenite::{Message, WebSocket};
 
 type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
+const PATIENCE: Duration = Duration::from_secs(30);
+const RELEASE_LIMIT: Duration = Duration::from_secs(2);
+
 static QA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestBackend {
     seed: Mutex<Vec<u8>>,
+    pane_name: Mutex<String>,
+    listed: AtomicUsize,
     closed: Mutex<HashSet<PaneRef>>,
     outputs: Mutex<HashMap<(PaneRef, u64), AttachOutputSender>>,
     inputs: Mutex<Vec<(PaneRef, u64, Vec<u8>)>>,
@@ -39,6 +45,7 @@ struct TestBackend {
     /// When set, `open_attach` reports that it started and then blocks until
     /// released, to hold the server between authentication and registration.
     open_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    list_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl TestBackend {
@@ -48,6 +55,8 @@ impl TestBackend {
         let (resize_event, resize_rx) = bounded(8);
         TestBackend {
             seed: Mutex::new(b"synthetic-seed".to_vec()),
+            pane_name: Mutex::new("shell".to_string()),
+            listed: AtomicUsize::new(0),
             closed: Mutex::new(HashSet::new()),
             outputs: Mutex::new(HashMap::new()),
             inputs: Mutex::new(Vec::new()),
@@ -61,6 +70,7 @@ impl TestBackend {
             resize_event,
             resize_rx,
             open_gate: Mutex::new(None),
+            list_gate: Mutex::new(None),
         }
     }
 
@@ -77,12 +87,18 @@ impl TestBackend {
 
 impl IpcBackend for TestBackend {
     fn list_panels(&self) -> Arc<Vec<Panel>> {
+        self.listed.fetch_add(1, Ordering::SeqCst);
+        let gate = self.list_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
         Arc::new(vec![Panel {
             auto_approve: None,
             window_group_id: WireId(1),
             window_id: WireId(1),
             pane_id: WireId(1),
-            name: "shell".to_string(),
+            name: self.pane_name.lock().unwrap().clone(),
             cwd: "/tmp".to_string(),
             branch: None,
             process: None,
@@ -233,14 +249,31 @@ fn start_with_broadcaster(
     scopes: ScopeSet,
     broadcaster: Broadcaster,
 ) -> noa_ipc::ServerHandle {
+    start_with_limit(
+        backend,
+        scopes,
+        broadcaster,
+        "control-token",
+        ServerConfig::DEFAULT_MAX_CONNECTIONS,
+    )
+}
+
+fn start_with_limit(
+    backend: Arc<TestBackend>,
+    scopes: ScopeSet,
+    broadcaster: Broadcaster,
+    token: &str,
+    max_connections: usize,
+) -> noa_ipc::ServerHandle {
     Server::start(
         ServerConfig {
             port: 0,
             bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
-            token: "control-token".to_string(),
+            token: token.to_string(),
             allowed_scopes: scopes,
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections,
         },
         backend,
         broadcaster,
@@ -248,8 +281,14 @@ fn start_with_broadcaster(
     .unwrap()
 }
 
+fn connect(url: &str) -> Socket {
+    let (mut socket, _) = tungstenite::connect(url).unwrap();
+    set_read_timeout(&mut socket, PATIENCE);
+    socket
+}
+
 fn connect_control(port: u16, scopes: &[&str]) -> Socket {
-    let (mut socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/")).unwrap();
+    let mut socket = connect(&format!("ws://127.0.0.1:{port}/"));
     send_rpc(
         &mut socket,
         1,
@@ -317,7 +356,7 @@ fn reserve_pane(socket: &mut Socket, id: i64, pane: u64) -> (String, String) {
 }
 
 fn connect_attach(url: &str, token: String) -> Socket {
-    let (mut raw, _) = tungstenite::connect(url).unwrap();
+    let mut raw = connect(url);
     raw.send(Message::Binary(token.into_bytes())).unwrap();
     assert_eq!(read_seed(&mut raw), b"synthetic-seed");
     raw
@@ -348,6 +387,22 @@ fn wait_until_readable(socket: &mut Socket) {
     }
 }
 
+fn wait_until_replies_stall(backend: &TestBackend) {
+    let mut listed = backend.listed.load(Ordering::SeqCst);
+    let mut changed_at = Instant::now();
+    let deadline = changed_at + PATIENCE;
+    while listed == 0 || changed_at.elapsed() < Duration::from_millis(300) {
+        assert!(Instant::now() < deadline, "replies never stalled");
+        std::thread::sleep(Duration::from_millis(10));
+        let now_listed = backend.listed.load(Ordering::SeqCst);
+        if now_listed != listed {
+            listed = now_listed;
+            changed_at = Instant::now();
+        }
+    }
+    assert!(listed < 64, "every reply fit in the socket buffers");
+}
+
 fn read_binary(socket: &mut Socket) -> Vec<u8> {
     loop {
         match socket.read().unwrap() {
@@ -358,6 +413,22 @@ fn read_binary(socket: &mut Socket) -> Vec<u8> {
             other => panic!("unexpected raw attach frame: {other:?}"),
         }
     }
+}
+
+fn read_output(raw: &mut noa_ipc::AttachClient, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+    loop {
+        assert!(Instant::now() < deadline, "the raw channel stayed silent");
+        if let Some(bytes) = raw.poll_raw()? {
+            return Ok(bytes);
+        }
+    }
+}
+
+fn wait_for_detach(backend: &TestBackend, deadline: Instant) {
+    backend
+        .detach_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("no lease was detached in time");
 }
 
 fn read_seed(socket: &mut Socket) -> Vec<u8> {
@@ -994,6 +1065,221 @@ fn attach_connection_counts_toward_the_existing_32_connection_cap() {
         other => panic!("expected a 1013 close, got {other:?}"),
     }
     assert_eq!(handle.active_connection_count(), 32);
+}
+
+#[test]
+fn a_server_admits_its_own_max_connections_and_refuses_the_next() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let scopes = ScopeSet::from_strings(["read"]);
+    let handle = start_with_limit(
+        Arc::new(TestBackend::new()),
+        scopes,
+        Broadcaster::new(),
+        "control-token",
+        40,
+    );
+    let url = format!("ws://127.0.0.1:{}/", handle.port());
+
+    let mut admitted = (0..40)
+        .map(|_| Client::connect(&url, "control-token", scopes).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(handle.active_connection_count(), 40);
+
+    let mut refused = connect(&url);
+    match refused.read() {
+        Ok(Message::Close(Some(frame))) => {
+            assert_eq!(frame.code, CloseCode::Again);
+            assert_eq!(frame.reason, noa_ipc::TOO_MANY_CONNECTIONS_REASON);
+        }
+        other => panic!("expected a 1013 close, got {other:?}"),
+    }
+    for client in &mut admitted {
+        assert_eq!(client.list_panels().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["read", "attach"]);
+    let kept = start_with_limit(
+        backend.clone(),
+        scopes,
+        broadcaster.clone(),
+        "kept-token",
+        ServerConfig::DEFAULT_MAX_CONNECTIONS,
+    );
+    let dropped = start_with_limit(backend.clone(), scopes, broadcaster, "dropped-token", 2);
+    let kept_url = format!("ws://127.0.0.1:{}/", kept.port());
+    let dropped_url = format!("ws://127.0.0.1:{}/", dropped.port());
+
+    for (url, token) in [(&kept_url, "dropped-token"), (&dropped_url, "kept-token")] {
+        assert!(matches!(
+            Client::connect(url, token, scopes),
+            Err(ClientError::Rpc { code: -32001, .. })
+        ));
+    }
+    wait_for_connection_count(&kept, 0);
+    wait_for_connection_count(&dropped, 0);
+
+    let mut kept_control = Client::connect(&kept_url, "kept-token", scopes).unwrap();
+    let mut dropped_control = Client::connect(&dropped_url, "dropped-token", scopes).unwrap();
+    let mut dropped_raw = dropped_control.attach(1).unwrap();
+    let mut kept_raw = kept_control.attach(2).unwrap();
+    assert!(matches!(
+        kept_control.attach(1),
+        Err(ClientError::Rpc { code: -32007, .. })
+    ));
+    assert!(matches!(
+        Client::connect(&dropped_url, "dropped-token", scopes),
+        Err(ClientError::TooManyConnections(_))
+    ));
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(dropped);
+    wait_for_detach(&backend, deadline);
+    assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
+    let reservation = kept_control.reserve_attach(1).unwrap();
+    assert!(read_output(&mut dropped_raw, deadline).is_err());
+    while dropped_control.list_panels().is_ok() {
+        assert!(Instant::now() < deadline);
+    }
+    assert!(Instant::now() < deadline);
+
+    assert_eq!(kept_control.list_panels().unwrap().len(), 1);
+    backend.output().send(b"still-here".to_vec()).unwrap();
+    assert_eq!(
+        read_output(&mut kept_raw, Instant::now() + PATIENCE).unwrap(),
+        b"still-here"
+    );
+    kept_raw.send_raw(b"still-typing").unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    let raw = kept_control.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn an_attach_token_is_redeemed_only_on_the_server_that_issued_it() {
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let issuer = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let other = start_with_broadcaster(backend, scopes, broadcaster);
+    let mut control = Client::connect(
+        &format!("ws://127.0.0.1:{}/", issuer.port()),
+        "control-token",
+        scopes,
+    )
+    .unwrap();
+    let reservation = control.reserve_attach(1).unwrap();
+
+    let elsewhere = noa_ipc::AttachResult {
+        attach_url: format!("ws://127.0.0.1:{}/attach", other.port()),
+        attach_token: reservation.attach_token.clone(),
+    };
+    assert!(matches!(
+        noa_ipc::AttachClient::connect(1, &elsewhere),
+        Err(ClientError::AttachHandshakeFailure)
+    ));
+
+    let raw = control.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn dropping_a_server_releases_leases_while_a_request_is_still_running() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["read", "attach"]);
+    let kept = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let dropped = start_with_broadcaster(backend.clone(), scopes, broadcaster);
+    let mut kept_control = connect_control(kept.port(), &["attach"]);
+    let mut dropped_control = connect_control(dropped.port(), &["read", "attach"]);
+    reserve(&mut dropped_control, 2);
+
+    let (started_tx, started_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    *backend.list_gate.lock().unwrap() = Some((started_tx, release_rx));
+    send_rpc(&mut dropped_control, 3, "noa.listPanels", json!({}));
+    started_rx.recv_timeout(PATIENCE).unwrap();
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(dropped);
+    wait_for_detach(&backend, deadline);
+    let (url, token) = reserve(&mut kept_control, 2);
+    assert!(Instant::now() < deadline);
+    let _raw = connect_attach(&url, token);
+    release_tx.send(()).unwrap();
+}
+
+#[test]
+fn dropping_a_server_releases_leases_while_a_raw_channel_is_still_opening() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let kept = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let dropped = start_with_broadcaster(backend.clone(), scopes, broadcaster);
+    let mut kept_control = connect_control(kept.port(), &["attach"]);
+    let mut dropped_control = connect_control(dropped.port(), &["attach"]);
+    reserve_pane(&mut dropped_control, 2, 1);
+    let (stale_url, stale_token) = reserve_pane(&mut dropped_control, 3, 2);
+
+    let (started_tx, started_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    *backend.open_gate.lock().unwrap() = Some((started_tx, release_rx));
+    let mut stale_raw = connect(&stale_url);
+    stale_raw
+        .send(Message::Binary(stale_token.into_bytes()))
+        .unwrap();
+    started_rx.recv_timeout(PATIENCE).unwrap();
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(dropped);
+    wait_for_detach(&backend, deadline);
+    wait_for_detach(&backend, deadline);
+    let (first_url, first_token) = reserve_pane(&mut kept_control, 2, 1);
+    let (second_url, second_token) = reserve_pane(&mut kept_control, 3, 2);
+    assert!(Instant::now() < deadline);
+    let _first_raw = connect_attach(&first_url, first_token);
+    let mut second_raw = connect_attach(&second_url, second_token);
+
+    release_tx.send(()).unwrap();
+    wait_for_detach(&backend, Instant::now() + PATIENCE);
+    let mut registered = backend
+        .outputs
+        .lock()
+        .unwrap()
+        .keys()
+        .map(|&(pane, _)| pane)
+        .collect::<Vec<_>>();
+    registered.sort_unstable();
+    assert_eq!(registered, [1, 2], "the stopped server left its output");
+    second_raw
+        .send(Message::Binary(b"still-typing".to_vec()))
+        .unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
+}
+
+#[test]
+fn dropping_a_server_releases_leases_of_clients_that_stopped_reading() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let (backend, handle) = start(ScopeSet::from_strings(["read", "attach"]));
+    *backend.pane_name.lock().unwrap() = "x".repeat(900 * 1024);
+    let mut control = connect_control(handle.port(), &["read", "attach"]);
+    reserve(&mut control, 2);
+    for id in 3..67 {
+        send_rpc(&mut control, id, "noa.listPanels", json!({}));
+    }
+    wait_until_replies_stall(&backend);
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(handle);
+    wait_for_detach(&backend, deadline);
+    assert_eq!(backend.detached.lock().unwrap()[0].0, 1);
 }
 
 #[test]

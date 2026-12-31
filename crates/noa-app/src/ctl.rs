@@ -5975,6 +5975,7 @@ mod tests {
                     allowed_scopes: ScopeSet::from_strings(["read", "control", "input"]),
                     hello_deadline: noa_ipc::ServerConfig::DEFAULT_HELLO_DEADLINE,
                     handshake_timeout: noa_ipc::ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                    max_connections: noa_ipc::ServerConfig::DEFAULT_MAX_CONNECTIONS,
                 },
                 std::sync::Arc::new(LateApp {
                     panels: panels.clone(),

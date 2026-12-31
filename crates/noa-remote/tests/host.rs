@@ -24,6 +24,7 @@ use noa_remote::trust::{Access, Role, TrustStore};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
+const REVOCATION_TIME: Duration = Duration::from_secs(2);
 
 fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + DEADLINE;
@@ -372,6 +373,7 @@ struct Opened {
     token: String,
     listener: TcpListener,
     alive: Weak<()>,
+    ended: Receiver<Instant>,
 }
 
 impl Opened {
@@ -393,12 +395,14 @@ struct TestSessions {
 
 struct Guard {
     alive: Option<Arc<()>>,
+    ended: Sender<Instant>,
     panics: bool,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         self.alive = None;
+        let _ = self.ended.send(Instant::now());
         assert!(!self.panics, "a guard panics");
     }
 }
@@ -415,15 +419,18 @@ impl Sessions for TestSessions {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let token = format!("secret-{}-{port}", self.count);
+        let (ended, end) = mpsc::channel();
         let opened = Opened {
             device: device.clone(),
             token: token.clone(),
             listener,
             alive: Arc::downgrade(&alive),
+            ended: end,
         };
         self.opened.send(opened).unwrap();
         let guard = Guard {
             alive: Some(alive),
+            ended,
             panics: self.panics,
         };
         Ok(Session {
@@ -545,6 +552,38 @@ impl Route {
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         stream
     }
+
+    fn talks_to(&self, opened: &Opened) -> Traffic {
+        let mut near = self.forward("s", opened.port());
+        let (far, _) = until("the session's connection", || opened.listener.accept().ok());
+        far.set_nonblocking(false).unwrap();
+        thread::spawn(move || io::copy(&mut &far, &mut &far));
+        near.write_all(b"x").unwrap();
+        near.read_exact(&mut [0]).unwrap();
+        let mut typing = near.try_clone().unwrap();
+        thread::spawn(move || {
+            while typing.write_all(b"x").is_ok() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Traffic(thread::spawn(move || {
+            let _ = near.read_to_end(&mut Vec::new());
+            Instant::now()
+        }))
+    }
+}
+
+struct Traffic(JoinHandle<Instant>);
+
+fn a_revocation_ends_in_time(world: &World, opened: &Opened, traffic: Traffic) {
+    let deadline = Instant::now() + REVOCATION_TIME;
+    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    let session = opened.ended.recv_timeout(DEADLINE).unwrap();
+    let traffic = traffic.0.join().unwrap();
+    for (what, ended) in [("session", session), ("traffic", traffic)] {
+        let late = ended.saturating_duration_since(deadline);
+        assert_eq!(late, Duration::ZERO, "the {what} ended late");
+    }
 }
 
 fn office() -> DeviceName {
@@ -647,30 +686,26 @@ fn a_refused_viewer_is_told_of_once(world: &World, key_changed: bool) {
 }
 
 #[test]
-fn a_revoked_viewer_is_gone_within_two_seconds() {
+fn each_revoked_viewer_is_gone_within_two_seconds() {
     let world = World::new();
     let host = world.start_online();
     let viewer = world.viewer();
-    let in_time = (0..5).any(|_| {
+    for _ in 0..5 {
         world.approve_the_viewer();
         let mut route = viewer.connect();
         host.tells(&[Notice::ViewerConnected(office())]);
         let opened = host.session();
-        let revoked = Instant::now();
-        world.trust().revoke(Role::Viewer, &office()).unwrap();
+        let traffic = route.talks_to(&opened);
+        a_revocation_ends_in_time(&world, &opened, traffic);
         host.tells(&[Notice::ViewerGone(office())]);
-        assert!(opened.has_ended());
-        let took = revoked.elapsed();
         until("the end of the viewer's ssh", || {
             route.has_ended().then_some(())
         });
-        took < Duration::from_secs(2)
-    });
-    assert!(in_time, "five revocations took 2 s or more");
+    }
 }
 
 #[test]
-fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
+fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held() {
     let world = World::new();
     world.approve_the_viewer();
     let (release, held) = mpsc::channel::<()>();
@@ -685,12 +720,10 @@ fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
     let mut route = viewer.connect();
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
-    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    let traffic = route.talks_to(&opened);
+    a_revocation_ends_in_time(&world, &opened, traffic);
     until("the end of the viewer's ssh", || {
         route.has_ended().then_some(())
-    });
-    until("the end of the session", || {
-        opened.has_ended().then_some(())
     });
     assert_eq!(host.notices.try_recv(), Err(TryRecvError::Empty));
     drop(release);

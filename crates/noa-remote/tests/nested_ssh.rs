@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpListener};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use noa_remote::device::PublicKey;
 use noa_remote::hub;
 use noa_remote::ssh::{
-    Client, DeviceKey, DeviceLink, ForceCommand, HubLink, InnerSshd, PrivateDir, Process,
-    SshdSession, UserName,
+    Client, DeviceKey, DeviceLink, ForceCommandEndingWithStdin, HubLink, InnerSshd, PrivateDir,
+    Process, SshdSession, UserName,
 };
 use serde_json::Value;
 
@@ -136,7 +136,7 @@ impl Hub {
             &self.key,
             &[device.key.public().clone()],
             1,
-            &ForceCommand::new(program, &session).unwrap(),
+            &ForceCommandEndingWithStdin::new(program, &session).unwrap(),
         )
         .unwrap_or_else(|error| panic!("{error}"));
 
@@ -149,7 +149,8 @@ impl Hub {
                 .parse()
                 .unwrap(),
             &known_hosts,
-            &device.path("c"),
+            &device.directory,
+            "c",
         )
         .unwrap();
 
@@ -240,7 +241,7 @@ impl Chain {
             &"home".parse().unwrap(),
             &UserName::current().unwrap(),
             host_key,
-            &self.viewer.path("i"),
+            "i",
         )
         .unwrap()
     }
@@ -251,7 +252,7 @@ impl Chain {
             &self.host.key,
             std::slice::from_ref(approved),
             port,
-            &ForceCommand::new(Path::new("/bin/sh"), &["-c", script]).unwrap(),
+            &ForceCommandEndingWithStdin::new(Path::new("/bin/sh"), &["-c", script]).unwrap(),
         )
         .unwrap_or_else(|error| panic!("{error}"))
     }
@@ -418,12 +419,13 @@ fn an_echo_comes_back_through_both_layers_and_only_from_the_permitted_port() {
     let mirror = chain.mirror(&sshd);
 
     let sent: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+    let directory = &chain.viewer.directory;
     let socket = chain.viewer.path("e");
-    mirror.link.forward(&socket, port).unwrap();
+    mirror.link.forward(directory, "e", port).unwrap();
     assert!(echoed(&socket, &sent) == sent);
 
     let other = chain.viewer.path("o");
-    mirror.link.forward(&other, other_port).unwrap();
+    mirror.link.forward(directory, "o", other_port).unwrap();
     assert_eq!(echoed(&other, b"refused"), b"");
     assert!(other_connections.try_recv().is_err());
     assert_eq!(echoed(&socket, b"still up"), b"still up");
@@ -445,7 +447,8 @@ fn a_link_comes_up_again_on_the_sockets_of_a_dropped_one() {
     let socket = chain.viewer.path("e");
     for text in [b"first", b"again"] {
         let mirror = chain.mirror(&sshd);
-        mirror.link.forward(&socket, port).unwrap();
+        let directory = &chain.viewer.directory;
+        mirror.link.forward(directory, "e", port).unwrap();
         assert_eq!(echoed(&socket, text), text);
         drop(mirror);
         assert!(socket.exists());
@@ -464,12 +467,38 @@ fn a_key_that_is_not_approved_is_refused() {
 }
 
 #[test]
+fn an_install_that_fails_leaves_the_running_one_as_it_was() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let stranger = Device::new(&temp.0, "stranger");
+    let install = |approved: &Device, port| {
+        InnerSshd::install(
+            &chain.host.directory,
+            &chain.host.key,
+            &[approved.key.public().clone()],
+            port,
+            &ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap(),
+        )
+    };
+    let sshd = install(&chain.viewer, 1).unwrap();
+    assert!(install(&stranger, 0).is_err());
+    drop(chain.mirror(&sshd));
+
+    let sshd = install(&stranger, 1).unwrap();
+    assert!(install(&chain.viewer, 0).is_err());
+    let log = chain.refused(&chain.device_link(chain.host.key.public()), &sshd);
+    assert!(log.contains("Permission denied (publickey)"), "{log}");
+}
+
+#[test]
 fn a_host_with_another_key_is_refused_before_anything_is_sent() {
     let temp = TempDir::new();
     let chain = Chain::new(&temp.0);
     let expected = Device::new(&temp.0, "expected");
     let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
-    let log = chain.refused(&chain.device_link(expected.key.public()), &sshd);
+    let link = chain.device_link(expected.key.public());
+    let _later = chain.device_link(chain.host.key.public());
+    let log = chain.refused(&link, &sshd);
     assert!(log.contains("Host key verification failed"), "{log}");
     assert!(!log.contains("Offering public key"), "{log}");
     assert!(!log.contains("Authentications that can continue"), "{log}");
@@ -505,6 +534,68 @@ fn a_session_on_the_hub_never_connects_without_the_master() {
     });
     let log = chain.viewer.read_log("list.log");
     assert!(log.contains("Connection closed"), "{log}");
+}
+
+struct ForcedSession {
+    viewer: Child,
+    _stdin: ChildStdin,
+    running: Vec<(u32, String)>,
+}
+
+fn session_reading_stdin_to_its_end(chain: &Chain, mirror: &Mirror) -> ForcedSession {
+    let mut viewer = chain.inner_ssh(&["-T", "home"]);
+    viewer.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut viewer = viewer.spawn().unwrap();
+    let stdin = viewer.stdin.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(viewer.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "started\n");
+    let running = until("the forced command", || {
+        let inner = tree(&[mirror.accepted.sshd.id()]);
+        inner
+            .iter()
+            .any(|(_, command)| command == "cat")
+            .then_some(inner)
+    });
+    ForcedSession {
+        viewer,
+        _stdin: stdin,
+        running,
+    }
+}
+
+const READS_STDIN_TO_ITS_END: &str = "echo started; cat; exit 0";
+
+#[test]
+fn a_viewer_that_leaves_first_ends_sshd_and_the_forced_command() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, READS_STDIN_TO_ITS_END);
+    let mut mirror = chain.mirror(&sshd);
+    let mut session = session_reading_stdin_to_its_end(&chain, &mirror);
+
+    mirror.link.stop().unwrap();
+    session.viewer.wait().unwrap();
+    until("the end of the inner sshd", || {
+        mirror.accepted.sshd.has_ended().unwrap().then_some(())
+    });
+    gone(&session.running);
+}
+
+#[test]
+fn a_host_that_drops_first_ends_sshd_and_the_forced_command() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, READS_STDIN_TO_ITS_END);
+    let mirror = chain.mirror(&sshd);
+    let mut session = session_reading_stdin_to_its_end(&chain, &mirror);
+
+    drop(mirror.accepted.sshd);
+    gone(&session.running);
+    drop(mirror.master);
+    session.viewer.wait().unwrap();
 }
 
 #[test]

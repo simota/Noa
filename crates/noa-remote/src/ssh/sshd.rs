@@ -13,9 +13,9 @@ use super::{DeviceKey, Doing, Process, SSHD, SshError, UserName, output};
 use crate::device::PublicKey;
 
 #[derive(Clone, Debug)]
-pub struct ForceCommand(String);
+pub struct ForceCommandEndingWithStdin(String);
 
-impl ForceCommand {
+impl ForceCommandEndingWithStdin {
     pub fn new(program: &Path, arguments: &[&str]) -> Result<Self, SshError> {
         if arguments
             .iter()
@@ -42,17 +42,20 @@ impl InnerSshd {
         key: &DeviceKey,
         approved: &[PublicKey],
         port: u16,
-        command: &ForceCommand,
+        command: &ForceCommandEndingWithStdin,
     ) -> Result<Self, SshError> {
         if !Path::new(SSHD).exists() {
             return Err(SshError::NoSshd);
         }
         let keys: String = approved.iter().map(|key| format!("{key}\n")).collect();
-        let keys = directory.write("authorized_keys", &keys)?;
-        let text = config(key.file(), &keys, &UserName::current()?, port, command)?;
-        let config = directory.write("sshd_config", &text)?;
-        output(Command::new(SSHD).args(["-t", "-f"]).arg(&config), "")?;
-        Ok(Self { config })
+        let keys = directory.stage("authorized_keys", &keys)?;
+        let text = config(key.file(), &keys.path, &UserName::current()?, port, command)?;
+        let config = directory.stage("sshd_config", &text)?;
+        output(Command::new(SSHD).args(["-t", "-f"]).arg(&config.new), "")?;
+        keys.publish()?;
+        Ok(Self {
+            config: config.publish()?,
+        })
     }
 
     pub fn serve(&self, stream: UnixStream) -> Result<SshdSession, SshError> {
@@ -74,15 +77,14 @@ impl InnerSshd {
     }
 }
 
-/// `StrictModes` refuses the keys file when any parent directory, up to the home
-/// directory, is writable by a group (sshd_config(5)): umask 002 makes such
-/// parents. The files themselves are in a `PrivateDir`.
+/// `StrictModes` refuses the keys file below a sticky directory that others can write
+/// to, such as /tmp (sshd_config(5)). `PrivateDir` checks the parents instead.
 fn config(
     host_key: &Path,
     authorized_keys: &Path,
     user: &UserName,
     port: u16,
-    command: &ForceCommand,
+    command: &ForceCommandEndingWithStdin,
 ) -> Result<String, SshError> {
     let host_key = config_word(plain(host_key)?);
     let authorized_keys = config_word(&authorized_keys_path(authorized_keys)?);
@@ -209,7 +211,9 @@ mod tests {
         let directory = PrivateDir::open(&temp.0.join(r#"a %h "b" 'c' $d #f"#)).unwrap();
         let key = DeviceKey::load_or_create(directory.path()).unwrap();
         let program = directory.path().join("no a");
-        let command = ForceCommand::new(&program, &["+remote", r#"it's "$HOME" %h \ #"#]).unwrap();
+        let command =
+            ForceCommandEndingWithStdin::new(&program, &["+remote", r#"it's "$HOME" %h \ #"#])
+                .unwrap();
         let approved = [key.public().clone()];
         InnerSshd::install(&directory, &key, &approved, 61771, &command)
             .unwrap_or_else(|error| panic!("{error}"))
@@ -269,7 +273,7 @@ mod tests {
         let temp = TempDir::new();
         let directory = PrivateDir::open(&temp.0).unwrap();
         let key = DeviceKey::load_or_create(directory.path()).unwrap();
-        let command = ForceCommand::new(Path::new("/usr/bin/true"), &[]).unwrap();
+        let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
         let keys = || std::fs::read_to_string(temp.0.join("authorized_keys")).unwrap();
         InnerSshd::install(&directory, &key, &[key.public().clone()], 1, &command).unwrap();
         assert_eq!(keys(), format!("{}\n", key.public()));
@@ -278,9 +282,31 @@ mod tests {
     }
 
     #[test]
+    fn an_install_that_fails_changes_nothing() {
+        let temp = TempDir::new();
+        let directory = PrivateDir::open(&temp.0).unwrap();
+        let key = DeviceKey::load_or_create(directory.path()).unwrap();
+        let command = ForceCommandEndingWithStdin::new(Path::new("/usr/bin/true"), &[]).unwrap();
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(&temp.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (std::fs::read(&path).unwrap(), path))
+                .collect();
+            files.sort();
+            files
+        };
+        InnerSshd::install(&directory, &key, &[key.public().clone()], 1, &command).unwrap();
+        let before = files();
+        let error = InnerSshd::install(&directory, &key, &[], 0, &command).unwrap_err();
+        assert!(matches!(error, SshError::Failed { .. }), "{error}");
+        assert_eq!(files(), before);
+    }
+
+    #[test]
     fn a_forced_command_cannot_add_a_line_to_the_config() {
         for (program, argument) in [("/a", "b\nPermitTTY yes"), ("/a\nb", "c"), ("a", "b")] {
-            assert!(ForceCommand::new(Path::new(program), &[argument]).is_err());
+            assert!(ForceCommandEndingWithStdin::new(Path::new(program), &[argument]).is_err());
         }
     }
 

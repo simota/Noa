@@ -155,6 +155,21 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_never_made_through_a_link() {
+        let temp = TempDir::new();
+        let target = PrivateDir::open(&temp.0.join("target")).unwrap();
+        let link = temp.0.join("link");
+        symlink(target.path(), &link).unwrap();
+        for path in [link.join(""), link] {
+            assert!(matches!(
+                DeviceKey::load_or_create(&path),
+                Err(SshError::UnsafeDirectory(_))
+            ));
+        }
+        assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a_fingerprint_is_the_one_ssh_keygen_prints_for_the_key_file() {
         let temp = TempDir::new();
         let key = DeviceKey::load_or_create(&temp.0).unwrap();

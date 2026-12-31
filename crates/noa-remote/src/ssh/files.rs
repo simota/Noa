@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -17,7 +18,10 @@ pub struct PrivateDir(PathBuf);
 
 impl PrivateDir {
     pub fn open(path: &Path) -> Result<Self, SshError> {
-        let path = std::path::absolute(path).doing("cannot resolve a relative directory")?;
+        let path: PathBuf = std::path::absolute(path)
+            .doing("cannot resolve a relative directory")?
+            .components()
+            .collect();
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -25,32 +29,101 @@ impl PrivateDir {
             .doing(format!("cannot create {}", path.display()))?;
         let found =
             fs::symlink_metadata(&path).doing(format!("cannot inspect {}", path.display()))?;
-        if found.is_dir() && is_ours(&found) && found.mode() & 0o777 == 0o700 {
-            Ok(Self(path))
-        } else {
-            Err(SshError::UnsafeDirectory(path))
+        if !found.is_dir() || !is_ours(&found) || found.mode() & 0o777 != 0o700 {
+            return Err(SshError::UnsafeDirectory(path));
         }
+        path.parent().map_or(Ok(()), check_parents)?;
+        Ok(Self(path))
     }
 
     pub fn path(&self) -> &Path {
         &self.0
     }
 
-    pub(super) fn write(&self, name: &str, text: &str) -> Result<PathBuf, SshError> {
-        let path = self.0.join(name);
-        let new = self.0.join(unique(name));
-        let written = OpenOptions::new()
+    pub(super) fn keep(&self, stem: &str, kind: &str, text: &str) -> Result<PathBuf, SshError> {
+        let staged = self.stage(&format!("{stem}.{kind}"), text)?;
+        let mut path = staged.path.clone();
+        for number in 2.. {
+            match fs::hard_link(&staged.new, &path) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                kept => {
+                    kept.doing(format!("cannot write {}", path.display()))?;
+                    break;
+                }
+            }
+            let kept = fs::read(&path).doing(format!("cannot read {}", path.display()))?;
+            if kept == text.as_bytes() {
+                break;
+            }
+            path = self.0.join(format!("{stem}.{number}.{kind}"));
+        }
+        Ok(path)
+    }
+
+    pub(super) fn stage(&self, name: &str, text: &str) -> Result<Staged, SshError> {
+        let staged = Staged {
+            new: self.0.join(unique(name)),
+            path: self.0.join(name),
+        };
+        OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&new)
+            .open(&staged.new)
             .and_then(|mut file| file.write_all(text.as_bytes()))
-            .and_then(|()| fs::rename(&new, &path));
-        written.doing(format!("cannot write {}", path.display()))?;
-        Ok(path)
+            .doing(format!("cannot write {}", staged.path.display()))?;
+        Ok(staged)
     }
+
+    pub(super) fn socket(&self, name: &str) -> Result<PathBuf, SshError> {
+        if Path::new(name).file_name() != Some(OsStr::new(name)) {
+            return Err(SshError::UnusablePath {
+                path: name.into(),
+                reason: "it is not the name of a file",
+            });
+        }
+        Ok(self.0.join(name))
+    }
+}
+
+pub(super) struct Staged {
+    pub(super) new: PathBuf,
+    pub(super) path: PathBuf,
+}
+
+impl Staged {
+    pub(super) fn publish(self) -> Result<PathBuf, SshError> {
+        let doing = format!("cannot write {}", self.path.display());
+        fs::rename(&self.new, &self.path).doing(doing)?;
+        Ok(self.path.clone())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.new);
+    }
+}
+
+/// Whoever can write to a directory can rename what is in it, except in a sticky
+/// one (sticky(7)).
+fn check_parents(directory: &Path) -> Result<(), SshError> {
+    for parent in directory.ancestors() {
+        let inspecting = || format!("cannot inspect {}", parent.display());
+        let found = fs::symlink_metadata(parent).doing(inspecting())?;
+        if found.is_symlink() {
+            let target = fs::read_link(parent).doing(inspecting())?;
+            check_parents(&parent.with_file_name("").join(target))?;
+            continue;
+        }
+        let others_replace = found.mode() & 0o022 != 0 && found.mode() & 0o1000 == 0;
+        if others_replace || !(is_ours(&found) || found.uid() == 0) {
+            return Err(SshError::UnsafeParent(parent.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn unique(name: &str) -> String {
@@ -128,6 +201,10 @@ mod tests {
             PrivateDir::open(&link),
             Err(SshError::UnsafeDirectory(_))
         ));
+        assert!(matches!(
+            PrivateDir::open(&link.join("")),
+            Err(SshError::UnsafeDirectory(_))
+        ));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
         assert!(matches!(
             PrivateDir::open(&path),
@@ -136,14 +213,72 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_that_others_can_replace_is_refused() {
+        let temp = TempDir::new();
+        let shared = temp.0.join("shared");
+        PrivateDir::open(&shared.join("ours")).unwrap();
+        let link = temp.0.join("link");
+        symlink("shared/ours", &link).unwrap();
+        symlink("link", temp.0.join("link to a link")).unwrap();
+        let through_links = temp.0.join("link to a link/inner");
+        for (mode, refused) in [
+            (0o755, false),
+            (0o775, true),
+            (0o702, true),
+            (0o1777, false),
+        ] {
+            fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+            for path in [&shared.join("ours"), &through_links] {
+                match PrivateDir::open(path) {
+                    Ok(_) => assert!(!refused, "{mode:o} {}", path.display()),
+                    Err(SshError::UnsafeParent(parent)) => {
+                        assert!(refused, "{mode:o} {}", path.display());
+                        assert!(parent.ends_with("shared"), "{}", parent.display());
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_socket_is_a_name_in_the_directory() {
+        let temp = TempDir::new();
+        let directory = PrivateDir::open(&temp.0).unwrap();
+        assert_eq!(directory.socket("s:1").unwrap(), temp.0.join("s:1"));
+        for bad in ["", ".", "..", "a/b", "../a", "/tmp/a", "a/"] {
+            assert!(directory.socket(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_written_file_is_private_and_replaces_the_old_one() {
         let temp = TempDir::new();
         let directory = PrivateDir::open(&temp.0).unwrap();
-        directory.write("file", "a long first text").unwrap();
-        let path = directory.write("file", "second").unwrap();
+        let write = |text| directory.stage("file", text).unwrap().publish().unwrap();
+        write("a long first text");
+        let path = write("second");
         assert_eq!(fs::read_to_string(&path).unwrap(), "second");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_kept_file_never_changes_and_is_used_again_for_the_same_text() {
+        let temp = TempDir::new();
+        let directory = PrivateDir::open(&temp.0).unwrap();
+        for (text, name) in [
+            ("one", "a.k"),
+            ("two", "a.2.k"),
+            ("one", "a.k"),
+            ("three", "a.3.k"),
+            ("two", "a.2.k"),
+        ] {
+            let path = directory.keep("a", "k", text).unwrap();
+            assert_eq!(path, temp.0.join(name));
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 3);
     }
 
     #[test]

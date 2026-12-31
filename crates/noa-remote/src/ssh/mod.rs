@@ -14,7 +14,7 @@ pub use client::{Client, DeviceLink, HubAddress, HubLink};
 pub use files::PrivateDir;
 pub use key::{DeviceKey, fingerprint};
 pub use process::Process;
-pub use sshd::{ForceCommand, InnerSshd, SshdSession};
+pub use sshd::{ForceCommandEndingWithStdin, InnerSshd, SshdSession};
 pub use user::UserName;
 
 const SSH: &str = "/usr/bin/ssh";
@@ -25,6 +25,8 @@ const SSHD: &str = "/usr/sbin/sshd";
 pub enum SshError {
     #[error("{0} must be a directory of this user, with mode 0700 and not a symlink")]
     UnsafeDirectory(PathBuf),
+    #[error("{0} must belong to this user or to root, and others must not be able to write to it")]
+    UnsafeParent(PathBuf),
     #[error("{0} must be a file of this user, with mode 0600 and not a symlink")]
     UnsafeKey(PathBuf),
     #[error("{0} is not an ed25519 key without a passphrase")]

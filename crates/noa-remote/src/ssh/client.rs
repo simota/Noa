@@ -190,9 +190,11 @@ impl HubLink {
         client: &Client,
         address: &HubAddress,
         known_hosts: &Path,
-        control: &Path,
+        directory: &PrivateDir,
+        control: &str,
     ) -> Result<Self, SshError> {
-        let mut link = Link::new(client, known_hosts, control, address.host.clone())?;
+        let control = directory.socket(control)?;
+        let mut link = Link::new(client, known_hosts, &control, address.host.clone())?;
         if let Some(user) = &address.user {
             link.arguments.extend(["-l".to_owned(), user.to_string()]);
         }
@@ -270,14 +272,16 @@ impl DeviceLink {
         device: &DeviceName,
         user: &UserName,
         approved: &PublicKey,
-        control: &Path,
+        control: &str,
     ) -> Result<Self, SshError> {
+        let control = directory.socket(control)?;
         let alias = format!("noa-{device}");
-        let known_hosts = directory.write(
-            &format!("{device}.known_hosts"),
+        let known_hosts = directory.keep(
+            &device.to_string(),
+            "known_hosts",
             &format!("{alias} {approved}\n"),
         )?;
-        let mut link = Link::new(&hub.client, &known_hosts, control, alias.clone())?;
+        let mut link = Link::new(&hub.client, &known_hosts, &control, alias.clone())?;
         let dial = hub.session(&hub::Command::Dial(device.clone()));
         for option in [
             "GlobalKnownHostsFile=/dev/null".to_owned(),
@@ -306,9 +310,10 @@ impl DeviceLink {
         self.link.stop()
     }
 
-    pub fn forward(&self, socket: &Path, port: u16) -> Result<(), SshError> {
-        let mut command = self.forward_command(socket, port)?;
-        remove_stale_socket(socket)?;
+    pub fn forward(&self, directory: &PrivateDir, socket: &str, port: u16) -> Result<(), SshError> {
+        let socket = directory.socket(socket)?;
+        let mut command = self.forward_command(&socket, port)?;
+        remove_stale_socket(&socket)?;
         output(&mut command, "").map(drop)
     }
 
@@ -344,7 +349,8 @@ mod tests {
                 &Client::with_keystroke_option(&key, true).unwrap(),
                 &address.parse().unwrap(),
                 Path::new("/home/me/.ssh/known_hosts"),
-                &directory.path().join("hub"),
+                &directory,
+                "hub",
             )
             .unwrap();
             Self {
@@ -355,13 +361,17 @@ mod tests {
         }
 
         fn device(&self) -> DeviceLink {
+            self.device_with_key(APPROVED)
+        }
+
+        fn device_with_key(&self, approved: &str) -> DeviceLink {
             DeviceLink::new(
                 &self.hub,
                 &self.directory,
                 &"home-mini".parse().unwrap(),
                 &"owner".parse().unwrap(),
-                &APPROVED.parse().unwrap(),
-                &self.directory.path().join("device"),
+                &approved.parse().unwrap(),
+                "device",
             )
             .unwrap()
         }
@@ -512,6 +522,23 @@ mod tests {
     }
 
     #[test]
+    fn a_later_link_does_not_change_the_key_of_an_earlier_one() {
+        let fixture = Fixture::new("hub.example");
+        let known_hosts = |link: &DeviceLink| {
+            let given = link.link.arguments.iter().find_map(|argument| {
+                let path = argument.strip_prefix("UserKnownHostsFile=\"")?;
+                Some(path.strip_suffix('"')?.replace("%%", "%"))
+            });
+            std::fs::read_to_string(given.unwrap()).unwrap()
+        };
+        let other = APPROVED.replace("Hh8g", "Hh8h");
+        let first = fixture.device();
+        let second = fixture.device_with_key(&other);
+        assert_eq!(known_hosts(&first), format!("noa-home-mini {APPROVED}\n"));
+        assert_eq!(known_hosts(&second), format!("noa-home-mini {other}\n"));
+    }
+
+    #[test]
     fn the_keystroke_option_is_given_only_to_an_ssh_that_knows_it() {
         let temp = TempDir::new();
         let key = DeviceKey::load_or_create(&temp.0).unwrap();
@@ -535,11 +562,14 @@ mod tests {
     #[test]
     fn a_socket_path_that_is_too_long_never_reaches_ssh() {
         let fixture = Fixture::new("hub");
-        let long = fixture.directory.path().join("x".repeat(104));
-        let error = fixture.device().forward(&long, 1).unwrap_err();
+        let long = "x".repeat(104);
+        let directory = &fixture.directory;
+        let error = fixture.device().forward(directory, &long, 1).unwrap_err();
         assert!(matches!(error, SshError::SocketPathTooLong { .. }));
         let address = "hub".parse().unwrap();
-        let error = HubLink::new(&fixture.hub.client, &address, &long, &long).unwrap_err();
+        let known_hosts = Path::new("/home/me/.ssh/known_hosts");
+        let error =
+            HubLink::new(&fixture.hub.client, &address, known_hosts, directory, &long).unwrap_err();
         assert!(matches!(error, SshError::SocketPathTooLong { .. }));
     }
 

@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::num::NonZeroU16;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use noa_config::{RemoteHub, RemoteName};
 use noa_remote::device::{DeviceName, InvalidDeviceName, PublicKey};
-use noa_remote::ssh::{DeviceKey, PrivateDir, SshError, UserName};
+use noa_remote::ssh::{DeviceKey, UserName};
 use noa_remote::trust::{
     ApprovedDevice, Fingerprint, InvalidFingerprint, PendingDevice, Role, TrustError, TrustStore,
 };
@@ -333,7 +333,8 @@ fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Jo
     let login = HubLogin {
         ssh,
         hub: &request.hub,
-        control: ControlDir::create()?,
+        directory,
+        control: format!("join-{:016x}", rand::random::<u64>()),
     };
     let hub = login.address_in_ssh_config()?;
     login.open()?;
@@ -348,16 +349,23 @@ fn join(request: &Join, directory: &Path, ssh: &[OsString]) -> anyhow::Result<Jo
 /// ssh(1) writes what a remote command prints to stderr as it is, together with
 /// its own messages. `open` runs no remote command, so its stderr is only ssh's
 /// own and goes to the person; `enroll` then shows nothing the hub wrote.
+///
+/// ssh runs in the private `directory` and gets `control` as a relative name.
+/// macOS `sys/un.h` has room for a socket path of 103 bytes, and a home can take
+/// more. ssh_config(5), ControlPersist: the master outlives the join and removes
+/// the socket by its name, so that name stays where only this user can write.
 struct HubLogin<'a> {
     ssh: &'a [OsString],
     hub: &'a RemoteHub,
-    control: ControlDir,
+    directory: &'a Path,
+    control: String,
 }
 
 impl HubLogin<'_> {
     fn command(&self, options: &[&str]) -> Command {
         let mut command = Command::new(&self.ssh[0]);
         command
+            .current_dir(self.directory)
             .args(&self.ssh[1..])
             .args(["-T", "-o", "RemoteCommand=none"])
             .args(["-o", "ClearAllForwardings=yes"])
@@ -411,7 +419,7 @@ impl HubLogin<'_> {
             .command(&[
                 "-N",
                 "-S",
-                &self.control.socket(),
+                &self.control,
                 "-o",
                 "ControlMaster=yes",
                 "-o",
@@ -430,7 +438,7 @@ impl HubLogin<'_> {
         let Join { hub, name, noa_hub } = request;
         let enroll = format!("{noa_hub} enroll --name {name} --key '{key}' --user {user}");
         let status = self
-            .command(&["-S", &self.control.socket(), "-o", "ControlMaster=no"])
+            .command(&["-S", &self.control, "-o", "ControlMaster=no"])
             .arg(&enroll)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -457,27 +465,6 @@ To read the reason noa-hub gives, run this on the hub:
             ),
             _ => bail!("the connection to {hub} broke before noa-hub answered: join again"),
         }
-    }
-}
-
-/// macOS `sys/un.h` has room for a socket path of 103 bytes. A home, or the
-/// TMPDIR of the person, can take more than that.
-struct ControlDir(PrivateDir);
-
-impl ControlDir {
-    fn create() -> Result<Self, SshError> {
-        let name = format!("/tmp/noa-join-{:016x}", rand::random::<u64>());
-        PrivateDir::open(Path::new(&name)).map(Self)
-    }
-
-    fn socket(&self) -> String {
-        format!("{}/s", self.0.path().display())
-    }
-}
-
-impl Drop for ControlDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.0.path());
     }
 }
 
@@ -716,7 +703,7 @@ fn read_session_file(path: &Path) -> anyhow::Result<SessionFile> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::Permissions;
+    use std::fs::{self, Permissions};
     use std::io::BufReader;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixStream;
@@ -990,18 +977,23 @@ Add these lines to /me/config:
     }
 
     #[test]
-    fn the_control_socket_of_a_join_fits_with_any_home_and_is_removed() {
-        for open in [0, 255] {
+    fn the_control_socket_of_a_join_stays_in_the_private_directory_with_any_home() {
+        for (open, enroll) in [(0, 0), (0, 1), (255, 0)] {
             let mut fixture = Fixture::new();
-            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", open, 0);
+            let ssh = fixture.ssh("user noa\\nhostname hub\\nport 22\\n", open, enroll);
             fixture.remote = fixture.root.join("x".repeat(120));
             let joined = fixture.joins("join hub --name home", &ssh);
-            assert_eq!(joined.is_ok(), open == 0, "{joined:?}");
+            assert_eq!(joined.is_ok(), (open, enroll) == (0, 0), "{joined:?}");
             let control = fixture.control_socket();
             // OpenSSH muxserver_listen binds this name plus 17 characters, and
             // macOS sys/un.h has room for 103.
             assert!(control.as_os_str().len() + 17 <= 103, "{control:?}");
-            assert!(!control.parent().unwrap().exists(), "{control:?}");
+            // ssh_config(5), ControlPersist: the master removes this name after
+            // the join, so nobody else may get to its directory until then.
+            assert!(control.is_relative(), "{control:?}");
+            assert!(fixture.directory().join(&control).exists(), "{control:?}");
+            let mode = fs::metadata(fixture.directory()).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o700);
         }
     }
 

@@ -24,7 +24,7 @@ use crate::events::{RemoteViewerEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
 use crate::remote_attach::{DeviceLink, LinkAccess, RemoteToken};
 use held::HeldLinks;
-pub(super) use menu::{Approval, DeviceChoice, DeviceMenu};
+pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
 
 const KEEP_UNUSED_LINK: Duration = Duration::from_secs(60);
 

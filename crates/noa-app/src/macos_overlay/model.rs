@@ -290,6 +290,19 @@ impl PaletteCardLayout {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn palette_has_room(
+    pane: PaneRectPt,
+    snapshot: &CommandPaletteSnapshot,
+    title_w: f64,
+) -> bool {
+    let layout = PaletteCardLayout::new(pane, snapshot);
+    let rows_h = snapshot.rows.len() as f64 * ENTRY_ROW_H + LIST_PAD_V * 2.0;
+    layout.shown == snapshot.rows.len()
+        && layout.card_h >= QUERY_ROW_H + 1.0 + rows_h + PALETTE_FOOTER_H
+        && title_w <= layout.card_w - CARD_PAD_H * 2.0
+}
+
 /// The palette query row's caret after `query_chars` characters, including
 /// the remote endpoint field, which uses the same card.
 pub(crate) fn palette_query_caret(

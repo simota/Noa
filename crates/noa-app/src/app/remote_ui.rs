@@ -6,7 +6,7 @@
 //! (or moved directly into the long-lived connection manager), never by
 //! [`crate::UserEvent`] or a render snapshot.
 
-use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu};
+use super::remote_viewer::{Approval, DeviceChoice, DeviceLease, DeviceMenu, UnconnectedPane};
 use super::*;
 use crate::events::RemoteViewerEvent;
 use crate::remote_attach::{
@@ -402,6 +402,21 @@ fn retry_disabled_reason(state: &crate::remote_attach::RemoteAttachState) -> Opt
     }
 }
 
+fn unconnected_pane(
+    id: PaneId,
+    state: &crate::remote_attach::RemoteAttachState,
+    problem: impl FnOnce() -> Option<String>,
+) -> Option<UnconnectedPane> {
+    let reconnecting = match state {
+        crate::remote_attach::RemoteAttachState::Connected => return None,
+        crate::remote_attach::RemoteAttachState::Detached => None,
+        crate::remote_attach::RemoteAttachState::Reconnecting { .. } => {
+            Some(problem().unwrap_or_else(|| "connecting".to_owned()))
+        }
+    };
+    Some(UnconnectedPane { id, reconnecting })
+}
+
 enum RemoteRetryGate {
     Disabled(&'static str),
     MissingToken,
@@ -584,42 +599,50 @@ impl App {
         if self.confirm_dialog.is_some() || self.active_overlay(window_id) != ActiveOverlay::None {
             return;
         }
-        if let Some((pane_id, state, problem)) = self.windows.get(&window_id).and_then(|window| {
-            let pane_id = window.focused_pane;
-            let surface = window.focused_surface()?;
-            let SurfaceTransport::Remote(remote) = &surface.transport else {
-                return None;
-            };
-            let problem = remote
-                .identity
-                .device()
-                .and_then(|device| self.remote_viewer.problem(&device));
-            Some((pane_id, remote.state.lock().clone(), problem))
-        }) {
-            self.remote_ui = Some(RemoteUiSession {
-                window_id,
-                phase: RemoteUiPhase::Retry {
-                    pane_id,
-                    disabled_reason: retry_disabled_reason(&state).map(|reason| match problem {
-                        Some(problem) => format!("{reason} Now: {problem}."),
-                        None => reason.to_string(),
-                    }),
-                },
-                opened_at: Instant::now(),
-            });
-            self.request_window_redraw(window_id);
-            return;
-        }
         if self.remote_viewer.is_configured() {
             self.open_device_menu(window_id);
+        } else if let Some((pane_id, state)) = self.focused_remote_pane(window_id) {
+            self.show_remote_ui(
+                window_id,
+                RemoteUiPhase::Retry {
+                    pane_id,
+                    disabled_reason: retry_disabled_reason(&state).map(str::to_string),
+                },
+            );
         } else {
             self.begin_attach_by_address(window_id);
         }
     }
 
+    fn focused_remote_pane(
+        &self,
+        window_id: WindowId,
+    ) -> Option<(PaneId, crate::remote_attach::RemoteAttachState)> {
+        let window = self.windows.get(&window_id)?;
+        match &window.focused_surface()?.transport {
+            SurfaceTransport::Remote(remote) => {
+                Some((window.focused_pane, remote.state.lock().clone()))
+            }
+            SurfaceTransport::Local(_) => None,
+        }
+    }
+
+    fn focused_unconnected_pane(&self, window_id: WindowId) -> Option<UnconnectedPane> {
+        let (id, state) = self.focused_remote_pane(window_id)?;
+        let problem = || {
+            let surface = self.windows.get(&window_id)?.focused_surface()?;
+            let SurfaceTransport::Remote(remote) = &surface.transport else {
+                return None;
+            };
+            self.remote_viewer.problem(&remote.identity.device()?)
+        };
+        unconnected_pane(id, &state, problem)
+    }
+
     fn open_device_menu(&mut self, window_id: WindowId) {
         let list = self.list_devices();
-        let menu = DeviceMenu::new(&list, self.config.client_remote.clone());
+        let mut menu = DeviceMenu::new(&list, self.config.client_remote.clone());
+        menu.show_pane(self.focused_unconnected_pane(window_id), &list);
         self.show_remote_ui(window_id, RemoteUiPhase::Devices(menu));
     }
 
@@ -629,16 +652,19 @@ impl App {
     }
 
     pub(in crate::app) fn on_remote_viewer_event(&mut self, event: RemoteViewerEvent) {
+        let Some(window_id) = self.remote_ui.as_ref().map(|session| session.window_id) else {
+            return;
+        };
+        let pane = self.focused_unconnected_pane(window_id);
         let Some(session) = &mut self.remote_ui else {
             return;
         };
-        let window_id = session.window_id;
         match (event, &mut session.phase) {
             (RemoteViewerEvent::ApprovalFailed(error), RemoteUiPhase::Devices(_)) => {
                 self.remote_ui = Some(RemoteUiSession::error(window_id, error));
             }
             (RemoteViewerEvent::Changed, RemoteUiPhase::Devices(menu)) => {
-                menu.refresh(&self.remote_viewer.known_list());
+                menu.show_pane(pane, &self.remote_viewer.known_list());
             }
             (RemoteViewerEvent::Changed, RemoteUiPhase::Linking(lease)) => {
                 if lease.problem().is_none() {
@@ -674,6 +700,7 @@ impl App {
             Key::Named(NamedKey::ArrowUp) => menu.move_up(),
             Key::Named(NamedKey::ArrowDown) => menu.move_down(),
             Key::Named(NamedKey::Enter) => match menu.choice() {
+                Some(DeviceChoice::Retry(pane_id)) => self.retry_remote_pane(window_id, pane_id),
                 Some(DeviceChoice::Open(name)) => self.open_device(window_id, &name),
                 Some(DeviceChoice::Approve(approval)) => {
                     self.show_remote_ui(window_id, RemoteUiPhase::Approval(approval));
@@ -689,7 +716,46 @@ impl App {
         self.request_window_redraw(window_id);
     }
 
+    pub(in crate::app) fn approval_area(&self, window_id: WindowId) -> Option<PaneRectApp> {
+        let session = self.remote_ui.as_ref()?;
+        (session.window_id == window_id && matches!(session.phase, RemoteUiPhase::Approval(_)))
+            .then(|| self.window_pane_bounds(window_id))
+    }
+
+    fn shows_whole_fingerprint(&self, window_id: WindowId, approval: &Approval) -> bool {
+        let Some(window) = self.windows.get(&window_id) else {
+            return false;
+        };
+        let area = self.window_pane_bounds(window_id);
+        let card = approval.snapshot();
+        let fingerprint = approval.fingerprint.to_string();
+        #[cfg(target_os = "macos")]
+        {
+            use crate::macos_overlay::{PaneRectPt, palette_shows_whole};
+            let scale = window.window.scale_factor();
+            let area = PaneRectPt::from_px(area.x, area.y, area.w, area.h, scale);
+            palette_shows_whole(area, &card, &fingerprint)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let Some(gpu) = &self.gpu else {
+                return false;
+            };
+            let metrics = gpu.fonts.get(window.font_px).metrics();
+            let grid = grid_size_for_pane_rect(area, metrics, self.padding);
+            noa_render::command_palette_layout(&card, grid.cols, grid.rows).is_some_and(|layout| {
+                layout.shown == card.rows.len() && usize::from(layout.inner) >= fingerprint.len()
+            })
+        }
+    }
+
     fn handle_approval_key(&mut self, window_id: WindowId, event: &KeyEvent) {
+        let is_legible = match self.remote_ui.as_ref().map(|session| &session.phase) {
+            Some(RemoteUiPhase::Approval(approval)) => {
+                self.shows_whole_fingerprint(window_id, approval)
+            }
+            _ => return,
+        };
         let Some(RemoteUiPhase::Approval(approval)) =
             self.remote_ui.as_mut().map(|session| &mut session.phase)
         else {
@@ -697,9 +763,9 @@ impl App {
         };
         match &event.logical_key {
             Key::Named(NamedKey::ArrowUp) => approval.choose(false),
-            Key::Named(NamedKey::ArrowDown) => approval.choose(true),
+            Key::Named(NamedKey::ArrowDown) => approval.choose(is_legible),
             Key::Named(NamedKey::Enter) => {
-                if approval.approves() {
+                if approval.approves() && is_legible {
                     let (name, fingerprint) = (approval.name.clone(), approval.fingerprint.clone());
                     self.remote_viewer.approve(name, fingerprint);
                 }
@@ -1009,8 +1075,8 @@ impl App {
 
     /// Pane-dnd P2-3 (review round 9): dismiss the `Attach Remote` retry UI
     /// when it references the moved `(window_id, pane_id)`. `RemoteUiPhase::
-    /// Retry` is the only phase that pins a specific pane, and its Enter
-    /// (`handle_remote_retry_key`) re-resolves that pane under `session.
+    /// Retry` and a `Devices` menu with a row for the pane pin it, and their
+    /// Enter (`retry_remote_pane`) re-resolves that pane under `session.
     /// window_id`; after a cross-tab move the pane no longer lives there, so
     /// Enter would error "Remote pane is no longer available" (source tab
     /// survives) or the overlay would dangle on a closed window (source tab
@@ -1030,10 +1096,14 @@ impl App {
     ) {
         let references = self.remote_ui.as_ref().is_some_and(|session| {
             session.window_id == window_id
-                && matches!(
-                    session.phase,
-                    RemoteUiPhase::Retry { pane_id: retry_pane, .. } if retry_pane == pane_id
-                )
+                && match &session.phase {
+                    RemoteUiPhase::Retry {
+                        pane_id: retry_pane,
+                        ..
+                    } => *retry_pane == pane_id,
+                    RemoteUiPhase::Devices(menu) => menu.is_about(pane_id),
+                    _ => false,
+                }
         });
         if references {
             self.remote_ui = None;
@@ -1099,9 +1169,12 @@ impl App {
                 } => Some(*pane_id),
                 _ => None,
             });
-        let Some(pane_id) = pane_id else {
-            return;
-        };
+        if let Some(pane_id) = pane_id {
+            self.retry_remote_pane(window_id, pane_id);
+        }
+    }
+
+    fn retry_remote_pane(&mut self, window_id: WindowId, pane_id: PaneId) {
         let retry_target = self
             .windows
             .get(&window_id)
@@ -1332,7 +1405,9 @@ impl App {
                 }
             }
             RemoteUiPhase::Devices(menu) => menu.snapshot(),
-            RemoteUiPhase::Approval(approval) => approval.snapshot(),
+            RemoteUiPhase::Approval(approval) => {
+                approval.snapshot_when(self.shows_whole_fingerprint(window_id, approval))
+            }
             RemoteUiPhase::Linking(lease) => status_snapshot(&link_problem(lease), "Esc to close"),
             RemoteUiPhase::Loading { message, .. } => status_snapshot(message, "Please wait"),
             RemoteUiPhase::Error { message } => status_snapshot(message, "Esc to close"),
@@ -1692,6 +1767,32 @@ mod tests {
         ] {
             assert!(!client_problem(&error).contains("peer"), "{error}");
         }
+    }
+
+    #[test]
+    fn the_device_list_names_the_focused_pane_unless_it_is_connected() {
+        use crate::remote_attach::RemoteAttachState;
+        let id = PaneId::new(7);
+        let row = |state: &RemoteAttachState, problem: Option<&str>| {
+            unconnected_pane(id, state, || problem.map(str::to_string))
+        };
+        assert_eq!(row(&RemoteAttachState::Connected, None), None);
+        let unconnected = |reconnecting: Option<&str>| {
+            Some(UnconnectedPane {
+                id,
+                reconnecting: reconnecting.map(str::to_string),
+            })
+        };
+        assert_eq!(row(&RemoteAttachState::Detached, None), unconnected(None));
+        let reconnecting = RemoteAttachState::Reconnecting {
+            attempt: 1,
+            delay: Duration::from_secs(1),
+        };
+        assert_eq!(
+            row(&reconnecting, Some("offline")),
+            unconnected(Some("offline"))
+        );
+        assert_eq!(row(&reconnecting, None), unconnected(Some("connecting")));
     }
 
     #[test]

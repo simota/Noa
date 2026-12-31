@@ -7,6 +7,7 @@ use noa_remote::device::PublicKey;
 use noa_render::{CommandPaletteSnapshot, PaletteRow};
 
 use super::*;
+use crate::split_tree::PaneId;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -445,6 +446,111 @@ fn a_changed_key_is_named_and_an_answer_for_the_earlier_key_approves_nothing() {
         "the host home now asks with another key; compare its fingerprint again"
     );
     assert_eq!(world.fake.store.list().unwrap().hosts[0].key, key('B'));
+}
+
+#[test]
+fn a_host_is_not_approved_where_its_fingerprint_is_not_shown_whole() {
+    for (key_changed, answers) in [(false, 2), (true, 3)] {
+        let approval = Approval {
+            name: name("home"),
+            fingerprint: key('B').fingerprint(),
+            key_changed,
+            approves: true,
+        };
+        let shown = approval.snapshot_when(true);
+        assert_eq!(selected(&shown), "Approve home");
+        let hidden = approval.snapshot_when(false);
+        assert_eq!(hidden.query, "Enlarge the window to approve");
+        assert_eq!(selected(&hidden), "Do not approve");
+        assert_eq!(rows(&hidden)[answers + 1], ("Approve home", "", false));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_small_area_does_not_show_a_whole_fingerprint() {
+    use crate::macos_overlay::{PaneRectPt, palette_shows_whole};
+    let area = |w, h| PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w,
+        h,
+    };
+    for (key_changed, lowest) in [(false, 211.0), (true, 237.0)] {
+        let approval = Approval {
+            name: name("home"),
+            fingerprint: key('B').fingerprint(),
+            key_changed,
+            approves: false,
+        };
+        let fingerprint = approval.fingerprint.to_string();
+        let shows = |w, h| palette_shows_whole(area(w, h), &approval.snapshot(), &fingerprint);
+        assert!(shows(720.0, 432.0));
+        assert!(shows(720.0, lowest));
+        assert!(!shows(720.0, lowest - 1.0));
+        assert!(!shows(720.0, 200.0));
+        assert!(!shows(300.0, 432.0));
+    }
+}
+
+#[test]
+fn every_device_can_be_reached_and_an_offline_one_is_not_opened() {
+    let mut world = World::new(NEVER);
+    let names = ["a", "b", "c", "d"];
+    for device in names {
+        world.approve(device, 'B');
+    }
+    world.lists(&names.map(|device| (device, 'B', false)));
+    world.shows(&names.map(|device| (device, "offline", false)));
+    let mut menu = world.menu();
+    for device in names {
+        assert_eq!(selected(&menu.snapshot()), device);
+        assert_eq!(menu.choice(), None);
+        menu.move_down();
+    }
+    assert_eq!(selected(&menu.snapshot()), "d");
+    menu.refresh(&world.viewer.known_list());
+    assert_eq!(selected(&menu.snapshot()), "d");
+    menu.move_up();
+    assert_eq!(selected(&menu.snapshot()), "c");
+}
+
+#[test]
+fn the_focused_pane_stands_above_the_devices_and_hides_none() {
+    let mut world = World::with_home_approved(NEVER);
+    world.shows(&[("home", "online", true)]);
+    let list = world.viewer.known_list();
+    let mut menu = DeviceMenu::new(&list, None);
+    let id = PaneId::new(7);
+    let pane = |reconnecting: Option<&str>| {
+        Some(UnconnectedPane {
+            id,
+            reconnecting: reconnecting.map(str::to_owned),
+        })
+    };
+    let home = Some(DeviceChoice::Open(name("home")));
+
+    menu.show_pane(pane(None), &list);
+    assert!(menu.is_about(id));
+    assert_eq!(menu.choice(), Some(DeviceChoice::Retry(id)));
+    menu.move_down();
+    assert_eq!(menu.choice(), home);
+    menu.move_up();
+    assert_eq!(menu.choice(), Some(DeviceChoice::Retry(id)));
+
+    menu.show_pane(pane(Some("offline")), &list);
+    assert_eq!(
+        rows(&menu.snapshot()),
+        [
+            ("This pane reconnects: offline", "", false),
+            ("home", "online", true),
+        ]
+    );
+    assert_eq!(menu.choice(), home);
+
+    menu.show_pane(None, &list);
+    assert!(!menu.is_about(id));
+    assert_eq!(rows(&menu.snapshot()), [("home", "online", true)]);
 }
 
 #[test]

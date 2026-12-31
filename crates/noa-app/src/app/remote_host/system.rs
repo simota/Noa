@@ -2,13 +2,15 @@ pub(super) trait SleepBlocker {
     fn set_blocked(&mut self, blocked: bool);
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::app) use linux::SystemWatch;
 #[cfg(target_os = "macos")]
 pub(super) use macos::IdleSleepAssertion;
 #[cfg(target_os = "macos")]
 pub(in crate::app) use macos::SystemWatch;
 #[cfg(not(target_os = "macos"))]
 pub(super) use other::IdleSleepAssertion;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(in crate::app) use other::SystemWatch;
 
 #[cfg(target_os = "macos")]
@@ -278,11 +280,278 @@ mod other {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(in crate::app) struct SystemWatch;
 
+    #[cfg(not(target_os = "linux"))]
     impl SystemWatch {
         pub(in crate::app::remote_host) fn new(_changed: Box<dyn Fn()>) -> Self {
             Self
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod changes {
+    use std::fs::File;
+    use std::io::{self, PipeReader, PipeWriter, Read};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::thread::JoinHandle;
+
+    pub(super) struct Changes<Route> {
+        pub(super) clock: Option<File>,
+        pub(super) network: Option<File>,
+        pub(super) route: Box<dyn Fn() -> Route + Send>,
+        pub(super) changed: Box<dyn Fn() + Send>,
+    }
+
+    pub(super) struct Watching {
+        ends: Option<PipeWriter>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            drop(self.ends.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl<Route: PartialEq + 'static> Changes<Route> {
+        pub(super) fn watch(self) -> io::Result<Watching> {
+            let (ended, ends) = io::pipe()?;
+            let thread = std::thread::Builder::new()
+                .name("noa-system-watch".to_owned())
+                .spawn(move || self.tell_until(&ended))?;
+            Ok(Watching {
+                ends: Some(ends),
+                thread: Some(thread),
+            })
+        }
+
+        fn tell_until(self, ended: &PipeReader) {
+            let mut known = (self.route)();
+            loop {
+                let ready = wait([
+                    ended.as_raw_fd(),
+                    self.clock.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                    self.network.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                ]);
+                let [has_ended, clock_was_set, network_spoke] = match ready {
+                    Ok(ready) => ready,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return log::warn!("system watch: {error}"),
+                };
+                if has_ended {
+                    return;
+                }
+                if clock_was_set {
+                    drain(self.clock.as_ref());
+                }
+                let mut has_moved = false;
+                if network_spoke {
+                    drain(self.network.as_ref());
+                    let route = (self.route)();
+                    has_moved = route != known;
+                    known = route;
+                }
+                if clock_was_set || has_moved {
+                    (self.changed)();
+                }
+            }
+        }
+    }
+
+    fn wait(files: [RawFd; 3]) -> io::Result<[bool; 3]> {
+        let mut polled = files.map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: `polled` holds three entries, and poll(2) skips a negative descriptor.
+        if unsafe { libc::poll(polled.as_mut_ptr(), 3, -1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(polled.map(|polled| polled.revents != 0))
+    }
+
+    fn drain(file: Option<&File>) {
+        let mut read = [0; 16 * 1024];
+        while file.is_some_and(|mut file| matches!(file.read(&mut read), Ok(1..))) {}
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        use super::*;
+
+        const DEADLINE: Duration = Duration::from_secs(120);
+
+        fn source() -> (UnixDatagram, Option<File>) {
+            let (speaks, hears) = UnixDatagram::pair().unwrap();
+            hears.set_nonblocking(true).unwrap();
+            (speaks, Some(File::from(OwnedFd::from(hears))))
+        }
+
+        #[test]
+        fn a_resume_and_another_route_are_told_and_other_network_news_is_not() {
+            let (clock, clock_source) = source();
+            let (network, network_source) = source();
+            let route = Arc::new(AtomicU32::new(1));
+            let (tells, told) = mpsc::channel();
+            let (asks, asked) = mpsc::channel();
+            let watching = Changes {
+                clock: clock_source,
+                network: network_source,
+                route: Box::new({
+                    let route = Arc::clone(&route);
+                    move || {
+                        let now = route.load(Ordering::SeqCst);
+                        asks.send(()).unwrap();
+                        now
+                    }
+                }),
+                changed: Box::new(move || tells.send(()).unwrap()),
+            }
+            .watch()
+            .unwrap();
+            asked.recv_timeout(DEADLINE).unwrap();
+
+            clock.send(b"resumed").unwrap();
+            told.recv_timeout(DEADLINE).unwrap();
+
+            network.send(b"same route").unwrap();
+            asked.recv_timeout(DEADLINE).unwrap();
+            route.store(2, Ordering::SeqCst);
+            network.send(b"other route").unwrap();
+            told.recv_timeout(DEADLINE).unwrap();
+
+            drop(watching);
+            assert_eq!(told.try_iter().count(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::File;
+    use std::io;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    use super::changes::{Changes, Watching};
+
+    /// RFC 5737 and RFC 3849 reserve these for documentation. Connecting a UDP
+    /// socket sends nothing and lets the kernel choose the route.
+    const OUTSIDE: [IpAddr; 2] = [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+    ];
+
+    pub(in crate::app) struct SystemWatch(Option<Watching>);
+
+    impl SystemWatch {
+        pub(in crate::app::remote_host) fn new(changed: Box<dyn Fn() + Send>) -> Self {
+            let watching = Changes {
+                clock: or_warn(clock()),
+                network: or_warn(network()),
+                route: Box::new(|| OUTSIDE.map(source_address)),
+                changed,
+            }
+            .watch();
+            Self(or_warn(watching))
+        }
+    }
+
+    fn or_warn<T>(result: io::Result<T>) -> Option<T> {
+        result
+            .inspect_err(|error| log::warn!("system watch: {error}"))
+            .ok()
+    }
+
+    fn source_address(outside: IpAddr) -> Option<IpAddr> {
+        let any: IpAddr = match outside {
+            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let socket = UdpSocket::bind((any, 0)).ok()?;
+        socket.connect((outside, 9)).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    }
+
+    fn owned(fd: RawFd) -> io::Result<File> {
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the caller just made `fd` and hands it over.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// timerfd_create(2): with `TFD_TIMER_CANCEL_ON_SET` the timer becomes readable
+    /// when the realtime clock jumps, which it does on resume from suspend.
+    fn clock() -> io::Result<File> {
+        let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+        // SAFETY: timerfd_create takes no pointers.
+        let timer = owned(unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, flags) })?;
+        let never = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: libc::time_t::MAX,
+                tv_nsec: 0,
+            },
+        };
+        let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+        // SAFETY: `never` outlives the call, and the old value may be null.
+        let set = unsafe {
+            libc::timerfd_settime(timer.as_raw_fd(), flags, &never, std::ptr::null_mut())
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(timer)
+    }
+
+    /// rtnetlink(7) sends these groups a message for each change of an address or a route.
+    fn network() -> io::Result<File> {
+        let kind = libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        // SAFETY: socket takes no pointers.
+        let socket = owned(unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_ROUTE) })?;
+        // SAFETY: all fields of sockaddr_nl may be zero.
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_groups = (libc::RTMGRP_IPV4_IFADDR
+            | libc::RTMGRP_IPV4_ROUTE
+            | libc::RTMGRP_IPV6_IFADDR
+            | libc::RTMGRP_IPV6_ROUTE) as u32;
+        let length = std::mem::size_of_val(&address) as libc::socklen_t;
+        // SAFETY: `address` is a sockaddr_nl of `length` bytes that outlives the call.
+        let bound = unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), length) };
+        if bound < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(socket)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_kernel_offers_both_sources_and_a_watch_on_them_ends() {
+            clock().unwrap();
+            network().unwrap();
+            let watch = SystemWatch::new(Box::new(|| {}));
+            assert!(watch.0.is_some());
         }
     }
 }

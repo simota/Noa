@@ -85,6 +85,7 @@ use crate::macos_overlay::model::{
     QUERY_ROW_H, TITLE_PROMPT_H, TITLE_PROMPT_WIDTH,
 };
 const CARD_RADIUS: f64 = 12.0;
+const PALETTE_TITLE_FONT: f64 = 13.0;
 const SCRIM_ALPHA: f64 = 0.25;
 
 /// Balance a `+1` (alloc/init) object that a superview now retains:
@@ -711,6 +712,23 @@ unsafe fn wrapped_text_height(text: &str, font: *mut AnyObject, width: f64) -> f
     }
 }
 
+pub(in crate::macos_overlay) fn palette_title_width(title: &str) -> f64 {
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(10_000.0, 17.0));
+    unsafe {
+        let font = system_font(PALETTE_TITLE_FONT, WEIGHT_REGULAR);
+        let label = make_label(title, font, std::ptr::null_mut(), bounds);
+        if label.is_null() {
+            return f64::INFINITY;
+        }
+        let cell: *mut AnyObject = msg_send![label, cell];
+        if cell.is_null() {
+            return f64::INFINITY;
+        }
+        let size: NSSize = msg_send![cell, cellSize];
+        size.width.ceil()
+    }
+}
+
 /// Cut `label`'s text at its start instead of its end — for a value being
 /// typed into, so the caret and the latest characters stay visible.
 unsafe fn truncate_head(label: *mut AnyObject) {
@@ -1146,7 +1164,7 @@ pub(in crate::macos_overlay) fn rebuild_palette(
                         let title_label = make_match_label(
                             title,
                             match_positions,
-                            13.0,
+                            PALETTE_TITLE_FONT,
                             title_fg,
                             match_accent,
                             title_frame,

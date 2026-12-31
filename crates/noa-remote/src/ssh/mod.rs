@@ -10,12 +10,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::device::InvalidUserName;
+pub use crate::device::UserName;
 pub use client::{Client, DeviceLink, HubAddress, HubLink};
 pub use files::PrivateDir;
 pub use key::{DeviceKey, fingerprint};
 pub use process::Process;
 pub use sshd::{ForceCommandEndingWithStdin, InnerSshd, SshdSession};
-pub use user::UserName;
 
 const SSH: &str = "/usr/bin/ssh";
 const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
@@ -45,8 +46,8 @@ pub enum SshError {
     NotASocket(PathBuf),
     #[error("a hub address is [user@]host[:port], with an IPv6 host in brackets")]
     InvalidHubAddress,
-    #[error("a user name is made of a-z, A-Z, 0-9, '.', '_' and '-', and does not start with '-'")]
-    InvalidUserName,
+    #[error(transparent)]
+    InvalidUserName(#[from] InvalidUserName),
     #[error("a forced command has no control characters")]
     InvalidForceCommand,
     #[error("{SSHD} does not exist: install the package openssh-server")]

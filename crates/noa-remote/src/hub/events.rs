@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::wire::DialId;
 use super::{Doing, HubError};
-use crate::device::{DeviceName, PublicKey};
+use crate::device::{DeviceName, PublicKey, UserName};
 
 const QUEUED_EVENTS: usize = 64;
 const FLUSH_TIME: Duration = Duration::from_secs(1);
@@ -31,6 +31,7 @@ pub(super) enum Event {
 pub(super) struct ListedDevice {
     pub(super) device: DeviceName,
     pub(super) key: PublicKey,
+    pub(super) user: UserName,
     pub(super) online: bool,
 }
 

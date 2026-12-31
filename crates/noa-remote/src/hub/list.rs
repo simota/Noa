@@ -32,7 +32,7 @@ pub(super) fn run(run_dir: &RunDir, home: &Path) -> Result<(), HubError> {
     }
 }
 
-fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, HubError> {
+pub(super) fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, HubError> {
     read_registry(home)?
         .devices()
         .iter()
@@ -40,6 +40,7 @@ fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, HubError> {
             Ok(ListedDevice {
                 device: device.name.clone(),
                 key: device.key.clone(),
+                user: device.user.clone(),
                 online: run_dir
                     .is_online(&device.name)
                     .doing("cannot check a device's lock")?,

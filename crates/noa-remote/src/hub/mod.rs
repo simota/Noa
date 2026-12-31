@@ -49,7 +49,7 @@ impl Command {
 pub enum HubError {
     #[error(
         "usage: noa-hub enroll --name NAME --key KEY [--replace] | revoke NAME | devices | \
-         session --device NAME"
+         session --device NAME --key BASE64"
     )]
     Usage,
     #[error(transparent)]
@@ -66,6 +66,8 @@ pub enum HubError {
     NoHome,
     #[error("{0} is not registered with one key in ~/.ssh/authorized_keys")]
     Unregistered(DeviceName),
+    #[error("{0} is registered with another key than the one of this session")]
+    OtherKey(DeviceName),
     #[error("{0} is offline")]
     Offline(DeviceName),
     #[error("refused: {0}")]
@@ -105,27 +107,29 @@ impl<T> Doing<T> for io::Result<T> {
     }
 }
 
-pub fn session(device: &DeviceName, command: Command, home: &Path) -> Result<(), HubError> {
+pub fn session(device: &Device, command: Command, home: &Path) -> Result<(), HubError> {
     registered(&read_registry(home)?, device)?;
     let run_dir = RunDir::open(home)?;
     let _open = run_dir
-        .hold_session(device)
+        .hold_session(&device.name)
         .doing("cannot lock the session")?;
     let registry = read_registry(home)?;
     let caller = registered(&registry, device)?;
     match command {
-        Command::Register => register::run(&run_dir, device),
+        Command::Register => register::run(&run_dir, &device.name),
         Command::Dial(target) if registry.get(&target).is_none() => Err(HubError::Offline(target)),
         Command::Dial(target) => client::dial(&run_dir, caller, &target),
-        Command::Accept(id) => client::accept(&run_dir, device, id),
+        Command::Accept(id) => client::accept(&run_dir, &device.name, id),
         Command::List => list::run(&run_dir, home),
     }
 }
 
-fn registered<'a>(registry: &'a Registry, device: &DeviceName) -> Result<&'a Device, HubError> {
-    registry
-        .get(device)
-        .ok_or_else(|| HubError::Unregistered(device.clone()))
+fn registered<'a>(registry: &'a Registry, device: &Device) -> Result<&'a Device, HubError> {
+    match registry.get(&device.name) {
+        Some(found) if found.key == device.key => Ok(found),
+        Some(_) => Err(HubError::OtherKey(device.name.clone())),
+        None => Err(HubError::Unregistered(device.name.clone())),
+    }
 }
 
 fn read_registry(home: &Path) -> Result<Registry, HubError> {

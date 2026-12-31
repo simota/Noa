@@ -47,12 +47,14 @@ fn device_line(line: &str) -> Option<Device> {
         .unwrap_or(line)
         .strip_prefix("restrict,command=\"")?
         .split_once("\" ")?;
-    let (executable, name) = command.rsplit_once(" session --device ")?;
-    let ours = executable == "noa-hub" || QuotedExecutable::is_quoted(executable);
-    ours.then_some(Device {
+    let (executable, device) = command.rsplit_once(" session --device ")?;
+    let (name, session_key) = device.split_once(" --key ")?;
+    let device = Device {
         name: name.parse().ok()?,
         key: key.parse().ok()?,
-    })
+    };
+    let ours = executable == "noa-hub" || QuotedExecutable::is_quoted(executable);
+    (ours && session_key == device.key.base64()).then_some(device)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,8 +129,10 @@ pub fn enroll(
         return Err(EnrollError::KeyTaken);
     }
     let new = format!(
-        "restrict,command=\"{executable} session --device {}\" {}",
-        device.name, device.key
+        "restrict,command=\"{executable} session --device {} --key {}\" {}",
+        device.name,
+        device.key.base64(),
+        device.key
     );
     let named: Vec<Device> = lines
         .iter()
@@ -200,7 +204,8 @@ mod tests {
     }
 
     fn line(name: &str, key: &str) -> String {
-        format!("restrict,command=\"noa-hub session --device {name}\" {key}")
+        let base64 = key.strip_prefix("ssh-ed25519 ").unwrap();
+        format!("restrict,command=\"noa-hub session --device {name} --key {base64}\" {key}")
     }
 
     fn names(registry: &Registry) -> Vec<String> {
@@ -236,6 +241,22 @@ mod tests {
         assert_eq!(names(&registry), ["home-mini", "office"]);
         let office = registry.get(&"office".parse().unwrap()).unwrap();
         assert_eq!(office.key.to_string(), key('E'));
+    }
+
+    #[test]
+    fn a_line_whose_two_keys_differ_or_that_names_one_is_no_device() {
+        let good = line("home", &key('B'));
+        assert_eq!(names(&Registry::parse(&good)), ["home"]);
+        let (command, _) = good.split_once("\" ").unwrap();
+        let (without_key, _) = command.split_once(" --key ").unwrap();
+        for bad in [
+            format!("{command}\" {}", key('C')),
+            format!("{command} \" {}", key('B')),
+            format!("{without_key}\" {}", key('B')),
+            format!("{without_key} --key \" {}", key('B')),
+        ] {
+            assert_eq!(Registry::parse(&bad).devices(), [], "{bad}");
+        }
     }
 
     #[test]

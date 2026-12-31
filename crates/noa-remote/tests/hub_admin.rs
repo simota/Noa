@@ -28,6 +28,19 @@ fn key(symbol: char) -> String {
     )
 }
 
+fn base64(key: &str) -> &str {
+    key.strip_prefix("ssh-ed25519 ").unwrap()
+}
+
+fn usual_key(device: &str) -> String {
+    key(match device {
+        "home" => 'B',
+        "office" => 'C',
+        "other" => 'D',
+        _ => panic!("{device} has no usual key"),
+    })
+}
+
 fn hub_path() -> String {
     let path = fs::canonicalize(HUB).unwrap();
     let path = path.to_str().unwrap();
@@ -41,8 +54,9 @@ fn hub_path() -> String {
 
 fn line(name: &str, key: &str) -> String {
     format!(
-        "restrict,command=\"{} session --device {name}\" {key}",
-        hub_path()
+        "restrict,command=\"{} session --device {name} --key {}\" {key}",
+        hub_path(),
+        base64(key)
     )
 }
 
@@ -132,8 +146,17 @@ impl Home {
         self.hub(&["enroll", "--name", name, "--key", key, "--replace"])
     }
 
+    fn list_by_the_forced_command_of(&self, line: &str) -> Ended {
+        let command = line.split('"').nth(1).unwrap();
+        let mut shell = self.command_of(Path::new("/bin/sh"), &["-c", command]);
+        shell.env("SSH_ORIGINAL_COMMAND", "noa-hub list");
+        Ended(shell.output().unwrap())
+    }
+
     fn session(&self, device: &str, command: &str) -> Session {
-        let mut hub = self.command_of(Path::new(HUB), &["session", "--device", device]);
+        let key = usual_key(device);
+        let arguments = ["session", "--device", device, "--key", base64(&key)];
+        let mut hub = self.command_of(Path::new(HUB), &arguments);
         hub.env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped());
         Session::new(hub.spawn().unwrap())
@@ -302,11 +325,7 @@ fn sh_runs_the_command_of_the_written_line() {
     let hub = copy_of_hub(&home, "a $dir; with spaces");
     let arguments = ["enroll", "--name", "home", "--key", KNOWN_KEY];
     Ended(home.command_of(&hub, &arguments).output().unwrap()).succeeds();
-    let text = home.keys();
-    let command = text.split('"').nth(1).unwrap();
-    let mut shell = home.command_of(Path::new("/bin/sh"), &["-c", command]);
-    shell.env("SSH_ORIGINAL_COMMAND", "noa-hub list");
-    let listed = Ended(shell.output().unwrap()).succeeds();
+    let listed = home.list_by_the_forced_command_of(&home.keys()).succeeds();
     let event: Value = serde_json::from_slice(&listed).unwrap();
     assert_eq!(event["devices"][0]["device"], "home");
 }
@@ -355,10 +374,51 @@ fn a_name_changes_its_key_only_with_replace() {
     let mut old = home.register("home");
     let mut other = home.register("office");
     home.replace("home", &key('D')).succeeds();
-    assert_eq!(home.keys(), text.replace(&key('B'), &key('D')));
+    assert_eq!(
+        home.keys(),
+        text.replace(base64(&key('B')), base64(&key('D')))
+    );
     assert_eq!(old.ends_within(DEADLINE).signal(), Some(libc::SIGKILL));
     assert!(other.child.try_wait().unwrap().is_none());
-    home.register("home");
+}
+
+#[test]
+fn a_connection_of_an_old_key_starts_no_session_under_the_name() {
+    let home = Home::enrolled(&[("home", 'B')]);
+    let old_line = home.keys();
+    home.list_by_the_forced_command_of(&old_line).succeeds();
+
+    home.replace("home", &key('C')).succeeds();
+    let replaced_line = home.keys();
+    home.list_by_the_forced_command_of(&old_line)
+        .fails(1, "another key");
+    home.list_by_the_forced_command_of(&replaced_line)
+        .succeeds();
+
+    home.hub(&["revoke", "home"]).succeeds();
+    home.list_by_the_forced_command_of(&replaced_line)
+        .fails(1, "not registered");
+    home.enroll("home", &key('D')).succeeds();
+    for line in [&old_line, &replaced_line] {
+        home.list_by_the_forced_command_of(line)
+            .fails(1, "another key");
+    }
+    home.list_by_the_forced_command_of(&home.keys()).succeeds();
+}
+
+#[test]
+fn a_line_whose_two_keys_differ_is_no_device() {
+    let mixed = line("home", &key('B')).replace(&key('B'), &key('C'));
+    assert!(mixed.contains(base64(&key('B'))) && mixed.ends_with(&key('C')));
+    let home = Home::with_keys(&mixed);
+    home.list_by_the_forced_command_of(&mixed)
+        .fails(1, "not registered");
+    assert_eq!(
+        home.hub(&["devices"]).succeeds(),
+        b"{\"event\":\"devices\",\"devices\":[]}\n"
+    );
+    home.hub(&["revoke", "home"]).fails(1, "not registered");
+    assert_eq!(home.keys(), mixed);
 }
 
 #[test]

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use noa_remote::device::DeviceName;
+use noa_remote::device::PublicKey;
 use noa_remote::hub::{self, Command, HubError};
 use noa_remote::registry::Device;
 
@@ -25,7 +25,7 @@ fn run() -> Result<(), HubError> {
         .map_err(|_| HubError::Usage)?;
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
-        ["session", "--device", name] => session(name),
+        ["session", "--device", name, "--key", base64] => session(name, base64),
         ["enroll", options @ ..] => enroll(options),
         ["revoke", name] => hub::revoke(&name.parse()?, &home()?),
         ["devices"] => hub::devices(&home()?),
@@ -33,8 +33,11 @@ fn run() -> Result<(), HubError> {
     }
 }
 
-fn session(name: &str) -> Result<(), HubError> {
-    let device: DeviceName = name.parse().map_err(|_| HubError::Usage)?;
+fn session(name: &str, base64: &str) -> Result<(), HubError> {
+    let device = Device {
+        name: name.parse().map_err(|_| HubError::Usage)?,
+        key: PublicKey::from_base64(base64).map_err(|_| HubError::Usage)?,
+    };
     let command = env::var("SSH_ORIGINAL_COMMAND")
         .ok()
         .and_then(|text| Command::parse(&text))

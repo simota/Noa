@@ -1678,6 +1678,39 @@ mod tests {
     }
 
     #[test]
+    fn an_address_an_older_noa_saved_for_a_host_called_device_is_retried_as_that_address() {
+        let session = session::parse(
+            r#"{"version":4,"focused_window":0,"windows":[{"frame":null,"focused_tab":0,
+            "tabs":[{"focused_leaf":0,"title":null,"split":{"type":"leaf","cwd":null,
+            "remote":{"endpoint":"device:61771","pane_id":19,"cached_title":null}}}]}]}"#,
+        )
+        .unwrap();
+        let saved = session.windows[0].tabs[0]
+            .split
+            .first_leaf_remote()
+            .unwrap();
+        let detached = crate::remote_attach::RemoteAttachState::Detached;
+
+        let RemoteRetryGate::Warn(endpoint) =
+            remote_retry_gate(&detached, &saved.endpoint, Some("token"))
+        else {
+            panic!("an address outside this machine must be confirmed first");
+        };
+        assert!(
+            endpoint
+                .control_url()
+                .eq_ignore_ascii_case("ws://device:61771/")
+        );
+
+        let place = RemotePlace::Address(endpoint);
+        assert_eq!(place.to_string(), saved.endpoint);
+        assert!(matches!(
+            remote_target(place, 19, Some("token"), &DeviceLinks::new()),
+            Ok(RemoteTarget::Address(_))
+        ));
+    }
+
+    #[test]
     fn empty_picker_exposes_creation_and_never_turns_enter_into_retry() {
         let picker = RemotePicker::new(
             Vec::new(),

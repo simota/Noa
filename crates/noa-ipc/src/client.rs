@@ -761,7 +761,7 @@ impl Client {
                         Ok(NotificationRead::Kept)
                     }
                     Err(value) => {
-                        self.unreadable_message |= !is_answer(&value);
+                        self.unreadable_message |= !is_answer(value);
                         Ok(NotificationRead::Skipped)
                     }
                 }
@@ -946,7 +946,7 @@ impl Client {
                     // outside this request's contract.
                     ResponseStep::Skip => {
                         self.unreadable_message |=
-                            !serde_json::from_str(&text).is_ok_and(|value| is_answer(&value));
+                            !serde_json::from_str(&text).is_ok_and(is_answer);
                     }
                     ResponseStep::Done(result) => return result,
                 },
@@ -1444,32 +1444,15 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
     if response.id.as_u64() != Some(id) {
         return ResponseStep::Skip;
     }
-    if response.jsonrpc.as_deref() != Some("2.0") {
-        return protocol_error("control response has an invalid jsonrpc version");
-    }
-    if let Some(error) = response.error {
-        if error.code == ErrorCode::StaleRevision.code()
-            && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
-        {
-            return ResponseStep::Done(Err(ClientError::StaleRevision { current }));
-        }
-        return ResponseStep::Done(Err(ClientError::Rpc {
-            code: error.code,
-            message: error.message,
-        }));
-    }
-    let Some(result) = response.result else {
-        return protocol_error("control response has no result");
-    };
-    match serde_json::from_value(result) {
-        Ok(result) => ResponseStep::Done(Ok(result)),
-        Err(_) => protocol_error("control result has an invalid shape"),
-    }
+    ResponseStep::Done(response.outcome())
 }
 
-fn is_answer(message: &Value) -> bool {
-    message.get("id").is_some_and(Value::is_u64)
-        && (message.get("result").is_some() || message.get("error").is_some())
+fn is_answer(message: Value) -> bool {
+    message.get("method").is_none()
+        && RpcResponse::from_value(message).is_ok_and(|response| {
+            response.id.is_u64()
+                && !matches!(response.outcome::<Value>(), Err(ClientError::Protocol(_)))
+        })
 }
 
 /// A JSON-RPC notification (a `method` and no `id`), or the value back for
@@ -1574,6 +1557,28 @@ impl RpcResponse {
             result: Some(field("result")).filter(|result| !result.is_null()),
             error: serde_json::from_value(field("error"))?,
         })
+    }
+
+    fn outcome<T: DeserializeOwned>(self) -> Result<T, ClientError> {
+        let invalid = |message: &str| Err(ClientError::Protocol(message.to_string()));
+        if self.jsonrpc.as_deref() != Some("2.0") {
+            return invalid("control response has an invalid jsonrpc version");
+        }
+        if let Some(error) = self.error {
+            if error.code == ErrorCode::StaleRevision.code()
+                && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
+            {
+                return Err(ClientError::StaleRevision { current });
+            }
+            return Err(ClientError::Rpc {
+                code: error.code,
+                message: error.message,
+            });
+        }
+        let Some(result) = self.result else {
+            return invalid("control response has no result");
+        };
+        serde_json::from_value(result).or_else(|_| invalid("control result has an invalid shape"))
     }
 }
 
@@ -2773,6 +2778,26 @@ mod tests {
             Ok(Some(Notification::Other { method, .. })) if method == "noa.last"
         ));
         assert!(matches!(client.received_notification(), Ok(None)));
+    }
+
+    #[test]
+    fn only_a_result_or_an_error_under_a_number_is_an_answer() {
+        let error = serde_json::json!({ "code": -32021, "message": "", "data": { "revision": 8 } });
+        for answer in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
+        ] {
+            assert!(is_answer(answer.clone()), "{answer}");
+        }
+        for other in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1 }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": null }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": "no" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": "1", "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "noa.layout", "result": {} }),
+        ] {
+            assert!(!is_answer(other.clone()), "{other}");
+        }
     }
 
     #[cfg(unix)]

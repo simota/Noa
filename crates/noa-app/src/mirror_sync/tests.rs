@@ -489,6 +489,12 @@ fn a_message_that_is_no_notification_and_no_answer_lists_again() {
     drop(opens);
     assert_eq!(next(&answer), Ok(applied(2)));
     assert_eq!(next(&events), replaced(vec![window(1, 4)]));
+
+    let without_an_error =
+        r#"{"jsonrpc":"2.0","id":1,"method":"noa.layout","params":{"windows":[]},"error":null}"#;
+    *host.windows.windows.lock() = vec![window(1, 5)];
+    host.sends(&[without_an_error]);
+    assert_eq!(next(&events), replaced(vec![window(1, 5)]));
 }
 
 #[test]
@@ -798,6 +804,70 @@ fn a_waiting_ratio_is_replaced_across_changes_that_leave_its_divider_alone() {
             move_pane,
             ratio(1, &[], 0.8),
         ]
+    );
+}
+
+#[test]
+fn a_waiting_ratio_is_replaced_across_a_pane_moved_within_another_window() {
+    let revision = AtomicUsize::new(7);
+    let (opens, silence) = gate();
+    let host = Host::with(
+        "elsewhere",
+        Windows {
+            windows: Mutex::new(vec![window(1, 7), window(2, 1), window(3, 1)]),
+            on_apply: Box::new(move |expected, change| {
+                silence();
+                if !matches!(change, LayoutChange::SetRatio { .. }) {
+                    return Ok(applied(2));
+                }
+                let current = revision.load(Ordering::Acquire) as u64;
+                if expected != Some(current) {
+                    return Err(IpcError::StaleRevision { current });
+                }
+                revision.fetch_add(1, Ordering::AcqRel);
+                Ok(applied(current + 1))
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("elsewhere");
+    let (sync, events) = follow(&link);
+    next(&events);
+    let mut joined = window(2, 2);
+    joined.tabs.extend(window(3, 1).tabs);
+    host.broadcaster
+        .broadcast_layout(vec![joined.clone()], vec![3]);
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Changed {
+            windows: vec![joined],
+            removed: vec![3],
+        }
+    );
+
+    let title = LayoutChange::SetTitle {
+        window_id: WireId(2),
+        title: None,
+    };
+    let sent = apply_to(2, &sync, None, title.clone());
+    wait_until("the first change", || host.windows.applied().len() == 1);
+    let old = apply(&sync, Some(7), ratio(1, &[], 0.2));
+    let move_pane = LayoutChange::MovePane {
+        pane_id: WireId(20),
+        target_pane_id: WireId(30),
+        edge: noa_ipc::layout::PaneSide::Left,
+    };
+    let moved = apply_to(2, &sync, None, move_pane.clone());
+    let last = apply(&sync, Some(7), ratio(1, &[], 0.7));
+    assert_eq!(old.try_recv(), Ok(Err(ApplyError::Superseded)));
+
+    drop(opens);
+    assert_eq!(next(&sent), Ok(applied(2)));
+    assert_eq!(next(&moved), Ok(applied(2)));
+    assert_eq!(next(&last), Ok(applied(8)));
+    assert_eq!(
+        host.windows.applied(),
+        [title, move_pane, ratio(1, &[], 0.7)]
     );
 }
 

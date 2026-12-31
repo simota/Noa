@@ -1,7 +1,7 @@
 //! Follows the windows of one remote device over one connection
 //! (`docs/specs/remote-control.md` §4.5, §5.1).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -18,6 +18,7 @@ use noa_ipc::{
 };
 use parking_lot::Mutex;
 
+use crate::mirror::tab_panes;
 use crate::remote_attach::{DeviceLink, LinkAccess, reconnect_delay};
 
 #[cfg(test)]
@@ -125,7 +126,8 @@ impl MirrorSync {
             drop(state);
             return (order.reply)(Err(ApplyError::Away));
         }
-        let superseded = state.waiting.push(order);
+        let State { waiting, homes, .. } = &mut *state;
+        let superseded = waiting.push(order, homes);
         drop(state);
         self.shared.wake();
         if let Some(superseded) = superseded {
@@ -159,7 +161,11 @@ impl Order {
         }
     }
 
-    fn may_reshape(&self, group: WireId, tab: WireId) -> bool {
+    fn may_reshape(&self, group: WireId, tab: WireId, homes: &Homes) -> bool {
+        let is_in_group = |pane: &WireId| {
+            let sent_to = self.params.window_group_id;
+            homes.0.get(&pane.0).map_or(sent_to, |home| WireId(*home)) == group
+        };
         match &self.params.change {
             LayoutChange::SetRatio { .. }
             | LayoutChange::SetTitle { .. }
@@ -169,10 +175,32 @@ impl Order {
             | LayoutChange::NewWindow { .. } => false,
             LayoutChange::Equalize { window_id }
             | LayoutChange::MoveTabToNewWindow { window_id } => *window_id == tab,
-            LayoutChange::Float { .. } | LayoutChange::Split { .. } => {
-                self.params.window_group_id == group
-            }
-            LayoutChange::MovePane { .. } => true,
+            LayoutChange::Float { pane_id, .. }
+            | LayoutChange::Split {
+                from_pane_id: pane_id,
+                ..
+            } => is_in_group(pane_id),
+            LayoutChange::MovePane {
+                pane_id,
+                target_pane_id,
+                ..
+            } => is_in_group(pane_id) || is_in_group(target_pane_id),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Homes(HashMap<u64, u64>);
+
+impl Homes {
+    fn change(&mut self, windows: &[WindowLayout], removed: &[u64]) {
+        self.0.retain(|_, home| {
+            !removed.contains(home) && windows.iter().all(|now| now.window_group_id.0 != *home)
+        });
+        for window in windows {
+            let panes = window.tabs.iter().flat_map(tab_panes);
+            self.0
+                .extend(panes.map(|pane| (pane, window.window_group_id.0)));
         }
     }
 }
@@ -181,14 +209,14 @@ impl Order {
 struct Waiting(VecDeque<Order>);
 
 impl Waiting {
-    fn push(&mut self, order: Order) -> Option<Order> {
+    fn push(&mut self, order: Order, homes: &Homes) -> Option<Order> {
         let superseded = order.divider().and_then(|divider| {
             let (group, tab, _) = divider;
             self.0
                 .iter()
                 .enumerate()
                 .rev()
-                .take_while(|(_, earlier)| !earlier.may_reshape(group, tab))
+                .take_while(|(_, earlier)| !earlier.may_reshape(group, tab, homes))
                 .find(|(_, earlier)| earlier.divider() == Some(divider))
                 .map(|(at, _)| at)
         });
@@ -203,6 +231,7 @@ struct State {
     stopped: bool,
     takes_orders: bool,
     waiting: Waiting,
+    homes: Homes,
     connection: Option<Connection>,
 }
 
@@ -317,7 +346,11 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                         must_list = false;
                         last_listing_was_unreadable = false;
                         self.failures = 0;
-                        self.shared.state.lock().takes_orders = true;
+                        let mut state = self.shared.state.lock();
+                        state.takes_orders = true;
+                        state.homes = Homes::default();
+                        state.homes.change(&windows, &[]);
+                        drop(state);
                         self.tell(MirrorEvent::Replaced {
                             instance: client.server_instance_id().to_owned(),
                             windows,
@@ -341,7 +374,12 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                     windows,
                     removed_window_group_ids: removed,
                     dropped: false,
-                })) => self.tell(MirrorEvent::Changed { windows, removed }),
+                })) => {
+                    let mut state = self.shared.state.lock();
+                    state.homes.change(&windows, &removed);
+                    drop(state);
+                    self.tell(MirrorEvent::Changed { windows, removed });
+                }
                 Ok(Some(notification)) => must_list = notification.dropped(),
                 Ok(None) if sent => {}
                 Ok(None) => {

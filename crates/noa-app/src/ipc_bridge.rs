@@ -1645,6 +1645,7 @@ mod tests {
             next_request: Arc::default(),
             timeline: None,
             widgets: None,
+            clients: OpenSessions::new(Arc::new(|_| true)),
         };
         backend.hand_over_attach(pane, 2).unwrap();
         attach.shutdown();
@@ -1730,6 +1731,7 @@ mod tests {
                 next_request: Arc::default(),
                 timeline: None,
                 widgets: None,
+                clients: OpenSessions::new(Arc::new(|_| true)),
             }),
             noa_ipc::Broadcaster::new(),
         )

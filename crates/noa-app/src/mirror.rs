@@ -285,13 +285,13 @@ impl DeviceMirror {
             .placed_tabs(&places)
             .find(|(_, _, candidate)| candidate.window_id.0 == tab)?;
         let shows_any = |node: &LayoutNode| {
-            split_panes(node)
+            split_panes([node])
                 .into_iter()
                 .any(|pane| places.holds(layout, pane) && !self.hidden.contains_key(&pane))
         };
         let mut local_steps = local_path.iter();
         let mut path = Vec::new();
-        let mut node = &layout.root;
+        let mut node = layout.root.as_ref()?;
         loop {
             let LayoutNode::Split { first, second, .. } = node else {
                 return None;
@@ -436,7 +436,8 @@ impl DeviceMirror {
                 .iter()
                 .filter_map(|float| Some(local_float(float, local(float.pane_id.0)?)))
                 .collect();
-            let (tree, float_filling_the_tab) = match local_tree(&tab.root, &local) {
+            let tree = tab.root.as_ref().and_then(|root| local_tree(root, &local));
+            let (tree, float_filling_the_tab) = match tree {
                 Some(tree) => (tree, None),
                 None if floats.is_empty() => continue,
                 None => {
@@ -516,7 +517,7 @@ fn check_fractions_and_size(tab: &TabLayout) -> Result<(), LayoutFault> {
     let id = tab.window_id.0;
     let is_fraction = |value: &f64| (0.0..=1.0).contains(value);
     let mut panes = 0;
-    let mut nodes = vec![(&tab.root, 0)];
+    let mut nodes: Vec<_> = tab.root.iter().map(|root| (root, 0)).collect();
     while let Some((node, depth)) = nodes.pop() {
         if depth > MAX_SPLIT_PATH_LEN {
             return Err(LayoutFault::TreeTooDeep(id));
@@ -551,7 +552,7 @@ fn check_fractions_and_size(tab: &TabLayout) -> Result<(), LayoutFault> {
 }
 
 fn drop_without_recursion(layout: WindowLayout) {
-    let mut nodes: Vec<LayoutNode> = layout.tabs.into_iter().map(|tab| tab.root).collect();
+    let mut nodes: Vec<LayoutNode> = layout.tabs.into_iter().filter_map(|tab| tab.root).collect();
     while let Some(node) = nodes.pop() {
         if let LayoutNode::Split { first, second, .. } = node {
             nodes.push(*first);
@@ -579,7 +580,9 @@ fn refresh(held: &mut WindowLayout, update: &WindowLayout) {
             tab.title.clone_from(&new.title);
             tab.operated_by.clone_from(&new.operated_by);
         }
-        resize_split_panes(&mut tab.root, &sizes);
+        if let Some(root) = &mut tab.root {
+            resize_split_panes(root, &sizes);
+        }
         for float in &mut tab.floats {
             if let Some(size) = sizes.get(&float.pane_id.0) {
                 (float.cols, float.rows) = *size;
@@ -606,8 +609,11 @@ fn resize_split_panes(node: &mut LayoutNode, sizes: &BTreeMap<HostPaneId, (u32, 
     }
 }
 
-fn for_each_split_pane(root: &LayoutNode, mut visit: impl FnMut(HostPaneId, (u32, u32))) {
-    let mut nodes = vec![root];
+fn for_each_split_pane<'a>(
+    root: impl IntoIterator<Item = &'a LayoutNode>,
+    mut visit: impl FnMut(HostPaneId, (u32, u32)),
+) {
+    let mut nodes: Vec<_> = root.into_iter().collect();
     while let Some(node) = nodes.pop() {
         match node {
             LayoutNode::Pane {
@@ -623,7 +629,7 @@ fn for_each_split_pane(root: &LayoutNode, mut visit: impl FnMut(HostPaneId, (u32
     }
 }
 
-fn split_panes(root: &LayoutNode) -> Vec<HostPaneId> {
+fn split_panes<'a>(root: impl IntoIterator<Item = &'a LayoutNode>) -> Vec<HostPaneId> {
     let mut panes = Vec::new();
     for_each_split_pane(root, |pane, _| panes.push(pane));
     panes

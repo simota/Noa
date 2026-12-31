@@ -331,7 +331,7 @@ pub(crate) struct OpenSessions {
 }
 
 impl OpenSessions {
-    pub(super) fn new(events: EventSink) -> Self {
+    pub(crate) fn new(events: EventSink) -> Self {
         Self {
             count: Arc::default(),
             snapshots: Arc::default(),

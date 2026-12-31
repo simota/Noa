@@ -238,11 +238,11 @@ fn window(group: u64, revision: u64) -> WindowLayout {
             auto_approve: false,
             floats: Vec::new(),
             operated_by: None,
-            root: noa_ipc::LayoutNode::Pane {
+            root: Some(noa_ipc::LayoutNode::Pane {
                 cols: 80,
                 pane_id: WireId(group * 10),
                 rows: 24,
-            },
+            }),
             title: "sh".to_owned(),
             window_id: WireId(group),
         }],

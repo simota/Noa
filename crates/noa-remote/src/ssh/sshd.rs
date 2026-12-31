@@ -121,6 +121,8 @@ X11Forwarding no
 PermitUserRC no
 PermitUserEnvironment no
 PidFile none
+ClientAliveInterval 5
+ClientAliveCountMax 3
 ForceCommand {command}
 "
     ))
@@ -267,6 +269,8 @@ mod tests {
             "x11forwarding no".to_owned(),
             "permituserrc no".to_owned(),
             "permituserenvironment no".to_owned(),
+            "clientaliveinterval 5".to_owned(),
+            "clientalivecountmax 3".to_owned(),
         ] {
             let found = printed.lines().any(|line| line == expected);
             assert!(found, "{expected:?} is not in {printed}");

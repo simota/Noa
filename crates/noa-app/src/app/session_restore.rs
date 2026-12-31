@@ -299,15 +299,9 @@ impl App {
                 };
                 let first_leaf_cwd = tab.split.first_leaf_cwd();
                 let spawn_result = match tab.split.first_leaf_remote() {
-                    Some(remote) => self.spawn_detached_remote_tab(
-                        event_loop,
-                        target,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint,
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title,
-                        },
-                    ),
+                    Some(remote) => {
+                        self.spawn_detached_remote_tab(event_loop, target, saved_identity(remote))
+                    }
                     None => self.spawn_tab_with_cwd(event_loop, target, Some(first_leaf_cwd)),
                 };
                 let window_id = match spawn_result {
@@ -440,11 +434,7 @@ impl App {
                     self.detached_remote_surface(
                         placeholder_grid,
                         placeholder_rect,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint.clone(),
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title.clone(),
-                        },
+                        saved_identity(remote.clone()),
                     ),
                 ));
             } else {
@@ -483,16 +473,9 @@ impl App {
             .iter()
             .filter(|leaf| !leaf.is_root)
             .filter_map(|leaf| {
-                leaf.remote.as_ref().map(|remote| {
-                    (
-                        leaf.pane,
-                        crate::remote_attach::RemotePaneIdentity {
-                            endpoint: remote.endpoint.clone(),
-                            pane_id: remote.pane_id,
-                            cached_title: remote.cached_title.clone(),
-                        },
-                    )
-                })
+                leaf.remote
+                    .as_ref()
+                    .map(|remote| (leaf.pane, saved_identity(remote.clone())))
             })
             .collect::<Vec<_>>();
         if let Some(state) = self.windows.get_mut(&window_id) {
@@ -641,6 +624,14 @@ impl PaneMinter {
             Some(pane) => (pane, true),
             None => (PaneId::alloc(), false),
         }
+    }
+}
+
+fn saved_identity(remote: session::RemotePane) -> crate::remote_attach::RemotePaneIdentity {
+    crate::remote_attach::RemotePaneIdentity {
+        endpoint: remote.endpoint,
+        pane_id: remote.pane_id,
+        cached_title: remote.cached_title,
     }
 }
 
@@ -893,5 +884,35 @@ mod tests {
         assert_eq!(leaves[0].remote, Some(remote));
         assert_eq!(leaves[1].cwd.as_deref(), Some("/local"));
         assert_eq!(leaves[1].remote, None);
+    }
+
+    #[test]
+    fn a_saved_device_leaf_comes_back_as_a_detached_pane_of_that_device() {
+        let state = session::parse(
+            r#"{"version":4,"focused_window":0,"windows":[{"frame":null,"focused_tab":0,"floats":[],
+            "tabs":[{"focused_leaf":0,"title":null,"floats":[],"split":{"type":"leaf","cwd":null,
+            "remote":{"endpoint":"device:home-mini","pane_id":19,"cached_title":null},
+            "scrollback":null,"floats":[]}}]}]}"#,
+        )
+        .unwrap();
+        let mut leaves = Vec::new();
+        build_split_tree(
+            &state.windows[0].tabs[0].split,
+            &mut PaneMinter { root: None },
+            &mut leaves,
+        );
+
+        let restored = RemoteSurfaceTransport::detached(saved_identity(
+            leaves.remove(0).remote.expect("a remote leaf"),
+        ));
+
+        assert_eq!(restored.identity.endpoint, "device:home-mini");
+        assert_eq!(restored.identity.pane_id, 19);
+        assert!(restored.identity.is_device());
+        assert_eq!(
+            *restored.state.lock(),
+            crate::remote_attach::RemoteAttachState::Detached
+        );
+        assert!(restored.connection.is_none());
     }
 }

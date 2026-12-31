@@ -1479,14 +1479,7 @@ impl App {
         let overview_snapshot = Arc::new(Mutex::new(None));
         Surface::new(
             terminal,
-            SurfaceTransport::Remote(RemoteSurfaceTransport {
-                identity,
-                state: Arc::new(Mutex::new(
-                    crate::remote_attach::RemoteAttachState::Detached,
-                )),
-                connection: None,
-                card_seq: 1,
-            }),
+            SurfaceTransport::Remote(RemoteSurfaceTransport::detached(identity)),
             grid_size,
             rect,
             auto_approve_guards,
@@ -1545,7 +1538,7 @@ impl App {
         };
 
         let (busy, preview) =
-            remote_session_card_content(&remote_state, &terminal.lock(), preview_lines);
+            remote_pane_card_content(&identity, &remote_state, &terminal.lock(), preview_lines);
         let name = identity
             .cached_title
             .filter(|title| !title.trim().is_empty())
@@ -2502,6 +2495,25 @@ fn remote_status_preview(text: &str) -> Vec<crate::session_store::PreviewLine> {
     }]]
 }
 
+fn remote_pane_card_content(
+    identity: &crate::remote_attach::RemotePaneIdentity,
+    state: &crate::remote_attach::RemoteAttachState,
+    terminal: &Terminal,
+    preview_lines: usize,
+) -> (bool, Vec<crate::session_store::PreviewLine>) {
+    match state {
+        crate::remote_attach::RemoteAttachState::Reconnecting { attempt, .. }
+            if identity.is_device() =>
+        {
+            (
+                false,
+                remote_status_preview(&format!("Reconnecting {attempt}…")),
+            )
+        }
+        _ => remote_session_card_content(state, terminal, preview_lines),
+    }
+}
+
 fn remote_session_card_content(
     state: &crate::remote_attach::RemoteAttachState,
     terminal: &Terminal,
@@ -2602,5 +2614,28 @@ mod remote_session_card_tests {
             crate::session_store::preview_line_text(&preview[0]),
             "Reconnecting 4/10…"
         );
+    }
+
+    #[test]
+    fn a_device_card_counts_attempts_without_a_limit() {
+        let content = |endpoint: &str| {
+            let (busy, preview) = remote_pane_card_content(
+                &crate::remote_attach::RemotePaneIdentity {
+                    endpoint: endpoint.to_string(),
+                    pane_id: 7,
+                    cached_title: None,
+                },
+                &crate::remote_attach::RemoteAttachState::Reconnecting {
+                    attempt: 4,
+                    delay: Duration::from_secs(8),
+                },
+                &Terminal::new(GridSize::new(20, 3)),
+                3,
+            );
+            assert!(!busy);
+            crate::session_store::preview_line_text(&preview[0])
+        };
+        assert_eq!(content("device:home-mini"), "Reconnecting 4…");
+        assert_eq!(content("server.local:61771"), "Reconnecting 4/10…");
     }
 }

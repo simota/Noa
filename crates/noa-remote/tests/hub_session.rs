@@ -23,6 +23,14 @@ fn key(device: &str) -> String {
     )
 }
 
+fn base64(device: &str) -> String {
+    key(device).split_off("ssh-ed25519 ".len())
+}
+
+fn user(device: &str) -> String {
+    format!("{device}.user")
+}
+
 fn within<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, wait) = mpsc::channel();
     thread::spawn(move || done.send(work()));
@@ -58,7 +66,9 @@ impl Home {
             .iter()
             .map(|device| {
                 format!(
-                    "restrict,command=\"noa-hub session --device {device}\" {} {device}\n",
+                    "restrict,command=\"noa-hub session --device {device} --key {} --user {}\" {} {device}\n",
+                    base64(device),
+                    user(device),
                     key(device)
                 )
             })
@@ -74,7 +84,8 @@ impl Home {
 
     fn command(&self, device: &str, command: &str) -> Command {
         let mut hub = Command::new(env!("CARGO_BIN_EXE_noa-hub"));
-        hub.args(["session", "--device", device])
+        hub.args(["session", "--device", device, "--key", &base64(device)])
+            .args(["--user", &user(device)])
             .env("HOME", &self.0)
             .env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped())
@@ -119,7 +130,8 @@ impl Home {
 
     fn dial_by_hand(&self, from: &str, to: &str) -> UnixStream {
         let stream = self.connect(to);
-        let request = json!({"request": "dial", "from": from, "key": key(from)});
+        let from_peer = json!({"device": from, "epoch": 0});
+        let request = json!({"request": "dial", "from": from_peer, "key": key(from)});
         writeln!(&stream, "{request}").unwrap();
         stream
     }
@@ -506,7 +518,14 @@ fn list_shows_who_is_online_and_each_change() {
     let devices = |online: &[(&str, bool)]| {
         let devices: Vec<Value> = online
             .iter()
-            .map(|(device, online)| json!({"device": device, "key": key(device), "online": online}))
+            .map(|(device, online)| {
+                json!({
+                    "device": device,
+                    "key": key(device),
+                    "user": user(device),
+                    "online": online,
+                })
+            })
             .collect();
         json!({"event": "devices", "devices": devices})
     };
@@ -562,10 +581,20 @@ fn any_other_command_exits_2_and_runs_nothing() {
     let mut no_command = home.command("home", "");
     no_command.env_remove("SSH_ORIGINAL_COMMAND");
     Session(no_command.spawn().unwrap()).fails(2, "refused");
+    let key = base64("home");
     for arguments in [
         &["session"][..],
-        &["session", "--device", "../x"],
-        &["session", "--device", "home", "more"],
+        &["session", "--device", "home"],
+        &["session", "--device", "home", "--key", &key],
+        &["session", "--device", "home", "--key", &key, "--user"],
+        &["session", "--device", "home", "--key", &key, "--user", "-x"],
+        &[
+            "session", "--device", "home", "--key", "AAAA", "--user", "me",
+        ],
+        &["session", "--device", "../x", "--key", &key, "--user", "me"],
+        &[
+            "session", "--device", "home", "--key", &key, "--user", "me", "more",
+        ],
         &["register"],
     ] {
         let mut hub = Command::new(env!("CARGO_BIN_EXE_noa-hub"));

@@ -4,33 +4,36 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
 use super::run_dir::RunDir;
-use super::wire::{self, DialId, Reply, Request};
+use super::wire::{self, DialId, Incoming, Peer, Reply, Request};
 use super::{Doing, HubError};
-use crate::device::DeviceName;
-use crate::registry::Device;
+use crate::device::{DeviceName, PublicKey};
 
 const REPLY_TIME: Duration = Duration::from_secs(30);
 
-pub(super) fn dial(run_dir: &RunDir, caller: &Device, target: &DeviceName) -> Result<(), HubError> {
-    let request = Request::Dial {
-        from: caller.name.clone(),
-        key: caller.key.clone(),
-    };
-    stream(run_dir.connect(target)?, &request, target)
+pub(super) fn dial(
+    run_dir: &RunDir,
+    from: Peer,
+    key: &PublicKey,
+    target: &DeviceName,
+) -> Result<(), HubError> {
+    let key = key.clone();
+    stream(run_dir, &Request::Dial { from, key }, target)
 }
 
 pub(super) fn accept(run_dir: &RunDir, device: &DeviceName, id: DialId) -> Result<(), HubError> {
-    stream(run_dir.connect(device)?, &Request::Accept { id }, device)
+    stream(run_dir, &Request::Accept { id }, device)
 }
 
-fn stream(hub: UnixStream, request: &Request, register: &DeviceName) -> Result<(), HubError> {
+fn stream(run_dir: &RunDir, request: &Request, register: &DeviceName) -> Result<(), HubError> {
+    let hub = run_dir.connect(register)?;
     let reply = wire::send(&hub, request).and_then(|()| wire::receive(&hub, REPLY_TIME));
-    match reply {
-        Ok(Reply::Joined) => {}
+    let peer = match reply {
+        Ok(Reply::Joined { with }) => with,
         Ok(Reply::Refused { reason }) => return Err(HubError::Refused(reason)),
         Err(error)
             if matches!(
@@ -41,25 +44,42 @@ fn stream(hub: UnixStream, request: &Request, register: &DeviceName) -> Result<(
             return Err(HubError::Offline(register.clone()));
         }
         Err(error) => return Err(error).doing("no answer from the device's register"),
-    }
-    relay_stdio(hub).doing("the stream broke")
+    };
+    relay_stdio(hub, || run_dir.is_shut_out(&peer)).doing("the stream broke")
 }
 
-fn relay_stdio(hub: UnixStream) -> io::Result<()> {
+fn relay_stdio(hub: UnixStream, is_shut_out: impl Fn() -> bool) -> io::Result<()> {
     let (stdin, stdout) = take_stdio()?;
     let hub = Arc::new(hub);
+    let (input, input_ended) = mpsc::channel();
+    let (output, output_ended) = mpsc::channel();
     let to_hub = Arc::clone(&hub);
-    let input = thread::spawn(move || {
-        let result = wire::copy(&stdin, &*to_hub);
+    thread::spawn(move || {
+        let _ = input.send(wire::copy(&stdin, &*to_hub));
         let _ = to_hub.shutdown(Shutdown::Write);
-        result
     });
-    let output = wire::copy(&*hub, &stdout);
-    close_output(stdout);
-    output?;
-    input
-        .join()
-        .map_err(|_| io::Error::other("the input thread panicked"))?
+    let from_hub = Arc::clone(&hub);
+    thread::spawn(move || {
+        let copied = wire::copy(Incoming(&from_hub), &stdout);
+        close_output(stdout);
+        let _ = output.send(copied);
+    });
+    result_unless(is_shut_out, &output_ended)?;
+    result_unless(|| wire::peer_is_gone(&hub), &input_ended)
+}
+
+fn result_unless(is_over: impl Fn() -> bool, ended: &Receiver<io::Result<()>>) -> io::Result<()> {
+    loop {
+        match ended.recv_timeout(wire::HANGUP_POLL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) if !is_over() => {}
+            Err(_) => {
+                return ended
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(ErrorKind::BrokenPipe.into()));
+            }
+        }
+    }
 }
 
 fn take_stdio() -> io::Result<(File, File)> {

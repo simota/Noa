@@ -1,3 +1,5 @@
+mod admin;
+mod authorized_keys;
 mod client;
 mod events;
 mod list;
@@ -10,11 +12,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::device::DeviceName;
-use crate::registry::Registry;
+use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey, InvalidUserName};
+use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
+pub use admin::{devices, enroll, revoke};
 pub(crate) use events::Event;
 use run_dir::RunDir;
 pub use wire::DialId;
+use wire::Peer;
 pub(crate) use wire::wait_readable;
 
 const TAKEOVER_TIME: Duration = Duration::from_secs(5);
@@ -46,14 +50,29 @@ impl Command {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
-    #[error("usage: noa-hub session --device NAME")]
+    #[error(
+        "usage: noa-hub enroll --name NAME --key KEY --user USER [--replace] | revoke NAME | \
+         devices | session --device NAME --key BASE64 --user USER"
+    )]
     Usage,
+    #[error(transparent)]
+    Name(#[from] InvalidDeviceName),
+    #[error(transparent)]
+    Key(#[from] InvalidPublicKey),
+    #[error(transparent)]
+    User(#[from] InvalidUserName),
+    #[error(transparent)]
+    Executable(#[from] UnquotableExecutable),
+    #[error(transparent)]
+    Enroll(#[from] EnrollError),
     #[error("refused: the commands are register, dial DEVICE, accept ID and list")]
     RefusedCommand,
     #[error("HOME is not set to an absolute path")]
     NoHome,
     #[error("{0} is not registered with one key in ~/.ssh/authorized_keys")]
     Unregistered(DeviceName),
+    #[error("{0} is registered with another key than the one of this session")]
+    OtherKey(DeviceName),
     #[error("{0} is offline")]
     Offline(DeviceName),
     #[error("refused: {0}")]
@@ -62,6 +81,13 @@ pub enum HubError {
     NotReplaced(DeviceName),
     #[error("{0} must be a directory of this user, with mode 0700 and not a symlink")]
     UnsafeDirectory(PathBuf),
+    #[error("{0} must be a directory of this user, writable by nobody else and not a symlink")]
+    UnsafeSshDirectory(PathBuf),
+    #[error(
+        "~/.ssh/authorized_keys must be a regular file of this user, writable by nobody else and \
+         not a symlink"
+    )]
+    UnsafeKeysFile,
     #[error("{doing}: {source}")]
     Io {
         doing: &'static str,
@@ -72,7 +98,7 @@ pub enum HubError {
 impl HubError {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage | Self::RefusedCommand => 2,
+            Self::Usage | Self::RefusedCommand | Self::Name(_) | Self::Key(_) | Self::User(_) => 2,
             Self::Offline(_) => 3,
             _ => 1,
         }
@@ -89,18 +115,32 @@ impl<T> Doing<T> for io::Result<T> {
     }
 }
 
-pub fn session(device: &DeviceName, command: Command, home: &Path) -> Result<(), HubError> {
-    let registry = read_registry(home)?;
-    let caller = registry
-        .get(device)
-        .ok_or_else(|| HubError::Unregistered(device.clone()))?;
+pub fn session(device: &Device, command: Command, home: &Path) -> Result<(), HubError> {
+    registered(&read_registry(home)?, device)?;
     let run_dir = RunDir::open(home)?;
+    let sessions = run_dir
+        .hold_session(&device.name)
+        .doing("cannot lock the session")?;
+    let registry = read_registry(home)?;
+    let caller = registered(&registry, device)?;
+    let this = Peer {
+        device: caller.name.clone(),
+        epoch: sessions.epoch().doing("cannot lock the session")?,
+    };
     match command {
-        Command::Register => register::run(&run_dir, device),
+        Command::Register => register::run(&run_dir, this),
         Command::Dial(target) if registry.get(&target).is_none() => Err(HubError::Offline(target)),
-        Command::Dial(target) => client::dial(&run_dir, caller, &target),
-        Command::Accept(id) => client::accept(&run_dir, device, id),
+        Command::Dial(target) => client::dial(&run_dir, this, &caller.key, &target),
+        Command::Accept(id) => client::accept(&run_dir, &device.name, id),
         Command::List => list::run(&run_dir, home),
+    }
+}
+
+fn registered<'a>(registry: &'a Registry, device: &Device) -> Result<&'a Device, HubError> {
+    match registry.get(&device.name) {
+        Some(found) if found.key == device.key => Ok(found),
+        Some(_) => Err(HubError::OtherKey(device.name.clone())),
+        None => Err(HubError::Unregistered(device.name.clone())),
     }
 }
 

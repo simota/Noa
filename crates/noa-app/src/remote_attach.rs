@@ -7,6 +7,7 @@
 //! replayed into a later attach generation.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,6 +22,15 @@ use winit::window::WindowId;
 use crate::UserEvent;
 use crate::session_store::{SessionCardId, SessionDelta, SessionWindowId};
 use crate::split_tree::PaneId;
+
+mod device;
+#[cfg(test)]
+mod device_tests;
+
+use device::RemoteRoute;
+#[cfg(test)]
+pub(crate) use device::{DeviceLink, LinkAccess};
+pub(crate) use device::{DeviceLinks, RemotePlace, RemoteTarget};
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -61,6 +71,15 @@ pub(crate) struct RemotePaneIdentity {
     pub(crate) endpoint: String,
     pub(crate) pane_id: u64,
     pub(crate) cached_title: Option<String>,
+}
+
+impl RemotePaneIdentity {
+    pub(crate) fn is_device(&self) -> bool {
+        matches!(
+            RemotePlace::parse(&self.endpoint),
+            Ok(RemotePlace::Device(_))
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +214,17 @@ impl RemoteAttachState {
         };
     }
 
+    fn device_retry_failed(&mut self) {
+        let Self::Reconnecting { attempt, .. } = *self else {
+            return;
+        };
+        let next_attempt = attempt.saturating_add(1);
+        *self = Self::Reconnecting {
+            attempt: next_attempt,
+            delay: reconnect_delay(next_attempt),
+        };
+    }
+
     pub(crate) fn retry_succeeded(&mut self) {
         *self = Self::Connected;
     }
@@ -234,6 +264,9 @@ pub(crate) fn tab_title(
     };
     match state {
         RemoteAttachState::Connected => format!("{base} · Remote"),
+        RemoteAttachState::Reconnecting { attempt, .. } if identity.is_device() => {
+            format!("{base} · Reconnecting {attempt}")
+        }
         RemoteAttachState::Reconnecting { attempt, .. } => {
             format!("{base} · Reconnecting {attempt}/{MAX_RECONNECT_ATTEMPTS}")
         }
@@ -496,6 +529,15 @@ trait ConnectionFactory: Clone + Send + 'static {
         token: &str,
         requested_scopes: noa_ipc::ScopeSet,
     ) -> Result<Self::Control, TransportFailure>;
+
+    fn connect_unix(
+        &mut self,
+        _socket: &Path,
+        _token: &str,
+        _requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        Err(TransportFailure)
+    }
 }
 
 trait ControlTransport {
@@ -548,6 +590,15 @@ impl ConnectionFactory for IpcConnectionFactory {
         requested_scopes: noa_ipc::ScopeSet,
     ) -> Result<Self::Control, TransportFailure> {
         noa_ipc::Client::connect(control_url, token, requested_scopes).map_err(|_| TransportFailure)
+    }
+
+    fn connect_unix(
+        &mut self,
+        socket: &Path,
+        token: &str,
+        requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        noa_ipc::Client::connect_unix(socket, token, requested_scopes).map_err(|_| TransportFailure)
     }
 }
 
@@ -702,11 +753,11 @@ enum RemoteCommand {
 /// while disconnected; resize always updates the latest desired geometry and
 /// is tagged when a live generation exists, so stale queued work can never
 /// reach a later socket.
-pub(crate) struct RemoteConnectionHandle {
+pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     command_tx: Sender<RemoteCommand>,
     wake_tx: Sender<()>,
     scrollback_wake_tx: Sender<()>,
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+    credentials: Arc<Mutex<T>>,
     desired_size: Arc<Mutex<GridSize>>,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
@@ -722,7 +773,7 @@ pub(crate) struct RemoteConnectionHandle {
     joins: Vec<std::thread::JoinHandle<()>>,
 }
 
-impl RemoteConnectionHandle {
+impl<T> RemoteConnectionHandle<T> {
     const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(crate) fn send_input(&self, bytes: Vec<u8>) -> bool {
@@ -790,24 +841,6 @@ impl RemoteConnectionHandle {
         }
     }
 
-    pub(crate) fn manual_retry(&self, credentials: RemoteConnectionCredentials) -> bool {
-        if !matches!(self.state(), RemoteAttachState::Detached)
-            || self.shutdown.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        *self.credentials.lock() = credentials;
-        if self
-            .command_tx
-            .try_send(RemoteCommand::ManualRetry)
-            .is_err()
-        {
-            return false;
-        }
-        let _ = self.wake_tx.try_send(());
-        true
-    }
-
     pub(crate) fn state(&self) -> RemoteAttachState {
         self.state.lock().clone()
     }
@@ -839,7 +872,10 @@ impl RemoteConnectionHandle {
     /// winit event-loop thread. Synchronous control/DNS calls honor their own
     /// deadlines but cannot be interrupted by the shutdown command, so even a
     /// bounded join must not run inline while closing a pane or window.
-    pub(crate) fn shutdown_and_join(self) {
+    pub(crate) fn shutdown_and_join(self)
+    where
+        T: Send + 'static,
+    {
         self.request_shutdown();
         std::thread::spawn(move || {
             if !self.shutdown_and_join_timeout(Self::JOIN_TIMEOUT) {
@@ -888,7 +924,31 @@ impl RemoteConnectionHandle {
     }
 }
 
-impl Drop for RemoteConnectionHandle {
+impl RemoteConnectionHandle {
+    pub(crate) fn manual_retry(&self, target: impl Into<RemoteTarget>) -> bool {
+        if !matches!(self.state(), RemoteAttachState::Detached)
+            || self.shutdown.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let target = target.into();
+        let previous = std::mem::replace(&mut *self.credentials.lock(), target.clone());
+        if !target.shares_link_with(&previous) {
+            target.wake_on_change(&self.wake_tx);
+        }
+        if self
+            .command_tx
+            .try_send(RemoteCommand::ManualRetry)
+            .is_err()
+        {
+            return false;
+        }
+        let _ = self.wake_tx.try_send(());
+        true
+    }
+}
+
+impl<T> Drop for RemoteConnectionHandle<T> {
     fn drop(&mut self) {
         self.request_shutdown();
     }
@@ -898,7 +958,7 @@ impl Drop for RemoteConnectionHandle {
 /// shared terminal/state/overview objects stored on its remote surface.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection(
-    credentials: RemoteConnectionCredentials,
+    target: RemoteTarget,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     overview: crate::io_thread::OverviewPublish,
@@ -907,7 +967,7 @@ pub(crate) fn spawn_remote_connection(
     pane_id: PaneId,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_remote_connection_with_clock(
-        credentials,
+        target,
         terminal,
         state,
         overview,
@@ -921,7 +981,7 @@ pub(crate) fn spawn_remote_connection(
 /// Clock-injectable production seam used by deterministic reconnect tests.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
-    credentials: RemoteConnectionCredentials,
+    target: RemoteTarget,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     overview: crate::io_thread::OverviewPublish,
@@ -931,7 +991,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
     clock: C,
 ) -> std::io::Result<RemoteConnectionHandle> {
     spawn_connection_manager(
-        credentials,
+        target,
         terminal,
         state,
         IpcConnectionFactory,
@@ -946,7 +1006,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
 }
 
 fn spawn_connection_manager<F, C, N>(
-    credentials: RemoteConnectionCredentials,
+    target: impl Into<RemoteTarget>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     factory: F,
@@ -965,7 +1025,9 @@ where
     let (done_tx, done_rx) = crossbeam_channel::bounded(COMPLETION_CHANNEL_CAPACITY);
     let generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let generation_guard = Arc::new(Mutex::new(()));
-    let credentials = Arc::new(Mutex::new(credentials));
+    let target = target.into();
+    target.wake_on_change(&wake_tx);
+    let credentials = Arc::new(Mutex::new(target));
     let desired_size = Arc::new(Mutex::new(terminal.lock().size));
     let scrollback_requested_generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1060,7 +1122,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn run_connection_manager<F, C, N>(
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+    target: Arc<Mutex<RemoteTarget>>,
     terminal: Arc<Mutex<Terminal>>,
     state: Arc<Mutex<RemoteAttachState>>,
     mut factory: F,
@@ -1121,10 +1183,13 @@ fn run_connection_manager<F, C, N>(
             }
         }
 
-        let current_credentials = credentials.lock().clone();
+        let Some(route) = wait_for_route_unless_shutdown(&target, &wake_rx, &shutdown) else {
+            break;
+        };
+        let remote_pane_id = route.pane_id();
         let connection = establish_connection(
             &mut factory,
-            &current_credentials,
+            route,
             &terminal,
             &desired_size,
             &mut stream,
@@ -1144,7 +1209,7 @@ fn run_connection_manager<F, C, N>(
             }
             Err(EstablishFailure::Transport) => {
                 if scheduled_retry {
-                    retry_failed(&state, &notifier);
+                    retry_failed(&state, &target, &notifier);
                 } else {
                     publish_state(&state, RemoteAttachState::disconnected(), &notifier);
                 }
@@ -1158,14 +1223,12 @@ fn run_connection_manager<F, C, N>(
         store_generation(&generation, &generation_guard, next_generation);
         let latest_size = *desired_size.lock();
         if latest_size != established_size
-            && control
-                .resize_pane(current_credentials.pane_id, latest_size)
-                .is_err()
+            && control.resize_pane(remote_pane_id, latest_size).is_err()
         {
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-            close_attached_connection(current_credentials.pane_id, &mut control, &mut attach);
+            close_attached_connection(remote_pane_id, &mut control, &mut attach);
             if scheduled_retry {
-                retry_failed(&state, &notifier);
+                retry_failed(&state, &target, &notifier);
             } else {
                 publish_state(&state, RemoteAttachState::disconnected(), &notifier);
             }
@@ -1179,7 +1242,7 @@ fn run_connection_manager<F, C, N>(
             &scrollback_wake_tx,
         );
         let outcome = run_connected(
-            current_credentials.pane_id,
+            remote_pane_id,
             next_generation,
             &mut control,
             &mut attach,
@@ -1197,12 +1260,33 @@ fn run_connection_manager<F, C, N>(
             latest_size,
         );
         store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
-        close_attached_connection(current_credentials.pane_id, &mut control, &mut attach);
+        close_attached_connection(remote_pane_id, &mut control, &mut attach);
         if matches!(outcome, ConnectedOutcome::Shutdown) || shutdown.load(Ordering::Acquire) {
             break;
         }
         publish_state(&state, RemoteAttachState::disconnected(), &notifier);
         scheduled_retry = true;
+    }
+}
+
+fn wait_for_route_unless_shutdown(
+    target: &Mutex<RemoteTarget>,
+    wake_rx: &Receiver<()>,
+    shutdown: &AtomicBool,
+) -> Option<RemoteRoute> {
+    let target = target.lock().clone();
+    if let RemoteTarget::Address(credentials) = &target {
+        return Some(credentials.into());
+    }
+    loop {
+        wake_rx.try_iter().for_each(drop);
+        if shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(route) = target.route() {
+            return Some(route);
+        }
+        wake_rx.recv().ok()?;
     }
 }
 
@@ -1229,8 +1313,8 @@ fn schedule_scrollback_backfill(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_scrollback_worker<F, N>(
-    credentials: Arc<Mutex<RemoteConnectionCredentials>>,
+fn run_scrollback_worker<T, F, N>(
+    credentials: Arc<Mutex<T>>,
     mut factory: F,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
@@ -1241,6 +1325,7 @@ fn run_scrollback_worker<F, N>(
     terminal: Arc<Mutex<Terminal>>,
     notifier: N,
 ) where
+    T: Clone + Into<RemoteTarget>,
     F: ConnectionFactory,
     N: ConnectionNotifier,
 {
@@ -1274,8 +1359,8 @@ fn run_scrollback_worker<F, N>(
             continue;
         }
 
-        let current_credentials = credentials.lock().clone();
-        let snapshot = match fetch_scrollback(&mut factory, &current_credentials) {
+        let target = credentials.lock().clone().into();
+        let snapshot = match fetch_scrollback(&mut factory, &target) {
             Ok(snapshot) => snapshot,
             Err(ScrollbackFetchFailure::ReadScopeDenied) => {
                 read_denied_generation = requested;
@@ -1372,20 +1457,17 @@ fn store_generation(generation: &AtomicU64, guard: &Mutex<()>, value: u64) {
 
 fn fetch_scrollback<F: ConnectionFactory>(
     factory: &mut F,
-    credentials: &RemoteConnectionCredentials,
+    target: &RemoteTarget,
 ) -> Result<RemoteScrollbackSnapshot, ScrollbackFetchFailure> {
-    let mut control = factory
-        .connect(
-            &credentials.endpoint.control_url(),
-            credentials.token.expose(),
-            scrollback_scopes(),
-        )
+    let route = target.route().ok_or(ScrollbackFetchFailure::Transient)?;
+    let mut control = route
+        .connect(factory, scrollback_scopes())
         .map_err(|_| ScrollbackFetchFailure::Transient)?;
     if !control.granted_scopes().contains(noa_ipc::Scope::Read) {
         return Err(ScrollbackFetchFailure::ReadScopeDenied);
     }
     control
-        .get_scrollback(credentials.pane_id)
+        .get_scrollback(route.pane_id())
         .map_err(|_| ScrollbackFetchFailure::Transient)
 }
 
@@ -1538,7 +1620,7 @@ impl From<TransportFailure> for EstablishFailure {
 
 fn establish_connection<F, N>(
     factory: &mut F,
-    credentials: &RemoteConnectionCredentials,
+    route: impl Into<RemoteRoute>,
     terminal: &Arc<Mutex<Terminal>>,
     desired_size: &Arc<Mutex<GridSize>>,
     stream: &mut noa_vt::Stream,
@@ -1553,11 +1635,9 @@ where
     // Connection generations are independent byte streams, so never let
     // parser residue from the previous server consume the new seed.
     *stream = noa_vt::Stream::new();
-    let mut control = factory.connect(
-        &credentials.endpoint.control_url(),
-        credentials.token.expose(),
-        requested_scopes(),
-    )?;
+    let route = route.into();
+    let pane_id = route.pane_id();
+    let mut control = route.connect(factory, requested_scopes())?;
     if !control.granted_scopes().contains(noa_ipc::Scope::Attach) {
         return Err(EstablishFailure::Transport);
     }
@@ -1570,33 +1650,29 @@ where
         && expected != instance
     {
         log::warn!(
-            "remote attach: server at {} restarted (instance {expected} -> {instance}); pane {} may now be a different pane, not re-attaching automatically",
-            credentials.endpoint.authority(),
-            credentials.pane_id
+            "remote attach: server at {} restarted (instance {expected} -> {instance}); pane {pane_id} may now be a different pane, not re-attaching automatically",
+            route.place()
         );
         return Err(EstablishFailure::ServerReplaced);
     }
     // Claim the single-attach lease before mutating the authoritative remote
     // PTY. A losing client must not resize the pane currently owned by the
     // winning attach generation.
-    let reservation = control.reserve_attach(credentials.pane_id)?;
+    let reservation = control.reserve_attach(pane_id)?;
     let initial_size = *desired_size.lock();
-    if control
-        .resize_pane(credentials.pane_id, initial_size)
-        .is_err()
-    {
-        let _ = control.detach(credentials.pane_id);
+    if control.resize_pane(pane_id, initial_size).is_err() {
+        let _ = control.detach(pane_id);
         return Err(EstablishFailure::Transport);
     }
-    let mut attach = match control.open_reserved_attach(credentials.pane_id, &reservation) {
+    let mut attach = match control.open_reserved_attach(pane_id, &reservation) {
         Ok(attach) => attach,
         Err(error) => {
-            let _ = control.detach(credentials.pane_id);
+            let _ = control.detach(pane_id);
             return Err(error.into());
         }
     };
     if attach.set_poll_timeout(REMOTE_ATTACH_POLL_TIMEOUT).is_err() {
-        close_attached_connection(credentials.pane_id, &mut control, &mut attach);
+        close_attached_connection(pane_id, &mut control, &mut attach);
         return Err(EstablishFailure::Transport);
     }
     let seed = attach.take_seed();
@@ -1954,8 +2030,15 @@ fn close_attached_connection<C: ControlTransport>(
     let _ = control.detach(pane_id);
 }
 
-fn retry_failed<N: ConnectionNotifier>(state: &Arc<Mutex<RemoteAttachState>>, notifier: &N) {
-    state.lock().retry_failed();
+fn retry_failed<N: ConnectionNotifier>(
+    state: &Mutex<RemoteAttachState>,
+    target: &Mutex<RemoteTarget>,
+    notifier: &N,
+) {
+    match *target.lock() {
+        RemoteTarget::Address(_) => state.lock().retry_failed(),
+        RemoteTarget::Device { .. } => state.lock().device_retry_failed(),
+    }
     notifier.redraw();
 }
 

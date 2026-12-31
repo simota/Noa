@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use noa_remote::device::{DeviceName, PublicKey};
 use noa_remote::host::{Host, HostHandle, Notice, Session, Sessions, Settings};
 use noa_remote::hub;
+use noa_remote::registry;
 use noa_remote::ssh::{
     Client, DeviceKey, DeviceLink, ForceCommandEndingWithStdin, HubAddress, HubLink, InnerSshd,
     PrivateDir, Process, UserName,
@@ -101,7 +102,7 @@ impl Drop for Entrance {
 
 const REAL_HUB: &str = r#"
 printf '%s\n' "$SSH_ORIGINAL_COMMAND" >> "$HOME/commands"
-exec "$NOA_HUB" session --device "$1"
+exec /bin/sh -c "$1"
 "#;
 
 const NOA: &str = r#"#!/bin/sh
@@ -132,22 +133,29 @@ impl World {
         )
         .unwrap();
         let devices = [("home", &world.host_key), ("office", &world.viewer_key)];
-        let lines = devices.map(|(name, key)| {
-            let key = key.public();
-            format!("restrict,command=\"noa-hub session --device {name}\" {key}\n")
-        });
-        fs::create_dir(home.join(".ssh")).unwrap();
+        for (name, key) in devices {
+            let enrolled = registry::Device {
+                name: name.parse().unwrap(),
+                key: key.public().clone(),
+                user: UserName::current().unwrap(),
+            };
+            let executable = Path::new(env!("CARGO_BIN_EXE_noa-hub"));
+            hub::enroll(&enrolled, executable, false, &home).unwrap();
+        }
+        let lines = fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
+        let forced_command = |key: &PublicKey| {
+            let line = lines.lines().find(|line| line.ends_with(&key.to_string()));
+            line.unwrap().split('"').nth(1).unwrap().to_owned()
+        };
         let script_file = home.join("hub.sh");
         fs::write(&script_file, script).unwrap();
-        fs::write(home.join(".ssh/authorized_keys"), lines.concat()).unwrap();
         world.entrances = devices
             .map(|(name, key)| {
                 let session = [
                     &format!("HOME={}", home.display()),
-                    concat!("NOA_HUB=", env!("CARGO_BIN_EXE_noa-hub")),
                     "/bin/sh",
                     script_file.to_str().unwrap(),
-                    name,
+                    &forced_command(key.public()),
                 ];
                 let sshd = InnerSshd::install(
                     &PrivateDir::open(&home.join(name)).unwrap(),

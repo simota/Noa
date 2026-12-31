@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME_LEN: usize = 32;
-const KEY_TYPE: &str = "ssh-ed25519";
+pub(crate) const KEY_TYPE: &str = "ssh-ed25519";
 /// RFC 8709 §4: `string "ssh-ed25519"`, then `string key` of 32 bytes.
 const KEY_BLOB_HEADER: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 const KEY_BLOB_LEN: usize = 51;
@@ -61,6 +61,22 @@ pub struct PublicKey {
     base64: String,
 }
 
+impl PublicKey {
+    pub fn from_base64(base64: &str) -> Result<Self, InvalidPublicKey> {
+        let blob = decode_unpadded_base64(base64).ok_or(InvalidPublicKey)?;
+        if blob.len() != KEY_BLOB_LEN || !blob.starts_with(KEY_BLOB_HEADER) {
+            return Err(InvalidPublicKey);
+        }
+        Ok(Self {
+            base64: base64.to_owned(),
+        })
+    }
+
+    pub(crate) fn base64(&self) -> &str {
+        &self.base64
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a device key is `ssh-ed25519 <base64>` of a 32-byte ed25519 public key")]
 pub struct InvalidPublicKey;
@@ -76,13 +92,7 @@ impl FromStr for PublicKey {
         let base64 = rest
             .split_once([' ', '\t'])
             .map_or(rest, |(base64, _comment)| base64);
-        let blob = decode_unpadded_base64(base64).ok_or(InvalidPublicKey)?;
-        if blob.len() != KEY_BLOB_LEN || !blob.starts_with(KEY_BLOB_HEADER) {
-            return Err(InvalidPublicKey);
-        }
-        Ok(Self {
-            base64: base64.to_owned(),
-        })
+        Self::from_base64(base64)
     }
 }
 
@@ -109,6 +119,41 @@ impl From<PublicKey> for String {
 impl fmt::Display for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{KEY_TYPE} {}", self.base64)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct UserName(String);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a user name is made of a-z, A-Z, 0-9, '.', '_', '+' and '-', and does not start with '-'")]
+pub struct InvalidUserName;
+
+impl FromStr for UserName {
+    type Err = InvalidUserName;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let valid = !text.is_empty()
+            && !text.starts_with('-')
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
+        valid.then(|| Self(text.to_owned())).ok_or(InvalidUserName)
+    }
+}
+
+impl TryFrom<String> for UserName {
+    type Error = InvalidUserName;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for UserName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -204,8 +249,19 @@ mod tests {
     }
 
     #[test]
+    fn a_user_name_is_no_option_and_no_pattern() {
+        for good in ["noa", "First.Last", "a_b-c", "_www", "9", "a+b"] {
+            assert_eq!(good.parse::<UserName>().unwrap().to_string(), good);
+        }
+        for bad in ["", "-a", "a b", "a@b", "a*", "?", "!a", "a\n", "%h", "é"] {
+            assert_eq!(bad.parse::<UserName>(), Err(InvalidUserName), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn deserializing_parses() {
         assert!(serde_json::from_str::<DeviceName>("\"../x\"").is_err());
+        assert!(serde_json::from_str::<UserName>("\"-x\"").is_err());
         assert!(serde_json::from_str::<PublicKey>("\"ssh-ed25519 AAAA\"").is_err());
     }
 }

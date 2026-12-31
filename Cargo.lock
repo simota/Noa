@@ -1619,6 +1619,7 @@ dependencies = [
  "noa-grid",
  "noa-ipc",
  "noa-pty",
+ "noa-remote",
  "noa-render",
  "noa-theme",
  "noa-vt",

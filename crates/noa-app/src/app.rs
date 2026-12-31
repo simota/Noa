@@ -568,6 +568,7 @@ pub struct App {
     /// pending table before orphan cleanup drains it.
     remote_workers: Vec<std::thread::JoinHandle<()>>,
     remote_next_request: Arc<AtomicU64>,
+    device_links: crate::remote_attach::DeviceLinks,
     /// A pty + default shell spawned concurrently at construction so the
     /// first tab's shell boots in parallel with font discovery, window
     /// creation, and GPU init instead of serialized after them (startup
@@ -1030,6 +1031,7 @@ impl App {
             remote_pending: Arc::new(Mutex::new(HashMap::new())),
             remote_workers: Vec::new(),
             remote_next_request: Arc::new(AtomicU64::new(1)),
+            device_links: HashMap::new(),
             prespawned_pty: Mutex::new(prespawned_pty),
             startup_tasks: Some(startup_tasks),
             initial_command: Mutex::new(initial_command),

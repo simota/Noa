@@ -1416,6 +1416,19 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) card_seq: u64,
 }
 
+impl RemoteSurfaceTransport {
+    pub(super) fn detached(identity: crate::remote_attach::RemotePaneIdentity) -> Self {
+        Self {
+            identity,
+            state: Arc::new(Mutex::new(
+                crate::remote_attach::RemoteAttachState::Detached,
+            )),
+            connection: None,
+            card_seq: 1,
+        }
+    }
+}
+
 /// See `Surface::held_snapshot`.
 pub(super) struct HeldSnapshot {
     pub(super) snapshot: FrameSnapshot,

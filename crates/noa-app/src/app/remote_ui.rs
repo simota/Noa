@@ -7,6 +7,9 @@
 //! [`crate::UserEvent`] or a render snapshot.
 
 use super::*;
+use crate::remote_attach::{
+    DeviceLinks, RemoteConnectionCredentials, RemotePlace, RemoteTarget, RemoteToken,
+};
 
 const MISSING_TOKEN_MESSAGE: &str = "Set client-token or client-token-file in config.";
 
@@ -287,7 +290,7 @@ enum RemoteRetryGate {
     MissingToken,
     InvalidEndpoint(String),
     Warn(crate::remote_attach::RemoteEndpoint),
-    Start(crate::remote_attach::RemoteEndpoint),
+    Start(RemotePlace),
 }
 
 fn remote_retry_gate(
@@ -298,13 +301,40 @@ fn remote_retry_gate(
     if let Some(reason) = retry_disabled_reason(state) {
         return RemoteRetryGate::Disabled(reason);
     }
-    if token.and_then(nonempty).is_none() {
-        return RemoteRetryGate::MissingToken;
-    }
-    match crate::remote_attach::RemoteEndpoint::parse(endpoint) {
-        Ok(endpoint) if endpoint.requires_unencrypted_warning() => RemoteRetryGate::Warn(endpoint),
-        Ok(endpoint) => RemoteRetryGate::Start(endpoint),
+    match RemotePlace::parse(endpoint) {
+        Ok(place @ RemotePlace::Device(_)) => RemoteRetryGate::Start(place),
+        _ if token.and_then(nonempty).is_none() => RemoteRetryGate::MissingToken,
+        Ok(RemotePlace::Address(endpoint)) if endpoint.requires_unencrypted_warning() => {
+            RemoteRetryGate::Warn(endpoint)
+        }
+        Ok(place) => RemoteRetryGate::Start(place),
         Err(error) => RemoteRetryGate::InvalidEndpoint(error.to_string()),
+    }
+}
+
+fn remote_target(
+    place: RemotePlace,
+    remote_pane_id: u64,
+    token: Option<&str>,
+    links: &DeviceLinks,
+) -> Result<RemoteTarget, String> {
+    match place {
+        RemotePlace::Address(endpoint) => {
+            let token = token
+                .and_then(|token| RemoteToken::new(token.to_string()).ok())
+                .ok_or(MISSING_TOKEN_MESSAGE)?;
+            Ok(RemoteConnectionCredentials::new(endpoint, token, remote_pane_id).into())
+        }
+        RemotePlace::Device(device) => {
+            let link = links
+                .get(&device)
+                .ok_or_else(|| format!("There is no link to device {device}."))?;
+            Ok(RemoteTarget::Device {
+                link: Arc::clone(link),
+                device,
+                pane_id: remote_pane_id,
+            })
+        }
     }
 }
 
@@ -524,7 +554,11 @@ impl App {
         endpoint: crate::remote_attach::RemoteEndpoint,
     ) {
         if let Some(endpoint) = warning_worker_endpoint(true, endpoint) {
-            self.start_detached_remote_connection(window_id, pane_id, endpoint);
+            self.start_detached_remote_connection(
+                window_id,
+                pane_id,
+                RemotePlace::Address(endpoint),
+            );
         }
     }
 
@@ -901,8 +935,8 @@ impl App {
             RemoteRetryGate::Warn(endpoint) => {
                 self.open_detached_remote_retry_warning(window_id, pane_id, endpoint);
             }
-            RemoteRetryGate::Start(endpoint) => {
-                self.start_detached_remote_connection(window_id, pane_id, endpoint);
+            RemoteRetryGate::Start(place) => {
+                self.start_detached_remote_connection(window_id, pane_id, place);
             }
         }
     }
@@ -1134,28 +1168,16 @@ impl App {
         &mut self,
         window_id: WindowId,
         pane_id: PaneId,
-        endpoint: crate::remote_attach::RemoteEndpoint,
+        place: RemotePlace,
     ) {
-        let token = match self
-            .config
-            .client_token
-            .clone()
-            .and_then(|value| crate::remote_attach::RemoteToken::new(value).ok())
-        {
-            Some(token) => token,
-            None => {
-                self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_TOKEN_MESSAGE));
-                self.request_window_redraw(window_id);
-                return;
-            }
-        };
+        let place_text = place.to_string();
         let remote_parts = self
             .windows
             .get(&window_id)
             .and_then(|window| window.surfaces.get(&pane_id))
             .and_then(|surface| match &surface.transport {
                 SurfaceTransport::Remote(remote)
-                    if remote.identity.endpoint == endpoint.authority()
+                    if remote.identity.endpoint == place_text
                         && matches!(
                             *remote.state.lock(),
                             crate::remote_attach::RemoteAttachState::Detached
@@ -1182,8 +1204,19 @@ impl App {
             return;
         };
 
-        let credentials =
-            crate::remote_attach::RemoteConnectionCredentials::new(endpoint, token, remote_pane_id);
+        let target = match remote_target(
+            place,
+            remote_pane_id,
+            self.config.client_token.as_deref(),
+            &self.device_links,
+        ) {
+            Ok(target) => target,
+            Err(message) => {
+                self.remote_ui = Some(RemoteUiSession::error(window_id, message));
+                self.request_window_redraw(window_id);
+                return;
+            }
+        };
         if has_connection {
             let retried = self
                 .windows
@@ -1193,7 +1226,7 @@ impl App {
                     SurfaceTransport::Remote(remote) => remote.connection.as_ref(),
                     SurfaceTransport::Local(_) => None,
                 })
-                .is_some_and(|connection| connection.manual_retry(credentials));
+                .is_some_and(|connection| connection.manual_retry(target));
             if retried {
                 self.remote_ui = None;
             } else {
@@ -1207,7 +1240,7 @@ impl App {
         }
         write_remote_status(&terminal, "Connecting to remote pane…");
         let connection = match crate::remote_attach::spawn_remote_connection(
-            credentials,
+            target,
             Arc::clone(&terminal),
             remote_state,
             crate::io_thread::OverviewPublish {
@@ -1279,7 +1312,7 @@ impl App {
             }
         };
         let identity = crate::remote_attach::RemotePaneIdentity {
-            endpoint: endpoint.authority().to_string(),
+            endpoint: RemotePlace::Address(endpoint.clone()).to_string(),
             pane_id: remote_pane_id,
             cached_title,
         };
@@ -1320,7 +1353,7 @@ impl App {
         let credentials =
             crate::remote_attach::RemoteConnectionCredentials::new(endpoint, token, remote_pane_id);
         let connection = match crate::remote_attach::spawn_remote_connection(
-            credentials,
+            credentials.into(),
             Arc::clone(&terminal),
             remote_state,
             crate::io_thread::OverviewPublish {
@@ -1598,6 +1631,82 @@ mod tests {
         assert!(matches!(
             remote_retry_gate(&detached, "192.0.2.10:61771", None),
             RemoteRetryGate::MissingToken
+        ));
+    }
+
+    struct DownLink;
+
+    impl crate::remote_attach::DeviceLink for DownLink {
+        fn access_if_up(&self) -> Option<crate::remote_attach::LinkAccess> {
+            None
+        }
+
+        fn wake_on_change(&self, _wake: Sender<()>) {}
+    }
+
+    #[test]
+    fn a_detached_device_retry_needs_its_link_and_neither_a_warning_nor_a_config_token() {
+        let detached = crate::remote_attach::RemoteAttachState::Detached;
+        let RemoteRetryGate::Start(place) = remote_retry_gate(&detached, "device:home-mini", None)
+        else {
+            panic!("a device retry must start at once");
+        };
+        assert_eq!(place.to_string(), "device:home-mini");
+        assert!(matches!(
+            remote_retry_gate(
+                &crate::remote_attach::RemoteAttachState::Reconnecting {
+                    attempt: 11,
+                    delay: Duration::from_secs(30),
+                },
+                "device:home-mini",
+                None
+            ),
+            RemoteRetryGate::Disabled(_)
+        ));
+
+        let mut links = DeviceLinks::new();
+        assert_eq!(
+            remote_target(place.clone(), 19, Some("config-token"), &links).err(),
+            Some("There is no link to device home-mini.".to_string())
+        );
+        links.insert("home-mini".parse().unwrap(), Arc::new(DownLink));
+        assert!(matches!(
+            remote_target(place, 19, None, &links),
+            Ok(RemoteTarget::Device { device, pane_id: 19, .. })
+                if device.to_string() == "home-mini"
+        ));
+    }
+
+    #[test]
+    fn an_address_an_older_noa_saved_for_a_host_called_device_is_retried_as_that_address() {
+        let session = session::parse(
+            r#"{"version":4,"focused_window":0,"windows":[{"frame":null,"focused_tab":0,
+            "tabs":[{"focused_leaf":0,"title":null,"split":{"type":"leaf","cwd":null,
+            "remote":{"endpoint":"device:61771","pane_id":19,"cached_title":null}}}]}]}"#,
+        )
+        .unwrap();
+        let saved = session.windows[0].tabs[0]
+            .split
+            .first_leaf_remote()
+            .unwrap();
+        let detached = crate::remote_attach::RemoteAttachState::Detached;
+
+        let RemoteRetryGate::Warn(endpoint) =
+            remote_retry_gate(&detached, &saved.endpoint, Some("token"))
+        else {
+            panic!("an address outside this machine must be confirmed first");
+        };
+        assert!(
+            endpoint
+                .control_url()
+                .eq_ignore_ascii_case("ws://device:61771/")
+        );
+
+        let place = RemotePlace::Address(endpoint);
+        assert_eq!(place.to_string(), saved.endpoint);
+        assert!(matches!(
+            remote_target(place, 19, Some("token"), &DeviceLinks::new()),
+            Ok(RemoteTarget::Address(_))
         ));
     }
 

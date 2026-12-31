@@ -553,24 +553,32 @@ impl Route {
         stream
     }
 
-    fn talks_to(&self, opened: &Opened) -> Traffic {
+    fn talks_to(&self, opened: &Opened, then: Then) -> Traffic {
         let mut near = self.forward("s", opened.port());
         let (far, _) = until("the session's connection", || opened.listener.accept().ok());
         far.set_nonblocking(false).unwrap();
         thread::spawn(move || io::copy(&mut &far, &mut &far));
         near.write_all(b"x").unwrap();
         near.read_exact(&mut [0]).unwrap();
-        let mut typing = near.try_clone().unwrap();
-        thread::spawn(move || {
-            while typing.write_all(b"x").is_ok() {
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
+        if then == Then::KeepsTyping {
+            let mut typing = near.try_clone().unwrap();
+            thread::spawn(move || {
+                while typing.write_all(b"x").is_ok() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
         Traffic(thread::spawn(move || {
             let _ = near.read_to_end(&mut Vec::new());
             Instant::now()
         }))
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    KeepsTyping,
+    IsSilent,
 }
 
 struct Traffic(JoinHandle<Instant>);
@@ -686,7 +694,16 @@ fn a_refused_viewer_is_told_of_once(world: &World, key_changed: bool) {
 }
 
 #[test]
-fn each_revoked_viewer_is_gone_within_two_seconds() {
+fn each_revoked_viewer_that_types_is_gone_within_two_seconds() {
+    each_revoked_viewer_is_gone_within_two_seconds(Then::KeepsTyping);
+}
+
+#[test]
+fn each_revoked_viewer_that_is_silent_is_gone_within_two_seconds() {
+    each_revoked_viewer_is_gone_within_two_seconds(Then::IsSilent);
+}
+
+fn each_revoked_viewer_is_gone_within_two_seconds(then: Then) {
     let world = World::new();
     let host = world.start_online();
     let viewer = world.viewer();
@@ -695,7 +712,7 @@ fn each_revoked_viewer_is_gone_within_two_seconds() {
         let mut route = viewer.connect();
         host.tells(&[Notice::ViewerConnected(office())]);
         let opened = host.session();
-        let traffic = route.talks_to(&opened);
+        let traffic = route.talks_to(&opened, then);
         a_revocation_ends_in_time(&world, &opened, traffic);
         host.tells(&[Notice::ViewerGone(office())]);
         until("the end of the viewer's ssh", || {
@@ -705,7 +722,16 @@ fn each_revoked_viewer_is_gone_within_two_seconds() {
 }
 
 #[test]
-fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held() {
+fn a_revoked_viewer_that_types_is_gone_within_two_seconds_while_a_notice_is_held() {
+    a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(Then::KeepsTyping);
+}
+
+#[test]
+fn a_revoked_viewer_that_is_silent_is_gone_within_two_seconds_while_a_notice_is_held() {
+    a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(Then::IsSilent);
+}
+
+fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held(then: Then) {
     let world = World::new();
     world.approve_the_viewer();
     let (release, held) = mpsc::channel::<()>();
@@ -720,7 +746,7 @@ fn a_revoked_viewer_is_gone_within_two_seconds_while_a_notice_is_held() {
     let mut route = viewer.connect();
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
-    let traffic = route.talks_to(&opened);
+    let traffic = route.talks_to(&opened, then);
     a_revocation_ends_in_time(&world, &opened, traffic);
     until("the end of the viewer's ssh", || {
         route.has_ended().then_some(())

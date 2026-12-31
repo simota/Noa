@@ -14,22 +14,28 @@ use std::time::{Duration, Instant};
 
 use noa_remote::device::PublicKey;
 use noa_remote::hub;
+use noa_remote::registry;
 use noa_remote::ssh::{
     Client, DeviceKey, DeviceLink, ForceCommandEndingWithStdin, HubLink, InnerSshd, PrivateDir,
     Process, SshdSession, UserName,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
+const SILENT_PEER_GONE_WITHIN: Duration = Duration::from_secs(30);
+const HUB: &str = env!("CARGO_BIN_EXE_noa-hub");
 const FORCED: &str = r#"printf 'forced %s' "$SSH_ORIGINAL_COMMAND""#;
 
-fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + DEADLINE;
+fn until<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
+    until_by(Instant::now() + DEADLINE, what, ready)
+}
+
+fn until_by<T>(deadline: Instant, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     loop {
         if let Some(value) = ready() {
             return value;
         }
-        assert!(Instant::now() < deadline, "{what} took over {DEADLINE:?}");
+        assert!(Instant::now() < deadline, "{what} took too long");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -151,18 +157,14 @@ impl Hub {
     fn new(root: &Path, devices: &[&Device]) -> Self {
         let directory = PrivateDir::open(&root.join("hub")).unwrap();
         let home = directory.path().to_owned();
-        fs::create_dir(home.join(".ssh")).unwrap();
-        let lines: String = devices
-            .iter()
-            .map(|device| {
-                format!(
-                    "restrict,command=\"noa-hub session --device {}\" {}\n",
-                    device.name,
-                    device.key.public()
-                )
-            })
-            .collect();
-        fs::write(home.join(".ssh/authorized_keys"), lines).unwrap();
+        for device in devices {
+            let enrolled = registry::Device {
+                name: device.name.parse().unwrap(),
+                key: device.key.public().clone(),
+                user: UserName::current().unwrap(),
+            };
+            hub::enroll(&enrolled, Path::new(HUB), false, &home).unwrap();
+        }
         let key = DeviceKey::load_or_create(&home).unwrap();
         let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         address.set_nonblocking(true).unwrap();
@@ -179,16 +181,24 @@ impl Hub {
         }
     }
 
+    fn forced_command(&self, key: &PublicKey) -> String {
+        let keys = fs::read_to_string(self.home.join(".ssh/authorized_keys")).unwrap();
+        let line = keys.lines().find(|line| line.ends_with(&key.to_string()));
+        line.unwrap().split('"').nth(1).unwrap().to_owned()
+    }
+
+    fn request(&self, request: &Value) -> UnixStream {
+        let stream = UnixStream::connect(self.home.join(".noa-hub/run/home.sock")).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        writeln!(&stream, "{request}").unwrap();
+        stream
+    }
+
     fn connect(&self, device: &Device) -> Online {
         let program = Path::new("/usr/bin/env");
         let home = format!("HOME={}", self.home.display());
-        let session = [
-            &home,
-            env!("CARGO_BIN_EXE_noa-hub"),
-            "session",
-            "--device",
-            device.name,
-        ];
+        let command = self.forced_command(device.key.public());
+        let session = [&home, "/bin/sh", "-c", &command];
         let sshd = InnerSshd::install(
             &PrivateDir::open(&self.home.join(device.name)).unwrap(),
             &self.key,
@@ -348,6 +358,34 @@ impl Chain {
             .unwrap();
         let sshd = sshd.serve(stream).unwrap();
         Accepted { session, sshd }
+    }
+
+    fn take_a_seat(&self) -> Result<[UnixStream; 2], String> {
+        let sessions = self.hub.home.join(".noa-hub/run/office.sessions");
+        let from = json!({"device": "office", "epoch": fs::metadata(sessions).unwrap().len()});
+        let key = self.viewer.key.public().to_string();
+        let dial = self
+            .hub
+            .request(&json!({"request": "dial", "from": from, "key": key}));
+        let id = self.event()["id"].clone();
+        let accept = self.hub.request(&json!({"request": "accept", "id": id}));
+        let mut line = String::new();
+        BufReader::new(&accept).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        match reply["reason"].as_str() {
+            Some(reason) => Err(reason.to_owned()),
+            None => {
+                assert_eq!(reply["reply"], "joined");
+                Ok([dial, accept])
+            }
+        }
+    }
+
+    fn hub_processes(&self) -> Vec<(u32, String)> {
+        let sshds = [&self.host_online, &self.viewer_online].map(|online| online.sshd.id());
+        let mut processes = tree(&sshds);
+        processes.retain(|(_, command)| command.starts_with(HUB));
+        processes
     }
 
     fn mirror(&self, route: &Route, sshd: &InnerSshd) -> Mirror {
@@ -675,6 +713,55 @@ fn a_viewer_that_leaves_first_ends_sshd_and_the_forced_command() {
     gone(&session.running);
 }
 
+fn allow_many_open_files() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit for both calls.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(1024));
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
+}
+
+#[test]
+fn a_viewer_that_dies_silently_frees_its_seat() {
+    allow_many_open_files();
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let register = chain.hub_processes();
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, READS_STDIN_TO_ITS_END);
+    let route = chain.route(chain.host.key.public());
+    let mut mirror = chain.mirror(&route, &sshd);
+    let mut relays = chain.hub_processes();
+    relays.retain(|process| !register.contains(process));
+    assert_eq!((register.len(), relays.len()), (1, 2));
+    let mut session = session_reading_stdin_to_its_end(&route, &mirror);
+    let _held: Vec<_> = (0..63).map(|_| chain.take_a_seat().unwrap()).collect();
+    let refused = chain.take_a_seat().unwrap_err();
+    assert!(refused.contains("too many streams"), "{refused}");
+    assert!(!mirror.accepted.sshd.has_ended().unwrap());
+
+    let deadline = Instant::now() + SILENT_PEER_GONE_WITHIN;
+    let outer_ssh = chain.viewer_online.master.id();
+    // SAFETY: kill takes two integers, and the child was not waited for.
+    assert_eq!(
+        unsafe { libc::kill(outer_ssh as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    until_by(deadline, "the end of the inner sshd", || {
+        mirror.accepted.sshd.has_ended().unwrap().then_some(())
+    });
+    gone_by(deadline, &relays);
+    until_by(deadline, "the seat of the dead viewer", || {
+        chain.take_a_seat().ok()
+    });
+    gone_by(deadline, &session.running);
+    session.viewer.end();
+}
+
 #[test]
 fn a_host_that_drops_first_ends_sshd_and_the_forced_command() {
     let temp = TempDir::new();
@@ -722,16 +809,19 @@ fn dropping_the_handles_leaves_no_child() {
         chain.viewer_online.master.id(),
         chain.viewer_online.sshd.id(),
     ]);
-    let hub = env!("CARGO_BIN_EXE_noa-hub");
-    assert!(rest.iter().any(|(_, command)| command.starts_with(hub)));
+    assert!(rest.iter().any(|(_, command)| command.starts_with(HUB)));
     drop((mirror.master, mirror.accepted.session, chain));
     gone(&rest);
     session.end();
 }
 
 fn gone(before: &[(u32, String)]) {
+    gone_by(Instant::now() + DEADLINE, before);
+}
+
+fn gone_by(deadline: Instant, before: &[(u32, String)]) {
     assert!(!before.is_empty());
-    until("the end of every child", || {
+    until_by(deadline, "the end of every child", || {
         let now = processes();
         let left = |old: &(u32, String)| now.iter().any(|new| (new.0, &new.2) == (old.0, &old.1));
         (!before.iter().any(left)).then_some(())

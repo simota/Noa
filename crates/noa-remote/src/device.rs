@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME_LEN: usize = 32;
-const KEY_TYPE: &str = "ssh-ed25519";
+pub(crate) const KEY_TYPE: &str = "ssh-ed25519";
 /// RFC 8709 §4: `string "ssh-ed25519"`, then `string key` of 32 bytes.
 const KEY_BLOB_HEADER: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 const KEY_BLOB_LEN: usize = 51;
@@ -122,6 +122,32 @@ impl fmt::Display for PublicKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UserName(String);
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a user name is made of a-z, A-Z, 0-9, '.', '_', '+' and '-', and does not start with '-'")]
+pub struct InvalidUserName;
+
+impl FromStr for UserName {
+    type Err = InvalidUserName;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let valid = !text.is_empty()
+            && !text.starts_with('-')
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
+        valid.then(|| Self(text.to_owned())).ok_or(InvalidUserName)
+    }
+}
+
+impl fmt::Display for UserName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 fn decode_unpadded_base64(text: &str) -> Option<Vec<u8>> {
     let (groups, rest) = text.as_bytes().as_chunks::<4>();
     if !rest.is_empty() {
@@ -210,6 +236,16 @@ mod tests {
             &other_key_length,
         ] {
             assert_eq!(bad.parse::<PublicKey>(), Err(InvalidPublicKey), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_user_name_is_no_option_and_no_pattern() {
+        for good in ["noa", "First.Last", "a_b-c", "_www", "9", "a+b"] {
+            assert_eq!(good.parse::<UserName>().unwrap().to_string(), good);
+        }
+        for bad in ["", "-a", "a b", "a@b", "a*", "?", "!a", "a\n", "%h", "é"] {
+            assert_eq!(bad.parse::<UserName>(), Err(InvalidUserName), "{bad:?}");
         }
     }
 

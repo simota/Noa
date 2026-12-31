@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const REVOKED_WITHIN: Duration = Duration::from_secs(2);
+const USER: &str = "me";
 const HUB: &str = env!("CARGO_BIN_EXE_noa-hub");
 /// SHA-256 of the RFC 8709 blob of the key bytes 1 to 32, computed with Python's hashlib.
 const KNOWN_KEY: &str =
@@ -56,7 +57,7 @@ fn hub_path() -> String {
 
 fn line(name: &str, key: &str) -> String {
     format!(
-        "restrict,command=\"{} session --device {name} --key {}\" {key}",
+        "restrict,command=\"{} session --device {name} --key {} --user {USER}\" {key}",
         hub_path(),
         base64(key)
     )
@@ -141,11 +142,24 @@ impl Home {
     }
 
     fn enroll(&self, name: &str, key: &str) -> Ended {
-        self.hub(&["enroll", "--name", name, "--key", key])
+        self.enroll_with_user(name, key, USER)
+    }
+
+    fn enroll_with_user(&self, name: &str, key: &str, user: &str) -> Ended {
+        self.hub(&["enroll", "--name", name, "--key", key, "--user", user])
     }
 
     fn replace(&self, name: &str, key: &str) -> Ended {
-        self.hub(&["enroll", "--name", name, "--key", key, "--replace"])
+        self.hub(&[
+            "enroll",
+            "--name",
+            name,
+            "--key",
+            key,
+            "--user",
+            USER,
+            "--replace",
+        ])
     }
 
     fn list_by_the_forced_command_of(&self, line: &str) -> Ended {
@@ -163,6 +177,7 @@ impl Home {
         let key = usual_key(device);
         let arguments = ["session", "--device", device, "--key", base64(&key)];
         let mut hub = self.command_of(Path::new(HUB), &arguments);
+        hub.args(["--user", USER]);
         hub.env("SSH_ORIGINAL_COMMAND", command)
             .stdin(Stdio::piped());
         hub.spawn().unwrap()
@@ -173,6 +188,19 @@ impl Home {
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         writeln!(&stream, "{request}").unwrap();
         stream
+    }
+
+    fn joined_by_hand(&self, register: &Session, from: &str) -> [UnixStream; 2] {
+        let sessions = self.0.join(format!(".noa-hub/run/{from}.sessions"));
+        let peer = json!({"device": from, "epoch": fs::metadata(sessions).unwrap().len()});
+        let dial =
+            self.request_by_hand(&json!({"request": "dial", "from": peer, "key": usual_key(from)}));
+        let id = register.event()["id"].clone();
+        let accept = self.request_by_hand(&json!({"request": "accept", "id": id}));
+        for stream in [&dial, &accept] {
+            assert_eq!(reply(stream)["reply"], "joined");
+        }
+        [dial, accept]
     }
 
     fn register(&self, device: &str) -> Session {
@@ -231,7 +259,11 @@ impl Drop for Unread {
 
 #[track_caller]
 fn ends_within(child: &mut Child, time: Duration) -> ExitStatus {
-    let deadline = Instant::now() + time;
+    ends_before(child, Instant::now() + time)
+}
+
+#[track_caller]
+fn ends_before(child: &mut Child, deadline: Instant) -> ExitStatus {
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             return status;
@@ -329,7 +361,9 @@ fn enroll_creates_a_private_directory_and_one_restricted_line() {
 fn the_written_line_is_a_key_line_with_the_expected_fingerprint() {
     let home = Home::new();
     let hub = copy_of_hub(&home, "a $dir; with spaces");
-    let arguments = ["enroll", "--name", "home", "--key", KNOWN_KEY];
+    let arguments = [
+        "enroll", "--name", "home", "--key", KNOWN_KEY, "--user", USER,
+    ];
     Ended(home.command_of(&hub, &arguments).output().unwrap()).succeeds();
     let text = home.keys();
     assert!(text.starts_with("restrict,command=\"'/"), "{text}");
@@ -350,7 +384,9 @@ fn the_written_line_is_a_key_line_with_the_expected_fingerprint() {
 fn sh_runs_the_command_of_the_written_line() {
     let home = Home::new();
     let hub = copy_of_hub(&home, "a $dir; with spaces");
-    let arguments = ["enroll", "--name", "home", "--key", KNOWN_KEY];
+    let arguments = [
+        "enroll", "--name", "home", "--key", KNOWN_KEY, "--user", USER,
+    ];
     Ended(home.command_of(&hub, &arguments).output().unwrap()).succeeds();
     let listed = home.list_by_the_forced_command_of(&home.keys()).succeeds();
     let event: Value = serde_json::from_slice(&listed).unwrap();
@@ -362,7 +398,9 @@ fn a_path_that_cannot_be_quoted_is_refused() {
     for directory in ["it's", "say \"x\"", "back\\slash", "new\nline"] {
         let home = Home::with_keys("kept");
         let hub = copy_of_hub(&home, directory);
-        let arguments = ["enroll", "--name", "home", "--key", KNOWN_KEY];
+        let arguments = [
+            "enroll", "--name", "home", "--key", KNOWN_KEY, "--user", USER,
+        ];
         Ended(home.command_of(&hub, &arguments).output().unwrap()).fails(1, "without quotes");
         assert_eq!(home.keys(), "kept");
     }
@@ -386,6 +424,42 @@ fn the_same_name_and_key_again_changes_nothing() {
     let devices: Value = serde_json::from_slice(&devices).unwrap();
     assert_eq!(devices["devices"][0]["online"], true);
     drop(register);
+}
+
+#[test]
+fn the_same_key_changes_the_user_without_replace_and_ends_no_session() {
+    let home = Home::enrolled(&[("home", 'B'), ("office", 'C')]);
+    let text = home.keys();
+    let register = home.register("home");
+    let list = home.session("office", "noa-hub list");
+    assert_eq!(list.event()["devices"][0]["user"], USER);
+
+    home.enroll_with_user("home", &key('B'), "other").succeeds();
+    assert_eq!(
+        home.keys(),
+        text.replacen(&format!("--user {USER}"), "--user other", 1)
+    );
+    let listed = list.event();
+    assert_eq!(listed["devices"][0]["user"], "other");
+    assert_eq!(listed["devices"][0]["online"], true);
+    assert_eq!(listed["devices"][1]["user"], USER);
+    home.joined(&register, "office", "home");
+}
+
+#[test]
+fn a_key_in_the_comment_of_another_line_is_no_conflict() {
+    let theirs = format!(
+        "no-pty,command=\"echo a b\" {} not {}\n",
+        key('C'),
+        key('B')
+    );
+    let home = Home::with_keys(&theirs);
+    home.enroll("home", &key('B')).succeeds();
+    assert_eq!(
+        home.keys(),
+        format!("{theirs}{}\n", line("home", &key('B')))
+    );
+    home.enroll("office", &key('C')).fails(1, "has this key");
 }
 
 #[test]
@@ -557,6 +631,7 @@ fn twenty_enrollments_at_once_all_land() {
         .iter()
         .map(|(name, key)| {
             home.command_of(Path::new(HUB), &["enroll", "--name", name, "--key", key])
+                .args(["--user", USER])
                 .spawn()
                 .unwrap()
         })
@@ -579,16 +654,18 @@ fn devices_prints_one_snapshot() {
         home.hub(&["devices"]).succeeds(),
         b"{\"event\":\"devices\",\"devices\":[]}\n"
     );
-    home.enroll("home", &key('B')).succeeds();
-    home.enroll("office", &key('C')).succeeds();
+    home.enroll_with_user("home", &key('B'), "First.Last")
+        .succeeds();
+    home.enroll_with_user("office", &key('C'), "_a+b-c")
+        .succeeds();
     let _register = home.register("office");
     let snapshot = home.hub(&["devices"]).succeeds();
     assert_eq!(snapshot.iter().filter(|byte| **byte == b'\n').count(), 1);
     assert_eq!(
         serde_json::from_slice::<Value>(&snapshot).unwrap(),
         json!({"event": "devices", "devices": [
-            {"device": "home", "key": key('B'), "online": false},
-            {"device": "office", "key": key('C'), "online": true},
+            {"device": "home", "key": key('B'), "user": "First.Last", "online": false},
+            {"device": "office", "key": key('C'), "user": "_a+b-c", "online": true},
         ]})
     );
 }
@@ -606,6 +683,7 @@ fn revoke_ends_all_that_the_device_has_open_and_nothing_else() {
     let mut waiting = home.session("office", "noa-hub dial home");
     let waiting_id = home_register.event()["id"].as_str().unwrap().to_owned();
 
+    let deadline = Instant::now() + REVOKED_WITHIN;
     home.hub(&["revoke", "office"]).succeeds();
     for session in [
         &mut office_register,
@@ -614,11 +692,12 @@ fn revoke_ends_all_that_the_device_has_open_and_nothing_else() {
         &mut office_accept,
         &mut waiting,
     ] {
-        let status = session.ends_within(REVOKED_WITHIN);
+        let status = ends_before(&mut session.child, deadline);
         assert_eq!(status.signal(), Some(libc::SIGKILL));
     }
     for session in [&mut home_accept, &mut home_dial] {
-        assert_eq!(session.ends_within(REVOKED_WITHIN).code(), Some(1));
+        let status = ends_before(&mut session.child, deadline);
+        assert_eq!(status.code(), Some(1));
     }
     let mut late = home.session("home", &format!("noa-hub accept {waiting_id}"));
     assert_eq!(late.ends_within(DEADLINE).code(), Some(1));
@@ -692,10 +771,11 @@ fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
                 wait_until_stalled(&flood(&mut at_home.0));
             }
 
+            let deadline = Instant::now() + REVOKED_WITHIN;
             home.hub(&["revoke", "office"]).succeeds();
-            let status = ends_within(&mut at_office.0, REVOKED_WITHIN);
+            let status = ends_before(&mut at_office.0, deadline);
             assert!(!status.success());
-            let status = ends_within(&mut at_home.0, REVOKED_WITHIN);
+            let status = ends_before(&mut at_home.0, deadline);
             assert_eq!(status.code(), Some(1));
             pass_a_line(&mut others);
         }
@@ -753,17 +833,9 @@ fn revoke_frees_the_seats_of_streams_that_stalled_after_a_half_close() {
     allow_many_open_files();
     let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
     let register = home.register("home");
-    let sessions = home.0.join(".noa-hub/run/office.sessions");
-    let office = json!({"device": "office", "epoch": fs::metadata(sessions).unwrap().len()});
     let streams: Vec<[UnixStream; 2]> = (0..64)
         .map(|_| {
-            let dial =
-                home.request_by_hand(&json!({"request": "dial", "from": office, "key": key('C')}));
-            let id = register.event()["id"].clone();
-            let accept = home.request_by_hand(&json!({"request": "accept", "id": id}));
-            for stream in [&dial, &accept] {
-                assert_eq!(reply(stream)["reply"], "joined");
-            }
+            let [dial, accept] = home.joined_by_hand(&register, "office");
             accept.shutdown(Shutdown::Write).unwrap();
             wait_for_the_end_of(&dial);
             [dial, accept]
@@ -795,6 +867,48 @@ fn revoke_frees_the_seats_of_streams_that_stalled_after_a_half_close() {
     while accept()["reply"] != "joined" {
         assert!(Instant::now() < deadline, "the seats stay taken");
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn revoke_frees_the_one_stalled_seat_among_those_of_another_device() {
+    allow_many_open_files();
+    for half_closed in [false, true] {
+        let home = Home::enrolled(&[("home", 'B'), ("office", 'C'), ("other", 'D')]);
+        let register = home.register("home");
+        let held: Vec<[UnixStream; 2]> = (0..63)
+            .map(|_| home.joined_by_hand(&register, "other"))
+            .collect();
+        let [dial, accept] = home.joined_by_hand(&register, "office");
+        if half_closed {
+            accept.shutdown(Shutdown::Write).unwrap();
+            wait_for_the_end_of(&dial);
+        }
+        write_until_stalled(&dial);
+        let _waiting = home.session("other", "noa-hub dial home");
+        let id = register.event()["id"].clone();
+        let take_the_seat =
+            || reply(&home.request_by_hand(&json!({"request": "accept", "id": id})));
+        let refused = take_the_seat();
+        assert!(
+            refused["reason"]
+                .as_str()
+                .unwrap()
+                .contains("too many streams")
+        );
+
+        let deadline = Instant::now() + REVOKED_WITHIN;
+        home.hub(&["revoke", "office"]).succeeds();
+        while take_the_seat()["reply"] != "joined" {
+            assert!(Instant::now() < deadline, "the seat stays taken");
+            thread::sleep(Duration::from_millis(5));
+        }
+        for [mut dial, mut accept] in held {
+            dial.write_all(b"x").unwrap();
+            let mut byte = [0];
+            accept.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+        }
     }
 }
 
@@ -956,11 +1070,20 @@ fn wrong_arguments_exit_2_and_change_nothing() {
     for arguments in [
         &[][..],
         &["enroll"],
-        &["enroll", "--name", "home"],
-        &["enroll", "--key", &good],
-        &["enroll", "--name", "home", "--key"],
-        &["enroll", "--name", "home", "--key", &good, "more"],
-        &["enroll", "--name", "a", "--name", "b", "--key", &good],
+        &["enroll", "--name", "home", "--user", USER],
+        &["enroll", "--key", &good, "--user", USER],
+        &["enroll", "--name", "home", "--user", USER, "--key"],
+        &["enroll", "--name", "home", "--key", &good],
+        &["enroll", "--name", "home", "--key", &good, "--user"],
+        &[
+            "enroll", "--name", "home", "--key", &good, "--user", USER, "more",
+        ],
+        &[
+            "enroll", "--name", "a", "--name", "b", "--key", &good, "--user", USER,
+        ],
+        &[
+            "enroll", "--name", "a", "--key", &good, "--user", USER, "--user", USER,
+        ],
         &["revoke"],
         &["revoke", "home", "office"],
         &["devices", "home"],
@@ -970,6 +1093,12 @@ fn wrong_arguments_exit_2_and_change_nothing() {
     home.enroll("../home", &good).fails(2, "a device name is");
     home.enroll("home", "ssh-rsa AAAA")
         .fails(2, "a device key is");
+    for user in [
+        "-x", "", "a b", " a", "it's", "a\"b", "a;id", "$HOME", "a\nb",
+    ] {
+        home.enroll_with_user("home", &good, user)
+            .fails(2, "a user name is");
+    }
     home.hub(&["revoke", "../home"])
         .fails(2, "a device name is");
     assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);

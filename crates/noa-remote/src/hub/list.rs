@@ -40,6 +40,7 @@ pub(super) fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, H
             Ok(ListedDevice {
                 device: device.name.clone(),
                 key: device.key.clone(),
+                user: device.user.clone(),
                 online: run_dir
                     .is_online(&device.name)
                     .doing("cannot check a device's lock")?,

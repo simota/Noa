@@ -1,12 +1,13 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::device::{DeviceName, PublicKey};
+use crate::device::{DeviceName, KEY_TYPE, PublicKey, UserName};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub name: DeviceName,
     pub key: PublicKey,
+    pub user: UserName,
 }
 
 #[derive(Debug, Default)]
@@ -22,10 +23,11 @@ impl Registry {
             .collect();
         let mut devices: Vec<Device> = Vec::new();
         for device in &lines {
+            let known = devices.iter().any(|known| known.name == device.name);
             let ambiguous = lines
                 .iter()
                 .any(|other| other.name == device.name && other.key != device.key);
-            if !ambiguous && !devices.contains(device) {
+            if !ambiguous && !known {
                 devices.push(device.clone());
             }
         }
@@ -48,10 +50,12 @@ fn device_line(line: &str) -> Option<Device> {
         .strip_prefix("restrict,command=\"")?
         .split_once("\" ")?;
     let (executable, device) = command.rsplit_once(" session --device ")?;
-    let (name, session_key) = device.split_once(" --key ")?;
+    let (name, device) = device.split_once(" --key ")?;
+    let (session_key, user) = device.split_once(" --user ")?;
     let device = Device {
         name: name.parse().ok()?,
         key: key.parse().ok()?,
+        user: user.parse().ok()?,
     };
     let ours = executable == "noa-hub" || QuotedExecutable::is_quoted(executable);
     (ours && session_key == device.key.base64()).then_some(device)
@@ -102,6 +106,7 @@ impl fmt::Display for QuotedExecutable {
 pub enum Enrollment {
     Unchanged,
     Added(Vec<u8>),
+    UserChanged(Vec<u8>),
     Replaced(Vec<u8>),
 }
 
@@ -124,14 +129,15 @@ pub fn enroll(
     let mut lines = split_lines(authorized_keys);
     if lines
         .iter()
-        .any(|line| has_key(line, &device.key) && device_in(line).as_ref() != Some(device))
+        .any(|line| has_key(line, &device.key) && !is_named(line, &device.name))
     {
         return Err(EnrollError::KeyTaken);
     }
     let new = format!(
-        "restrict,command=\"{executable} session --device {} --key {}\" {}",
+        "restrict,command=\"{executable} session --device {} --key {} --user {}\" {}",
         device.name,
         device.key.base64(),
+        device.user,
         device.key
     );
     let named: Vec<Device> = lines
@@ -147,10 +153,11 @@ pub fn enroll(
         lines.insert(after_the_last_line, new.as_bytes());
         return Ok(Enrollment::Added(lines.join(&b'\n')));
     }
-    if named.iter().all(|found| found.key == device.key) {
+    if named.iter().all(|found| found == device) {
         return Ok(Enrollment::Unchanged);
     }
-    if !replace {
+    let same_key = named.iter().all(|found| found.key == device.key);
+    if !same_key && !replace {
         return Err(EnrollError::NameTaken(device.name.clone()));
     }
     let mut new = Some(new.as_bytes());
@@ -164,7 +171,12 @@ pub fn enroll(
             }
         })
         .collect();
-    Ok(Enrollment::Replaced(lines.join(&b'\n')))
+    let text = lines.join(&b'\n');
+    Ok(if same_key {
+        Enrollment::UserChanged(text)
+    } else {
+        Enrollment::Replaced(text)
+    })
 }
 
 pub fn without_device(authorized_keys: &[u8], name: &DeviceName) -> Option<Vec<u8>> {
@@ -186,10 +198,39 @@ fn is_named(line: &[u8], name: &DeviceName) -> bool {
     device_in(line).is_some_and(|device| device.name == *name)
 }
 
+/// sshd(8), AUTHORIZED_KEYS FILE FORMAT: `[options] keytype base64-key [comment]`.
 fn has_key(line: &[u8], key: &PublicKey) -> bool {
-    let key = key.base64().as_bytes();
-    let first = line.iter().find(|byte| !matches!(byte, b' ' | b'\t'));
-    first != Some(&b'#') && line.windows(key.len()).any(|part| part == key)
+    let start = line.iter().position(|byte| !is_blank(byte));
+    let line = &line[start.unwrap_or(line.len())..];
+    !line.starts_with(b"#")
+        && (starts_with_key(line, key) || starts_with_key(after_options(line), key))
+}
+
+fn starts_with_key(text: &[u8], key: &PublicKey) -> bool {
+    let mut fields = text.split(is_blank).filter(|field| !field.is_empty());
+    fields.next() == Some(KEY_TYPE.as_bytes())
+        && fields
+            .next()
+            .is_some_and(|field| field.trim_ascii_end() == key.base64().as_bytes())
+}
+
+fn after_options(line: &[u8]) -> &[u8] {
+    let mut quoted = false;
+    let mut at = 0;
+    while let Some(byte) = line.get(at) {
+        match byte {
+            b'\\' if line.get(at + 1) == Some(&b'"') => at += 1,
+            b'"' => quoted = !quoted,
+            byte if !quoted && is_blank(byte) => break,
+            _ => {}
+        }
+        at += 1;
+    }
+    &line[at..]
+}
+
+fn is_blank(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t')
 }
 
 #[cfg(test)]
@@ -205,7 +246,9 @@ mod tests {
 
     fn line(name: &str, key: &str) -> String {
         let base64 = key.strip_prefix("ssh-ed25519 ").unwrap();
-        format!("restrict,command=\"noa-hub session --device {name} --key {base64}\" {key}")
+        format!(
+            "restrict,command=\"noa-hub session --device {name} --key {base64} --user me\" {key}"
+        )
     }
 
     fn names(registry: &Registry) -> Vec<String> {
@@ -249,11 +292,16 @@ mod tests {
         assert_eq!(names(&Registry::parse(&good)), ["home"]);
         let (command, _) = good.split_once("\" ").unwrap();
         let (without_key, _) = command.split_once(" --key ").unwrap();
+        let (without_user, _) = command.split_once(" --user ").unwrap();
         for bad in [
             format!("{command}\" {}", key('C')),
             format!("{command} \" {}", key('B')),
             format!("{without_key}\" {}", key('B')),
-            format!("{without_key} --key \" {}", key('B')),
+            format!("{without_key} --key  --user me\" {}", key('B')),
+            format!("{without_user}\" {}", key('B')),
+            format!("{without_user} --user \" {}", key('B')),
+            format!("{without_user} --user -x\" {}", key('B')),
+            format!("{without_user} --user a b\" {}", key('B')),
         ] {
             assert_eq!(Registry::parse(&bad).devices(), [], "{bad}");
         }
@@ -275,6 +323,7 @@ mod tests {
         Device {
             name: name.parse().unwrap(),
             key: key(last).parse().unwrap(),
+            user: "me".parse().unwrap(),
         }
     }
 
@@ -358,15 +407,34 @@ mod tests {
     }
 
     #[test]
+    fn the_same_key_with_another_user_takes_the_place_of_the_first_line() {
+        let written = |user: &str| written("home", 'B').replace("--user me", user);
+        let (old, older) = (written("--user old"), written("--user older"));
+        let text = format!("first\n{old}\nmiddle\n{older}\nlast");
+        let known = Registry::parse(&text);
+        assert_eq!(known.devices().len(), 1);
+        assert_eq!(known.devices()[0].user.to_string(), "old");
+        let changed = format!("first\n{}\nmiddle\nlast", written("--user me"));
+        for replace in [false, true] {
+            assert_eq!(
+                enroll_text(&text, &device("home", 'B'), replace),
+                Ok(Enrollment::UserChanged(changed.clone().into_bytes()))
+            );
+        }
+    }
+
+    #[test]
     fn a_key_that_sshd_finds_in_another_line_is_taken() {
         let home = device("home", 'B');
-        let key = key('B');
+        let (key, other) = (key('B'), key('C'));
         let twin = format!("{}\n{key}", written("home", 'B'));
         for taken in [
             key.clone(),
             format!(" \t{key} me@laptop"),
             key.replace(' ', "  "),
             format!("command=\"echo # a\",no-pty {key}"),
+            format!("command=\"say \\\"a b\\\" c\"  {key} me@laptop"),
+            format!("{key}\r"),
             written("office", 'B'),
             twin,
         ] {
@@ -375,10 +443,15 @@ mod tests {
                 assert_eq!(result, Err(EnrollError::KeyTaken), "{taken}");
             }
         }
-        let comment = format!(" \t# {key}\n");
-        assert!(matches!(
-            enroll_text(&comment, &home, false),
-            Ok(Enrollment::Added(_))
-        ));
+        for free in [
+            format!(" \t# {key}\n"),
+            format!("{other} {key}"),
+            format!("no-pty {other} was {key}"),
+            format!("{} {key}", written("office", 'C')),
+            format!("command=\"echo {key}\" {other}"),
+        ] {
+            let result = enroll_text(&free, &home, false);
+            assert!(matches!(result, Ok(Enrollment::Added(_))), "{free}");
+        }
     }
 }

@@ -25,7 +25,9 @@ fn run() -> Result<(), HubError> {
         .map_err(|_| HubError::Usage)?;
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
-        ["session", "--device", name, "--key", base64] => session(name, base64),
+        ["session", "--device", name, "--key", base64, "--user", user] => {
+            session(name, base64, user)
+        }
         ["enroll", options @ ..] => enroll(options),
         ["revoke", name] => hub::revoke(&name.parse()?, &home()?),
         ["devices"] => hub::devices(&home()?),
@@ -33,10 +35,11 @@ fn run() -> Result<(), HubError> {
     }
 }
 
-fn session(name: &str, base64: &str) -> Result<(), HubError> {
+fn session(name: &str, base64: &str, user: &str) -> Result<(), HubError> {
     let device = Device {
         name: name.parse().map_err(|_| HubError::Usage)?,
         key: PublicKey::from_base64(base64).map_err(|_| HubError::Usage)?,
+        user: user.parse().map_err(|_| HubError::Usage)?,
     };
     let command = env::var("SSH_ORIGINAL_COMMAND")
         .ok()
@@ -46,22 +49,24 @@ fn session(name: &str, base64: &str) -> Result<(), HubError> {
 }
 
 fn enroll(options: &[&str]) -> Result<(), HubError> {
-    let (mut name, mut key, mut replace) = (None, None, false);
+    let (mut name, mut key, mut user, mut replace) = (None, None, None, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match *option {
             "--name" if name.is_none() => name = options.next(),
             "--key" if key.is_none() => key = options.next(),
+            "--user" if user.is_none() => user = options.next(),
             "--replace" if !replace => replace = true,
             _ => return Err(HubError::Usage),
         }
     }
-    let (Some(name), Some(key)) = (name, key) else {
+    let (Some(name), Some(key), Some(user)) = (name, key, user) else {
         return Err(HubError::Usage);
     };
     let device = Device {
         name: name.parse()?,
         key: key.parse()?,
+        user: user.parse()?,
     };
     hub::enroll(&device, &this_executable()?, replace, &home()?)
 }

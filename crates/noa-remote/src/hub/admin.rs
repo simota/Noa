@@ -19,6 +19,7 @@ pub fn enroll(
     let keys = AuthorizedKeys::lock(home)?;
     match registry::enroll(&keys.read()?, device, &executable, replace)? {
         Enrollment::Unchanged => Ok(()),
+        Enrollment::UserChanged(text) => keys.write(&text),
         Enrollment::Added(text) | Enrollment::Replaced(text) => {
             let _shut_out = shut_out(&device.name, home)?;
             keys.write(&text)

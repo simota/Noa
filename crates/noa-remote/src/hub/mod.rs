@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey};
+use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey, InvalidUserName};
 use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
 pub use admin::{devices, enroll, revoke};
 use run_dir::RunDir;
@@ -49,14 +49,16 @@ impl Command {
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
     #[error(
-        "usage: noa-hub enroll --name NAME --key KEY [--replace] | revoke NAME | devices | \
-         session --device NAME --key BASE64"
+        "usage: noa-hub enroll --name NAME --key KEY --user USER [--replace] | revoke NAME | \
+         devices | session --device NAME --key BASE64 --user USER"
     )]
     Usage,
     #[error(transparent)]
     Name(#[from] InvalidDeviceName),
     #[error(transparent)]
     Key(#[from] InvalidPublicKey),
+    #[error(transparent)]
+    User(#[from] InvalidUserName),
     #[error(transparent)]
     Executable(#[from] UnquotableExecutable),
     #[error(transparent)]
@@ -91,7 +93,7 @@ pub enum HubError {
 impl HubError {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage | Self::RefusedCommand | Self::Name(_) | Self::Key(_) => 2,
+            Self::Usage | Self::RefusedCommand | Self::Name(_) | Self::Key(_) | Self::User(_) => 2,
             Self::Offline(_) => 3,
             _ => 1,
         }

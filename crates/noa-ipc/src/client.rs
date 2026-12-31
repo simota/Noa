@@ -44,6 +44,7 @@ pub const DEFAULT_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_SEED_TIMEOUT: Duration = Duration::from_secs(10);
+const SHORTEST_READ_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
 // The server sends a capped `getText` response (up to ~1 MiB after JSON
 // wrapping) as a single unfragmented text frame, so the frame bound must be
@@ -204,7 +205,10 @@ impl Endpoint {
         match self {
             Self::Tcp { .. } => connect_websocket(attach_url, timeout),
             #[cfg(unix)]
-            Self::Unix(path) => connect_unix_websocket(path, ATTACH_PATH, timeout),
+            Self::Unix(path) => {
+                let deadline = Instant::now() + timeout;
+                unix_websocket(open_unix_by(path, deadline)?, ATTACH_PATH, deadline)
+            }
         }
     }
 
@@ -215,6 +219,12 @@ impl Endpoint {
             Self::Unix(_) => validate_attach_path(attach_url),
         }
     }
+}
+
+enum NotificationRead {
+    Kept,
+    Skipped,
+    Idle,
 }
 
 /// A connected JSON-RPC control client. Reconnect/backoff belongs to
@@ -235,6 +245,7 @@ pub struct Client {
     notifications_dropped: bool,
     layouts_dropped: bool,
     newest_attach_tokens: HashMap<u64, String>,
+    unreadable_message: bool,
 }
 
 impl Client {
@@ -259,14 +270,38 @@ impl Client {
         requested_scopes: ScopeSet,
     ) -> Result<Self, ClientError> {
         require_token(token)?;
-        if !path.is_absolute() {
-            return Err(ClientError::InvalidInput(
-                "Unix socket path must be absolute".to_string(),
-            ));
-        }
-        let socket = connect_unix_websocket(path, "/", CONNECT_TIMEOUT)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let stream = open_unix_by(path, deadline)?;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+    }
+
+    #[cfg(unix)]
+    pub fn open_unix(path: &Path, timeout: Duration) -> Result<UnixStream, ClientError> {
+        open_unix_by(path, Instant::now() + timeout)
+    }
+
+    #[cfg(unix)]
+    pub fn connect_unix_over(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+    ) -> Result<Self, ClientError> {
+        require_token(token)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+    }
+
+    #[cfg(unix)]
+    fn hello_over_unix(
+        stream: UnixStream,
+        path: &Path,
+        token: &str,
+        requested_scopes: ScopeSet,
+        deadline: Instant,
+    ) -> Result<Self, ClientError> {
         Self::hello(
-            socket,
+            unix_websocket(stream, "/", deadline)?,
             Endpoint::Unix(path.to_path_buf()),
             token,
             requested_scopes,
@@ -313,6 +348,7 @@ impl Client {
             notifications_dropped: false,
             layouts_dropped: false,
             newest_attach_tokens: HashMap::new(),
+            unreadable_message: false,
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -681,37 +717,75 @@ impl Client {
                 return Ok(None);
             }
             set_socket_read_timeout(&mut self.socket, remaining)?;
-            match self.socket.read() {
-                Ok(Message::Text(text)) => {
-                    let value: Value = serde_json::from_str(&text).map_err(|_| {
-                        ClientError::Protocol("control message is not valid JSON".to_string())
-                    })?;
-                    // A late response to a request that already gave up has
-                    // no owner left; skip it.
-                    if let Ok(notification) = parse_notification(value) {
+            match self.read_notification()? {
+                NotificationRead::Kept => return Ok(self.pop_notification()),
+                NotificationRead::Skipped => {}
+                NotificationRead::Idle => return Ok(None),
+            }
+        }
+    }
+
+    pub fn received_notification(&mut self) -> Result<Option<Notification>, ClientError> {
+        set_socket_read_timeout(&mut self.socket, SHORTEST_READ_TIMEOUT)?;
+        loop {
+            if std::mem::take(&mut self.unreadable_message) {
+                return Err(ClientError::Protocol(
+                    "control message is neither a notification nor an answer".to_string(),
+                ));
+            }
+            if let Some(notification) = self.pop_notification() {
+                return Ok(Some(notification));
+            }
+            if let NotificationRead::Idle = self.read_notification()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub fn discard_received_notifications(&mut self) {
+        self.notifications.clear();
+        self.notifications_dropped = false;
+        self.layouts_dropped = false;
+        self.unreadable_message = false;
+    }
+
+    fn read_notification(&mut self) -> Result<NotificationRead, ClientError> {
+        match self.socket.read() {
+            Ok(Message::Text(text)) => {
+                let value: Value = serde_json::from_str(&text).map_err(|_| {
+                    ClientError::Protocol("control message is not valid JSON".to_string())
+                })?;
+                // A late response to a request that already gave up has
+                // no owner left; skip it.
+                match parse_notification(value) {
+                    Ok(notification) => {
                         self.push_notification(notification);
-                        return Ok(self.pop_notification());
+                        Ok(NotificationRead::Kept)
+                    }
+                    Err(value) => {
+                        self.unreadable_message |= !is_answer(value);
+                        Ok(NotificationRead::Skipped)
                     }
                 }
-                Ok(Message::Ping(payload)) => self
-                    .socket
-                    .send(Message::Pong(payload))
-                    .map_err(ClientError::transport)?,
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Close(frame)) => return Err(ClientError::closed(frame)),
-                Ok(_) => {
-                    return Err(ClientError::Protocol(
-                        "control channel received a non-text data frame".to_string(),
-                    ));
-                }
-                Err(tungstenite::Error::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(ClientError::transport(error)),
             }
+            Ok(Message::Ping(payload)) => {
+                self.socket
+                    .send(Message::Pong(payload))
+                    .map_err(ClientError::transport)?;
+                Ok(NotificationRead::Skipped)
+            }
+            Ok(Message::Pong(_)) => Ok(NotificationRead::Skipped),
+            Ok(Message::Close(frame)) => Err(ClientError::closed(frame)),
+            Ok(_) => Err(ClientError::Protocol(
+                "control channel received a non-text data frame".to_string(),
+            )),
+            Err(tungstenite::Error::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Ok(NotificationRead::Idle)
+            }
+            Err(error) => Err(ClientError::transport(error)),
         }
     }
 
@@ -903,7 +977,10 @@ impl Client {
                     }
                     // Notifications and responses for a different owner are
                     // outside this request's contract.
-                    ResponseStep::Skip => {}
+                    ResponseStep::Skip => {
+                        self.unreadable_message |=
+                            !serde_json::from_str(&text).is_ok_and(is_answer);
+                    }
                     ResponseStep::Done(result) => return result,
                 },
                 Message::Ping(payload) => self
@@ -1273,17 +1350,25 @@ fn connect_websocket(url: &str, timeout: Duration) -> Result<Socket, ClientError
 }
 
 #[cfg(unix)]
-fn connect_unix_websocket(
-    socket_path: &Path,
+fn open_unix_by(path: &Path, deadline: Instant) -> Result<UnixStream, ClientError> {
+    if !path.is_absolute() {
+        return Err(ClientError::InvalidInput(
+            "Unix socket path must be absolute".to_string(),
+        ));
+    }
+    let path = path.to_path_buf();
+    run_with_deadline(deadline, "Unix socket connect", move || {
+        UnixStream::connect(path)
+    })
+}
+
+#[cfg(unix)]
+fn unix_websocket(
+    stream: UnixStream,
     url_path: &str,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Socket, ClientError> {
-    let deadline = Instant::now() + timeout;
     let request = websocket_request(&format!("{UNIX_SOCKET_ORIGIN}{url_path}"))?;
-    let socket_path = socket_path.to_path_buf();
-    let stream = run_with_deadline(deadline, "Unix socket connect", move || {
-        UnixStream::connect(socket_path)
-    })?;
     websocket_handshake(request, Stream::Unix(stream), deadline)
 }
 
@@ -1392,19 +1477,15 @@ fn response_step<T: DeserializeOwned>(text: &str, id: u64) -> ResponseStep<T> {
     if response.id.as_u64() != Some(id) {
         return ResponseStep::Skip;
     }
-    if response.jsonrpc.as_deref() != Some("2.0") {
-        return protocol_error("control response has an invalid jsonrpc version");
-    }
-    if let Some(error) = response.error {
-        return ResponseStep::Done(Err(error.into()));
-    }
-    let Some(result) = response.result else {
-        return protocol_error("control response has no result");
-    };
-    match serde_json::from_value(result) {
-        Ok(result) => ResponseStep::Done(Ok(result)),
-        Err(_) => protocol_error("control result has an invalid shape"),
-    }
+    ResponseStep::Done(response.outcome())
+}
+
+fn is_answer(message: Value) -> bool {
+    message.get("method").is_none()
+        && RpcResponse::from_value(message).is_ok_and(|response| {
+            response.id.is_u64()
+                && !matches!(response.outcome::<Value>(), Err(ClientError::Protocol(_)))
+        })
 }
 
 /// A JSON-RPC notification (a `method` and no `id`), or the value back for
@@ -1509,6 +1590,20 @@ impl RpcResponse {
             result: Some(field("result")).filter(|result| !result.is_null()),
             error: serde_json::from_value(field("error"))?,
         })
+    }
+
+    fn outcome<T: DeserializeOwned>(self) -> Result<T, ClientError> {
+        let invalid = |message: &str| Err(ClientError::Protocol(message.to_string()));
+        if self.jsonrpc.as_deref() != Some("2.0") {
+            return invalid("control response has an invalid jsonrpc version");
+        }
+        if let Some(error) = self.error {
+            return Err(error.into());
+        }
+        let Some(result) = self.result else {
+            return invalid("control response has no result");
+        };
+        serde_json::from_value(result).or_else(|_| invalid("control result has an invalid shape"))
     }
 }
 
@@ -2696,6 +2791,98 @@ mod tests {
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
         assert_eq!(received, b"last words");
+    }
+
+    #[cfg(unix)]
+    fn client_that_was_sent(messages: Vec<Value>) -> (Client, tungstenite::WebSocket<UnixStream>) {
+        let (near, far) = UnixStream::pair().unwrap();
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut far = tungstenite::accept(far).unwrap();
+            let hello = far.read().unwrap().into_text().unwrap();
+            let id = serde_json::from_str::<Value>(&hello).unwrap()["id"].clone();
+            let answer = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                    "serverVersion": "0",
+                    "grantedScopes": [],
+                },
+            });
+            far.write(Message::Text(answer.to_string())).unwrap();
+            for message in messages {
+                far.write(Message::Text(message.to_string())).unwrap();
+            }
+            far.flush().unwrap();
+            written_tx.send(()).unwrap();
+            far
+        });
+        let client =
+            Client::connect_unix_over(near, Path::new("/noa.sock"), "token", ScopeSet::empty())
+                .unwrap();
+        written_rx.recv().unwrap();
+        (client, server.join().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_that_is_no_notification_and_no_answer_is_reported_once() {
+        let late_answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} });
+        let nameless = serde_json::json!({ "jsonrpc": "2.0", "method": 7 });
+        let last = serde_json::json!({ "jsonrpc": "2.0", "method": "noa.last" });
+        let (mut client, _server) = client_that_was_sent(vec![late_answer, nameless, last]);
+        assert!(matches!(
+            client.received_notification(),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            client.received_notification(),
+            Ok(Some(Notification::Other { method, .. })) if method == "noa.last"
+        ));
+        assert!(matches!(client.received_notification(), Ok(None)));
+    }
+
+    #[test]
+    fn only_a_result_or_an_error_under_a_number_is_an_answer() {
+        let error = serde_json::json!({ "code": -32021, "message": "", "data": { "revision": 8 } });
+        for answer in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": error }),
+        ] {
+            assert!(is_answer(answer.clone()), "{answer}");
+        }
+        for other in [
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1 }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": null }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "error": "no" }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": "1", "result": {} }),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "noa.layout", "result": {} }),
+        ] {
+            assert!(!is_answer(other.clone()), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notifications_that_arrived_together_are_received_without_a_wait_between_them() {
+        let notifications = ["noa.first", "noa.second"]
+            .map(|method| serde_json::json!({ "jsonrpc": "2.0", "method": method }));
+        let (mut client, server) = client_that_was_sent(notifications.into());
+        let mut received = || {
+            client
+                .received_notification()
+                .unwrap()
+                .map(|notification| match notification {
+                    Notification::Other { method, .. } => method,
+                    other => panic!("{other:?}"),
+                })
+        };
+        assert_eq!(received().as_deref(), Some("noa.first"));
+        assert_eq!(received().as_deref(), Some("noa.second"));
+        assert_eq!(received(), None);
+        drop(server);
+        assert!(client.received_notification().is_err());
     }
 
     #[test]

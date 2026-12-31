@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -8,13 +8,13 @@ use noa_ipc::{AttachOutputSender, Broadcaster, IpcError, Scope, ScopeSet, Server
 
 use parking_lot::Condvar;
 
-use super::device::{DeviceLink, LinkAccess};
+use super::device::{DeviceLink, LinkAccess, LinkWake};
 use super::*;
 
-const PATIENCE: Duration = Duration::from_secs(30);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 const PANE: u64 = 7;
 
-fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
+pub(crate) fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !predicate() {
         assert!(Instant::now() < deadline, "never happened: {what}");
@@ -23,37 +23,46 @@ fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
 }
 
 #[derive(Default)]
-struct FakeLink {
+pub(crate) struct FakeLink {
     access: Mutex<Option<(PathBuf, String)>>,
-    wakes: Mutex<Vec<Sender<()>>>,
+    wakes: Mutex<Vec<LinkWake>>,
     asked_while_down: AtomicUsize,
 }
 
 impl FakeLink {
-    fn down() -> Arc<Self> {
+    pub(crate) fn down() -> Arc<Self> {
         Arc::default()
     }
 
-    fn up(socket: &str, token: &str) -> Arc<Self> {
+    pub(crate) fn up(socket: &str, token: &str) -> Arc<Self> {
         let link = Self::down();
         link.come_up(socket, token);
         link
     }
 
-    fn come_up(&self, socket: impl Into<PathBuf>, token: &str) {
+    pub(crate) fn come_up(&self, socket: impl Into<PathBuf>, token: &str) {
         *self.access.lock() = Some((socket.into(), token.to_string()));
         self.announce_change();
     }
 
-    fn go_down(&self) {
+    pub(crate) fn go_down(&self) {
         *self.access.lock() = None;
         self.announce_change();
     }
 
     fn announce_change(&self) {
-        for wake in self.wakes.lock().iter() {
-            let _ = wake.try_send(());
-        }
+        let access = self.access();
+        self.wakes
+            .lock()
+            .retain(|wake| wake(access.as_ref()).is_continue());
+    }
+
+    fn access(&self) -> Option<LinkAccess> {
+        let access = self.access.lock().clone();
+        access.map(|(socket, token)| LinkAccess {
+            socket,
+            token: RemoteToken::new(token).unwrap(),
+        })
     }
 
     fn asked_while_down(&self) -> usize {
@@ -63,17 +72,14 @@ impl FakeLink {
 
 impl DeviceLink for FakeLink {
     fn access_if_up(&self) -> Option<LinkAccess> {
-        let access = self.access.lock().clone();
+        let access = self.access();
         if access.is_none() {
             self.asked_while_down.fetch_add(1, Ordering::AcqRel);
         }
-        access.map(|(socket, token)| LinkAccess {
-            socket,
-            token: RemoteToken::new(token).unwrap(),
-        })
+        access
     }
 
-    fn wake_on_change(&self, wake: Sender<()>) {
+    fn wake_on_change(&self, wake: LinkWake) {
         self.wakes.lock().push(wake);
     }
 }
@@ -721,44 +727,43 @@ impl Gate {
     }
 }
 
-struct Gated<W> {
-    gate: Arc<Gate>,
-    to: W,
-}
-
-impl<W: io::Write> io::Write for Gated<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.gate.pass();
-        self.to.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.to.flush()
-    }
-}
-
-struct ForwardedServer {
-    socket: PathBuf,
-    relayed: Arc<Mutex<Vec<UnixStream>>>,
+pub(crate) struct ForwardedServer {
+    pub(crate) socket: PathBuf,
+    pub(crate) relayed: Arc<Mutex<Vec<UnixStream>>>,
+    pub(crate) writing: Arc<Mutex<()>>,
     raw_answers: Arc<Gate>,
     stopping: Arc<AtomicBool>,
     accepting: Option<std::thread::JoinHandle<()>>,
-    _server: noa_ipc::ServerHandle,
+    pub(crate) server: noa_ipc::ServerHandle,
 }
 
 impl ForwardedServer {
     fn start(shell: Arc<EchoShell>, broadcaster: Broadcaster, name: &str, token: &str) -> Self {
+        let instance = noa_ipc::server::server_instance_id();
+        Self::start_as(instance, shell, broadcaster, name, token)
+    }
+
+    pub(crate) fn start_as(
+        instance: &str,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+        name: &str,
+        token: &str,
+    ) -> Self {
+        let real_instance = noa_ipc::server::server_instance_id();
+        assert_eq!(instance.len(), real_instance.len());
+        let instance = instance.to_owned();
         let server = Server::start(
             ServerConfig {
                 port: 0,
                 bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
                 token: token.to_string(),
-                allowed_scopes: requested_scopes(),
+                allowed_scopes: ScopeSet::parse_list("read,input,control,attach"),
                 hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
                 handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
                 max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
             },
-            shell,
+            backend,
             broadcaster,
         )
         .unwrap();
@@ -767,10 +772,12 @@ impl ForwardedServer {
         let listener = UnixListener::bind(&socket).unwrap();
         let relayed = Arc::<Mutex<Vec<UnixStream>>>::default();
         let raw_answers = Arc::<Gate>::default();
+        let writing = Arc::<Mutex<()>>::default();
         let stopping = Arc::new(AtomicBool::new(false));
         let accepting = std::thread::spawn({
             let relayed = relayed.clone();
             let raw_answers = raw_answers.clone();
+            let writing = writing.clone();
             let stopping = stopping.clone();
             move || {
                 for near in listener.incoming() {
@@ -780,7 +787,13 @@ impl ForwardedServer {
                     let near = near.unwrap();
                     relayed.lock().push(near.try_clone().unwrap());
                     let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                    relay(near, far, raw_answers.clone());
+                    relay(
+                        near,
+                        far,
+                        instance.clone(),
+                        writing.clone(),
+                        raw_answers.clone(),
+                    );
                 }
             }
         });
@@ -788,9 +801,10 @@ impl ForwardedServer {
             socket,
             relayed,
             raw_answers,
+            writing,
             stopping,
             accepting: Some(accepting),
-            _server: server,
+            server,
         }
     }
 }
@@ -808,7 +822,13 @@ impl Drop for ForwardedServer {
     }
 }
 
-fn relay(near: UnixStream, far: TcpStream, raw_answers: Arc<Gate>) {
+fn relay(
+    near: UnixStream,
+    far: TcpStream,
+    instance: String,
+    writing: Arc<Mutex<()>>,
+    raw_answers: Arc<Gate>,
+) {
     let (near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());
     std::thread::spawn(move || {
         let mut near_read = io::BufReader::new(near_read);
@@ -819,10 +839,25 @@ fn relay(near: UnixStream, far: TcpStream, raw_answers: Arc<Gate>) {
         } else {
             Arc::default()
         };
-        let (mut far_read, mut near_write) = (far, Gated { gate, to: near });
+        let (mut far_read, mut near_write) = (far, near);
         std::thread::spawn(move || {
-            let _ = io::copy(&mut far_read, &mut near_write);
-            let _ = near_write.to.shutdown(Shutdown::Both);
+            let real_instance = noa_ipc::server::server_instance_id().as_bytes();
+            let mut chunk = vec![0; 64 * 1024];
+            while let Ok(length @ 1..) = far_read.read(&mut chunk) {
+                let sent = &mut chunk[..length];
+                if let Some(at) = sent
+                    .windows(real_instance.len())
+                    .position(|window| window == real_instance)
+                {
+                    sent[at..][..instance.len()].copy_from_slice(instance.as_bytes());
+                }
+                gate.pass();
+                let _turn = writing.lock();
+                if near_write.write_all(sent).is_err() {
+                    break;
+                }
+            }
+            let _ = near_write.shutdown(Shutdown::Both);
         });
         let _ = far_write.write_all(&request_line);
         let _ = io::copy(&mut near_read, &mut far_write);

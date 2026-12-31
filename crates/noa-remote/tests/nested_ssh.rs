@@ -32,12 +32,19 @@ fn until<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
 
 fn until_by<T>(deadline: Instant, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     loop {
-        if let Some(value) = ready() {
+        let found = ready();
+        assert!(Instant::now() < deadline, "{what} took too long");
+        if let Some(value) = found {
             return value;
         }
-        assert!(Instant::now() < deadline, "{what} took too long");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+#[should_panic(expected = "it took too long")]
+fn a_success_after_the_deadline_is_too_late() {
+    until_by(Instant::now(), "it", || Some(()));
 }
 
 struct Running {

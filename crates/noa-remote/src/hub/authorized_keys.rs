@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString};
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -43,7 +43,7 @@ impl AuthorizedKeys {
             Err(error) => return Err(error).doing(doing),
         };
         let found = file.metadata().doing(doing)?;
-        if !found.is_file() || !is_ours(&found) {
+        if !found.is_file() || !is_ours(&found) || writable_by_others(&found) {
             return Err(HubError::UnsafeKeysFile);
         }
         let mut text = Vec::new();
@@ -116,10 +116,14 @@ fn open_directory(path: &Path) -> Result<File, HubError> {
         result => result.doing(doing)?,
     };
     let found = directory.metadata().doing(doing)?;
-    if !is_ours(&found) || found.mode() & 0o022 != 0 {
+    if !is_ours(&found) || writable_by_others(&found) {
         return Err(unsafe_directory());
     }
     Ok(directory)
+}
+
+fn writable_by_others(found: &Metadata) -> bool {
+    found.mode() & 0o022 != 0
 }
 
 fn fill(mut file: &File, text: &[u8]) -> io::Result<()> {

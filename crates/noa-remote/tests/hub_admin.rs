@@ -123,6 +123,7 @@ impl Home {
     fn put_keys(&self, text: &str) {
         let new = self.ssh().join("new");
         fs::write(&new, text).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o600)).unwrap();
         fs::rename(new, self.keys_file()).unwrap();
     }
 
@@ -139,6 +140,22 @@ impl Home {
 
     fn hub(&self, arguments: &[&str]) -> Ended {
         Ended(self.command_of(Path::new(HUB), arguments).output().unwrap())
+    }
+
+    #[track_caller]
+    fn revoke_by(&self, deadline: Instant, name: &str) -> Ended {
+        let mut revoke = self.command_of(Path::new(HUB), &["revoke", name]);
+        let mut revoke = Unread(revoke.spawn().unwrap());
+        let status = ends_before(&mut revoke.0, deadline);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let pipes = (revoke.0.stdout.take(), revoke.0.stderr.take());
+        pipes.0.unwrap().read_to_end(&mut stdout).unwrap();
+        pipes.1.unwrap().read_to_end(&mut stderr).unwrap();
+        Ended(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     fn enroll(&self, name: &str, key: &str) -> Ended {
@@ -264,13 +281,27 @@ fn ends_within(child: &mut Child, time: Duration) -> ExitStatus {
 
 #[track_caller]
 fn ends_before(child: &mut Child, deadline: Instant) -> ExitStatus {
+    until_by(deadline, "the end of a child", || child.try_wait().unwrap())
+}
+
+#[track_caller]
+fn until_by<T>(deadline: Instant, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status;
+        let found = ready();
+        assert!(Instant::now() < deadline, "{what} took too long");
+        if let Some(value) = found {
+            return value;
         }
-        assert!(Instant::now() < deadline, "the session did not end");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+#[should_panic(expected = "the end of a child took too long")]
+fn an_end_seen_after_the_deadline_is_too_late() {
+    let mut child = Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    ends_before(&mut child, Instant::now());
 }
 
 struct Session {
@@ -621,6 +652,28 @@ fn no_symlink_and_no_special_file_is_followed() {
 }
 
 #[test]
+fn a_keys_file_that_others_can_write_is_refused_and_stays_as_it_is() {
+    let text = format!("{}\n{}\n", key('D'), line("home", &key('B')));
+    let home = Home::with_keys(&text);
+    let set_mode = |mode| {
+        fs::set_permissions(home.keys_file(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for unsafe_mode in [0o660, 0o666, 0o620, 0o602] {
+        set_mode(unsafe_mode);
+        home.enroll("office", &key('C'))
+            .fails(1, "writable by nobody else");
+        home.hub(&["revoke", "home"])
+            .fails(1, "writable by nobody else");
+        assert_eq!(home.keys(), text);
+        assert_eq!(mode(&home.keys_file()), unsafe_mode);
+        assert_eq!(fs::read_dir(home.ssh()).unwrap().count(), 1);
+    }
+    set_mode(0o644);
+    home.enroll("office", &key('C')).succeeds();
+    home.hub(&["revoke", "home"]).succeeds();
+}
+
+#[test]
 fn twenty_enrollments_at_once_all_land() {
     let home = Home::new();
     let devices: Vec<(String, String)> = ('A'..='T')
@@ -684,7 +737,7 @@ fn revoke_ends_all_that_the_device_has_open_and_nothing_else() {
     let waiting_id = home_register.event()["id"].as_str().unwrap().to_owned();
 
     let deadline = Instant::now() + REVOKED_WITHIN;
-    home.hub(&["revoke", "office"]).succeeds();
+    home.revoke_by(deadline, "office").succeeds();
     for session in [
         &mut office_register,
         &mut office_list,
@@ -772,7 +825,7 @@ fn revoke_ends_a_joined_stream_whose_output_nobody_reads() {
             }
 
             let deadline = Instant::now() + REVOKED_WITHIN;
-            home.hub(&["revoke", "office"]).succeeds();
+            home.revoke_by(deadline, "office").succeeds();
             let status = ends_before(&mut at_office.0, deadline);
             assert!(!status.success());
             let status = ends_before(&mut at_home.0, deadline);
@@ -853,21 +906,19 @@ fn revoke_frees_the_seats_of_streams_that_stalled_after_a_half_close() {
             .contains("too many streams")
     );
 
-    home.hub(&["revoke", "office"]).succeeds();
     let deadline = Instant::now() + REVOKED_WITHIN;
+    home.revoke_by(deadline, "office").succeeds();
     let is_over = |[dial, _]: &[UnixStream; 2]| {
         dial.set_nonblocking(true).unwrap();
         let result = (&*dial).write(&[0]);
         result.is_err_and(|error| error.kind() == ErrorKind::BrokenPipe)
     };
-    while !streams.iter().all(is_over) {
-        assert!(Instant::now() < deadline, "a stream of office goes on");
-        thread::sleep(Duration::from_millis(5));
-    }
-    while accept()["reply"] != "joined" {
-        assert!(Instant::now() < deadline, "the seats stay taken");
-        thread::sleep(Duration::from_millis(5));
-    }
+    until_by(deadline, "the end of office's streams", || {
+        streams.iter().all(is_over).then_some(())
+    });
+    until_by(deadline, "a free seat", || {
+        (accept()["reply"] == "joined").then_some(())
+    });
 }
 
 #[test]
@@ -898,11 +949,10 @@ fn revoke_frees_the_one_stalled_seat_among_those_of_another_device() {
         );
 
         let deadline = Instant::now() + REVOKED_WITHIN;
-        home.hub(&["revoke", "office"]).succeeds();
-        while take_the_seat()["reply"] != "joined" {
-            assert!(Instant::now() < deadline, "the seat stays taken");
-            thread::sleep(Duration::from_millis(5));
-        }
+        home.revoke_by(deadline, "office").succeeds();
+        until_by(deadline, "the free seat", || {
+            (take_the_seat()["reply"] == "joined").then_some(())
+        });
         for [mut dial, mut accept] in held {
             dial.write_all(b"x").unwrap();
             let mut byte = [0];
@@ -955,9 +1005,10 @@ fn revoke_frees_the_places_of_dials_that_wait_at_another_device() {
     let mut one_too_many = home.session("other", "noa-hub dial home");
     assert_eq!(one_too_many.ends_within(DEADLINE).code(), Some(1));
 
-    home.hub(&["revoke", "office"]).succeeds();
+    let deadline = Instant::now() + REVOKED_WITHIN;
+    home.revoke_by(deadline, "office").succeeds();
     for dial in &mut waiting {
-        dial.ends_within(REVOKED_WITHIN);
+        ends_before(&mut dial.child, deadline);
     }
     home.joined(&register, "other", "home");
 }
@@ -1013,8 +1064,9 @@ fn revoke_again_ends_sessions_that_an_interrupted_revoke_left() {
     let home = Home::enrolled(&[("home", 'B')]);
     let mut register = home.register("home");
     home.put_keys("");
-    home.hub(&["revoke", "home"]).fails(1, "not registered");
-    let status = register.ends_within(REVOKED_WITHIN);
+    let deadline = Instant::now() + REVOKED_WITHIN;
+    home.revoke_by(deadline, "home").fails(1, "not registered");
+    let status = ends_before(&mut register.child, deadline);
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 }
 
@@ -1056,11 +1108,10 @@ fn revoke_ends_a_session_that_is_still_checking_its_line() {
     drop(first_read);
     let _second_read = open();
     home.put_keys(&text);
-    home.hub(&["revoke", "home"]).succeeds();
-    assert_eq!(
-        session.ends_within(REVOKED_WITHIN).signal(),
-        Some(libc::SIGKILL)
-    );
+    let deadline = Instant::now() + REVOKED_WITHIN;
+    home.revoke_by(deadline, "home").succeeds();
+    let status = ends_before(&mut session.child, deadline);
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
 }
 
 #[test]

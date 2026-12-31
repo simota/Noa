@@ -7,7 +7,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::device::DeviceName;
@@ -21,7 +21,7 @@ use viewer::Viewer;
 const MAX_VIEWERS: usize = 8;
 const CONNECT_TIME: Duration = Duration::from_secs(30);
 const MASTER_POLL: Duration = Duration::from_millis(20);
-const VIEWER_POLL: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(500);
 const IDLE_POLL: Duration = Duration::from_secs(5);
 
 pub struct Settings {
@@ -34,7 +34,7 @@ pub struct Settings {
 pub struct Session {
     pub port: u16,
     pub token: String,
-    pub guard: Box<dyn Any>,
+    pub guard: Box<dyn Any + Send>,
 }
 
 pub trait Sessions: Send + 'static {
@@ -112,6 +112,8 @@ enum Signal {
     Stop,
     Wake,
     HubSpoke,
+    ViewerLoggedIn(ThreadId),
+    ViewerEnded(ThreadId),
 }
 
 enum End {
@@ -163,7 +165,7 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
             match signal {
                 Ok(Signal::Wake) | Err(RecvTimeoutError::Timeout) => break,
                 Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
-                Ok(Signal::HubSpoke) => {}
+                Ok(Signal::HubSpoke | Signal::ViewerLoggedIn(_) | Signal::ViewerEnded(_)) => {}
             }
         }
         true
@@ -199,12 +201,11 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
                 if let Err(error) = connection.register_when_up(&self.signal) {
                     break error.to_string();
                 }
-                self.check_viewers(viewers);
                 next_check = Instant::now()
                     + match online_since {
-                        Some(_) if viewers.is_empty() => IDLE_POLL,
-                        None if !connection.is_registering() => MASTER_POLL,
-                        _ => VIEWER_POLL,
+                        Some(_) => IDLE_POLL,
+                        None if connection.is_registering() => POLL,
+                        None => MASTER_POLL,
                     };
             }
             if online_since.is_none() && Instant::now() >= connecting_until {
@@ -217,6 +218,17 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
                     continue;
                 }
                 Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return End::Stopped,
+                Ok(Signal::ViewerLoggedIn(id)) => {
+                    if let Some(viewer) = viewers.iter_mut().find(|viewer| viewer.id == id) {
+                        viewer.is_told = true;
+                        self.tell(Notice::ViewerConnected(viewer.name.clone()));
+                    }
+                    continue;
+                }
+                Ok(Signal::ViewerEnded(id)) => {
+                    self.end_viewers(viewers, |viewer| viewer.id == id);
+                    continue;
+                }
                 Ok(Signal::HubSpoke) => {}
             }
             match connection.event() {
@@ -228,7 +240,6 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
                 Some(Ok(Event::Dial { id, from, key })) if online_since.is_some() => {
                     let device = ApprovedDevice { name: from, key };
                     self.dial(connection, viewers, id, device);
-                    next_check = Instant::now();
                 }
                 Some(Ok(Event::Replaced)) => return End::Replaced,
                 Some(Ok(_)) | None => {}
@@ -252,39 +263,37 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
         let name = name.clone();
         let accepted = match self.trust.request(Role::Viewer, &name, key) {
             Ok(Access::Approved) => {
-                self.end_viewers(viewers, |viewer| viewer.device.name == name);
-                self.check_viewers(viewers);
-                self.accept(connection, viewers.len(), id, device)
+                self.end_viewers(viewers, |viewer| viewer.name == name);
+                let served = viewers.iter().filter(|viewer| viewer.is_served()).count();
+                self.accept(connection, served, id, device)
             }
             Ok(access) => return self.tell_request(&device, access),
             Err(error) => Err(error.to_string()),
         };
-        self.tell(match accepted {
-            Ok(viewer) => {
-                viewers.push(viewer);
-                Notice::ViewerConnected(name)
-            }
-            Err(error) => Notice::ViewerFailed {
+        match accepted {
+            Ok(viewer) => viewers.push(viewer),
+            Err(error) => self.tell(Notice::ViewerFailed {
                 device: name,
                 error,
-            },
-        });
+            }),
+        }
     }
 
     fn accept(
         &mut self,
         connection: &Connection,
-        connected: usize,
+        served: usize,
         id: DialId,
         device: ApprovedDevice,
     ) -> Result<Viewer, String> {
-        if connected >= MAX_VIEWERS {
+        if served >= MAX_VIEWERS {
             return Err(format!("{MAX_VIEWERS} viewers are connected"));
         }
         let session = catch_unwind(AssertUnwindSafe(|| self.sessions.open(&device.name)))
             .unwrap_or_else(|_| Err(io::Error::other("it panicked")))
             .map_err(|error| format!("cannot open a session: {error}"))?;
-        Viewer::accept(connection, &self.settings.program, id, device, session)
+        let signals = self.signal.clone();
+        Viewer::accept(connection, &self.settings, signals, id, device, session)
             .map_err(|error| error.to_string())
     }
 
@@ -314,25 +323,16 @@ impl<S: Sessions, N: FnMut(Notice)> Running<S, N> {
         }
     }
 
-    fn check_viewers(&mut self, viewers: &mut Vec<Viewer>) {
-        if viewers.is_empty() {
-            return;
-        }
-        let approved = self
-            .trust
-            .list()
-            .map_or_else(|_| Vec::new(), |listing| listing.viewers);
-        self.end_viewers(viewers, |viewer| {
-            !approved.contains(&viewer.device) || viewer.has_ended()
-        });
-    }
-
     fn end_viewers(&mut self, viewers: &mut Vec<Viewer>, ends: impl FnMut(&mut Viewer) -> bool) {
         let ended: Vec<Viewer> = viewers.extract_if(.., ends).collect();
         for viewer in ended {
-            let name = viewer.device.name.clone();
+            let gone = viewer
+                .is_told
+                .then(|| Notice::ViewerGone(viewer.name.clone()));
             drop(viewer);
-            self.tell(Notice::ViewerGone(name));
+            if let Some(gone) = gone {
+                self.tell(gone);
+            }
         }
     }
 

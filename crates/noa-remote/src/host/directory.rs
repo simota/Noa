@@ -7,12 +7,16 @@ use std::process;
 use crate::ssh::{PrivateDir, SshError};
 
 const PREFIX: &str = "h";
+const MARK_FILE: &str = "owner";
+const MARK: &str = "noa-remote host\n";
 
 pub(super) struct TemporaryDir(PrivateDir);
 
 impl TemporaryDir {
     pub(super) fn of_this_process(parent: &PrivateDir) -> Result<Self, SshError> {
-        Self::create(parent, &format!("{PREFIX}{}", process::id()))
+        let directory = Self::create(parent, &format!("{PREFIX}{}", process::id()))?;
+        directory.private().write_new(&[(MARK_FILE, MARK)])?;
+        Ok(directory)
     }
 
     pub(super) fn create(parent: &PrivateDir, name: &str) -> Result<Self, SshError> {
@@ -42,7 +46,9 @@ impl TemporaryDir {
                     .and_then(owner)
                     .is_some_and(is_dead)
             })
-            .filter_map(|entry| PrivateDir::open(&entry.path()).ok().map(Self))
+            .filter_map(|entry| PrivateDir::open(&entry.path()).ok())
+            .filter(is_marked)
+            .map(Self)
             .collect()
     }
 
@@ -65,6 +71,10 @@ fn owner(name: &str) -> Option<libc::pid_t> {
     let (pid, number) = name.strip_prefix(PREFIX)?.split_once('-')?;
     number.parse::<u32>().ok()?;
     pid.parse().ok().filter(|pid| *pid > 0)
+}
+
+fn is_marked(directory: &PrivateDir) -> bool {
+    fs::read(directory.path().join(MARK_FILE)).is_ok_and(|mark| mark == MARK.as_bytes())
 }
 
 fn is_dead(pid: libc::pid_t) -> bool {

@@ -16,6 +16,7 @@ use crate::ssh::{Client, DeviceKey, HubLink, PrivateDir, Process, SshError};
 const CONTROL: &str = "c";
 const LONGEST_EVENT: usize = 4096;
 const LAST_WORDS_TIME: Duration = Duration::from_secs(1);
+const ASK_EVERY: Duration = Duration::from_secs(15);
 
 pub(super) struct Connection {
     register: Option<Register>,
@@ -23,6 +24,7 @@ pub(super) struct Connection {
     pub(super) link: HubLink,
     pub(super) key: DeviceKey,
     complaints: Complaints,
+    next_ask: Option<Instant>,
     pub(super) directory: TemporaryDir,
 }
 
@@ -53,6 +55,7 @@ impl Connection {
             link,
             key,
             complaints,
+            next_ask: None,
             directory,
         })
     }
@@ -61,6 +64,15 @@ impl Connection {
         self.complaints.read();
         if self.master.has_ended().unwrap_or(true) {
             return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if self.next_ask.is_some_and(|next| Instant::now() >= next) {
+            if !self.link.is_up().map_err(io::Error::other)? {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "the ssh master does not answer",
+                ));
+            }
+            self.next_ask = Some(Instant::now() + ASK_EVERY);
         }
         Ok(())
     }
@@ -84,6 +96,7 @@ impl Connection {
 
     pub(super) fn is_online(&mut self) {
         self.complaints.forget();
+        self.next_ask = Some(Instant::now() + ASK_EVERY);
     }
 
     pub(super) fn explain(&mut self, error: &io::Error) -> String {
@@ -157,12 +170,8 @@ impl Complaints {
     const READ_AT_ONCE: usize = 16;
 
     fn new() -> Result<Self, SshError> {
-        let doing = |source| SshError::Io {
-            doing: "cannot make a socket pair".to_owned(),
-            source,
-        };
-        let (ours, theirs) = UnixStream::pair().map_err(doing)?;
-        ours.set_nonblocking(true).map_err(doing)?;
+        let (ours, theirs) = socket_pair()?;
+        ours.set_nonblocking(true).map_err(no_socket)?;
         Ok(Self {
             ours,
             theirs,
@@ -200,7 +209,18 @@ impl Complaints {
     }
 }
 
-fn clone(stream: &UnixStream) -> Result<UnixStream, SshError> {
+pub(super) fn socket_pair() -> Result<(UnixStream, UnixStream), SshError> {
+    UnixStream::pair().map_err(no_socket)
+}
+
+pub(super) fn no_socket(source: io::Error) -> SshError {
+    SshError::Io {
+        doing: "cannot make a socket pair".to_owned(),
+        source,
+    }
+}
+
+pub(super) fn clone(stream: &UnixStream) -> Result<UnixStream, SshError> {
     stream.try_clone().map_err(|source| SshError::Io {
         doing: "cannot copy a socket".to_owned(),
         source,

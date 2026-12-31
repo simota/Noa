@@ -552,7 +552,9 @@ mod tests {
 
         let directory = fixture.directory.path().to_str().unwrap();
         let asking = printed(Command::new("ps").args(["-A", "-ww", "-o", "command="]));
-        assert!(!asking.contains(&directory.replace('%', "%%")), "{asking}");
+        let directory = directory.replace('%', "%%");
+        let left = asking.lines().filter(|line| line.contains(&directory));
+        assert_eq!(left.count(), 0, "ssh processes are left");
     }
 
     #[test]

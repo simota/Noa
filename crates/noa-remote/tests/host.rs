@@ -237,10 +237,14 @@ impl World {
     }
 
     fn start(&self) -> Hosting {
-        self.start_with(false)
+        self.start_with(false, |_| {})
     }
 
-    fn start_with(&self, panics: bool) -> Hosting {
+    fn start_with(
+        &self,
+        panics: bool,
+        mut on_notice: impl FnMut(&Notice) + Send + 'static,
+    ) -> Hosting {
         let settings = Settings {
             hub: self.address("home"),
             known_hosts: self.path("known_hosts"),
@@ -256,7 +260,8 @@ impl World {
         };
         let (notice, notices) = mpsc::channel();
         let handle = Host::start(settings, sessions_of_this_test, move |told| {
-            notice.send(told).unwrap();
+            notice.send(told.clone()).unwrap();
+            on_notice(&told);
             assert!(!panics, "a notice panics");
         });
         Hosting {
@@ -285,6 +290,16 @@ impl World {
             link,
             _master: master,
         }
+    }
+
+    fn signal_the_outer_master(&self, signal: &str) {
+        let master = self.processes_of_the_host().into_iter().find(|process| {
+            process.1.starts_with("/usr/bin/ssh ") && process.1.contains("ControlMaster=yes")
+        });
+        let sent = Command::new("/bin/kill")
+            .args([signal, &master.unwrap().0.to_string()])
+            .status();
+        assert!(sent.unwrap().success());
     }
 
     fn files_of_the_host(&self) -> Vec<String> {
@@ -647,6 +662,43 @@ fn a_revoked_viewer_is_gone_within_two_seconds() {
 }
 
 #[test]
+fn a_revoked_viewer_is_gone_while_a_notice_is_held() {
+    let world = World::new();
+    world.approve_the_viewer();
+    let (release, held) = mpsc::channel::<()>();
+    let host = world.start_with(false, move |notice| {
+        if matches!(notice, Notice::ViewerConnected(_)) {
+            let _ = held.recv();
+        }
+    });
+    let release = release;
+    host.tells(&[Notice::Connecting, Notice::Online]);
+    let viewer = world.viewer();
+    let mut route = viewer.connect();
+    host.tells(&[Notice::ViewerConnected(office())]);
+    let opened = host.session();
+    world.trust().revoke(Role::Viewer, &office()).unwrap();
+    until("the end of the viewer's ssh", || {
+        route.has_ended().then_some(())
+    });
+    until("the end of the session", || {
+        opened.has_ended().then_some(())
+    });
+    assert_eq!(host.notices.try_recv(), Err(TryRecvError::Empty));
+    drop(release);
+    host.tells(&[Notice::ViewerGone(office())]);
+}
+
+#[test]
+fn a_hung_outer_ssh_is_replaced() {
+    let world = World::new();
+    let host = world.start_online();
+    world.signal_the_outer_master("-STOP");
+    assert_eq!(host.tells_an_error(), "the ssh master does not answer");
+    host.tells(&[Notice::Connecting, Notice::Online]);
+}
+
+#[test]
 fn a_killed_outer_ssh_comes_back_and_serves_again() {
     let world = World::new();
     world.approve_the_viewer();
@@ -656,13 +708,7 @@ fn a_killed_outer_ssh_comes_back_and_serves_again() {
     host.tells(&[Notice::ViewerConnected(office())]);
     let opened = host.session();
 
-    let master = world.processes_of_the_host().into_iter().find(|process| {
-        process.1.starts_with("/usr/bin/ssh ") && process.1.contains("ControlMaster=yes")
-    });
-    let killed = Command::new("/bin/kill")
-        .args(["-9", &master.unwrap().0.to_string()])
-        .status();
-    assert!(killed.unwrap().success());
+    world.signal_the_outer_master("-KILL");
 
     host.tells(&[Notice::ViewerGone(office())]);
     assert!(opened.has_ended());
@@ -787,21 +833,12 @@ fn dialer(number: u8) -> (String, String) {
 }
 
 #[test]
-fn a_flood_of_dials_has_one_session_a_device_and_eight_in_all() {
+fn a_flood_of_dials_has_one_session_a_device_eight_in_all_and_no_viewer() {
     let mut dials = vec![dialer(0); 20];
     dials.extend((1..9).map(dialer));
     let world = hub_that_dials(&dials);
     let host = world.start_online();
     let name = |number: usize| -> DeviceName { format!("v{number}").parse().unwrap() };
-    for _ in 1..20 {
-        host.tells(&[
-            Notice::ViewerConnected(name(0)),
-            Notice::ViewerGone(name(0)),
-        ]);
-    }
-    for number in 0..8 {
-        host.tells(&[Notice::ViewerConnected(name(number))]);
-    }
     host.tells(&[Notice::ViewerFailed {
         device: name(8),
         error: "8 viewers are connected".to_owned(),
@@ -817,21 +854,20 @@ fn a_flood_of_dials_has_one_session_a_device_and_eight_in_all() {
 #[test]
 fn a_panic_in_the_sessions_or_the_notices_does_not_stop_the_host() {
     let world = hub_that_dials(&vec![dialer(0); 3]);
-    let mut host = world.start_with(true);
+    let mut host = world.start_with(true, |_| {});
     let name: DeviceName = "v0".parse().unwrap();
     host.tells(&[
         Notice::Connecting,
         Notice::Online,
         Notice::ViewerFailed {
-            device: name.clone(),
+            device: name,
             error: "cannot open a session: it panicked".to_owned(),
         },
-        Notice::ViewerConnected(name.clone()),
-        Notice::ViewerGone(name.clone()),
-        Notice::ViewerConnected(name),
     ]);
+    let opened = [host.session(), host.session()];
     host.handle = None;
-    assert_eq!(host.sessions.iter().filter(Opened::has_ended).count(), 2);
+    assert!(opened.iter().all(Opened::has_ended));
+    assert_eq!(host.notices.try_recv(), Err(TryRecvError::Disconnected));
     assert_eq!(world.files_of_the_host(), FILES_THAT_STAY);
 }
 
@@ -842,6 +878,10 @@ fn what_a_killed_noa_left_behind_is_ended_and_removed() {
     dead.wait().unwrap();
     let left = world.path("home").join(format!("h{}-0", dead.id()));
     let directory = PrivateDir::open(&left).unwrap();
+    fs::write(left.join("owner"), "noa-remote host\n").unwrap();
+    let unrelated = world.path("home").join(format!("h{}-1", dead.id()));
+    PrivateDir::open(&unrelated).unwrap();
+    fs::write(unrelated.join("owner"), "me").unwrap();
     let link = world.hub_link("home", &world.host_key, &directory);
     let mut orphan = link.start(Stdio::null()).unwrap();
     until("the orphan", || link.is_up().unwrap().then_some(()));
@@ -851,4 +891,5 @@ fn what_a_killed_noa_left_behind_is_ended_and_removed() {
         orphan.has_ended().unwrap().then_some(())
     });
     assert!(!left.exists());
+    assert_eq!(fs::read_to_string(unrelated.join("owner")).unwrap(), "me");
 }

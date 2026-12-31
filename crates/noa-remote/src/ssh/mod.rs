@@ -14,6 +14,7 @@ pub use client::{Client, DeviceLink, HubAddress, HubLink};
 pub use files::PrivateDir;
 pub use key::DeviceKey;
 pub use process::Process;
+pub(crate) use sshd::is_login;
 pub use sshd::{ForceCommandEndingWithStdin, InnerSshd, SshdSession};
 pub use user::UserName;
 

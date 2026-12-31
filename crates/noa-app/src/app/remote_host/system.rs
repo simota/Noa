@@ -2,13 +2,15 @@ pub(super) trait SleepBlocker {
     fn set_blocked(&mut self, blocked: bool);
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::app) use linux::SystemWatch;
 #[cfg(target_os = "macos")]
 pub(super) use macos::IdleSleepAssertion;
 #[cfg(target_os = "macos")]
 pub(in crate::app) use macos::SystemWatch;
 #[cfg(not(target_os = "macos"))]
 pub(super) use other::IdleSleepAssertion;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(in crate::app) use other::SystemWatch;
 
 #[cfg(target_os = "macos")]
@@ -278,11 +280,166 @@ mod other {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(in crate::app) struct SystemWatch;
 
+    #[cfg(not(target_os = "linux"))]
     impl SystemWatch {
         pub(in crate::app::remote_host) fn new(_changed: Box<dyn Fn()>) -> Self {
             Self
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod resume {
+    use std::fs::File;
+    use std::io::{self, PipeReader, PipeWriter, Read};
+    use std::os::fd::AsRawFd;
+    use std::thread::JoinHandle;
+
+    pub(super) struct Watching {
+        ends: Option<PipeWriter>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            drop(self.ends.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    pub(super) fn watch(clock: File, resumed: Box<dyn Fn() + Send>) -> io::Result<Watching> {
+        let (ended, ends) = io::pipe()?;
+        let thread = std::thread::Builder::new()
+            .name("noa-system-watch".to_owned())
+            .spawn(move || tell_until(&ended, &clock, &resumed))?;
+        Ok(Watching {
+            ends: Some(ends),
+            thread: Some(thread),
+        })
+    }
+
+    fn tell_until(ended: &PipeReader, mut clock: &File, resumed: &dyn Fn()) {
+        loop {
+            let mut polled = [ended.as_raw_fd(), clock.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            // SAFETY: `polled` holds two entries.
+            if unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) } < 0 {
+                match io::Error::last_os_error() {
+                    error if error.kind() == io::ErrorKind::Interrupted => continue,
+                    error => return log::warn!("system watch: {error}"),
+                }
+            }
+            let [has_ended, clock_was_set] = polled.map(|polled| polled.revents != 0);
+            if has_ended {
+                return;
+            }
+            if clock_was_set {
+                while matches!(clock.read(&mut [0; 64]), Ok(1..)) {}
+                resumed();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use super::*;
+
+        const DEADLINE: Duration = Duration::from_secs(120);
+
+        #[test]
+        fn each_resume_is_told_until_the_watch_ends() {
+            let (clock, hears) = UnixDatagram::pair().unwrap();
+            hears.set_nonblocking(true).unwrap();
+            let (tells, told) = mpsc::channel();
+            let resumed = Box::new(move || tells.send(()).unwrap());
+            let watching = watch(File::from(OwnedFd::from(hears)), resumed).unwrap();
+            for _ in 0..2 {
+                clock.send(b"resumed").unwrap();
+                told.recv_timeout(DEADLINE).unwrap();
+            }
+            drop(watching);
+            assert_eq!(told.try_iter().count(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::resume::{Watching, watch};
+
+    pub(in crate::app) struct SystemWatch {
+        _watching: Option<Watching>,
+    }
+
+    impl SystemWatch {
+        pub(in crate::app::remote_host) fn new(resumed: Box<dyn Fn() + Send>) -> Self {
+            let watching = clock()
+                .and_then(|clock| watch(clock, resumed))
+                .inspect_err(|error| log::warn!("system watch: {error}"));
+            Self {
+                _watching: watching.ok(),
+            }
+        }
+    }
+
+    /// timerfd_create(2): with `TFD_TIMER_CANCEL_ON_SET` the timer becomes readable
+    /// when the realtime clock jumps, which it does on resume from suspend.
+    fn clock() -> io::Result<File> {
+        let flags = libc::TFD_NONBLOCK | libc::TFD_CLOEXEC;
+        // SAFETY: timerfd_create takes no pointers.
+        let timer = unsafe { libc::timerfd_create(libc::CLOCK_REALTIME, flags) };
+        if timer < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: timerfd_create just made `timer`, and nothing else owns it.
+        let timer = File::from(unsafe { OwnedFd::from_raw_fd(timer) });
+        let never = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: libc::time_t::MAX,
+                tv_nsec: 0,
+            },
+        };
+        let flags = libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET;
+        // SAFETY: `never` outlives the call, and the old value may be null.
+        let set = unsafe {
+            libc::timerfd_settime(timer.as_raw_fd(), flags, &never, std::ptr::null_mut())
+        };
+        if set < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(timer)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_kernel_offers_the_clock_and_a_watch_on_it_ends() {
+            clock().unwrap();
+            let watch = SystemWatch::new(Box::new(|| {}));
+            assert!(watch._watching.is_some());
         }
     }
 }

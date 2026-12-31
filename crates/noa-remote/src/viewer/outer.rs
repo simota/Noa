@@ -46,7 +46,7 @@ pub(super) fn run(board: &Board) {
 fn serve(board: &Board, wakes: u64, up_since: &mut Option<Instant>) -> Result<(), SshError> {
     let settings = &board.settings;
     let key = DeviceKey::load_or_create(&settings.directory)?;
-    let client = Client::new(&key)?;
+    let client = Client::new(&key)?.asking_until(Arc::clone(&board.stopping));
     let link_in = |directory: &SessionDir| {
         let known_hosts = &settings.known_hosts;
         HubLink::new(

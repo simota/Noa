@@ -285,6 +285,19 @@ impl PaletteCardLayout {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn palette_has_room(
+    pane: PaneRectPt,
+    snapshot: &CommandPaletteSnapshot,
+    title_w: f64,
+) -> bool {
+    let layout = PaletteCardLayout::new(pane, snapshot);
+    let rows_h = snapshot.rows.len() as f64 * ENTRY_ROW_H + LIST_PAD_V * 2.0;
+    layout.shown == snapshot.rows.len()
+        && layout.card_h >= QUERY_ROW_H + 1.0 + rows_h + PALETTE_FOOTER_H
+        && title_w <= layout.card_w - CARD_PAD_H * 2.0
+}
+
 // Never wider than the pane less an 8pt margin each side, so a
 // narrow pane does not push the card over its neighbours (PAL-5).
 fn palette_card_width(pane_w: f64) -> f64 {

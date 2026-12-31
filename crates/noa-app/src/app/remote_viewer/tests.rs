@@ -1,0 +1,709 @@
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use noa_config::RemoteName;
+use noa_remote::device::PublicKey;
+use noa_render::{CommandPaletteSnapshot, PaletteRow};
+
+use super::*;
+use crate::split_tree::PaneId;
+
+const DEADLINE: Duration = Duration::from_secs(120);
+const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what} took over {DEADLINE:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("noa-viewer-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn name(name: &str) -> DeviceName {
+    name.parse().unwrap()
+}
+
+fn key(last: char) -> PublicKey {
+    format!(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}{last}",
+        "A".repeat(42)
+    )
+    .parse()
+    .unwrap()
+}
+
+fn access(socket: &str) -> LinkAccess {
+    LinkAccess {
+        socket: socket.into(),
+        token: RemoteToken::new("token".to_owned()).unwrap(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Did {
+    Start(String),
+    Connect(String),
+    Disconnect(String),
+    Wake,
+    End,
+}
+
+struct Hub {
+    listed: Vec<(DeviceName, char, bool)>,
+    links: HashMap<DeviceName, LinkNow>,
+    slots: usize,
+    notices: Option<Notices>,
+}
+
+#[derive(Clone)]
+struct FakeViewer {
+    hub: Arc<Mutex<Hub>>,
+    store: Arc<TrustStore>,
+    did: Sender<Did>,
+}
+
+impl FakeViewer {
+    fn devices(&self) -> Vec<Device> {
+        let approved = self.store.list().unwrap().hosts;
+        let hub = self.hub.lock();
+        let device = |(name, last, online): &(DeviceName, char, bool)| Device {
+            name: name.clone(),
+            fingerprint: key(*last).fingerprint(),
+            online: *online,
+            trust: match approved.iter().find(|host| host.name == *name) {
+                Some(host) if host.key == key(*last) => Trust::Trusted,
+                Some(_) => Trust::KeyChanged,
+                None => Trust::Unknown,
+            },
+        };
+        hub.listed.iter().map(device).collect()
+    }
+}
+
+struct Started(FakeViewer);
+
+impl Viewing for Started {
+    fn devices(&self) -> Result<Vec<Device>, String> {
+        Ok(self.0.devices())
+    }
+
+    fn connect(&self, name: &DeviceName) -> Result<(), Reason> {
+        let device = self.0.devices().into_iter().find(|it| it.name == *name);
+        let Some(device) = device else {
+            return Err(Reason::ThisDevice(format!("the hub does not list {name}")));
+        };
+        if device.trust != Trust::Trusted {
+            let listed = self.0.hub.lock().listed.clone();
+            let (_, last, _) = listed.iter().find(|it| it.0 == *name).unwrap();
+            let request = self.0.store.request(Role::Host, name, &key(*last));
+            let _ = request.unwrap();
+            return Err(Reason::NotTrusted);
+        }
+        let mut hub = self.0.hub.lock();
+        if !hub.links.contains_key(name) && hub.links.len() >= hub.slots {
+            return Err(reason_of(ConnectError::TooMany));
+        }
+        self.0.did.send(Did::Connect(name.to_string())).unwrap();
+        let links = &mut hub.links;
+        links
+            .entry(name.clone())
+            .or_insert(LinkNow::Down(Reason::Connecting));
+        Ok(())
+    }
+
+    fn disconnect(&self, name: &DeviceName) {
+        self.0.hub.lock().links.remove(name);
+        self.0.did.send(Did::Disconnect(name.to_string())).unwrap();
+    }
+
+    fn link(&self, name: &DeviceName) -> LinkNow {
+        let hub = self.0.hub.lock();
+        let link = hub.links.get(name).cloned();
+        link.unwrap_or(LinkNow::Down(Reason::NotConnected))
+    }
+
+    fn wake(&self) {
+        self.0.did.send(Did::Wake).unwrap();
+    }
+
+    fn trust_store(&self) -> &TrustStore {
+        &self.0.store
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.0.hub.lock().links.clear();
+        let _ = self.0.did.send(Did::End);
+    }
+}
+
+struct World {
+    viewer: RemoteViewer,
+    fake: FakeViewer,
+    did: Receiver<Did>,
+    events: Receiver<RemoteViewerEvent>,
+    _directory: TempDir,
+}
+
+impl World {
+    fn new(keep_unused: Duration) -> Self {
+        let directory = TempDir::new();
+        let (did_sender, did) = mpsc::channel();
+        let fake = FakeViewer {
+            hub: Arc::new(Mutex::new(Hub {
+                listed: Vec::new(),
+                links: HashMap::new(),
+                slots: noa_remote::viewer::MAX_CONNECTED,
+                notices: None,
+            })),
+            store: Arc::new(TrustStore::new(&directory.0)),
+            did: did_sender,
+        };
+        let launch: Launch = Box::new({
+            let fake = fake.clone();
+            move |hub, notices| {
+                fake.did.send(Did::Start(hub.to_string())).unwrap();
+                fake.hub.lock().notices = Some(notices);
+                Ok(Box::new(Started(fake.clone())))
+            }
+        });
+        let (told, events) = mpsc::channel();
+        let told = Mutex::new(told);
+        let events_sink: EventSink = Arc::new(move |event| match event {
+            UserEvent::RemoteViewer(event) => told.lock().send(event).is_ok(),
+            other => panic!("{other:?}"),
+        });
+        let mut viewer = RemoteViewer::with(launch, keep_unused, events_sink);
+        viewer.follow(&config(Some("noa@hub.example"), Some("office")));
+        Self {
+            viewer,
+            fake,
+            did,
+            events,
+            _directory: directory,
+        }
+    }
+
+    fn with_home_approved(keep_unused: Duration) -> Self {
+        let world = Self::new(keep_unused);
+        world.approve("home", 'B');
+        world.lists(&[("home", 'B', true)]);
+        world
+    }
+
+    fn approve(&self, device: &str, last: char) {
+        let store = &self.fake.store;
+        let (name, key) = (name(device), key(last));
+        let _ = store.request(Role::Host, &name, &key).unwrap();
+        store
+            .approve(Role::Host, &name, &key.fingerprint())
+            .unwrap();
+    }
+
+    fn tells(&self, notice: Notice) {
+        let mut hub = self.fake.hub.lock();
+        if let Some(notices) = &mut hub.notices {
+            notices(notice);
+        }
+    }
+
+    fn lists(&self, devices: &[(&str, char, bool)]) {
+        let devices = devices.iter();
+        self.fake.hub.lock().listed = devices
+            .map(|(device, last, online)| (name(device), *last, *online))
+            .collect();
+        self.tells(Notice::DevicesChanged);
+    }
+
+    fn links(&self, device: &str, link: LinkNow) {
+        self.fake.hub.lock().links.insert(name(device), link);
+        self.tells(Notice::LinkChanged(name(device)));
+    }
+
+    fn does(&self, expected: &[Did]) {
+        for expected in expected {
+            assert_eq!(self.did.recv_timeout(DEADLINE).as_ref(), Ok(expected));
+        }
+    }
+
+    fn menu(&mut self) -> DeviceMenu {
+        DeviceMenu::new(&self.viewer.list(), None)
+    }
+
+    fn shows(&mut self, expected: &[(&str, &str, bool)]) {
+        until(&format!("showing {expected:?}"), || {
+            rows(&self.menu().snapshot()) == expected
+        });
+    }
+
+    fn failure(&self) -> String {
+        loop {
+            let event = self.events.recv_timeout(DEADLINE).unwrap();
+            if let RemoteViewerEvent::ApprovalFailed(error) = event {
+                return error;
+            }
+        }
+    }
+
+    fn ends(mut self, expected: &[Did]) {
+        self.viewer.quit().wait();
+        let did: Vec<Did> = self.did.try_iter().collect();
+        assert_eq!(did, expected);
+    }
+}
+
+fn config(hub: Option<&str>, name: Option<&str>) -> AppConfig {
+    let mut config = AppConfig::from_startup(
+        noa_config::StartupConfig::default(),
+        false,
+        noa_config::ConfigOverrides::default(),
+    );
+    config.remote_hub = hub.map(|hub| RemoteHub::parse(hub).unwrap());
+    config.remote_name = name.map(|name| RemoteName::parse(name).unwrap());
+    config
+}
+
+fn rows(snapshot: &CommandPaletteSnapshot) -> Vec<(&str, &str, bool)> {
+    let row = |row| match row {
+        &PaletteRow::Entry {
+            ref title,
+            ref hint,
+            enabled,
+            ..
+        } => (title.as_str(), hint.as_deref().unwrap_or(""), enabled),
+        PaletteRow::Header { label } => panic!("{label}"),
+    };
+    snapshot.rows.iter().map(row).collect()
+}
+
+fn selected(snapshot: &CommandPaletteSnapshot) -> &str {
+    rows(snapshot)[snapshot.selected].0
+}
+
+fn start() -> Did {
+    Did::Start("noa@hub.example".to_owned())
+}
+
+fn connect(device: &str) -> Did {
+    Did::Connect(device.to_owned())
+}
+
+fn disconnect(device: &str) -> Did {
+    Did::Disconnect(device.to_owned())
+}
+
+#[test]
+fn the_list_shows_every_state_of_a_device() {
+    let mut world = World::new(NEVER);
+    world.shows(&[(
+        "No device is listed yet. If this stays, check remote-hub.",
+        "",
+        false,
+    )]);
+    for (device, last) in [("away", 'B'), ("changed", 'B'), ("ready", 'B')] {
+        world.approve(device, last);
+    }
+    world.approve("waiting", 'B');
+    world.lists(&[
+        ("away", 'B', false),
+        ("changed", 'C', true),
+        ("new", 'B', true),
+        ("new-away", 'B', false),
+        ("ready", 'B', true),
+        ("waiting", 'B', true),
+    ]);
+    world.links("waiting", LinkNow::Down(Reason::WaitingForApproval));
+    world.shows(&[
+        ("away", "offline", false),
+        ("changed — new key, approve this host again", "online", true),
+        ("new — approve this host", "online", true),
+        ("new-away — approve this host", "offline", true),
+        ("ready", "online", true),
+        (
+            "waiting — waiting for approval on that machine",
+            "online",
+            true,
+        ),
+    ]);
+}
+
+#[test]
+fn a_damaged_trust_file_is_said_in_the_list() {
+    let list = DeviceList(Err("trust.json is damaged".to_owned()));
+    let menu = DeviceMenu::new(&list, Some("server.local:61771".to_owned()));
+    assert_eq!(
+        rows(&menu.snapshot()),
+        [
+            ("trust.json is damaged", "", false),
+            ("Connect to server.local:61771", "client-remote", true),
+        ]
+    );
+    assert_eq!(menu.choice(), Some(DeviceChoice::Address));
+}
+
+#[test]
+fn a_moved_selection_stays_on_its_device_when_the_list_changes() {
+    let mut world = World::new(NEVER);
+    let devices = [("a", 'B', true), ("b", 'C', true), ("c", 'D', true)];
+    for (device, last, _) in devices {
+        world.approve(device, last);
+    }
+    let shown = |online| [("b", "online", online), ("c", "online", online)];
+    world.lists(&devices[1..]);
+    world.shows(&shown(true));
+    let mut menu = DeviceMenu::new(&world.viewer.known_list(), Some("h:1".to_owned()));
+    assert_eq!(menu.choice(), Some(DeviceChoice::Open(name("b"))));
+
+    world.lists(&devices);
+    until("the third device", || {
+        world.menu().snapshot().rows.len() == 3
+    });
+    menu.refresh(&world.viewer.known_list());
+    assert_eq!(menu.choice(), Some(DeviceChoice::Open(name("a"))));
+    menu.move_down();
+    menu.move_down();
+    assert_eq!(menu.choice(), Some(DeviceChoice::Open(name("c"))));
+
+    world.lists(&devices[1..]);
+    world.shows(&shown(true));
+    menu.refresh(&world.viewer.known_list());
+    assert_eq!(menu.choice(), Some(DeviceChoice::Open(name("c"))));
+    menu.move_down();
+    assert_eq!(menu.choice(), Some(DeviceChoice::Address));
+    menu.move_down();
+    menu.move_up();
+    menu.move_up();
+    menu.move_up();
+    assert_eq!(menu.choice(), Some(DeviceChoice::Open(name("b"))));
+}
+
+#[test]
+fn a_host_is_approved_only_by_leaving_the_default_answer() {
+    let mut world = World::new(NEVER);
+    world.menu();
+    world.lists(&[("home", 'B', true)]);
+    world.shows(&[("home — approve this host", "online", true)]);
+    let Some(DeviceChoice::Approve(mut approval)) = world.menu().choice() else {
+        panic!("a device that is not approved asks for approval");
+    };
+    let fingerprint = key('B').fingerprint();
+    assert!(!approval.approves());
+    let snapshot = approval.snapshot();
+    assert_eq!(rows(&snapshot)[0].0, fingerprint.to_string());
+    assert_eq!(selected(&snapshot), "Do not approve");
+
+    approval.choose(true);
+    assert!(approval.approves());
+    assert_eq!(selected(&approval.snapshot()), "Approve home");
+    world.viewer.approve(name("home"), fingerprint);
+    world.shows(&[("home", "online", true)]);
+    let hosts = world.fake.store.list().unwrap().hosts;
+    assert_eq!(hosts.len(), 1);
+    assert_eq!((&hosts[0].name, &hosts[0].key), (&name("home"), &key('B')));
+    assert!(world.fake.store.list().unwrap().viewers.is_empty());
+}
+
+#[test]
+fn a_changed_key_is_named_and_an_answer_for_the_earlier_key_approves_nothing() {
+    let mut world = World::with_home_approved(NEVER);
+    world.shows(&[("home", "online", true)]);
+    world.lists(&[("home", 'C', true)]);
+    world.shows(&[("home — new key, approve this host again", "online", true)]);
+    let Some(DeviceChoice::Approve(approval)) = world.menu().choice() else {
+        panic!("a changed key asks for approval");
+    };
+    let snapshot = approval.snapshot();
+    assert_eq!(rows(&snapshot)[0].0, key('C').fingerprint().to_string());
+    assert_eq!(
+        rows(&snapshot)[2].0,
+        "home had another key when it was approved."
+    );
+    assert_eq!(selected(&snapshot), "Do not approve");
+
+    world.lists(&[("home", 'D', true)]);
+    world.viewer.approve(name("home"), approval.fingerprint);
+    assert_eq!(
+        world.failure(),
+        "the host home now asks with another key; compare its fingerprint again"
+    );
+    assert_eq!(world.fake.store.list().unwrap().hosts[0].key, key('B'));
+}
+
+#[test]
+fn a_host_is_not_approved_where_its_fingerprint_is_not_shown_whole() {
+    for (key_changed, answers) in [(false, 2), (true, 3)] {
+        let approval = Approval {
+            name: name("home"),
+            fingerprint: key('B').fingerprint(),
+            key_changed,
+            approves: true,
+        };
+        let shown = approval.snapshot_when(true);
+        assert_eq!(selected(&shown), "Approve home");
+        let hidden = approval.snapshot_when(false);
+        assert_eq!(hidden.query, "Enlarge the window to approve");
+        assert_eq!(selected(&hidden), "Do not approve");
+        assert_eq!(rows(&hidden)[answers + 1], ("Approve home", "", false));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_small_area_does_not_show_a_whole_fingerprint() {
+    use crate::macos_overlay::{PaneRectPt, palette_shows_whole};
+    let area = |w, h| PaneRectPt {
+        x: 0.0,
+        y: 0.0,
+        w,
+        h,
+    };
+    for (key_changed, lowest) in [(false, 211.0), (true, 237.0)] {
+        let approval = Approval {
+            name: name("home"),
+            fingerprint: key('B').fingerprint(),
+            key_changed,
+            approves: false,
+        };
+        let fingerprint = approval.fingerprint.to_string();
+        let shows = |w, h| palette_shows_whole(area(w, h), &approval.snapshot(), &fingerprint);
+        assert!(shows(720.0, 432.0));
+        assert!(shows(720.0, lowest));
+        assert!(!shows(720.0, lowest - 1.0));
+        assert!(!shows(720.0, 200.0));
+        assert!(!shows(300.0, 432.0));
+    }
+}
+
+#[test]
+fn every_device_can_be_reached_and_an_offline_one_is_not_opened() {
+    let mut world = World::new(NEVER);
+    let names = ["a", "b", "c", "d"];
+    for device in names {
+        world.approve(device, 'B');
+    }
+    world.lists(&names.map(|device| (device, 'B', false)));
+    world.shows(&names.map(|device| (device, "offline", false)));
+    let mut menu = world.menu();
+    for device in names {
+        assert_eq!(selected(&menu.snapshot()), device);
+        assert_eq!(menu.choice(), None);
+        menu.move_down();
+    }
+    assert_eq!(selected(&menu.snapshot()), "d");
+    menu.refresh(&world.viewer.known_list());
+    assert_eq!(selected(&menu.snapshot()), "d");
+    menu.move_up();
+    assert_eq!(selected(&menu.snapshot()), "c");
+}
+
+#[test]
+fn the_focused_pane_stands_above_the_devices_and_hides_none() {
+    let mut world = World::with_home_approved(NEVER);
+    world.shows(&[("home", "online", true)]);
+    let list = world.viewer.known_list();
+    let mut menu = DeviceMenu::new(&list, None);
+    let id = PaneId::new(7);
+    let pane = |reconnecting: Option<&str>| {
+        Some(UnconnectedPane {
+            id,
+            reconnecting: reconnecting.map(str::to_owned),
+        })
+    };
+    let home = Some(DeviceChoice::Open(name("home")));
+
+    menu.show_pane(pane(None), &list);
+    assert!(menu.is_about(id));
+    assert_eq!(menu.choice(), Some(DeviceChoice::Retry(id)));
+    menu.move_down();
+    assert_eq!(menu.choice(), home);
+    menu.move_up();
+    assert_eq!(menu.choice(), Some(DeviceChoice::Retry(id)));
+
+    menu.show_pane(pane(Some("offline")), &list);
+    assert_eq!(
+        rows(&menu.snapshot()),
+        [
+            ("This pane reconnects: offline", "", false),
+            ("home", "online", true),
+        ]
+    );
+    assert_eq!(menu.choice(), home);
+
+    menu.show_pane(None, &list);
+    assert!(!menu.is_about(id));
+    assert_eq!(rows(&menu.snapshot()), [("home", "online", true)]);
+}
+
+#[test]
+fn the_viewer_starts_with_the_first_use_and_follows_the_settings() {
+    let mut world = World::with_home_approved(NEVER);
+    assert!(world.viewer.is_configured() && !world.viewer.is_running());
+    let lease = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    world.links("home", LinkNow::Up(access("/a")));
+    until("the link", || lease.access_if_up().is_some());
+
+    let again = config(Some("noa@hub.example"), Some("office"));
+    world.viewer.follow(&again);
+    let other = config(Some("other.example"), Some("office"));
+    world.viewer.follow(&other);
+    world.does(&[
+        Did::End,
+        Did::Start("other.example".to_owned()),
+        connect("home"),
+    ]);
+    until("the loss", || lease.access_if_up().is_none());
+    world.links("home", LinkNow::Up(access("/b")));
+    until("the other link", || lease.access_if_up().is_some());
+
+    world.viewer.follow(&config(Some("other.example"), None));
+    world.does(&[Did::End]);
+    until("the end", || lease.access_if_up().is_none());
+    assert!(!world.viewer.is_running());
+    assert!(world.viewer.lease(&name("home")).is_none());
+
+    world.viewer.follow(&again);
+    world.does(&[start(), connect("home")]);
+    world.viewer.wake();
+    world.does(&[Did::Wake]);
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn two_panes_of_a_device_share_one_link_until_both_are_closed() {
+    let mut world = World::with_home_approved(Duration::ZERO);
+    let first = world.viewer.lease(&name("home")).unwrap();
+    let second = world.viewer.lease(&name("home")).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    world.does(&[start(), connect("home")]);
+    let (wake, woken) = crossbeam_channel::bounded(1);
+    second.wake_on_change(wake);
+    world.links("home", LinkNow::Up(access("/a")));
+    until("the link", || second.access_if_up().is_some());
+    woken.recv_timeout(DEADLINE).unwrap();
+
+    drop(first);
+    world.viewer.wake();
+    world.does(&[Did::Wake]);
+    assert!(second.access_if_up().is_some());
+
+    drop(second);
+    world.does(&[disconnect("home")]);
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn a_device_that_waits_for_a_slot_is_connected_once_another_lets_go() {
+    let mut world = World::with_home_approved(Duration::ZERO);
+    world.approve("studio", 'C');
+    world.lists(&[("home", 'B', true), ("studio", 'C', true)]);
+    world.fake.hub.lock().slots = 1;
+    let home = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    let studio = world.viewer.lease(&name("studio")).unwrap();
+    until("the reason", || {
+        studio.problem().as_deref() == Some("16 devices are connected")
+    });
+
+    drop(home);
+    world.does(&[disconnect("home"), connect("studio")]);
+    until("the next reason", || {
+        studio.problem().as_deref() == Some("connecting")
+    });
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn an_unused_link_is_kept_a_minute_and_a_new_pane_takes_it_over() {
+    assert_eq!(KEEP_UNUSED_LINK, Duration::from_secs(60));
+    let now = Instant::now();
+    let at = |seconds| now + Duration::from_secs(seconds);
+    let mut held = HeldLinks::default();
+    let home = name("home");
+    let (first, second) = (Arc::new(SharedLink::new()), Arc::new(SharedLink::new()));
+    held.hold(home.clone(), Arc::clone(&first));
+    held.connect(|_| Ok(LinkNow::Up(access("/a"))));
+    assert_eq!(held.next_end(), None);
+    held.release(&home, at(60));
+    assert_eq!(held.next_end(), Some(at(60)));
+    assert_eq!(held.take_ended(at(59)), []);
+
+    held.hold(home.clone(), Arc::clone(&second));
+    assert!(second.reason_if_down().is_none());
+    held.connect(|_| panic!("the link is connected"));
+    assert_eq!(held.take_ended(at(61)), []);
+    held.release(&home, at(120));
+    assert_eq!(held.take_ended(at(120)), [home]);
+    assert_eq!(held.next_end(), None);
+}
+
+#[test]
+fn a_new_pane_may_come_before_the_end_of_the_last_one_is_told() {
+    let now = Instant::now();
+    let mut held = HeldLinks::default();
+    let home = name("home");
+    held.hold(home.clone(), Arc::new(SharedLink::new()));
+    held.hold(home.clone(), Arc::new(SharedLink::new()));
+    held.release(&home, now);
+    assert_eq!(held.take_ended(now), []);
+    held.release(&home, now);
+    assert_eq!(held.take_ended(now), [home]);
+}
+
+#[test]
+fn a_pane_of_a_host_that_is_not_approved_connects_once_it_is() {
+    let mut world = World::new(NEVER);
+    world.lists(&[("home", 'B', true)]);
+    let lease = world.viewer.lease(&name("home")).unwrap();
+    until("the reason", || {
+        lease.problem().as_deref() == Some("the device is not trusted as a host")
+    });
+    world.viewer.approve(name("home"), key('B').fingerprint());
+    world.does(&[start(), connect("home")]);
+    world.links("home", LinkNow::Down(Reason::WaitingForApproval));
+    until("the next reason", || {
+        lease.problem().as_deref() == Some("waiting for approval on that machine")
+    });
+    assert_eq!(world.viewer.problem(&name("home")), lease.problem());
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn a_viewer_that_cannot_start_says_why_in_one_line() {
+    let launch: Launch = Box::new(|_, _| Err("no home\x1b[31m directory\nmore".to_owned()));
+    let mut viewer = RemoteViewer::with(launch, NEVER, Arc::new(|_| true));
+    viewer.follow(&config(Some("hub.example"), Some("office")));
+    let lease = viewer.lease(&name("home")).unwrap();
+    until("the reason", || {
+        lease.problem().as_deref() == Some("no home[31m directory")
+    });
+    until("the list", || {
+        let menu = DeviceMenu::new(&viewer.known_list(), None);
+        rows(&menu.snapshot()) == [("no home[31m directory", "", false)]
+    });
+    viewer.quit().wait();
+}

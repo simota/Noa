@@ -504,7 +504,67 @@ fn another_server_instance_detaches_a_device_pane_until_a_manual_retry() {
     assert_joins(handle);
 }
 
-struct EchoShell {
+#[derive(Clone, Default)]
+struct OldLists(Arc<AtomicUsize>);
+
+impl ConnectionNotifier for OldLists {
+    fn redraw(&self) {}
+
+    fn listed_server_is_gone(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn a_pane_of_an_old_list_is_attached_only_to_the_server_that_listed_it() {
+    let link = FakeLink::up("/b/noa.sock", "token-a");
+    let sockets = FakeSockets::new(&link, true);
+    let old_lists = OldLists::default();
+    let told = || old_lists.0.load(Ordering::Acquire);
+    let (clock, tick) = TickClock::new();
+    let handle = spawn_connection_manager(
+        ListedPane {
+            target: target(&link),
+            server_instance: Some("/a".to_owned()),
+        },
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        clock.clone(),
+        old_lists.clone(),
+    )
+    .unwrap();
+    wait_until("the wait after a lost attempt", || clock.waits().len() == 1);
+    assert_eq!(told(), 0);
+
+    sockets.refuse.store(false, Ordering::Release);
+    tick.send(()).unwrap();
+    wait_until("the news of the restart", || told() == 1);
+    assert_eq!(handle.state(), RemoteAttachState::Detached);
+
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the same news after a retry", || told() == 2);
+    assert_eq!(*sockets.reserved.lock(), [0; 0]);
+
+    link.come_up("/a/noa.sock", "token-b");
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the attach to the server of the list", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    link.come_up("/b/noa.sock", "token-c");
+    wait_until("the detach", || {
+        handle.state() == RemoteAttachState::Detached
+    });
+    assert_eq!((told(), sockets.reserved.lock().len()), (2, 1));
+    assert!(handle.manual_retry(target(&link)));
+    wait_until("the attach that the person asked for", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    assert_joins(handle);
+}
+
+#[derive(Default)]
+pub(crate) struct EchoShell {
     seed: Mutex<&'static [u8]>,
     output: Mutex<Option<AttachOutputSender>>,
 }
@@ -715,4 +775,326 @@ fn a_device_pane_types_loses_its_link_and_shows_the_new_seed() {
     assert!(handle.send_input(b"typed again".to_vec()));
     wait_until("the second echo", || screen().contains("typed again"));
     assert_joins(handle);
+}
+
+type Fetches = Arc<Mutex<Vec<(String, u64)>>>;
+type Sent = Arc<Mutex<Vec<(PathBuf, Vec<u8>)>>>;
+
+#[derive(Clone)]
+struct StubbornSockets {
+    instances: Arc<Mutex<std::collections::VecDeque<&'static str>>>,
+    sent: Sent,
+    fetched: Fetches,
+    checked: Arc<AtomicUsize>,
+}
+
+impl StubbornSockets {
+    fn new(instances: &[&'static str]) -> Self {
+        Self {
+            instances: Arc::new(Mutex::new(instances.iter().copied().collect())),
+            sent: Arc::default(),
+            fetched: Arc::default(),
+            checked: Arc::default(),
+        }
+    }
+}
+
+impl ConnectionFactory for StubbornSockets {
+    type Control = StubbornSocket;
+
+    fn connect(
+        &mut self,
+        control_url: &str,
+        _token: &str,
+        _requested_scopes: ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        panic!("a device pane connected to {control_url}");
+    }
+
+    fn connect_unix(
+        &mut self,
+        socket: &Path,
+        _token: &str,
+        requested_scopes: ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        let instance = if requested_scopes.contains(Scope::Attach) {
+            "attached"
+        } else {
+            self.checked.fetch_add(1, Ordering::AcqRel);
+            self.instances.lock().pop_front().unwrap_or("attached")
+        };
+        Ok(StubbornSocket {
+            sockets: self.clone(),
+            path: socket.to_path_buf(),
+            granted: requested_scopes,
+            instance,
+        })
+    }
+}
+
+struct StubbornSocket {
+    sockets: StubbornSockets,
+    path: PathBuf,
+    granted: ScopeSet,
+    instance: &'static str,
+}
+
+impl ControlTransport for StubbornSocket {
+    type Attach = StubbornRaw;
+    type Reservation = ();
+
+    fn granted_scopes(&self) -> ScopeSet {
+        self.granted
+    }
+
+    fn server_instance_id(&self) -> String {
+        self.instance.to_owned()
+    }
+
+    fn reserve_attach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn open_reserved_attach(
+        &mut self,
+        _pane_id: u64,
+        _reservation: &(),
+    ) -> Result<StubbornRaw, TransportFailure> {
+        Ok(StubbornRaw {
+            path: self.path.clone(),
+            sent: self.sockets.sent.clone(),
+        })
+    }
+
+    fn detach(&mut self, _pane_id: u64) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn resize_pane(&mut self, _pane_id: u64, _size: GridSize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn get_scrollback(
+        &mut self,
+        pane_id: u64,
+    ) -> Result<RemoteScrollbackSnapshot, TransportFailure> {
+        let fetched = (self.instance.to_owned(), pane_id);
+        self.sockets.fetched.lock().push(fetched);
+        Ok(RemoteScrollbackSnapshot {
+            text: format!("history of {}\n{}", self.instance, "\n".repeat(22)),
+            truncated: false,
+        })
+    }
+}
+
+struct StubbornRaw {
+    path: PathBuf,
+    sent: Sent,
+}
+
+impl AttachTransport for StubbornRaw {
+    fn take_seed(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure> {
+        self.sent.lock().push((self.path.clone(), bytes.to_vec()));
+        Ok(())
+    }
+
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        std::thread::yield_now();
+        Ok(None)
+    }
+
+    fn set_poll_timeout(&mut self, _timeout: Duration) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn send_ping(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn take_pong(&mut self) -> bool {
+        true
+    }
+}
+
+fn spawn_stubborn(
+    link: &Arc<FakeLink>,
+    sockets: &StubbornSockets,
+    clock: impl Clock,
+) -> RemoteConnectionHandle {
+    spawn_connection_manager(
+        target(link),
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        clock,
+        SilentNotifier,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_change_of_the_link_ends_a_connection_whose_socket_still_answers() {
+    let link = FakeLink::up("/old", "token-a");
+    let sockets = StubbornSockets::new(&[]);
+    let (clock, _tick) = TickClock::new();
+    let handle = spawn_stubborn(&link, &sockets, clock);
+    let is_connected = || handle.state() == RemoteAttachState::Connected;
+    wait_until("the attach", is_connected);
+    assert!(handle.send_input(b"before".to_vec()));
+    wait_until("the input", || sockets.sent.lock().len() == 1);
+
+    link.go_down();
+    wait_until("the end", || !is_connected());
+    assert!(!handle.send_input(b"typed while away".to_vec()));
+
+    link.come_up("/new", "token-b");
+    wait_until("the second attach", is_connected);
+    assert!(handle.send_input(b"after".to_vec()));
+    wait_until("the second input", || sockets.sent.lock().len() == 2);
+    assert_eq!(
+        *sockets.sent.lock(),
+        [
+            (PathBuf::from("/old"), b"before".to_vec()),
+            (PathBuf::from("/new"), b"after".to_vec()),
+        ]
+    );
+    assert_joins(handle);
+}
+
+#[test]
+fn an_input_that_waits_for_the_old_connection_goes_nowhere_once_the_link_has_changed() {
+    let changes: [&dyn Fn(&FakeLink); 3] = [
+        &|link| *link.access.lock() = None,
+        &|link| *link.access.lock() = Some(access("/new", "token-a")),
+        &|link| *link.access.lock() = Some(access("/old", "token-b")),
+    ];
+    for change in changes {
+        let link = FakeLink::up("/old", "token-a");
+        let sent = Sent::default();
+        let mut raw = StubbornRaw {
+            path: "/old".into(),
+            sent: sent.clone(),
+        };
+        let route = target(&link).route().unwrap().watch();
+        let mut attach = AttachOverRoute {
+            attach: &mut raw,
+            route: &route,
+        };
+        assert!(attach.send_raw(b"before").is_ok());
+        assert!(attach.poll_raw().is_ok());
+        change(&link);
+        assert!(attach.send_raw(b"after").is_err());
+        assert!(attach.poll_raw().is_err());
+        assert_eq!(*sent.lock(), [("/old".into(), b"before".to_vec())]);
+    }
+}
+
+#[test]
+fn a_history_of_another_server_instance_is_dropped() {
+    let link = FakeLink::up("/a", "token-a");
+    let sockets = StubbornSockets::new(&["restarted"]);
+    let handle = spawn_stubborn(&link, &sockets, SystemClock);
+    wait_until("the history", || handle.scrollback_snapshot().is_some());
+    assert!(sockets.checked.load(Ordering::Acquire) >= 2);
+    let fetched = sockets.fetched.lock().clone();
+    assert!(!fetched.is_empty());
+    assert!(fetched.iter().all(|fetch| fetch.0 == "attached"));
+    let snapshot = handle.scrollback_snapshot().unwrap();
+    assert!(snapshot.text.starts_with("history of attached"));
+    assert_joins(handle);
+}
+
+#[derive(Clone, Default)]
+struct CountingNotifier(Arc<AtomicU64>);
+
+impl ConnectionNotifier for CountingNotifier {
+    fn redraw(&self) {}
+
+    fn attempts_past_largest(&self, count: u64) {
+        self.0.store(count, Ordering::Release);
+    }
+}
+
+#[test]
+fn the_shown_attempt_goes_on_past_255_and_starts_again_after_an_attach() {
+    let link = FakeLink::up("/a/noa.sock", "token-a");
+    let sockets = FakeSockets::new(&link, true);
+    let (clock, tick) = TickClock::new();
+    let counted = CountingNotifier::default();
+    let handle = spawn_connection_manager(
+        target(&link),
+        terminal(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        sockets.clone(),
+        clock.clone(),
+        counted.clone(),
+    )
+    .unwrap();
+    let identity = RemotePaneIdentity {
+        endpoint: "device:home-mini".to_string(),
+        pane_id: PANE,
+        cached_title: Some("vim".to_string()),
+    };
+    let title = || {
+        let past_largest = counted.0.load(Ordering::Acquire);
+        tab_title(
+            &identity,
+            ShownState::new(&handle.state(), past_largest),
+            "stale",
+        )
+    };
+
+    let after = |retries: usize| {
+        while clock.waits().len() <= retries {
+            let waits = clock.waits().len();
+            tick.send(()).unwrap();
+            wait_until("the next wait", || clock.waits().len() > waits);
+        }
+    };
+    after(254);
+    assert_eq!(title(), "vim · home-mini · Reconnecting 255");
+    after(255);
+    assert_eq!(title(), "vim · home-mini · Reconnecting 256");
+    after(299);
+    assert_eq!(title(), "vim · home-mini · Reconnecting 300");
+
+    sockets.refuse.store(false, Ordering::Release);
+    tick.send(()).unwrap();
+    wait_until("the attach", || {
+        handle.state() == RemoteAttachState::Connected
+    });
+    sockets.refuse.store(true, Ordering::Release);
+    link.go_down();
+    wait_until("the loss", || {
+        handle.state() == RemoteAttachState::disconnected()
+    });
+    assert_eq!(title(), "vim · home-mini · Reconnecting 1");
+    assert_joins(handle);
+}
+
+#[test]
+fn a_device_pane_has_its_device_in_the_title() {
+    let identity = |cached_title: Option<&str>| RemotePaneIdentity {
+        endpoint: "device:home-mini".to_string(),
+        pane_id: PANE,
+        cached_title: cached_title.map(str::to_string),
+    };
+    let title = |cached, state, live| tab_title(&identity(cached), &state, live);
+    let connected = RemoteAttachState::Connected;
+    let detached = RemoteAttachState::Detached;
+    assert_eq!(title(None, connected.clone(), "vim"), "vim · home-mini");
+    assert_eq!(title(Some("sh"), connected.clone(), " "), "sh · home-mini");
+    assert_eq!(title(None, connected, ""), "device:home-mini");
+    assert_eq!(
+        title(Some("sh"), detached, "vim"),
+        "sh · home-mini · Detached"
+    );
 }

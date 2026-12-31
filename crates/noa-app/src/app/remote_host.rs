@@ -162,16 +162,25 @@ impl Worker {
 
 #[must_use]
 pub(super) struct Quitting {
+    what: &'static str,
     ended: Option<Receiver<Infallible>>,
     deadline: Instant,
 }
 
 impl Quitting {
+    pub(super) fn new(what: &'static str, ended: Option<Receiver<Infallible>>) -> Self {
+        Self {
+            what,
+            ended,
+            deadline: Instant::now() + QUIT_TIME,
+        }
+    }
+
     pub(super) fn wait(self) {
         if let Some(ended) = self.ended {
             let left = self.deadline.saturating_duration_since(Instant::now());
             if ended.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
-                log::warn!("remote host: not ended within {QUIT_TIME:?}");
+                log::warn!("{}: not ended within {QUIT_TIME:?}", self.what);
             }
         }
     }
@@ -621,17 +630,19 @@ impl RemoteHost {
     pub(super) fn quit(&mut self) -> Quitting {
         self.awake.set(false);
         self.sessions.snapshots.close();
-        Quitting {
-            ended: self.worker.take().map(|worker| worker.ended),
-            deadline: Instant::now() + QUIT_TIME,
-        }
+        let worker = self.worker.take();
+        Quitting::new("remote host", worker.map(|worker| worker.ended))
     }
 }
 
 impl App {
     pub(super) fn follow_remote_host_settings(&mut self) {
         self.remote_host.follow(&self.config);
-        if !self.remote_host.is_running() {
+        self.watch_system_while_remote_runs();
+    }
+
+    pub(super) fn watch_system_while_remote_runs(&mut self) {
+        if !self.remote_host.is_running() && !self.remote_viewer.is_running() {
             self.system_watch = None;
         } else if self.system_watch.is_none() {
             let events = self.events.clone();
@@ -657,7 +668,10 @@ impl App {
                     self.sync_ipc_snapshot();
                 });
             }
-            RemoteHostEvent::SystemWoke => self.remote_host.wake(),
+            RemoteHostEvent::SystemWoke => {
+                self.remote_host.wake();
+                self.remote_viewer.wake();
+            }
         }
     }
 

@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use noa_remote::device::DeviceName;
+use parking_lot::Mutex;
 
 use super::{
-    ConnectionFactory, RemoteConnectionCredentials, RemoteEndpoint, RemoteToken, TransportFailure,
+    AttachTransport, ConnectionFactory, ControlTransport, RemoteConnectionCredentials,
+    RemoteEndpoint, RemoteToken, TransportFailure, is_another_instance,
 };
 
 const DEVICE_PREFIX: &str = "device:";
@@ -43,9 +46,23 @@ impl fmt::Display for RemotePlace {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LinkAccess {
     pub(crate) socket: PathBuf,
     pub(crate) token: RemoteToken,
+}
+
+impl LinkAccess {
+    fn is_same_as(&self, other: &Self) -> bool {
+        self.socket == other.socket && self.token.expose() == other.token.expose()
+    }
+
+    pub(crate) fn connect(
+        &self,
+        scopes: noa_ipc::ScopeSet,
+    ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
+        noa_ipc::Client::connect_unix(&self.socket, self.token.expose(), scopes)
+    }
 }
 
 pub(crate) trait DeviceLink: Send + Sync + 'static {
@@ -76,6 +93,7 @@ impl RemoteTarget {
                 pane_id,
             } => link.access_if_up().map(|access| RemoteRoute::Device {
                 device: device.clone(),
+                link: Arc::clone(link),
                 access,
                 pane_id: *pane_id,
             }),
@@ -102,16 +120,47 @@ impl From<RemoteConnectionCredentials> for RemoteTarget {
     }
 }
 
+pub(crate) struct ListedPane {
+    pub(crate) target: RemoteTarget,
+    pub(crate) server_instance: Option<String>,
+}
+
+impl From<RemoteTarget> for ListedPane {
+    fn from(target: RemoteTarget) -> Self {
+        Self {
+            target,
+            server_instance: None,
+        }
+    }
+}
+
+impl From<RemoteConnectionCredentials> for ListedPane {
+    fn from(credentials: RemoteConnectionCredentials) -> Self {
+        RemoteTarget::from(credentials).into()
+    }
+}
+
 pub(super) enum RemoteRoute {
     Address(RemoteConnectionCredentials),
     Device {
         device: DeviceName,
+        link: Arc<dyn DeviceLink>,
         access: LinkAccess,
         pane_id: u64,
     },
 }
 
 impl RemoteRoute {
+    pub(super) fn watch(&self) -> RouteWatch {
+        match self {
+            Self::Address(_) => RouteWatch::Fixed,
+            Self::Device { link, access, .. } => RouteWatch::Link {
+                link: Arc::clone(link),
+                access: access.clone(),
+            },
+        }
+    }
+
     pub(super) fn pane_id(&self) -> u64 {
         match self {
             Self::Address(credentials) => credentials.pane_id,
@@ -147,5 +196,109 @@ impl RemoteRoute {
 impl From<&RemoteConnectionCredentials> for RemoteRoute {
     fn from(credentials: &RemoteConnectionCredentials) -> Self {
         Self::Address(credentials.clone())
+    }
+}
+
+pub(super) enum RouteWatch {
+    Fixed,
+    Link {
+        link: Arc<dyn DeviceLink>,
+        access: LinkAccess,
+    },
+}
+
+impl RouteWatch {
+    pub(super) fn holds(&self) -> bool {
+        match self {
+            Self::Fixed => true,
+            Self::Link { link, access } => link
+                .access_if_up()
+                .is_some_and(|now| now.is_same_as(access)),
+        }
+    }
+}
+
+pub(super) struct AttachOverRoute<'a, A> {
+    pub(super) attach: &'a mut A,
+    pub(super) route: &'a RouteWatch,
+}
+
+impl<A> AttachOverRoute<'_, A> {
+    fn attach_if_route_holds(&mut self) -> Result<&mut A, TransportFailure> {
+        if self.route.holds() {
+            Ok(self.attach)
+        } else {
+            Err(TransportFailure)
+        }
+    }
+}
+
+impl<A: AttachTransport> AttachTransport for AttachOverRoute<'_, A> {
+    fn take_seed(&mut self) -> Vec<u8> {
+        self.attach.take_seed()
+    }
+
+    fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.send_raw(bytes)
+    }
+
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, TransportFailure> {
+        self.attach_if_route_holds()?.poll_raw()
+    }
+
+    fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
+        self.attach.set_poll_timeout(timeout)
+    }
+
+    fn close(&mut self) -> Result<(), TransportFailure> {
+        self.attach.close()
+    }
+
+    fn send_ping(&mut self) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.send_ping()
+    }
+
+    fn take_pong(&mut self) -> bool {
+        self.attach.take_pong()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct AttachedInstanceOnly<F> {
+    pub(super) factory: F,
+    pub(super) attached: Arc<Mutex<String>>,
+}
+
+impl<F: ConnectionFactory> AttachedInstanceOnly<F> {
+    fn check(&self, control: F::Control) -> Result<F::Control, TransportFailure> {
+        if is_another_instance(&self.attached.lock(), &control.server_instance_id()) {
+            Err(TransportFailure)
+        } else {
+            Ok(control)
+        }
+    }
+}
+
+impl<F: ConnectionFactory> ConnectionFactory for AttachedInstanceOnly<F> {
+    type Control = F::Control;
+
+    fn connect(
+        &mut self,
+        control_url: &str,
+        token: &str,
+        requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        let control = self.factory.connect(control_url, token, requested_scopes)?;
+        self.check(control)
+    }
+
+    fn connect_unix(
+        &mut self,
+        socket: &Path,
+        token: &str,
+        requested_scopes: noa_ipc::ScopeSet,
+    ) -> Result<Self::Control, TransportFailure> {
+        let control = self.factory.connect_unix(socket, token, requested_scopes)?;
+        self.check(control)
     }
 }

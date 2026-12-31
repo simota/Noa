@@ -1412,6 +1412,7 @@ pub(super) struct LocalSurfaceTransport {
 pub(super) struct RemoteSurfaceTransport {
     pub(super) identity: crate::remote_attach::RemotePaneIdentity,
     pub(super) state: Arc<Mutex<crate::remote_attach::RemoteAttachState>>,
+    pub(super) attempts_past_largest: Arc<AtomicU64>,
     pub(super) connection: Option<crate::remote_attach::RemoteConnectionHandle>,
     pub(super) card_seq: u64,
 }
@@ -1423,9 +1424,15 @@ impl RemoteSurfaceTransport {
             state: Arc::new(Mutex::new(
                 crate::remote_attach::RemoteAttachState::Detached,
             )),
+            attempts_past_largest: Arc::default(),
             connection: None,
             card_seq: 1,
         }
+    }
+
+    pub(super) fn shown_state(&self) -> crate::remote_attach::ShownState {
+        let past_largest = self.attempts_past_largest.load(Ordering::Acquire);
+        crate::remote_attach::ShownState::new(&self.state.lock(), past_largest)
     }
 }
 

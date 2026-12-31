@@ -1529,7 +1529,7 @@ impl App {
             remote.card_seq = remote.card_seq.saturating_add(1);
             Some((
                 remote.identity.clone(),
-                remote.state.lock().clone(),
+                remote.shown_state(),
                 Arc::clone(&surface.terminal),
                 remote.card_seq,
             ))
@@ -1538,7 +1538,7 @@ impl App {
         };
 
         let (busy, preview) =
-            remote_pane_card_content(&identity, &remote_state, &terminal.lock(), preview_lines);
+            remote_pane_card_content(&identity, remote_state, &terminal.lock(), preview_lines);
         let name = identity
             .cached_title
             .filter(|title| !title.trim().is_empty())
@@ -2497,20 +2497,17 @@ fn remote_status_preview(text: &str) -> Vec<crate::session_store::PreviewLine> {
 
 fn remote_pane_card_content(
     identity: &crate::remote_attach::RemotePaneIdentity,
-    state: &crate::remote_attach::RemoteAttachState,
+    shown: impl Into<crate::remote_attach::ShownState>,
     terminal: &Terminal,
     preview_lines: usize,
 ) -> (bool, Vec<crate::session_store::PreviewLine>) {
-    match state {
-        crate::remote_attach::RemoteAttachState::Reconnecting { attempt, .. }
-            if identity.is_device() =>
-        {
-            (
-                false,
-                remote_status_preview(&format!("Reconnecting {attempt}…")),
-            )
-        }
-        _ => remote_session_card_content(state, terminal, preview_lines),
+    let shown = shown.into();
+    match shown.state {
+        crate::remote_attach::RemoteAttachState::Reconnecting { .. } if identity.is_device() => (
+            false,
+            remote_status_preview(&format!("Reconnecting {}…", shown.attempt)),
+        ),
+        _ => remote_session_card_content(&shown.state, terminal, preview_lines),
     }
 }
 

@@ -184,6 +184,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.install_applescript_if_needed();
         self.install_ipc_server_if_needed();
         self.follow_remote_host_settings();
+        self.follow_remote_viewer_settings();
         if !self.windows.is_empty() {
             return;
         }
@@ -207,6 +208,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let remote_host = self.remote_host.quit();
+        let remote_viewer = self.remote_viewer.quit();
         // Release Secure Keyboard Entry if we still hold it, so the process
         // never leaves the process-global switch enabled for the rest of the
         // system after quitting.
@@ -223,6 +225,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.persist_session();
         self.shutdown_remote_requests();
         remote_host.wait();
+        remote_viewer.wait();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -489,7 +492,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteRequestCompleted { request_id } => {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
+            UserEvent::RemoteListIsOld { window_id, pane_id } => {
+                self.read_the_remote_list_again(event_loop, window_id, pane_id)
+            }
             UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
+            UserEvent::RemoteViewer(event) => self.on_remote_viewer_event(event),
             UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {

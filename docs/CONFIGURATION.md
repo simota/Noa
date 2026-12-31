@@ -246,7 +246,7 @@ or fails to decode, a diagnostic is shown and the background image is disabled.
 
 ## Server and remote client
 
-Noa's server is disabled by default. Client Mode connects another Noa instance to a server pane through the command palette's single **Attach Remote** entry; there is no connection-settings form in the GUI.
+Noa's server is disabled by default. Client Mode connects another Noa instance to a server pane through the command palette's single **Attach Remote** entry; there is no connection-settings form in the GUI. With an SSH hub configured the entry [lists its devices](#remote-control-through-an-ssh-hub) first.
 
 | Key | Accepted values | Default | Description |
 |---|---|---|---|
@@ -282,6 +282,8 @@ See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-ch
 ### Remote control through an SSH hub
 
 With `remote-host = true`, `remote-hub` and `remote-name` all set, Noa keeps an `ssh` connection to the hub open and lets approved devices operate it, whether or not `server-enable` is set. All three hot reload. It needs `/usr/sbin/sshd` (part of macOS; `openssh-server` on Linux), a hub whose host key is in `~/.ssh/known_hosts`, and this device's key registered on the hub. The key and the approved devices are in `<data dir>/noa/remote/`, sockets and session files in `/tmp/noa-remote-<uid>/`. While a device is connected, the machine does not go to sleep on its own; the display does. The design is [remote-control.md](specs/remote-control.md).
+
+With `remote-hub` and `remote-name` set, **Attach Remote** lists the devices of the hub, also when `remote-host = false`. A device is operated only after you compared its fingerprint and approved it as a host, and after it approved this one as a viewer. `client-remote`, when set, stays as an entry below the devices. The `ssh` connection starts with the first use, and a device's own connection ends 60 seconds after its last pane is closed. Restored panes of a device stay detached until **Attach Remote** retries them, and then reconnect without a limit.
 
 `Noa +remote` registers this device on the hub and decides which devices are trusted; `Noa +remote --help` lists its commands. `join` prints the `remote-hub` and `remote-name` lines to add here and changes no config file.
 

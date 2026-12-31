@@ -425,10 +425,10 @@ impl App {
                 // A remote pane's cwd/process aren't tracked locally; the
                 // remote `tab_title` helper carries its own fallback, so the
                 // dynamic path stays out of it (pass `None`).
-                let remote_state = remote.state.lock().clone();
+                let shown = remote.shown_state();
                 let term = surface.terminal.lock();
                 let remote_title =
-                    crate::remote_attach::tab_title(&remote.identity, &remote_state, &term.title);
+                    crate::remote_attach::tab_title(&remote.identity, shown, &term.title);
                 resolved_tab_title(title_override, &remote_title, None, None, None)
             }
             SurfaceTransport::Local(_) => {
@@ -507,6 +507,7 @@ impl App {
             });
         let send_selection_picker_card = self.send_selection_picker_snapshot(window_id);
         let remote_ui_card = self.remote_ui_snapshot(window_id);
+        let approval_area = self.approval_area(window_id);
         // Same for the theme-settings overlay: its own modal card, mutually
         // exclusive with the palette (R-3) so only one of the two is ever
         // `Some` here.
@@ -1187,6 +1188,9 @@ impl App {
                     let r = render_pane_rect(*rect);
                     crate::macos_overlay::PaneRectPt::from_px(r.x, r.y, r.w, r.h, scale)
                 });
+            let approval_rect = approval_area.map(|area| {
+                crate::macos_overlay::PaneRectPt::from_px(area.x, area.y, area.w, area.h, scale)
+            });
             let had_modal = state.native_overlays.has_modal();
             let has_modal = focused_rect.is_some()
                 && (palette_card.is_some()
@@ -1206,7 +1210,9 @@ impl App {
                     .as_ref()
                     .or(send_selection_picker_card.as_ref())
                     .or(remote_ui_card.as_ref())
-                    .and_then(|(snap, _)| focused_rect.map(|r| (snap, r))),
+                    .and_then(|(snap, _)| {
+                        focused_rect.map(|focused| (snap, approval_rect.unwrap_or(focused)))
+                    }),
                 &colors,
             );
             crate::macos_overlay::sync_theme_settings(
@@ -1366,6 +1372,14 @@ impl App {
             };
             let fade = crate::anim::Tween::new(*opened_at, crate::anim::DUR_FAST);
             let now = Instant::now();
+            let metrics = gpu.fonts.get(state.font_px).metrics();
+            let (rect, cols, rows) = match approval_area {
+                Some(area) => {
+                    let grid = grid_size_for_pane_rect(area, metrics, padding);
+                    (render_pane_rect(area), grid.cols, grid.rows)
+                }
+                None => (render_pane_rect(*rect), snapshot.cols, snapshot.rows_n),
+            };
             sidebar::draw_command_palette_card(
                 gpu,
                 state.font_px,
@@ -1373,9 +1387,9 @@ impl App {
                 &view,
                 surface_size,
                 remote,
-                render_pane_rect(*rect),
-                snapshot.cols,
-                snapshot.rows_n,
+                rect,
+                cols,
+                rows,
                 padding,
                 state.window.scale_factor() as f32,
                 fade.progress(now),

@@ -490,6 +490,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_remote_request_completed(event_loop, request_id)
             }
             UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
+            UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
                 // No dialog left on the screen to answer: show the pane.
@@ -686,6 +687,7 @@ impl ApplicationHandler<UserEvent> for App {
         let permission_panel_deadline = self.tick_permission_panel();
         #[cfg(not(target_os = "macos"))]
         let permission_panel_deadline: Option<Instant> = None;
+        let held_remote_request_deadline = self.tick_held_remote_requests();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -705,6 +707,7 @@ impl ApplicationHandler<UserEvent> for App {
             scrollback_checkpoint_deadline,
             split_zoom_deadline,
             permission_panel_deadline,
+            held_remote_request_deadline,
         ]
         .into_iter()
         .flatten()

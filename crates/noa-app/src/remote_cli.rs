@@ -13,7 +13,8 @@ use noa_config::{RemoteHub, RemoteName};
 use noa_remote::device::{DeviceName, InvalidDeviceName};
 use noa_remote::ssh::{DeviceKey, UserName};
 use noa_remote::trust::{
-    ApprovedDevice, Fingerprint, InvalidFingerprint, PendingDevice, Role, TrustError, TrustStore,
+    ApprovedDevice, Fingerprint, InvalidFingerprint, Listing, PendingDevice, Role, TrustError,
+    TrustStore,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,7 +150,9 @@ fn execute(request: Request, directory: Option<PathBuf>, terminal: Terminal) -> 
             writeln!(out, "Approved the {role} {name}.")?;
         }
         Request::Revoke { role, name } => {
-            TrustStore::new(directory()?).revoke(role, &name)?;
+            let store = TrustStore::new(directory()?);
+            let approved = approved_fingerprint(&store, role, &name)?;
+            store.revoke(role, &name, &approved)?;
             writeln!(out, "Revoked the {role} {name}.")?;
         }
         Request::Dismiss { role, name } => {
@@ -542,11 +545,11 @@ fn section(title: &str, lines: impl Iterator<Item = String>) -> String {
     format!("\n{title}\n{lines}")
 }
 
-fn age_seconds(request: &PendingDevice, now_ms: u64) -> u64 {
+pub(crate) fn age_seconds(request: &PendingDevice, now_ms: u64) -> u64 {
     now_ms.saturating_sub(request.requested_at_unix_ms) / 1000
 }
 
-fn age(seconds: u64) -> String {
+pub(crate) fn age(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s ago"),
         60..3600 => format!("{}m ago", seconds / 60),
@@ -555,10 +558,30 @@ fn age(seconds: u64) -> String {
     }
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+fn approved_fingerprint(
+    store: &TrustStore,
+    role: Role,
+    name: &DeviceName,
+) -> Result<Fingerprint, TrustError> {
+    let Listing { viewers, hosts, .. } = store.list()?;
+    let approved = match role {
+        Role::Viewer => viewers,
+        Role::Host => hosts,
+    };
+    approved
+        .iter()
+        .find(|device| device.name == *name)
+        .map(|device| device.key.fingerprint())
+        .ok_or_else(|| TrustError::NotApproved {
+            role,
+            name: name.clone(),
+        })
 }
 
 struct Waiting {
@@ -703,13 +726,16 @@ mod tests {
     const OTHER_FINGERPRINT: &str = "SHA256:AT3U6F37IodF3pJaQqaoawaFWtfaRL5NkVzR+Yif0sM";
     const SESSION: &str = r#"{"port":61771,"token":"t0ken","version":1}"#;
 
+    const TEMPORARY_HOME: &str = "nrc-";
+
     struct Fixture {
         root: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("nrc-{:016x}", rand::random::<u64>()));
+            let name = format!("{TEMPORARY_HOME}{:016x}", rand::random::<u64>());
+            let path = env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
             Self { root: path }
@@ -901,10 +927,80 @@ mod tests {
         }
     }
 
+    const HUB: &str = "NOA_TEST_JOIN_HUB";
+
+    fn is_executable(path: &Path) -> bool {
+        fs::metadata(path)
+            .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o100 != 0)
+    }
+
+    fn hub_for_the_child_of_a_test(var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+        let hub = var(HUB)?.into_string().ok()?;
+        let home = var("HOME")?;
+        let root = Path::new(&home);
+        let is_temporary = root.starts_with(env::temp_dir())
+            && root.file_name()?.to_str()?.starts_with(TEMPORARY_HOME);
+        let is_only_home = ["XDG_DATA_HOME", "XDG_CONFIG_HOME"]
+            .iter()
+            .all(|name| var(name).as_ref() == Some(&home));
+        let path: Vec<PathBuf> = env::split_paths(&var("PATH")?).collect();
+        let finds_only_the_stand_in = matches!(&path[..], [only]
+            if only.starts_with(root) && is_executable(&only.join("ssh")));
+        (is_temporary && is_only_home && finds_only_the_stand_in).then_some(hub)
+    }
+
+    #[test]
+    fn a_hub_set_from_outside_does_not_make_a_test_the_child() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        let (bin, outside) = (root.join("bin"), root.join("outside"));
+        for directory in [&bin, &outside] {
+            fs::create_dir(directory).unwrap();
+        }
+        let ssh = bin.join("ssh");
+        fs::write(&ssh, "").unwrap();
+        fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap();
+        let path = |directories: &[&Path]| env::join_paths(directories).unwrap();
+        let complete = [
+            (HUB, OsString::from("me@myhub:22")),
+            ("HOME", root.into()),
+            ("XDG_DATA_HOME", root.into()),
+            ("XDG_CONFIG_HOME", root.into()),
+            ("PATH", path(&[&bin])),
+        ];
+        let hub_with = |changed: &str, value: Option<OsString>| {
+            hub_for_the_child_of_a_test(|name| {
+                if name == changed {
+                    return value.clone();
+                }
+                let (_, value) = complete.iter().find(|(known, _)| *known == name)?;
+                Some(value.clone())
+            })
+        };
+        assert_eq!(hub_with("", None).as_deref(), Some("me@myhub:22"));
+        for (name, _) in &complete {
+            assert_eq!(hub_with(name, None), None, "{name}");
+        }
+        for name in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+            assert_eq!(hub_with(name, Some(outside.clone().into())), None, "{name}");
+        }
+        let system = Path::new("/usr/bin");
+        for directories in [
+            &[&*outside][..],
+            &[system],
+            &[&bin, system],
+            &[system, &bin],
+        ] {
+            let changed = hub_with("PATH", Some(path(directories)));
+            assert_eq!(changed, None, "{directories:?}");
+        }
+        fs::set_permissions(&ssh, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(hub_with("", None), None);
+    }
+
     #[test]
     fn join_runs_the_ssh_on_path_once_as_the_person_would() {
-        const HUB: &str = "NOA_TEST_JOIN_HUB";
-        if let Ok(hub) = env::var(HUB) {
+        if let Some(hub) = hub_for_the_child_of_a_test(|name| env::var_os(name)) {
             let line = format!("join|{hub}|--name|home|--noa-hub|~/my $(id)/noa-hub");
             let args: Vec<String> = line.split('|').map(str::to_owned).collect();
             return assert_eq!(run(&args), EXIT_OK);
@@ -913,9 +1009,9 @@ mod tests {
         let root = &fixture.root;
         fixture.ssh(
             "user noa\\nhostname hub.example\\nport 2222\\n",
-            "cat keys/login >&2; shift 4; exec /bin/sh -c \"$*\"",
+            "/bin/cat keys/login >&2; shift 4; exec /bin/sh -c \"$*\"",
         );
-        let hub = format!("#!/bin/sh\nprintf '<%s>' \"$@\" ${HUB} \"$(cat)\" >&2");
+        let hub = format!("#!/bin/sh\nprintf '<%s>' \"$@\" ${HUB} \"$(/bin/cat)\" >&2");
         fs::write(root.join("noa-hub"), hub).unwrap();
         let bin = root.join("my $(id)");
         fs::create_dir(&bin).unwrap();
@@ -930,7 +1026,7 @@ mod tests {
             .args(["--exact", "--nocapture"])
             .arg("remote_cli::tests::join_runs_the_ssh_on_path_once_as_the_person_would")
             .current_dir(&project)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("PATH", &bin)
             .envs(["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"].map(|name| (name, root)))
             .env(HUB, "me@myhub:22")
             .stdin(fs::File::open(project.join("keys/login")).unwrap())
@@ -1231,6 +1327,31 @@ Waiting for approval
             Err(TrustError::OtherFingerprint { .. })
         ));
         assert_eq!(fixture.approved_viewers(), [""; 0]);
+    }
+
+    #[test]
+    fn a_key_that_is_approved_after_revoke_read_the_old_one_stays() {
+        let fixture = Fixture::new();
+        let office = "office".parse().unwrap();
+        let approve = |key: &str, fingerprint: &str| {
+            fixture.asks(Role::Viewer, "office", key);
+            fixture.succeeds(&format!(
+                "approve viewer office --fingerprint {fingerprint}"
+            ));
+        };
+        approve(KEY, FINGERPRINT);
+        let store = fixture.store();
+        let read = approved_fingerprint(&store, Role::Viewer, &office).unwrap();
+        assert_eq!(read.to_string(), FINGERPRINT);
+        approve(OTHER_KEY, OTHER_FINGERPRINT);
+        assert!(matches!(
+            store.revoke(Role::Viewer, &office, &read),
+            Err(TrustError::ApprovedWithOtherKey { .. })
+        ));
+        assert_eq!(
+            fixture.approved_viewers(),
+            [format!("office {OTHER_FINGERPRINT}")]
+        );
     }
 
     #[test]

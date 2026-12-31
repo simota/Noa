@@ -69,6 +69,9 @@ impl App {
         if self.handle_copy_mode_before_app_command(command) {
             return;
         }
+        if command == AppCommand::Copy && self.copy_remote_device_fingerprint() {
+            return;
+        }
         // C1 (FM1): dispatching any command means leaving the palette. Close
         // it here so a command routed around the palette's own Enter path —
         // notably a menu-bar click while the palette is open — can't leave
@@ -210,6 +213,7 @@ impl App {
                 }
             }
             AppCommand::AttachRemote => self.begin_attach_remote(),
+            AppCommand::OpenRemoteDevices => self.open_remote_devices(),
             AppCommand::SendSelectionToPane => self.open_send_selection_picker(),
             AppCommand::ExportScrollback => self.export_scrollback_to_temp_file(),
             AppCommand::DiscardRestoredHistory => self.discard_focused_pane_record(),
@@ -523,5 +527,12 @@ mod tests {
         assert!(!should_dismiss_remote_ui(AppCommand::NewTab, true));
         assert!(should_dismiss_remote_ui(AppCommand::NewTab, false));
         assert!(!should_dismiss_remote_ui(AppCommand::AttachRemote, false));
+    }
+
+    #[test]
+    fn a_command_that_opens_the_title_prompt_closes_remote_devices_first() {
+        for command in [AppCommand::SetTabTitle, AppCommand::RenameSession] {
+            assert!(should_dismiss_remote_ui(command, false), "{command:?}");
+        }
     }
 }

@@ -163,6 +163,7 @@ pub enum UserEvent {
     /// toast.
     HelperProgramFailed(String),
     RemoteHost(RemoteHostEvent),
+    RemoteDevices(RemoteDevicesEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +174,12 @@ pub enum RemoteHostEvent {
     },
     SessionsChanged,
     SystemWoke,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteDevicesEvent {
+    KeyRead(Result<noa_remote::trust::Fingerprint, String>),
+    StoreChanged,
 }
 
 /// How a pane's child exited: how long it ran and, when it reported one, its

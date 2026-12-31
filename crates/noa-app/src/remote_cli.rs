@@ -542,11 +542,11 @@ fn section(title: &str, lines: impl Iterator<Item = String>) -> String {
     format!("\n{title}\n{lines}")
 }
 
-fn age_seconds(request: &PendingDevice, now_ms: u64) -> u64 {
+pub(crate) fn age_seconds(request: &PendingDevice, now_ms: u64) -> u64 {
     now_ms.saturating_sub(request.requested_at_unix_ms) / 1000
 }
 
-fn age(seconds: u64) -> String {
+pub(crate) fn age(seconds: u64) -> String {
     match seconds {
         0..60 => format!("{seconds}s ago"),
         60..3600 => format!("{}m ago", seconds / 60),
@@ -555,7 +555,7 @@ fn age(seconds: u64) -> String {
     }
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -703,13 +703,16 @@ mod tests {
     const OTHER_FINGERPRINT: &str = "SHA256:AT3U6F37IodF3pJaQqaoawaFWtfaRL5NkVzR+Yif0sM";
     const SESSION: &str = r#"{"port":61771,"token":"t0ken","version":1}"#;
 
+    const TEMPORARY_HOME: &str = "nrc-";
+
     struct Fixture {
         root: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("nrc-{:016x}", rand::random::<u64>()));
+            let name = format!("{TEMPORARY_HOME}{:016x}", rand::random::<u64>());
+            let path = env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
             Self { root: path }
@@ -901,10 +904,63 @@ mod tests {
         }
     }
 
+    const HUB: &str = "NOA_TEST_JOIN_HUB";
+
+    fn hub_for_the_child_of_a_test(var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+        let hub = var(HUB)?.into_string().ok()?;
+        let home = var("HOME")?;
+        let root = Path::new(&home);
+        let is_temporary = root.starts_with(env::temp_dir())
+            && root.file_name()?.to_str()?.starts_with(TEMPORARY_HOME);
+        let is_only_home = ["XDG_DATA_HOME", "XDG_CONFIG_HOME"]
+            .iter()
+            .all(|name| var(name).as_ref() == Some(&home));
+        let first_on_path = env::split_paths(&var("PATH")?).next()?;
+        let finds_the_stand_in =
+            first_on_path.starts_with(root) && first_on_path.join("ssh").is_file();
+        (is_temporary && is_only_home && finds_the_stand_in).then_some(hub)
+    }
+
+    #[test]
+    fn a_hub_set_from_outside_does_not_make_a_test_the_child() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        let (bin, outside) = (root.join("bin"), root.join("outside"));
+        for directory in [&bin, &outside] {
+            fs::create_dir(directory).unwrap();
+        }
+        fs::write(bin.join("ssh"), "").unwrap();
+        let path = |first: &Path| env::join_paths([first, Path::new("/usr/bin")]).unwrap();
+        let complete = [
+            (HUB, OsString::from("me@myhub:22")),
+            ("HOME", root.into()),
+            ("XDG_DATA_HOME", root.into()),
+            ("XDG_CONFIG_HOME", root.into()),
+            ("PATH", path(&bin)),
+        ];
+        let hub_with = |changed: &str, value: Option<OsString>| {
+            hub_for_the_child_of_a_test(|name| {
+                if name == changed {
+                    return value.clone();
+                }
+                let (_, value) = complete.iter().find(|(known, _)| *known == name)?;
+                Some(value.clone())
+            })
+        };
+        assert_eq!(hub_with("", None).as_deref(), Some("me@myhub:22"));
+        for (name, _) in &complete {
+            assert_eq!(hub_with(name, None), None, "{name}");
+        }
+        for name in ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+            assert_eq!(hub_with(name, Some(outside.clone().into())), None, "{name}");
+        }
+        assert_eq!(hub_with("PATH", Some(path(&outside))), None);
+        assert_eq!(hub_with("PATH", Some("/usr/bin:/bin".into())), None);
+    }
+
     #[test]
     fn join_runs_the_ssh_on_path_once_as_the_person_would() {
-        const HUB: &str = "NOA_TEST_JOIN_HUB";
-        if let Ok(hub) = env::var(HUB) {
+        if let Some(hub) = hub_for_the_child_of_a_test(|name| env::var_os(name)) {
             let line = format!("join|{hub}|--name|home|--noa-hub|~/my $(id)/noa-hub");
             let args: Vec<String> = line.split('|').map(str::to_owned).collect();
             return assert_eq!(run(&args), EXIT_OK);

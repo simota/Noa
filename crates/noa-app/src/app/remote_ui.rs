@@ -17,6 +17,7 @@ use crate::remote_attach::{
 
 const MISSING_TOKEN_MESSAGE: &str = "Set client-token or client-token-file in config.";
 const MISSING_HUB_MESSAGE: &str = "Set remote-hub and remote-name in config.";
+const CHOOSE_AGAIN_MESSAGE: &str = "Choose this pane from Attach Remote again.";
 
 pub(super) type RemotePendingTable = Arc<Mutex<HashMap<u64, RemoteWorkerResult>>>;
 
@@ -435,6 +436,7 @@ fn unconnected_pane(
 enum RemoteRetryGate {
     Disabled(&'static str),
     MissingToken,
+    ChooseAgain,
     InvalidEndpoint(String),
     Warn(crate::remote_attach::RemoteEndpoint),
     Start(RemotePlace),
@@ -443,12 +445,14 @@ enum RemoteRetryGate {
 fn remote_retry_gate(
     state: &crate::remote_attach::RemoteAttachState,
     endpoint: &str,
+    server_instance: Option<&str>,
     token: Option<&str>,
 ) -> RemoteRetryGate {
     if let Some(reason) = retry_disabled_reason(state) {
         return RemoteRetryGate::Disabled(reason);
     }
     match RemotePlace::parse(endpoint) {
+        Ok(RemotePlace::Device(_)) if server_instance.is_none() => RemoteRetryGate::ChooseAgain,
         Ok(place @ RemotePlace::Device(_)) => RemoteRetryGate::Start(place),
         _ if token.and_then(nonempty).is_none() => RemoteRetryGate::MissingToken,
         Ok(RemotePlace::Address(endpoint)) if endpoint.requires_unencrypted_warning() => {
@@ -1316,10 +1320,12 @@ impl App {
                 SurfaceTransport::Remote(remote) => Some((
                     remote.state.lock().clone(),
                     remote.identity.endpoint.clone(),
+                    remote.server_instance(),
+                    Arc::clone(&surface.terminal),
                 )),
                 SurfaceTransport::Local(_) => None,
             });
-        let Some((state, endpoint)) = retry_target else {
+        let Some((state, endpoint, server_instance, terminal)) = retry_target else {
             self.remote_ui = Some(RemoteUiSession::error(
                 window_id,
                 "Remote pane is no longer available.",
@@ -1328,7 +1334,12 @@ impl App {
             return;
         };
 
-        match remote_retry_gate(&state, &endpoint, self.config.client_token.as_deref()) {
+        match remote_retry_gate(
+            &state,
+            &endpoint,
+            server_instance.as_deref(),
+            self.config.client_token.as_deref(),
+        ) {
             RemoteRetryGate::Disabled(reason) => {
                 self.remote_ui = Some(RemoteUiSession {
                     window_id,
@@ -1342,6 +1353,16 @@ impl App {
             }
             RemoteRetryGate::MissingToken => {
                 self.remote_ui = Some(RemoteUiSession::error(window_id, MISSING_TOKEN_MESSAGE));
+                self.request_window_redraw(window_id);
+            }
+            RemoteRetryGate::ChooseAgain => {
+                let message = if self.remote_viewer.is_configured() {
+                    CHOOSE_AGAIN_MESSAGE
+                } else {
+                    MISSING_HUB_MESSAGE
+                };
+                write_remote_status(&terminal, message);
+                self.remote_ui = Some(RemoteUiSession::error(window_id, message));
                 self.request_window_redraw(window_id);
             }
             RemoteRetryGate::InvalidEndpoint(error) => {
@@ -1615,6 +1636,7 @@ impl App {
                         Arc::clone(&remote.state),
                         Arc::clone(&remote.attempts_past_largest),
                         remote.identity.pane_id,
+                        remote.server_instance(),
                         remote.connection.is_some(),
                     ))
                 }
@@ -1626,6 +1648,7 @@ impl App {
             remote_state,
             attempts_past_largest,
             remote_pane_id,
+            server_instance,
             has_connection,
         )) = remote_parts
         else {
@@ -1684,7 +1707,10 @@ impl App {
         }
         write_remote_status(&terminal, "Connecting to remote pane…");
         let connection = match crate::remote_attach::spawn_remote_connection(
-            target,
+            ListedPane {
+                target,
+                server_instance,
+            },
             Arc::clone(&terminal),
             remote_state,
             attempts_past_largest,
@@ -1753,6 +1779,7 @@ impl App {
             endpoint: source.place().to_string(),
             pane_id: remote_pane_id,
             cached_title,
+            server_instance: Some(listed_by.clone()),
         };
         let window_id = match self.spawn_detached_remote_tab_in_group(
             event_loop,
@@ -2183,32 +2210,32 @@ mod tests {
     fn restored_detached_retry_requires_warning_before_same_pane_connection() {
         let detached = crate::remote_attach::RemoteAttachState::Detached;
         assert!(matches!(
-            remote_retry_gate(&detached, "192.0.2.10:61771", Some("token")),
+            remote_retry_gate(&detached, "192.0.2.10:61771", None, Some("token")),
             RemoteRetryGate::Warn(_)
         ));
         assert!(matches!(
-            remote_retry_gate(&detached, "127.0.0.1:61771", Some("new-token")),
+            remote_retry_gate(&detached, "127.0.0.1:61771", None, Some("new-token")),
             RemoteRetryGate::Start(_)
         ));
         assert!(matches!(
-            remote_retry_gate(&detached, "127.0.0.1:61771", None),
+            remote_retry_gate(&detached, "127.0.0.1:61771", None, None),
             RemoteRetryGate::MissingToken
         ));
         assert!(matches!(
-            remote_retry_gate(&detached, "127.0.0.1:61771", Some("token")),
+            remote_retry_gate(&detached, "127.0.0.1:61771", None, Some("token")),
             RemoteRetryGate::Start(_)
         ));
-        let warning_endpoint = match remote_retry_gate(&detached, "192.0.2.10:61771", Some("token"))
-        {
-            RemoteRetryGate::Warn(endpoint) => endpoint,
-            _ => panic!("restored non-loopback retry must require confirmation"),
-        };
+        let warning_endpoint =
+            match remote_retry_gate(&detached, "192.0.2.10:61771", None, Some("token")) {
+                RemoteRetryGate::Warn(endpoint) => endpoint,
+                _ => panic!("restored non-loopback retry must require confirmation"),
+            };
         assert_eq!(
             remote_warning_message(&warning_endpoint),
             "This connection is not encrypted by Noa. Connect to 192.0.2.10:61771 only over a trusted LAN or protected tunnel?"
         );
         assert!(matches!(
-            remote_retry_gate(&detached, "192.0.2.10:61771", None),
+            remote_retry_gate(&detached, "192.0.2.10:61771", None, None),
             RemoteRetryGate::MissingToken
         ));
     }
@@ -2226,7 +2253,8 @@ mod tests {
     #[test]
     fn a_detached_device_retry_needs_its_link_and_neither_a_warning_nor_a_config_token() {
         let detached = crate::remote_attach::RemoteAttachState::Detached;
-        let RemoteRetryGate::Start(place) = remote_retry_gate(&detached, "device:home-mini", None)
+        let RemoteRetryGate::Start(place) =
+            remote_retry_gate(&detached, "device:home-mini", Some("a"), None)
         else {
             panic!("a device retry must start at once");
         };
@@ -2238,6 +2266,7 @@ mod tests {
                     delay: Duration::from_secs(30),
                 },
                 "device:home-mini",
+                Some("a"),
                 None
             ),
             RemoteRetryGate::Disabled(_)
@@ -2256,6 +2285,76 @@ mod tests {
         ));
     }
 
+    fn restored(remote: &str) -> RemoteSurfaceTransport {
+        let session = session::parse(&format!(
+            r#"{{"version":4,"focused_window":0,"windows":[{{"frame":null,"focused_tab":0,
+            "tabs":[{{"focused_leaf":0,"title":null,"split":{{"type":"leaf","cwd":null,
+            "remote":{remote}}}}}]}}]}}"#
+        ))
+        .unwrap();
+        let saved = session.windows[0].tabs[0].split.first_leaf_remote();
+        RemoteSurfaceTransport::detached(session_restore::saved_identity(saved.unwrap()))
+    }
+
+    fn retry_gate_of(pane: &RemoteSurfaceTransport) -> RemoteRetryGate {
+        let instance = pane.server_instance();
+        let state = pane.state.lock();
+        remote_retry_gate(
+            &state,
+            &pane.identity.endpoint,
+            instance.as_deref(),
+            Some("t"),
+        )
+    }
+
+    #[test]
+    fn a_restored_device_pane_is_attached_only_to_the_server_it_was_listed_by() {
+        use crate::remote_attach::RemoteAttachState::{Connected, Detached};
+        use crate::remote_attach::device_tests::{Attempt, attempt_on};
+        let pane = restored(
+            r#"{"endpoint":"device:home-mini","device":true,"pane_id":19,"cached_title":null,
+            "server_instance":"/a"}"#,
+        );
+        assert!(matches!(retry_gate_of(&pane), RemoteRetryGate::Start(_)));
+        let attempt = |server: &str| {
+            attempt_on(server, |target| ListedPane {
+                target,
+                server_instance: pane.server_instance(),
+            })
+        };
+        assert_eq!(
+            attempt("/a"),
+            Attempt {
+                state: Connected,
+                was_told_of_a_restart: false,
+                attached: 1,
+            }
+        );
+        assert_eq!(
+            attempt("/b"),
+            Attempt {
+                state: Detached,
+                was_told_of_a_restart: true,
+                attached: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restored_device_pane_of_an_unknown_server_is_chosen_again_and_an_address_is_retried() {
+        for instance in ["", r#","server_instance":null"#, r#","server_instance":"""#] {
+            let remote = |endpoint: &str| {
+                restored(&format!(
+                    r#"{{"endpoint":"{endpoint}","pane_id":19,"cached_title":null{instance}}}"#
+                ))
+            };
+            let device = retry_gate_of(&remote("device:home-mini"));
+            assert!(matches!(device, RemoteRetryGate::ChooseAgain), "{instance}");
+            let address = retry_gate_of(&remote("127.0.0.1:61771"));
+            assert!(matches!(address, RemoteRetryGate::Start(_)), "{instance}");
+        }
+    }
+
     #[test]
     fn an_address_an_older_noa_saved_for_a_host_called_device_is_retried_as_that_address() {
         let session = session::parse(
@@ -2271,7 +2370,7 @@ mod tests {
         let detached = crate::remote_attach::RemoteAttachState::Detached;
 
         let RemoteRetryGate::Warn(endpoint) =
-            remote_retry_gate(&detached, &saved.endpoint, Some("token"))
+            remote_retry_gate(&detached, &saved.endpoint, None, Some("token"))
         else {
             panic!("an address outside this machine must be confirmed first");
         };

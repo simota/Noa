@@ -58,7 +58,7 @@ impl HeldLinks {
         mut connect: impl FnMut(&DeviceName) -> Result<LinkNow, Reason>,
     ) {
         for (name, held) in &mut self.0 {
-            if !held.is_connected {
+            if held.users > 0 && !held.is_connected {
                 let link = connect(name);
                 held.is_connected = link.is_ok();
                 held.link.set(link.unwrap_or_else(LinkNow::Down));

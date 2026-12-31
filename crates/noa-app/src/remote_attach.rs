@@ -72,6 +72,7 @@ pub(crate) struct RemotePaneIdentity {
     pub(crate) endpoint: String,
     pub(crate) pane_id: u64,
     pub(crate) cached_title: Option<String>,
+    pub(crate) server_instance: Option<String>,
 }
 
 impl RemotePaneIdentity {
@@ -834,6 +835,7 @@ pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     )]
     scrollback: Arc<Mutex<Option<CachedRemoteScrollback>>>,
     pending_input_bytes: Arc<AtomicUsize>,
+    attached_instance: Arc<Mutex<String>>,
     done_rx: Receiver<()>,
     joins: Vec<std::thread::JoinHandle<()>>,
 }
@@ -908,6 +910,11 @@ impl<T> RemoteConnectionHandle<T> {
 
     pub(crate) fn state(&self) -> RemoteAttachState {
         self.state.lock().clone()
+    }
+
+    pub(crate) fn attached_instance(&self) -> Option<String> {
+        let instance = self.attached_instance.lock();
+        (!instance.is_empty()).then(|| instance.clone())
     }
 
     /// Returns the current generation's completed lazy-backfill result.
@@ -1147,6 +1154,7 @@ where
     let manager_credentials = Arc::clone(&credentials);
     let manager_generation_guard = Arc::clone(&generation_guard);
     let manager_scrollback = Arc::clone(&scrollback);
+    let manager_attached_instance = Arc::clone(&attached_instance);
     let manager_join = match std::thread::Builder::new()
         .name("noa-remote-attach".to_string())
         .spawn(move || {
@@ -1167,7 +1175,7 @@ where
                 thread_shutdown,
                 manager_desired_size,
                 manager_scrollback,
-                attached_instance,
+                manager_attached_instance,
             );
             let _ = manager_done_tx.try_send(());
         }) {
@@ -1193,6 +1201,7 @@ where
         state: handle_state,
         scrollback,
         pending_input_bytes,
+        attached_instance,
         done_rx,
         joins: vec![manager_join, scrollback_join],
     })
@@ -2951,6 +2960,7 @@ mod tests {
             endpoint: "server.local:61771".to_string(),
             pane_id: 7,
             cached_title: Some("editor".to_string()),
+            server_instance: None,
         };
         assert_eq!(
             tab_title(&identity, &RemoteAttachState::Connected, "vim"),
@@ -3756,6 +3766,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -3788,6 +3799,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -3859,6 +3871,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: Vec::new(),
         };
@@ -4034,6 +4047,7 @@ mod tests {
             state: Arc::new(Mutex::new(RemoteAttachState::Connected)),
             scrollback: Arc::new(Mutex::new(None)),
             pending_input_bytes: Arc::new(AtomicUsize::new(0)),
+            attached_instance: Arc::default(),
             done_rx,
             joins: vec![join],
         };

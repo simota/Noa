@@ -1396,6 +1396,7 @@ impl App {
             endpoint: String::new(),
             pane_id: 0,
             cached_title: None,
+            server_instance: None,
         };
         self.detached_remote_surface(grid_size, rect, identity)
     }
@@ -2621,6 +2622,7 @@ mod remote_session_card_tests {
                     endpoint: endpoint.to_string(),
                     pane_id: 7,
                     cached_title: None,
+                    server_instance: None,
                 },
                 &crate::remote_attach::RemoteAttachState::Reconnecting {
                     attempt: 4,

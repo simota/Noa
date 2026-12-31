@@ -72,6 +72,7 @@ pub enum QueuedNotification {
         windows: Vec<WindowLayout>,
         removed_window_group_ids: Vec<u64>,
         dropped: bool,
+        moves_panes: bool,
     },
 }
 
@@ -85,19 +86,44 @@ struct QueueInner {
 }
 
 impl QueueInner {
-    fn remove_superseded_layouts(&mut self, superseded: &HashSet<u64>) {
+    fn supersede_layouts(&mut self, newer: &mut QueuedNotification) {
+        let QueuedNotification::Layout {
+            windows: newer_windows,
+            removed_window_group_ids: newer_removed,
+            dropped: newer_dropped,
+            moves_panes: newer_moves_panes,
+        } = newer
+        else {
+            return;
+        };
+        let superseded: HashSet<u64> = newer_windows
+            .iter()
+            .map(|window| window.window_group_id.0)
+            .chain(newer_removed.iter().copied())
+            .collect();
         self.items.retain_mut(|item| {
             let QueuedNotification::Layout {
                 windows,
                 removed_window_group_ids,
-                ..
+                dropped,
+                moves_panes,
             } = item
             else {
                 return true;
             };
+            let queued = windows.len() + removed_window_group_ids.len();
             windows.retain(|window| !superseded.contains(&window.window_group_id.0));
             removed_window_group_ids.retain(|id| !superseded.contains(id));
-            !windows.is_empty() || !removed_window_group_ids.is_empty()
+            let left = windows.len() + removed_window_group_ids.len();
+            if *moves_panes && left < queued {
+                newer_windows.append(windows);
+                newer_removed.append(removed_window_group_ids);
+                *newer_moves_panes = true;
+            } else if left > 0 {
+                return true;
+            }
+            *newer_dropped |= *dropped;
+            false
         });
     }
 }
@@ -122,21 +148,9 @@ impl PushQueue {
         }
     }
 
-    pub fn push(&self, item: QueuedNotification) {
+    pub fn push(&self, mut item: QueuedNotification) {
         let mut guard = self.inner.lock();
-        if let QueuedNotification::Layout {
-            windows,
-            removed_window_group_ids,
-            ..
-        } = &item
-        {
-            let superseded = windows
-                .iter()
-                .map(|window| window.window_group_id.0)
-                .chain(removed_window_group_ids.iter().copied())
-                .collect();
-            guard.remove_superseded_layouts(&superseded);
-        }
+        guard.supersede_layouts(&mut item);
         if guard.items.len() >= self.cap {
             match guard.items.pop_front() {
                 Some(QueuedNotification::Layout { .. }) => guard.layout_dropped = true,
@@ -174,6 +188,7 @@ impl PushQueue {
                     windows: Vec::new(),
                     removed_window_group_ids: Vec::new(),
                     dropped: true,
+                    moves_panes: false,
                 }),
             }
         }
@@ -274,6 +289,7 @@ impl ConnEntry {
                 windows,
                 removed_window_group_ids: closed,
                 dropped,
+                moves_panes: true,
             });
             return;
         }
@@ -290,6 +306,16 @@ impl ConnEntry {
         let unfiltered = subs
             .iter()
             .any(|sub| sub.takes_layouts() && sub.pane_ids.is_none());
+        let moves_panes = windows.iter().any(|window| {
+            let id = window.window_group_id.0;
+            windows
+                .iter()
+                .map(|other| other.window_group_id.0)
+                .chain(closed.iter().copied())
+                .filter(|other| *other != id)
+                .filter_map(|other| known_windows.get(&other))
+                .any(|other_before| other_before.shares_a_pane_with(window))
+        });
         let mut removed = closed;
         removed.retain(|id| {
             let known = known_windows.remove(id);
@@ -315,6 +341,7 @@ impl ConnEntry {
                 windows: visible,
                 removed_window_group_ids: removed,
                 dropped,
+                moves_panes,
             });
         }
     }
@@ -326,6 +353,7 @@ impl ConnEntry {
                 windows,
                 removed_window_group_ids,
                 dropped,
+                ..
             } = item
             {
                 self.take_layout(windows, removed_window_group_ids, dropped);
@@ -792,6 +820,61 @@ mod tests {
         match second.last().unwrap() {
             QueuedNotification::Output { dropped, .. } => assert!(*dropped),
             _ => panic!("expected output"),
+        }
+    }
+
+    #[test]
+    fn a_layout_that_replaces_a_dropped_one_is_marked_dropped() {
+        let window = |id: u64, revision| {
+            serde_json::from_value::<WindowLayout>(serde_json::json!({
+                "windowGroupId": id.to_string(),
+                "revision": revision,
+                "tabs": [{
+                    "windowId": id.to_string(),
+                    "title": "",
+                    "autoApprove": false,
+                    "operatedBy": null,
+                    "root": { "type": "pane", "paneId": id.to_string(), "cols": 80, "rows": 24 },
+                    "floats": [],
+                }],
+            }))
+            .unwrap()
+        };
+        let last = DEFAULT_QUEUE_CAP as u64 + 1;
+        for (changed, closed) in [(vec![window(last, 2)], vec![]), (vec![], vec![last])] {
+            let b = Broadcaster::new();
+            let (conn_id, queue) = b.register_connection();
+            b.add_subscription(conn_id, EventMask::LAYOUT, None)
+                .unwrap();
+            b.list_windows_for(conn_id, || {
+                for id in 1..=last {
+                    b.broadcast_layout(vec![window(id, 1)], vec![]);
+                }
+                Ok(Vec::new())
+            })
+            .unwrap();
+            b.broadcast_layout(changed.clone(), closed.clone());
+
+            let drained = queue.drain();
+            assert_eq!(drained.len(), DEFAULT_QUEUE_CAP);
+            let (newest, before) = drained.split_last().unwrap();
+            for item in before {
+                assert!(matches!(
+                    item,
+                    QueuedNotification::Layout { dropped: false, .. }
+                ));
+            }
+            let QueuedNotification::Layout {
+                windows,
+                removed_window_group_ids,
+                dropped,
+                ..
+            } = newest
+            else {
+                panic!("expected layout");
+            };
+            assert_eq!((windows, removed_window_group_ids), (&changed, &closed));
+            assert!(dropped);
         }
     }
 

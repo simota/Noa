@@ -427,6 +427,37 @@ fn a_newer_layout_replaces_the_queued_one_of_the_same_window() {
 }
 
 #[test]
+fn the_other_window_of_a_queued_move_comes_with_the_newer_layout() {
+    let host = Host::start(true);
+    let mut raw = host.raw(&["read"]);
+    raw.subscribe(json!({ "events": ["layout"] }));
+    let source = window(1, 8, vec![tab(10, pane(11), Vec::new())]);
+    let target = |revision| window(2, revision, vec![tab(20, pane(21), Vec::new())]);
+    for while_pending in ["noa.windows.list", "noa.listPanels"] {
+        raw.call("noa.windows.list", json!({}));
+        host.while_call_is_pending(&mut raw, while_pending, || {
+            let broadcaster = &host.broadcaster;
+            broadcaster.broadcast_layout(vec![source.clone(), target(1)], vec![]);
+            broadcaster.broadcast_layout(vec![target(2)], vec![]);
+            broadcaster.broadcast_layout(vec![target(3)], vec![]);
+        });
+        let moved = raw.read();
+        assert_eq!(window_ids(&moved["params"]), ["2", "1"], "{while_pending}");
+        assert_eq!(moved["params"]["windows"][0]["revision"], 3);
+
+        raw.call("noa.windows.list", json!({}));
+        host.while_call_is_pending(&mut raw, while_pending, || {
+            let broadcaster = &host.broadcaster;
+            broadcaster.broadcast_layout(vec![target(4)], vec![1]);
+            broadcaster.broadcast_layout(vec![target(5)], vec![]);
+        });
+        let closed = raw.read();
+        assert_eq!(window_ids(&closed["params"]), ["2"], "{while_pending}");
+        assert_eq!(closed["params"]["removedWindowGroupIds"], json!(["1"]));
+    }
+}
+
+#[test]
 fn an_overflowing_queue_marks_the_last_layout_dropped() {
     let host = Host::start(true);
     let mut raw = host.raw(&["read"]);

@@ -86,6 +86,7 @@ mod macos_overlay;
 )]
 mod macos_window;
 mod memory;
+pub mod mirror;
 mod mouse;
 mod notification;
 #[cfg(target_os = "macos")]

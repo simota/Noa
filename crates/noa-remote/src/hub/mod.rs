@@ -1,3 +1,5 @@
+mod admin;
+mod authorized_keys;
 mod client;
 mod events;
 mod list;
@@ -10,8 +12,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::device::DeviceName;
-use crate::registry::Registry;
+use crate::device::{DeviceName, InvalidDeviceName, InvalidPublicKey};
+use crate::registry::{Device, EnrollError, Registry, UnquotableExecutable};
+pub use admin::{devices, enroll, revoke};
 use run_dir::RunDir;
 pub use wire::DialId;
 
@@ -44,8 +47,19 @@ impl Command {
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
-    #[error("usage: noa-hub session --device NAME")]
+    #[error(
+        "usage: noa-hub enroll --name NAME --key KEY [--replace] | revoke NAME | devices | \
+         session --device NAME"
+    )]
     Usage,
+    #[error(transparent)]
+    Name(#[from] InvalidDeviceName),
+    #[error(transparent)]
+    Key(#[from] InvalidPublicKey),
+    #[error(transparent)]
+    Executable(#[from] UnquotableExecutable),
+    #[error(transparent)]
+    Enroll(#[from] EnrollError),
     #[error("refused: the commands are register, dial DEVICE, accept ID and list")]
     RefusedCommand,
     #[error("HOME is not set to an absolute path")]
@@ -60,6 +74,10 @@ pub enum HubError {
     NotReplaced(DeviceName),
     #[error("{0} must be a directory of this user, with mode 0700 and not a symlink")]
     UnsafeDirectory(PathBuf),
+    #[error("{0} must be a directory of this user, writable by nobody else and not a symlink")]
+    UnsafeSshDirectory(PathBuf),
+    #[error("{0} must be a regular file of this user and not a symlink")]
+    UnsafeKeysFile(PathBuf),
     #[error("{doing}: {source}")]
     Io {
         doing: &'static str,
@@ -70,7 +88,7 @@ pub enum HubError {
 impl HubError {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Usage | Self::RefusedCommand => 2,
+            Self::Usage | Self::RefusedCommand | Self::Name(_) | Self::Key(_) => 2,
             Self::Offline(_) => 3,
             _ => 1,
         }
@@ -88,11 +106,13 @@ impl<T> Doing<T> for io::Result<T> {
 }
 
 pub fn session(device: &DeviceName, command: Command, home: &Path) -> Result<(), HubError> {
-    let registry = read_registry(home)?;
-    let caller = registry
-        .get(device)
-        .ok_or_else(|| HubError::Unregistered(device.clone()))?;
+    registered(&read_registry(home)?, device)?;
     let run_dir = RunDir::open(home)?;
+    let _open = run_dir
+        .hold_session(device)
+        .doing("cannot lock the session")?;
+    let registry = read_registry(home)?;
+    let caller = registered(&registry, device)?;
     match command {
         Command::Register => register::run(&run_dir, device),
         Command::Dial(target) if registry.get(&target).is_none() => Err(HubError::Offline(target)),
@@ -100,6 +120,12 @@ pub fn session(device: &DeviceName, command: Command, home: &Path) -> Result<(),
         Command::Accept(id) => client::accept(&run_dir, device, id),
         Command::List => list::run(&run_dir, home),
     }
+}
+
+fn registered<'a>(registry: &'a Registry, device: &DeviceName) -> Result<&'a Device, HubError> {
+    registry
+        .get(device)
+        .ok_or_else(|| HubError::Unregistered(device.clone()))
 }
 
 fn read_registry(home: &Path) -> Result<Registry, HubError> {

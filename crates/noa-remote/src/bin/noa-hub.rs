@@ -1,9 +1,11 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use noa_remote::device::DeviceName;
 use noa_remote::hub::{self, Command, HubError};
+use noa_remote::registry::Device;
 
 fn main() -> ExitCode {
     match run() {
@@ -16,25 +18,63 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), HubError> {
-    let device = device_argument().ok_or(HubError::Usage)?;
+    let arguments: Vec<_> = env::args_os()
+        .skip(1)
+        .map(|argument| argument.into_string())
+        .collect::<Result<_, _>>()
+        .map_err(|_| HubError::Usage)?;
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match arguments.as_slice() {
+        ["session", "--device", name] => session(name),
+        ["enroll", options @ ..] => enroll(options),
+        ["revoke", name] => hub::revoke(&name.parse()?, &home()?),
+        ["devices"] => hub::devices(&home()?),
+        _ => Err(HubError::Usage),
+    }
+}
+
+fn session(name: &str) -> Result<(), HubError> {
+    let device: DeviceName = name.parse().map_err(|_| HubError::Usage)?;
     let command = env::var("SSH_ORIGINAL_COMMAND")
         .ok()
         .and_then(|text| Command::parse(&text))
         .ok_or(HubError::RefusedCommand)?;
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .ok_or(HubError::NoHome)?;
-    hub::session(&device, command, &home)
+    hub::session(&device, command, &home()?)
 }
 
-fn device_argument() -> Option<DeviceName> {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let [session, flag, name] = arguments.as_slice() else {
-        return None;
-    };
-    if session != "session" || flag != "--device" {
-        return None;
+fn enroll(options: &[&str]) -> Result<(), HubError> {
+    let (mut name, mut key, mut replace) = (None, None, false);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match *option {
+            "--name" if name.is_none() => name = options.next(),
+            "--key" if key.is_none() => key = options.next(),
+            "--replace" if !replace => replace = true,
+            _ => return Err(HubError::Usage),
+        }
     }
-    name.to_str()?.parse().ok()
+    let (Some(name), Some(key)) = (name, key) else {
+        return Err(HubError::Usage);
+    };
+    let device = Device {
+        name: name.parse()?,
+        key: key.parse()?,
+    };
+    hub::enroll(&device, &this_executable()?, replace, &home()?)
+}
+
+fn this_executable() -> Result<PathBuf, HubError> {
+    env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|source| HubError::Io {
+            doing: "cannot find the path of this noa-hub",
+            source,
+        })
+}
+
+fn home() -> Result<PathBuf, HubError> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or(HubError::NoHome)
 }

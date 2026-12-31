@@ -4,6 +4,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -49,17 +50,25 @@ fn relay_stdio(hub: UnixStream) -> io::Result<()> {
     let (stdin, stdout) = take_stdio()?;
     let hub = Arc::new(hub);
     let to_hub = Arc::clone(&hub);
-    let input = thread::spawn(move || {
-        let result = wire::copy(&stdin, &*to_hub);
+    let (input, input_ended) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = input.send(wire::copy(&stdin, &*to_hub));
         let _ = to_hub.shutdown(Shutdown::Write);
-        result
     });
     let output = wire::copy(&*hub, &stdout);
     close_output(stdout);
     output?;
-    input
-        .join()
-        .map_err(|_| io::Error::other("the input thread panicked"))?
+    loop {
+        match input_ended.recv_timeout(wire::HANGUP_POLL) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) if !wire::peer_is_gone(&hub) => {}
+            Err(_) => {
+                return input_ended
+                    .try_recv()
+                    .unwrap_or_else(|_| Err(ErrorKind::BrokenPipe.into()));
+            }
+        }
+    }
 }
 
 fn take_stdio() -> io::Result<(File, File)> {

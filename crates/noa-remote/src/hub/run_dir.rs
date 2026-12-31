@@ -1,11 +1,16 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use super::{Doing, HubError};
 use crate::device::DeviceName;
+
+const END_POLL: Duration = Duration::from_millis(5);
 
 pub(super) struct RunDir(PathBuf);
 
@@ -58,6 +63,41 @@ impl RunDir {
         }
     }
 
+    pub(super) fn hold_session(&self, device: &DeviceName) -> io::Result<OpenSession> {
+        let sessions = self.sessions(device)?;
+        let mut shared = whole_file(libc::F_RDLCK as libc::c_short);
+        record_lock(&sessions, libc::F_SETLK, &mut shared)?;
+        Ok(OpenSession {
+            _sessions: sessions,
+        })
+    }
+
+    pub(super) fn end_sessions(&self, device: &DeviceName) -> io::Result<()> {
+        let sessions = self.sessions(device)?;
+        while let Some(process) = session_process(&sessions)? {
+            // SAFETY: kill takes no pointers.
+            if unsafe { libc::kill(process, libc::SIGKILL) } == -1 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+            thread::sleep(END_POLL);
+        }
+        Ok(())
+    }
+
+    fn sessions(&self, device: &DeviceName) -> io::Result<File> {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.0.join(format!("{device}.sessions")))
+    }
+
     fn lock(&self, device: &DeviceName) -> PathBuf {
         self.0.join(format!("{device}.lock"))
     }
@@ -65,6 +105,47 @@ impl RunDir {
     fn socket(&self, device: &DeviceName) -> PathBuf {
         self.0.join(format!("{device}.sock"))
     }
+}
+
+/// POSIX `fcntl` drops a process's record locks when it closes any descriptor of
+/// the file, so a session opens `<device>.sessions` once and keeps it open.
+pub(super) struct OpenSession {
+    _sessions: File,
+}
+
+fn session_process(sessions: &File) -> io::Result<Option<libc::pid_t>> {
+    let mut lock = whole_file(libc::F_WRLCK as libc::c_short);
+    record_lock(sessions, libc::F_GETLK, &mut lock)?;
+    if lock.l_type == libc::F_UNLCK as libc::c_short {
+        Ok(None)
+    } else if lock.l_pid > 0 {
+        Ok(Some(lock.l_pid))
+    } else {
+        Err(io::Error::other(
+            "a session runs in a process that is not visible from here",
+        ))
+    }
+}
+
+fn whole_file(kind: libc::c_short) -> libc::flock {
+    // SAFETY: flock is plain integers, and zero is a value of each of them.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = kind;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock
+}
+
+fn record_lock(file: &File, command: libc::c_int, lock: &mut libc::flock) -> io::Result<()> {
+    // SAFETY: `file` is open and `lock` is a valid flock for the whole call.
+    match unsafe { libc::fcntl(file.as_raw_fd(), command, std::ptr::from_mut(lock)) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn is_ours(found: &fs::Metadata) -> bool {
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    found.uid() == unsafe { libc::geteuid() }
 }
 
 fn unless_locked(result: Result<(), TryLockError>) -> io::Result<bool> {
@@ -82,9 +163,7 @@ fn private_directory(path: &Path) -> Result<(), HubError> {
         _ => {}
     }
     let found = fs::symlink_metadata(path).doing(doing)?;
-    // SAFETY: geteuid takes no arguments and always succeeds.
-    let ours = found.uid() == unsafe { libc::geteuid() };
-    if found.is_dir() && ours && found.mode() & 0o777 == 0o700 {
+    if found.is_dir() && is_ours(&found) && found.mode() & 0o777 == 0o700 {
         Ok(())
     } else {
         Err(HubError::UnsafeDirectory(path.to_owned()))

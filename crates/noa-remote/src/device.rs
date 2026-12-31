@@ -61,6 +61,12 @@ pub struct PublicKey {
     base64: String,
 }
 
+impl PublicKey {
+    pub(crate) fn base64(&self) -> &str {
+        &self.base64
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a device key is `ssh-ed25519 <base64>` of a 32-byte ed25519 public key")]
 pub struct InvalidPublicKey;

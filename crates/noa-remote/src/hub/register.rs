@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -230,13 +231,22 @@ fn join(dialer: &UnixStream, acceptor: &UnixStream) {
     if wire::send(acceptor, &Reply::Joined).is_err() {
         return;
     }
+    let open_directions = AtomicUsize::new(2);
     thread::scope(|scope| {
-        scope.spawn(|| pass_on(dialer, acceptor));
-        pass_on(acceptor, dialer);
+        scope.spawn(|| pass_on(dialer, acceptor, &open_directions));
+        pass_on(acceptor, dialer, &open_directions);
     });
 }
 
-fn pass_on(from: &UnixStream, to: &UnixStream) {
+fn pass_on(from: &UnixStream, to: &UnixStream, open_directions: &AtomicUsize) {
     let _: io::Result<()> = wire::copy(from, to);
     let _ = to.shutdown(Shutdown::Write);
+    open_directions.fetch_sub(1, Ordering::AcqRel);
+    while open_directions.load(Ordering::Acquire) > 0 {
+        if wire::peer_is_gone(from) {
+            let _ = to.shutdown(Shutdown::Both);
+            return;
+        }
+        thread::sleep(wire::HANGUP_POLL);
+    }
 }

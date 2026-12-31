@@ -13,6 +13,7 @@ use crate::device::{DeviceName, PublicKey};
 
 const MAX_HEADER_LEN: usize = 4096;
 const COPY_BUFFER_LEN: usize = 64 * 1024;
+pub(super) const HANGUP_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -131,6 +132,19 @@ pub(super) fn wait_readable(stream: &UnixStream, deadline: Instant) -> io::Resul
     }
 }
 
+/// Asking poll(2) for POLLOUT alone leaves POLLHUP for a peer that closed its
+/// socket: on macOS a poll for POLLIN also sets it after a mere `shutdown`.
+pub(super) fn peer_is_gone(stream: &UnixStream) -> bool {
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `poll` is one valid pollfd for the whole call.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents & libc::POLLHUP != 0
+}
+
 pub(super) fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
     let mut buffer = vec![0; COPY_BUFFER_LEN];
     loop {
@@ -145,6 +159,8 @@ pub(super) fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Shutdown;
+
     use super::*;
 
     #[test]
@@ -154,6 +170,17 @@ mod tests {
         for id in ids {
             assert_eq!(id.to_string().parse::<DialId>().unwrap(), id);
         }
+    }
+
+    #[test]
+    fn a_half_closed_peer_is_not_gone() {
+        let (near, far) = UnixStream::pair().unwrap();
+        assert!(!peer_is_gone(&near));
+        (&far).write_all(b"unread").unwrap();
+        far.shutdown(Shutdown::Write).unwrap();
+        assert!(!peer_is_gone(&near));
+        drop(far);
+        assert!(peer_is_gone(&near));
     }
 
     #[test]

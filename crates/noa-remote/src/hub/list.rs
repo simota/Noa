@@ -32,7 +32,7 @@ pub(super) fn run(run_dir: &RunDir, home: &Path) -> Result<(), HubError> {
     }
 }
 
-fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, HubError> {
+pub(super) fn list(run_dir: &RunDir, home: &Path) -> Result<Vec<ListedDevice>, HubError> {
     read_registry(home)?
         .devices()
         .iter()

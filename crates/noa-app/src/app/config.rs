@@ -302,6 +302,9 @@ pub struct AppConfig {
     /// `client-token-file`: configured token source path. The path itself is
     /// not secret; [`Self::client_token`] contains the loaded secret.
     pub client_token_file: Option<PathBuf>,
+    pub remote_hub: Option<noa_config::RemoteHub>,
+    pub remote_name: Option<String>,
+    pub remote_host: bool,
     /// CLI `-e <command...>`: run this argv as every pane's pty child instead
     /// of the login shell (Ghostty parity; used by benchmark/automation
     /// harnesses to drive noa like `ghostty -e`). CLI-only — never read from
@@ -333,6 +336,9 @@ impl std::fmt::Debug for AppConfig {
             .field("client_remote", &self.client_remote)
             .field("client_token", &client_token)
             .field("client_token_file", &self.client_token_file)
+            .field("remote_hub", &self.remote_hub)
+            .field("remote_name", &self.remote_name)
+            .field("remote_host", &self.remote_host)
             // CLI overrides may independently contain server/client tokens.
             .field("cli_overrides", &"<redacted>")
             .finish_non_exhaustive()
@@ -474,6 +480,9 @@ impl AppConfig {
             client_remote: config.client_remote,
             client_token: config.client_token,
             client_token_file: config.client_token_file,
+            remote_hub: config.remote_hub,
+            remote_name: config.remote_name,
+            remote_host: config.remote_host,
             launch_command: None,
             launch: config.launch,
             word_boundaries: config

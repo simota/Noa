@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::{
-    ConfigOverrides, EnvEdit, FontConfig, KeybindConfig, LaunchCommand, LaunchOverrides,
-    ShellIntegrationSetting, WorkingDirectory,
+    ConfigOverrides, EnvEdit, FontConfig, KeybindConfig, LaunchCommand, LaunchOverrides, RemoteHub,
+    ShellIntegrationSetting, WorkingDirectory, remote::parse_remote_name,
 };
 
 use super::command_palette_entry::parse_command_palette_entry;
@@ -127,6 +127,9 @@ pub(crate) fn build_overrides(
     let mut client_remote = None;
     let mut client_token = None;
     let mut client_token_file = None;
+    let mut remote_hub = None;
+    let mut remote_name = None;
+    let mut remote_host = None;
     let mut launch = LaunchOverrides::default();
     let mut selection_word_chars = None;
     let mut diagnostics = Vec::new();
@@ -677,6 +680,17 @@ pub(crate) fn build_overrides(
             "client-token-file" => {
                 client_token_file = directive.value.as_deref().map(std::path::PathBuf::from);
             }
+            "remote-hub" => {
+                remote_hub =
+                    parse_launch_value(path, directive, &mut diagnostics, RemoteHub::parse);
+            }
+            "remote-name" => {
+                remote_name =
+                    parse_launch_value(path, directive, &mut diagnostics, parse_remote_name);
+            }
+            "remote-host" => {
+                remote_host = parse_bool_directive(path, directive, &mut diagnostics);
+            }
             // A key in `KEYS` without an arm here. `keys::tests` fails on
             // it; a release build reports it like an unknown key.
             unhandled => {
@@ -801,6 +815,9 @@ pub(crate) fn build_overrides(
             client_remote,
             client_token,
             client_token_file,
+            remote_hub,
+            remote_name,
+            remote_host,
             launch,
             selection_word_chars,
         },

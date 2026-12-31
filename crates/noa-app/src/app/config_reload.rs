@@ -1265,6 +1265,44 @@ mod tests {
     }
 
     #[test]
+    fn reloaded_config_carries_the_remote_keys_without_a_server_restart() {
+        let path = temp_config_path("remote-keys");
+        let load = || {
+            let (startup, diagnostics) = noa_config::load_startup_config_from(
+                &path,
+                &path.with_extension("toml"),
+                noa_config::ConfigOverrides::default(),
+            )
+            .unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            AppConfig::from_startup(startup, false, noa_config::ConfigOverrides::default())
+        };
+        fs::write(&path, "").unwrap();
+        let before = load();
+        fs::write(
+            &path,
+            "remote-hub = noa@hub.example:443\nremote-name = home-mini\nremote-host = true\n",
+        )
+        .unwrap();
+        let after = load();
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(before.remote_hub, None);
+        assert_eq!(before.remote_name, None);
+        assert!(!before.remote_host);
+        assert_eq!(
+            after.remote_hub,
+            noa_config::RemoteHub::parse("noa@hub.example:443")
+        );
+        assert_eq!(after.remote_name.as_deref(), Some("home-mini"));
+        assert!(after.remote_host);
+        assert_eq!(
+            decide_server_restart(&before, &after),
+            ServerRestartAction::None
+        );
+    }
+
+    #[test]
     fn server_restart_is_decided_by_enable_port_bind_token_and_scopes_only() {
         let base = AppConfig::from_startup(
             noa_config::StartupConfig::default(),

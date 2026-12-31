@@ -279,6 +279,16 @@ Client Mode persistence stores only the endpoint, remote pane ID, and cached tit
 
 See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-channel details.
 
+### Remote control through an SSH hub
+
+These keys are read and checked, and nothing acts on them yet: setting them opens no connection. The design is [remote-control.md](specs/remote-control.md).
+
+| Key | Accepted values | Default | Description |
+|---|---|---|---|
+| `remote-hub` | `[user@]host[:port]`, an IPv6 address in brackets, port `1..=65535` | unspecified | SSH destination of the hub that relays between your devices, e.g. `noa@hub.example:443` or `noa@[2001:db8::1]:22`. It is passed to `ssh`, so a value that starts with `-`, or has whitespace, control characters or shell metacharacters, is refused with a diagnostic and the key stays unset |
+| `remote-name` | 1–32 of `a-z`, `0-9` and `-`, first and last a letter or digit | unspecified | This device's name on the hub, e.g. `home-mini`. Any other value is refused with a diagnostic and the key stays unset |
+| `remote-host` | `true`, `false` | `false` | Whether other approved devices may operate this Noa |
+
 ## Quick Terminal and sidebar
 
 | Key | Accepted values | Default | Description |

@@ -74,19 +74,6 @@ fn create(directory: &PrivateDir, file: &Path) -> Result<(), SshError> {
     made.and(removed)
 }
 
-pub fn fingerprint(key: &PublicKey) -> Result<String, SshError> {
-    let mut command = Command::new(SSH_KEYGEN);
-    command.args(["-l", "-E", "sha256", "-f", "-"]);
-    let line = output(&mut command, &format!("{key}\n"))?;
-    line.split(' ')
-        .find(|word| word.starts_with("SHA256:"))
-        .map(str::to_owned)
-        .ok_or_else(|| SshError::Failed {
-            program: SSH_KEYGEN.to_owned(),
-            message: format!("no fingerprint in {line:?}"),
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -173,14 +160,18 @@ mod tests {
     fn a_fingerprint_is_the_one_ssh_keygen_prints_for_the_key_file() {
         let temp = TempDir::new();
         let key = DeviceKey::load_or_create(&temp.0).unwrap();
-        let print = fingerprint(key.public()).unwrap();
+        let print = key.public().fingerprint().to_string();
         let printed = printed(Command::new(SSH_KEYGEN).arg("-lf").arg(key.file()));
         assert_eq!(printed.split(' ').nth(1), Some(print.as_str()));
 
         let known =
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFqIBMc3T+yE3Qbl0Y4Uuw676oP3U1O83/WWE01lI/FJ";
         assert_eq!(
-            fingerprint(&known.parse().unwrap()).unwrap(),
+            known
+                .parse::<PublicKey>()
+                .unwrap()
+                .fingerprint()
+                .to_string(),
             "SHA256:650v/j2zKdGcF+Axfbp+4/rd8ndCH4gl15Mzqqgz8lg"
         );
     }

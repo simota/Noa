@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::device::DeviceName;
 use crate::registry::Registry;
+pub(crate) use events::Event;
 use run_dir::RunDir;
 pub use wire::DialId;
 

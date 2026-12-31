@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::wire::DialId;
 use super::{Doing, HubError};
@@ -12,9 +12,9 @@ use crate::device::{DeviceName, PublicKey};
 const QUEUED_EVENTS: usize = 64;
 const FLUSH_TIME: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
-pub(super) enum Event {
+pub(crate) enum Event {
     Registered,
     Dial {
         id: DialId,
@@ -27,11 +27,11 @@ pub(super) enum Event {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub(super) struct ListedDevice {
-    pub(super) device: DeviceName,
-    pub(super) key: PublicKey,
-    pub(super) online: bool,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ListedDevice {
+    pub(crate) device: DeviceName,
+    pub(crate) key: PublicKey,
+    pub(crate) online: bool,
 }
 
 pub(super) enum End {

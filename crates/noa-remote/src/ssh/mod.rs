@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 pub use client::{Client, DeviceLink, HubAddress, HubLink};
 pub use files::PrivateDir;
-pub use key::{DeviceKey, fingerprint};
+pub use key::DeviceKey;
 pub use process::Process;
 pub use sshd::{ForceCommandEndingWithStdin, InnerSshd, SshdSession};
 pub use user::UserName;
@@ -53,6 +53,8 @@ pub enum SshError {
     NoSshd,
     #[error("{program} failed: {message}")]
     Failed { program: String, message: String },
+    #[error("the ssh master at {0} does not answer")]
+    NoAnswer(PathBuf),
     #[error("{doing}: {source}")]
     Io { doing: String, source: io::Error },
 }

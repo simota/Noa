@@ -41,7 +41,7 @@ impl PrivateDir {
         &self.0
     }
 
-    pub(super) fn write_new(&self, files: &[(&str, &str)]) -> Result<(), SshError> {
+    pub(crate) fn write_new(&self, files: &[(&str, &str)]) -> Result<(), SshError> {
         let writing = |name| format!("cannot write {}", self.0.join(name).display());
         for (name, _) in files {
             if fs::symlink_metadata(self.0.join(name)).is_ok() {

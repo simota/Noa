@@ -275,7 +275,7 @@ Copy the server's token into the client token file through a secure channel; do 
 
 Noa's WebSocket transport does not provide TLS. Before the first connection to a non-loopback `client-remote`, the UI asks you to confirm that the endpoint is on a trusted LAN or behind a protected tunnel. Cancelling the warning opens no socket. When using a tunnel, the network between endpoints is assumed to be protected by the tunnel. A loopback tunnel endpoint cannot be distinguished from a purely local connection, so the warning does not fire in that case.
 
-Client Mode persistence stores only the endpoint, remote pane ID, and cached title. Tokens, one-time attach URLs, retry state, and remote input are never persisted. Restored remote tabs remain detached until an explicit retry; they are not respawned as local shells.
+Client Mode persistence stores only the endpoint, remote pane ID, cached title and, for a device's pane, the ID of the server instance that the pane belongs to. Tokens, one-time attach URLs, retry state, and remote input are never persisted. Restored remote tabs remain detached until an explicit retry; they are not respawned as local shells.
 
 See [noa-server-protocol.md](api/noa-server-protocol.md) for scope and attach-channel details.
 

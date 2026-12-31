@@ -1363,6 +1363,7 @@ mod tests {
                     endpoint: "test:1".to_string(),
                     pane_id: 1,
                     cached_title: None,
+                    server_instance: None,
                 },
                 state: Arc::new(Mutex::new(
                     crate::remote_attach::RemoteAttachState::connected(),

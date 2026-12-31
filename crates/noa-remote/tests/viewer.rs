@@ -690,7 +690,7 @@ fn a_drop_does_not_wait_for_a_device_whose_master_never_answers() {
     let world = World::new(&["home"]);
     world.approve_all();
     let _host = world.host("home", Conduct::Serves);
-    let in_time = (0..5).any(|_| {
+    for _ in 0..5 {
         let viewing = world.view();
         viewing.connect("home").unwrap();
         viewing.is_up("home");
@@ -708,18 +708,14 @@ fn a_drop_does_not_wait_for_a_device_whose_master_never_answers() {
         drop(viewing.handle);
         let took = dropped.elapsed();
         assert_eq!(world.viewer_processes(), []);
-        took < WITHIN_THE_QUIT_OF_NOA
-    });
-    assert!(
-        in_time,
-        "five drops took {WITHIN_THE_QUIT_OF_NOA:?} or more"
-    );
+        assert!(took < WITHIN_THE_QUIT_OF_NOA, "a drop took {took:?}");
+    }
 }
 
 #[test]
 fn a_drop_does_not_wait_for_a_left_master_that_never_answers() {
     let world = World::with_a_closed_hub(&[]);
-    let in_time = (0..5).any(|number| {
+    for number in 0..5 {
         let left = PrivateDir::open(&world.path("r").join(format!("left{number}"))).unwrap();
         fs::write(left.path().join("noa-viewer.lock"), "").unwrap();
         let silent = UnixListener::bind(left.path().join("c")).unwrap();
@@ -730,12 +726,8 @@ fn a_drop_does_not_wait_for_a_left_master_that_never_answers() {
         drop(viewing.handle);
         let took = dropped.elapsed();
         assert_eq!(world.viewer_processes(), []);
-        took < WITHIN_THE_QUIT_OF_NOA
-    });
-    assert!(
-        in_time,
-        "five drops took {WITHIN_THE_QUIT_OF_NOA:?} or more"
-    );
+        assert!(took < WITHIN_THE_QUIT_OF_NOA, "a drop took {took:?}");
+    }
 }
 
 #[test]

@@ -1430,6 +1430,17 @@ impl RemoteSurfaceTransport {
         }
     }
 
+    pub(super) fn server_instance(&self) -> Option<String> {
+        if !self.identity.is_device() {
+            return None;
+        }
+        self.connection
+            .as_ref()
+            .and_then(crate::remote_attach::RemoteConnectionHandle::attached_instance)
+            .or_else(|| self.identity.server_instance.clone())
+            .filter(|instance| !instance.is_empty())
+    }
+
     pub(super) fn shown_state(&self) -> crate::remote_attach::ShownState {
         let past_largest = self.attempts_past_largest.load(Ordering::Acquire);
         crate::remote_attach::ShownState::new(&self.state.lock(), past_largest)

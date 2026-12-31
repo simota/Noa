@@ -42,6 +42,7 @@ noa-app    = { path = "crates/noa-app" }
 noa-config = { path = "crates/noa-config" }
 noa-theme  = { path = "crates/noa-theme" }
 noa-ipc    = { path = "crates/noa-ipc" }
+noa-remote = { path = "crates/noa-remote" }
 noa-widget = { path = "crates/noa-widget" }
 
 # ── windowing + gpu (only noa-app / noa-render may use these) ───────

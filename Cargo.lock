@@ -1729,6 +1729,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "noa-remote"
+version = "0.9.57"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "noa-render"
 version = "0.9.57"
 dependencies = [

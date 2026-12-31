@@ -8,10 +8,10 @@ use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{Broadcaster, IpcError};
 
 use super::*;
-use crate::remote_attach::LinkWake;
 use crate::remote_attach::device_tests::{
     EchoShell, FakeLink, ForwardedServer, PATIENCE, wait_until,
 };
+use crate::remote_attach::{LinkWake, PanesHere};
 
 const OTHER_INSTANCE: &str = "0123456789abcdef0123456789abcdef";
 const END_AFTER_DROP: Duration = Duration::from_secs(2);
@@ -1016,6 +1016,10 @@ impl DeviceLink for CountedLink {
 
     fn wake_on_change(&self, wake: LinkWake) {
         self.link.wake_on_change(wake);
+    }
+
+    fn panes_here(&self) -> &PanesHere {
+        self.link.panes_here()
     }
 }
 

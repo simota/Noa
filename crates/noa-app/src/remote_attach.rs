@@ -33,6 +33,7 @@ use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
 pub(crate) use device::{
     DeviceLink, DeviceLinks, LinkAccess, LinkWake, ListedPane, RemotePlace, RemoteTarget,
 };
+pub use mirrored::PanesHere;
 use mirrored::{AsMirrored, ReserveFailure};
 pub(crate) use mirrored::{Holder, MirroredPane};
 
@@ -1298,6 +1299,7 @@ fn run_connection_manager<F, C, N>(
     let mut factory = AsMirrored {
         factory,
         pane: mirrored.clone(),
+        link: None,
     };
     let rest = |holder: Holder| {
         holder.show_in(&terminal);
@@ -1370,6 +1372,7 @@ fn run_connection_manager<F, C, N>(
         };
         let remote_pane_id = route.pane_id();
         let watch = route.watch();
+        factory.link = route.link();
         let connection = establish_connection(
             &mut factory,
             route,

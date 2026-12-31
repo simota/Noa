@@ -13,7 +13,7 @@ impl App {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.modal_ime_target(window_id).is_some() {
+        if self.modal_ime_target(window_id).is_some() || self.refuse_in_mirror(window_id) {
             return;
         }
         let Some(state) = self.windows.get(&window_id) else {

@@ -263,6 +263,7 @@ pub struct FloatSet {
     /// the ones the accessibility tree lists as terminals, read there
     /// without placing every float again on each event-loop pass.
     laid_out: Vec<PaneId>,
+    follows_a_host: bool,
 }
 
 /// Source of every float's creation, stacking and focus stamps. One clock
@@ -376,6 +377,7 @@ impl FloatSet {
     }
 
     pub fn follow_host(&mut self, host: &[HostFloat]) {
+        self.follows_a_host = true;
         let known = std::mem::take(&mut self.floats);
         self.floats = host
             .iter()
@@ -417,6 +419,13 @@ impl FloatSet {
 
     fn get_mut(&mut self, id: PaneId) -> Option<&mut Float> {
         self.floats.iter_mut().find(|float| float.id == id)
+    }
+
+    fn arranged_here(&mut self, id: PaneId) -> Option<&mut Float> {
+        if self.follows_a_host {
+            return None;
+        }
+        self.get_mut(id)
     }
 
     pub fn floats(&self) -> &[Float] {
@@ -817,7 +826,7 @@ impl FloatSet {
     /// REQ-009. Returns the new state. Opening a stowed worker collapses
     /// the others open on its board (agent-orchestration D10).
     pub fn toggle_collapse(&mut self, id: PaneId) -> Option<FloatState> {
-        let float = self.get_mut(id)?;
+        let float = self.arranged_here(id)?;
         float.state = match float.state {
             FloatState::Collapsed if float.maximized_before_collapse => FloatState::Maximized,
             FloatState::Collapsed => FloatState::Normal,
@@ -836,7 +845,7 @@ impl FloatSet {
 
     /// REQ-010. A collapsed float ignores it.
     pub fn toggle_maximize(&mut self, id: PaneId) -> Option<FloatState> {
-        let float = self.get_mut(id)?;
+        let float = self.arranged_here(id)?;
         float.state = match float.state {
             FloatState::Normal => FloatState::Maximized,
             FloatState::Maximized => FloatState::Normal,

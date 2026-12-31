@@ -1822,6 +1822,16 @@ impl Surface {
         }
     }
 
+    pub(super) fn follow_a_host_pane(&mut self, mirrored: crate::remote_attach::MirroredPane) {
+        if let SurfaceTransport::Remote(remote) = &mut self.transport {
+            remote.mirrored = Some(MirroredSize {
+                pane: Arc::new(mirrored),
+                viewer_size: None,
+            });
+            self.terminal.lock().set_keeps_view_on_resize(true);
+        }
+    }
+
     /// The grid a pane laid out for `viewer_size` shows. A pane of a mirror
     /// window sends that size to its host, and shows the host's own while
     /// another side operates the tab (`docs/specs/remote-control.md` §5.2).

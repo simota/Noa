@@ -2456,7 +2456,8 @@ mod tests {
         ));
     }
 
-    struct DownLink;
+    #[derive(Default)]
+    struct DownLink(crate::remote_attach::PanesHere);
 
     impl crate::remote_attach::DeviceLink for DownLink {
         fn access_if_up(&self) -> Option<crate::remote_attach::LinkAccess> {
@@ -2464,6 +2465,10 @@ mod tests {
         }
 
         fn wake_on_change(&self, _wake: crate::remote_attach::LinkWake) {}
+
+        fn panes_here(&self) -> &crate::remote_attach::PanesHere {
+            &self.0
+        }
     }
 
     #[test]
@@ -2493,7 +2498,7 @@ mod tests {
             remote_target(place.clone(), 19, Some("config-token"), &links).err(),
             Some("There is no link to device home-mini.".to_string())
         );
-        links.insert("home-mini".parse().unwrap(), Arc::new(DownLink));
+        links.insert("home-mini".parse().unwrap(), Arc::new(DownLink::default()));
         assert!(matches!(
             remote_target(place, 19, None, &links),
             Ok(RemoteTarget::Device { device, pane_id: 19, .. })

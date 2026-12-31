@@ -14,10 +14,14 @@ const FIRST: &str = "first start";
 const SECOND: &str = "second start";
 
 fn pane(id: HostPaneId) -> LayoutNode {
+    sized(id, 90, 20)
+}
+
+fn sized(id: HostPaneId, cols: u32, rows: u32) -> LayoutNode {
     LayoutNode::Pane {
-        cols: 90,
+        cols,
         pane_id: id.into(),
-        rows: 20,
+        rows,
     }
 }
 
@@ -65,6 +69,7 @@ fn changed(windows: Vec<WindowLayout>) -> MirrorEvent {
 
 struct FakeTab {
     group: u64,
+    title: String,
     mirror: MirrorTab,
     tree: SplitTree,
     floats: FloatSet,
@@ -116,12 +121,7 @@ fn remote_of(surface: &Surface) -> &RemoteSurfaceTransport {
 impl Desk for FakeDesk {
     fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface {
         let mut surface = surface_of(identity);
-        if let SurfaceTransport::Remote(remote) = &mut surface.transport {
-            remote.mirrored = Some(MirroredSize {
-                pane: Arc::new(mirrored),
-                viewer_size: None,
-            });
-        }
+        surface.follow_a_host_pane(mirrored);
         surface
     }
 
@@ -133,6 +133,7 @@ impl Desk for FakeDesk {
             tab,
             FakeTab {
                 group: sibling.map_or(1000 + self.ids, |sibling| self.tabs[&sibling].group),
+                title: "Noa".to_owned(),
                 mirror,
                 tree: SplitTree::leaf(first),
                 floats: FloatSet::default(),
@@ -160,7 +161,10 @@ impl Desk for FakeDesk {
     }
 
     fn describe_tab(&mut self, tab: WindowId, now: MirrorTab) {
-        self.tabs.get_mut(&tab).unwrap().mirror = now;
+        let tab = self.tabs.get_mut(&tab).unwrap();
+        let shown = remote_of(&tab.surfaces[&tab.focused]).shown_state();
+        tab.title = now.window_title(None, &shown);
+        tab.mirror = now;
     }
 
     fn take_pane(&mut self, tab: WindowId, pane: PaneId) -> Option<Surface> {
@@ -546,6 +550,118 @@ fn a_pane_keeps_its_connection_scroll_position_and_selection_wherever_the_host_m
 }
 
 #[test]
+fn a_split_or_a_move_that_changes_the_width_keeps_the_selection_and_the_reading_place() {
+    let (mut device, mut desk) = all_windows();
+    let show = |revision, tabs| changed(vec![window(1, revision, tabs)]);
+    device.hear(
+        replaced(FIRST, vec![window(1, 1, vec![tab(10, pane(1))])]),
+        &mut desk,
+    );
+    let terminal = desk.surface(1).terminal.clone();
+    let state = remote_of(desk.surface(1)).state.clone();
+    let lines: String = (0..60)
+        .map(|line| format!("line {line} {}\r\n", "word ".repeat(14)))
+        .collect();
+    noa_vt::Stream::new().feed(lines.as_bytes(), &mut *terminal.lock());
+    terminal.lock().scroll_viewport_up(15);
+    let first_line = || {
+        let terminal = terminal.lock();
+        let row = terminal.active().visible_row(0).unwrap();
+        let text: String = row.cells.iter().take(8).map(|cell| cell.ch).collect();
+        text
+    };
+    let top = terminal.lock().active().visible_row_base();
+    terminal.lock().set_selection(
+        SelectionPoint::new(5, top + 1),
+        SelectionPoint::new(69, top + 2),
+    );
+    let (read, selected) = (first_line(), terminal.lock().selected_text());
+    assert!(read.starts_with("line "));
+    assert!(selected.as_ref().is_some_and(|text| text.contains('\n')));
+
+    for (revision, tabs) in [
+        (2, vec![tab(10, split(sized(1, 45, 20), sized(2, 44, 20)))]),
+        (
+            3,
+            vec![tab(10, sized(2, 90, 20)), tab(11, sized(1, 60, 12))],
+        ),
+        (4, vec![tab(10, split(sized(2, 60, 20), sized(1, 29, 30)))]),
+        (5, vec![tab(10, sized(1, 90, 20))]),
+    ] {
+        device.hear(show(revision, tabs), &mut desk);
+        let surface = desk.surface(1);
+        assert!(Arc::ptr_eq(&surface.terminal, &terminal));
+        assert!(Arc::ptr_eq(&remote_of(surface).state, &state));
+        assert_eq!(surface.grid_size, terminal.lock().size);
+        assert_eq!(terminal.lock().selected_text(), selected, "{revision}");
+        assert_eq!(first_line(), read, "{revision}");
+    }
+}
+
+#[test]
+fn a_tab_that_moves_behind_another_window_keeps_its_name() {
+    let (mut device, mut desk) = all_windows();
+    device.hear(
+        replaced(
+            FIRST,
+            vec![
+                window(1, 1, vec![tab(10, pane(1)), tab(11, pane(2))]),
+                window(2, 1, vec![tab(20, pane(3))]),
+            ],
+        ),
+        &mut desk,
+    );
+    let name = desk.tab_of(2).title.clone();
+    assert!(name.starts_with("home-mini · tab 11"), "{name}");
+    device.hear(
+        changed(vec![
+            window(1, 2, vec![tab(10, pane(1))]),
+            window(2, 2, vec![tab(20, pane(3)), tab(11, pane(2))]),
+        ]),
+        &mut desk,
+    );
+    assert_eq!(desk.shown(), [vec![vec![1]], vec![vec![3], vec![2]]]);
+    assert_eq!(desk.tab_of(2).title, name);
+}
+
+#[test]
+fn a_device_is_let_go_when_its_last_chosen_window_closes_there() {
+    let link = FakeLink::down();
+    let users_without_the_mirror = Arc::strong_count(&link);
+    let mut mirrors = MirrorWindows::default();
+    let mut desk = FakeDesk::default();
+    let mut device = device(link.clone(), FIRST, WindowChoice::One(1));
+    let away = MirrorEvent::Away {
+        reason: AwayReason::LinkDown,
+    };
+    device.hear(away.clone(), &mut desk);
+    mirrors.keep_unless_over(device);
+    let name: DeviceName = "home-mini".parse().unwrap();
+    let mut device = mirrors.devices.remove(&name).expect("it waits for a list");
+
+    let windows = vec![
+        window(1, 1, vec![tab(10, pane(1))]),
+        window(2, 1, vec![tab(20, pane(2))]),
+    ];
+    device.hear(replaced(FIRST, windows), &mut desk);
+    device.hear(away, &mut desk);
+    mirrors.keep_unless_over(device);
+    let mut device = mirrors.devices.remove(&name).expect("it shows a window");
+
+    device.hear(
+        MirrorEvent::Changed {
+            windows: Vec::new(),
+            removed: vec![1],
+        },
+        &mut desk,
+    );
+    assert!(desk.tabs.is_empty());
+    mirrors.keep_unless_over(device);
+    assert!(mirrors.devices.is_empty());
+    assert_eq!(Arc::strong_count(&link), users_without_the_mirror);
+}
+
+#[test]
 fn a_device_that_comes_back_shows_its_last_picture_until_then_and_needs_no_action() {
     let machine = Arc::new(Machine {
         windows: Mutex::new(vec![window(1, 1, vec![tab(10, pane(1))])]),
@@ -717,6 +833,8 @@ fn a_float_of_the_host_lies_over_the_tab_at_the_same_fractions() {
         x: 0.125,
         y: 0.25,
     });
+    let mut collapsed = with_float.clone();
+    collapsed.floats[0].state = HostFloatState::Collapsed;
     device.hear(
         replaced(FIRST, vec![window(1, 1, vec![with_float])]),
         &mut desk,
@@ -726,6 +844,12 @@ fn a_float_of_the_host_lies_over_the_tab_at_the_same_fractions() {
     assert_eq!((shown.origin, shown.size), ((0.125, 0.25), (0.25, 0.5)));
     assert_eq!(shown.anchor, crate::floating::FloatAnchor::Tab);
     assert_eq!(desk.surface(2).grid_size, GridSize::new(40, 10));
+
+    device.hear(changed(vec![window(1, 2, vec![collapsed])]), &mut desk);
+    let floats = &mut desk.tabs.get_mut(&here).unwrap().floats;
+    assert_eq!(floats.toggle_collapse(float), None);
+    assert_eq!(floats.toggle_maximize(float), None);
+    assert_eq!(floats.get(float).unwrap().state, FloatState::Collapsed);
 }
 
 #[test]
@@ -952,6 +1076,7 @@ fn everything_that_rearranges_tabs_or_panes_is_refused_in_a_mirror() {
                 "fn toggle_float_collapse(",
                 "fn toggle_float_maximize(",
                 "fn cycle_float_anchor(",
+                "fn reveal_float(",
             ],
         ),
         (
@@ -960,7 +1085,15 @@ fn everything_that_rearranges_tabs_or_panes_is_refused_in_a_mirror() {
         ),
         (
             include_str!("../sidebar/interaction.rs"),
-            &["fn open_tab_from_sidebar("],
+            &[
+                "fn open_tab_from_sidebar(",
+                "fn rename_current_session(",
+                "fn start_sidebar_rename(",
+            ],
+        ),
+        (
+            include_str!("../input_ops/tab_title.rs"),
+            &["fn open_tab_title_prompt("],
         ),
     ];
     for (source, functions) in sources {
@@ -991,6 +1124,19 @@ fn everything_that_rearranges_tabs_or_panes_is_refused_in_a_mirror() {
     ] {
         assert!(!only_the_host_does(command), "{command:?}");
     }
+}
+
+#[test]
+fn text_from_an_input_method_asks_before_it_reaches_a_held_pane() {
+    let source = include_str!("../event_loop.rs");
+    let body = &source[source.find("fn on_ime_event(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let at = |text: &str| body.find(text).expect(text);
+    assert!(at("self.modal_ime_target(window_id)") < at("self.ask_to_take_over("));
+    let asking = &body[at("self.held_focused_pane(window_id)")..at("ime_state.handle_event(")];
+    let asked = asking.find("self.ask_to_take_over(").unwrap();
+    let reset = asking.find("reset_ime_for_focus_switch(").unwrap();
+    assert!(asked < reset && asking[reset..].contains("return;"));
 }
 
 #[test]

@@ -184,6 +184,7 @@ pub(super) struct MirroredDevice {
     instance: String,
     mirror: DeviceMirror,
     has_listing: bool,
+    is_unsupported: bool,
     answers_the_person: bool,
     windows: BTreeMap<HostWindowId, Vec<HostTabId>>,
     tabs: BTreeMap<HostTabId, TabHere>,
@@ -212,6 +213,7 @@ impl MirroredDevice {
             mirror: DeviceMirror::new(listed_by.clone(), PaneId::alloc),
             instance: listed_by,
             has_listing: false,
+            is_unsupported: false,
             answers_the_person: true,
             windows: BTreeMap::new(),
             tabs: BTreeMap::new(),
@@ -220,6 +222,7 @@ impl MirroredDevice {
     }
 
     fn hear(&mut self, event: MirrorEvent, desk: &mut impl Desk) -> Option<String> {
+        self.is_unsupported = event == MirrorEvent::Unsupported;
         let device = &self.device;
         match event {
             MirrorEvent::Replaced { instance, windows } => {
@@ -324,6 +327,10 @@ impl MirroredDevice {
         !self.tabs.is_empty()
     }
 
+    fn is_over(&self) -> bool {
+        (self.has_listing || self.is_unsupported) && !self.shows_a_tab()
+    }
+
     fn show(&mut self, changes: Changes, desk: &mut impl Desk) -> Option<String> {
         self.apply(changes.steps, desk);
         let refused = changes.refused.into_iter().map(|refused| {
@@ -399,6 +406,11 @@ impl MirroredDevice {
         batch.changed.sort_unstable();
         batch.changed.dedup();
         batch.changed.retain(|tab| !batch.closing.contains(tab));
+        for (id, here) in &self.tabs {
+            if batch.changed.contains(&here.tab) {
+                self.describe_tab(*id, desk);
+            }
+        }
         desk.settle(&batch.changed);
         for (pane, local) in batch.attaching {
             if let Some(tab) = self.tab_of_pane.get(&local) {
@@ -676,6 +688,14 @@ pub(super) struct MirrorWindows {
     runs: u64,
 }
 
+impl MirrorWindows {
+    fn keep_unless_over(&mut self, device: MirroredDevice) {
+        if !device.is_over() {
+            self.devices.insert(device.device.clone(), device);
+        }
+    }
+}
+
 struct AppDesk<'a> {
     app: &'a mut App,
     event_loop: &'a ActiveEventLoop,
@@ -698,12 +718,7 @@ impl Desk for AppDesk<'_> {
         let grid = GridSize::new(self.app.config.cols, self.app.config.rows);
         let rect = PaneRectApp::new(0, 0, 0, 0);
         let mut surface = self.app.detached_remote_surface(grid, rect, identity);
-        if let SurfaceTransport::Remote(remote) = &mut surface.transport {
-            remote.mirrored = Some(MirroredSize {
-                pane: Arc::new(mirrored),
-                viewer_size: None,
-            });
-        }
+        surface.follow_a_host_pane(mirrored);
         surface
     }
 
@@ -892,7 +907,8 @@ impl App {
         let Some(device) = self.mirror_device(window_id) else {
             return false;
         };
-        let text = format!("The tabs and panes of {device} are arranged on that machine.");
+        let text =
+            format!("The tabs and panes of {device} are arranged and named on that machine.");
         self.show_error_toast(text);
         true
     }
@@ -935,11 +951,9 @@ impl App {
     ) {
         let name = lease.name().clone();
         let mirrored = self.mirrors.devices.remove(&name);
-        if let Some(mut device) =
-            mirrored.filter(|device| device.shows_a_tab() || !device.has_listing)
-        {
+        if let Some(mut device) = mirrored {
             device.open_again(&choice, &mut AppDesk::new(self, event_loop));
-            self.keep_mirrored(device);
+            self.mirrors.keep_unless_over(device);
             return;
         }
         let this_device = self
@@ -979,10 +993,6 @@ impl App {
         }
     }
 
-    fn keep_mirrored(&mut self, device: MirroredDevice) {
-        self.mirrors.devices.insert(device.device.clone(), device);
-    }
-
     pub(super) fn on_mirror_heard(&mut self, event_loop: &ActiveEventLoop) {
         loop {
             let Some(heard) = self.mirrors.heard.lock().pop_front() else {
@@ -992,14 +1002,11 @@ impl App {
                 continue;
             };
             if device.run != heard.run {
-                self.keep_mirrored(device);
+                self.mirrors.keep_unless_over(device);
                 continue;
             }
-            let ends = heard.event == MirrorEvent::Unsupported && !device.shows_a_tab();
             let notice = device.hear(heard.event, &mut AppDesk::new(self, event_loop));
-            if !ends {
-                self.keep_mirrored(device);
-            }
+            self.mirrors.keep_unless_over(device);
             if let Some(notice) = notice {
                 self.show_error_toast(notice);
             }
@@ -1030,9 +1037,7 @@ impl App {
                 .collect()
         });
         device.hide(&panes, &mut AppDesk::new(self, event_loop));
-        if device.shows_a_tab() {
-            self.keep_mirrored(device);
-        }
+        self.mirrors.keep_unless_over(device);
         true
     }
 

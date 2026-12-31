@@ -26,6 +26,7 @@ pub(crate) fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
 pub(crate) struct FakeLink {
     access: Mutex<Option<(PathBuf, String)>>,
     wakes: Mutex<Vec<LinkWake>>,
+    panes_here: PanesHere,
     asked_while_down: AtomicUsize,
 }
 
@@ -81,6 +82,10 @@ impl DeviceLink for FakeLink {
 
     fn wake_on_change(&self, wake: LinkWake) {
         self.wakes.lock().push(wake);
+    }
+
+    fn panes_here(&self) -> &PanesHere {
+        &self.panes_here
     }
 }
 
@@ -765,22 +770,35 @@ impl ForwardedServer {
         name: &str,
         token: &str,
     ) -> Self {
+        Self::start_for(None, instance, backend, broadcaster, name, token)
+    }
+
+    fn start_for(
+        client: Option<&str>,
+        instance: &str,
+        backend: Arc<dyn IpcBackend>,
+        broadcaster: Broadcaster,
+        name: &str,
+        token: &str,
+    ) -> Self {
         let real_instance = noa_ipc::server::server_instance_id();
         assert_eq!(instance.len(), real_instance.len());
         let instance = instance.to_owned();
-        let server = Server::start(
-            ServerConfig {
-                port: 0,
-                bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
-                token: token.to_string(),
-                allowed_scopes: ScopeSet::parse_list("read,input,control,attach"),
-                hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
-                handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
-                max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
-            },
-            backend,
-            broadcaster,
-        )
+        let config = ServerConfig {
+            port: 0,
+            bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+            token: token.to_string(),
+            allowed_scopes: ScopeSet::parse_list("read,input,control,attach"),
+            hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
+            handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
+        };
+        let server = match client {
+            Some(client) => {
+                Server::start_for_client(client.to_owned(), config, backend, broadcaster)
+            }
+            None => Server::start(config, backend, broadcaster),
+        }
         .unwrap();
         let port = server.port();
         let socket = std::env::temp_dir().join(format!("noa-{}-{name}.sock", std::process::id()));
@@ -1428,6 +1446,97 @@ fn a_mirrored_pane_takes_its_own_stale_lease_without_a_question() {
 }
 
 #[test]
+fn a_mirrored_pane_leaves_a_single_pane_that_works_here_alone_until_a_person_asks() {
+    let server = ForwardedServer::start_for(
+        Some("office-mbp"),
+        noa_ipc::server::server_instance_id(),
+        Arc::<EchoShell>::default(),
+        Broadcaster::new(),
+        "both",
+        "token-a",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let single_terminal = terminal();
+    let single = attach_over_ipc(
+        target(&link).into(),
+        single_terminal.clone(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+    );
+    wait_until("the single pane", || {
+        single.state() == RemoteAttachState::Connected
+    });
+
+    let terminal = terminal();
+    let size = terminal.lock().size;
+    let mirror = attach_over_ipc(
+        mirrored(&link, size).0,
+        terminal.clone(),
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+    );
+    let this_device = Holder(Some("office-mbp".parse().unwrap()));
+    wait_until("the mirror rests", || {
+        mirror.state() == RemoteAttachState::Held(this_device.clone())
+    });
+    assert_eq!(single.state(), RemoteAttachState::Connected);
+    assert!(single.send_input(b"still mine".to_vec()));
+    wait_until("the echo", || {
+        screen(&single_terminal).contains("still mine")
+    });
+
+    assert!(mirror.take_over());
+    wait_until("the takeover", || {
+        mirror.state() == RemoteAttachState::Connected
+            && single.state() == RemoteAttachState::Detached
+    });
+    assert_joins(mirror);
+
+    let next_link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    assert!(single.manual_retry(target(&next_link)));
+    wait_until("the single pane over its new link", || {
+        single.state() == RemoteAttachState::Connected
+    });
+    let mirror = attach_over_ipc(
+        mirrored(&next_link, size).0,
+        terminal,
+        Arc::new(Mutex::new(RemoteAttachState::Detached)),
+    );
+    wait_until("the mirror rests again", || {
+        mirror.state() == RemoteAttachState::Held(this_device.clone())
+    });
+    assert_eq!(single.state(), RemoteAttachState::Connected);
+    assert_joins(mirror);
+    assert_joins(single);
+}
+
+#[test]
+fn a_mirrored_pane_waits_while_a_single_pane_asks_for_the_same_lease() {
+    let link = FakeLink::up("/a/noa.sock", "token-a");
+    let (_, pane) = mirrored(&link, GridSize::new(80, 24));
+    let sockets = FakeSockets::new(&link, false);
+    *sockets.held_by.lock() = Some("office-mbp".to_owned());
+    let asking = link.panes_here().begin(PANE);
+    let mut factory = AsMirrored {
+        factory: sockets.clone(),
+        pane: Some(pane.clone()),
+        link: Some(link.clone()),
+    };
+    let mut reserve = || {
+        factory
+            .connect_unix(Path::new("/a/noa.sock"), "token-a", requested_scopes())
+            .ok()
+            .unwrap()
+            .reserve_attach(PANE)
+    };
+    assert!(reserve().is_err());
+    assert_eq!(pane.take_holder(), None);
+    assert!(sockets.reserved.lock().is_empty());
+
+    drop(asking);
+    assert!(reserve().is_ok());
+    assert_eq!(*sockets.reserved.lock(), [PANE]);
+}
+
+#[test]
 fn a_mirrored_pane_that_another_device_takes_rests_until_it_is_taken_back() {
     let server = ForwardedServer::start(Arc::default(), Broadcaster::new(), "mirror", "token-a");
     let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
@@ -1468,6 +1577,7 @@ fn a_mirrored_pane_sends_the_viewers_size_and_reads_the_seed_at_the_hosts() {
     let mut sockets = AsMirrored {
         factory: FakeSockets::new(&link, false),
         pane: Some(pane.clone()),
+        link: Some(link.clone()),
     };
     let scopes = requested_scopes();
     let mut control = sockets

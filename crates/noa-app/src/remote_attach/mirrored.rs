@@ -2,8 +2,10 @@
 //! a lease that another device holds is taken over only when a person says so
 //! (`docs/specs/remote-control.md` §5.2).
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use noa_core::GridSize;
@@ -12,7 +14,8 @@ use noa_remote::device::DeviceName;
 use parking_lot::{Condvar, Mutex};
 
 use super::{
-    AttachFailure, ConnectionFactory, ControlTransport, RemoteScrollbackSnapshot, TransportFailure,
+    AttachFailure, ConnectionFactory, ControlTransport, DeviceLink, RemoteScrollbackSnapshot,
+    TransportFailure,
 };
 
 const HOST_SAYS_THE_NEW_SIZE_WITHIN: Duration = Duration::from_millis(300);
@@ -89,6 +92,52 @@ impl MirroredPane {
     }
 }
 
+#[derive(Default)]
+pub struct PanesHere(Mutex<HashMap<u64, Vec<Weak<PaneUse>>>>);
+
+#[derive(Default)]
+pub(super) struct PaneUse {
+    has_the_lease: AtomicBool,
+}
+
+enum OtherUse {
+    None,
+    AsksForTheLease,
+    HasTheLease,
+}
+
+impl PanesHere {
+    pub(super) fn begin(&self, pane_id: u64) -> Arc<PaneUse> {
+        let begun = Arc::<PaneUse>::default();
+        let mut panes = self.0.lock();
+        panes.retain(|_, uses| {
+            uses.retain(|used| used.strong_count() > 0);
+            !uses.is_empty()
+        });
+        panes
+            .entry(pane_id)
+            .or_default()
+            .push(Arc::downgrade(&begun));
+        begun
+    }
+
+    fn other_use(&self, pane_id: u64, mine: &Arc<PaneUse>) -> OtherUse {
+        let panes = self.0.lock();
+        let uses = panes.get(&pane_id).into_iter().flatten();
+        let others = uses.filter_map(Weak::upgrade);
+        let others = others.filter(|used| !Arc::ptr_eq(used, mine));
+        others.fold(OtherUse::None, |found, other| {
+            if other.has_the_lease.load(Ordering::Acquire) {
+                OtherUse::HasTheLease
+            } else if matches!(found, OtherUse::None) {
+                OtherUse::AsksForTheLease
+            } else {
+                found
+            }
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ReserveFailure {
     Transport,
@@ -123,11 +172,60 @@ impl From<noa_ipc::ClientError> for ReserveFailure {
 pub(super) struct AsMirrored<F> {
     pub(super) factory: F,
     pub(super) pane: Option<Arc<MirroredPane>>,
+    pub(super) link: Option<Arc<dyn DeviceLink>>,
+}
+
+impl<F> AsMirrored<F> {
+    fn control<C>(&self, control: C) -> MirroredControl<C> {
+        MirroredControl {
+            control,
+            pane: self.pane.clone(),
+            link: self.link.clone(),
+            pane_use: Arc::default(),
+        }
+    }
 }
 
 pub(super) struct MirroredControl<C> {
     control: C,
     pane: Option<Arc<MirroredPane>>,
+    link: Option<Arc<dyn DeviceLink>>,
+    pane_use: Arc<PaneUse>,
+}
+
+impl<C: ControlTransport> MirroredControl<C> {
+    fn reserve_for_mirror(
+        &mut self,
+        pane: &MirroredPane,
+        pane_id: u64,
+    ) -> Result<C::Reservation, TransportFailure> {
+        let takes_over = std::mem::take(&mut pane.lease.lock().takes_over);
+        let holder = match self.control.reserve(pane_id, takes_over) {
+            Ok(reservation) => return Ok(reservation),
+            Err(ReserveFailure::Held {
+                by,
+                can_take_over: true,
+            }) => Holder(by.and_then(|name| name.parse().ok())),
+            Err(_) => return Err(TransportFailure),
+        };
+        if holder.0.is_some() && holder.0 == pane.this_device {
+            let other_use = self.link.as_ref().map_or(OtherUse::None, |link| {
+                link.panes_here().other_use(pane_id, &self.pane_use)
+            });
+            match other_use {
+                OtherUse::None => {
+                    return self
+                        .control
+                        .reserve(pane_id, true)
+                        .map_err(|_| TransportFailure);
+                }
+                OtherUse::AsksForTheLease => return Err(TransportFailure),
+                OtherUse::HasTheLease => {}
+            }
+        }
+        pane.lease.lock().found_held_by = Some(holder);
+        Err(TransportFailure)
+    }
 }
 
 impl<F: ConnectionFactory> ConnectionFactory for AsMirrored<F> {
@@ -140,10 +238,7 @@ impl<F: ConnectionFactory> ConnectionFactory for AsMirrored<F> {
         requested_scopes: noa_ipc::ScopeSet,
     ) -> Result<Self::Control, TransportFailure> {
         let control = self.factory.connect(control_url, token, requested_scopes)?;
-        Ok(MirroredControl {
-            control,
-            pane: self.pane.clone(),
-        })
+        Ok(self.control(control))
     }
 
     fn connect_unix(
@@ -153,10 +248,7 @@ impl<F: ConnectionFactory> ConnectionFactory for AsMirrored<F> {
         requested_scopes: noa_ipc::ScopeSet,
     ) -> Result<Self::Control, TransportFailure> {
         let control = self.factory.connect_unix(socket, token, requested_scopes)?;
-        Ok(MirroredControl {
-            control,
-            pane: self.pane.clone(),
-        })
+        Ok(self.control(control))
     }
 }
 
@@ -173,28 +265,15 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
     }
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
-        let Some(pane) = &self.pane else {
-            return self.control.reserve_attach(pane_id);
-        };
-        let takes_over = std::mem::take(&mut pane.lease.lock().takes_over);
-        match self.control.reserve(pane_id, takes_over) {
-            Ok(reservation) => Ok(reservation),
-            Err(ReserveFailure::Held {
-                by,
-                can_take_over: true,
-            }) => {
-                let holder = Holder(by.and_then(|name| name.parse().ok()));
-                if holder.0.is_some() && holder.0 == pane.this_device {
-                    return self
-                        .control
-                        .reserve(pane_id, true)
-                        .map_err(|_| TransportFailure);
-                }
-                pane.lease.lock().found_held_by = Some(holder);
-                Err(TransportFailure)
-            }
-            Err(_) => Err(TransportFailure),
+        if let Some(link) = &self.link {
+            self.pane_use = link.panes_here().begin(pane_id);
         }
+        let reservation = match self.pane.clone() {
+            Some(pane) => self.reserve_for_mirror(&pane, pane_id),
+            None => self.control.reserve_attach(pane_id),
+        }?;
+        self.pane_use.has_the_lease.store(true, Ordering::Release);
+        Ok(reservation)
     }
 
     fn open_reserved_attach(

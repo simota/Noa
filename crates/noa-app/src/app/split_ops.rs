@@ -900,9 +900,6 @@ impl App {
         if floating::focus_route(self.float_accepts_focus(window_id, pane_id))
             == floating::FocusRoute::Reveal
         {
-            if self.refuse_in_mirror(window_id) {
-                return;
-            }
             self.reveal_float(window_id, pane_id);
             return;
         }

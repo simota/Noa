@@ -22,7 +22,7 @@ use super::remote_host::Quitting;
 use super::{App, AppConfig};
 use crate::events::{RemoteViewerEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
-use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, RemoteToken};
+use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, PanesHere, RemoteToken};
 use held::HeldLinks;
 pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
 
@@ -171,6 +171,7 @@ pub(super) struct DeviceLease {
     name: DeviceName,
     link: Arc<SharedLink>,
     orders: Sender<Order>,
+    panes_here: PanesHere,
 }
 
 impl DeviceLease {
@@ -193,6 +194,10 @@ impl DeviceLink for DeviceLease {
 
     fn wake_on_change(&self, wake: LinkWake) {
         self.link.0.lock().wakes.push(wake);
+    }
+
+    fn panes_here(&self) -> &PanesHere {
+        &self.panes_here
     }
 }
 
@@ -497,6 +502,7 @@ impl RemoteViewer {
             name: name.clone(),
             link,
             orders,
+            panes_here: PanesHere::default(),
         });
         self.leases.retain(|_, lease| lease.strong_count() > 0);
         self.leases.insert(name.clone(), Arc::downgrade(&lease));

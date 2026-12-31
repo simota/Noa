@@ -1793,14 +1793,21 @@ impl App {
     /// expand a collapsed float. A float its anchor is too small to show
     /// leaves focus on that anchor's split pane.
     pub(super) fn reveal_float(&mut self, window_id: WindowId, id: PaneId) {
-        let Some(state) = self.windows.get_mut(&window_id) else {
-            return;
-        };
-        let Some(float) = state.floats.get(id) else {
+        let Some(float) = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.floats.get(id))
+        else {
             return;
         };
         let anchor = float.anchor;
         let collapsed = float.state == FloatState::Collapsed;
+        if collapsed && self.refuse_in_mirror(window_id) {
+            return;
+        }
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return;
+        };
         // A reveal is an implicit zoom change, so it is instant
         // (split-zoom-animation): it ends a tween in flight too, or
         // pane-anchored floats would still read as hidden below and focus

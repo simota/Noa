@@ -43,6 +43,7 @@ impl App {
             event_loop,
             group,
             InitialPane::Local { inherited_cwd: cwd },
+            TabOpening::Front,
         )
     }
 
@@ -65,6 +66,7 @@ impl App {
             event_loop,
             GroupChoice::Existing(group),
             InitialPane::DetachedRemote(identity),
+            TabOpening::Front,
         )
     }
 
@@ -82,7 +84,27 @@ impl App {
             .and_then(|id| self.windows.get(&id))
             .map(|state| state.group);
         let group = spawn_group_choice(target, focused_group);
-        self.spawn_tab_with_initial_pane_in_group(event_loop, group, initial_spec)
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            initial_spec,
+            TabOpening::Front,
+        )
+    }
+
+    pub(super) fn spawn_tab_behind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        group: GroupChoice<WindowGroupId>,
+        (window_id, pane): (WindowId, PaneId),
+    ) -> anyhow::Result<WindowId> {
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, pane);
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            InitialPane::Local { inherited_cwd },
+            TabOpening::Behind { beside: window_id },
+        )
     }
 
     fn spawn_tab_with_initial_pane_in_group(
@@ -90,13 +112,18 @@ impl App {
         event_loop: &ActiveEventLoop,
         group: GroupChoice<WindowGroupId>,
         initial_spec: InitialPane,
+        opening: TabOpening,
     ) -> anyhow::Result<WindowId> {
         // Preserve the current tab as an insertion anchor before creating the
         // new window. Only a live tab in the requested logical group can
         // anchor insertion; every other path keeps the existing append
         // behavior.
+        let anchor = match opening {
+            TabOpening::Front => self.focused,
+            TabOpening::Behind { beside } => Some(beside),
+        };
         let tab_anchor = match group {
-            GroupChoice::Existing(group) => self.focused.filter(|window_id| {
+            GroupChoice::Existing(group) => anchor.filter(|window_id| {
                 self.window_order.contains(window_id)
                     && self
                         .windows
@@ -195,8 +222,13 @@ impl App {
             Some((window, _, _)) => window.clone(),
             None => {
                 let window = Arc::new(
-                    self.create_tab_window(event_loop, inner_size, group, !early_show)
-                        .expect("failed to create window"),
+                    self.create_tab_window(
+                        event_loop,
+                        inner_size,
+                        group,
+                        !early_show && opening == TabOpening::Front,
+                    )
+                    .expect("failed to create window"),
                 );
                 crate::startup_trace::mark("window-created");
                 // Seed the system-appearance snapshot from the first real
@@ -661,6 +693,10 @@ impl App {
         surfaces.insert(initial_pane, initial_surface);
 
         let font_px = font_pixel_size(self.runtime_font_size, window.scale_factor());
+        // AppKit reports a window that comes into view, not one opened out of
+        // it (`NSWindowDidChangeOcclusionStateNotification`).
+        let opens_out_of_sight =
+            opening != TabOpening::Front && (cfg!(target_os = "macos") || joins_shared_window);
         self.windows.insert(
             window_id,
             WindowState {
@@ -698,8 +734,8 @@ impl App {
                 scrollbar: Default::default(),
                 modifiers: ModifiersState::empty(),
                 key_modifiers: input::KeyModifierState::default(),
-                occluded: false,
-                background_tab: false,
+                occluded: opens_out_of_sight,
+                background_tab: opens_out_of_sight && joins_shared_window,
                 title: "Noa".to_string(),
                 title_zoom_mark: false,
                 title_wait_mark: false,
@@ -729,11 +765,26 @@ impl App {
         if let Some(identity) = remote_card_identity.as_ref() {
             self.register_remote_session_card(window_id, initial_pane, identity);
         }
+        if opening != TabOpening::Front && !joins_shared_window {
+            // Before the window becomes a tab: winit's `focus_window` ignores
+            // one AppKit never ordered in.
+            crate::macos_window::show_behind(&window);
+        }
         let inserted_after_anchor = tab_anchor
             .and_then(|anchor_id| self.windows.get(&anchor_id))
             .is_some_and(|anchor| {
-                joins_shared_window
-                    || crate::macos_window::insert_tab_after(&anchor.window, &window)
+                if joins_shared_window {
+                    return true;
+                }
+                #[cfg(target_os = "macos")]
+                if opening != TabOpening::Front {
+                    return crate::macos_window::place_unselected_native_tab(
+                        &window,
+                        &anchor.window,
+                        true,
+                    );
+                }
+                crate::macos_window::insert_tab_after(&anchor.window, &window)
             });
         if inserted_after_anchor {
             self.window_order.insert(tab_insert_at, window_id);
@@ -747,26 +798,47 @@ impl App {
         // A window seeded with the sidebar visible (`sidebar-enabled`) must turn
         // the io-thread gate on so its panes start publishing card state.
         self.refresh_sidebar_visible_gate();
-        if joins_shared_window {
+        if !joins_shared_window && hosting == sidebar::TabHosting::Shared {
+            self.tab_hosts.insert(window.id(), window_id);
+        }
+        if opening != TabOpening::Front {
+            self.sync_pane_visibility(window_id);
+            self.relayout_after_tab_opened_behind(window_id, group);
+            self.request_sidebar_redraw();
+        } else if joins_shared_window {
             // Bring the new tab to the front of the shared window; every
             // sibling relayouts because the tab bar may just have appeared.
             self.activate_tab(window_id);
             self.focused = Some(window_id);
             self.relayout_tab_siblings(window_id);
         } else {
-            if hosting == sidebar::TabHosting::Shared {
-                self.tab_hosts.insert(window.id(), window_id);
-            }
             self.focused = Some(window_id);
         }
-        if self.script_spawn.is_some() {
-            crate::macos_window::make_key_without_activating(&window);
-        } else {
-            window.focus_window();
+        if opening == TabOpening::Front {
+            if self.script_spawn.is_some() {
+                crate::macos_window::make_key_without_activating(&window);
+            } else {
+                window.focus_window();
+            }
         }
         self.request_overview_redraw();
         self.persist_session();
         Ok(window_id)
+    }
+
+    fn relayout_after_tab_opened_behind(&mut self, opened: WindowId, group: WindowGroupId) {
+        let tabs = ids_in_group(
+            &self.window_order,
+            |id| self.windows.get(&id).map(|state| state.group),
+            group,
+        );
+        let tab_bar_appeared = tabs.len() == 2;
+        for tab in tabs {
+            if tab == opened || tab_bar_appeared {
+                self.relayout_and_resize_window(tab);
+            }
+            self.request_window_redraw(tab);
+        }
     }
 
     /// Open the OS window for `group`'s first (or moved-out) tab. A macOS
@@ -849,21 +921,24 @@ impl App {
     /// holds its tabs the way the old one does. A lone tab already is its
     /// own window, so it stays put, as in Ghostty. The new window keeps the
     /// sidebar state the tab was laid out with.
-    pub(super) fn move_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(tab) = self.focused else {
-            return;
-        };
+    pub(super) fn move_tab_to_new_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: WindowId,
+        focus: HostFocus,
+    ) {
+        let focus = focus.for_tab_leaving_its_window(self.os_focused == Some(tab));
         #[cfg(target_os = "macos")]
         if self.window_tab_hosting(tab) == Some(sidebar::TabHosting::Native) {
-            self.move_native_tab_to_new_window(tab);
+            self.move_native_tab_to_new_window(tab, focus);
             return;
         }
-        self.move_shared_tab_to_new_window(event_loop, tab);
+        self.move_shared_tab_to_new_window(event_loop, tab, focus);
     }
 
     /// [`Self::move_tab_to_new_window`] for a native macOS tab.
     #[cfg(target_os = "macos")]
-    fn move_native_tab_to_new_window(&mut self, window_id: WindowId) {
+    fn move_native_tab_to_new_window(&mut self, window_id: WindowId, focus: HostFocus) {
         let Some(group) = self.windows.get(&window_id).map(|state| state.group) else {
             return;
         };
@@ -881,7 +956,15 @@ impl App {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return;
         };
-        if !crate::macos_window::move_tab_to_new_window(&state.window, &identifier) {
+        let moved = match focus {
+            HostFocus::Follows => {
+                crate::macos_window::move_tab_to_new_window(&state.window, &identifier)
+            }
+            HostFocus::Stays => {
+                crate::macos_window::move_tab_to_new_window_behind(&state.window, &identifier)
+            }
+        };
+        if !moved {
             return;
         }
         // The window's own floats stay in the window the tab is leaving
@@ -898,7 +981,12 @@ impl App {
     /// surface with its siblings (`linux_tabs`): it gets an OS window and
     /// surface of its own, sized like the one it leaves, and hands the old
     /// window to its neighbour if it was in front.
-    fn move_shared_tab_to_new_window(&mut self, event_loop: &ActiveEventLoop, tab: WindowId) {
+    fn move_shared_tab_to_new_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tab: WindowId,
+        focus: HostFocus,
+    ) {
         let order = self.tab_siblings(tab);
         let siblings: Vec<WindowId> = order.iter().copied().filter(|id| *id != tab).collect();
         if siblings.is_empty() {
@@ -917,7 +1005,12 @@ impl App {
         let size = old_window
             .inner_size()
             .to_logical::<f64>(old_window.scale_factor());
-        let window = match self.create_tab_window(event_loop, size, new_group, true) {
+        let window = match self.create_tab_window(
+            event_loop,
+            size,
+            new_group,
+            focus == HostFocus::Follows,
+        ) {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 log::warn!("move_tab_to_new_window: could not create a window: {err}");
@@ -981,9 +1074,18 @@ impl App {
         state.created_transparent = window_created_transparent(self.config.background_opacity);
         // Front (and only) tab of the new window: takes `tab_hosts`, focus,
         // a relayout without the tab bar, and a redraw.
+        let host_focus = self.focused;
         self.activate_tab(tab);
-        self.focused = Some(tab);
-        window.focus_window();
+        match focus {
+            HostFocus::Follows => {
+                self.focused = Some(tab);
+                window.focus_window();
+            }
+            HostFocus::Stays => {
+                self.focused = host_focus;
+                crate::macos_window::show_behind(&window);
+            }
+        }
         // The new window may open on a monitor with another scale, and its
         // initial scale is not guaranteed to arrive as `ScaleFactorChanged`.
         if window.scale_factor() != old_window.scale_factor() {
@@ -1040,10 +1142,7 @@ impl App {
     /// places along its window's tab bar. A native macOS tab moves in its
     /// tab group and stops at the ends; tabs sharing an OS window follow
     /// `window_order`, and a move past an end wraps around.
-    pub(super) fn move_tab(&mut self, amount: isize) {
-        let Some(window_id) = self.focused else {
-            return;
-        };
+    pub(super) fn move_tab(&mut self, window_id: WindowId, amount: isize, focus: HostFocus) {
         let Some(group) = self.windows.get(&window_id).map(|state| state.group) else {
             return;
         };
@@ -1057,23 +1156,33 @@ impl App {
         if native {
             // The native order is the one on screen: a tab dragged in the
             // tab bar moves there without telling Noa.
-            let Some(state) = self.windows.get(&window_id) else {
+            tabs.sort_by_key(|id| self.native_tab_place(*id));
+            let (Some(state), Some(from)) = (
+                self.windows.get(&window_id),
+                tabs.iter().position(|id| *id == window_id),
+            ) else {
                 return;
             };
-            let Some((from, count)) = crate::macos_window::native_tab_position(&state.window)
-            else {
-                return;
-            };
-            let to = moved_tab_index(from, count, amount, false);
-            if !crate::macos_window::move_native_tab(&state.window, to) {
-                return;
+            let to = moved_tab_index(from, tabs.len(), amount, false);
+            if focus == HostFocus::Follows {
+                if !crate::macos_window::move_native_tab(&state.window, to) {
+                    return;
+                }
+            } else {
+                let selected = crate::macos_window::native_tab_is_selected(&state.window);
+                for step in unselected_tab_steps(&tabs, from, to, selected == Some(true)) {
+                    if let (Some(tab), Some(beside)) =
+                        (self.windows.get(&step.tab), self.windows.get(&step.beside))
+                    {
+                        crate::macos_window::place_unselected_native_tab(
+                            &tab.window,
+                            &beside.window,
+                            step.after,
+                        );
+                    }
+                }
             }
-            tabs.sort_by_key(|id| {
-                self.windows
-                    .get(id)
-                    .and_then(|state| crate::macos_window::native_tab_position(&state.window))
-                    .map_or(usize::MAX, |(index, _)| index)
-            });
+            tabs.sort_by_key(|id| self.native_tab_place(*id));
         }
         if !native {
             let Some(from) = tabs.iter().position(|id| *id == window_id) else {
@@ -1087,13 +1196,23 @@ impl App {
             tabs.insert(to, moved);
         }
         reorder_group(&mut self.window_order, &tabs);
-        self.reveal_tab_row(window_id);
+        if focus == HostFocus::Follows {
+            self.reveal_tab_row(window_id);
+        }
         // Tab order shows in the tab bar, the sidebar's cards and the
         // overview, and is what the session restores.
         self.request_window_redraw(window_id);
         self.request_sidebar_redraw();
         self.request_overview_redraw();
         self.persist_session();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn native_tab_place(&self, tab: WindowId) -> usize {
+        self.windows
+            .get(&tab)
+            .and_then(|state| crate::macos_window::native_tab_position(&state.window))
+            .map_or(usize::MAX, |(index, _)| index)
     }
 
     /// The macOS `tabbingIdentifier` for a logical window. Per-process
@@ -1287,23 +1406,16 @@ impl App {
             enabled: auto_approve_flag.clone(),
             guards: auto_approve_guards.clone(),
         };
-        let (ipc_tap, raw_attach_tap) = match ipc {
-            floating::IpcExposure::Listed => (
-                self.ipc_output_tap(window_id, pane_id),
-                self.register_ipc_attach_pane(
-                    window_id,
-                    pane_id,
-                    terminal.clone(),
-                    pty_input_tx.clone(),
-                ),
-            ),
-            // No id is minted and nothing is registered: the pane cannot be
-            // listed, resolved, attached to or pushed.
-            floating::IpcExposure::Hidden => (
-                ipc::hidden_ipc_output_tap(),
-                crate::io_thread::RawAttachTap::default(),
-            ),
+        let ipc_tap = match ipc {
+            floating::IpcExposure::Listed => self.ipc_output_tap(window_id, pane_id),
+            floating::IpcExposure::Hidden => ipc::hidden_ipc_output_tap(),
         };
+        let raw_attach_tap = self.register_ipc_attach_pane(
+            window_id,
+            pane_id,
+            terminal.clone(),
+            pty_input_tx.clone(),
+        );
         // Main-thread writer clone taken before `pty` moves into the io thread,
         // so keyboard/paste input writes straight to the writer thread.
         let pty_writer = pty.writer();
@@ -1433,6 +1545,7 @@ impl App {
             event_loop,
             group,
             InitialPane::Placeholder,
+            TabOpening::Front,
         ) {
             Ok(window_id) => window_id,
             Err(err) => {
@@ -1449,9 +1562,10 @@ impl App {
             pane,
             new_tab,
             DestPlacement::Replace(placeholder),
+            HostFocus::Follows,
         );
         if !moved {
-            self.close_tab(event_loop, new_tab);
+            self.close_tab(event_loop, new_tab, HostFocus::Follows);
         }
         moved
     }
@@ -1787,7 +1901,7 @@ impl App {
             self.open_confirm_dialog(window_id, message, ConfirmAction::CloseTab { window_id });
             return;
         }
-        self.close_tab(event_loop, window_id);
+        self.close_tab(event_loop, window_id, HostFocus::Follows);
     }
 
     /// [`close_tab_confirm_message`] for `window_id`: its title and the
@@ -1811,7 +1925,13 @@ impl App {
         close_tab_confirm_message(&state.title, &programs)
     }
 
-    pub(super) fn close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+    pub(super) fn close_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        focus: HostFocus,
+    ) {
+        let restores_focus = focus.restores_after_close(self.os_focused == Some(window_id));
         // Before the surfaces are torn down and their keys are gone: a closed
         // tab's record must not outlive the tab.
         self.discard_window_records(window_id);
@@ -1919,6 +2039,7 @@ impl App {
                 self.focused = focused;
                 let target_exists = self.focused_window().is_some();
                 match tab_close_focus_decision(appkit_moves_focus, focused, target_exists) {
+                    _ if !restores_focus => {}
                     TabCloseFocusDecision::Deferred(window_id) => {
                         // AppKit transfers key/firstResponder after native-tab
                         // teardown, so re-focus on the next event-loop turn.
@@ -2118,7 +2239,7 @@ impl App {
             group,
         );
         for window_id in tabs {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
         }
     }
 
@@ -2151,7 +2272,7 @@ impl App {
             return;
         }
         if !state.is_float(pane_id) && state.pane_count() <= 1 {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
         self.close_pane(event_loop, window_id, pane_id);
@@ -2210,7 +2331,7 @@ impl App {
             .get(&window_id)
             .is_some_and(|state| state.contains_pane(pane_id) && state.pane_count() <= 1);
         if should_close_tab {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
 
@@ -2291,7 +2412,7 @@ impl App {
         };
 
         if tab_should_close {
-            self.close_tab(event_loop, window_id);
+            self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
         // The surviving tab's tile must recomposite without the closed pane

@@ -254,6 +254,52 @@ impl ChromeTextures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct WindowGroupId(pub(super) u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostFocus {
+    Follows,
+    Stays,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TabFocus {
+    pub(super) focused: PaneId,
+    pub(super) hovered: Option<PaneId>,
+    pub(super) zoomed: Option<PaneId>,
+    pub(super) zoom_anim: Option<split_tree::SplitZoomAnim>,
+}
+
+impl HostFocus {
+    pub(super) fn after_arrival(self, before: TabFocus, arrived: PaneId) -> TabFocus {
+        match self {
+            Self::Follows => TabFocus {
+                focused: arrived,
+                hovered: Some(arrived),
+                zoomed: None,
+                zoom_anim: None,
+            },
+            Self::Stays => before,
+        }
+    }
+
+    pub(super) fn for_tab_leaving_its_window(self, tab_has_keyboard: bool) -> Self {
+        if tab_has_keyboard {
+            Self::Follows
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn restores_after_close(self, closed_had_keyboard: bool) -> bool {
+        self == Self::Follows || closed_had_keyboard
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabOpening {
+    Front,
+    Behind { beside: WindowId },
+}
+
 /// Whether a spawned tab joins the focused window or opens a new one; the only
 /// difference between `New Tab` (`cmd+t`) and `New Window` (`cmd+n`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1461,6 +1507,26 @@ impl WindowState {
     pub(super) fn set_zoom_instant(&mut self, zoomed: Option<PaneId>) {
         self.zoomed = zoomed;
         self.split_zoom_anim = None;
+    }
+
+    pub(super) fn settle_focus(&mut self, focus: HostFocus, arrived: PaneId) {
+        let before = TabFocus {
+            focused: self.focused_pane,
+            hovered: self.last_mouse_pane,
+            zoomed: self.zoomed,
+            zoom_anim: self.split_zoom_anim,
+        };
+        let next = focus.after_arrival(before, arrived);
+        if next.focused != before.focused {
+            // End the old pane's composition, so its preedit isn't left
+            // drawn there.
+            let losing_preedit = self.end_pane_preedit(before.focused);
+            split_ops::reset_ime_for_focus_switch(&self.window, losing_preedit);
+        }
+        self.focused_pane = next.focused;
+        self.last_mouse_pane = next.hovered;
+        self.zoomed = next.zoomed;
+        self.split_zoom_anim = next.zoom_anim;
     }
 
     /// The split zoom tween, if one is in flight for a pane still in the tree.

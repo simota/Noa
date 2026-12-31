@@ -233,7 +233,8 @@ params: `{}` / result: `{"windows":[WindowLayout]}`
 - `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
 - `operatedBy` names the device that types into the tab. Absent means the host itself.
 - A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
-- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`.
+- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills.
+- `floats` holds every float, also those `noa.listPanels` leaves out. Every pane listed here can be read and attached to; a pane that cannot be attached (one that mirrors another server) is left out, and a split with one side left is replaced by that side.
 
 #### noa.layout.apply (requires control)
 
@@ -251,6 +252,8 @@ params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","
 | `float` | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
 | `newTab` / `newWindow` | `fromPaneId` |
 | `split` | `fromPaneId`, `side` (`left` \| `right` \| `up` \| `down`) |
+
+No change moves the keyboard focus, the selected tab or the zoom of the host, and a new window opens behind the others. So `float.focus-next` and `float.focus-previous` change nothing, and `float.toggle-focus` only collapses a float that covers its board. `revision` in the result is that of `windowGroupId`; when the last pane of that window moved to another one, it is that of the other.
 
 `expectedRevision` is required for `setRatio` and optional elsewhere. One that is not the window's current revision returns `-32021` with `"data":{"revision":<current>}`, and nothing changes. A value outside the limits above returns `-32602`; a number JSON cannot hold, such as `1e999`, is a parse error (`-32700`).
 

@@ -665,8 +665,7 @@ impl App {
             RemoteHostEvent::SessionsChanged => {
                 let snapshots = Arc::clone(&self.remote_host.sessions.snapshots);
                 snapshots.publish(|| {
-                    self.expire_ipc_snapshot();
-                    self.sync_ipc_snapshot();
+                    self.publish_ipc_snapshots();
                 });
             }
             RemoteHostEvent::SystemWoke => {

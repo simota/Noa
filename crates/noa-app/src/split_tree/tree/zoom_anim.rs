@@ -24,7 +24,7 @@ fn scaled(full: Duration, fraction: f32) -> Duration {
 /// One tween segment of the animating pane's reveal, `from → to`.
 ///
 /// `r(t) = lerp(from, to, ease_out_cubic(linear_progress(t, dur)))`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplitZoomAnim {
     pane: PaneId,
     from: f32,

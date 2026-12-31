@@ -100,6 +100,7 @@ mod permission_panel;
 mod quick_terminal;
 mod remote_devices;
 mod remote_host;
+mod remote_layout;
 mod remote_ui;
 mod remote_viewer;
 mod render;
@@ -550,6 +551,7 @@ pub struct App {
     ipc_backends: ipc::BackendSource,
     events: crate::ipc_bridge::EventSink,
     remote_host: remote_host::RemoteHost,
+    remote_layout: remote_layout::RemoteLayout,
     remote_viewer: remote_viewer::RemoteViewer,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
@@ -1045,6 +1047,7 @@ impl App {
             ipc_install_attempted: false,
             ipc_snapshot: None,
             ipc_backends,
+            remote_layout: Default::default(),
             events,
             remote_host,
             remote_viewer,

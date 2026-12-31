@@ -210,44 +210,48 @@ pub(super) fn retarget_surface_io(
     }
 }
 
+pub(super) fn can_split_pane(state: &WindowState, pane: PaneId, direction: Direction) -> bool {
+    state.surfaces.get(&pane).is_some_and(|surface| {
+        can_create_split_in_direction(state.pane_count(), surface.rect, direction)
+    }) && can_add_pane_in_direction(&state.split_tree, pane, direction)
+}
+
 impl App {
     pub(super) fn new_split(&mut self, window_id: WindowId, direction: Direction) {
-        let Some(gpu) = self.gpu.as_ref() else {
-            return;
-        };
+        if let Some(pane) = self.windows.get(&window_id).map(|state| state.focused_pane) {
+            self.split_pane(window_id, pane, direction, HostFocus::Follows);
+        }
+    }
+
+    pub(super) fn split_pane(
+        &mut self,
+        window_id: WindowId,
+        target: PaneId,
+        direction: Direction,
+        focus: HostFocus,
+    ) -> Option<PaneId> {
+        let gpu = self.gpu.as_ref()?;
         let script_pane = self.script_spawn.as_ref().and_then(|spawn| spawn.pane_id);
-        let Some((focused_pane, new_pane, focused_rect, auto_approve_enabled, redraw_floor)) =
-            self.windows.get_mut(&window_id).and_then(|state| {
-                let focused_rect = state.focused_surface()?.rect;
-                if !can_create_split_in_direction(state.pane_count(), focused_rect, direction)
-                    || !can_add_pane_in_direction(&state.split_tree, state.focused_pane, direction)
-                {
-                    return None;
-                }
-                let new_pane = script_pane.unwrap_or_else(PaneId::alloc);
-                Some((
-                    state.focused_pane,
-                    new_pane,
-                    focused_rect,
-                    state.auto_approve_enabled.clone(),
-                    state.redraw_floor.clone(),
-                ))
-            })
-        else {
-            return;
-        };
+        let state = self.windows.get(&window_id)?;
+        let target_rect = state.surfaces.get(&target)?.rect;
+        if !can_split_pane(state, target, direction) {
+            return None;
+        }
+        let new_pane = script_pane.unwrap_or_else(PaneId::alloc);
+        let auto_approve_enabled = state.auto_approve_enabled.clone();
+        let redraw_floor = state.redraw_floor.clone();
 
         let grid_size = grid_size_for_pane_rect(
-            focused_rect,
+            target_rect,
             gpu.fonts.get(self.window_font_px(window_id)).metrics(),
             self.padding,
         );
-        let inherited_cwd = self.inheritable_pane_cwd(window_id, focused_pane);
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, target);
         let new_surface = match self.spawn_pane_surface(
             window_id,
             new_pane,
             grid_size,
-            focused_rect,
+            target_rect,
             inherited_cwd,
             auto_approve_enabled,
             redraw_floor,
@@ -255,7 +259,7 @@ impl App {
             Ok(surface) => surface,
             Err(err) => {
                 log::warn!("failed to spawn split pty: {err}");
-                return;
+                return None;
             }
         };
 
@@ -263,21 +267,15 @@ impl App {
             let Some(state) = self.windows.get_mut(&window_id) else {
                 let mut surface = new_surface;
                 surface.shutdown();
-                return;
+                return None;
             };
-            if !split_pane_in_direction(&mut state.split_tree, focused_pane, new_pane, direction) {
+            if !split_pane_in_direction(&mut state.split_tree, target, new_pane, direction) {
                 let mut surface = new_surface;
                 surface.shutdown();
-                return;
+                return None;
             }
-            // The new pane takes the focus: end the old one's composition
-            // as a pane drag does, so its preedit isn't left drawn there.
-            let losing_preedit = state.end_pane_preedit(focused_pane);
             state.surfaces.insert(new_pane, new_surface);
-            state.focused_pane = new_pane;
-            reset_ime_for_focus_switch(&state.window, losing_preedit);
-            state.set_zoom_instant(None);
-            state.last_mouse_pane = Some(new_pane);
+            state.settle_focus(focus, new_pane);
             state.window.clone()
         };
 
@@ -287,6 +285,7 @@ impl App {
         self.mark_all_overview_tiles_dirty();
         self.request_overview_redraw();
         self.persist_session();
+        Some(new_pane)
     }
 
     pub(super) fn focus_split_direction(&mut self, window_id: WindowId, direction: Direction) {
@@ -329,6 +328,7 @@ impl App {
         pane: PaneId,
         dest_window: WindowId,
         placement: DestPlacement,
+        focus: HostFocus,
     ) -> bool {
         if source_window == dest_window {
             return false;
@@ -648,7 +648,7 @@ impl App {
         // zoomed, not only when it's exactly `dest_focused` — a zoomed pane
         // fills the whole tab regardless of which pane is zoomed, so any
         // zoom state there must be cleared before the insert becomes visible.
-        dest_state.set_zoom_instant(None);
+        // `settle_focus` below clears it, unless the host's focus stays.
         // P2-2 (review round 9): the moved Surface still carries the
         // `last_mouse_cell` it captured at the *source* window's drag-start
         // pointer position. The drop gesture that triggered this move happens
@@ -686,12 +686,11 @@ impl App {
         // here with `source` as `dest`). No other path can put a pre-existing
         // cache id back into a window: split creates fresh (never-cached) ids.
         dest_state.renderer.invalidate_pane(render_pane_id(pane));
-        let dest_previous_focus = std::mem::replace(&mut dest_state.focused_pane, pane);
-        dest_state.last_mouse_pane = None;
-        // `dest`'s focus moves to the arriving pane as well.
-        if dest_previous_focus != pane {
-            let losing_preedit = dest_state.end_pane_preedit(dest_previous_focus);
-            reset_ime_for_focus_switch(&dest_state.window, losing_preedit);
+        let dest_previous_focus = dest_state.focused_pane;
+        dest_state.settle_focus(focus, pane);
+        let dest_focus_moved = dest_state.focused_pane != dest_previous_focus;
+        if dest_focus_moved {
+            dest_state.last_mouse_pane = None;
         }
         let dest_window_handle = dest_state.window.clone();
 
@@ -723,7 +722,7 @@ impl App {
             // Release the source window before the close so its native
             // teardown happens there, not after the Overview moved hosts.
             drop(source_window_handle);
-            self.close_tab(event_loop, source_window);
+            self.close_tab(event_loop, source_window, focus);
             if let Some((search_query, last_cursor_point)) = overview_was_hosted_here {
                 self.show_tab_overview();
                 if let Some(overview) = self.overview_window.as_mut() {
@@ -750,12 +749,11 @@ impl App {
         // window has OS focus, report it: the pane got FocusOut when it left
         // the source above, and no `Focused(true)` will follow for a window
         // that already has it. The pane it displaced loses that focus.
-        if self.os_focused == Some(dest_window) {
-            if dest_previous_focus != pane
-                && let Some(previous) = self
-                    .windows
-                    .get(&dest_window)
-                    .and_then(|state| state.surfaces.get(&dest_previous_focus))
+        if dest_focus_moved && self.os_focused == Some(dest_window) {
+            if let Some(previous) = self
+                .windows
+                .get(&dest_window)
+                .and_then(|state| state.surfaces.get(&dest_previous_focus))
             {
                 let reporting = previous.terminal.lock().modes.focus_reporting();
                 if let Some(bytes) = focus_report_bytes(false, reporting) {

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::{
     ConfigOverrides, EnvEdit, FontConfig, KeybindConfig, LaunchCommand, LaunchOverrides, RemoteHub,
-    ShellIntegrationSetting, WorkingDirectory, remote::parse_remote_name,
+    RemoteName, ShellIntegrationSetting, WorkingDirectory,
 };
 
 use super::command_palette_entry::parse_command_palette_entry;
@@ -686,7 +686,7 @@ pub(crate) fn build_overrides(
             }
             "remote-name" => {
                 remote_name =
-                    parse_launch_value(path, directive, &mut diagnostics, parse_remote_name);
+                    parse_launch_value(path, directive, &mut diagnostics, RemoteName::parse);
             }
             "remote-host" => {
                 remote_host = parse_bool_directive(path, directive, &mut diagnostics);

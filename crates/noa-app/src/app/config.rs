@@ -303,7 +303,7 @@ pub struct AppConfig {
     /// not secret; [`Self::client_token`] contains the loaded secret.
     pub client_token_file: Option<PathBuf>,
     pub remote_hub: Option<noa_config::RemoteHub>,
-    pub remote_name: Option<String>,
+    pub remote_name: Option<noa_config::RemoteName>,
     pub remote_host: bool,
     /// CLI `-e <command...>`: run this argv as every pane's pty child instead
     /// of the login shell (Ghostty parity; used by benchmark/automation

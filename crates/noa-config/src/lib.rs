@@ -32,7 +32,7 @@ pub use launch::{
 pub use parser::{
     Diagnostic, Directive, parse_directives, parse_overrides, terminal_color_from_str,
 };
-pub use remote::RemoteHub;
+pub use remote::{RemoteHub, RemoteName};
 pub use show::{scrollback_limit_config_value, show_config, terminal_color_config_value};
 pub use writer::{
     ConfigUndo, apply_updates, resolve_symlinks as resolve_config_symlinks, write_config_updates,
@@ -1321,7 +1321,7 @@ pub struct StartupConfig {
     /// only when [`Self::client_token`] is not configured directly.
     pub client_token_file: Option<PathBuf>,
     pub remote_hub: Option<RemoteHub>,
-    pub remote_name: Option<String>,
+    pub remote_name: Option<RemoteName>,
     pub remote_host: bool,
     /// What a new pane runs, where and with which environment (`command`,
     /// `initial-command`, `working-directory`,
@@ -1576,7 +1576,7 @@ pub struct ConfigOverrides {
     pub client_token: Option<String>,
     pub client_token_file: Option<PathBuf>,
     pub remote_hub: Option<RemoteHub>,
-    pub remote_name: Option<String>,
+    pub remote_name: Option<RemoteName>,
     pub remote_host: Option<bool>,
     pub launch: LaunchOverrides,
     pub selection_word_chars: Option<String>,
@@ -2604,6 +2604,33 @@ mod tests {
         std::env::temp_dir().join(format!("noa-config-lib-{name}-{}", std::process::id()))
     }
 
+    fn create_new_temp_dir(name: &str) -> PathBuf {
+        for attempt in 0..=u32::MAX {
+            let dir = unique_temp_dir(&format!("{name}-{attempt}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create {}: {error}", dir.display()),
+            }
+        }
+        panic!("every temporary directory name for {name} is taken");
+    }
+
+    #[test]
+    fn a_new_temp_dir_leaves_an_existing_one_alone() {
+        let existing = create_new_temp_dir("taken");
+        fs::write(existing.join("kept"), "content").unwrap();
+        let created = create_new_temp_dir("taken");
+        let created_is_empty = fs::read_dir(&created).unwrap().next().is_none();
+        let kept = fs::read_to_string(existing.join("kept")).unwrap();
+        fs::remove_dir_all(&created).unwrap();
+        fs::remove_dir_all(&existing).unwrap();
+
+        assert_ne!(created, existing);
+        assert!(created_is_empty);
+        assert_eq!(kept, "content");
+    }
+
     #[test]
     fn defaults_match_existing_startup_behavior() {
         assert_eq!(
@@ -3329,7 +3356,7 @@ font-size = 15.5
             let resolved = overrides.apply_to(StartupConfig::default());
             assert_eq!(resolved.remote_hub, RemoteHub::parse(hub));
             assert!(resolved.remote_hub.is_some());
-            assert_eq!(resolved.remote_name.as_deref(), Some("home-mini"));
+            assert_eq!(resolved.remote_name.unwrap().as_str(), "home-mini");
             assert!(resolved.remote_host);
         }
     }
@@ -3364,11 +3391,9 @@ font-size = 15.5
 
     #[test]
     fn remote_keys_layer_cli_over_file_over_defaults() {
-        let dir = unique_temp_dir("remote-keys-layering");
+        let dir = create_new_temp_dir("remote-keys-layering");
         let config_path = dir.join("config");
         let legacy_path = dir.join("config.toml");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
         fs::write(
             &config_path,
             "remote-hub = noa@file.example\nremote-name = file-name\nremote-host = true\n",
@@ -3388,14 +3413,32 @@ font-size = 15.5
             remote_host: Some(false),
             ..Default::default()
         });
+        let named = |name| ConfigOverrides {
+            remote_name: RemoteName::parse(name),
+            ..Default::default()
+        };
+        let cli_name = load(named("cli-name"));
+        let refused_cli_name = load(named("Home"));
         fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(file_only.remote_hub, RemoteHub::parse("noa@file.example"));
-        assert_eq!(file_only.remote_name.as_deref(), Some("file-name"));
+        assert_eq!(file_only.remote_name, RemoteName::parse("file-name"));
         assert!(file_only.remote_host);
         assert_eq!(layered.remote_hub, cli_hub);
-        assert_eq!(layered.remote_name.as_deref(), Some("file-name"));
+        assert_eq!(layered.remote_name, RemoteName::parse("file-name"));
         assert!(!layered.remote_host);
+        assert_eq!(cli_name.remote_name, RemoteName::parse("cli-name"));
+        assert_eq!(refused_cli_name.remote_name, file_only.remote_name);
+        assert!(file_only.remote_name.is_some());
+
+        for (name, expected) in [("cli-name", Some("cli-name")), ("Home", None)] {
+            let (config, diagnostics) = load_startup_config_without_files(named(name)).unwrap();
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(
+                config.remote_name.as_ref().map(RemoteName::as_str),
+                expected
+            );
+        }
     }
 
     #[test]

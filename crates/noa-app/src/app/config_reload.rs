@@ -1266,7 +1266,9 @@ mod tests {
 
     #[test]
     fn reloaded_config_carries_the_remote_keys_without_a_server_restart() {
-        let path = temp_config_path("remote-keys");
+        let dir = temp_config_path("remote-keys");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config");
         let load = || {
             let (startup, diagnostics) = noa_config::load_startup_config_from(
                 &path,
@@ -1285,7 +1287,7 @@ mod tests {
         )
         .unwrap();
         let after = load();
-        fs::remove_file(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(before.remote_hub, None);
         assert_eq!(before.remote_name, None);
@@ -1294,7 +1296,11 @@ mod tests {
             after.remote_hub,
             noa_config::RemoteHub::parse("noa@hub.example:443")
         );
-        assert_eq!(after.remote_name.as_deref(), Some("home-mini"));
+        assert_eq!(
+            after.remote_name,
+            noa_config::RemoteName::parse("home-mini")
+        );
+        assert!(after.remote_name.is_some());
         assert!(after.remote_host);
         assert_eq!(
             decide_server_restart(&before, &after),

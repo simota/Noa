@@ -343,7 +343,7 @@ pub fn show_config(config: &StartupConfig) -> String {
             .map_or_else(String::new, path_value),
     );
     out.optional("remote-hub", remote_hub.as_ref());
-    out.line("remote-name", remote_name.as_deref().unwrap_or(""));
+    out.optional("remote-name", remote_name.as_ref());
     out.line("remote-host", remote_host);
     out.0
 }

@@ -81,14 +81,29 @@ impl fmt::Display for RemoteHub {
     }
 }
 
-pub(crate) fn parse_remote_name(value: &str) -> Option<String> {
-    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let bytes = value.as_bytes();
-    let valid = bytes.len() <= MAX_REMOTE_NAME_LEN
-        && bytes.first().is_some_and(alphanumeric)
-        && bytes.last().is_some_and(alphanumeric)
-        && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-');
-    valid.then(|| value.to_string())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteName(String);
+
+impl RemoteName {
+    pub fn parse(value: &str) -> Option<Self> {
+        let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+        let bytes = value.as_bytes();
+        let valid = bytes.len() <= MAX_REMOTE_NAME_LEN
+            && bytes.first().is_some_and(alphanumeric)
+            && bytes.last().is_some_and(alphanumeric)
+            && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-');
+        valid.then(|| Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RemoteName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 fn is_host_name(value: &str) -> bool {
@@ -219,13 +234,15 @@ mod tests {
     fn remote_name_is_one_to_32_lowercase_alphanumerics_and_inner_hyphens() {
         let longest = "a".repeat(MAX_REMOTE_NAME_LEN);
         for value in ["a", "7", "home-mini", "a--b", "0-9", &longest] {
-            assert_eq!(parse_remote_name(value).as_deref(), Some(value));
+            let name = RemoteName::parse(value).unwrap_or_else(|| panic!("{value} is refused"));
+            assert_eq!(name.as_str(), value);
+            assert_eq!(name.to_string(), value);
         }
         let too_long = "a".repeat(MAX_REMOTE_NAME_LEN + 1);
         for value in [
             "", "-", "-a", "a-", "Home", "a b", "a_b", "a.b", "a;b", "a\n", "é", &too_long,
         ] {
-            assert_eq!(parse_remote_name(value), None, "{value:?}");
+            assert_eq!(RemoteName::parse(value), None, "{value:?}");
         }
     }
 }

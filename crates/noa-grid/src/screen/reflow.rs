@@ -26,43 +26,86 @@ pub(super) struct ReflowWidth {
     pub(super) reflow: bool,
 }
 
-struct RowMoves {
-    lines: Vec<LineRemap>,
-    front_dropped: usize,
-}
-
-struct LinePoint {
-    line_start: usize,
-    offset: LineOffset,
-}
-
 #[derive(Clone, Copy)]
-enum LineOffset {
-    Cell(usize),
-    EndOfLine,
+struct ReadingView {
+    top: SelectionPoint,
+    selection: Option<(SelectionPoint, SelectionPoint)>,
 }
 
-struct PlacedPoint {
+struct MovedView {
+    view: ReadingView,
+    rows_dropped: usize,
+}
+
+struct LineMove<'a> {
+    old_start: usize,
+    old_rows: &'a [Row],
+    new_start: usize,
+    new_rows: &'a [Row],
+}
+
+struct Landing {
     point: SelectionPoint,
     is_past_the_line: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PointRole {
-    First,
-    Last,
-}
+impl LineMove<'_> {
+    fn holds(&self, point: SelectionPoint) -> bool {
+        (self.old_start..self.old_start + self.old_rows.len()).contains(&point.y)
+    }
 
-struct ViewMarks {
-    top_ever: usize,
-    top: LinePoint,
-    selection: Option<SelectedLines>,
-}
+    fn land(&self, row: usize, x: usize) -> Landing {
+        let above: usize = self.old_rows[..row].iter().map(content_width).sum();
+        let mut offset = above + x;
+        for (y, new_row) in self.new_rows.iter().enumerate() {
+            let width = content_width(new_row);
+            if offset < width {
+                return Landing {
+                    point: SelectionPoint::new(offset as u16, self.new_start + y),
+                    is_past_the_line: false,
+                };
+            }
+            offset -= width;
+        }
+        Landing {
+            point: self.end(),
+            is_past_the_line: true,
+        }
+    }
 
-struct SelectedLines {
-    first: LinePoint,
-    last: LinePoint,
-    ends_at_its_anchor: bool,
+    fn end(&self) -> SelectionPoint {
+        let last = self.new_rows.len() - 1;
+        let x = content_width(&self.new_rows[last]).saturating_sub(1);
+        SelectionPoint::new(x as u16, self.new_start + last)
+    }
+
+    fn top(&self, point: SelectionPoint) -> SelectionPoint {
+        self.land(point.y - self.old_start, 0).point
+    }
+
+    fn first_selected(&self, point: SelectionPoint) -> SelectionPoint {
+        let landing = self.land(point.y - self.old_start, usize::from(point.x));
+        if landing.is_past_the_line {
+            SelectionPoint::new(0, landing.point.y + 1)
+        } else {
+            landing.point
+        }
+    }
+
+    fn last_selected(&self, point: SelectionPoint) -> SelectionPoint {
+        let row = point.y - self.old_start;
+        let old_row = &self.old_rows[row];
+        let x = usize::from(point.x);
+        let reaches_the_blank_end = x + 1 >= old_row.cells.len()
+            && !old_row.wrapped
+            && old_row.cells.last().is_some_and(Screen::is_default_blank);
+        if reaches_the_blank_end {
+            self.end()
+        } else {
+            self.land(row, x.min(content_width(old_row).saturating_sub(1)))
+                .point
+        }
+    }
 }
 
 fn content_width(row: &Row) -> usize {
@@ -88,125 +131,60 @@ impl Screen {
     }
 
     pub(crate) fn resize_keeping_view(&mut self, cols: u16, rows: u16, reflow: bool) {
-        let marks = self.view_marks(reflow);
         let is_scrolled_back = self.viewport_offset > 0;
-        let moves = self.resize_grid(cols, rows, reflow);
-        let top = match &moves {
-            Some(moves) => {
-                self.selection = marks
-                    .selection
-                    .and_then(|lines| self.place_selection(&lines, moves, reflow));
-                self.place(&marks.top, moves, reflow)
-                    .map_or(0, |top| top.point.y)
+        let ends_at_its_anchor = self
+            .selection
+            .is_some_and(|selection| selection.anchor != selection.normalized().0);
+        let moved = self.resize_grid(cols, rows, reflow);
+        self.selection = self.retained_selection(&moved).map(|(first, last)| {
+            if ends_at_its_anchor {
+                Selection::new(last, first)
+            } else {
+                Selection::new(first, last)
             }
-            None => marks.top_ever.saturating_sub(self.rows_evicted),
-        };
+        });
         if is_scrolled_back {
+            let top = moved.view.top.y.saturating_sub(moved.rows_dropped);
             self.viewport_offset = self.scrollback.len().saturating_sub(top);
         }
     }
 
-    fn view_marks(&self, reflow: bool) -> ViewMarks {
-        let top = self.visible_row_base();
-        ViewMarks {
-            top_ever: self.rows_evicted + top,
-            top: self.line_point(SelectionPoint::new(0, top), PointRole::First, reflow),
-            selection: self.selection.map(|selection| {
-                let (first, last) = selection.normalized();
-                SelectedLines {
-                    first: self.line_point(first, PointRole::First, reflow),
-                    last: self.line_point(last, PointRole::Last, reflow),
-                    ends_at_its_anchor: selection.anchor == last,
-                }
-            }),
+    fn reading_view(&self) -> ReadingView {
+        ReadingView {
+            top: SelectionPoint::new(0, self.visible_row_base()),
+            selection: self.selection.map(|selection| selection.normalized()),
         }
     }
 
-    fn line_point(&self, point: SelectionPoint, role: PointRole, reflow: bool) -> LinePoint {
-        let mut offset = usize::from(point.x);
-        let mut ends_with_the_line = false;
-        if role == PointRole::Last
-            && let Some(row) = self.storage_row(point.y)
-        {
-            ends_with_the_line = offset + 1 >= row.cells.len()
-                && !row.wrapped
-                && row.cells.last().is_some_and(Self::is_default_blank);
-            offset = offset.min(content_width(&row).saturating_sub(1));
-        }
-        let mut line_start = point.y;
-        while reflow
-            && let Some(above) = line_start.checked_sub(1)
-            && let Some(row) = self.storage_row(above).filter(|row| row.wrapped)
-        {
-            offset += content_width(&row);
-            line_start = above;
-        }
-        let offset = if ends_with_the_line {
-            LineOffset::EndOfLine
-        } else {
-            LineOffset::Cell(offset)
-        };
-        LinePoint { line_start, offset }
-    }
-
-    fn place(&self, mark: &LinePoint, moves: &RowMoves, reflow: bool) -> Option<PlacedPoint> {
-        let line = moves
-            .lines
-            .binary_search_by_key(&mark.line_start, |line| line.old_start)
-            .ok()?;
-        let mut y = moves.lines[line]
-            .new_base
-            .checked_sub(moves.front_dropped)?;
-        let mut offset = match mark.offset {
-            LineOffset::Cell(offset) => offset,
-            LineOffset::EndOfLine => usize::MAX,
-        };
-        loop {
-            let row = self.storage_row(y)?;
-            let width = content_width(&row);
-            let is_past_the_line = offset >= width;
-            if is_past_the_line && reflow && row.wrapped {
-                offset -= width;
-                y += 1;
-                continue;
-            }
-            let x = offset.min(width.saturating_sub(1)) as u16;
-            return Some(PlacedPoint {
-                point: SelectionPoint::new(x, y),
-                is_past_the_line,
+    fn retained_selection(&self, moved: &MovedView) -> Option<(SelectionPoint, SelectionPoint)> {
+        let (first, last) = moved.view.selection?;
+        let last_y = last.y.checked_sub(moved.rows_dropped)?;
+        let first = first
+            .y
+            .checked_sub(moved.rows_dropped)
+            .map_or(SelectionPoint::new(0, 0), |y| {
+                SelectionPoint::new(first.x, y)
             });
-        }
+        let end_y = self.total_rows() - 1;
+        let last = if last_y > end_y {
+            SelectionPoint::new(self.cols - 1, end_y)
+        } else {
+            SelectionPoint::new(last.x, last_y)
+        };
+        ((first.y, first.x) <= (last.y, last.x)).then_some((first, last))
     }
 
-    fn place_selection(
-        &self,
-        lines: &SelectedLines,
-        moves: &RowMoves,
-        reflow: bool,
-    ) -> Option<Selection> {
-        let first = self.place(&lines.first, moves, reflow)?;
-        let last = self.place(&lines.last, moves, reflow)?.point;
-        let first = if first.is_past_the_line {
-            SelectionPoint::new(0, first.point.y + 1)
-        } else {
-            first.point
-        };
-        let (anchor, focus) = if lines.ends_at_its_anchor {
-            (last, first)
-        } else {
-            (first, last)
-        };
-        ((first.y, first.x) <= (last.y, last.x)).then(|| Selection::new(anchor, focus))
-    }
-
-    fn resize_grid(&mut self, cols: u16, rows: u16, reflow: bool) -> Option<RowMoves> {
+    fn resize_grid(&mut self, cols: u16, rows: u16, reflow: bool) -> MovedView {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let old_cols = self.cols;
-        let mut moves = None;
+        let mut moved = MovedView {
+            view: self.reading_view(),
+            rows_dropped: 0,
+        };
 
         if cols != self.cols {
-            moves = Some(self.resize_with_reflow(cols, rows, reflow));
+            moved = self.resize_with_reflow(cols, rows, reflow);
             self.tabstops = Tabstops::new(cols);
         } else if rows > self.rows && self.cursor.y + 1 == self.rows && self.scrollback.len() > 0 {
             // Growing with the cursor on the last row brings history back
@@ -226,7 +204,7 @@ impl Screen {
             // No rows were evicted or renumbered. Selection, search, copy-mode
             // points and image anchors still refer to exactly the same cells.
         } else {
-            self.resize_rows_without_reflow(cols, rows);
+            moved.rows_dropped = self.resize_rows_without_reflow(cols, rows);
         }
 
         self.cols = cols;
@@ -253,10 +231,11 @@ impl Screen {
             row.dirty = true;
         }
         self.clamp_viewport();
-        moves
+        moved
     }
 
-    pub(super) fn resize_rows_without_reflow(&mut self, cols: u16, rows: u16) {
+    pub(super) fn resize_rows_without_reflow(&mut self, cols: u16, rows: u16) -> usize {
+        let mut rows_dropped = 0;
         let old_rows = self.grid.len() as u16;
         if rows > old_rows {
             let grid = self.grid.canonicalize();
@@ -287,24 +266,28 @@ impl Screen {
                 .truncate((old_rows - from_bottom) as usize);
             let from_top = remove - from_bottom;
             if from_top > 0 {
+                let evicted_before = self.rows_evicted;
                 let drained = if self.scrollback_enabled {
                     self.grid.canonicalize()[..from_top as usize].to_vec()
                 } else {
+                    rows_dropped = usize::from(from_top);
                     Vec::new()
                 };
                 self.grid.canonicalize().drain(0..from_top as usize);
                 for row in drained {
                     self.push_scrollback_row(row);
                 }
+                rows_dropped += self.rows_evicted - evicted_before;
                 self.cursor.y = self.cursor.y.saturating_sub(from_top);
                 if let Some(sc) = &mut self.saved_cursor {
                     sc.y = sc.y.saturating_sub(from_top);
                 }
             }
         }
+        rows_dropped
     }
 
-    fn resize_with_reflow(&mut self, cols: u16, rows: u16, reflow: bool) -> RowMoves {
+    fn resize_with_reflow(&mut self, cols: u16, rows: u16, reflow: bool) -> MovedView {
         // Cells a resize creates (row tails, new rows, wide-character pads)
         // are default blanks, not the pen's background (Ghostty v1.3.1).
         // Padding with the pen would paint history, and the painted tails,
@@ -339,6 +322,8 @@ impl Screen {
         let mut pending: VecDeque<Row> = VecDeque::with_capacity(target_rows);
         let mut pending_base = 0usize;
         let mut line_remaps: Vec<LineRemap> = Vec::new();
+        let read = self.reading_view();
+        let mut view = read;
         let mut content_end = 0;
         let (reflowed_len, cursor_position, saved_position) = self.stream_reflow_lines(
             ReflowWidth { cols, reflow },
@@ -361,7 +346,26 @@ impl Screen {
                     }
                 }
             },
-            |remap| line_remaps.push(remap),
+            |line| {
+                line_remaps.push(LineRemap {
+                    old_start: line.old_start,
+                    old_len: line.old_rows.len(),
+                    new_base: line.new_start,
+                });
+                if line.holds(read.top) {
+                    view.top = line.top(read.top);
+                }
+                if let (Some((old_first, old_last)), Some((first, last))) =
+                    (read.selection, &mut view.selection)
+                {
+                    if line.holds(old_first) {
+                        *first = line.first_selected(old_first);
+                    }
+                    if line.holds(old_last) {
+                        *last = line.last_selected(old_last);
+                    }
+                }
+            },
         );
 
         let cursor_row = cursor_position.row.min(reflowed_len.saturating_sub(1));
@@ -425,9 +429,9 @@ impl Screen {
 
         self.selection = None;
         self.search.clear();
-        RowMoves {
-            front_dropped: grid_start.saturating_sub(self.scrollback.len()),
-            lines: line_remaps,
+        MovedView {
+            view,
+            rows_dropped: grid_start.saturating_sub(self.scrollback.len()),
         }
     }
 
@@ -483,14 +487,14 @@ impl Screen {
     /// in isolation, so peak memory is one logical line plus whatever `on_row`
     /// retains — never the whole history. `on_row` also receives a lower bound on
     /// the cursor's reflowed row and the pool of output rows to recycle into.
-    pub(super) fn stream_reflow_lines(
+    fn stream_reflow_lines(
         &self,
         width: ReflowWidth,
         blank: &Cell,
         cursor_point: ReflowPoint,
         saved_point: Option<ReflowPoint>,
         mut on_row: impl FnMut(usize, usize, Row, &mut Vec<Row>),
-        mut on_line: impl FnMut(LineRemap),
+        mut on_line: impl FnMut(LineMove<'_>),
     ) -> (usize, ReflowPosition, Option<ReflowPosition>) {
         let ReflowWidth { cols: _, reflow } = width;
         let scrollback_len = self.scrollback.len();
@@ -531,10 +535,11 @@ impl Screen {
                     cursor_row_floor = base;
                 }
                 let count = scratch.line_out.len();
-                on_line(LineRemap {
+                on_line(LineMove {
                     old_start: line_start,
-                    old_len: line_rows.len(),
-                    new_base: base,
+                    old_rows: line_rows,
+                    new_start: base,
+                    new_rows: &scratch.line_out,
                 });
                 for (i, row) in scratch.line_out.drain(..).enumerate() {
                     on_row(base + i, cursor_row_floor, row, &mut scratch.row_pool);

@@ -281,6 +281,87 @@ fn a_kept_selection_ends_with_the_rows_it_was_on() {
 }
 
 #[test]
+fn everything_stays_selected_when_the_blank_rows_below_the_text_go() {
+    let text = "x".repeat(60);
+    for sizes in [
+        [(45, 20, 18), (90, 20, 18)],
+        [(90, 8, 7), (45, 20, 7)],
+        [(45, 3, 1), (90, 20, 1)],
+        [(20, 2, 0), (90, 4, 0)],
+    ] {
+        let mut t = run_size(90, 20, text.as_bytes());
+        t.set_keeps_view_on_resize(true);
+        t.select_all();
+        assert_eq!(t.selected_text(), Some(text.clone() + &"\n".repeat(19)));
+        for (cols, rows, blank_rows_left) in sizes {
+            t.resize(GridSize::new(cols, rows));
+            let kept = text.clone() + &"\n".repeat(blank_rows_left);
+            assert_eq!(t.selected_text(), Some(kept), "{cols}x{rows}");
+        }
+    }
+}
+
+fn long_line(letters: std::ops::RangeInclusive<char>) -> String {
+    letters.flat_map(|ch| std::iter::repeat_n(ch, 90)).collect()
+}
+
+fn long_line_with_history(limit_lines: usize, letters: std::ops::RangeInclusive<char>) -> Terminal {
+    let mut t = Terminal::new(GridSize::new(90, 20));
+    t.primary.set_scrollback_limit_lines(limit_lines);
+    t.set_keeps_view_on_resize(true);
+    Stream::new().feed(long_line(letters).as_bytes(), &mut t);
+    t
+}
+
+#[test]
+fn a_kept_selection_outlives_the_start_of_its_line() {
+    for limit_lines in [5, 100] {
+        let mut t = long_line_with_history(limit_lines, 'A'..='T');
+        assert_eq!(select(&mut t, (0, 14), (2, 14)).as_deref(), Some("OOO"));
+        for (cols, rows) in [(45, 20), (60, 18), (90, 20)] {
+            t.resize(GridSize::new(cols, rows));
+            assert_eq!(t.selected_text().as_deref(), Some("OOO"), "{cols}x{rows}");
+        }
+    }
+}
+
+#[test]
+fn a_kept_selection_loses_only_the_text_that_is_gone() {
+    for (cols, rows) in [(45, 20), (90, 10)] {
+        let mut t = long_line_with_history(5, 'A'..='T');
+        t.select_all();
+        t.resize(GridSize::new(cols, rows));
+        let kept = t.scrollback_text().unwrap();
+        assert!(kept.len() < 1800 && kept.ends_with(&"T".repeat(90)));
+        assert_eq!(t.selected_text(), Some(kept), "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn a_kept_selection_of_a_full_screen_program_stays_on_its_text() {
+    for size in [GridSize::new(8, 2), GridSize::new(6, 2)] {
+        let mut t = run_size(8, 4, b"\x1b[?1049h1\r\n2\r\n3\r\n4");
+        t.set_keeps_view_on_resize(true);
+        assert_eq!(select(&mut t, (0, 2), (0, 3)).as_deref(), Some("3\n4"));
+        t.resize(size);
+        assert_eq!(t.selected_text().as_deref(), Some("3\n4"));
+        assert_eq!(select(&mut t, (0, 0), (0, 0)).as_deref(), Some("3"));
+        t.resize(GridSize::new(size.cols, 1));
+        assert_eq!(t.selected_text(), None);
+    }
+}
+
+#[test]
+fn a_kept_view_outlives_the_start_of_its_line() {
+    let mut t = long_line_with_history(5, 'A'..='Y');
+    t.scroll_viewport_up(1);
+    assert_eq!(top_line(&t), "E".repeat(90));
+    t.resize(GridSize::new(45, 40));
+    assert!(t.scrollback_len() < 10);
+    assert_eq!(top_line(&t), "E".repeat(45));
+}
+
+#[test]
 fn a_kept_view_starts_with_the_same_line_at_every_size() {
     let text: String = (0..40)
         .map(|line| format!("line {line} is wider than a narrow pane\r\n"))

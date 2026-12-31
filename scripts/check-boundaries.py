@@ -27,6 +27,7 @@ LAYERS = {
     "noa-config": 2,
     "noa-pty": 2,
     "noa-ipc": 2,
+    "noa-remote": 2,
     "noa-widget": 2,
     "noa-render": 3,
     "noa-app": 4,

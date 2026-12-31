@@ -236,10 +236,11 @@ impl Client {
         requested_scopes: ScopeSet,
     ) -> Result<Self, ClientError> {
         require_token(token)?;
-        let socket = connect_unix_websocket(path, "/", CONNECT_TIMEOUT)?;
+        let path = std::path::absolute(path).map_err(io_error)?;
+        let socket = connect_unix_websocket(&path, "/", CONNECT_TIMEOUT)?;
         Self::hello(
             socket,
-            Endpoint::Unix(path.to_path_buf()),
+            Endpoint::Unix(path),
             token,
             requested_scopes,
             CONTROL_REQUEST_TIMEOUT,

@@ -42,6 +42,7 @@ struct TestBackend {
     /// When set, `open_attach` reports that it started and then blocks until
     /// released, to hold the server between authentication and registration.
     open_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    list_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl TestBackend {
@@ -66,6 +67,7 @@ impl TestBackend {
             resize_event,
             resize_rx,
             open_gate: Mutex::new(None),
+            list_gate: Mutex::new(None),
         }
     }
 
@@ -83,6 +85,11 @@ impl TestBackend {
 impl IpcBackend for TestBackend {
     fn list_panels(&self) -> Arc<Vec<Panel>> {
         self.listed.fetch_add(1, Ordering::SeqCst);
+        let gate = self.list_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
         Arc::new(vec![Panel {
             auto_approve: None,
             window_group_id: WireId(1),
@@ -1124,6 +1131,62 @@ fn dropping_one_of_two_servers_ends_only_its_own_connections_and_leases() {
         .recv_timeout(Duration::from_secs(30))
         .unwrap();
     assert_eq!(kept_control.attach(1).unwrap().seed(), b"synthetic-seed");
+}
+
+#[test]
+fn an_attach_token_is_redeemed_only_on_the_server_that_issued_it() {
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["attach"]);
+    let issuer = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let other = start_with_broadcaster(backend, scopes, broadcaster);
+    let mut control = Client::connect(
+        &format!("ws://127.0.0.1:{}/", issuer.port()),
+        "control-token",
+        scopes,
+    )
+    .unwrap();
+    let reservation = control.reserve_attach(1).unwrap();
+
+    let elsewhere = noa_ipc::AttachResult {
+        attach_url: format!("ws://127.0.0.1:{}/attach", other.port()),
+        attach_token: reservation.attach_token.clone(),
+    };
+    assert!(matches!(
+        noa_ipc::AttachClient::connect(1, &elsewhere),
+        Err(ClientError::AttachHandshakeFailure)
+    ));
+
+    let raw = control.open_reserved_attach(1, &reservation).unwrap();
+    assert_eq!(raw.seed(), b"synthetic-seed");
+}
+
+#[test]
+fn dropping_a_server_releases_leases_while_a_request_is_still_running() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let backend = Arc::new(TestBackend::new());
+    let broadcaster = Broadcaster::new();
+    let scopes = ScopeSet::from_strings(["read", "attach"]);
+    let kept = start_with_broadcaster(backend.clone(), scopes, broadcaster.clone());
+    let dropped = start_with_broadcaster(backend.clone(), scopes, broadcaster);
+    let mut kept_control = connect_control(kept.port(), &["attach"]);
+    let mut dropped_control = connect_control(dropped.port(), &["read", "attach"]);
+    reserve(&mut dropped_control, 2);
+
+    let (started_tx, started_rx) = bounded(1);
+    let (release_tx, release_rx) = bounded(1);
+    *backend.list_gate.lock().unwrap() = Some((started_tx, release_rx));
+    send_rpc(&mut dropped_control, 3, "noa.listPanels", json!({}));
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    drop(dropped);
+    backend
+        .detach_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let (url, token) = reserve(&mut kept_control, 2);
+    let _raw = connect_attach(&url, token);
+    release_tx.send(()).unwrap();
 }
 
 #[test]

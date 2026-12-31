@@ -365,7 +365,7 @@ impl Server {
         let connection_count = Arc::new(AtomicUsize::new(0));
         let connection_count_handle = connection_count.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
-        let attach_registry = broadcaster.attach_registry();
+        let attach_registry = broadcaster.attach_registry().for_server();
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
@@ -479,6 +479,7 @@ impl Server {
                 }
             }
             disconnect_after_grace(open_streams);
+            release_leases(attach_registry, backend);
         });
 
         Ok(ServerHandle {
@@ -491,6 +492,14 @@ impl Server {
             listener,
         })
     }
+}
+
+fn release_leases(registry: AttachRegistry, backend: Arc<dyn IpcBackend>) {
+    thread::spawn(move || {
+        for identity in registry.stop() {
+            let _ = backend.detach_attach(identity.pane, identity.generation);
+        }
+    });
 }
 
 fn disconnect_after_grace(mut open_streams: Vec<Weak<TcpStream>>) {
@@ -2067,6 +2076,9 @@ fn handle_attach(
                 ErrorCode::AttachConflict,
                 "pane already has an attach lease",
             ),
+            ReserveError::ServerStopped => {
+                RpcFail::new(ErrorCode::Internal, "server is shutting down")
+            }
         })?;
     session
         .attach_leases

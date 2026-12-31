@@ -4,6 +4,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -161,6 +162,10 @@ impl Forwarder {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
+        Self::bind(path, port)
+    }
+
+    fn bind(path: PathBuf, port: u16) -> Self {
         let listener = UnixListener::bind(&path).unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -331,6 +336,40 @@ fn an_attach_url_naming_another_port_still_attaches_through_the_socket() {
     reservation.attach_url = "ws://192.0.2.1:9/attach".to_string();
     let raw = control.open_reserved_attach(1, &reservation).unwrap();
     assert_eq!(raw.seed(), b"seed");
+}
+
+#[test]
+fn a_relative_path_names_the_same_socket_after_the_working_directory_changes() {
+    const TEST: &str = "a_relative_path_names_the_same_socket_after_the_working_directory_changes";
+    const DIRECTORIES: &str = "NOA_IPC_TEST_DIRECTORIES";
+    let Some(root) = std::env::var_os(DIRECTORIES).map(PathBuf::from) else {
+        let root = std::env::temp_dir().join(format!("noa-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(DIRECTORIES, &root)
+            .current_dir(root.join("a"))
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let (handle, _) = serve(
+        EchoBackend::new(b"seed".to_vec()),
+        Broadcaster::new(),
+        ServerConfig::DEFAULT_MAX_CONNECTIONS,
+    );
+    let connected = Forwarder::bind(root.join("a/v.sock"), handle.port());
+    let other = Forwarder::bind(root.join("b/v.sock"), handle.port());
+    let mut control = Client::connect_unix(Path::new("v.sock"), TOKEN, attach_scopes()).unwrap();
+
+    std::env::set_current_dir(root.join("b")).unwrap();
+    assert_eq!(control.attach(1).unwrap().seed(), b"seed");
+    assert_eq!(connected.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(other.accepted.load(Ordering::SeqCst), 0);
 }
 
 #[test]

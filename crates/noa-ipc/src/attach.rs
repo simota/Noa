@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -60,6 +60,7 @@ pub(crate) struct AttachReservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReserveError {
     Conflict,
+    ServerStopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +75,14 @@ enum LeasePhase {
 }
 
 struct LeaseEntry {
+    issuer: Arc<Issuer>,
     generation: u64,
     phase: LeasePhase,
+}
+
+#[derive(Default)]
+struct Issuer {
+    stopped: AtomicBool,
 }
 
 #[derive(Default)]
@@ -89,15 +96,44 @@ struct RegistryState {
 #[derive(Clone, Default)]
 pub(crate) struct AttachRegistry {
     state: Arc<Mutex<RegistryState>>,
+    issuer: Arc<Issuer>,
 }
 
 impl AttachRegistry {
+    pub fn for_server(&self) -> Self {
+        AttachRegistry {
+            state: self.state.clone(),
+            issuer: Arc::default(),
+        }
+    }
+
+    pub fn stop(&self) -> Vec<LeaseIdentity> {
+        let mut state = self.state.lock();
+        self.issuer.stopped.store(true, Ordering::Relaxed);
+        let released: Vec<LeaseIdentity> = state
+            .panes
+            .iter()
+            .filter(|(_, entry)| Arc::ptr_eq(&entry.issuer, &self.issuer))
+            .map(|(&pane, entry)| LeaseIdentity {
+                pane,
+                generation: entry.generation,
+            })
+            .collect();
+        for identity in &released {
+            remove_pane(&mut state, identity.pane);
+        }
+        released
+    }
+
     pub fn reserve(&self, pane: PaneRef) -> Result<AttachReservation, ReserveError> {
         self.reserve_at(pane, Instant::now())
     }
 
     fn reserve_at(&self, pane: PaneRef, now: Instant) -> Result<AttachReservation, ReserveError> {
         let mut state = self.state.lock();
+        if self.issuer.stopped.load(Ordering::Relaxed) {
+            return Err(ReserveError::ServerStopped);
+        }
         cleanup_expired(&mut state, now);
         if state.panes.contains_key(&pane) {
             return Err(ReserveError::Conflict);
@@ -114,6 +150,7 @@ impl AttachRegistry {
         state.panes.insert(
             pane,
             LeaseEntry {
+                issuer: self.issuer.clone(),
                 generation,
                 phase: LeasePhase::Reserved {
                     token: token.clone(),
@@ -158,6 +195,9 @@ impl AttachRegistry {
             state.tokens.remove(&token);
             return Err(AuthenticateError::Invalid);
         };
+        if !Arc::ptr_eq(&entry.issuer, &self.issuer) {
+            return Err(AuthenticateError::Invalid);
+        }
         let (generation, expires_at) = match &entry.phase {
             LeasePhase::Reserved { expires_at, .. } => (entry.generation, *expires_at),
             LeasePhase::Active => return Err(AuthenticateError::Invalid),
@@ -700,6 +740,32 @@ mod tests {
         let second_id = registry.authenticate(second.token.as_bytes()).unwrap();
         assert!(!registry.release_generation(first_id));
         assert!(registry.is_active(second_id));
+    }
+
+    #[test]
+    fn stopping_one_server_releases_its_leases_and_refuses_new_ones() {
+        let stopped = AttachRegistry::default();
+        let running = stopped.for_server();
+        let reserved = stopped.reserve(1).unwrap().identity;
+        let active = stopped.reserve(2).unwrap();
+        let active = stopped.authenticate(active.token.as_bytes()).unwrap();
+        let other = running.reserve(3).unwrap();
+
+        let mut released = stopped.stop();
+        released.sort_by_key(|identity| identity.pane);
+        assert_eq!(released, [reserved, active]);
+        assert!(!stopped.is_active(active));
+        assert!(matches!(
+            stopped.reserve(1),
+            Err(ReserveError::ServerStopped)
+        ));
+
+        assert!(running.reserve(1).is_ok());
+        assert!(running.reserve(2).is_ok());
+        assert_eq!(
+            running.authenticate(other.token.as_bytes()),
+            Ok(other.identity)
+        );
     }
 
     #[test]

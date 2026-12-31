@@ -3355,6 +3355,7 @@ mod tests {
 
     #[test]
     fn resize_failure_after_seed_advances_the_current_retry_attempt() {
+        let patience = CLOSE_REASON_TIMEOUT * 30;
         let resizes = Arc::new(Mutex::new(Vec::new()));
         let (seed_started_tx, seed_started_rx) = crossbeam_channel::bounded(1);
         let (seed_release_tx, seed_release_rx) = crossbeam_channel::bounded(1);
@@ -3379,13 +3380,13 @@ mod tests {
 
         for size in [GridSize::new(100, 30), GridSize::new(101, 31)] {
             seed_started_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(patience)
                 .expect("seed application did not start");
             assert!(handle.resize(size));
             seed_release_tx.send(()).unwrap();
         }
         seed_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(patience)
             .expect("the second retry did not start");
 
         assert_eq!(

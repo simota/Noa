@@ -54,10 +54,6 @@ impl LineMove<'_> {
         (self.old_start..self.old_start + self.old_rows.len()).contains(&point.y)
     }
 
-    fn has_a_row_between(&self, first: SelectionPoint, last: SelectionPoint) -> bool {
-        first.y < self.old_start + self.old_rows.len() && self.old_start <= last.y
-    }
-
     fn keeps_its_cells(&self) -> bool {
         cells_to_the_last_filled(self.old_rows) == cells_to_the_last_filled(self.new_rows)
     }
@@ -163,6 +159,7 @@ impl Screen {
         let ends_at_its_anchor = self
             .selection
             .is_some_and(|selection| selection.anchor != selection.normalized().0);
+        let selected_before = self.selected_text().unwrap_or_default();
         let moved = self.resize_grid(cols, rows, reflow);
         self.selection = self.retained_selection(&moved).map(|(first, last)| {
             if ends_at_its_anchor {
@@ -171,6 +168,10 @@ impl Screen {
                 Selection::new(first, last)
             }
         });
+        let selected_now = self.selected_text().unwrap_or_default();
+        if !selected_before.contains(&selected_now) {
+            self.selection = None;
+        }
         if is_scrolled_back {
             let top = moved.view.top.y.saturating_sub(moved.rows_dropped);
             self.viewport_offset = self.scrollback.len().saturating_sub(top);
@@ -384,7 +385,7 @@ impl Screen {
                     view.top = line.top(read.top);
                 }
                 if let Some((old_first, old_last)) = read.selection
-                    && line.has_a_row_between(old_first, old_last)
+                    && (line.holds(old_first) || line.holds(old_last))
                     && !line.keeps_its_cells()
                 {
                     view.selection = None;

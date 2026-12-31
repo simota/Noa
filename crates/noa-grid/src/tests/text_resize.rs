@@ -417,18 +417,43 @@ impl FixedRandom {
     }
 }
 
-fn without_line_end_spaces(text: Option<String>) -> String {
-    let text = text.unwrap_or_default();
-    let lines: Vec<&str> = text.split('\n').map(str::trim_end).collect();
-    lines.join("\n")
+#[test]
+fn a_kept_selection_is_dropped_when_its_text_would_read_differently() {
+    for (cols, text, focus, selected, new_cols) in [
+        (
+            20,
+            "\x1b[?1049hhttps://example.com/東京",
+            (3, 1),
+            "https://example.com/東京",
+            30,
+        ),
+        (
+            20,
+            "https://example.com/東京\x1b[?7l",
+            (3, 1),
+            "https://example.com/東京",
+            30,
+        ),
+        (10, "東a\t", (9, 0), "東a", 4),
+        (5, "東京   \r\nAB", (1, 2), "東京 \nAB", 12),
+    ] {
+        let mut t = run_size(cols, 4, text.as_bytes());
+        t.set_keeps_view_on_resize(true);
+        assert_eq!(select(&mut t, (0, 0), focus).as_deref(), Some(selected));
+        t.resize(GridSize::new(new_cols, 4));
+        assert_eq!(t.selected_text(), None, "{text:?}");
+    }
 }
 
-#[test]
-fn a_kept_selection_is_never_more_than_was_selected() {
+fn assert_a_kept_selection_is_a_part_of_the_first(
+    cases: usize,
+    before_text: &str,
+    after_text: &str,
+) {
     let mut random = FixedRandom(0x9E37_79B9_7F4A_7C15);
     let mut kept = 0;
-    for case in 0..4000 {
-        let text = random.text_without_repeats();
+    for case in 0..cases {
+        let text = before_text.to_owned() + &random.text_without_repeats() + after_text;
         let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
         let limit_lines = [0, 5, 100][random.below(3)];
         let mut t = Terminal::new(GridSize::new(cols as u16, rows as u16));
@@ -438,13 +463,13 @@ fn a_kept_selection_is_never_more_than_was_selected() {
         let total_rows = t.scrollback_len() + rows;
         let anchor = (random.below(cols) as u16, random.below(total_rows));
         let focus = (random.below(cols) as u16, random.below(total_rows));
-        let selected = without_line_end_spaces(select(&mut t, anchor, focus));
+        let selected = select(&mut t, anchor, focus).unwrap_or_default();
         let mut sizes = vec![(cols, rows)];
         for _ in 0..4 {
             let (cols, rows) = (random.below(30) + 1, random.below(8) + 1);
             sizes.push((cols, rows));
             t.resize(GridSize::new(cols as u16, rows as u16));
-            let now = without_line_end_spaces(t.selected_text());
+            let now = t.selected_text().unwrap_or_default();
             assert!(
                 selected.contains(&now),
                 "case {case}: {now:?} is not in {selected:?}; {text:?} {anchor:?} {focus:?} {sizes:?} history {limit_lines}"
@@ -453,6 +478,17 @@ fn a_kept_selection_is_never_more_than_was_selected() {
         }
     }
     assert!(kept > 4000, "{kept}");
+}
+
+#[test]
+fn a_kept_selection_is_never_more_than_was_selected() {
+    assert_a_kept_selection_is_a_part_of_the_first(4000, "", "");
+}
+
+#[test]
+fn a_kept_selection_is_never_more_than_was_selected_without_a_reflow() {
+    assert_a_kept_selection_is_a_part_of_the_first(8000, "\x1b[?1049h", "");
+    assert_a_kept_selection_is_a_part_of_the_first(8000, "", "\x1b[?7l");
 }
 
 #[test]

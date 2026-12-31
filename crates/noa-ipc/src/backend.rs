@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::AttachOutputSender;
 use crate::error::IpcError;
+use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
 use crate::protocol::{Panel, Row, SpawnParams, SplitDirection, TextSource};
 use crate::timeline::{TimelineCall, TimelineError};
 use crate::widget::{WidgetCall, WidgetError};
@@ -166,6 +167,19 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// Applies grid-first remote resize for an attached pane.
     fn resize_pane(&self, _pane: PaneRef, _cols: u16, _rows: u16) -> Result<(), IpcError> {
         Err(IpcError::Unsupported("resize_pane"))
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        Err(IpcError::Unsupported("list_windows"))
+    }
+
+    fn apply_layout(
+        &self,
+        _window_group: WindowRef,
+        _expected_revision: Option<u64>,
+        _change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        Err(IpcError::Unsupported("apply_layout"))
     }
 
     /// One parsed `noa.timeline.*` request (`docs/specs/board-timeline.md`

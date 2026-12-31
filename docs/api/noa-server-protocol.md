@@ -51,9 +51,9 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 
 | Scope | Methods it covers |
 |---------|-------------|
-| `read` | listPanels / getText / getGrid / subscribe / unsubscribe |
-| `control` | focusPane / newTab / split / closePane |
-| `input` | sendText; also newTab / split when their `config` runs or types something |
+| `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
+| `control` | focusPane / newTab / split / closePane / layout.apply |
+| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply |
 | `attach` | attach / detach / resizePane |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -193,8 +193,8 @@ Resizes the server-side terminal grid first and then updates the PTY winsize. A 
 
 | params | type | required | description |
 |--------|----|------|------|
-| `events` | (`"state_changed"` \| `"output"`)[] | ✓ | event types to subscribe to |
-| `paneIds` | string[] | — | omitted = all panels. When given, filters both `state_changed` and `output` events to this set |
+| `events` | (`"state_changed"` \| `"output"` \| `"layout"`)[] | ✓ | event types to subscribe to |
+| `paneIds` | string[] | — | omitted = all panels. When given, filters `state_changed`, `output` and `layout` events to this set |
 
 result: `{"subscriptionId":"1"}`
 
@@ -203,6 +203,56 @@ result: `{"subscriptionId":"1"}`
 ### noa.unsubscribe (requires read)
 
 params: `{"subscriptionId":"1"}` / result: `{"ok":true}`
+
+### Window layout (capability `remoteWindowsV1`)
+
+Without the capability in `noa.hello`, both methods return `-32018`.
+
+#### noa.windows.list (requires read)
+
+params: `{}` / result: `{"windows":[WindowLayout]}`
+
+```json
+{
+  "windowGroupId": "1", "revision": 7,
+  "tabs": [{
+    "windowId": "10", "title": "build", "operatedBy": "office-mbp", "autoApprove": false,
+    "root": {
+      "orientation": "horizontal", "ratio": 0.5,
+      "first": { "paneId": "11", "cols": 80, "rows": 24 },
+      "second": { "paneId": "12", "cols": 80, "rows": 24 }
+    },
+    "floats": [{
+      "paneId": "14", "cols": 40, "rows": 10,
+      "x": 0.125, "y": 0.75, "w": 0.25, "h": 0.5, "state": "normal"
+    }]
+  }]
+}
+```
+
+- `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
+- `operatedBy` names the device that types into the tab. Absent means the host itself.
+- A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
+- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`.
+
+#### noa.layout.apply (requires control)
+
+params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","windowId":"10"}}` / result: `{"revision":8}`, with `paneId` when the change created a pane.
+
+| `change.type` | other fields |
+|---|---|
+| `setRatio` | `windowId`, `path` (from the root, at most 32 of `"first"` \| `"second"`), `ratio` (0 to 1) |
+| `equalize` | `windowId` |
+| `moveTab` | `windowId`, `by` (signed integer) |
+| `moveTabToNewWindow` | `windowId` |
+| `movePane` | `paneId`, `targetPaneId`, `edge` (`left` \| `right` \| `up` \| `down`) |
+| `setTitle` | `windowId`, `title` (at most 1024 bytes, or `null` to clear it; required) |
+| `setAutoApprove` | `windowId`, `on` (`true` also needs `input`) |
+| `float` | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
+| `newTab` / `newWindow` | `fromPaneId` |
+| `split` | `fromPaneId`, `side` (`left` \| `right` \| `up` \| `down`) |
+
+`expectedRevision` is required for `setRatio` and optional elsewhere. One that is not the window's current revision returns `-32021` with `"data":{"revision":<current>}`, and nothing changes. A value outside the limits above returns `-32602`; a number JSON cannot hold, such as `1e999`, is a parse error (`-32700`).
 
 ### Repository widgets (capability `repoWidgetsV1`)
 
@@ -324,6 +374,18 @@ Delivers **only the Panels that changed or were added** when panel metadata chan
 
 Delivers panel-output updates as **only the visible rows that changed, coalesced at ≥16ms intervals** (with color runs). `coordinateGeneration` and `Row.row` use the same coordinate space as `noa.getGrid`. Ignore the lines and refetch the tail if the generation differs from the cached grid. Treat each row as a full replacement, not a patch.
 
+### noa.layout
+
+```json
+{"jsonrpc":"2.0","method":"noa.layout","params":{"windows":[WindowLayout],"removedWindowGroupIds":["3"],"dropped":false}}
+```
+
+Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. A newer layout of a window replaces one still queued for the connection.
+
+With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` once: when the last of those panes leaves its splits, when the last of them leaves its floats and none is in its splits, or when it closes with one of them. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
+
+`"dropped":true` means an older layout was lost: call `noa.windows.list` again. It is set only for a lost layout, and arrives in a `noa.layout` of its own, with no windows, when no other layout is queued.
+
 ### The dropped marker
 
 When the subscription queue overflows, the oldest notifications are dropped and the next notification of that same type carries `"dropped":true` (only appears when true). On receiving it, it's recommended to refetch the full state of that subscription via `listPanels` / `getGrid`.
@@ -395,8 +457,10 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
 | `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written |
 | `-32011` | limit reached: a spawn over its `maxChildren` |
+| `-32018` | unsupported: the server does not have the capability this method needs |
 | `-32019` | widget conflict: stale revision, changed request payload, another consumer, or incompatible lifecycle |
 | `-32020` | widget instance or owner pane not found |
+| `-32021` | stale layout revision; `data.revision` is the window's current one |
 
 WebSocket close codes: `1008` (an `Origin` that is not allowed, or an attach handshake failure), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 

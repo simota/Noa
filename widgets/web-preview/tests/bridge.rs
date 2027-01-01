@@ -1,0 +1,166 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use web_preview::paths;
+
+const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
+const LONG: Duration = Duration::from_secs(60);
+const SEVERAL_MIB: usize = 6 * 1024 * 1024;
+
+struct Place {
+    directory: TempDir,
+    repo: PathBuf,
+}
+
+impl Place {
+    fn new() -> Self {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let repo = directory.path().canonicalize().unwrap().join("a repo");
+        std::fs::create_dir(&repo).unwrap();
+        Self { directory, repo }
+    }
+
+    fn listen(&self) -> UnixListener {
+        // SAFETY: geteuid has no arguments and accesses no caller memory.
+        let user = unsafe { libc::geteuid() };
+        let base = self.directory.path().canonicalize().unwrap();
+        let run = base.join(format!("noa-web-preview-{user}"));
+        paths::private_dir(&run).unwrap();
+        UnixListener::bind(run.join(format!("{}.sock", paths::key_of(&self.repo)))).unwrap()
+    }
+
+    fn bridge(&self, directory: &Path, state: &Path) -> Child {
+        let mut argument = std::ffi::OsString::from("--dir=");
+        argument.push(directory);
+        Command::new(CONTROL)
+            .arg("bridge")
+            .arg(argument)
+            .env("NOA_WEB_PREVIEW_RUNTIME_DIR", self.directory.path())
+            .env("NOA_WEB_PREVIEW_STATE_DIR", state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn joined(&self) -> (Child, BufReader<ChildStdout>, UnixStream) {
+        let listener = self.listen();
+        let mut bridge = self.bridge(&self.repo, &self.directory.path().join("state"));
+        let (service, _) = listener.accept().unwrap();
+        for limit in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
+            limit(&service, Some(LONG)).unwrap();
+        }
+        let mut output = BufReader::new(bridge.stdout.take().unwrap());
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let greeting: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(greeting, json!({"version": 1, "identity": self.repo}));
+        (bridge, output, service)
+    }
+
+    fn refusal(&self, directory: &Path, state: &Path) -> String {
+        let output = self.bridge(directory, state).wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(printed.lines().count(), 1, "{printed}");
+        let printed: Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(printed["version"], 1);
+        assert_eq!(printed.as_object().unwrap().len(), 2);
+        printed["error"].as_str().unwrap().to_owned()
+    }
+}
+
+fn ended(mut bridge: Child) -> ExitStatus {
+    let deadline = Instant::now() + LONG;
+    loop {
+        if let Some(status) = bridge.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            bridge.kill().unwrap();
+            panic!("the bridge outlived its side");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn several_mib(seed: usize) -> Vec<u8> {
+    (0..SEVERAL_MIB)
+        .map(|at| (at.wrapping_mul(31).wrapping_add(seed) >> 3) as u8)
+        .collect()
+}
+
+#[test]
+fn the_process_carries_bytes_both_ways_at_once_and_ends_with_its_input() {
+    let place = Place::new();
+    let (mut bridge, mut output, service) = place.joined();
+    let (asked, answered) = (several_mib(1), several_mib(2));
+    let mut input = bridge.stdin.take().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| (&service).write_all(&answered).unwrap());
+        scope.spawn(|| input.write_all(&asked).unwrap());
+        scope.spawn(|| {
+            let mut heard = vec![0; SEVERAL_MIB];
+            (&service).read_exact(&mut heard).unwrap();
+            assert!(heard == asked);
+        });
+        let mut heard = vec![0; SEVERAL_MIB];
+        output.read_exact(&mut heard).unwrap();
+        assert!(heard == answered);
+    });
+    drop(input);
+    assert!(ended(bridge).success());
+    assert_eq!((&service).read(&mut [0]).unwrap(), 0);
+    assert_eq!(output.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn the_process_ends_with_the_service_although_its_input_is_open() {
+    let place = Place::new();
+    let (mut bridge, mut output, service) = place.joined();
+    let input = bridge.stdin.take();
+    (&service).write_all(b"last words").unwrap();
+    drop(service);
+    let mut heard = String::new();
+    output.read_to_string(&mut heard).unwrap();
+    assert_eq!(heard, "last words");
+    assert!(ended(bridge).success());
+    drop(input);
+}
+
+#[test]
+fn the_process_ends_with_its_input_although_nobody_reads_its_output() {
+    let place = Place::new();
+    let (mut bridge, output, service) = place.joined();
+    service
+        .set_write_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    while (&service).write_all(&[0; 64 * 1024]).is_ok() {}
+    drop(bridge.stdin.take());
+    assert!(ended(bridge).success());
+    drop(output);
+}
+
+#[test]
+fn a_directory_that_is_not_there_is_an_error_line() {
+    let place = Place::new();
+    let missing = place.repo.join("missing");
+    let told = place.refusal(&missing, &place.directory.path().join("state"));
+    assert!(told.contains("missing"), "{told}");
+}
+
+#[test]
+fn a_service_that_cannot_start_is_an_error_line() {
+    let place = Place::new();
+    let no_directory = place.repo.join("file");
+    std::fs::write(&no_directory, "").unwrap();
+    let told = place.refusal(&place.repo, &no_directory);
+    assert!(told.contains("開始できませんでした"), "{told}");
+}

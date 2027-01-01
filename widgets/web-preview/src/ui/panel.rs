@@ -35,6 +35,7 @@ pub(crate) struct BodyOnShow {
 }
 
 pub(crate) struct UiState {
+    pub far_host: Option<String>,
     pub view: Option<SessionView>,
     pub lost: Option<String>,
     pub mode: Mode,
@@ -110,7 +111,8 @@ impl UiState {
 
     pub fn forget_a_still_that_is_gone(&mut self) {
         let is_there = |(id, side): &(u64, Side)| {
-            self.mode == Mode::Browse
+            self.far_host.is_none()
+                && self.mode == Mode::Browse
                 && self.selected == Some(*id)
                 && self.frame_of(*side).is_some()
         };

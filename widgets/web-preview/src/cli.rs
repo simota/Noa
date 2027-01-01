@@ -79,12 +79,13 @@ Usage:
   web-preview-control tab (select | close) ID
   web-preview-control close
   web-preview-control serve [--browser PATH]
+  web-preview-control bridge --dir=PATH
 
 UNTIL is (--until-selector S [--state present|visible|gone] | --until-url-path PATH)
 [--timeout-secs N].
 
-Every command takes --repo PATH, which defaults to the current directory. One
-worktree has one session, shared with the Web Preview window.
+Every command but bridge takes --repo PATH, which defaults to the current
+directory. One worktree has one session, shared with the Web Preview window.
 
 A session has up to 10 tabs in one browser: they share cookies and storage, and
 a page reaches the ones it opened. A page that opens a window gets a new tab,
@@ -99,8 +100,12 @@ is. The last tab cannot be closed: close ends the session.
 open starts the session if there is none, opens URL and waits for the load, 30
 seconds unless --timeout-secs says otherwise. URL is http, https or, inside a
 Git worktree, a file: URL in that worktree. status prints \"running\": false
-without a session. Every other command but serve needs a session. A session
+without a session. Every other command but serve and bridge needs a session. A session
 without a window ends 15 minutes after the last command.
+
+bridge joins its stdin and stdout to the session of PATH for a Web Preview window
+on another Mac, and starts the session if there is none. It takes no other
+option, prints one line of JSON of its own, and ends with either side.
 
 screenshot prints the absolute path of a PNG; --out copies it to a file that
 must not exist yet. record start answers once the first picture is taken, and

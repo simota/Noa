@@ -896,6 +896,7 @@ mod tests {
             let mut tree = UiTree::new();
             let root = tree.insert(None, Container::column());
             let state = UiState {
+                far_host: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Browse,

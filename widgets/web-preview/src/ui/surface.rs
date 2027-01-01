@@ -4,6 +4,10 @@ use web_preview::frame::Rgba;
 
 pub(crate) const CAN_SHOW_PAGES: bool = native::CAN_SHOW_PAGES;
 
+pub(super) fn name_the_window(title: &str) {
+    native::name_the_window(title);
+}
+
 pub(crate) struct Surface {
     placed: Option<Rect>,
     native: native::Layer,
@@ -69,6 +73,7 @@ mod native {
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
         CGImageAlphaInfo, kCGColorSpaceSRGB,
     };
+    use objc2_foundation::NSString;
     use objc2_quartz_core::{CALayer, CATransaction};
     use web_preview::frame::Rgba;
 
@@ -133,6 +138,20 @@ mod native {
         }
     }
 
+    pub fn name_the_window(title: &str) {
+        let window = MainThreadMarker::new().and_then(own_window);
+        if let Some((_, window)) = window {
+            window.setTitle(&NSString::from_str(title));
+        }
+    }
+
+    fn own_window(main: MainThreadMarker) -> Option<(Retained<CALayer>, Retained<NSWindow>)> {
+        NSApplication::sharedApplication(main)
+            .windows()
+            .iter()
+            .find_map(|window| Some((window.contentView()?.layer()?, window)))
+    }
+
     fn at_once(change: impl FnOnce()) {
         CATransaction::begin();
         CATransaction::setDisableActions(true);
@@ -155,10 +174,7 @@ mod native {
     fn layer_in_the_window(
         main: MainThreadMarker,
     ) -> Option<(Retained<CALayer>, Retained<NSWindow>)> {
-        let (below, window) = NSApplication::sharedApplication(main)
-            .windows()
-            .iter()
-            .find_map(|window| Some((window.contentView()?.layer()?, window)))?;
+        let (below, window) = own_window(main)?;
         let layer = CALayer::new();
         layer.setZPosition(ABOVE_THE_WINDOW_CONTENT);
         below.addSublayer(&layer);
@@ -218,6 +234,8 @@ mod native {
     use web_preview::frame::Rgba;
 
     pub const CAN_SHOW_PAGES: bool = false;
+
+    pub fn name_the_window(_title: &str) {}
 
     #[derive(Default)]
     pub struct Layer;

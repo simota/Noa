@@ -335,23 +335,10 @@ impl Screen {
     /// Placements projected into the current viewport (non-virtual, intersecting
     /// the visible rows), sorted by z ascending for back-to-front compositing.
     pub fn visible_kitty_placements(&self) -> Vec<VisibleKittyPlacement> {
-        self.kitty_placements_seen_from(self.rows_evicted + self.visible_row_base())
-    }
-
-    pub(crate) fn live_area_shows_a_picture(&self) -> bool {
-        let shows_a_placeholder = || {
-            self.kitty_placements.iter().any(|p| p.is_virtual)
-                && (0..self.grid.len()).any(|y| !scan_row(&self.grid[y].cells).is_empty())
-        };
-        let live_top = self.live_area_abs_top();
-        !self.kitty_placements_seen_from(live_top).is_empty() || shows_a_placeholder()
-    }
-
-    fn kitty_placements_seen_from(&self, top_abs_row: usize) -> Vec<VisibleKittyPlacement> {
         if self.kitty_placements.is_empty() {
             return Vec::new();
         }
-        let base_abs = top_abs_row as i64;
+        let base_abs = (self.rows_evicted + self.visible_row_base()) as i64;
         let mut out: Vec<VisibleKittyPlacement> = self
             .kitty_placements
             .iter()

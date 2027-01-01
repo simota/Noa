@@ -610,11 +610,81 @@ fn a_picture_larger_than_a_viewer_may_owe_arrives_as_a_whole() {
         assert_eq!(shown, pictures_of(&host.terminal));
         assert_eq!(host.host.repaints.load(Ordering::Acquire), 0);
 
-        host.program.write(&b"\r\n".repeat(2 * SIZE.rows as usize));
+        host.program.write(b"\x1b_Ga=d,d=A\x1b\\");
         assert!(pictures_of(&host.terminal).is_empty());
         repaint_with(&mut host, &viewer, "$ ");
         viewer.leave();
     }
+}
+
+fn a_host_and_a_viewer_with_pictures() -> (HostPane, Viewer) {
+    let host = HostPane::start();
+    let viewer = host.view();
+    for terminal in [&host.terminal, &viewer.terminal] {
+        terminal.lock().set_pixel_metrics(10, 20, 800, 480);
+    }
+    (host, viewer)
+}
+
+const PICTURE_SENT: &[u8] = b"\x1b_Ga=t,f=24,s=1,v=1,i=7;AQID\x1b\\";
+const PICTURE_SHOWN: &[u8] = b"\x1b_Ga=p,i=7\x1b\\";
+
+#[test]
+fn no_output_is_dropped_while_a_pane_holds_a_picture_wherever_it_is() {
+    let shown = [PICTURE_SENT, PICTURE_SHOWN].concat();
+    let under_a_program_on_the_other_screen = [&shown, &b"\x1b[?1049h"[..]].concat();
+    let above_what_scrolls = [&shown, &b"\x1b[2;24r\x1b[2;1H"[..]].concat();
+    for (before, after) in [
+        (
+            &under_a_program_on_the_other_screen[..],
+            &b"\x1b[?1049l"[..],
+        ),
+        (PICTURE_SENT, PICTURE_SHOWN),
+        (&above_what_scrolls, b""),
+    ] {
+        let (mut host, viewer) = a_host_and_a_viewer_with_pictures();
+        host.program.write(before);
+        let held = viewer.terminal.lock();
+        write_little_text_in_many_bytes(&mut host.program);
+        drop(held);
+        host.program.write(after);
+        host.program.write(b"$ ");
+        host.wait_until_seen_by(&viewer);
+        assert_eq!(host.host.repaints.load(Ordering::Acquire), 0);
+        assert_eq!(pictures_of(&viewer.terminal).len(), 1);
+        assert_eq!(pictures_of(&viewer.terminal), pictures_of(&host.terminal));
+
+        host.program.write(b"\x1b_Ga=d,d=I,i=7\x1b\\");
+        repaint_with(&mut host, &viewer, "$ ");
+        assert!(pictures_of(&viewer.terminal).is_empty());
+        viewer.leave();
+    }
+}
+
+#[test]
+fn a_picture_shown_after_dropped_output_stays_when_the_window_changes_its_size() {
+    let (mut host, viewer) = a_host_and_a_viewer_with_pictures();
+    host.host.history_is_withheld.store(true, Ordering::Release);
+    repaint_with(&mut host, &viewer, "$ ");
+    let repaints = host.host.repaints.load(Ordering::Acquire);
+    host.program.write(b"\x1b[2J\x1b[H");
+    host.program.write(&[PICTURE_SENT, PICTURE_SHOWN].concat());
+    host.program.write(b"with a picture ");
+    host.wait_until_seen_by(&viewer);
+
+    let size = GridSize::new(60, 20);
+    viewer.resize_as_the_window_does(size);
+    wait_until("the resize reaches the host", || {
+        host.terminal.lock().size == size
+    });
+    assert!(viewer.handle.send_input(b"typed after the resize".to_vec()));
+    host.typed.recv_timeout(PATIENCE).unwrap();
+    host.program.write(b"and another size");
+    host.wait_until_seen_by(&viewer);
+    assert_eq!(host.host.repaints.load(Ordering::Acquire), repaints);
+    assert_eq!(pictures_of(&viewer.terminal).len(), 1);
+    assert_eq!(pictures_of(&viewer.terminal), pictures_of(&host.terminal));
+    viewer.leave();
 }
 
 #[test]

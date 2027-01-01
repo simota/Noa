@@ -1197,15 +1197,19 @@ impl AttachClient {
         if self.applied_bytes == self.acknowledged_bytes {
             return Ok(());
         }
-        self.send_acknowledgement(false)
+        self.send_acknowledgement(false, false)
     }
 
     pub fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), ClientError> {
         self.applied_bytes += unapplied_bytes as u64;
-        self.send_acknowledgement(true)
+        self.send_acknowledgement(true, unapplied_bytes == 0)
     }
 
-    fn send_acknowledgement(&mut self, asks_for_a_repaint: bool) -> Result<(), ClientError> {
+    fn send_acknowledgement(
+        &mut self,
+        asks_for_a_repaint: bool,
+        unless_beside_a_picture: bool,
+    ) -> Result<(), ClientError> {
         if !self.acknowledges {
             self.acknowledged_bytes = self.applied_bytes;
             return Ok(());
@@ -1213,8 +1217,9 @@ impl AttachClient {
         let acknowledgement = AttachAcknowledgement {
             applied_bytes: self.applied_bytes,
             asks_for_a_repaint,
+            unless_beside_a_picture,
         };
-        let text = serde_json::to_string(&acknowledgement).expect("a number and a flag serialize");
+        let text = serde_json::to_string(&acknowledgement).expect("a number and flags serialize");
         self.socket
             .send(Message::Text(text))
             .map_err(ClientError::transport)?;

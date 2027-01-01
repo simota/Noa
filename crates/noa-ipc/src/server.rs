@@ -1372,7 +1372,7 @@ fn run_acknowledged_loop(
                     );
                 };
                 if acknowledgement.asks_for_a_repaint {
-                    receiver.leave_behind();
+                    receiver.leave_behind(acknowledgement.unless_beside_a_picture);
                 }
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {}

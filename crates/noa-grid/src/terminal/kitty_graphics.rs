@@ -1,6 +1,6 @@
 use crate::kitty::{KittyError, KittyImage, TransmitStep};
 use crate::kitty_placeholder::scan_row;
-use crate::screen::{KittyParent, KittyPlacement, VisibleKittyPlacement};
+use crate::screen::{KittyParent, KittyPlacement, Screen, VisibleKittyPlacement};
 use crate::sixel;
 use noa_vt::{KittyAction, KittyDelete, KittyGraphicsCommand, SixelGraphicsCommand};
 use std::collections::HashMap;
@@ -549,12 +549,15 @@ impl Terminal {
         self.active().visible_kitty_placements()
     }
 
-    pub fn shows_a_picture(&self) -> bool {
-        self.active().live_area_shows_a_picture()
+    pub fn stores_a_picture(&self) -> bool {
+        let has_placements = |screen: &Screen| !screen.kitty_placements.is_empty();
+        self.kitty_images.ids().next().is_some()
+            || has_placements(&self.primary)
+            || self.alt.as_ref().is_some_and(has_placements)
     }
 
-    pub fn is_between_the_chunks_of_a_picture(&self) -> bool {
-        self.kitty_images.transfer_in_progress()
+    pub fn bytes_of_an_unfinished_picture(&self) -> Option<usize> {
+        self.kitty_images.transferred_bytes()
     }
 
     /// Placements synthesized from Unicode placeholder cells (`U+10EEEE`) that

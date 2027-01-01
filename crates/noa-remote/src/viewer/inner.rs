@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use super::board::{Board, Paused, Target, Ticket};
 use super::directory::SessionDir;
+use super::forwards::Forwards;
 use super::master::{CONTROL, NotUp, wait_until_up};
 use super::stream::{Complaints, Lines};
 use super::{Connected, Reason, Token};
@@ -26,6 +27,7 @@ const HELLO_VERSION: u32 = 1;
 
 pub(super) fn run(board: &Board, name: &DeviceName, ticket: Ticket) {
     let mut backoff = Backoff::new();
+    let mut forwards = Forwards::default();
     while let Some(target) = board.wait_for_target(name, ticket) {
         let spur = target.spur;
         let attempt = Attempt {
@@ -38,7 +40,7 @@ pub(super) fn run(board: &Board, name: &DeviceName, ticket: Ticket) {
         let reason = match attempt.connect() {
             Ok(mut connection) => {
                 let since = Instant::now();
-                let reason = attempt.watch(&mut connection);
+                let reason = attempt.watch(&mut connection, &mut forwards);
                 up = since.elapsed();
                 reason
             }
@@ -193,10 +195,19 @@ impl Attempt<'_> {
         }
     }
 
-    fn watch(&self, connection: &mut Connection) -> Reason {
+    fn watch(&self, connection: &mut Connection, forwards: &mut Forwards) -> Reason {
+        forwards.restore(&connection.link);
         while self.stays(POLL) {
             if let Some(reason) = connection.end() {
                 return reason;
+            }
+            while let Some(asked) = self.board.next_asked_forward(self.name, self.ticket) {
+                let local = forwards.local_port(asked.port, &connection.link);
+                let is_lost = local == Err(Reason::Lost);
+                let _ = asked.answer.send(local);
+                if is_lost {
+                    break;
+                }
             }
         }
         Reason::Lost

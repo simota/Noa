@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,6 +52,12 @@ struct Known {
 struct Slot {
     ticket: Ticket,
     link: Link,
+    asked: VecDeque<AskedForward>,
+}
+
+pub(super) struct AskedForward {
+    pub(super) port: NonZeroU16,
+    pub(super) answer: Sender<Result<u16, Reason>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +102,11 @@ impl State {
             && slot.ticket == ticket
             && slot.link != link
         {
+            if let Link::Down(reason) = &link {
+                for asked in slot.asked.drain(..) {
+                    let _ = asked.answer.send(Err(reason.clone()));
+                }
+            }
             slot.link = link;
             self.tell(Notice::LinkChanged(name.clone()));
         }
@@ -271,7 +284,13 @@ impl Board {
         }
         let ticket = Ticket(state.number());
         let link = Link::Down(Reason::Connecting);
-        state.links.insert(name.clone(), Slot { ticket, link });
+        let asked = VecDeque::new();
+        let slot = Slot {
+            ticket,
+            link,
+            asked,
+        };
+        state.links.insert(name.clone(), slot);
         state.tell(Notice::LinkChanged(name.clone()));
         Ok(Some(ticket))
     }
@@ -288,6 +307,34 @@ impl Board {
             Some(slot) => slot.link.clone(),
             None => Link::Down(Reason::NotConnected),
         }
+    }
+
+    pub(super) fn ask_for_forward(
+        &self,
+        name: &DeviceName,
+        port: NonZeroU16,
+    ) -> Receiver<Result<u16, Reason>> {
+        let (answer, answered) = mpsc::channel();
+        if let Some(slot) = self.state().links.get_mut(name) {
+            match &slot.link {
+                Link::Up(_) => slot.asked.push_back(AskedForward { port, answer }),
+                Link::Down(reason) => {
+                    let _ = answer.send(Err(reason.clone()));
+                }
+            }
+            self.changed.notify_all();
+        }
+        answered
+    }
+
+    pub(super) fn next_asked_forward(
+        &self,
+        name: &DeviceName,
+        ticket: Ticket,
+    ) -> Option<AskedForward> {
+        let mut state = self.state();
+        let slot = state.links.get_mut(name)?;
+        (slot.ticket == ticket).then(|| slot.asked.pop_front())?
     }
 
     pub(super) fn wait_for_change(&self, name: &DeviceName, from: &Link, within: Duration) -> Link {
@@ -508,6 +555,7 @@ pub(super) mod tests {
     use std::path::Path;
     use std::thread;
 
+    use super::super::{Forwarding, Token};
     use super::*;
     use crate::ssh::testing::TempDir;
     use crate::ssh::{Client, DeviceKey, PrivateDir};
@@ -788,6 +836,54 @@ pub(super) mod tests {
 
         fixture.hub_is_down();
         assert_eq!(fixture.reason("home"), Reason::HubUnreachable);
+    }
+
+    #[test]
+    fn a_forward_is_asked_of_a_link_that_is_up_and_every_question_is_answered() {
+        let fixture = Fixture::new();
+        fixture.approve("home", 'B');
+        let (home, port) = (device("home"), NonZeroU16::new(3000).unwrap());
+        let ask = || Forwarding(fixture.board.ask_for_forward(&home, port));
+        assert_eq!(ask().wait(), Err(Reason::NotConnected));
+
+        fixture.hub_is_up(&[("home", 'B', true)]);
+        let ticket = fixture.connect("home");
+        let target = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
+        let next = || fixture.board.next_asked_forward(&home, ticket);
+        assert_eq!(ask().wait(), Err(Reason::Connecting));
+        assert!(next().is_none());
+
+        let connected = Connected {
+            socket: "/s".into(),
+            token: Token("t".to_owned()),
+        };
+        fixture.board.is_up(&home, ticket, &target, connected);
+        let (answered, left) = (ask(), ask());
+        let asked = next().unwrap();
+        assert_eq!(asked.port, port);
+        asked.answer.send(Ok(3001)).unwrap();
+        assert_eq!(answered.wait(), Ok(3001));
+        fixture.board.is_down(&home, ticket, &target, Reason::Lost);
+        assert_eq!(left.wait(), Err(Reason::Lost));
+        assert!(next().is_none());
+    }
+
+    #[test]
+    fn a_disconnect_answers_a_question_for_a_forward() {
+        let fixture = Fixture::new();
+        fixture.approve("home", 'B');
+        fixture.hub_is_up(&[("home", 'B', true)]);
+        let (home, ticket) = (device("home"), fixture.connect("home"));
+        let target = fixture.target("home").unwrap_or_else(|why| panic!("{why}"));
+        let connected = Connected {
+            socket: "/s".into(),
+            token: Token("t".to_owned()),
+        };
+        fixture.board.is_up(&home, ticket, &target, connected);
+        let port = NonZeroU16::new(3000).unwrap();
+        let left = Forwarding(fixture.board.ask_for_forward(&home, port));
+        fixture.board.disconnect(&home);
+        assert_eq!(left.wait(), Err(Reason::NotConnected));
     }
 
     #[test]

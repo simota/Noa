@@ -1,12 +1,15 @@
 mod board;
 mod directory;
+mod forwards;
 mod inner;
 mod master;
 mod outer;
 mod stream;
 
 use std::fmt;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -121,6 +124,14 @@ pub enum ConnectError {
     Trust(#[from] TrustError),
 }
 
+pub struct Forwarding(Receiver<Result<u16, Reason>>);
+
+impl Forwarding {
+    pub fn wait(self) -> Result<u16, Reason> {
+        self.0.recv().unwrap_or(Err(Reason::NotConnected))
+    }
+}
+
 pub struct Viewer;
 
 impl Viewer {
@@ -179,6 +190,10 @@ impl ViewerHandle {
 
     pub fn wait_for_change(&self, name: &DeviceName, from: &Link, within: Duration) -> Link {
         self.board.wait_for_change(name, from, within)
+    }
+
+    pub fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
+        Forwarding(self.board.ask_for_forward(name, port))
     }
 
     pub fn wake(&self) {

@@ -521,7 +521,7 @@ impl Session {
             expected_revision: Some(revision),
             change,
         };
-        self.device.send(params, Asked::Other);
+        self.device.send(params, Asked::Other { tab: 10 });
         loop {
             match self.news.recv_timeout(PATIENCE).unwrap() {
                 News::Event(event) => assert_eq!(self.device.hear(event, &mut self.desk), None),

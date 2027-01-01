@@ -32,7 +32,7 @@ pub(in crate::app) enum HostOrder {
 pub(super) enum Asked {
     Ratio { tab: HostTabId },
     TabToNewWindow { tab: HostTabId },
-    Other,
+    Other { tab: HostTabId },
 }
 
 pub(super) struct Answer {
@@ -192,7 +192,7 @@ impl MirroredDevice {
                 self.on_the_way.tabs.push(id);
                 Asked::TabToNewWindow { tab: id }
             }
-            _ => Asked::Other,
+            _ => Asked::Other { tab: id },
         };
         let params = ApplyLayoutParams {
             window_group_id: window.into(),
@@ -264,7 +264,11 @@ impl MirroredDevice {
 
     pub(super) fn answered(&mut self, answer: Answer, desk: &mut impl Desk) -> Option<String> {
         let Answer { asked, result } = answer;
-        if let Asked::Ratio { tab } = asked {
+        let (Asked::Ratio { tab } | Asked::TabToNewWindow { tab } | Asked::Other { tab }) = asked;
+        if result.is_err() {
+            self.dividers.forget(tab);
+        }
+        if let Asked::Ratio { .. } = asked {
             let answered_revision = match &result {
                 Ok(applied) => Some(applied.revision),
                 Err(ApplyError::Stale { current }) => Some(*current),
@@ -274,17 +278,16 @@ impl MirroredDevice {
                 (Some(sent), Some(_)) => sent.answered_revision = answered_revision,
                 (sent, _) => *sent = None,
             }
-            if result.is_err() {
-                self.dividers.forget(tab);
-                if let Some(here) = self.tabs.get(&tab) {
-                    desk.stop_divider_drag(here.tab);
-                }
+            if result.is_err()
+                && let Some(here) = self.tabs.get(&tab)
+            {
+                desk.stop_divider_drag(here.tab);
             }
         }
         let applied = match result {
             Ok(applied) => applied,
             Err(error) => {
-                if let Asked::TabToNewWindow { tab } = asked {
+                if let Asked::TabToNewWindow { .. } = asked {
                     let tabs = &mut self.on_the_way.tabs;
                     if let Some(at) = tabs.iter().position(|waiting| *waiting == tab) {
                         tabs.remove(at);

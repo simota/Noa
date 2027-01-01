@@ -65,7 +65,7 @@ impl Bench {
             pane_id: Some(pane.into()),
             revision: 2,
         });
-        assert_eq!(self.answer(Asked::Other, result), None);
+        assert_eq!(self.answer(Asked::Other { tab: 10 }, result), None);
     }
 
     fn drag_to(&mut self, ratio: f32) {
@@ -603,6 +603,60 @@ fn a_refused_ratio_leaves_the_waiting_ratio_of_another_tab_alone() {
 }
 
 #[test]
+fn any_refused_change_drops_the_waiting_ratios_of_its_own_tab_only() {
+    let layout = |revision, ratio| {
+        vec![window(
+            1,
+            revision,
+            vec![
+                tab(10, split_at(ratio, pane(1), pane(2))),
+                tab(20, split(pane(3), pane(4))),
+            ],
+        )]
+    };
+    let beside_2 = HostOrder::MovePane {
+        target: 2,
+        edge: Direction::Up,
+    };
+    for order in [
+        HostOrder::MoveTabToNewWindow,
+        HostOrder::MoveTab(1),
+        HostOrder::NewTab,
+        HostOrder::NewWindow,
+        HostOrder::SetTitle(None),
+        HostOrder::ToggleAutoApprove,
+        HostOrder::Float(FloatAction::New),
+        HostOrder::Split(Direction::Right),
+        HostOrder::EqualizeSplits,
+        beside_2,
+    ] {
+        let mut bench = Bench::showing(layout(1, 0.5));
+        let start = Instant::now();
+        bench.drag_to(0.25);
+        bench.device.send_due_ratio(start);
+        bench.answer(RATIO, applied(2));
+        bench.hear(layout(2, 0.25));
+        bench.sent();
+
+        bench.order(1, order.clone());
+        let (_, asked) = bench.sent().remove(0);
+        bench.drag_to(0.375);
+        bench.drag_in_the_tab_of(3, 0.75);
+        bench.device.send_due_ratio(start);
+        assert_eq!(bench.sent_ratios_by_tab(), [], "{order:?}");
+        let message = "its search has the keyboard".to_owned();
+        let refused = Err(ApplyError::Refused { message });
+        assert!(bench.answer(asked, refused).is_some());
+
+        bench.device.send_due_ratio(start + Duration::from_secs(1));
+        assert_eq!(bench.sent_ratios_by_tab(), [(20, 0.75)], "{order:?}");
+        bench.answer(Asked::Ratio { tab: 20 }, applied(2));
+        bench.device.send_due_ratio(start + Duration::from_secs(2));
+        assert_eq!(bench.sent_ratios_by_tab(), [], "{order:?}");
+    }
+}
+
+#[test]
 fn a_ratio_that_waits_when_the_device_goes_away_is_not_sent_when_it_is_back() {
     let mut bench = Bench::showing(two_panes(1, 0.5));
     let start = Instant::now();
@@ -739,7 +793,7 @@ fn the_last_ratio_of_each_divider_is_sent_when_two_are_dragged_in_turn() {
 #[test]
 fn a_person_reads_why_nothing_changed() {
     let mut bench = Bench::showing(two_panes(1, 0.5));
-    let said = |bench: &mut Bench, error| bench.answer(Asked::Other, Err(error));
+    let said = |bench: &mut Bench, error| bench.answer(Asked::Other { tab: 10 }, Err(error));
     for (error, text) in [
         (
             ApplyError::Stale { current: 9 },

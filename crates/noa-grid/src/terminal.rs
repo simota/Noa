@@ -736,6 +736,10 @@ impl Terminal {
         }
     }
 
+    pub fn history_row_limit(&self) -> usize {
+        self.primary.history_row_limit()
+    }
+
     pub fn history_page(&self, space: u64, end: usize, max_bytes: usize) -> HistoryPage {
         if space != self.primary.history_space() {
             return HistoryPage::OtherSpace;

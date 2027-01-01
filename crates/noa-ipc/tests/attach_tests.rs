@@ -6,15 +6,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, Reseed, TextResult, WindowRef};
+use noa_ipc::backend::{
+    AttachSeed, GridResult, IpcBackend, PaneRef, Reseed, TextResult, WindowRef,
+};
 use noa_ipc::client::{Client, ClientError};
 use noa_ipc::error::IpcError;
 use noa_ipc::protocol::{PaneColors, Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
     ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON, ATTACH_HANDSHAKE_CLOSE_REASON,
     ATTACH_TAKEN_OVER_CLOSE_REASON, ATTACH_UNACKNOWLEDGED_LIMIT_BYTES, AttachClient, AttachOutput,
-    AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, PROTOCOL_VERSION, ScopeSet,
-    Server, ServerConfig,
+    AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, CAPABILITY_STYLED_HISTORY_V1,
+    HistoryAnswer, HistoryPosition, MAX_HISTORY_PAGE_BYTES, PROTOCOL_VERSION, ScopeSet, Server,
+    ServerConfig, StyledRows,
 };
 use serde_json::{Value, json};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -59,6 +62,9 @@ struct TestBackend {
     written_records: Mutex<usize>,
     reseeds: Mutex<Vec<Instant>>,
     refusals_to_reseed: AtomicUsize,
+    names_styled_history: AtomicBool,
+    history_answers: Mutex<Vec<HistoryAnswer>>,
+    history_asked: Mutex<Vec<(PaneRef, HistoryPosition)>>,
 }
 
 impl TestBackend {
@@ -95,6 +101,9 @@ impl TestBackend {
             written_records: Mutex::new(0),
             reseeds: Mutex::new(Vec::new()),
             refusals_to_reseed: AtomicUsize::new(0),
+            names_styled_history: AtomicBool::new(false),
+            history_answers: Mutex::new(Vec::new()),
+            history_asked: Mutex::new(Vec::new()),
         }
     }
 
@@ -139,9 +148,30 @@ fn pass(gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>) {
     }
 }
 
+fn history_after(records: usize) -> HistoryPosition {
+    HistoryPosition {
+        space: WireId(u64::MAX),
+        end: records as u64,
+    }
+}
+
 impl IpcBackend for TestBackend {
     fn capabilities(&self) -> Vec<&'static str> {
-        vec![CAPABILITY_ATTACH_ACKNOWLEDGE]
+        let mut capabilities = vec![CAPABILITY_ATTACH_ACKNOWLEDGE];
+        if self.names_styled_history.load(Ordering::SeqCst) {
+            capabilities.push(CAPABILITY_STYLED_HISTORY_V1);
+        }
+        capabilities
+    }
+
+    fn get_history(
+        &self,
+        pane: PaneRef,
+        before: HistoryPosition,
+    ) -> Result<HistoryAnswer, IpcError> {
+        self.history_asked.lock().unwrap().push((pane, before));
+        let answer = self.history_answers.lock().unwrap().pop();
+        answer.ok_or(IpcError::UnknownPane)
     }
 
     fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<Reseed, IpcError> {
@@ -155,10 +185,11 @@ impl IpcBackend for TestBackend {
         let output = outputs.get(&(pane, generation));
         let output = output.ok_or(IpcError::PaneClosed)?;
         self.reseeds.lock().unwrap().push(Instant::now());
+        let history = Some(history_after(*written));
         let bytes = written.to_le_bytes().to_vec();
         output.resume_after_seed(bytes.len()).unwrap();
         Ok(Reseed::Seed {
-            bytes,
+            seed: AttachSeed { bytes, history },
             cols: 80,
             rows: 24,
         })
@@ -270,7 +301,7 @@ impl IpcBackend for TestBackend {
         pane: PaneRef,
         generation: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         let gate = self.open_gate.lock().unwrap().take();
         if let Some((started, release)) = gate {
             started.send(()).unwrap();
@@ -281,7 +312,10 @@ impl IpcBackend for TestBackend {
             .lock()
             .unwrap()
             .insert((pane, generation), output);
-        Ok(self.seed.lock().unwrap().clone())
+        Ok(AttachSeed {
+            bytes: self.seed.lock().unwrap().clone(),
+            history: Some(history_after(0)),
+        })
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
@@ -1182,6 +1216,7 @@ fn typed_client_maps_attach_policy_close_to_handshake_error() {
         attach_url: url,
         attach_token: "wrong-token".to_string(),
         acknowledge: false,
+        history: false,
     };
     assert!(matches!(
         noa_ipc::AttachClient::connect(1, &invalid),
@@ -1378,6 +1413,7 @@ fn an_attach_token_is_redeemed_only_on_the_server_that_issued_it() {
         attach_url: format!("ws://127.0.0.1:{}/attach", other.port()),
         attach_token: reservation.attach_token.clone(),
         acknowledge: false,
+        history: false,
     };
     assert!(matches!(
         noa_ipc::AttachClient::connect(1, &elsewhere),
@@ -2285,7 +2321,9 @@ impl RecordViewer {
                 self.shown_records += 1;
                 self.raw.applied(record.len()).unwrap();
             }
-            Some(AttachOutput::Repaint { seed, cols, rows }) => {
+            Some(AttachOutput::Repaint {
+                seed, cols, rows, ..
+            }) => {
                 assert_eq!((cols, rows), (80, 24));
                 let seeded = usize::from_le_bytes(seed[..].try_into().unwrap());
                 assert!(seeded > self.shown_records, "the seed shows nothing new");
@@ -2566,4 +2604,104 @@ fn a_text_frame_ends_a_channel_without_acknowledgements_as_before() {
         raw.read().unwrap(),
         Message::Close(Some(frame)) if frame.reason == ATTACH_HANDSHAKE_CLOSE_REASON
     ));
+}
+
+fn seed_histories(viewer: &mut AttachClient) -> [Option<HistoryPosition>; 2] {
+    let first = viewer.seed_history();
+    viewer.take_seed();
+    viewer.applied(FIRST_SEED.len()).unwrap();
+    viewer.ask_for_a_repaint(0).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "no repaint came");
+        if let Some(AttachOutput::Repaint { history, .. }) = viewer.poll_output().unwrap() {
+            return [first, history];
+        }
+    }
+}
+
+#[test]
+fn every_seed_tells_its_position_to_a_viewer_that_asks_a_host_that_knows_it() {
+    for (host_knows, viewer_asks) in [(true, true), (true, false), (false, true)] {
+        let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+        backend
+            .names_styled_history
+            .store(host_knows, Ordering::SeqCst);
+        *backend.written_records.lock().unwrap() = 3;
+        let mut control = attach_client(&server);
+        let reservation = if viewer_asks {
+            control.reserve_attach_with_history_if_supported(1, false)
+        } else {
+            control.reserve_attach_acknowledged_if_supported(1, false)
+        }
+        .unwrap();
+        assert!(reservation.acknowledge);
+        assert_eq!(reservation.history, host_knows && viewer_asks);
+        let mut viewer = control.open_reserved_attach(1, &reservation).unwrap();
+
+        let told = [0, 3].map(|records| reservation.history.then(|| history_after(records)));
+        assert_eq!(seed_histories(&mut viewer), told);
+    }
+}
+
+#[test]
+fn a_page_of_history_arrives_whole_for_a_client_that_may_read() {
+    let (backend, server) = start(ScopeSet::from_strings(["read", "attach"]));
+    let url = format!("ws://127.0.0.1:{}", server.port());
+    let connect =
+        |scope| Client::connect(&url, "control-token", ScopeSet::from_strings([scope])).unwrap();
+    let before = history_after(900);
+    let largest = HistoryAnswer::Page(StyledRows {
+        first: 17,
+        encoded: load_chunk(5, MAX_HISTORY_PAGE_BYTES),
+    });
+    let too_large = HistoryAnswer::Page(StyledRows {
+        first: 17,
+        encoded: vec![0; MAX_HISTORY_PAGE_BYTES + 1],
+    });
+    *backend.history_answers.lock().unwrap() = vec![
+        too_large,
+        HistoryAnswer::AnotherSpace,
+        HistoryAnswer::NothingOlder,
+        largest.clone(),
+    ];
+
+    let refused = connect("attach").get_history(1, before).unwrap_err();
+    assert!(matches!(refused, ClientError::Rpc { code: -32003, .. }));
+    assert!(backend.history_asked.lock().unwrap().is_empty());
+
+    let mut reader = connect("read");
+    for answer in [
+        largest,
+        HistoryAnswer::NothingOlder,
+        HistoryAnswer::AnotherSpace,
+    ] {
+        assert_eq!(reader.get_history(1, before).unwrap(), answer);
+    }
+    assert_eq!(*backend.history_asked.lock().unwrap(), [(1, before); 3]);
+    for _ in ["too large", "no such pane"] {
+        let refused = reader.get_history(1, before).unwrap_err();
+        assert!(matches!(refused, ClientError::Rpc { .. }), "{refused:?}");
+    }
+}
+
+#[test]
+fn the_position_in_a_request_for_history_is_checked() {
+    let (backend, server) = start(ScopeSet::from_strings(["read"]));
+    let mut control = connect_control(server.port(), &["read"]);
+    let wrong = [
+        json!(["1", "2", 3]),
+        json!({ "paneId": "1", "space": "2" }),
+        json!({ "paneId": "1", "space": "2", "end": -1 }),
+        json!({ "paneId": "1", "space": "x", "end": 1 }),
+    ];
+    for (id, params) in (2..).zip(wrong) {
+        send_rpc(&mut control, id, "noa.getHistory", params.clone());
+        assert_eq!(
+            recv_json(&mut control)["error"]["code"],
+            -32602,
+            "{params:?}"
+        );
+    }
+    assert!(backend.history_asked.lock().unwrap().is_empty());
 }

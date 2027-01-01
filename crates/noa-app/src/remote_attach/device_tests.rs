@@ -723,9 +723,9 @@ impl IpcBackend for EchoShell {
         pane: PaneRef,
         _generation: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<noa_ipc::AttachSeed, IpcError> {
         self.outputs.lock().insert(pane, output);
-        Ok(self.seed.lock().to_vec())
+        Ok(self.seed.lock().to_vec().into())
     }
 
     fn write_attach(&self, pane: PaneRef, _generation: u64, bytes: &[u8]) -> Result<(), IpcError> {

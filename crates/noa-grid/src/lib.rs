@@ -57,7 +57,8 @@ pub use screen::{KittyParent, KittyPlacement, Screen, VisibleKittyPlacement, kit
 pub use search::{SearchAnchor, SearchMatch, SearchState};
 pub use selection::{Selection, SelectionPoint, SelectionSnapshot};
 pub use snapshot::{
-    EncodedHistoryRows, HistoryPage, HistoryRows, ScrollbackSnapshot, ScrollbackSnapshotInput,
+    EncodedHistoryRows, HistoryPage, HistoryRows, MAX_HISTORY_PAGE_ROWS, ScrollbackSnapshot,
+    ScrollbackSnapshotInput,
 };
 pub use tabstops::Tabstops;
 pub use terminal::{

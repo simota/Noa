@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::backend::{AttachSeed, GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::files::{FilePart, MAX_STORED_FILE_BYTES, PartOf, Stored, StoredPart};
 use noa_ipc::{AttachOutputSender, Broadcaster, HostFile, HostFiles, IpcError};
 use parking_lot::Condvar;
@@ -197,9 +197,9 @@ impl IpcBackend for Served {
         _: PaneRef,
         _: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         self.0.outputs.lock().push(output);
-        Ok(Vec::new())
+        Ok(Vec::new().into())
     }
 
     fn write_attach(&self, pane: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {

@@ -222,13 +222,25 @@ pub(super) struct MirroredControl<C> {
 }
 
 impl<C: ControlTransport> MirroredControl<C> {
+    fn reserve_here(
+        &mut self,
+        pane_id: u64,
+        takes_over: bool,
+    ) -> Result<C::Reservation, ReserveFailure> {
+        if self.link.is_some() {
+            self.control.reserve_with_history(pane_id, takes_over)
+        } else {
+            self.control.reserve(pane_id, takes_over)
+        }
+    }
+
     fn reserve_for_mirror(
         &mut self,
         pane: &MirroredPane,
         pane_id: u64,
     ) -> Result<C::Reservation, TransportFailure> {
         let takes_over = std::mem::take(&mut pane.lease.lock().takes_over);
-        let holder = match self.control.reserve(pane_id, takes_over) {
+        let holder = match self.reserve_here(pane_id, takes_over) {
             Ok(reservation) => return Ok(reservation),
             Err(ReserveFailure::Held {
                 by,
@@ -243,8 +255,7 @@ impl<C: ControlTransport> MirroredControl<C> {
             match other_use {
                 OtherUse::None => {
                     return self
-                        .control
-                        .reserve(pane_id, true)
+                        .reserve_here(pane_id, true)
                         .map_err(|_| TransportFailure);
                 }
                 OtherUse::AsksForTheLease => return Err(TransportFailure),
@@ -301,7 +312,9 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
         }
         let reservation = match self.pane.clone() {
             Some(pane) => self.reserve_for_mirror(&pane, pane_id),
-            None => self.control.reserve_attach(pane_id),
+            None => self
+                .reserve_here(pane_id, false)
+                .map_err(|_| TransportFailure),
         }?;
         self.pane_use.has_the_lease.store(true, Ordering::Release);
         Ok(reservation)

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use noa_grid::{AnswerColors, Terminal};
-use noa_ipc::{AttachOutputSender, Reseed};
+use noa_ipc::{AttachOutputSender, AttachSeed, HistoryPosition, Reseed, WireId};
 use noa_pty::{ReadAhead, WriteGate};
 use noa_vt::SharedParser;
 
@@ -151,8 +151,10 @@ impl RawAttachTap {
         generation: u64,
         output: AttachOutputSender,
         terminal: &Terminal,
-    ) -> Result<Vec<u8>, ()> {
-        self.register_output_and_seed(generation, Arc::new(ServerAttachOutput(output)), terminal)
+    ) -> Result<AttachSeed, ()> {
+        let output = Arc::new(ServerAttachOutput(output));
+        let bytes = self.register_output_and_seed(generation, output, terminal)?;
+        Ok(seed_at_the_present_position(bytes, terminal))
     }
 
     fn register_output(&self, generation: u64, output: Arc<dyn RawAttachOutput>) -> Result<(), ()> {
@@ -199,7 +201,7 @@ impl RawAttachTap {
             return Err(());
         }
         Ok(Reseed::Seed {
-            bytes,
+            seed: seed_at_the_present_position(bytes, terminal),
             cols: terminal.size.cols,
             rows: terminal.size.rows,
         })
@@ -367,6 +369,15 @@ impl RawAttachTap {
     ) -> Result<Vec<u8>, ()> {
         self.register_output_and_seed(generation, output, terminal)
     }
+}
+
+fn seed_at_the_present_position(bytes: Vec<u8>, terminal: &Terminal) -> AttachSeed {
+    let position = terminal.history_position();
+    let history = Some(HistoryPosition {
+        space: WireId(position.space()),
+        end: position.live_top() as u64,
+    });
+    AttachSeed { bytes, history }
 }
 
 fn title_sequence(title: &str) -> String {

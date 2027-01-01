@@ -120,9 +120,10 @@ use crate::attach::{
     AttachTryRecvError, LeaseIdentity, ReserveError, acknowledged_output_channel, output_channel,
 };
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
-use crate::backend::{IpcBackend, PaneRef, Reseed, SpawnTarget};
+use crate::backend::{AttachSeed, IpcBackend, PaneRef, Reseed, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
 use crate::files::{CAPABILITY_HOST_FILES_V1, HostFiles};
+use crate::history::{CAPABILITY_STYLED_HISTORY_V1, HistoryPosition};
 use crate::layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
 };
@@ -1190,11 +1191,11 @@ fn run_attach_connection(
     let served = if lease.acknowledges {
         ws.get_ref().never_wait_to_write()?;
         let served =
-            run_acknowledged_loop(ws, backend, registry, shutdown, identity, &receiver, &seed);
+            run_acknowledged_loop(ws, backend, registry, shutdown, &lease, &receiver, &seed);
         ws.get_mut().mark_attach_connected()?;
         served
     } else {
-        send_attach_seed(ws, &seed)
+        send_attach_seed(ws, &seed.bytes)
             .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver))
     };
     if lease.was_taken_over() {
@@ -1318,13 +1319,18 @@ fn run_acknowledged_loop(
     backend: &Arc<dyn IpcBackend>,
     registry: &AttachRegistry,
     shutdown: &AtomicBool,
-    identity: LeaseIdentity,
+    lease: &AttachLease,
     receiver: &AttachOutputReceiver,
-    first_seed: &[u8],
+    first_seed: &AttachSeed,
 ) -> io::Result<()> {
-    receiver.give_first_seed(first_seed.len());
+    let identity = lease.identity;
+    let told = |history: Option<HistoryPosition>| history.filter(|_| lease.is_told_history);
+    receiver.give_first_seed(first_seed.bytes.len());
     let mut outgoing = Outgoing::default();
-    outgoing.push_binary(first_seed);
+    if let Some(history) = told(first_seed.history) {
+        outgoing.push_text(&AttachSeedHistory { history });
+    }
+    outgoing.push_binary(&first_seed.bytes);
     outgoing.frames.push_back(Message::Binary(Vec::new()));
     let mut socket_ready = true;
     let mut without_room: Option<(Vec<u8>, Instant)> = None;
@@ -1334,14 +1340,15 @@ fn run_acknowledged_loop(
         }
         if receiver.repaint_due_in(Instant::now()) == Some(Duration::ZERO) {
             match backend.reseed_attach(identity.pane, identity.generation) {
-                Ok(Reseed::Seed { bytes, cols, rows }) => outgoing.push_repaint(
-                    AttachRepaint {
-                        seed_bytes: bytes.len() as u64,
+                Ok(Reseed::Seed { seed, cols, rows }) => {
+                    outgoing.push_text(&AttachRepaint {
+                        seed_bytes: seed.bytes.len() as u64,
                         cols,
                         rows,
-                    },
-                    &bytes,
-                ),
+                        history: told(seed.history),
+                    });
+                    outgoing.push_binary(&seed.bytes);
+                }
                 Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries) => receiver.postpone_repaint(),
                 Err(_) => return Ok(()),
             }
@@ -1438,10 +1445,9 @@ impl Outgoing {
             .extend(chunks.map(|chunk| Message::Binary(chunk.to_vec())));
     }
 
-    fn push_repaint(&mut self, announced: AttachRepaint, seed: &[u8]) {
-        let announced = serde_json::to_string(&announced).expect("numbers serialize");
-        self.frames.push_back(Message::Text(announced));
-        self.push_binary(seed);
+    fn push_text(&mut self, told: &impl serde::Serialize) {
+        let told = serde_json::to_string(told).expect("numbers serialize");
+        self.frames.push_back(Message::Text(told));
     }
 
     fn finish_writing(
@@ -1995,6 +2001,10 @@ fn dispatch(
                 require_scope(session, Scope::Read)?;
                 handle_get_grid(backend, req.params)
             }
+            "noa.getHistory" => {
+                require_scope(session, Scope::Read)?;
+                crate::history::answer(backend.as_ref(), req.params).map_err(Into::into)
+            }
             "noa.sendText" => {
                 require_scope(session, Scope::Input)?;
                 handle_send_text(backend, req.params)
@@ -2468,12 +2478,11 @@ fn handle_attach(
         ReserveError::ServerStopped => RpcFail::new(ErrorCode::Internal, "server is shutting down"),
     })?;
     let identity = reservation.lease.identity;
-    let acknowledge = p.acknowledge
-        && backend
-            .capabilities()
-            .contains(&CAPABILITY_ATTACH_ACKNOWLEDGE);
+    let capabilities = backend.capabilities();
+    let acknowledge = p.acknowledge && capabilities.contains(&CAPABILITY_ATTACH_ACKNOWLEDGE);
+    let history = acknowledge && p.history && capabilities.contains(&CAPABILITY_STYLED_HISTORY_V1);
     if acknowledge {
-        attach_registry.expect_acknowledgements(identity);
+        attach_registry.expect_acknowledgements(identity, history);
     }
     if p.takeover
         && let Err(error) = backend.hand_over_attach(identity.pane, identity.generation)
@@ -2489,6 +2498,7 @@ fn handle_attach(
         attach_token: reservation.token,
         attach_url,
         acknowledge,
+        history,
     })
     .unwrap())
 }
@@ -3365,9 +3375,9 @@ mod tests {
                 pane: PaneRef,
                 _generation: u64,
                 output: crate::AttachOutputSender,
-            ) -> Result<Vec<u8>, IpcError> {
+            ) -> Result<AttachSeed, IpcError> {
                 self.outputs.lock().unwrap().insert(pane, output);
-                Ok(Vec::new())
+                Ok(Vec::new().into())
             }
             fn write_attach(
                 &self,

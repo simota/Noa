@@ -389,7 +389,7 @@ impl Dice {
 
 #[test]
 fn random_writes_slow_reads_and_resizes_end_with_the_screen_of_the_host() {
-    const ROUNDS: usize = 40;
+    const ROUNDS: usize = 48;
     let mut dice = Dice(0x5eed_2027_0101);
     let mut host = HostPane::start();
     let viewer = host.view();

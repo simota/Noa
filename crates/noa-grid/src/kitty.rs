@@ -392,6 +392,10 @@ impl ImageStore {
         self.transfer.is_some()
     }
 
+    pub(crate) fn transferred_bytes(&self) -> Option<usize> {
+        Some(self.transfer.as_ref()?.decoded.len())
+    }
+
     fn begin_chunk(&mut self, cmd: &KittyGraphicsCommand) -> TransmitStep {
         // Only the direct medium is chunked; file/shm carry a whole path.
         let decoded = match self.decode_base64(cmd) {

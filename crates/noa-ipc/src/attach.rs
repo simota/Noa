@@ -31,13 +31,21 @@ pub const ATTACH_OUTPUT_CAPACITY_BYTES: usize = 1024 * 1024;
 /// drained; no accepted byte is silently dropped.
 pub const ATTACH_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 96 * 1024;
+
+pub const ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES: u64 = 32 * 1024;
+
+pub const ATTACH_ACKNOWLEDGE_EVERY_BYTES: u64 = 32 * 1024;
+
+pub const ATTACH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Payload bound for every raw attach Binary message. Keeping application
 /// chunks well below both peers' 256 KiB WebSocket frame cap makes large
 /// seeds, pastes, and PTY bursts independent of tungstenite fragmentation.
 pub const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Aggregate client-side seed cap. It covers the maximum valid two-screen
-/// grid (2 × `MAX_RESIZE_CELLS`) even when every cell carries full RGB/SGR
+/// grid (2 × `MAX_GRID_CELLS`) even when every cell carries full RGB/SGR
 /// state plus a full 64-codepoint combining tail — about 830 bytes of seed
 /// per cell, ~1.7 GiB in all — while still bounding a peer that never sends
 /// the seed terminator.
@@ -64,6 +72,7 @@ struct LeaseEnd {
 #[derive(Clone, Debug)]
 pub(crate) struct AttachLease {
     pub identity: LeaseIdentity,
+    pub acknowledges: bool,
     end: Arc<LeaseEnd>,
 }
 
@@ -109,6 +118,7 @@ struct LeaseEntry {
     issuer: Arc<Issuer>,
     generation: u64,
     phase: LeasePhase,
+    acknowledges: bool,
     end: Arc<LeaseEnd>,
 }
 
@@ -211,6 +221,7 @@ impl AttachRegistry {
                     token: token.clone(),
                     expires_at: now + ATTACH_TOKEN_TTL,
                 },
+                acknowledges: false,
                 end: end.clone(),
             },
         );
@@ -219,9 +230,19 @@ impl AttachRegistry {
             token,
             lease: AttachLease {
                 identity: LeaseIdentity { pane, generation },
+                acknowledges: false,
                 end,
             },
         })
+    }
+
+    pub fn expect_acknowledgements(&self, identity: LeaseIdentity) {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.panes.get_mut(&identity.pane)
+            && entry.generation == identity.generation
+        {
+            entry.acknowledges = true;
+        }
     }
 
     pub fn authenticate(&self, presented: &[u8]) -> Result<AttachLease, AuthenticateError> {
@@ -266,6 +287,7 @@ impl AttachRegistry {
                 pane,
                 generation: entry.generation,
             },
+            acknowledges: entry.acknowledges,
             end: entry.end.clone(),
         };
 
@@ -431,9 +453,60 @@ fn random_token() -> String {
     token
 }
 
+struct Acknowledged {
+    given_bytes: u64,
+    applied_bytes: u64,
+    is_behind: bool,
+    repaints: u64,
+    last_seed_at: Instant,
+}
+
+impl Acknowledged {
+    fn new(now: Instant) -> Self {
+        Self {
+            given_bytes: 0,
+            applied_bytes: 0,
+            is_behind: false,
+            repaints: 0,
+            last_seed_at: now,
+        }
+    }
+
+    fn unanswered(&self) -> u64 {
+        self.given_bytes - self.applied_bytes
+    }
+
+    fn admits(&mut self, queued: u64) -> bool {
+        self.is_behind |= queued + self.unanswered() > ATTACH_UNACKNOWLEDGED_LIMIT_BYTES;
+        !self.is_behind
+    }
+
+    fn give(&mut self, bytes: usize) {
+        self.given_bytes += bytes as u64;
+    }
+
+    fn give_seed(&mut self, bytes: usize) {
+        self.give(bytes);
+        self.last_seed_at = Instant::now();
+    }
+
+    fn resume_after_seed(&mut self, seed_bytes: usize) {
+        self.is_behind = false;
+        self.repaints += 1;
+        self.give_seed(seed_bytes);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeyondTheLimit {
+    IsDropped,
+    HoldsTheProgram,
+}
+
 struct OutputState {
     queue: VecDeque<Vec<u8>>,
     queued_bytes: usize,
+    acknowledged: Option<Acknowledged>,
     sender_count: usize,
     receiver_alive: bool,
     closed: bool,
@@ -498,7 +571,63 @@ impl AttachOutputSender {
         self.send_timeout(bytes, ATTACH_BACKPRESSURE_TIMEOUT)
     }
 
+    pub fn repaints(&self) -> u64 {
+        let state = self.inner.state.lock();
+        state.acknowledged.as_ref().map_or(0, |it| it.repaints)
+    }
+
+    pub fn send_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), AttachOutputError> {
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::IsDropped,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
+    }
+
+    pub fn send_holding_the_program_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), AttachOutputError> {
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::HoldsTheProgram,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
+    }
+
+    pub fn is_acknowledged(&self) -> bool {
+        self.inner.state.lock().acknowledged.is_some()
+    }
+
+    pub fn resume_after_seed(&self, seed_bytes: usize) -> Result<(), AttachOutputError> {
+        let mut state = self.inner.state.lock();
+        if state.closed || !state.receiver_alive {
+            return Err(AttachOutputError::Closed);
+        }
+        if let Some(acknowledged) = &mut state.acknowledged {
+            acknowledged.resume_after_seed(seed_bytes);
+        }
+        Ok(())
+    }
+
     pub fn send_timeout(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), AttachOutputError> {
+        self.enqueue(None, BeyondTheLimit::IsDropped, bytes, timeout)
+    }
+
+    fn enqueue(
+        &self,
+        taken_in_after: Option<u64>,
+        beyond_the_limit: BeyondTheLimit,
+        bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), AttachOutputError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -513,7 +642,23 @@ impl AttachOutputSender {
             if state.closed || !state.receiver_alive {
                 return Err(AttachOutputError::Closed);
             }
-            if state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
+            let queued = state.queued_bytes as u64;
+            let mut may_wait = true;
+            if let Some(acknowledged) = &mut state.acknowledged {
+                if taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints) {
+                    return Ok(());
+                }
+                may_wait = beyond_the_limit == BeyondTheLimit::HoldsTheProgram;
+                let is_dropped = if may_wait {
+                    acknowledged.is_behind
+                } else {
+                    !acknowledged.admits(queued)
+                };
+                if is_dropped {
+                    return Ok(());
+                }
+            }
+            if !may_wait || state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
                 state.queued_bytes += bytes.len();
                 state.queue.push_back(bytes);
                 self.inner.readable.notify_one();
@@ -569,12 +714,12 @@ pub enum AttachOutputError {
     TimedOut,
 }
 
-pub(crate) struct AttachOutputReceiver {
+pub struct AttachOutputReceiver {
     inner: Arc<OutputInner>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttachTryRecvError {
+pub enum AttachTryRecvError {
     Empty,
     Closed,
 }
@@ -584,6 +729,9 @@ impl AttachOutputReceiver {
         let mut state = self.inner.state.lock();
         if let Some(bytes) = state.queue.pop_front() {
             state.queued_bytes -= bytes.len();
+            if let Some(acknowledged) = &mut state.acknowledged {
+                acknowledged.give(bytes.len());
+            }
             self.inner.writable.notify_all();
             return Ok(bytes);
         }
@@ -592,6 +740,65 @@ impl AttachOutputReceiver {
         } else {
             Err(AttachTryRecvError::Empty)
         }
+    }
+
+    pub fn give_first_seed(&self, bytes: usize) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.give_seed(bytes);
+        }
+    }
+
+    pub fn acknowledge(&self, applied_bytes: u64) -> bool {
+        let mut state = self.inner.state.lock();
+        let Some(acknowledged) = &mut state.acknowledged else {
+            return false;
+        };
+        let valid = acknowledged.applied_bytes..=acknowledged.given_bytes;
+        if !valid.contains(&applied_bytes) {
+            return false;
+        }
+        acknowledged.applied_bytes = applied_bytes;
+        true
+    }
+
+    pub fn leave_behind(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.is_behind = true;
+        }
+    }
+
+    pub fn repaint_due_in(&self, now: Instant) -> Option<Duration> {
+        let state = self.inner.state.lock();
+        let acknowledged = state.acknowledged.as_ref()?;
+        let is_due = acknowledged.is_behind
+            && state.queue.is_empty()
+            && acknowledged.unanswered() <= ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
+        is_due.then(|| {
+            (acknowledged.last_seed_at + ATTACH_REPAINT_INTERVAL).saturating_duration_since(now)
+        })
+    }
+
+    pub fn postpone_repaint(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.last_seed_at = Instant::now();
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn park_until_writable(&self, socket: std::os::fd::RawFd, timeout: Duration) -> bool {
+        let mut fd = libc::pollfd {
+            fd: socket,
+            events: libc::POLLIN | libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `fd` is one valid `pollfd` for the whole call.
+        let ready = unsafe { libc::poll(&mut fd, 1, timeout.as_millis() as libc::c_int) };
+        ready < 0 || fd.revents & !libc::POLLOUT != 0
+    }
+
+    #[cfg(not(unix))]
+    pub fn park_until_writable(&self, _socket: (), _timeout: Duration) -> bool {
+        true
     }
 
     /// Sleep until `socket` is readable or output is ready to drain, for at
@@ -633,10 +840,21 @@ impl Drop for AttachOutputReceiver {
 }
 
 pub(crate) fn output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
+    open_output_channel(None)
+}
+
+pub fn acknowledged_output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
+    open_output_channel(Some(Acknowledged::new(Instant::now())))
+}
+
+fn open_output_channel(
+    acknowledged: Option<Acknowledged>,
+) -> (AttachOutputSender, AttachOutputReceiver) {
     let inner = Arc::new(OutputInner {
         state: Mutex::new(OutputState {
             queue: VecDeque::new(),
             queued_bytes: 0,
+            acknowledged,
             sender_count: 1,
             receiver_alive: true,
             closed: false,
@@ -936,6 +1154,102 @@ mod tests {
             ATTACH_OUTPUT_CAPACITY_BYTES
         );
         assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Closed));
+    }
+
+    #[test]
+    fn a_picture_waits_for_room_where_text_is_dropped() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let send = |beyond_the_limit, bytes| {
+            let repaints = Some(sender.repaints());
+            sender.enqueue(repaints, beyond_the_limit, bytes, Duration::ZERO)
+        };
+        let over_the_limit = vec![1; ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize + 1];
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::IsDropped, vec![2]).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, vec![3]).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit.clone()));
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit));
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+
+        sender.resume_after_seed(10).unwrap();
+        let fills_the_queue = vec![4; ATTACH_OUTPUT_CAPACITY_BYTES];
+        send(BeyondTheLimit::HoldsTheProgram, fills_the_queue).unwrap();
+        assert_eq!(
+            send(BeyondTheLimit::HoldsTheProgram, vec![5]),
+            Err(AttachOutputError::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_repaint_beside_a_picture_is_due_only_when_the_viewer_asks_for_it() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let is_due = || receiver.repaint_due_in(Instant::now()).is_some();
+        sender
+            .send_holding_the_program_unless_repainted_since(0, vec![1])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Ok(vec![1]));
+        assert!(!is_due());
+        receiver.leave_behind();
+        assert!(is_due());
+    }
+
+    fn channel_left_behind() -> (AttachOutputSender, AttachOutputReceiver) {
+        let (sender, receiver) = acknowledged_output_channel();
+        let over_the_limit = ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize + 1;
+        sender.send(vec![1; over_the_limit]).unwrap();
+        sender.send(vec![2]).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().len(), over_the_limit);
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+        (sender, receiver)
+    }
+
+    #[test]
+    fn output_that_a_seed_already_shows_is_not_sent_behind_it() {
+        let (sender, receiver) = channel_left_behind();
+        let before_the_seed = sender.repaints();
+        assert!(receiver.acknowledge(ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1));
+        sender.resume_after_seed(10).unwrap();
+
+        sender
+            .send_unless_repainted_since(before_the_seed, vec![3])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+        sender
+            .send_unless_repainted_since(sender.repaints(), vec![4])
+            .unwrap();
+        assert_eq!(receiver.try_recv(), Ok(vec![4]));
+    }
+
+    #[test]
+    fn output_that_a_large_seed_already_shows_asks_for_no_other_repaint() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let before_the_seed = sender.repaints();
+        let seed_bytes = ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1;
+        sender.resume_after_seed(seed_bytes as usize).unwrap();
+        sender
+            .send_unless_repainted_since(before_the_seed, vec![1])
+            .unwrap();
+        assert!(receiver.acknowledge(seed_bytes));
+        assert_eq!(receiver.repaint_due_in(Instant::now()), None);
+    }
+
+    #[test]
+    fn a_repaint_is_due_when_little_is_unapplied_and_the_last_seed_is_old_enough() {
+        let (sender, receiver) = channel_left_behind();
+        let now = Instant::now();
+        assert_eq!(receiver.repaint_due_in(now), None);
+        let little_is_left =
+            ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1 - ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
+        assert!(receiver.acknowledge(little_is_left - 1));
+        assert_eq!(receiver.repaint_due_in(now), None);
+        assert!(receiver.acknowledge(little_is_left));
+        let wait = receiver.repaint_due_in(now).unwrap();
+        assert!(wait <= ATTACH_REPAINT_INTERVAL);
+        let later = now + ATTACH_REPAINT_INTERVAL;
+        assert_eq!(receiver.repaint_due_in(later), Some(Duration::ZERO));
+        sender.resume_after_seed(10).unwrap();
+        assert_eq!(receiver.repaint_due_in(later), None);
     }
 
     #[test]

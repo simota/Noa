@@ -15,6 +15,7 @@ use crate::wait::EndedByShutdown;
 
 const KEYS_FILE: &str = "authorized_keys";
 const CONFIG_FILE: &str = "sshd_config";
+const MAX_SESSIONS: u32 = 64;
 
 #[derive(Clone, Debug)]
 pub struct ForceCommandEndingWithStdin {
@@ -137,6 +138,7 @@ AllowStreamLocalForwarding no
 AllowTcpForwarding local
 PermitOpen 127.0.0.1:{port} localhost:*
 PermitListen none
+MaxSessions {MAX_SESSIONS}
 PermitTunnel no
 X11Forwarding no
 PermitUserRC no
@@ -304,6 +306,7 @@ mod tests {
             "allowtcpforwarding local".to_owned(),
             "permitopen 127.0.0.1:61771 localhost:*".to_owned(),
             "permitlisten none".to_owned(),
+            "maxsessions 64".to_owned(),
             "permittunnel no".to_owned(),
             "x11forwarding no".to_owned(),
             "permituserrc no".to_owned(),

@@ -33,6 +33,7 @@ use crate::ipc_bridge::EventSink;
 use crate::link_open::{
     HostFileLink, LinkTarget, open_path_blocking, openable_file_link, uri_target,
 };
+use crate::mirror_sync::HostPanel;
 use crate::remote_attach::{LinkAccess, is_another_instance};
 use crate::remote_files::log_failure;
 use crate::split_tree::PaneId;
@@ -50,6 +51,25 @@ pub(super) struct HostPane {
     pane_id: u64,
     server_instance: Option<String>,
     access: Result<LinkAccess, String>,
+}
+
+impl HostPane {
+    fn directory(&self, listed: Option<PathBuf>) -> Result<PathBuf, String> {
+        if let Some(listed) = listed {
+            return Ok(listed);
+        }
+        let found = Wire::default()
+            .connect(self)?
+            .stat_file(self.pane_id, ".")
+            .map_err(client_problem)?;
+        match found {
+            Some(file) if file.kind == HostFileKind::Directory => Ok(file.path.into()),
+            _ => Err(format!(
+                "the directory of this pane on {} is not known yet",
+                self.device
+            )),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -534,6 +554,19 @@ impl App {
             access: self.remote_viewer.access(&device),
             device,
         })
+    }
+
+    pub(super) fn focused_directory_on_host(
+        &self,
+        window_id: WindowId,
+    ) -> impl FnOnce() -> Result<PathBuf, String> + Send + 'static {
+        let state = self.windows.get(&window_id);
+        let surface = state.and_then(|state| state.surfaces.get(&state.focused_pane));
+        let listed = surface
+            .and_then(Surface::host_panel)
+            .and_then(HostPanel::known_directory);
+        let host = state.and_then(|state| self.host_of_pane(window_id, state.focused_pane));
+        move || host.ok_or("the pane is gone")?.directory(listed)
     }
 
     fn surface_mut(&mut self, window_id: WindowId, pane_id: PaneId) -> Option<&mut Surface> {

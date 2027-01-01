@@ -92,7 +92,12 @@ restrict,command="noa-hub session --device home-mini" ssh-ed25519 AAAA…
 1. Noa が `ssh … hub register` を維持する。
 2. 着信すると `ssh -S <ctl> hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。
 3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port> localhost:*`、`ForceCommand Noa +remote session`。`localhost` の全ポートは、ミラーしたペインの `localhost` の URL を開くため（§6.2）。許可した端末はもともとホストのペインで任意のコマンドを実行できるので、ループバックのポートに届いても新しくできることは増えない。ほかのホストへの転送は拒否する。
-4. `+remote session hello` が、ポートとその接続限りのトークンを返す。
+4. `+remote session` は内側 SSH の命令を 2 つだけ受け付け、ほかは拒否する。命令の文字列はシェルに渡さない。1 接続のセッションは `MaxSessions 64` まで。
+
+   | 命令 | 動き |
+   |---|---|
+   | `hello` | ポートとその接続限りのトークンを返す |
+   | `web-preview <ディレクトリの base64url>` | そのディレクトリの `web-preview-control bridge` に標準入出力を渡す（§7） |
 
 ループバックに **remote 専用のリスナー**を足す。理由は接続枠。今の Client Mode は 1 ペインにつき常時 2、接続直後は 3 接続を使い（`server.rs:64`）、全体の上限は 32（`server.rs:23`）なので、16 ペインで尽きる。ビューア側で制御接続をホストごとに 1 本へまとめ、「ペイン数 + 1」にする。
 
@@ -164,7 +169,7 @@ Noa +remote join noa-admin@hub.example --name home-mini   # 各端末で 1 回
 | 表示 | Copy、Search、CopyMode、ScrollViewport、FontSize、SelectTab、FocusDirection、ToggleSplitZoom、CloseWindow、ToggleFullscreen、コマンドパレット、設定 | ビューア |
 | 構成 | NewTab、NewWindow、NewSplit*、ResizeSplit、EqualizeSplits、CloseTab（⌘W）、MoveTab、SetTabTitle、Float、ToggleAutoApprove | ホスト |
 | 入力 | Paste、Terminal、ComposePrompt | ビューアで組み立て、ホストへ送る |
-| プログラム | Open*（ウィジェット）、Spawn | ホスト（表示は §7） |
+| プログラム | Open*（ウィジェット）、Spawn | ホスト（表示は §7）。`web-preview.open` は画面だけをビューアで動かす |
 | アプリ | Quit、ReloadConfig、ToggleQuickTerminal | ビューア自身 |
 
 - ミラーウィンドウの ⌘T、⌘N、⌘D は自宅側に作られる。作業ディレクトリの引き継ぎも自宅側で決まる。
@@ -219,6 +224,17 @@ S0 の実測で打鍵エコーの p95 が 50 ms を超える場合に限り、S3
 どのウィジェットもホストのファイル、git、ブラウザを直接使うため、処理は必ずホストで動かす。違いは表示の運び方。
 
 **Web Preview（S4）。** 画面（`web-preview`）と、ブラウザを操作するサービス（`web-preview-control`）は既に別プロセスで、Unix ソケットの型付きプロトコルで話している（`widgets/web-preview/src/wire.rs`、`link.rs`）。画面を会社側で動かし、ソケットを内側 SSH のコマンド経由で橋渡しする。操作は手元のアプリそのものになり、ページは自宅の Chrome が開くので `localhost` もそのまま見える。フレームには受領確認（`FrameTaken`）があり、遅い回線でも溜まらない。変えるのは、接続先の指定、ホスト側のパスを手元で解決しないこと、アップロードするファイルの転送。
+
+```
+ビューア                                                  ホスト
+web-preview --far=SOCKET --host=端末名
+  └ SOCKET（接続ごと）─ Noa ─ 内側 SSH のセッション ─ web-preview-control bridge --dir=PATH ─ サービス
+```
+
+- `SOCKET` は手元の Noa がプログラムごとに作る 0700 のディレクトリに置き、プログラムが終わると消す。プログラムが動いている間は端末との接続を保つ。
+- `PATH` はフォーカスしたペインのディレクトリ。ホストの一覧にないペイン（ワーカー以外のフロート）は、開くときに `noa.statFile` でホストに聞く。
+- ブリッジの最初の行は `{"version":1,"identity":"…"}` か `{"version":1,"error":"…"}`。端末とつながっていないとき、ホストに Web Preview がないときも `error` の行で理由を返す。再接続後の新しい接続は通る。
+- 環境変数 `NOA_WEB_PREVIEW_HOST_NOA` は、ホストの Noa への接続を書いた 0600 のファイルのパス。中身は `{"version":1,"socket":"…","token":"…"}` で、再接続のたびに置き換え、切断中は `socket` も `token` も `null`。トークンを引数・環境変数・ログに出さない。
 
 **それ以外（Mobile Preview、Repo Browser、Tasks、Review など、S5）。** すべて `noa-gpui` の `App` で動くので、`noa-gpui-platform` に遠隔表示を 1 つ作れば全部に効く。ホストではウィンドウを出さずに**ビューアの解像度で**描き、変わった領域を可逆圧縮の画像で送り、入力を返す。描画命令（`DisplayList`）を送る案は、文字の配置データ、フォント、画像テクスチャも運ぶ必要があるため採らない。Mobile Preview の端末映像は `DisplayList` の外の `CALayer` に描かれる（`ui/surface.rs`）ので、合成への取り込みが別に要る。
 

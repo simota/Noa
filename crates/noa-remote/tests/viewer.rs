@@ -1,6 +1,6 @@
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::num::NonZeroU16;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use noa_remote::device::{DeviceName, PublicKey};
 use noa_remote::hub;
 use noa_remote::registry;
+use noa_remote::session;
 use noa_remote::ssh::{
     Client, DeviceKey, ForceCommandEndingWithStdin, HubAddress, HubLink, InnerSshd, PrivateDir,
     Process, SshdSession, UserName,
@@ -427,8 +428,12 @@ impl SmallHost {
                 } else {
                     let token = format!("secret-{device}-{port}-{number}");
                     let hello = format!(r#"{{"port":{port},"token":"{token}","version":1}}"#);
-                    let script =
-                        format!("[ \"$SSH_ORIGINAL_COMMAND\" = hello ] && echo '{hello}' && cat");
+                    let script = format!(
+                        "case \"$SSH_ORIGINAL_COMMAND\" in \
+                         hello) echo '{hello}'; exec cat;; \
+                         'web-preview '*) echo \"$$ $SSH_ORIGINAL_COMMAND\"; exec cat;; \
+                         esac"
+                    );
                     let command =
                         ForceCommandEndingWithStdin::new(Path::new("/bin/sh"), &["-c", &script]);
                     let sshd = InnerSshd::install(
@@ -996,4 +1001,110 @@ fn a_forward_has_the_port_of_the_host_unless_a_program_here_has_it() {
         });
         assert_eq!(program.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
+}
+
+struct Bridge {
+    pid: u32,
+    here: UnixStream,
+    carrying: JoinHandle<Result<(), Reason>>,
+}
+
+impl Bridge {
+    fn open(viewing: &Viewing, directory: &str) -> Self {
+        let command = session::Command::WebPreview(directory.into());
+        let session = viewing.handle.open(&name("home"), &command).unwrap();
+        let (here, program) = UnixStream::pair().unwrap();
+        here.set_read_timeout(Some(DEADLINE)).unwrap();
+        here.set_write_timeout(Some(DEADLINE)).unwrap();
+        let carrying = thread::spawn(move || session.carry(&program));
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            let mut byte = [0];
+            (&here).read_exact(&mut byte).unwrap();
+            line.extend(byte);
+        }
+        let line = String::from_utf8(line).unwrap();
+        let (pid, told) = line.trim_end().split_once(' ').unwrap();
+        assert_eq!(session::Command::parse(told), Some(command));
+        Self {
+            pid: pid.parse().unwrap(),
+            here,
+            carrying,
+        }
+    }
+
+    fn echoes(&self, kib: u32, seed: u8) {
+        let sent: Vec<u8> = (0..kib * 1024)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8 ^ seed)
+            .collect();
+        let mut returned = vec![0; sent.len()];
+        thread::scope(|scope| {
+            scope.spawn(|| (&self.here).write_all(&sent).unwrap());
+            (&self.here).read_exact(&mut returned).unwrap();
+        });
+        assert!(returned == sent, "the bytes came back changed");
+    }
+
+    fn has_ended_there(&self) -> bool {
+        processes().iter().all(|process| process.0 != self.pid)
+    }
+
+    fn ends(self) {
+        let mut rest = Vec::new();
+        (&self.here).read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"");
+        assert_eq!(self.carrying.join().unwrap(), Ok(()));
+    }
+}
+
+#[test]
+fn bridges_to_the_host_run_side_by_side_over_one_dial_and_end_with_it() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let host = world.host("home", Conduct::Serves);
+    let viewing = world.view();
+    let command = session::Command::WebPreview("/".into());
+    let refusal = |viewing: &Viewing| viewing.handle.open(&name("home"), &command).err();
+    assert_eq!(refusal(&viewing), Some(Reason::NotConnected));
+    viewing.connect("home").unwrap();
+    let first = viewing.is_up("home");
+
+    let one = Bridge::open(&viewing, "/repo with spaces/日本語");
+    let other = Bridge::open(&viewing, "/it's; \"a\"\nb");
+    thread::scope(|scope| {
+        scope.spawn(|| one.echoes(3 * 1024, 1));
+        scope.spawn(|| other.echoes(3 * 1024, 2));
+    });
+
+    let more: Vec<Bridge> = (0..10).map(|_| Bridge::open(&viewing, "/")).collect();
+    for bridge in more {
+        bridge.here.shutdown(Shutdown::Write).unwrap();
+        until("the end of the bridge there", || {
+            bridge.has_ended_there().then_some(())
+        });
+        bridge.ends();
+    }
+    other.echoes(64, 3);
+    assert_eq!(host.dials(), 1);
+
+    world.kill_the_master_of("noa-home");
+    until("the end of both bridges there", || {
+        (one.has_ended_there() && other.has_ended_there()).then_some(())
+    });
+    one.ends();
+    other.ends();
+    let second = viewing.is_up_anew("home", &first);
+    let last = Bridge::open(&viewing, "/");
+    last.echoes(64, 4);
+
+    viewing.handle.disconnect(&name("home"));
+    until("the end of the last bridge there", || {
+        last.has_ended_there().then_some(())
+    });
+    last.ends();
+    viewing.is_down("home", Reason::NotConnected);
+    assert_eq!(refusal(&viewing), Some(Reason::NotConnected));
+    until("the end of the socket", || {
+        (!second.socket.exists()).then_some(())
+    });
 }

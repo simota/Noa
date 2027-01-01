@@ -4,6 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::num::NonZeroU16;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,12 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use noa_config::{RemoteHub, RemoteName};
 use noa_remote::device::{DeviceName, InvalidDeviceName};
+use noa_remote::session::Command as SessionCommand;
 use noa_remote::ssh::{DeviceKey, UserName};
 use noa_remote::trust::{
     ApprovedDevice, Fingerprint, InvalidFingerprint, Listing, PendingDevice, Role, TrustError,
     TrustStore,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::helper_program;
 
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
@@ -43,7 +47,7 @@ Commands:
   dismiss viewer|host NAME
       Drop a waiting request
   session FILE
-      Used by Noa itself: hand a connection its session file
+      Used by Noa itself: do what a connected viewer asks for
 
 A viewer operates this Noa. A host is a Noa that this one operates.
 ";
@@ -91,7 +95,8 @@ pub(crate) fn run(args: &[String]) -> i32 {
         input: &mut io::stdin().lock(),
         out: &mut io::stdout().lock(),
     };
-    match execute(request, noa_config::remote_dir(), terminal) {
+    let asked = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+    match execute(request, noa_config::remote_dir(), asked, terminal) {
         Ok(()) => EXIT_OK,
         Err(error) => {
             eprintln!("Noa +remote: {error:#}");
@@ -106,7 +111,12 @@ struct Terminal<'a> {
     out: &'a mut dyn Write,
 }
 
-fn execute(request: Request, directory: Option<PathBuf>, terminal: Terminal) -> anyhow::Result<()> {
+fn execute(
+    request: Request,
+    directory: Option<PathBuf>,
+    asked: Option<String>,
+    terminal: Terminal,
+) -> anyhow::Result<()> {
     let directory = || directory.context("no data directory");
     let Terminal {
         is_interactive,
@@ -159,7 +169,13 @@ fn execute(request: Request, directory: Option<PathBuf>, terminal: Terminal) -> 
             TrustStore::new(directory()?).dismiss(role, &name)?;
             writeln!(out, "Dismissed the request of the {role} {name}.")?;
         }
-        Request::Session(file) => session(&file, input, out)?,
+        Request::Session(file) => match asked.as_deref().and_then(SessionCommand::parse) {
+            Some(SessionCommand::Hello) => session(&file, input, out)?,
+            Some(SessionCommand::WebPreview(directory)) => {
+                become_bridge(helper_program::web_preview_control(), &directory, out)?;
+            }
+            None => bail!("this Noa has no such session"),
+        },
     }
     Ok(())
 }
@@ -674,6 +690,23 @@ fn session(file: &Path, input: &mut dyn Read, out: &mut dyn Write) -> anyhow::Re
     Ok(())
 }
 
+fn become_bridge(
+    control: Result<PathBuf, String>,
+    directory: &Path,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let problem = match control {
+        Ok(control) => {
+            let error = helper_program::bridge_command(&control, directory).exec();
+            format!("cannot run {}: {error}", control.display())
+        }
+        Err(problem) => problem,
+    };
+    out.write_all(&helper_program::bridge_refusal(&problem))?;
+    out.flush()?;
+    Ok(())
+}
+
 fn read_session_file(path: &Path) -> anyhow::Result<SessionFile> {
     let shown = path.display();
     let mut file = OpenOptions::new()
@@ -758,13 +791,28 @@ mod tests {
         }
 
         fn run(&self, line: &str, answer: Option<&str>) -> (Result<(), String>, String) {
+            self.run_asked(line, answer, Some("hello"))
+        }
+
+        fn run_asked(
+            &self,
+            line: &str,
+            answer: Option<&str>,
+            asked: Option<&str>,
+        ) -> (Result<(), String>, String) {
             let mut out = Vec::new();
             let terminal = Terminal {
                 is_interactive: answer.is_some(),
                 input: &mut answer.unwrap_or("yes\n").as_bytes(),
                 out: &mut out,
             };
-            let result = execute(parsed(line).unwrap(), Some(self.directory()), terminal);
+            let asked = asked.map(str::to_owned);
+            let result = execute(
+                parsed(line).unwrap(),
+                Some(self.directory()),
+                asked,
+                terminal,
+            );
             (
                 result.map_err(|error| format!("{error:#}")),
                 String::from_utf8(out).unwrap(),
@@ -1447,6 +1495,131 @@ Waiting for approval
             let error = fixture.fails(&format!("session {}", file.display()));
             assert!(error.contains("is not the session file"), "{error}");
             assert!(!error.contains("t0ken"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_session_does_only_what_it_knows_and_refuses_the_rest_in_one_line() {
+        let fixture = Fixture::new();
+        let line = format!("session {}", fixture.session_file(SESSION).display());
+        let (result, out) = fixture.run_asked(&line, None, Some("hello"));
+        assert_eq!((result, out), (Ok(()), format!("{SESSION}\n")));
+        let mark = fixture.root.join("mark");
+        let touch = format!("touch {}", mark.display());
+        for asked in [
+            None,
+            Some(""),
+            Some("id"),
+            Some("hello;id"),
+            Some("hello\nid"),
+            Some("web-preview"),
+            Some("web-preview /tmp"),
+            Some("web-preview 'L3RtcA'"),
+            Some("web-preview \"L3RtcA\""),
+            Some("web-preview cmVsYXRpdmU"),
+            Some(&format!("web-preview L3RtcA; {touch}")),
+            Some(&format!("web-preview L3RtcA\n{touch}")),
+            Some(&format!("web-preview $({touch})")),
+            Some(&format!("web-preview `{touch}`")),
+        ] {
+            let (result, out) = fixture.run_asked(&line, None, asked);
+            assert_eq!(out, "", "{asked:?}");
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal, "this Noa has no such session", "{asked:?}");
+        }
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn a_host_without_the_web_preview_says_so_where_the_bridge_would_speak() {
+        if let Some((control, directory)) = bridge_for_the_child_of_a_test() {
+            let mut out = fs::File::create(control.with_file_name("told")).unwrap();
+            return become_bridge(Ok(control), &directory, &mut out).unwrap();
+        }
+        let fixture = Fixture::new();
+        fs::write(fixture.root.join("web-preview-control"), "").unwrap();
+        let mut not_found = Vec::new();
+        let problem = Err("it is not \"here\"".to_owned());
+        become_bridge(problem, Path::new("/"), &mut not_found).unwrap();
+        let this_test = "a_host_without_the_web_preview_says_so_where_the_bridge_would_speak";
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", &format!("remote_cli::tests::{this_test}")])
+            .env("HOME", &fixture.root)
+            .env(BRIDGE, "/")
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let not_runnable = fs::read(fixture.root.join("told")).unwrap();
+        for (out, expected) in [
+            (not_found, "it is not \"here\""),
+            (not_runnable, "cannot run "),
+        ] {
+            let line = String::from_utf8(out).unwrap();
+            assert_eq!(line.matches('\n').count(), 1, "{line}");
+            let told: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(told["version"], 1);
+            let error = told["error"].as_str().unwrap();
+            assert!(error.starts_with(expected), "{error}");
+        }
+    }
+
+    const BRIDGE: &str = "NOA_TEST_BRIDGE_DIRECTORY";
+
+    fn bridge_for_the_child_of_a_test() -> Option<(PathBuf, PathBuf)> {
+        let directory = PathBuf::from(env::var_os(BRIDGE)?);
+        let root = PathBuf::from(env::var_os("HOME")?);
+        let is_temporary = root.starts_with(env::temp_dir())
+            && root.file_name()?.to_str()?.starts_with(TEMPORARY_HOME);
+        is_temporary.then(|| (root.join("web-preview-control"), directory))
+    }
+
+    #[test]
+    fn a_session_becomes_the_bridge_of_its_directory() {
+        if let Some((control, directory)) = bridge_for_the_child_of_a_test() {
+            become_bridge(Ok(control), &directory, &mut io::stdout()).unwrap();
+            panic!("the bridge was not run");
+        }
+        let fixture = Fixture::new();
+        let source = fixture.root.join("source");
+        fs::write(
+            &source,
+            "#!/bin/sh\nprintf '\\n%s|' $$ \"$#\" \"$@\" end; exec cat",
+        )
+        .unwrap();
+        // execve(2), ETXTBSY: this process may not write a program that it runs.
+        let mut install = Command::new("install");
+        install.args(["-m", "755", "source", "web-preview-control"]);
+        assert!(
+            install
+                .current_dir(&fixture.root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for directory in ["/repo with spaces/日本語", "/it's; $(id) \"`id`\" \\"] {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("remote_cli::tests::a_session_becomes_the_bridge_of_its_directory")
+                .env("HOME", &fixture.root)
+                .env(BRIDGE, directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let sent: Vec<u8> = (0..=255).cycle().take(256 * 1024).collect();
+            let mut stdin = child.stdin.take().unwrap();
+            let sending = thread::spawn({
+                let sent = sent.clone();
+                move || stdin.write_all(&sent).unwrap()
+            });
+            let output = child.wait_with_output().unwrap();
+            sending.join().unwrap();
+            assert!(output.status.success());
+            let mut expected =
+                format!("\n{pid}|\n2|\nbridge|\n--dir={directory}|\nend|").into_bytes();
+            expected.extend(&sent);
+            assert!(output.stdout.ends_with(&expected), "{directory}");
         }
     }
 }

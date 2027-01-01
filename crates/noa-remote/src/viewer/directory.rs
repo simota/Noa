@@ -8,13 +8,13 @@ use crate::ssh::{PrivateDir, SshError};
 const MARKER: &str = "noa-viewer.lock";
 const MARKER_BEFORE_ITS_LOCK: &str = "noa-viewer.new";
 
-pub(super) struct SessionDir {
+pub struct SessionDir {
     directory: PrivateDir,
     _lock: File,
 }
 
 impl SessionDir {
-    pub(super) fn create(parent: &Path) -> Result<Self, SshError> {
+    pub fn create(parent: &Path) -> Result<Self, SshError> {
         let parent = PrivateDir::open(parent)?;
         let path = parent
             .path()
@@ -47,7 +47,7 @@ impl SessionDir {
         &self.directory
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.directory.path()
     }
 }

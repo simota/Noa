@@ -1381,7 +1381,7 @@ fn only_the_owner_of_a_pane_takes_what_its_programs_ask_for() {
     let mut former = attach_client(&office);
     let refused = former.take_asks(1, &colors);
     assert!(
-        matches!(refused, Err(ClientError::AttachHeld { .. })),
+        matches!(refused, Err(ClientError::Rpc { code: -32007, .. })),
         "{refused:?}"
     );
 

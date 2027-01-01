@@ -73,7 +73,7 @@ macOS 26.6.2 / OpenSSH 10.3p1、1 台の中で外側と内側の SSH を実際�
 hub の専用ユーザー `noa` の `authorized_keys` に、端末ごとに 1 行を置く。
 
 ```
-restrict,command="/usr/local/bin/noa-hub session --device home-mini --key AAAA… --user me" ssh-ed25519 AAAA…
+restrict,command="/opt/noa/bin/noa-hub session --device home-mini --key AAAA… --user me" ssh-ed25519 AAAA…
 ```
 
 この行は `noa-hub enroll --name NAME --key KEY --user USER` が書く。パスは実行した `noa-hub` のもの、`--key` は行末の鍵と同じもの、`--user` はその端末のログイン名で、内側 SSH のログインに使う。`noa-hub devices` が一覧を出し、`noa-hub revoke NAME` が行を外して接続を切る。
@@ -87,12 +87,12 @@ restrict,command="/usr/local/bin/noa-hub session --device home-mini --key AAAA�
 | `list` | 両方 | 登録済みの端末の一覧（名前、鍵、ログイン名、オンラインか）を送り、変わるたびに送り直す。ホストは `register` の前に、自分の鍵の名前をこれで確かめる |
 | `dial <device>` | ビューア | 相手とのバイト列チャネル |
 
-`register` のプロセス自身が `~/.noa-hub/run/<端末名>.sock` で待ち受け、`dial` と `accept` をつなぐ。常駐デーモンはなく、ほかに置くのはロック用のファイルだけ。`accept` / `dial` は ControlMaster 上の追加チャネルなので、端末あたりの TCP 接続は 1 本で済む。sshd の `MaxSessions` は既定 10 なので、`Match User noa` で 64 にする。
+`register` のプロセス自身が `~/.noa-hub/run/<端末名>.sock` で待ち受け、`dial` と `accept` をつなぐ。常駐デーモンはなく、ほかに置くのはロック用のファイルだけ。`accept` / `dial` は ControlMaster 上の追加チャネルなので、端末あたりの TCP 接続は 1 本で済む。sshd の `MaxSessions` は既定 10 なので、ユーザー `noa` では 64 にする。
 
 ### 4.2 ホスト
 
 1. Noa が hub への SSH を 1 本張り、その上で `register` を維持する。
-2. 許可済みの鍵の着信なら `ssh -S <ctl> hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。許可していない鍵なら承認待ちに加え、通知を出す。
+2. 許可済みの鍵の着信なら `ssh -S <ctl> hub noa-hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。許可していない鍵なら承認待ちに加え、通知を出す。
 3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port> localhost:*`、`ForceCommand Noa +remote session <ファイル>`。ファイルには remote 専用サーバーのポートとトークンを書く。`localhost` の全ポートは、ミラーしたペインの `localhost` の URL を開くため（§6.2）。許可した端末はもともとホストのペインで任意のコマンドを実行できるので、ループバックのポートに届いても新しくできることは増えない。ほかのホストへの転送は拒否する。
 4. `+remote session` は内側 SSH の命令を 2 つだけ受け付け、ほかは拒否する。命令の文字列はシェルに渡さない。1 接続のセッションは `MaxSessions 64` まで。
 

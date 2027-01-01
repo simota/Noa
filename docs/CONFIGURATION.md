@@ -289,27 +289,15 @@ With `remote-hub` and `remote-name` set, **Attach Remote** lists the devices of 
 
 #### Setting it up
 
-1. Build `noa-hub`, the program that relays on the hub, in a checkout of Noa on a Mac. The result is one static file; for an ARM hub the target is `aarch64-unknown-linux-musl`. On a hub with Rust and a C compiler, `cargo build --release --locked -p noa-remote --bin noa-hub` builds it there.
+1. On the hub, with Rust and a C compiler, build `noa-hub`, the program that relays, in a checkout of Noa. It ends up in `target/release`.
 
    ```bash
-   target=x86_64-unknown-linux-musl
-   rustup target add $target
-   cargo build --release --locked -p noa-remote --bin noa-hub --target $target \
-     --config "target.$target.linker='rust-lld'"
-   scp target/$target/release/noa-hub hub.example:
+   cargo build --release --locked -p noa-remote --bin noa-hub
    ```
 
-2. On the hub (here Debian), install it and add an ordinary user without a password that the SSH keys of your Macs can log in to. Then reload `sshd`: each connected device takes a session, and OpenSSH allows 10 per connection by default.
+2. Install it where an SSH command finds it; otherwise write its path in the `ssh` commands below and give it to `join` with `--noa-hub`. Add an ordinary user `noa` without a password, and put into its `~/.ssh/authorized_keys` only the public key that each of your Macs logs in with, a separate one for each Mac: whoever holds one of them can list, register and revoke devices. In the configuration of `sshd`, set `MaxSessions` to 64 for this user and reload it: each connected device takes a session, and OpenSSH allows 10 per connection by default.
 
-   ```bash
-   sudo install -m 755 noa-hub /usr/local/bin/noa-hub
-   sudo adduser --disabled-password --gecos '' noa
-   sudo install -d -m 700 -o noa -g noa /home/noa/.ssh
-   sudo install -m 600 -o noa -g noa ~/.ssh/authorized_keys /home/noa/.ssh/authorized_keys
-   printf 'Match User noa\n    MaxSessions 64\n' | sudo tee /etc/ssh/sshd_config.d/noa.conf
-   ```
-
-3. On each Mac, log in once, which puts the hub's host key into `~/.ssh/known_hosts`, and register the Mac under a name of its own. `join` runs `noa-hub enroll` on the hub through your SSH login.
+3. On each Mac, log in once to accept the hub's host key, and register the Mac under a name of its own. `join` runs `noa-hub enroll` on the hub through your SSH login.
 
    ```bash
    ssh noa@hub.example noa-hub devices
@@ -318,21 +306,35 @@ With `remote-hub` and `remote-name` set, **Attach Remote** lists the devices of 
 
    Add the lines it prints to the config, and `remote-host = true` on a Mac that others may operate.
 
-4. Approve in both directions, each time only when the fingerprint equals the one that `Noa +remote devices` shows on the other Mac. On the Mac that operates, choose the other one in **Attach Remote** and approve it as a host. The other Mac then shows a notification; approve the request there in **Remote Devices…** or with `approve`. The first Mac asks again every 30 seconds until then.
+4. Approve in both directions, each time only when the fingerprint equals the one that `Noa +remote devices` shows on the other Mac.
 
-   ```bash
-   Noa +remote devices
-   Noa +remote approve viewer office-mbp
-   ```
+   - On the Mac that operates, here `office-mbp`, choose `home-mini` in **Attach Remote** and approve it as a host. This returns to the list. Choose `home-mini` again: only now does the request go there. Leave the card open.
+   - `home-mini` shows a notification. Approve the viewer there in **Remote Devices…** or in a terminal:
+
+     ```bash
+     Noa +remote approve viewer office-mbp
+     ```
+
+   - `office-mbp` asks again by itself and connects, within about a minute.
 
 5. Open windows: **Attach Remote** → the device → **Open All Windows**, one window or a single pane.
 
-6. When a device is lost, revoke it on every Mac that approved it, which also ends its open connection, and remove it from the hub. Delete the lost Mac's own SSH key from `/home/noa/.ssh/authorized_keys` too.
+6. When a device is lost, here `office-mbp`, delete the key it logged in with from `~/.ssh/authorized_keys` of `noa` and of every other account that accepts it, then remove the device from the hub:
+
+   ```bash
+   ssh noa@hub.example noa-hub revoke office-mbp
+   ```
+
+   On each of your other Macs, `Noa +remote devices` shows whether it is an approved viewer, an approved host or both. Revoke it in the roles it is listed in, which also ends its open connection. On a Mac that it operated:
 
    ```bash
    Noa +remote revoke viewer office-mbp
+   ```
+
+   On a Mac that operated it:
+
+   ```bash
    Noa +remote revoke host office-mbp
-   ssh noa@hub.example noa-hub revoke office-mbp
    ```
 
 | Key | Accepted values | Default | Description |

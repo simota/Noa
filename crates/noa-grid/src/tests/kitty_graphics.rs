@@ -639,6 +639,28 @@ fn kitty_virtual_terminal() -> Terminal {
 }
 
 #[test]
+fn a_picture_is_shown_while_the_live_area_holds_it_wherever_the_view_is() {
+    let mut t = kitty_terminal();
+    let rows = usize::from(t.size.rows);
+    feed(&mut t, &b"\r\n".repeat(2 * rows));
+    assert!(!t.shows_a_picture());
+    feed(
+        &mut t,
+        &kitty_apc("a=T,f=32,s=10,v=20,i=1,q=2", &[0; 10 * 20 * 4]),
+    );
+    t.scroll_viewport_up(rows);
+    assert!(t.kitty_visible_placements().is_empty());
+    assert!(t.shows_a_picture());
+    feed(&mut t, &b"\r\n".repeat(rows));
+    assert!(!t.shows_a_picture());
+
+    let mut t = kitty_virtual_terminal();
+    assert!(!t.shows_a_picture());
+    put_placeholder(&mut t, 0, 0, 1, &[DIA[0], DIA[0]]);
+    assert!(t.shows_a_picture());
+}
+
+#[test]
 fn placeholder_run_resolves_source_tile() {
     let mut t = kitty_virtual_terminal();
     // Row 0 of the image across all three columns: first cell fully specified,

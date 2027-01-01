@@ -549,6 +549,14 @@ impl Terminal {
         self.active().visible_kitty_placements()
     }
 
+    pub fn shows_a_picture(&self) -> bool {
+        self.active().live_area_shows_a_picture()
+    }
+
+    pub fn is_between_the_chunks_of_a_picture(&self) -> bool {
+        self.kitty_images.transfer_in_progress()
+    }
+
     /// Placements synthesized from Unicode placeholder cells (`U+10EEEE`) that
     /// reference a virtual placement (`U=1`) on the active screen, projected into
     /// the current viewport. Each returned placement covers one fused run of

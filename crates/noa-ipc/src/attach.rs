@@ -464,6 +464,12 @@ impl Acknowledged {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeyondTheLimit {
+    IsDropped,
+    HoldsTheProgram,
+}
+
 struct OutputState {
     queue: VecDeque<Vec<u8>>,
     queued_bytes: usize,
@@ -554,7 +560,25 @@ impl AttachOutputSender {
         repaints: u64,
         bytes: Vec<u8>,
     ) -> Result<(), AttachOutputError> {
-        self.enqueue(Some(repaints), bytes, ATTACH_BACKPRESSURE_TIMEOUT)
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::IsDropped,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
+    }
+
+    pub fn send_a_picture_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), AttachOutputError> {
+        self.enqueue(
+            Some(repaints),
+            BeyondTheLimit::HoldsTheProgram,
+            bytes,
+            ATTACH_BACKPRESSURE_TIMEOUT,
+        )
     }
 
     pub fn is_acknowledged(&self) -> bool {
@@ -573,12 +597,13 @@ impl AttachOutputSender {
     }
 
     pub fn send_timeout(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), AttachOutputError> {
-        self.enqueue(None, bytes, timeout)
+        self.enqueue(None, BeyondTheLimit::IsDropped, bytes, timeout)
     }
 
     fn enqueue(
         &self,
         taken_in_after: Option<u64>,
+        beyond_the_limit: BeyondTheLimit,
         bytes: Vec<u8>,
         timeout: Duration,
     ) -> Result<(), AttachOutputError> {
@@ -597,18 +622,21 @@ impl AttachOutputSender {
                 return Err(AttachOutputError::Closed);
             }
             let queued = state.queued_bytes as u64;
+            let mut may_wait = true;
             if let Some(acknowledged) = &mut state.acknowledged {
                 let is_in_the_last_seed =
                     taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints);
-                if is_in_the_last_seed || !acknowledged.admits(queued) {
+                may_wait = beyond_the_limit == BeyondTheLimit::HoldsTheProgram;
+                let is_dropped = if may_wait {
+                    acknowledged.is_behind
+                } else {
+                    !acknowledged.admits(queued)
+                };
+                if is_in_the_last_seed || is_dropped {
                     return Ok(());
                 }
-                state.queued_bytes += bytes.len();
-                state.queue.push_back(bytes);
-                self.inner.wake_parked(&mut state);
-                return Ok(());
             }
-            if state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
+            if !may_wait || state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
                 state.queued_bytes += bytes.len();
                 state.queue.push_back(bytes);
                 self.inner.readable.notify_one();
@@ -1100,6 +1128,31 @@ mod tests {
             ATTACH_OUTPUT_CAPACITY_BYTES
         );
         assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Closed));
+    }
+
+    #[test]
+    fn a_picture_waits_for_room_where_text_is_dropped() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let send = |beyond_the_limit, bytes| {
+            let repaints = Some(sender.repaints());
+            sender.enqueue(repaints, beyond_the_limit, bytes, Duration::ZERO)
+        };
+        let over_the_limit = vec![1; ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize + 1];
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, over_the_limit.clone()).unwrap();
+        send(BeyondTheLimit::IsDropped, vec![2]).unwrap();
+        send(BeyondTheLimit::HoldsTheProgram, vec![3]).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit.clone()));
+        assert_eq!(receiver.try_recv(), Ok(over_the_limit));
+        assert_eq!(receiver.try_recv(), Err(AttachTryRecvError::Empty));
+
+        sender.resume_after_seed(10).unwrap();
+        let fills_the_queue = vec![4; ATTACH_OUTPUT_CAPACITY_BYTES];
+        send(BeyondTheLimit::HoldsTheProgram, fills_the_queue).unwrap();
+        assert_eq!(
+            send(BeyondTheLimit::HoldsTheProgram, vec![5]),
+            Err(AttachOutputError::TimedOut)
+        );
     }
 
     fn channel_left_behind() -> (AttachOutputSender, AttachOutputReceiver) {

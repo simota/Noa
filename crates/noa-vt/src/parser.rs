@@ -209,6 +209,13 @@ impl Parser {
         Some(bytes)
     }
 
+    pub(crate) fn is_inside_a_string_that_can_carry_a_picture(&self) -> bool {
+        matches!(
+            self.state,
+            State::DcsPassthrough | State::DcsEscape | State::ApcString | State::ApcEscape
+        )
+    }
+
     /// Feed one byte, emitting any resulting actions through `sink`.
     pub fn advance<F: FnMut(Action)>(&mut self, b: u8, sink: &mut F) {
         if self.state == State::DcsEscape {

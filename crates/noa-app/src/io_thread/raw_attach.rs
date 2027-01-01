@@ -25,6 +25,9 @@ pub(super) trait RawAttachOutput: Send + Sync {
         0
     }
     fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool;
+    fn send_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.send_unless_repainted_since(repaints, bytes)
+    }
     fn is_acknowledged(&self) -> bool {
         false
     }
@@ -43,6 +46,12 @@ impl RawAttachOutput for ServerAttachOutput {
 
     fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
         self.0.send_unless_repainted_since(repaints, bytes).is_ok()
+    }
+
+    fn send_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.0
+            .send_a_picture_unless_repainted_since(repaints, bytes)
+            .is_ok()
     }
 
     fn is_acknowledged(&self) -> bool {
@@ -69,6 +78,7 @@ struct RawAttachState {
     closed: bool,
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
+    has_a_picture_at_stake: bool,
     read_ahead: Option<ReadAhead>,
 }
 
@@ -195,13 +205,24 @@ impl RawAttachTap {
     /// Clone the currently active generation's sink. Called while the same
     /// Terminal lock that parsed the bytes is still held; sending happens
     /// only after that lock is released.
-    pub(super) fn sink(&self) -> Option<RawAttachSink> {
-        let active = self.state.lock().active.clone()?;
+    pub(super) fn sink(&self, terminal: &Terminal, fed: &[u8]) -> Option<RawAttachSink> {
+        let mut state = self.state.lock();
+        let active = state.active.clone()?;
+        let has_now = self.has_a_picture_at_stake(terminal, fed);
+        let had_before = std::mem::replace(&mut state.has_a_picture_at_stake, has_now);
         Some(RawAttachSink {
             generation: active.generation,
             repaints: active.output.repaints(),
             output: active.output,
+            has_a_picture_at_stake: had_before || has_now,
         })
+    }
+
+    fn has_a_picture_at_stake(&self, terminal: &Terminal, fed: &[u8]) -> bool {
+        let carries_a_chunk = || fed.windows(3).any(|bytes| bytes == b"\x1b_G");
+        self.parser.is_inside_a_string_that_can_carry_a_picture()
+            || terminal.shows_a_picture()
+            || terminal.is_between_the_chunks_of_a_picture() && carries_a_chunk()
     }
 
     /// Enqueue attach input only while `generation` is still active. Holding
@@ -312,6 +333,7 @@ pub(super) struct RawAttachSink {
     generation: u64,
     repaints: u64,
     output: Arc<dyn RawAttachOutput>,
+    has_a_picture_at_stake: bool,
 }
 
 impl RawAttachSink {
@@ -319,10 +341,15 @@ impl RawAttachSink {
         if bytes.is_empty() {
             return;
         }
-        if !self
-            .output
-            .send_unless_repainted_since(self.repaints, bytes.to_vec())
-        {
+        let bytes = bytes.to_vec();
+        let is_taken = if self.has_a_picture_at_stake {
+            self.output
+                .send_a_picture_unless_repainted_since(self.repaints, bytes)
+        } else {
+            self.output
+                .send_unless_repainted_since(self.repaints, bytes)
+        };
+        if !is_taken {
             tap.detach(self.generation);
         }
     }

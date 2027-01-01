@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 
-use noa_grid::SelectionPoint;
+use noa_grid::{SelectionPoint, VisibleKittyPlacement};
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{
     AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, IpcError, Reseed, Server,
@@ -534,6 +534,95 @@ fn after_a_flood_at_the_bottom_the_screen_and_then_the_history_of_the_host_come_
         viewer.terminal.lock().scrollback_text(),
         host.terminal.lock().scrollback_text()
     );
+    viewer.leave();
+}
+
+fn sixel_picture() -> Vec<Vec<u8>> {
+    const WIDTH: usize = 512;
+    const BANDS: usize = 48;
+    let mut picture = b"\x1bPq".to_vec();
+    for band in 0..BANDS {
+        for colour in 0..8 {
+            let share = 12 * colour;
+            picture.extend(format!("#{colour};2;{share};50;{}", 100 - share).bytes());
+            picture.extend((0..WIDTH).map(|x| {
+                let is_drawn = (x / 64 + band) % 8 == colour;
+                if is_drawn { b'~' } else { b'?' }
+            }));
+            picture.push(b'$');
+        }
+        picture.push(b'-');
+    }
+    picture.extend(b"\x1b\\");
+    picture.chunks(64 * 1024).map(<[u8]>::to_vec).collect()
+}
+
+fn kitty_picture_in_chunks(action: char) -> Vec<Vec<u8>> {
+    const SIDE: usize = 256;
+    const COMMANDS_PER_WRITE: usize = 15;
+    let pixels = "AQID".repeat(SIDE * SIDE);
+    let chunks = pixels.len().div_ceil(4096);
+    let commands: Vec<String> = (0..chunks)
+        .map(|n| {
+            let keys = format!("a={action},f=24,s={SIDE},v={SIDE},i=7,");
+            let keys = if n == 0 { &keys } else { "" };
+            let pixels = &pixels[n * 4096..pixels.len().min((n + 1) * 4096)];
+            let more = u8::from(n + 1 < chunks);
+            format!("\x1b_G{keys}m={more};{pixels}\x1b\\")
+        })
+        .collect();
+    let writes = commands.chunks(COMMANDS_PER_WRITE);
+    writes.map(|write| write.concat().into_bytes()).collect()
+}
+
+fn pictures_of(terminal: &Mutex<Terminal>) -> Vec<(VisibleKittyPlacement, Arc<[u8]>)> {
+    let terminal = terminal.lock();
+    let placements = terminal.kitty_visible_placements().into_iter();
+    placements
+        .map(|it| {
+            let pixels = terminal.kitty_image(it.image_id).unwrap().rgba.clone();
+            (it, pixels)
+        })
+        .collect()
+}
+
+#[test]
+fn a_picture_larger_than_a_viewer_may_owe_arrives_as_a_whole() {
+    let mut shown_later = kitty_picture_in_chunks('t');
+    shown_later.push(b"\x1b_Ga=p,i=7\x1b\\".to_vec());
+    for picture in [sixel_picture(), kitty_picture_in_chunks('T'), shown_later] {
+        assert!(picture.concat().len() > noa_ipc::ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize);
+        let mut host = HostPane::start();
+        let viewer = host.view();
+        for terminal in [&host.terminal, &viewer.terminal] {
+            terminal.lock().set_pixel_metrics(10, 20, 800, 480);
+        }
+
+        let held = viewer.terminal.lock();
+        for part in &picture {
+            host.program.write(part);
+        }
+        host.program.write(b"\r\n$ ");
+        drop(held);
+        host.wait_until_seen_by(&viewer);
+        let shown = pictures_of(&viewer.terminal);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown, pictures_of(&host.terminal));
+        assert_eq!(host.host.repaints.load(Ordering::Acquire), 0);
+
+        host.program.write(&b"\r\n".repeat(2 * SIZE.rows as usize));
+        assert!(pictures_of(&host.terminal).is_empty());
+        repaint_with(&mut host, &viewer, "$ ");
+        viewer.leave();
+    }
+}
+
+#[test]
+fn text_after_a_picture_that_was_broken_off_is_dropped() {
+    let mut host = HostPane::start();
+    let viewer = host.view();
+    host.program.write(&kitty_picture_in_chunks('T')[0]);
+    repaint_with(&mut host, &viewer, "$ ");
     viewer.leave();
 }
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use noa_ipc::{Client, IpcBackend, Scope, ScopeSet, Server, ServerConfig, ServerHandle};
+use noa_ipc::{Client, Scope, ScopeSet, Server, ServerConfig, ServerHandle};
 
 use super::super::ipc::{BackendSource, SharedService};
 use super::*;
@@ -776,62 +776,64 @@ fn a_closed_mirror_pane_gives_its_size_back_over_the_wire() {
 }
 
 #[test]
-fn input_that_the_ui_thread_does_not_answer_is_not_lost() {
-    let host = Host::with_panes(1);
-    let silent = BackendSource {
-        events: Arc::new(|_| true),
-        pending: Arc::default(),
-        ..host.backends.clone()
-    };
-    let office = Device::named("office");
-    let backend = silent.backend_of(Some(office.viewer.clone()));
-    let server = Server::start_for_client(
-        "office".to_string(),
-        ServerConfig {
-            port: 0,
-            bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
-            token: "token".to_string(),
-            allowed_scopes: ScopeSet::from_strings(["attach"]),
-            hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
-            handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
-            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
-        },
-        Arc::new(backend) as Arc<dyn IpcBackend>,
-        host.broadcaster.clone(),
-    )
-    .unwrap();
-    let url = format!("ws://127.0.0.1:{}/", server.port());
-    let scopes = ScopeSet::from_strings(["attach"]);
-    let mut client = Client::connect(&url, "token", scopes).unwrap();
-    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
-
-    raw.send_raw(b"ls\r").unwrap();
-
-    assert_eq!(host.panes[0].next_input(), b"ls\r");
-}
-
-#[test]
-fn a_device_whose_input_went_ahead_takes_the_tab_once_the_ui_thread_is_back() {
-    let host = Host::with_panes(1);
+fn input_waits_for_the_sizes_however_long_the_ui_thread_is_silent() {
+    const SILENCE: Duration = Duration::from_secs(3);
+    let host = Host::with_panes(2);
     let office = Device::named("office");
     let (_server, mut client) = host.serve(&office);
     let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    let _other = client.attach(host.panes[1].ipc_id).unwrap();
     wants(&mut client, &host.panes[0], OFFICE);
+    wants(&mut client, &host.panes[1], LAPTOP);
 
     let stalled = host.tab.lock();
     for input in [b"ls\r", b"id\r"] {
         raw.send_raw(input).unwrap();
-        assert_eq!(host.panes[0].next_input(), input);
     }
-    assert_eq!(host.panes[0].grid(), PLACE);
-    assert_eq!(host.backends.pending.lock().len(), 1);
+    let ahead = host.panes[0].typed.recv_timeout(SILENCE);
+    assert!(ahead.is_err(), "input went ahead of the sizes");
+    for pane in &host.panes {
+        assert_eq!((pane.grid(), pane.pty_sizes()), (PLACE, Vec::new()));
+    }
     drop(stalled);
 
-    host.until("the takeover of the tab", |tab| {
-        tab.side.operator().is_some()
-    });
-    assert_eq!(host.panes[0].grid(), OFFICE);
-    assert_eq!(host.panes[0].pty_sizes(), [OFFICE]);
+    assert_eq!(host.panes[0].next_input(), b"ls\r");
+    for (pane, size) in host.panes.iter().zip([OFFICE, LAPTOP]) {
+        assert_eq!((pane.grid(), pane.pty_sizes()), (size, vec![size]));
+    }
+    assert_eq!(host.panes[0].next_input(), b"id\r");
+    assert!(host.panes[0].typed.is_empty());
+    assert_eq!(host.tab.lock().acts, ["wants", "wants", "typed"]);
+}
+
+#[test]
+fn input_that_waits_for_a_silent_ui_thread_ends_with_its_attach() {
+    let host = Host::with_panes(1);
+    let (office, laptop) = (Device::named("office"), Device::named("laptop"));
+    let (server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    wants(&mut client, &host.panes[0], OFFICE);
+    let (_laptop_server, mut successor) = host.serve(&laptop);
+    let connections = server.active_connection_count();
+
+    let stalled = host.tab.lock();
+    raw.send_raw(b"ls\r").unwrap();
+    let taken = successor
+        .reserve_attach_takeover(host.panes[0].ipc_id)
+        .unwrap();
+    let mut raw = successor
+        .open_reserved_attach(host.panes[0].ipc_id, &taken)
+        .unwrap();
+    let deadline = Instant::now() + DEADLINE;
+    while server.active_connection_count() == connections {
+        assert!(Instant::now() < deadline, "the former input still waits");
+        std::thread::yield_now();
+    }
+    drop(stalled);
+
+    raw.send_raw(b"id\r").unwrap();
+    assert_eq!(host.panes[0].next_input(), b"id\r");
+    assert!(host.panes[0].typed.is_empty());
 }
 
 #[test]

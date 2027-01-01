@@ -196,7 +196,7 @@ Without the pane's current lease the answer is `-32007`. Its `data` is `{"takenO
 
 Resizes the server-side terminal grid first and then updates the PTY winsize. A concurrent local GUI resize is last-writer-wins.
 
-Through a server that Noa started for one remote device, the size is remembered and applies while that device operates the pane's tab (`operatedBy`). The device's first raw input into the tab makes it the operator, and the remembered sizes of the tab are applied before that input reaches the PTY. When the UI thread does not apply them within 2 seconds, the input goes to the PTY at the old size; the request stays queued, and the device operates the tab once the UI thread is back.
+Through a server that Noa started for one remote device, the size is remembered and applies while that device operates the pane's tab (`operatedBy`). The device's first raw input into the tab makes it the operator, and the remembered sizes of the tab are applied before that input reaches the PTY. The input waits for them however long the UI thread takes, and is dropped only when the attach ends first.
 
 ### noa.subscribe (requires read)
 

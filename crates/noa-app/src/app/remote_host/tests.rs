@@ -8,11 +8,14 @@ use noa_ipc::{Client, IpcBackend, ServerHandle};
 use noa_remote::device::PublicKey;
 use noa_remote::trust::Access;
 
+use super::super::ViewerAct;
 use super::super::ipc::{
     PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
 };
 use super::*;
-use crate::ipc_bridge::{IpcActionKind, IpcAttachPane, PanelSurfaceFacts, bare_panel};
+use crate::ipc_bridge::{
+    IpcActionKind, IpcActionReply, IpcAttachPane, PanelSurfaceFacts, PendingIpcAction, bare_panel,
+};
 use crate::session_store::AgentKind;
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -575,6 +578,26 @@ fn sessions_over(
     (sessions, heard)
 }
 
+fn answer_first_input(backends: &BackendSource) {
+    let deadline = Instant::now() + DEADLINE;
+    let is_first_input = |asked: &PendingIpcAction| {
+        let IpcActionKind::ViewerAct { act, .. } = &asked.action else {
+            return false;
+        };
+        *act == ViewerAct::Typed
+    };
+    let asked = loop {
+        let mut pending = backends.pending.lock();
+        if let Some((_, asked)) = pending.extract_if(|_, asked| is_first_input(asked)).next() {
+            break asked;
+        }
+        drop(pending);
+        assert!(Instant::now() < deadline, "no input asks for its sizes");
+        std::thread::yield_now();
+    };
+    asked.reply.send(Ok(IpcActionReply::Ok)).unwrap();
+}
+
 fn sessions_without_a_publisher() -> (ViewerSessions, Receiver<UserEvent>) {
     let (mut sessions, _) = sessions_over(None, None);
     let (sender, heard) = mpsc::channel();
@@ -857,6 +880,7 @@ fn a_session_lists_and_attaches_panels_without_the_users_server() {
     assert!(panels[0].attachable);
     let mut attached = client.attach(pane).unwrap();
     attached.send_raw(b"ls\r").unwrap();
+    answer_first_input(&sessions.backends);
     typed.recv_timeout(DEADLINE).unwrap();
 
     drop(session);

@@ -54,6 +54,14 @@ impl RawAttachState {
                 .as_ref()
                 .is_none_or(|active| active.generation <= generation)
     }
+
+    fn is_active(&self, generation: u64) -> bool {
+        !self.closed
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.generation == generation)
+    }
 }
 
 /// Pane-owned raw attach state shared by the app backend and the PTY io
@@ -140,12 +148,7 @@ impl RawAttachTap {
         bytes: &[u8],
     ) -> Result<QueueInputResult, ()> {
         let state = self.state.lock();
-        if state.closed
-            || state
-                .active
-                .as_ref()
-                .is_none_or(|active| active.generation != generation)
-        {
+        if !state.is_active(generation) {
             return Err(());
         }
         Ok(match input.reserve(bytes.into()) {
@@ -189,6 +192,10 @@ impl RawAttachTap {
         } else {
             false
         }
+    }
+
+    pub(crate) fn is_active(&self, generation: u64) -> bool {
+        self.state.lock().is_active(generation)
     }
 
     pub(crate) fn is_available(&self) -> bool {

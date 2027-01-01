@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 
 use noa_core::{CellAttrs, Color, GridSize};
@@ -350,6 +350,8 @@ pub(crate) type IpcPendingTable = Arc<Mutex<HashMap<u64, PendingIpcAction>>>;
 /// mutations rather than adding a cancellation path (spec F-7).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+const ATTACH_END_POLL: Duration = Duration::from_millis(50);
+
 /// Hard ceiling on `noa.getGrid`'s `rowCount`, independent of the client's
 /// requested value (F-1 / NFR-2/NFR-4): bounds how many rows a single call
 /// walks under the `Terminal` lock, regardless of `cap_grid_rows`' later
@@ -478,44 +480,26 @@ impl AppIpcBackend {
     fn become_operator(
         &self,
         pane: PaneRef,
+        attach: &IpcAttachPane,
         generation: u64,
         viewer: &ViewerDevice,
     ) -> Result<(), IpcError> {
-        let is_operated = self.shared.lock().is_operated_by(pane, &viewer.name);
-        if is_operated || self.is_claimed(pane, generation) {
+        if self.shared.lock().is_operated_by(pane, &viewer.name) {
             return Ok(());
         }
-        let claim = IpcActionKind::ViewerAct {
+        let (_, sized) = self.post(IpcActionKind::ViewerAct {
             pane,
             generation,
             viewer: viewer.clone(),
             act: ViewerAct::Typed,
-        };
-        let (_, answer) = self.post(claim)?;
-        answer
-            .recv_timeout(REQUEST_TIMEOUT)
-            .unwrap_or_else(|reason| {
-                log::warn!(
-                    "remote host: input of {} goes ahead of its size: {reason}",
-                    viewer.name
-                );
-                Ok(IpcActionReply::Ok)
-            })?;
-        Ok(())
-    }
-
-    fn is_claimed(&self, pane: PaneRef, generation: u64) -> bool {
-        self.pending.lock().values().any(|asked| {
-            matches!(
-                asked.action,
-                IpcActionKind::ViewerAct {
-                    pane: claimed,
-                    generation: claimant,
-                    act: ViewerAct::Typed,
-                    ..
-                } if (claimed, claimant) == (pane, generation)
-            )
-        })
+        })?;
+        loop {
+            match sized.recv_timeout(ATTACH_END_POLL) {
+                Ok(result) => return result.map(|_| ()),
+                Err(RecvTimeoutError::Timeout) if attach.raw_output.is_active(generation) => {}
+                Err(_) => return Err(IpcError::PaneClosed),
+            }
+        }
     }
 
     /// Submit a mutation to the main thread and block for its reply
@@ -631,10 +615,11 @@ impl IpcBackend for AppIpcBackend {
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        let attach = self.resolve_attach_pane(pane)?;
         if let Some(viewer) = self.viewer.as_ref().filter(|_| !is_focus_report(bytes)) {
-            self.become_operator(pane, generation, viewer)?;
+            self.become_operator(pane, &attach, generation, viewer)?;
         }
-        self.resolve_attach_pane(pane)?.write(generation, bytes)
+        attach.write(generation, bytes)
     }
 
     fn detach_attach(&self, pane: PaneRef, generation: u64) -> Result<(), IpcError> {

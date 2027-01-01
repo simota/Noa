@@ -2326,6 +2326,12 @@ fn a_viewer_that_applied_nothing_gets_one_repaint_when_it_asks_for_it() {
     let (backend, server) = start(ScopeSet::from_strings(["attach"]));
     let mut control = attach_client(&server);
     let mut viewer = RecordViewer::attach(&mut control);
+    let input_after_the_acknowledgement = b"x";
+    viewer
+        .raw
+        .send_raw(input_after_the_acknowledgement)
+        .unwrap();
+    backend.input_rx.recv_timeout(PATIENCE).unwrap();
     let written = leave_behind(&backend);
     let deadline = Instant::now() + PATIENCE;
     let mut unapplied = 0;

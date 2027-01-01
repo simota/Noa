@@ -40,6 +40,7 @@ TOLERANCE = 24
 GROUND, CLICKED_LAMP, TYPED_LAMP = (1000, 700), (700, 140), (700, 440)
 BUTTON, FIELD, CHOOSER = (190, 120), (190, 180), (190, 300)
 VIEWPORT = {"width": 1280, "height": 800, "mobile": False, "custom": False}
+OUTSIDE = (VIEWPORT["width"], 0)
 PAGE = f"""<!doctype html><html lang=ja><meta charset=utf-8><link rel=icon href='data:,'><title>開発中</title>
 <style>
 body {{ margin: 0; background: rgb{BLUE}; color: white }}
@@ -240,7 +241,7 @@ PLACES = ("ground", "clicked", "typed")
 
 
 def near(colour, shown):
-    return all(abs(one - other) <= TOLERANCE for one, other in zip(colour, shown, strict=True))
+    return shown is not None and all(abs(one - other) <= TOLERANCE for one, other in zip(colour, shown, strict=True))
 
 
 class Smoke(remote_control.Smoke):
@@ -284,7 +285,7 @@ class Smoke(remote_control.Smoke):
                 raise self.office.half.failure("opening the Web Preview", remote_control.READY) from None
         self.world.orders.unlink()
         window = self.window = Window(line, self.world.window_errors)
-        window.gives(look_at=[GROUND, CLICKED_LAMP, TYPED_LAMP])
+        window.gives(look_at=[GROUND, CLICKED_LAMP, TYPED_LAMP, OUTSIDE])
 
         def begun():
             phase = (window.view() or {"phase": {"state": "starting"}})["phase"]
@@ -295,6 +296,7 @@ class Smoke(remote_control.Smoke):
         check(window.view()["identity"] == str(self.site), f"the window is of {window.view()['identity']}")
         self.clicks = 0
         _, shown = self.opens(self.clicks)
+        check(shown["colours"]["Ok"][-1] is None, f"{OUTSIDE} is in the picture: {shown}")
         window.reads("told", "押した回数 0")
         return f"{window.view()['title']!r} of {self.site.name} at {GROUND} is {shown['colours']['Ok'][0]}"
 

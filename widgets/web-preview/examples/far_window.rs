@@ -168,13 +168,14 @@ impl Window {
         }
     }
 
-    fn colours(&self, meta: &FrameMeta, bytes: &[u8]) -> Result<Vec<[u8; 3]>> {
+    fn colours(&self, meta: &FrameMeta, bytes: &[u8]) -> Result<Vec<Option<[u8; 3]>>> {
         let picture = decode(meta.format, bytes)?;
         let scale = f64::from(picture.width) / meta.css_width;
         let colour = |(x, y): &(f64, f64)| {
-            let (x, y) = ((x * scale) as usize, (y * scale) as usize);
-            let at = 4 * (y * picture.width as usize + x);
-            [0, 1, 2].map(|channel| picture.pixels[at + channel])
+            let (x, y) = ((x * scale) as u32, (y * scale) as u32);
+            let is_in_the_picture = x < picture.width && y < picture.height;
+            let at = 4 * (y as usize * picture.width as usize + x as usize);
+            is_in_the_picture.then(|| [0, 1, 2].map(|channel| picture.pixels[at + channel]))
         };
         Ok(self.points.iter().map(colour).collect())
     }

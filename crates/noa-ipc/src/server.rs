@@ -731,12 +731,11 @@ impl DeadlineStream {
     }
 
     #[cfg(unix)]
-    fn never_wait_to_read(&mut self) {
-        self.mode = StreamMode::ReadsWhatHasArrived;
+    fn leave_waiting_to(&mut self, receiver: &AttachOutputReceiver) {
+        if receiver.can_sleep() {
+            self.mode = StreamMode::ReadsWhatHasArrived;
+        }
     }
-
-    #[cfg(not(unix))]
-    fn never_wait_to_read(&mut self) {}
 }
 
 impl io::Read for DeadlineStream {
@@ -1212,7 +1211,8 @@ fn run_attach_connection(
     let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
-    ws.get_mut().never_wait_to_read();
+    #[cfg(unix)]
+    ws.get_mut().leave_waiting_to(&receiver);
     let served = if lease.acknowledges {
         ws.get_ref().never_wait_to_write()?;
         let served =
@@ -3149,7 +3149,7 @@ mod tests {
         let (mut client, server) = tcp_pair();
         server.set_read_timeout(None).unwrap();
         let mut stream = DeadlineStream::new_handshake(server, Duration::ZERO);
-        stream.never_wait_to_read();
+        stream.leave_waiting_to(&crate::attach::output_channel().1);
         let (read, of_read) = std::sync::mpsc::channel();
         thread::spawn(move || {
             let nothing = io::Read::read(&mut stream, &mut [0; 8]);
@@ -3168,6 +3168,23 @@ mod tests {
         assert_eq!(next(), 3);
         drop(client);
         assert_eq!(next(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_waits_to_read_when_its_receiver_cannot_sleep() {
+        for channel in [output_channel, acknowledged_output_channel] {
+            let (_client, server) = tcp_pair();
+            let mut stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+            stream.mark_attach_connected().unwrap();
+            let (sender, mut receiver) = channel();
+            drop(sender);
+            receiver.lose_its_wakes();
+            stream.leave_waiting_to(&receiver);
+            assert!(matches!(stream.mode, StreamMode::Connected));
+            let waits_for = stream.inner.read_timeout().unwrap();
+            assert!(waits_for.is_some_and(|it| it >= ATTACH_READ_POLL));
+        }
     }
 
     #[cfg(unix)]

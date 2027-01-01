@@ -3,7 +3,7 @@
 //! NFR-3).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -67,9 +67,6 @@ pub(crate) const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
 const MAX_WS_WRITE_BUFFER_SIZE: usize = crate::attach::ATTACH_OUTPUT_CAPACITY_BYTES;
 /// Leaves room for tungstenite's frame header inside its 1 MiB write buffer.
 const MAX_WS_TEXT_PAYLOAD_SIZE: usize = MAX_WS_WRITE_BUFFER_SIZE - 1024;
-const MAX_RESIZE_COLS: u16 = 4096;
-const MAX_RESIZE_ROWS: u16 = 4096;
-const MAX_RESIZE_CELLS: u32 = 1024 * 1024;
 
 /// Per-read/write idle bound during the WS handshake — the ceiling any one
 /// `DeadlineStream` read/write call is ever given, even when more of the
@@ -93,6 +90,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 pub const ATTACH_HANDSHAKE_CLOSE_REASON: &str = "-32008 attach handshake failure";
 
 pub const ATTACH_TAKEN_OVER_CLOSE_REASON: &str = "attach taken over by another client";
+
+pub const ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON: &str = "invalid attach acknowledgement";
 
 const ATTACH_PATH: &str = "/attach";
 const ATTACH_READ_POLL: Duration = Duration::from_millis(1);
@@ -119,10 +118,10 @@ fn connection_ws_config() -> WebSocketConfig {
 
 use crate::attach::{
     ATTACH_BINARY_CHUNK_BYTES, AttachLease, AttachOutputReceiver, AttachRegistry,
-    AttachTryRecvError, LeaseIdentity, ReserveError, output_channel,
+    AttachTryRecvError, LeaseIdentity, ReserveError, acknowledged_output_channel, output_channel,
 };
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
-use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
+use crate::backend::{IpcBackend, PaneRef, Reseed, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
 use crate::layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
@@ -716,6 +715,10 @@ impl DeadlineStream {
             .set_write_timeout(Some(crate::attach::ATTACH_BACKPRESSURE_TIMEOUT))?;
         Ok(())
     }
+
+    fn never_wait_to_write(&self) -> io::Result<()> {
+        self.inner.set_write_timeout(Some(ATTACH_READ_POLL))
+    }
 }
 
 impl io::Read for DeadlineStream {
@@ -1159,7 +1162,11 @@ fn run_attach_connection(
         identity,
     };
 
-    let (output, receiver) = output_channel();
+    let (output, receiver) = if lease.acknowledges {
+        acknowledged_output_channel()
+    } else {
+        output_channel()
+    };
     // The backend performs raw-tap registration and seed snapshot atomically.
     // Only after it returns do we touch the socket, so a Terminal lock held by
     // the application can never include a WebSocket write.
@@ -1177,8 +1184,16 @@ fn run_attach_connection(
     let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
-    let served = send_attach_seed(ws, &seed)
-        .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver));
+    let served = if lease.acknowledges {
+        ws.get_ref().never_wait_to_write()?;
+        let served =
+            run_acknowledged_loop(ws, backend, registry, shutdown, identity, &receiver, &seed);
+        ws.get_mut().mark_attach_connected()?;
+        served
+    } else {
+        send_attach_seed(ws, &seed)
+            .and_then(|()| run_raw_loop(ws, backend, registry, shutdown, identity, receiver))
+    };
     if lease.was_taken_over() {
         return close_taken_over(ws);
     }
@@ -1280,6 +1295,188 @@ fn run_raw_loop(
             Err(err) => return Err(ws_err_to_io(err)),
         }
     }
+}
+
+fn run_acknowledged_loop(
+    ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    backend: &Arc<dyn IpcBackend>,
+    registry: &AttachRegistry,
+    shutdown: &AtomicBool,
+    identity: LeaseIdentity,
+    receiver: &AttachOutputReceiver,
+    first_seed: &[u8],
+) -> io::Result<()> {
+    receiver.give_first_seed(first_seed.len());
+    let mut outgoing = Outgoing::default();
+    outgoing.push_binary(first_seed);
+    outgoing.frames.push_back(Message::Binary(Vec::new()));
+    let mut socket_ready = true;
+    loop {
+        if shutdown.load(Ordering::SeqCst) || !registry.is_active(identity) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let repaint_due_in = receiver.repaint_due_in(now);
+        if repaint_due_in == Some(Duration::ZERO) {
+            match backend.reseed_attach(identity.pane, identity.generation) {
+                Ok(Reseed::Seed {
+                    bytes,
+                    cols,
+                    rows,
+                    clears_history,
+                }) => outgoing.push_repaint(
+                    AttachRepaint {
+                        seed_bytes: bytes.len() as u64,
+                        cols,
+                        rows,
+                        clears_history,
+                    },
+                    &bytes,
+                ),
+                Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries) => receiver.postpone_repaint(),
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
+        let sending = outgoing.send(ws, receiver)?;
+        if matches!(sending, Sending::Closed) {
+            return Ok(());
+        }
+        if !socket_ready {
+            let park = ATTACH_PARK_POLL.min(repaint_due_in.unwrap_or(ATTACH_PARK_POLL));
+            let socket = ws.get_ref().park_handle();
+            socket_ready = match sending {
+                Sending::SocketIsFull => receiver.park_until_writable(socket, park),
+                Sending::MoreIsReady => receiver.park_until_writable(socket, Duration::ZERO),
+                Sending::AllIsSent | Sending::Closed => receiver.park(socket, park),
+            };
+            continue;
+        }
+
+        match ws.read() {
+            Ok(Message::Binary(bytes)) => {
+                if backend
+                    .write_attach(identity.pane, identity.generation, &bytes)
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+            Ok(Message::Text(text)) => {
+                outgoing.finish_writing(ws)?;
+                let valid = parse_attach_frame(&text).filter(|it: &AttachAcknowledgement| {
+                    it.applied_bytes <= outgoing.sent_bytes
+                        && receiver.acknowledge(it.applied_bytes)
+                });
+                let Some(acknowledgement) = valid else {
+                    ws.get_mut().mark_attach_connected()?;
+                    return close_and_drain(
+                        ws,
+                        CloseCode::Protocol,
+                        ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON,
+                    );
+                };
+                if acknowledgement.asks_for_a_repaint {
+                    receiver.leave_behind();
+                }
+            }
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            Ok(Message::Close(_)) => return Ok(()),
+            Ok(Message::Frame(_)) => return close_attach_failure(ws),
+            Err(tungstenite::Error::Io(err)) if would_block(&err) => socket_ready = false,
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(());
+            }
+            Err(err) => return Err(ws_err_to_io(err)),
+        }
+    }
+}
+
+enum Sending {
+    AllIsSent,
+    MoreIsReady,
+    SocketIsFull,
+    Closed,
+}
+
+#[derive(Default)]
+struct Outgoing {
+    frames: VecDeque<Message>,
+    bytes_being_written: u64,
+    sent_bytes: u64,
+}
+
+impl Outgoing {
+    fn push_binary(&mut self, bytes: &[u8]) {
+        let chunks = bytes.chunks(ATTACH_BINARY_CHUNK_BYTES);
+        self.frames
+            .extend(chunks.map(|chunk| Message::Binary(chunk.to_vec())));
+    }
+
+    fn push_repaint(&mut self, announced: AttachRepaint, seed: &[u8]) {
+        let announced = serde_json::to_string(&announced).expect("numbers serialize");
+        self.frames.push_back(Message::Text(announced));
+        self.push_binary(seed);
+    }
+
+    fn finish_writing(
+        &mut self,
+        ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    ) -> io::Result<bool> {
+        let is_finished = is_written(ws.flush())?;
+        if is_finished {
+            self.sent_bytes += std::mem::take(&mut self.bytes_being_written);
+        }
+        Ok(is_finished)
+    }
+
+    fn send(
+        &mut self,
+        ws: &mut tungstenite::WebSocket<DeadlineStream>,
+        receiver: &AttachOutputReceiver,
+    ) -> io::Result<Sending> {
+        let sent_before = self.sent_bytes;
+        loop {
+            if !self.finish_writing(ws)? {
+                return Ok(Sending::SocketIsFull);
+            }
+            if self.sent_bytes - sent_before >= ATTACH_OUTPUT_BYTES_PER_POLL as u64 {
+                return Ok(Sending::MoreIsReady);
+            }
+            if self.frames.is_empty() {
+                match receiver.try_recv() {
+                    Ok(bytes) if bytes.len() <= ATTACH_BINARY_CHUNK_BYTES => {
+                        self.frames.push_back(Message::Binary(bytes));
+                    }
+                    Ok(bytes) => self.push_binary(&bytes),
+                    Err(AttachTryRecvError::Empty) => return Ok(Sending::AllIsSent),
+                    Err(AttachTryRecvError::Closed) => return Ok(Sending::Closed),
+                }
+            }
+            if let Some(frame) = self.frames.pop_front() {
+                if let Message::Binary(bytes) = &frame {
+                    self.bytes_being_written = bytes.len() as u64;
+                }
+                is_written(ws.write(frame))?;
+            }
+        }
+    }
+}
+
+fn is_written(result: Result<(), tungstenite::Error>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(tungstenite::Error::Io(err)) if would_block(&err) => Ok(false),
+        Err(err) => Err(ws_err_to_io(err)),
+    }
+}
+
+fn would_block(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// [`send_attach_binary`] for an owned chunk: the usual pty read fits one
@@ -2229,6 +2426,13 @@ fn handle_attach(
         ReserveError::ServerStopped => RpcFail::new(ErrorCode::Internal, "server is shutting down"),
     })?;
     let identity = reservation.lease.identity;
+    let acknowledge = p.acknowledge
+        && backend
+            .capabilities()
+            .contains(&CAPABILITY_ATTACH_ACKNOWLEDGE);
+    if acknowledge {
+        attach_registry.expect_acknowledgements(identity);
+    }
     if p.takeover
         && let Err(error) = backend.hand_over_attach(identity.pane, identity.generation)
     {
@@ -2242,6 +2446,7 @@ fn handle_attach(
     Ok(serde_json::to_value(AttachResult {
         attach_token: reservation.token,
         attach_url,
+        acknowledge,
     })
     .unwrap())
 }
@@ -2270,14 +2475,7 @@ fn handle_resize_pane(
 ) -> Result<Value, RpcFail> {
     let p: ResizePaneParams =
         serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if p.cols == 0
-        || p.rows == 0
-        || p.cols > MAX_RESIZE_COLS
-        || p.rows > MAX_RESIZE_ROWS
-        || u32::from(p.cols)
-            .checked_mul(u32::from(p.rows))
-            .is_none_or(|cells| cells > MAX_RESIZE_CELLS)
-    {
+    if !is_grid_size(p.cols, p.rows) {
         return Err(RpcFail::invalid_params());
     }
     let lease = session.attach_leases.get(&p.pane_id.0).ok_or_else(|| {
@@ -2777,6 +2975,37 @@ mod tests {
         let client = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    #[test]
+    fn only_frames_that_left_as_a_whole_count_as_sent() {
+        const FRAME_ON_THE_LINE: usize = ATTACH_BINARY_CHUNK_BYTES + 10;
+        let (mut viewer, server) = tcp_pair();
+        let stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+        stream.never_wait_to_write().unwrap();
+        let mut ws = tungstenite::WebSocket::from_raw_socket(
+            DeadlineStream {
+                mode: StreamMode::Connected,
+                ..stream
+            },
+            tungstenite::protocol::Role::Server,
+            Some(connection_ws_config()),
+        );
+        let (_sender, receiver) = crate::attach::acknowledged_output_channel();
+        let mut outgoing = Outgoing::default();
+        outgoing.push_binary(&vec![0; 64 * 1024 * 1024]);
+        while !matches!(
+            outgoing.send(&mut ws, &receiver).unwrap(),
+            Sending::SocketIsFull
+        ) {}
+        drop(ws);
+
+        let mut arrived = Vec::new();
+        io::Read::read_to_end(&mut viewer, &mut arrived).unwrap();
+        assert_eq!(
+            outgoing.sent_bytes,
+            (arrived.len() / FRAME_ON_THE_LINE * ATTACH_BINARY_CHUNK_BYTES) as u64
+        );
     }
 
     // ---- R-2: DeadlineStream enforces an absolute handshake deadline ----

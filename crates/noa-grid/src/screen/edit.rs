@@ -28,6 +28,8 @@ impl Screen {
             self.invalidate_coordinate_space();
         }
         self.scrollback.clear();
+        self.history_gaps.clear();
+        self.history_clears += 1;
         self.viewport_offset = 0;
         self.retain_kitty_placements(|p| {
             if p.anchor_abs_row < old_live_top {

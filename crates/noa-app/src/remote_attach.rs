@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
-use noa_grid::Terminal;
+use noa_grid::{HistoryAtRepaint, HistoryExtent, Terminal, suffix_prefix_overlap};
+use noa_ipc::AttachOutput;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
@@ -27,6 +28,8 @@ use crate::split_tree::PaneId;
 mod device;
 #[cfg(test)]
 pub(crate) mod device_tests;
+#[cfg(test)]
+mod flood_tests;
 mod mirrored;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
@@ -48,6 +51,7 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 2;
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CALM_BEFORE_HISTORY: Duration = Duration::from_millis(500);
 const DISCONNECTED_GENERATION: u64 = 0;
 const MAX_COMMANDS_PER_POLL: usize = 64;
 /// How long an attach may go without any raw output before the heartbeat
@@ -674,6 +678,21 @@ trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        Ok(self.poll_raw()?.map(AttachOutput::Live))
+    }
+    fn applied(&mut self, _bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn bytes_until_acknowledgement(&self) -> usize {
+        usize::MAX
+    }
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn ask_for_a_repaint(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
@@ -722,7 +741,8 @@ impl ControlTransport for noa_ipc::Client {
     }
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
-        noa_ipc::Client::reserve_attach(self, pane_id).map_err(|_| TransportFailure)
+        self.reserve_attach_acknowledged_if_supported(pane_id, false)
+            .map_err(|_| TransportFailure)
     }
 
     fn reserve(
@@ -730,12 +750,8 @@ impl ControlTransport for noa_ipc::Client {
         pane_id: u64,
         takes_over: bool,
     ) -> Result<Self::Reservation, ReserveFailure> {
-        let reserved = if takes_over {
-            self.reserve_attach_takeover(pane_id)
-        } else {
-            noa_ipc::Client::reserve_attach(self, pane_id)
-        };
-        reserved.map_err(ReserveFailure::from)
+        self.reserve_attach_acknowledged_if_supported(pane_id, takes_over)
+            .map_err(ReserveFailure::from)
     }
 
     fn open_reserved_attach(
@@ -781,6 +797,26 @@ impl AttachTransport for noa_ipc::AttachClient {
 
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
+    }
+
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        noa_ipc::AttachClient::poll_output(self).map_err(AttachFailure::from)
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::applied(self, bytes).map_err(|_| TransportFailure)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::acknowledge(self).map_err(|_| TransportFailure)
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        noa_ipc::AttachClient::bytes_until_acknowledgement(self)
+    }
+
+    fn ask_for_a_repaint(&mut self) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::ask_for_a_repaint(self).map_err(|_| TransportFailure)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
@@ -1422,9 +1458,11 @@ fn run_connection_manager<F, C, N>(
         next_generation = next_nonzero_generation(next_generation);
         store_generation(&generation, &generation_guard, next_generation);
         let latest_size = *desired_size.lock();
-        if latest_size != established_size
-            && let Err(failure) = control.resize_pane(remote_pane_id, latest_size)
-        {
+        let resized_since = (latest_size != established_size).then(|| {
+            control.resize_pane(remote_pane_id, latest_size)?;
+            Ok(attach.ask_for_a_repaint()?)
+        });
+        if let Some(Err(failure)) = resized_since {
             store_generation(&generation, &generation_guard, DISCONNECTED_GENERATION);
             let outcome = outcome_of_refused_resize(failure, &mut attach, &shutdown);
             close_attached_connection(remote_pane_id, &mut control, &mut attach);
@@ -1574,6 +1612,7 @@ fn run_scrollback_worker<T, F, N>(
         }
 
         let target = credentials.lock().clone().into();
+        let screen_before_fetch = terminal.lock().screen_generation();
         let snapshot = match fetch_scrollback(&mut factory, &target) {
             Ok(snapshot) => snapshot,
             Err(ScrollbackFetchFailure::ReadScopeDenied) => {
@@ -1605,6 +1644,9 @@ fn run_scrollback_worker<T, F, N>(
         };
         let _guard = generation_guard.lock();
         if shutdown.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != requested {
+            continue;
+        }
+        if terminal.lock().screen_generation() != screen_before_fetch {
             continue;
         }
         let merged = merge_scrollback_snapshot(&terminal, &snapshot);
@@ -1689,7 +1731,7 @@ fn fetch_scrollback<F: ConnectionFactory>(
 /// snapshot against. Factored out so [`scrollback_snapshot_overtaken`] can
 /// apply the exact same blank-viewport reconstruction without duplicating it.
 fn remote_local_text_for_merge(terminal: &mut Terminal) -> String {
-    terminal.scrollback_text().unwrap_or_else(|| {
+    terminal.text_below_the_history_gap().unwrap_or_else(|| {
         // `scrollback_text` omits a wholly blank viewport, but a remote
         // snapshot with older history serializes those blank live rows as a
         // trailing newline run. Reconstruct that non-empty suffix so the same
@@ -1697,6 +1739,10 @@ fn remote_local_text_for_merge(terminal: &mut Terminal) -> String {
         // than treating an arbitrary unmatched snapshot as history.
         "\n".repeat(usize::from(terminal.size.rows.saturating_sub(1).max(1)))
     })
+}
+
+fn is_read_above_a_gap(terminal: &Terminal) -> bool {
+    terminal.has_history_gap() && terminal.viewport_offset() > 0
 }
 
 fn merge_scrollback_snapshot(
@@ -1709,7 +1755,18 @@ fn merge_scrollback_snapshot(
         // wait for the generation-matched re-fetch after returning to primary.
         return false;
     }
+    if is_read_above_a_gap(&terminal) {
+        return false;
+    }
+    if is_blank_at_both_ends(&terminal, snapshot) {
+        terminal.complete_history("", 0, HistoryExtent::Whole);
+        return true;
+    }
     let local = remote_local_text_for_merge(&mut terminal);
+    if snapshot.truncated && local.contains(&snapshot.text) {
+        terminal.leave_history_gaps_open();
+        return true;
+    }
     let overlap = suffix_prefix_overlap(snapshot.text.as_bytes(), local.as_bytes());
     // A short matching prefix can occur by chance in ordinary terminal text.
     // Treat the boundary as synchronized only when the entire local state is
@@ -1718,17 +1775,20 @@ fn merge_scrollback_snapshot(
     if overlap == 0 || (overlap != local.len() && !local.as_bytes()[..overlap].contains(&b'\n')) {
         return false;
     }
-    let unique_end = snapshot.text.len().saturating_sub(overlap);
-    // `push_full_row_text` (the source-side text builder) only inserts `\n`
-    // between rows when the earlier row is *not* soft-wrapped, and terminal
-    // cell text never contains a literal control character (see
-    // `Screen::plain_text_rows`'s `!character.is_control()` filter). So the
-    // byte immediately before the merge boundary unambiguously tells us
-    // whether the last unique row continues into the already-local content:
-    // a `\n` means a hard break, anything else means a soft wrap.
-    let trailing_wrapped = unique_end > 0 && snapshot.text.as_bytes()[unique_end - 1] != b'\n';
-    terminal.prepend_scrollback_text(&snapshot.text[..unique_end], trailing_wrapped);
+    let above_the_rows_here = snapshot.text.len() - overlap;
+    let extent = if snapshot.truncated {
+        HistoryExtent::NewestPart
+    } else {
+        HistoryExtent::Whole
+    };
+    terminal.complete_history(&snapshot.text, above_the_rows_here, extent);
     true
+}
+
+fn is_blank_at_both_ends(terminal: &Terminal, snapshot: &RemoteScrollbackSnapshot) -> bool {
+    snapshot.text.is_empty()
+        && !snapshot.truncated
+        && terminal.text_below_the_history_gap().is_none()
 }
 
 /// Whether a snapshot that just failed to merge can *ever* merge later, or is
@@ -1751,7 +1811,7 @@ fn scrollback_snapshot_overtaken(
     snapshot: &RemoteScrollbackSnapshot,
 ) -> bool {
     let mut terminal = terminal.lock();
-    if terminal.active_is_alt {
+    if terminal.active_is_alt || is_read_above_a_gap(&terminal) {
         return false;
     }
     remote_local_text_for_merge(&mut terminal).len() >= snapshot.text.len()
@@ -1780,39 +1840,6 @@ fn retry_pending_scrollback_merge(
     {
         cached.merged = true;
     }
-}
-
-/// Length of the longest suffix of `remote` equal to a prefix of `local`.
-/// Both inputs are UTF-8 text, so a matched suffix starts and ends at valid
-/// character boundaries even though the linear-time scan operates on bytes.
-fn suffix_prefix_overlap(remote: &[u8], local: &[u8]) -> usize {
-    let pattern = &local[..local.len().min(remote.len())];
-    if pattern.is_empty() {
-        return 0;
-    }
-
-    let mut prefix = vec![0; pattern.len()];
-    for index in 1..pattern.len() {
-        let mut matched = prefix[index - 1];
-        while matched > 0 && pattern[index] != pattern[matched] {
-            matched = prefix[matched - 1];
-        }
-        if pattern[index] == pattern[matched] {
-            matched += 1;
-        }
-        prefix[index] = matched;
-    }
-
-    let mut matched = 0;
-    for &byte in remote {
-        while matched > 0 && (matched == pattern.len() || byte != pattern[matched]) {
-            matched = prefix[matched - 1];
-        }
-        if byte == pattern[matched] {
-            matched += 1;
-        }
-    }
-    matched
 }
 
 /// Why [`establish_connection`] gave up before attaching.
@@ -1904,6 +1931,10 @@ where
     let seed = attach.take_seed();
     let seed_size = control.size_after_resize(initial_size);
     feed_remote_seed(stream, terminal, &seed, seed_size, notifier);
+    if attach.applied(seed.len()).is_err() {
+        close_attached_connection(pane_id, &mut control, &mut attach);
+        return Err(EstablishFailure::Transport);
+    }
     Ok(EstablishedConnection {
         control,
         attach,
@@ -1948,6 +1979,8 @@ where
     let mut redraw_deadline: Option<Instant> = None;
     let mut last_redraw: Option<Instant> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
+    let mut history_due: Option<Instant> = None;
+    let mut size = SizeShown::of(terminal.lock().size);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -1998,32 +2031,99 @@ where
             }
             applied_size = latest_size;
         }
-        match attach.poll_raw() {
-            Ok(Some(bytes)) => {
-                heartbeat.record_activity(Instant::now());
-                let _guard = generation_guard.lock();
-                if active_generation.load(Ordering::Acquire) != generation {
-                    return ConnectedOutcome::Disconnected;
-                }
-                let outcome = feed_remote_bytes(stream, terminal, &bytes, notifier);
-                if outcome.left_alternate_screen {
-                    schedule_scrollback_backfill(
-                        generation,
-                        scrollback_requested_generation,
-                        scrollback_wake_tx,
-                    );
-                }
-                retry_pending_scrollback_merge(terminal, generation, scrollback);
+        let (here, is_read) = {
+            let terminal = terminal.lock();
+            (terminal.size, is_read_above_a_gap(&terminal))
+        };
+        if size.has_changed_to(here) && attach.ask_for_a_repaint().is_err() {
+            return outcome_of_refused_request(attach, shutdown);
+        }
+        if !has_merged_history(scrollback, generation) {
+            let now = Instant::now();
+            if is_read {
+                history_due = history_due.or(Some(now));
+            } else if history_due.is_some_and(|due| now >= due) {
+                history_due = None;
+                schedule_scrollback_backfill(
+                    generation,
+                    scrollback_requested_generation,
+                    scrollback_wake_tx,
+                );
+            }
+        }
+        match attach.poll_output() {
+            Ok(Some(AttachOutput::Repaint {
+                seed,
+                cols,
+                rows,
+                clears_history,
+            })) => {
                 let now = Instant::now();
-                let (paint_now, deadline) =
-                    remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
-                redraw_deadline = deadline;
-                if paint_now {
-                    last_redraw = Some(now);
-                    notifier.redraw();
+                heartbeat.record_activity(now);
+                {
+                    let _guard = generation_guard.lock();
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        return ConnectedOutcome::Disconnected;
+                    }
+                    *scrollback.lock() = None;
+                    *stream = noa_vt::Stream::new();
+                    let seed_size = GridSize::new(cols, rows);
+                    size.repainted(seed_size, terminal.lock().size);
+                    let history = if clears_history {
+                        HistoryAtRepaint::Cleared
+                    } else {
+                        HistoryAtRepaint::Kept
+                    };
+                    feed_seed(terminal, notifier, |terminal| {
+                        terminal.repaint(stream, &seed, seed_size, history);
+                    });
+                }
+                history_due = Some(now + CALM_BEFORE_HISTORY);
+                let is_synchronized = terminal.lock().modes.synchronized_output();
+                (_, redraw_deadline) = remote_redraw_decision(is_synchronized, None, now);
+                last_redraw = Some(now);
+                if attach.applied(seed.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) => {
+                heartbeat.record_activity(Instant::now());
+                let mut unapplied = &bytes[..];
+                while !unapplied.is_empty() {
+                    let next = unapplied.len().min(attach.bytes_until_acknowledgement());
+                    let (bytes, rest) = unapplied.split_at(next);
+                    unapplied = rest;
+                    let guard = generation_guard.lock();
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        return ConnectedOutcome::Disconnected;
+                    }
+                    let outcome = feed_remote_bytes(stream, terminal, bytes, notifier);
+                    if outcome.left_alternate_screen {
+                        schedule_scrollback_backfill(
+                            generation,
+                            scrollback_requested_generation,
+                            scrollback_wake_tx,
+                        );
+                    }
+                    retry_pending_scrollback_merge(terminal, generation, scrollback);
+                    drop(guard);
+                    let now = Instant::now();
+                    let (paint_now, deadline) =
+                        remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
+                    redraw_deadline = deadline;
+                    if paint_now {
+                        last_redraw = Some(now);
+                        notifier.redraw();
+                    }
+                    if attach.applied(bytes.len()).is_err() {
+                        return outcome_of_refused_request(attach, shutdown);
+                    }
                 }
             }
             Ok(None) => {
+                if attach.acknowledge().is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
                 let now = Instant::now();
                 if attach.take_pong() {
                     heartbeat.record_activity(now);
@@ -2043,6 +2143,41 @@ where
             Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
         }
     }
+}
+
+struct SizeShown {
+    here: GridSize,
+    of_a_repaint_that_was_replaced: Option<(GridSize, GridSize)>,
+}
+
+impl SizeShown {
+    fn of(here: GridSize) -> Self {
+        Self {
+            here,
+            of_a_repaint_that_was_replaced: None,
+        }
+    }
+
+    fn has_changed_to(&mut self, here: GridSize) -> bool {
+        std::mem::replace(&mut self.here, here) != here
+    }
+
+    fn repainted(&mut self, seed: GridSize, here: GridSize) {
+        let sizes = (seed != here).then_some((seed, here));
+        self.here = if sizes == self.of_a_repaint_that_was_replaced {
+            here
+        } else {
+            seed
+        };
+        self.of_a_repaint_that_was_replaced = sizes;
+    }
+}
+
+fn has_merged_history(scrollback: &Mutex<Option<CachedRemoteScrollback>>, generation: u64) -> bool {
+    let cached = scrollback.lock();
+    cached
+        .as_ref()
+        .is_some_and(|cached| cached.generation == generation && cached.merged)
 }
 
 fn outcome_of_refused_resize(
@@ -2193,17 +2328,18 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     seed_size: GridSize,
     notifier: &N,
 ) {
+    feed_seed(terminal, notifier, |terminal| {
+        terminal.repaint(stream, seed, seed_size, HistoryAtRepaint::Cleared);
+    });
+}
+
+fn feed_seed<N: ConnectionNotifier>(
+    terminal: &Arc<Mutex<Terminal>>,
+    notifier: &N,
+    feed: impl FnOnce(&mut Terminal),
+) {
     let mut terminal = terminal.lock();
-    let latest_size = terminal.size;
-    if latest_size != seed_size {
-        terminal.resize(seed_size);
-    }
-    terminal.set_seed_input(true);
-    stream.feed(seed, &mut *terminal);
-    terminal.set_seed_input(false);
-    if latest_size != seed_size {
-        terminal.resize(latest_size);
-    }
+    feed(&mut terminal);
     let _ = terminal.take_pending_writes();
     let _ = terminal.take_pending_clipboard_reads();
     let _ = terminal.take_pending_clipboard_writes();

@@ -2,29 +2,62 @@
 //!
 //! This is intentionally separate from [`super::ipc_tap::IpcOutputTap`]:
 //! `noa.output` is a lossy, throttled row-diff notification, while an attach
-//! stream is byte-faithful and disconnects when backpressure cannot clear.
+//! stream is byte-faithful: it disconnects when backpressure cannot clear, or
+//! is repainted from a fresh seed when its viewer acknowledges output.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
 use noa_grid::Terminal;
-use noa_ipc::AttachOutputSender;
+use noa_ipc::{AttachDelivery, AttachOutputError, AttachOutputSender, Reseed};
 use noa_pty::WriteGate;
 use noa_vt::SharedParser;
 
 use super::input_queue::{PtyInputQueue, QueueInputResult};
 
+const READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES: usize = 512 * 1024;
+
 pub(super) trait RawAttachOutput: Send + Sync {
-    fn send(&self, bytes: Vec<u8>) -> bool;
+    fn repaints(&self) -> u64 {
+        0
+    }
+    fn send_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<AttachDelivery, AttachOutputError>;
+    fn is_acknowledged(&self) -> bool {
+        false
+    }
+    fn resume_after_seed(&self, _seed_bytes: usize) -> bool {
+        false
+    }
     fn close(&self);
 }
 
 struct ServerAttachOutput(AttachOutputSender);
 
 impl RawAttachOutput for ServerAttachOutput {
-    fn send(&self, bytes: Vec<u8>) -> bool {
-        self.0.send(bytes).is_ok()
+    fn repaints(&self) -> u64 {
+        self.0.repaints()
+    }
+
+    fn send_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<AttachDelivery, AttachOutputError> {
+        self.0.send_unless_repainted_since(repaints, bytes)
+    }
+
+    fn is_acknowledged(&self) -> bool {
+        self.0.is_acknowledged()
+    }
+
+    fn resume_after_seed(&self, seed_bytes: usize) -> bool {
+        self.0.resume_after_seed(seed_bytes).is_ok()
     }
 
     fn close(&self) {
@@ -36,6 +69,7 @@ impl RawAttachOutput for ServerAttachOutput {
 struct ActiveAttach {
     generation: u64,
     output: Arc<dyn RawAttachOutput>,
+    history_clears_seen: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -96,13 +130,22 @@ impl RawAttachTap {
         self.register_output_and_seed(generation, Arc::new(ServerAttachOutput(output)), terminal)
     }
 
-    fn register_output(&self, generation: u64, output: Arc<dyn RawAttachOutput>) -> Result<(), ()> {
+    fn register_output(
+        &self,
+        generation: u64,
+        output: Arc<dyn RawAttachOutput>,
+        history_clears: u64,
+    ) -> Result<(), ()> {
         let replaced = {
             let mut state = self.state.lock();
             if !state.admits(generation) {
                 return Err(());
             }
-            state.active.replace(ActiveAttach { generation, output })
+            state.active.replace(ActiveAttach {
+                generation,
+                output,
+                history_clears_seen: Arc::new(AtomicU64::new(history_clears)),
+            })
         };
         if let Some(replaced) = replaced {
             replaced.output.close();
@@ -117,10 +160,39 @@ impl RawAttachTap {
         terminal: &Terminal,
     ) -> Result<Vec<u8>, ()> {
         let pending = self.parser.pending_bytes().ok_or(())?;
-        self.register_output(generation, output)?;
+        self.register_output(generation, output, terminal.history_clears())?;
         let mut seed = terminal.synthetic_seed();
         seed.extend_from_slice(&pending);
         Ok(seed)
+    }
+
+    pub(crate) fn reseed(&self, generation: u64, terminal: &Terminal) -> Result<Reseed, ()> {
+        let active = self.state.lock().active.clone();
+        let active = active
+            .filter(|active| active.generation == generation)
+            .ok_or(())?;
+        let Some(pending) = self.parser.pending_bytes() else {
+            return Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries);
+        };
+        let mut bytes = terminal.compact_seed();
+        bytes.extend_from_slice(title_sequence(&terminal.title).as_bytes());
+        bytes.extend_from_slice(&pending);
+        if !active.output.resume_after_seed(bytes.len()) {
+            return Err(());
+        }
+        let clears = terminal.history_clears();
+        Ok(Reseed::Seed {
+            bytes,
+            cols: terminal.size.cols,
+            rows: terminal.size.rows,
+            clears_history: active.history_clears_seen.swap(clears, Ordering::AcqRel) != clears,
+        })
+    }
+
+    pub(crate) fn limit_read_ahead(&self, pty: &noa_pty::Pty) {
+        let active = self.state.lock().active.clone();
+        let is_acknowledged = active.is_some_and(|active| active.output.is_acknowledged());
+        pty.limit_read_ahead(is_acknowledged.then_some(READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES));
     }
 
     pub(super) fn parser(&self) -> SharedParser {
@@ -130,11 +202,14 @@ impl RawAttachTap {
     /// Clone the currently active generation's sink. Called while the same
     /// Terminal lock that parsed the bytes is still held; sending happens
     /// only after that lock is released.
-    pub(super) fn sink(&self) -> Option<RawAttachSink> {
+    pub(super) fn sink(&self, terminal: &Terminal) -> Option<RawAttachSink> {
         let active = self.state.lock().active.clone()?;
         Some(RawAttachSink {
             generation: active.generation,
+            repaints: active.output.repaints(),
             output: active.output,
+            history_clears: terminal.history_clears(),
+            history_clears_seen: active.history_clears_seen,
         })
     }
 
@@ -221,7 +296,7 @@ impl RawAttachTap {
         generation: u64,
         output: Arc<dyn RawAttachOutput>,
     ) -> Result<(), ()> {
-        self.register_output(generation, output)
+        self.register_output(generation, output, 0)
     }
 
     #[cfg(test)]
@@ -235,9 +310,17 @@ impl RawAttachTap {
     }
 }
 
+fn title_sequence(title: &str) -> String {
+    let title = title.replace(char::is_control, "");
+    format!("\x1b]2;{title}\x1b\\")
+}
+
 pub(super) struct RawAttachSink {
     generation: u64,
+    repaints: u64,
     output: Arc<dyn RawAttachOutput>,
+    history_clears: u64,
+    history_clears_seen: Arc<AtomicU64>,
 }
 
 impl RawAttachSink {
@@ -245,8 +328,17 @@ impl RawAttachSink {
         if bytes.is_empty() {
             return;
         }
-        if !self.output.send(bytes.to_vec()) {
-            tap.detach(self.generation);
+        match self
+            .output
+            .send_unless_repainted_since(self.repaints, bytes.to_vec())
+        {
+            Ok(AttachDelivery::Queued) => self
+                .history_clears_seen
+                .store(self.history_clears, Ordering::Release),
+            Ok(AttachDelivery::LeftOut) => {}
+            Err(_) => {
+                tap.detach(self.generation);
+            }
         }
     }
 }

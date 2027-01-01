@@ -196,7 +196,7 @@ fn feed_chunk_fair(
     } else {
         Vec::new()
     };
-    let sink = raw_attach.sink();
+    let sink = raw_attach.sink(&term);
     parking_lot::MutexGuard::unlock_fair(term);
     if !replies.is_empty()
         && let Some(flush) = reply_flush

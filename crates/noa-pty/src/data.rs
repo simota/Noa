@@ -1,8 +1,11 @@
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
+
+use crate::reader::IN_FLIGHT_BYTE_BUDGET;
 
 /// Bytes read from the PTY master.
 ///
@@ -116,6 +119,7 @@ impl Drop for PtyData {
 pub(crate) struct FlowGate {
     bytes: Mutex<usize>,
     below: Condvar,
+    read_ahead: AtomicUsize,
 }
 
 impl FlowGate {
@@ -123,7 +127,17 @@ impl FlowGate {
         Self {
             bytes: Mutex::new(0),
             below: Condvar::new(),
+            read_ahead: AtomicUsize::new(IN_FLIGHT_BYTE_BUDGET),
         }
+    }
+
+    pub(crate) fn limit_read_ahead(&self, bytes: Option<usize>) {
+        let bytes = bytes.unwrap_or(IN_FLIGHT_BYTE_BUDGET);
+        self.read_ahead.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn wait_for_room(&self) {
+        self.wait_below(self.read_ahead.load(Ordering::Relaxed));
     }
 
     /// Bytes currently queued between reader and consumer.

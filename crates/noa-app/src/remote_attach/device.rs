@@ -278,6 +278,26 @@ impl<A: AttachTransport> AttachTransport for AttachOverRoute<'_, A> {
         self.attach_if_route_holds()?.poll_raw()
     }
 
+    fn poll_output(&mut self) -> Result<Option<noa_ipc::AttachOutput>, AttachFailure> {
+        self.attach_if_route_holds()?.poll_output()
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.applied(bytes)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.acknowledge()
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        self.attach.bytes_until_acknowledgement()
+    }
+
+    fn ask_for_a_repaint(&mut self) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.ask_for_a_repaint()
+    }
+
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
         self.attach.set_poll_timeout(timeout)
     }

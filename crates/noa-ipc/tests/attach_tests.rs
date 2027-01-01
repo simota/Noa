@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
-use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, Reseed, TextResult, WindowRef};
 use noa_ipc::client::{Client, ClientError};
 use noa_ipc::error::IpcError;
 use noa_ipc::protocol::{Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
-    ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, AttachClient,
-    AttachOutputSender, Broadcaster, PROTOCOL_VERSION, ScopeSet, Server, ServerConfig,
+    ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON, ATTACH_HANDSHAKE_CLOSE_REASON,
+    ATTACH_TAKEN_OVER_CLOSE_REASON, ATTACH_UNACKNOWLEDGED_LIMIT_BYTES, AttachClient, AttachOutput,
+    AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, PROTOCOL_VERSION, ScopeSet,
+    Server, ServerConfig,
 };
 use serde_json::{Value, json};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -51,6 +53,9 @@ struct TestBackend {
     write_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     resize_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     closes_before_hand_over: AtomicBool,
+    written_records: Mutex<usize>,
+    reseeds: Mutex<Vec<Instant>>,
+    refusals_to_reseed: AtomicUsize,
 }
 
 impl TestBackend {
@@ -81,7 +86,25 @@ impl TestBackend {
             write_gate: Mutex::new(None),
             resize_gate: Mutex::new(None),
             closes_before_hand_over: AtomicBool::new(false),
+            written_records: Mutex::new(0),
+            reseeds: Mutex::new(Vec::new()),
+            refusals_to_reseed: AtomicUsize::new(0),
         }
+    }
+
+    fn write_record(&self) {
+        let (output, repaints, record) = {
+            let mut written = self.written_records.lock().unwrap();
+            let output = self.output();
+            let repaints = output.repaints();
+            let record = load_chunk(*written, RECORD_BYTES);
+            *written += 1;
+            (output, repaints, record)
+        };
+        std::thread::yield_now();
+        output
+            .send_unless_repainted_since(repaints, record)
+            .expect("the channel of an acknowledging viewer stays open");
     }
 
     fn output(&self) -> AttachOutputSender {
@@ -111,6 +134,31 @@ fn pass(gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>) {
 }
 
 impl IpcBackend for TestBackend {
+    fn capabilities(&self) -> Vec<&'static str> {
+        vec![CAPABILITY_ATTACH_ACKNOWLEDGE]
+    }
+
+    fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<Reseed, IpcError> {
+        let refusals = &self.refusals_to_reseed;
+        if refusals.load(Ordering::SeqCst) > 0 {
+            refusals.fetch_sub(1, Ordering::SeqCst);
+            return Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries);
+        }
+        let written = self.written_records.lock().unwrap();
+        let outputs = self.outputs.lock().unwrap();
+        let output = outputs.get(&(pane, generation));
+        let output = output.ok_or(IpcError::PaneClosed)?;
+        self.reseeds.lock().unwrap().push(Instant::now());
+        let bytes = written.to_le_bytes().to_vec();
+        output.resume_after_seed(bytes.len()).unwrap();
+        Ok(Reseed::Seed {
+            bytes,
+            cols: 80,
+            rows: 24,
+            clears_history: false,
+        })
+    }
+
     fn list_panels(&self) -> Arc<Vec<Panel>> {
         self.listed.fetch_add(1, Ordering::SeqCst);
         let gate = self.list_gate.lock().unwrap().take();
@@ -1081,6 +1129,7 @@ fn typed_client_maps_attach_policy_close_to_handshake_error() {
     let invalid = noa_ipc::AttachResult {
         attach_url: url,
         attach_token: "wrong-token".to_string(),
+        acknowledge: false,
     };
     assert!(matches!(
         noa_ipc::AttachClient::connect(1, &invalid),
@@ -1276,6 +1325,7 @@ fn an_attach_token_is_redeemed_only_on_the_server_that_issued_it() {
     let elsewhere = noa_ipc::AttachResult {
         attach_url: format!("ws://127.0.0.1:{}/attach", other.port()),
         attach_token: reservation.attach_token.clone(),
+        acknowledge: false,
     };
     assert!(matches!(
         noa_ipc::AttachClient::connect(1, &elsewhere),
@@ -2074,4 +2124,301 @@ fn attach_perf_report() {
     }
     producer.join().unwrap();
     percentiles("input latency during flood", samples);
+}
+
+const RECORD_BYTES: usize = 4 * 1024;
+const FIRST_SEED: &[u8] = b"synthetic-seed";
+
+struct RecordViewer {
+    raw: AttachClient,
+    shown_records: usize,
+    repaints: usize,
+}
+
+impl RecordViewer {
+    fn attach(control: &mut Client) -> Self {
+        let reservation = control
+            .reserve_attach_acknowledged_if_supported(1, false)
+            .unwrap();
+        assert!(reservation.acknowledge);
+        let mut raw = control.open_reserved_attach(1, &reservation).unwrap();
+        assert_eq!(raw.take_seed(), FIRST_SEED);
+        raw.applied(FIRST_SEED.len()).unwrap();
+        raw.acknowledge().unwrap();
+        Self {
+            raw,
+            shown_records: 0,
+            repaints: 0,
+        }
+    }
+
+    fn apply_one(&mut self) {
+        match self.raw.poll_output().unwrap() {
+            None => self.raw.acknowledge().unwrap(),
+            Some(AttachOutput::Live(record)) => {
+                assert!(
+                    record == load_chunk(self.shown_records, RECORD_BYTES),
+                    "record {} did not follow",
+                    self.shown_records
+                );
+                self.shown_records += 1;
+                self.raw.applied(record.len()).unwrap();
+            }
+            Some(AttachOutput::Repaint {
+                seed, cols, rows, ..
+            }) => {
+                assert_eq!((cols, rows), (80, 24));
+                let seeded = usize::from_le_bytes(seed[..].try_into().unwrap());
+                assert!(seeded > self.shown_records, "the seed shows nothing new");
+                self.shown_records = seeded;
+                self.repaints += 1;
+                self.raw.applied(seed.len()).unwrap();
+            }
+        }
+    }
+
+    fn apply_until(&mut self, mut is_done: impl FnMut(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !is_done(self) {
+            assert!(Instant::now() < deadline, "the viewer never caught up");
+            self.apply_one();
+        }
+    }
+}
+
+fn records_that_fit_without_an_acknowledgement() -> usize {
+    ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize / RECORD_BYTES
+}
+
+fn leave_behind(backend: &TestBackend) -> usize {
+    let records = 2 * records_that_fit_without_an_acknowledgement();
+    for _ in 0..records {
+        backend.write_record();
+    }
+    records
+}
+
+#[test]
+fn output_resumes_from_exactly_the_seed_however_often_the_viewer_falls_behind() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    let flooding = Arc::new(AtomicBool::new(true));
+    let writer = std::thread::spawn({
+        let backend = backend.clone();
+        let flooding = flooding.clone();
+        move || {
+            while flooding.load(Ordering::SeqCst) {
+                backend.write_record();
+            }
+            *backend.written_records.lock().unwrap()
+        }
+    });
+
+    viewer.apply_until(|viewer| viewer.repaints == 5);
+    flooding.store(false, Ordering::SeqCst);
+    let written = writer.join().unwrap();
+
+    viewer.apply_until(|viewer| viewer.shown_records == written);
+    let reseeds = backend.reseeds.lock().unwrap();
+    for pair in reseeds.windows(2) {
+        let apart = pair[1] - pair[0];
+        assert!(apart >= Duration::from_millis(50), "{apart:?} apart");
+    }
+}
+
+#[test]
+fn output_within_the_limit_goes_out_without_any_acknowledgement() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    let deadline = Instant::now() + PATIENCE;
+    for index in 0..records_that_fit_without_an_acknowledgement() {
+        backend.write_record();
+        let record = read_output(&mut viewer.raw, deadline).unwrap();
+        assert!(record == load_chunk(index, RECORD_BYTES), "record {index}");
+    }
+    assert!(backend.reseeds.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_seed_waits_until_little_is_unapplied_and_the_terminal_can_give_one() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    let written = leave_behind(&backend);
+    backend.refusals_to_reseed.store(3, Ordering::SeqCst);
+
+    viewer.apply_until(|viewer| viewer.shown_records == written);
+    assert_eq!(viewer.repaints, 1);
+    assert_eq!(backend.refusals_to_reseed.load(Ordering::SeqCst), 0);
+    backend.write_record();
+    viewer.apply_until(|viewer| viewer.shown_records == written + 1);
+    assert_eq!(viewer.repaints, 1);
+}
+
+fn connect_acknowledged(control: &mut Socket, id: i64) -> Socket {
+    send_rpc(
+        control,
+        id,
+        "noa.attach",
+        json!({ "paneId": "1", "acknowledge": true }),
+    );
+    let result = recv_json(control)["result"].clone();
+    assert_eq!(result["acknowledge"], true);
+    let token = result["attachToken"].as_str().unwrap().to_string();
+    connect_attach(result["attachUrl"].as_str().unwrap(), token)
+}
+
+#[test]
+fn a_wrong_acknowledgement_ends_the_channel_as_a_protocol_error() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = connect_control(server.port(), &["attach"]);
+    let seed = FIRST_SEED.len();
+    let claims = |applied: usize| json!({ "applied": applied }).to_string();
+    let wrong = [
+        vec!["applied".to_string()],
+        vec!["{}".to_string()],
+        vec!["[0]".to_string()],
+        vec![json!({ "applied": -1 }).to_string()],
+        vec![claims(seed + 1)],
+        vec![claims(seed), claims(seed - 1)],
+    ];
+    for (id, frames) in (2..).zip(wrong) {
+        let mut raw = connect_acknowledged(&mut control, id);
+        for frame in &frames {
+            raw.send(Message::Text(frame.clone())).unwrap();
+        }
+        let frame = match raw.read().unwrap() {
+            Message::Close(Some(frame)) => frame,
+            other => panic!("{frames:?} was answered with {other:?}"),
+        };
+        assert_eq!(frame.code, CloseCode::Protocol, "{frames:?}");
+        assert_eq!(frame.reason, ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON);
+        drop(raw);
+        wait_for_detach(&backend, Instant::now() + PATIENCE);
+    }
+}
+
+#[test]
+fn a_viewer_that_asks_for_it_gets_a_repaint_although_it_is_not_behind() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    backend.write_record();
+    viewer.apply_until(|viewer| viewer.shown_records == 1);
+
+    viewer.raw.ask_for_a_repaint().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let repaint = loop {
+        assert!(Instant::now() < deadline, "no repaint came");
+        if let Some(output) = viewer.raw.poll_output().unwrap() {
+            break output;
+        }
+    };
+    let AttachOutput::Repaint { seed, .. } = repaint else {
+        panic!("{repaint:?}");
+    };
+    assert_eq!(seed, 1usize.to_le_bytes());
+}
+
+#[test]
+fn input_arrives_while_the_viewer_reads_nothing() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    *backend.seed.lock().unwrap() = vec![b's'; 32 * 1024 * 1024];
+    let mut control = attach_client(&server);
+    let reservation = control
+        .reserve_attach_acknowledged_if_supported(1, false)
+        .unwrap();
+    let mut raw = connect(&reservation.attach_url);
+    raw.send(Message::Binary(reservation.attach_token.into_bytes()))
+        .unwrap();
+    wait_until_readable(&mut raw);
+    leave_behind(&backend);
+
+    for key in [b"\x03", b"q"] {
+        raw.send(Message::Binary(key.to_vec())).unwrap();
+        backend.input_rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(backend.inputs.lock().unwrap().last().unwrap().2, key);
+    }
+}
+
+#[test]
+fn a_channel_that_is_behind_can_be_resized_taken_over_and_detached() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut former = attach_client(&server);
+    let mut former_viewer = RecordViewer::attach(&mut former);
+    leave_behind(&backend);
+    former.resize_pane(1, 100, 30).unwrap();
+    assert_eq!(backend.resizes.lock().unwrap().as_slice(), [(1, 100, 30)]);
+
+    let mut owner = attach_client(&server);
+    let reservation = owner
+        .reserve_attach_acknowledged_if_supported(1, true)
+        .unwrap();
+    assert!(matches!(
+        end_of_channel(&mut former_viewer.raw),
+        ClientError::AttachTakenOver
+    ));
+
+    let mut raw = owner.open_reserved_attach(1, &reservation).unwrap();
+    leave_behind(&backend);
+    owner.detach(1).unwrap();
+    end_of_channel(&mut raw);
+    RecordViewer::attach(&mut owner);
+}
+
+#[test]
+fn a_server_that_stops_releases_a_channel_that_is_behind() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    leave_behind(&backend);
+
+    let deadline = Instant::now() + RELEASE_LIMIT;
+    drop(server);
+    wait_for_detach(&backend, deadline);
+    end_of_channel(&mut viewer.raw);
+}
+
+#[test]
+fn a_viewer_that_does_not_ask_to_acknowledge_keeps_the_old_rules() {
+    let _qa_guard = QA_TEST_LOCK.lock().unwrap();
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = connect_control(server.port(), &["attach"]);
+    send_rpc(&mut control, 2, "noa.attach", json!({ "paneId": "1" }));
+    let result = recv_json(&mut control)["result"].clone();
+    let keys: Vec<&String> = result.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["attachToken", "attachUrl"]);
+    let token = result["attachToken"].as_str().unwrap().to_string();
+    let mut raw = connect_attach(result["attachUrl"].as_str().unwrap(), token);
+
+    const MORE_THAN_THE_SOCKETS_AND_THE_QUEUE_HOLD: usize = 64 * 1024 * 1024 / RECORD_BYTES;
+    let output = backend.output();
+    let accepted = (0..MORE_THAN_THE_SOCKETS_AND_THE_QUEUE_HOLD)
+        .take_while(|index| output.send(load_chunk(*index, RECORD_BYTES)).is_ok())
+        .count();
+    assert!(accepted > records_that_fit_without_an_acknowledgement());
+    assert!(accepted < MORE_THAN_THE_SOCKETS_AND_THE_QUEUE_HOLD);
+    assert!(backend.reseeds.lock().unwrap().is_empty());
+    for index in 0..records_that_fit_without_an_acknowledgement() + 1 {
+        let record = read_binary(&mut raw);
+        assert!(record == load_chunk(index, RECORD_BYTES), "record {index}");
+    }
+}
+
+#[test]
+fn a_text_frame_ends_a_channel_without_acknowledgements_as_before() {
+    let (_backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = connect_control(server.port(), &["attach"]);
+    let (url, token) = reserve(&mut control, 2);
+    let mut raw = connect_attach(&url, token);
+    raw.send(Message::Text(json!({ "applied": 0 }).to_string()))
+        .unwrap();
+    assert!(matches!(
+        raw.read().unwrap(),
+        Message::Close(Some(frame)) if frame.reason == ATTACH_HANDSHAKE_CLOSE_REASON
+    ));
 }

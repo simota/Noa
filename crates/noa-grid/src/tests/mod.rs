@@ -84,6 +84,8 @@ fn terminal_full_history(cols: u16, rows: u16, n: usize) -> Terminal {
     t
 }
 
+mod history_gap;
+
 // Keep these files in one module so existing `tests::name` filters keep working.
 include!("terminal_state.rs");
 include!("selection_search.rs");

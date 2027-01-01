@@ -495,6 +495,7 @@ pub fn spawn(
                     // echo, when one is pending) is now parsed into the
                     // shared Terminal — the next snapshot contains it.
                     crate::latency_trace::on_pty_feed();
+                    raw_attach.limit_read_ahead(&pty);
                     auto_approve_rescan_at =
                         auto_approve_rescan_deadline(&auto_approve_state, Instant::now());
                     publish_pending_at = output.overview_publish_pending;

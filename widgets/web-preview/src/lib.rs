@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod browser;
 pub mod caption;
 pub mod cli;

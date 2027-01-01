@@ -55,11 +55,19 @@ pub(super) struct CopiedImage {
     pub(super) png: Option<Arc<Vec<u8>>>,
 }
 
+struct StoredImage {
+    change: i64,
+    path: String,
+    client: Mutex<Client>,
+    socket: UnixStream,
+}
+
 #[derive(Default)]
 pub(super) struct ClipboardThere {
     pub(super) turns: usize,
-    shown: Option<i64>,
+    pub(super) shown: Option<i64>,
     stays_until: Option<Instant>,
+    stored_last: Option<Arc<StoredImage>>,
 }
 
 #[derive(Default)]
@@ -69,26 +77,24 @@ pub(in crate::app) struct HostClipboard {
 }
 
 impl HostClipboard {
-    pub(super) fn turn_if_it_shows(self: &Arc<Self>, change: i64) -> Option<Turn> {
-        let there = &mut *self.there.lock();
-        (there.shown == Some(change)).then(|| self.take(there))
+    fn stored_last(&self, change: i64) -> Option<Arc<StoredImage>> {
+        let stored = self.there.lock().stored_last.clone();
+        stored.filter(|image| image.change == change)
     }
 
-    fn turn_to_change_it(self: &Arc<Self>) -> Turn {
+    fn turn_to_show(self: &Arc<Self>, change: i64) -> Turn {
         let mut there = self.there.lock();
-        loop {
+        while there.shown != Some(change) {
             let now = Instant::now();
             match there.stays_until.filter(|until| *until > now) {
                 _ if there.turns > 0 => self.is_free.wait(&mut there),
                 Some(until) => drop(self.is_free.wait_until(&mut there, until)),
-                None => break,
+                None => {
+                    there.shown = None;
+                    break;
+                }
             }
         }
-        there.shown = None;
-        self.take(&mut there)
-    }
-
-    fn take(self: &Arc<Self>, there: &mut ClipboardThere) -> Turn {
         there.turns += 1;
         Turn(Arc::clone(self))
     }
@@ -145,8 +151,8 @@ impl Stop {
         !stopping.is_stopped
     }
 
-    fn is_stopped(&self) -> bool {
-        self.0.lock().is_stopped
+    fn let_go(&self) {
+        self.0.lock().socket = None;
     }
 }
 
@@ -164,7 +170,7 @@ impl HostRoute {
                 for content in &contents {
                     self.check(content)?;
                 }
-                let mut client = self.connect(stop)?;
+                let (mut client, _) = self.connect(stop)?;
                 if !client.has_capability(CAPABILITY_HOST_FILES_V1) {
                     let device = &self.device;
                     return Err(format!("the Noa on {device} cannot take files yet."));
@@ -182,11 +188,18 @@ impl HostRoute {
     }
 
     fn show(&self, image: CopiedImage, stop: &Stop) -> Result<Turn, String> {
-        if let Some(turn) = self.clipboard.turn_if_it_shows(image.change) {
+        if let Some(stored) = self.clipboard.stored_last(image.change)
+            && let Ok(turn) = self.set_clipboard(&stored, stop)
+        {
             return Ok(turn);
         }
+        let stored = self.store_image(image, stop)?;
+        self.set_clipboard(&stored, stop)
+    }
+
+    fn store_image(&self, image: CopiedImage, stop: &Stop) -> Result<Arc<StoredImage>, String> {
         let png = image.png.ok_or("the copied image cannot be read.")?;
-        let mut client = self.connect(stop)?;
+        let (mut client, socket) = self.connect(stop)?;
         if !client.has_capability(CAPABILITY_CLIPBOARD_IMAGE_V1) {
             let device = &self.device;
             return Err(format!(
@@ -194,15 +207,26 @@ impl HostRoute {
             ));
         }
         let path = self.store_as(IMAGE_NAME, &mut client, &png[..])?;
-        drop(png);
-        let turn = self.clipboard.turn_to_change_it();
-        if stop.is_stopped() {
+        let stored = Arc::new(StoredImage {
+            change: image.change,
+            path,
+            client: Mutex::new(client),
+            socket,
+        });
+        self.clipboard.there.lock().stored_last = Some(Arc::clone(&stored));
+        Ok(stored)
+    }
+
+    fn set_clipboard(&self, stored: &StoredImage, stop: &Stop) -> Result<Turn, String> {
+        let turn = self.clipboard.turn_to_show(stored.change);
+        let to_shut = stored.socket.try_clone();
+        if !to_shut.is_ok_and(|socket| stop.goes_on_over(socket)) {
             return Err(self.connection_lost());
         }
-        client
-            .set_clipboard_image(&path)
-            .map_err(|error| self.refusal(IMAGE_NAME, error))?;
-        turn.0.there.lock().shown = Some(image.change);
+        let set = stored.client.lock().set_clipboard_image(&stored.path);
+        stop.let_go();
+        set.map_err(|error| self.refusal(IMAGE_NAME, error))?;
+        turn.0.there.lock().shown = Some(stored.change);
         Ok(turn)
     }
 
@@ -227,16 +251,18 @@ impl HostRoute {
         Ok(())
     }
 
-    fn connect(&self, stop: &Stop) -> Result<Client, String> {
+    fn connect(&self, stop: &Stop) -> Result<(Client, UnixStream), String> {
         let access = self.link.access_if_up().ok_or_else(|| self.is_away())?;
         let lost = |_| self.connection_lost();
         let socket = Client::open_unix(&access.socket, OPEN_TIMEOUT).map_err(lost)?;
-        let to_shut = socket.try_clone().map_err(|_| self.connection_lost())?;
+        let copy = || socket.try_clone().map_err(|_| self.connection_lost());
+        let (to_shut, to_keep) = (copy()?, copy()?);
         if !stop.goes_on_over(to_shut) {
             return Err(self.connection_lost());
         }
         let scopes = ScopeSet::from_strings(["input"]);
-        access.connect_over(socket, scopes).map_err(lost)
+        let client = access.connect_over(socket, scopes).map_err(lost)?;
+        Ok((client, to_keep))
     }
 
     fn store(&self, client: &mut Client, content: &Content) -> Result<String, String> {

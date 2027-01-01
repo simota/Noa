@@ -43,6 +43,12 @@ const NO_PANES_IN_A_DEMO: &str = "デモ表示では送信先のペインを調�
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+fn no_panes_of(host: &str) -> String {
+    format!(
+        "{host} のペインにはまだ送信できません。コピーしたプロンプトにある画像のパスは、{host} のものです"
+    )
+}
+
 trait Post {
     fn list(&self, identity: &Path);
     fn send(&self, pane: &AgentPane, text: String);
@@ -590,7 +596,13 @@ impl Delivery {
         }
     }
 
-    fn sync(&mut self, tree: &mut UiTree, text: &mut TextStore, prompt: &Prompt) {
+    fn sync(
+        &mut self,
+        tree: &mut UiTree,
+        text: &mut TextStore,
+        prompt: &Prompt,
+        host: Option<&str>,
+    ) {
         if !self.listing_shown {
             self.show_listing(tree, text);
             self.listing_shown = true;
@@ -611,7 +623,9 @@ impl Delivery {
             sendable && self.usable_pane().is_some() && self.sending.is_none(),
         );
         let refusal = self.chosen.as_ref().and_then(|pane| pane.refusal.as_ref());
-        let hint = if let Some((pane, _)) = &self.sending {
+        let hint = if let Some(host) = host {
+            no_panes_of(host)
+        } else if let Some((pane, _)) = &self.sending {
             format!("{}へ送信しています…", title_of(pane))
         } else if let Some(refusal) = refusal {
             format!("送信できません: {refusal}。ペインの一覧を開くと調べ直します")
@@ -711,6 +725,9 @@ impl Delivery {
         }
         if state.demo {
             return vec![Action::Notice(NO_PANES_IN_A_DEMO.into())];
+        }
+        if let Some(host) = &state.far_host {
+            return vec![Action::Notice(no_panes_of(host))];
         }
         let Some(view) = &state.view else {
             return vec![Action::Notice("接続してから選んでください".into())];
@@ -924,7 +941,8 @@ impl Panel for FeedbackPanel {
         if self.prompt.sync(tree, state) {
             self.delivery.result = None;
         }
-        self.delivery.sync(tree, text, &self.prompt);
+        let host = state.far_host.as_deref();
+        self.delivery.sync(tree, text, &self.prompt, host);
     }
 
     fn handle(&mut self, message: &Message, tree: &mut UiTree, state: &UiState) -> Vec<Action> {
@@ -1176,6 +1194,7 @@ mod tests {
             let woken = Arc::new(Mutex::new(0));
             let wakes = woken.clone();
             let state = UiState {
+                far_host: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Annotate,
@@ -1878,6 +1897,22 @@ mod tests {
         assert_eq!(bench.panel.delivery.chosen, Some(pane(1, None)));
         assert!(bench.tree.is_hidden(bench.panel.delivery.panes));
         assert!(bench.tree.is_enabled(bench.panel.delivery.send));
+    }
+
+    #[test]
+    fn a_window_of_another_mac_looks_for_no_pane_and_says_why() {
+        let mut bench = Bench::new();
+        bench.state.far_host = Some("studio".into());
+        bench.sync();
+        let hint = bench.panel.delivery.hint;
+        assert!(!bench.tree.is_hidden(hint));
+        assert_eq!(bench.label(hint), no_panes_of("studio"));
+        let told = [Action::Notice(no_panes_of("studio"))];
+        assert_eq!(bench.press(bench.panel.delivery.menu), told);
+        assert_eq!(bench.letters.borrow().started, 0);
+        assert!(!bench.tree.is_enabled(bench.panel.delivery.send));
+        let copied = [Action::Copy("本文".into())];
+        assert_eq!(bench.press(bench.panel.delivery.copy), copied);
     }
 
     #[test]

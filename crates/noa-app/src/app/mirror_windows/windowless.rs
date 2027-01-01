@@ -372,6 +372,8 @@ impl Desk for DeskInMemory {
 
     fn follow_auto_approve(&mut self, _: WindowId, _: bool) {}
 
+    fn describe_pane(&mut self, _: WindowId, _: PaneId, _: &HostPanel) {}
+
     fn focus_ordered_pane(&mut self, _: WindowId, _: PaneId) {}
 
     fn focus_after_float(&mut self, _: WindowId, _: PaneId, _: FloatAction) {}

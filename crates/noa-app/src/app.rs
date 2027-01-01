@@ -87,7 +87,7 @@ mod helpers;
 mod idle_ember;
 mod input_ops;
 mod text_worker;
-pub(crate) use input_ops::{ime_trace_enabled, resolve_hover_path_with};
+pub(crate) use input_ops::{ime_trace_enabled, ime_trace_text, resolve_hover_path_with};
 pub(crate) use operating_side::{ViewerAct, ViewerDevice};
 pub(crate) use remote_host::OpenSessions;
 mod ipc;

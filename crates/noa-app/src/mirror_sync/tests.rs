@@ -30,6 +30,7 @@ struct Windows {
     on_list: Box<dyn Fn() + Send + Sync>,
     applied: Mutex<Vec<(u64, LayoutChange)>>,
     on_apply: OnApply,
+    panels: Mutex<Vec<Panel>>,
 }
 
 impl Default for Windows {
@@ -40,6 +41,7 @@ impl Default for Windows {
             on_list: Box::new(|| {}),
             applied: Mutex::default(),
             on_apply: Box::new(|_, _| Ok(applied(2))),
+            panels: Mutex::default(),
         }
     }
 }
@@ -77,8 +79,12 @@ impl IpcBackend for Windows {
         (self.on_apply)(expected_revision, &change)
     }
 
-    fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
-        Arc::default()
+    fn list_panels(&self) -> Arc<Vec<Panel>> {
+        Arc::new(self.panels.lock().clone())
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        Some("/Users/home".to_owned())
     }
 
     fn get_text(
@@ -959,6 +965,115 @@ fn assert_replaces_a_ratio_across_a_move_beside_pane_30(
         host.windows.applied(),
         [title, move_pane, ratio(1, &[], 0.7)]
     );
+}
+
+fn panel(pane: u64, process: &str, cwd: &str) -> Panel {
+    serde_json::from_value(serde_json::json!({
+        "windowGroupId": "1", "windowId": "1", "paneId": pane.to_string(),
+        "name": "", "cwd": cwd, "process": process, "busy": true,
+        "attention": false, "preview": [],
+    }))
+    .unwrap()
+}
+
+fn host_panel(pane: u64, process: &str, cwd: &str) -> HostPanel {
+    HostPanel {
+        pane,
+        process: Some(process.to_owned()),
+        agent: None,
+        agent_without_report: None,
+        attention: false,
+        busy: true,
+        cwd: cwd.to_owned(),
+    }
+}
+
+#[test]
+fn the_panels_follow_every_listing_and_then_each_change() {
+    let windows = Windows {
+        panels: Mutex::new(vec![
+            panel(10, "zsh", "/Users/home/src"),
+            panel(11, "vim", "/Users/homely"),
+        ]),
+        ..Windows::default()
+    };
+    let host = Host::with("panels", windows);
+    let link = host.link("panels");
+    let (_sync, events) = follow(&link);
+    let listed = MirrorEvent::Panels {
+        panels: vec![
+            host_panel(10, "zsh", "~/src"),
+            host_panel(11, "vim", "/Users/homely"),
+        ],
+        removed: vec![],
+        are_all: true,
+    };
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+    assert_eq!(next(&events), listed);
+
+    let mut asking = panel(10, "claude", "/Users/home");
+    asking.attention = true;
+    asking.agent = Some(PanelAgent {
+        blocked: Some("question".to_owned()),
+        detail: Some("which one?".to_owned()),
+        kind: Some("claude".to_owned()),
+        seq: 3,
+        state: Some("input".to_owned()),
+    });
+    let changed = |panel, field| noa_ipc::ChangedPanel {
+        panel,
+        fields: noa_ipc::FieldMask::from_fields(&[field]),
+    };
+    let only_its_preview = changed(panel(11, "vim", "/"), PanelField::Preview);
+    host.broadcaster.broadcast_state_delta(
+        vec![only_its_preview, changed(asking, PanelField::Agent)],
+        vec![11],
+    );
+    assert_eq!(
+        next(&events),
+        MirrorEvent::Panels {
+            panels: vec![HostPanel {
+                attention: true,
+                agent: Some(AgentStatus {
+                    state: AgentState::Input,
+                    detail: "which one?".to_owned(),
+                    blocked: Some(AgentBlock::Question),
+                    app: Some("claude".to_owned()),
+                }),
+                ..host_panel(10, "claude", "~")
+            }],
+            removed: vec![11],
+            are_all: false,
+        }
+    );
+
+    let lost =
+        r#"{"jsonrpc":"2.0","method":"noa.stateChanged","params":{"dropped":true,"panels":[]}}"#;
+    host.sends(&[lost]);
+    assert_eq!(next(&events), replaced(vec![window(1, 1)]));
+    assert_eq!(next(&events), listed);
+}
+
+#[test]
+fn an_agent_that_has_not_reported_yet_is_still_named() {
+    let told = |state: Option<&str>| {
+        let mut panel = panel(10, "node", "/");
+        panel.agent = Some(PanelAgent {
+            blocked: None,
+            detail: None,
+            kind: Some("codex".to_owned()),
+            seq: 0,
+            state: state.map(str::to_owned),
+        });
+        HostPanel::of(panel, None)
+    };
+    let silent = told(None);
+    assert_eq!(silent.agent, None);
+    assert_eq!(silent.agent_without_report.as_deref(), Some("codex"));
+
+    let running = told(Some("running"));
+    assert_eq!(running.agent.unwrap().app.as_deref(), Some("codex"));
+    assert_eq!(running.agent_without_report, None);
 }
 
 #[test]

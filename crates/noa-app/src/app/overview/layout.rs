@@ -133,7 +133,8 @@ impl App {
     }
 
     /// A tab tile's title (Overview U1): the window's title, after the
-    /// progress label when one is set. The state mark is not part of it (see
+    /// progress label when one is set, and before the process and directory
+    /// that the host of a mirrored pane lists. The state mark is not part of it (see
     /// [`Self::overview_tab_mark`]), so the search filter matches the title
     /// alone. `None` for a window that no longer exists.
     pub(in crate::app) fn overview_tab_label(&self, window_id: WindowId) -> Option<String> {
@@ -144,7 +145,11 @@ impl App {
             .get(&id)
             .and_then(|card| card.progress)
             .map(progress_label);
-        let title = state.title.clone();
+        let listed = state.surfaces.get(&state.split_focus());
+        let title = match listed.and_then(Surface::host_panel) {
+            Some(panel) => panel.beside(&state.title),
+            None => state.title.clone(),
+        };
         Some(progress.map_or(title.clone(), |progress| format!("{progress} {title}")))
     }
 

@@ -11,6 +11,29 @@ fn arm_attention_flash(
     }
 }
 
+fn newly_reported(delta: &SessionDelta) -> Option<&noa_grid::AgentStatus> {
+    match delta {
+        SessionDelta::AgentStatus {
+            status,
+            reports: 1..,
+            ..
+        } => status.as_ref(),
+        _ => None,
+    }
+}
+
+fn ends_a_turn(delta: &SessionDelta, card: Option<&SessionCard>) -> bool {
+    newly_reported(delta).is_some_and(|status| status.state == noa_grid::AgentState::Finished)
+        && card.is_some_and(|card| !card.agent_ended())
+}
+
+fn asks_anew(delta: &SessionDelta, card: Option<&SessionCard>) -> bool {
+    newly_reported(delta).is_some_and(|status| {
+        status.state.needs_attention()
+            && card.is_some_and(|card| card.agent_status.as_ref() != Some(status))
+    })
+}
+
 fn progress_flash_for_delta(delta: &SessionDelta) -> Option<(ProgressFlashKind, Duration)> {
     match delta {
         SessionDelta::ProgressComplete { .. } => {
@@ -166,13 +189,17 @@ impl App {
         // A cwd change, a finished command or agent turn triggers a branch +
         // icon poll on the dedicated worker (FR-8/FR-9), never on the io read
         // loop (NFR-2/AC-18). Compared before `apply` moves the delta.
-        let spawn_cwd = self
+        let surface = self
             .windows
             .get(&window_id)
-            .and_then(|state| state.surfaces.get(&delta.id().pane_id))
+            .and_then(|state| state.surfaces.get(&delta.id().pane_id));
+        let spawn_cwd = surface
             .and_then(|surface| surface.orchestration.as_ref())
             .and_then(|orchestration| orchestration.cwd.as_deref());
-        if let Some(cwd) = branch_poll_cwd(&delta, self.session_store.get(&delta.id()), spawn_cwd) {
+        if !surface.is_some_and(Surface::is_remote)
+            && let Some(cwd) =
+                branch_poll_cwd(&delta, self.session_store.get(&delta.id()), spawn_cwd)
+        {
             self.request_branch_poll(delta.id(), cwd);
         }
         // Bell/attention/progress also surface in the searchable Overview
@@ -185,30 +212,10 @@ impl App {
             _ => None,
         };
         let pane_id = delta.id().pane_id;
-        let ended_turn = match &delta {
-            SessionDelta::AgentStatus {
-                id,
-                status: Some(status),
-                ..
-            } if status.state == noa_grid::AgentState::Finished => self
-                .session_store
-                .get(id)
-                .filter(|card| !card.agent_ended())
-                .map(|_| *id),
-            _ => None,
-        };
-        let agent_notification = match &delta {
-            SessionDelta::AgentStatus {
-                id,
-                status: Some(status),
-                ..
-            } if status.state.needs_attention() => self
-                .session_store
-                .get(id)
-                .filter(|card| card.agent_status.as_ref() != Some(status))
-                .map(|_| *id),
-            _ => None,
-        };
+        let card = self.session_store.get(&delta.id());
+        let ended_turn = ends_a_turn(&delta, card).then(|| delta.id());
+        let is_read_there = surface.is_some_and(Surface::is_read_at_the_host);
+        let agent_notification = (asks_anew(&delta, card) && !is_read_there).then(|| delta.id());
         // panel-metrics-view FR-7: a metrics tick refreshes the open
         // process-monitor overlay's rows (checked before `apply` moves the
         // delta) — a no-op when the overlay is closed.
@@ -255,6 +262,7 @@ impl App {
         }
         if let Some(id) = agent_notification {
             if !self.session_card_is_focused(id)
+                && self.posts_notices_of(id)
                 && let Some(card) = self.session_store.get(&id)
                 && let Some(status) = &card.agent_status
             {
@@ -317,7 +325,7 @@ impl App {
         // Bounce the Dock only on the transition into attention for an unfocused
         // window, so a burst of bells doesn't bounce repeatedly.
         let window_id = WindowId::from(id.window_id.0);
-        if !card.attention && self.os_focused != Some(window_id) {
+        if !card.attention && self.os_focused != Some(window_id) && self.posts_notices_of(id) {
             self.request_window_attention(window_id);
         }
         SessionDelta::Attention { id }
@@ -410,7 +418,8 @@ impl App {
                     .filter_map(|rects| {
                         let card = self.session_store.get(&rects.id)?;
                         let tab_title = self.tab_title_override_for_card(&rects.id);
-                        let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                        let home = self.home_of_card(&rects.id, home.as_deref());
+                        let lines = card_lines(card, now, home, tab_title.as_deref());
                         Some(crate::macos_sidebar_ax::AxCard {
                             id: rects.id,
                             tab_row: false,
@@ -843,6 +852,49 @@ mod tests {
             assert!(!session_delta_should_apply(&delta, true, true));
             assert!(!session_delta_should_apply(&delta, false, false));
         }
+    }
+
+    #[test]
+    fn a_state_that_a_host_lists_for_the_first_time_is_no_news() {
+        let id = SessionCardId::new(SessionWindowId(1), PaneId::new(2));
+        let at = crate::localtime::wall_clock_now();
+        let mut store = SessionStore::new();
+        store.apply(SessionDelta::Upsert {
+            id,
+            seq: 1,
+            name: String::new(),
+            cwd: String::new(),
+            busy: false,
+            updated_at: at,
+            preview: None,
+        });
+        let told = |state, reports| SessionDelta::AgentStatus {
+            id,
+            status: Some(noa_grid::AgentStatus {
+                state,
+                detail: String::new(),
+                blocked: None,
+                app: None,
+            }),
+            at,
+            reports,
+        };
+        let (permission, finished) = (
+            noa_grid::AgentState::Permission,
+            noa_grid::AgentState::Finished,
+        );
+        for (reports, is_news) in [(0, false), (1, true), (2, true)] {
+            let card = store.get(&id);
+            assert_eq!(asks_anew(&told(permission, reports), card), is_news);
+            assert_eq!(ends_a_turn(&told(finished, reports), card), is_news);
+            assert!(!asks_anew(&told(finished, reports), card));
+            assert!(!ends_a_turn(&told(permission, reports), card));
+        }
+
+        store.apply(told(permission, 1));
+        assert!(!asks_anew(&told(permission, 1), store.get(&id)));
+        store.apply(told(finished, 1));
+        assert!(!ends_a_turn(&told(finished, 1), store.get(&id)));
     }
 
     #[test]

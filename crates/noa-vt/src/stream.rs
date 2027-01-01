@@ -727,6 +727,7 @@ fn dispatch_csi<H: Handler>(csi: &Csi, h: &mut H, sgr_attrs: &mut Vec<SgrAttr>) 
             (0, 5) => h.device_status_report(DsrKind::Status),
             (0, 6) => h.device_status_report(DsrKind::CursorPosition),
             (b'?', 6) => h.device_status_report(DsrKind::ExtendedCursorPosition),
+            (b'?', 996) => h.device_status_report(DsrKind::ColorScheme),
             (b'?', 998) => h.device_status_report(DsrKind::Visibility),
             _ => {}
         },

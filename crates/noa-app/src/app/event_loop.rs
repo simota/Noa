@@ -252,6 +252,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let crate::session_store::SessionDelta::Bell { id } = &delta {
                     let window_id = WindowId::from(id.window_id.0);
                     if self.windows.contains_key(&window_id)
+                        && self.posts_notices_of(*id)
                         && crate::notification::should_ring_audible_bell(
                             self.config.audible_bell,
                             self.config.audible_bell_when_unfocused,
@@ -377,7 +378,14 @@ impl ApplicationHandler<UserEvent> for App {
                 let Some(window_id) = self.resolve_pane_window(window_id, pane_id) else {
                     return;
                 };
-                if crate::notification::should_notify(self.os_focused, window_id) {
+                let id = Self::session_card_id(window_id, pane_id);
+                if self.posts_notices_of(id)
+                    && crate::notification::should_notify(self.os_focused, window_id)
+                {
+                    let title = crate::notification::title_from(
+                        self.mirror_device(window_id),
+                        title.as_deref(),
+                    );
                     crate::notification::post_notification(title.as_deref(), &body);
                     // macOS's post already bounced the Dock; elsewhere mark
                     // the window urgent so the taskbar/dock highlights it.
@@ -385,9 +393,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_window_attention(window_id);
                 }
                 // Desktop alerts are window-scoped; unread state is pane-scoped.
-                self.apply_session_delta(crate::session_store::SessionDelta::Attention {
-                    id: Self::session_card_id(window_id, pane_id),
-                });
+                self.apply_session_delta(crate::session_store::SessionDelta::Attention { id });
             }
             UserEvent::TextPanelInput {
                 window_id,
@@ -1513,6 +1519,13 @@ impl App {
                 .window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
         }
+    }
+
+    pub(super) fn posts_notices_of(&self, id: SessionCardId) -> bool {
+        self.windows
+            .get(&WindowId::from(id.window_id.0))
+            .and_then(|state| state.surfaces.get(&id.pane_id))
+            .is_none_or(Surface::posts_notices)
     }
 
     fn agent_bell_will_bounce_dock(&self, id: SessionCardId) -> bool {

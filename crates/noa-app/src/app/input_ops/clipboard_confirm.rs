@@ -422,7 +422,7 @@ impl App {
             }
         };
         let reply = Terminal::osc52_read_reply(target, &text);
-        self.write_pane_pty_bytes(window_id, pane_id, reply);
+        self.write_pane_answer(window_id, pane_id, reply);
     }
 
     /// Raise a confirmation dialog before revealing the clipboard to a program
@@ -615,7 +615,8 @@ impl App {
         let Some(session) = self.confirm_dialog.take() else {
             return;
         };
-        if remember {
+        let confirm = confirm && !session.action.is_denied_by(&self.config);
+        if confirm && remember {
             self.confirm_kitty_clipboard(session.action, true);
         } else if confirm {
             self.run_confirm_action(event_loop, session.action);
@@ -696,6 +697,17 @@ impl ConfirmAction {
             _ => None,
         }
     }
+
+    fn is_denied_by(&self, config: &AppConfig) -> bool {
+        let access = match self {
+            Self::ClipboardRead { .. } | Self::KittyClipboardRead { .. } => config.clipboard_read,
+            Self::ClipboardWrite { .. } | Self::KittyClipboardWrite { .. } => {
+                config.clipboard_write
+            }
+            _ => return false,
+        };
+        access == noa_config::ClipboardAccess::Deny
+    }
 }
 
 fn needs_a_new_key_press(action: &ConfirmAction) -> bool {
@@ -770,6 +782,64 @@ mod confirm_tests {
         assert!(!needs_a_new_key_press(&ConfirmAction::ClipboardWrite {
             text: String::new(),
         }));
+    }
+
+    #[test]
+    fn a_question_about_the_clipboard_is_void_once_the_settings_deny_it() {
+        use noa_config::ClipboardAccess::{Allow, Ask, Deny};
+        use noa_grid::kitty_clipboard::KittyClipboardRequest;
+        let window_id = WindowId::from(1);
+        let pane_id = PaneId::new(1);
+        let kitty = |packets: &[u8]| {
+            let mut terminal = Terminal::new(GridSize::new(80, 24));
+            noa_vt::Stream::new().feed(packets, &mut terminal);
+            terminal.take_pending_kitty_clipboard().remove(0)
+        };
+        let KittyClipboardRequest::Read(read) = kitty(b"\x1b]5522;type=read;Lg==\x07") else {
+            panic!("no read");
+        };
+        let KittyClipboardRequest::Write(write) =
+            kitty(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata\x07")
+        else {
+            panic!("no write");
+        };
+        let reads = [
+            ConfirmAction::ClipboardRead {
+                window_id,
+                pane_id,
+                target: "c".to_owned(),
+            },
+            ConfirmAction::KittyClipboardRead {
+                window_id,
+                pane_id,
+                read,
+                listing: Vec::new(),
+                data: Vec::new(),
+            },
+        ];
+        let writes = [
+            ConfirmAction::ClipboardWrite {
+                text: "hi".to_owned(),
+            },
+            ConfirmAction::KittyClipboardWrite {
+                window_id,
+                pane_id,
+                write,
+            },
+        ];
+        let startup = noa_config::StartupConfig::default();
+        let mut config = AppConfig::from_startup(startup, false, Default::default());
+        for (read, write) in [(Ask, Ask), (Deny, Ask), (Ask, Deny), (Allow, Deny)] {
+            config.clipboard_read = read;
+            config.clipboard_write = write;
+            for question in &reads {
+                assert_eq!(question.is_denied_by(&config), read == Deny);
+            }
+            for question in &writes {
+                assert_eq!(question.is_denied_by(&config), write == Deny);
+            }
+            assert!(!ConfirmAction::Quit.is_denied_by(&config));
+        }
     }
 
     #[test]

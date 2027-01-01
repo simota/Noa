@@ -70,6 +70,8 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// overhead is bounded along with payload bytes, mirroring
 /// `io_thread::input_queue`'s `PTY_INPUT_PENDING_MIN_CHARGE`.
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
+const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
+const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
@@ -430,6 +432,64 @@ trait ConnectionNotifier: Send + Sync + 'static {
 
     /// The attached pane's `OSC 22` pointer shape changed.
     fn mouse_shape_changed(&self) {}
+
+    fn asks(&self, _asks: RemoteAsks) {}
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteAsks {
+    clipboard_writes: Vec<String>,
+    clipboard_reads: Vec<String>,
+    kitty_clipboard: Vec<noa_grid::kitty_clipboard::KittyClipboardRequest>,
+    notifications: Vec<noa_grid::Notification>,
+}
+
+impl RemoteAsks {
+    fn take_from(terminal: &mut Terminal) -> Self {
+        Self {
+            clipboard_writes: terminal.take_pending_clipboard_writes(),
+            clipboard_reads: terminal.take_pending_clipboard_reads(),
+            kitty_clipboard: terminal.take_pending_kitty_clipboard(),
+            notifications: terminal.take_pending_notifications(),
+        }
+    }
+
+    fn into_events(self, window_id: WindowId, pane_id: PaneId) -> impl Iterator<Item = UserEvent> {
+        let writes = self
+            .clipboard_writes
+            .into_iter()
+            .map(move |text| UserEvent::ClipboardWrite {
+                window_id,
+                pane_id,
+                text,
+            });
+        let reads = self
+            .clipboard_reads
+            .into_iter()
+            .map(move |target| UserEvent::ClipboardRead {
+                window_id,
+                pane_id,
+                target,
+            });
+        let kitty =
+            self.kitty_clipboard
+                .into_iter()
+                .map(move |request| UserEvent::KittyClipboard {
+                    window_id,
+                    pane_id,
+                    request,
+                });
+        let notices = self
+            .notifications
+            .into_iter()
+            .map(move |notification| UserEvent::Notify {
+                window_id,
+                pane_id,
+                title: notification.title,
+                body: notification.body,
+            });
+        writes.chain(reads).chain(kitty).chain(notices)
+    }
 }
 
 #[derive(Default)]
@@ -527,6 +587,12 @@ impl<P: EventPort> ConnectionNotifier for WinitConnectionNotifier<P> {
         let _ = self
             .proxy
             .send_event(UserEvent::MouseShapeChanged(self.window_id, self.pane_id));
+    }
+
+    fn asks(&self, asks: RemoteAsks) {
+        for event in asks.into_events(self.window_id, self.pane_id) {
+            let _ = self.proxy.send_event(event);
+        }
     }
 
     fn bell(&self) {
@@ -663,6 +729,22 @@ trait ControlTransport {
     fn size_after_resize(&self, sent: GridSize) -> GridSize {
         sent
     }
+    fn take_asks(
+        &mut self,
+        _pane_id: u64,
+        _colors: &noa_ipc::PaneColors,
+    ) -> Result<bool, AttachFailure> {
+        Ok(false)
+    }
+    fn tell_colors(&mut self, _pane_id: u64) -> Result<(), AttachFailure> {
+        Ok(())
+    }
+    fn is_mirrored(&self) -> bool {
+        false
+    }
+    fn serves_asks(&self) -> bool {
+        false
+    }
     fn get_scrollback(
         &mut self,
         pane_id: u64,
@@ -753,6 +835,18 @@ impl ControlTransport for noa_ipc::Client {
     fn resize_pane(&mut self, pane_id: u64, size: GridSize) -> Result<(), AttachFailure> {
         noa_ipc::Client::resize_pane(self, pane_id, size.cols, size.rows)
             .map_err(AttachFailure::from)
+    }
+
+    fn take_asks(
+        &mut self,
+        pane_id: u64,
+        colors: &noa_ipc::PaneColors,
+    ) -> Result<bool, AttachFailure> {
+        if !self.has_capability(noa_ipc::CAPABILITY_PANE_ASKS_V1) {
+            return Ok(false);
+        }
+        noa_ipc::Client::take_asks(self, pane_id, colors)?;
+        Ok(true)
     }
 
     fn get_scrollback(
@@ -894,6 +988,49 @@ pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     joins: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Offered {
+    Taken,
+    NoRoom,
+    Ended,
+}
+
+pub(crate) struct AnswerSender {
+    command_tx: Sender<RemoteCommand>,
+    desired_size: Arc<Mutex<GridSize>>,
+    generation: Arc<AtomicU64>,
+    attached_as: u64,
+    pending_input_bytes: Arc<AtomicUsize>,
+}
+
+impl AnswerSender {
+    pub(crate) fn offer(&self, answer: &[u8]) -> Offered {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == DISCONNECTED_GENERATION || generation != self.attached_as {
+            return Offered::Ended;
+        }
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        if pending + answer.len() > ANSWER_BYTES_ON_THE_WAY
+            || self.command_tx.len() >= ANSWERS_ON_THE_WAY
+        {
+            return Offered::NoRoom;
+        }
+        let pending = Arc::clone(&self.pending_input_bytes);
+        let Ok(bytes) = BudgetedInput::reserve(answer.to_vec(), pending) else {
+            return Offered::NoRoom;
+        };
+        match self.command_tx.try_send(RemoteCommand::Input {
+            generation,
+            size: *self.desired_size.lock(),
+            bytes,
+        }) {
+            Ok(()) => Offered::Taken,
+            Err(TrySendError::Full(_)) => Offered::NoRoom,
+            Err(TrySendError::Disconnected(_)) => Offered::Ended,
+        }
+    }
+}
+
 impl<T> RemoteConnectionHandle<T> {
     const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -942,6 +1079,21 @@ impl<T> RemoteConnectionHandle<T> {
             }
             Err(TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    pub(crate) fn answers(&self) -> AnswerSender {
+        AnswerSender {
+            command_tx: self.command_tx.clone(),
+            desired_size: Arc::clone(&self.desired_size),
+            generation: Arc::clone(&self.generation),
+            attached_as: self.generation.load(Ordering::Acquire),
+            pending_input_bytes: Arc::clone(&self.pending_input_bytes),
+        }
+    }
+
+    pub(crate) fn takes_answer(&self, len: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
     }
 
     pub(crate) fn resize(&self, size: GridSize) -> bool {
@@ -1885,7 +2037,10 @@ where
     // winning attach generation.
     let reservation = control.reserve_attach(pane_id)?;
     let initial_size = *desired_size.lock();
-    if let Err(failure) = control.resize_pane(pane_id, initial_size) {
+    let prepared = control
+        .resize_pane(pane_id, initial_size)
+        .and_then(|()| control.tell_colors(pane_id));
+    if let Err(failure) = prepared {
         let _ = control.detach(pane_id);
         return Err(failure.into());
     }
@@ -1997,6 +2152,9 @@ where
             }
             applied_size = latest_size;
         }
+        if let Err(failure) = control.tell_colors(pane_id) {
+            return outcome_of_refused_resize(failure, attach, shutdown);
+        }
         match attach.poll_raw() {
             Ok(Some(bytes)) => {
                 heartbeat.record_activity(Instant::now());
@@ -2004,7 +2162,11 @@ where
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
                 }
+                terminal.lock().set_serves_clipboard(control.serves_asks());
                 let outcome = feed_remote_bytes(stream, terminal, &bytes, notifier);
+                if control.is_mirrored() {
+                    notifier.asks(outcome.asks);
+                }
                 if outcome.left_alternate_screen {
                     schedule_scrollback_backfill(
                         generation,
@@ -2204,9 +2366,8 @@ fn feed_remote_seed<N: ConnectionNotifier>(
         terminal.resize(latest_size);
     }
     let _ = terminal.take_pending_writes();
-    let _ = terminal.take_pending_clipboard_reads();
-    let _ = terminal.take_pending_clipboard_writes();
-    let _ = terminal.take_pending_kitty_clipboard();
+    let _ = RemoteAsks::take_from(&mut terminal);
+    let _ = terminal.take_pending_bell();
     let progress = terminal.take_pending_progress_update();
     let _ = terminal.take_pending_progress_cue();
     let mouse_shape_changed = terminal.take_mouse_shape_changed();
@@ -2229,6 +2390,7 @@ struct RemoteFeedOutcome {
     /// The terminal's DECSET 2026 state at the end of this batch — mirrors
     /// `feed::TerminalOutput::synchronized_output` on the local pty path.
     synchronized_output: bool,
+    asks: RemoteAsks,
 }
 
 fn feed_remote_bytes<N: ConnectionNotifier>(
@@ -2250,9 +2412,7 @@ fn feed_remote_bytes<N: ConnectionNotifier>(
     let progress_cue = terminal.take_pending_progress_cue();
     let mouse_shape_changed = terminal.take_mouse_shape_changed();
     let _ = terminal.take_pending_writes();
-    let _ = terminal.take_pending_clipboard_reads();
-    let _ = terminal.take_pending_clipboard_writes();
-    let _ = terminal.take_pending_kitty_clipboard();
+    let asks = RemoteAsks::take_from(&mut terminal);
     let _ = terminal.take_pending_window_resize();
     let _ = terminal.take_pending_program_resumes();
     notifier.publish_overview(&terminal);
@@ -2274,6 +2434,7 @@ fn feed_remote_bytes<N: ConnectionNotifier>(
     RemoteFeedOutcome {
         left_alternate_screen,
         synchronized_output,
+        asks,
     }
 }
 

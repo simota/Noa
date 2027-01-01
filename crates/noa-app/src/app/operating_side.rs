@@ -1,11 +1,12 @@
-//! Which side sets the size of a tab: the one that typed last
-//! (`docs/specs/remote-control.md` §5.2).
+//! Which side operates a tab: the one that typed last
+//! (`docs/specs/remote-control.md` §5.2, §6.2).
 
 #[cfg(test)]
 mod tests;
 
 use std::sync::Weak;
 
+use noa_grid::AnswerColors;
 use noa_ipc::IpcError;
 use noa_remote::device::DeviceName;
 
@@ -31,18 +32,20 @@ impl ViewerDevice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ViewerAct {
     Opened,
     Typed,
     TookOver,
     Wants(GridSize),
+    TakesAsks(Arc<AnswerColors>),
 }
 
 pub(super) struct Hold {
     viewer: ViewerDevice,
     generation: u64,
     wants: Option<GridSize>,
+    takes_asks: Option<Arc<AnswerColors>>,
 }
 
 struct Operator {
@@ -59,6 +62,12 @@ pub(super) struct OperatingSide {
 impl OperatingSide {
     pub(super) fn operator(&self) -> Option<&DeviceName> {
         self.operator.as_ref().map(|operator| &operator.device)
+    }
+
+    pub(super) fn asks_taken_on(&self, pane: PaneId) -> Option<&Arc<AnswerColors>> {
+        let hold = self.holds.get(&pane)?;
+        let operates = self.operator() == Some(&hold.viewer.name);
+        hold.takes_asks.as_ref().filter(|_| operates)
     }
 
     pub(super) fn notice(&self) -> Option<String> {
@@ -97,23 +106,28 @@ impl OperatingSide {
             Some(hold) if hold.viewer.name == viewer.name => (Some(hold), None),
             former => (None, former),
         };
-        let wants = match act {
-            ViewerAct::Wants(size) => Some(size),
-            ViewerAct::Opened | ViewerAct::Typed | ViewerAct::TookOver => {
-                own.and_then(|hold| hold.wants)
-            }
-        };
-        let hold = Hold {
+        let mut hold = Hold {
             viewer: viewer.clone(),
             generation,
-            wants,
+            wants: own.as_ref().and_then(|hold| hold.wants),
+            takes_asks: own
+                .filter(|hold| hold.generation == generation)
+                .and_then(|hold| hold.takes_asks),
         };
-        self.holds.insert(pane, hold);
-        let begins = match act {
+        let begins = match &act {
             ViewerAct::Typed => true,
             ViewerAct::TookOver => others.is_some(),
-            ViewerAct::Opened | ViewerAct::Wants(_) => false,
+            ViewerAct::Opened => false,
+            ViewerAct::Wants(size) => {
+                hold.wants = Some(*size);
+                false
+            }
+            ViewerAct::TakesAsks(colors) => {
+                hold.takes_asks = Some(Arc::clone(colors));
+                false
+            }
         };
+        self.holds.insert(pane, hold);
         let let_go = others.is_some_and(|hold| self.let_go(pane, &hold));
         let begun = begins && self.hand_to(&viewer.name, panes);
         if begun && act == ViewerAct::TookOver {

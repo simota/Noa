@@ -116,6 +116,9 @@ pub(crate) fn apply_pane_grid_resize(
     surfaces: &mut HashMap<PaneId, Surface>,
     places: &[(PaneId, GridSize)],
 ) {
+    for (pane, surface) in surfaces.iter_mut() {
+        surface.hand_over_asks(side.asks_taken_on(*pane));
+    }
     let targets: Vec<(PaneId, GridSize)> = side
         .sizes(places)
         .into_iter()

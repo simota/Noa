@@ -9,7 +9,7 @@ use crate::AttachOutputSender;
 use crate::error::IpcError;
 use crate::files::HostFiles;
 use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
-use crate::protocol::{Panel, Row, SpawnParams, SplitDirection, TextSource};
+use crate::protocol::{PaneColors, Panel, Row, SpawnParams, SplitDirection, TextSource};
 use crate::timeline::{TimelineCall, TimelineError};
 use crate::widget::{WidgetCall, WidgetError};
 
@@ -149,7 +149,8 @@ pub trait IpcBackend: Send + Sync + 'static {
 
     /// Delivers one raw binary client frame to the attached pane's PTY input
     /// path. The generation prevents a stale socket from writing into a newer
-    /// attach lease.
+    /// attach lease. [`IpcError::NotReady`]: the pane has no room for the
+    /// frame yet, so none of it was written.
     fn write_attach(
         &self,
         _pane: PaneRef,
@@ -185,6 +186,19 @@ pub trait IpcBackend: Send + Sync + 'static {
         _rows: u16,
     ) -> Result<(), IpcError> {
         Err(IpcError::Unsupported("resize_pane"))
+    }
+
+    fn take_asks(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        _colors: PaneColors,
+    ) -> Result<(), IpcError> {
+        Err(IpcError::Unsupported("take_asks"))
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        None
     }
 
     /// Called when a client's `noa.hello` is accepted, before the reply; the

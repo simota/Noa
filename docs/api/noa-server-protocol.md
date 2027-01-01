@@ -54,7 +54,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
 | `input` | sendText / statFile / readFile / storeFile; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
-| `attach` | attach / detach / resizePane |
+| `attach` | attach / detach / resizePane / takeAsks |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
 
@@ -68,7 +68,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 | `token` | string | optional if header-authenticated | Bearer token |
 | `scopes` | string[] | — (omitted = `[]`) | requested scopes |
 
-result: `{"protocolVersion":3,"grantedScopes":["read"],"serverVersion":"0.1.2"}`
+result: `{"protocolVersion":3,"grantedScopes":["read"],"serverVersion":"0.1.2"}`, with `homeDir` (the host's home directory, to shorten `Panel.cwd`) from a server that Noa started for one remote device, when `read` is granted.
 
 ### noa.listPanels (requires read)
 
@@ -198,7 +198,21 @@ Without the pane's current lease the answer is `-32007`. Its `data` is `{"takenO
 
 Resizes the server-side terminal grid first and then updates the PTY winsize. A concurrent local GUI resize is last-writer-wins.
 
-Through a server that Noa started for one remote device, the size is remembered and applies while that device operates the pane's tab (`operatedBy`). The device's first raw input into the tab makes it the operator, and the remembered sizes of the tab are applied before that input reaches the PTY. The input waits for them however long the UI thread takes, and is dropped only when the attach ends first.
+Through a server that Noa started for one remote device, the size is remembered and applies while that device operates the pane's tab (`operatedBy`). The device's first raw input into the tab makes it the operator, and the remembered sizes of the tab are applied before that input reaches the PTY. The input waits for them however long the UI thread takes, and is dropped only when the attach ends first. A focus report and a clipboard answer (a message that begins with `OSC 52` or `OSC 5522`) reach the PTY without making the device the operator.
+
+### noa.takeAsks (requires attach; capability `paneAsksV1`)
+
+params: `{"paneId":"1","colors":{"foreground":"#d0d0d0","background":"#101010","cursor":"#ffffff","palette":["#000000", …]}}` / result: `{"ok":true}`
+
+Only a server that Noa started for one remote device has the capability; any other answers `-32018`. `palette` holds exactly 256 colors, each color is `#rrggbb`, and another shape is `-32602`. Without the pane's current lease the answer is that of `noa.resizePane`.
+
+The caller serves what the pane's programs ask for while its device operates the tab (`operatedBy`), until the attach ends:
+
+- Clipboard reads and writes (OSC 52, OSC 5522): the host neither carries them out, asks nor answers. The caller finds them in the raw output and sends an answer as raw input.
+- Notices (OSC 9, OSC 777, bell): the host marks its tab and sends no system notice.
+- Color questions (OSC 4, 10, 11, 12 and the color scheme, `CSI ? 996 n`): the host answers with `colors`; a color that the program set itself wins. A later call replaces the colors.
+
+While the host or another device operates the tab, and for a pane without this call, the host does all of it.
 
 ### noa.subscribe (requires read)
 
@@ -436,8 +450,9 @@ The seed reconstructs the visible grid and terminal modes; it intentionally excl
 
 Client-to-PTY input is also bounded end to end: at most 8 MiB per pane may be
 pending across the attach, IO, and PTY-writer queues, with small messages
-charged at least 1 KiB to bound container overhead. Exceeding that budget
-disconnects the raw channel instead of retaining unbounded input.
+charged at least 1 KiB to bound container overhead. While a message does not
+fit, the server reads no further input from the raw channel; after 5 seconds
+without room it disconnects instead of retaining unbounded input.
 
 Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's connection limit (32 by default) with control connections.
 

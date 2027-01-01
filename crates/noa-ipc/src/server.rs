@@ -96,6 +96,7 @@ pub const ATTACH_TAKEN_OVER_CLOSE_REASON: &str = "attach taken over by another c
 
 const ATTACH_PATH: &str = "/attach";
 const ATTACH_READ_POLL: Duration = Duration::from_millis(1);
+const ATTACH_INPUT_RETRY: Duration = Duration::from_millis(5);
 /// Bound one output-drain turn so a continuously refilled PTY queue cannot
 /// starve client input waiting on the same WebSocket.
 const ATTACH_OUTPUT_BYTES_PER_POLL: usize = 64 * 1024;
@@ -1239,6 +1240,7 @@ fn run_raw_loop(
     // A socket read returning `WouldBlock` proves tungstenite holds no buffered
     // frame, so only then is it safe to sleep on the socket.
     let mut socket_ready = true;
+    let mut without_room: Option<(Vec<u8>, Instant)> = None;
     loop {
         if shutdown.load(Ordering::SeqCst) || !registry.is_active(identity) {
             return Ok(());
@@ -1248,6 +1250,17 @@ fn run_raw_loop(
             return Ok(());
         }
 
+        if let Some((bytes, until)) = &without_room {
+            match backend.write_attach(identity.pane, identity.generation, bytes) {
+                Ok(()) => without_room = None,
+                Err(IpcError::NotReady(_)) if Instant::now() < *until => {
+                    std::thread::sleep(ATTACH_INPUT_RETRY);
+                }
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
         if !socket_ready {
             socket_ready = receiver.park(ws.get_ref().park_handle(), ATTACH_PARK_POLL);
             continue;
@@ -1255,11 +1268,12 @@ fn run_raw_loop(
 
         match ws.read() {
             Ok(Message::Binary(bytes)) => {
-                if backend
-                    .write_attach(identity.pane, identity.generation, &bytes)
-                    .is_err()
-                {
-                    return Ok(());
+                match backend.write_attach(identity.pane, identity.generation, &bytes) {
+                    Ok(()) => {}
+                    Err(IpcError::NotReady(_)) => {
+                        without_room = Some((bytes, Instant::now() + WRITE_TIMEOUT));
+                    }
+                    Err(_) => return Ok(()),
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -1809,6 +1823,10 @@ fn dispatch(
                 require_scope(session, Scope::Attach)?;
                 handle_resize_pane(backend, attach_registry, session, req.params)
             }
+            "noa.takeAsks" => {
+                require_scope(session, Scope::Attach)?;
+                handle_take_asks(backend, attach_registry, session, req.params)
+            }
             "noa.subscribe" => {
                 require_scope(session, Scope::Read)?;
                 handle_subscribe(broadcaster, conn_id, req.params)
@@ -1935,6 +1953,9 @@ fn handle_hello(
             .chain(session.files.as_ref().map(|_| CAPABILITY_HOST_FILES_V1))
             .map(str::to_owned)
             .collect(),
+        home_dir: backend
+            .home_dir()
+            .filter(|_| session.granted_scopes.contains(Scope::Read)),
     };
     success_response(&id, &serde_json::to_value(result).unwrap())
 }
@@ -2294,17 +2315,38 @@ fn handle_resize_pane(
     {
         return Err(RpcFail::invalid_params());
     }
-    let lease = session.attach_leases.get(&p.pane_id.0).ok_or_else(|| {
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.resize_pane(p.pane_id.0, generation, p.cols, p.rows)
+    })
+}
+
+fn handle_take_asks(
+    backend: &Arc<dyn IpcBackend>,
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    params: Value,
+) -> Result<Value, RpcFail> {
+    let p: TakeAsksParams = parse_named_params(params)?;
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.take_asks(p.pane_id.0, generation, p.colors)
+    })
+}
+
+fn with_own_lease(
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    pane: PaneRef,
+    operation: impl FnOnce(u64) -> Result<(), IpcError>,
+) -> Result<Value, RpcFail> {
+    let lease = session.attach_leases.get(&pane).ok_or_else(|| {
         RpcFail::new(
             ErrorCode::AttachConflict,
             "control session does not own the attach lease",
         )
     })?;
     let identity = lease.identity;
-    let resize = attach_registry.with_current_lease(identity, || {
-        backend.resize_pane(p.pane_id.0, identity.generation, p.cols, p.rows)
-    });
-    let Some(resize) = resize else {
+    let done = attach_registry.with_current_lease(identity, || operation(identity.generation));
+    let Some(done) = done else {
         if lease.was_taken_over() {
             return Err(RpcFail {
                 code: ErrorCode::AttachConflict,
@@ -2317,7 +2359,7 @@ fn handle_resize_pane(
             "control session does not own the current attach lease",
         ));
     };
-    resize?;
+    done?;
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
 }
 

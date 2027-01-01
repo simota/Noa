@@ -220,6 +220,7 @@ impl KittyClipboardWrite {
 pub enum KittyClipboardRequest {
     Read(KittyClipboardRead),
     Write(KittyClipboardWrite),
+    Reply(Vec<u8>),
 }
 
 /// The bytes of a paste event (mode 5522): `OK`, the type listing and `DONE`,
@@ -792,6 +793,10 @@ pub(crate) struct WritePolicy {
 }
 
 impl KittyClipboardState {
+    pub(crate) fn abandon_write(&mut self) {
+        self.write = None;
+    }
+
     /// Handle the OSC body after `5522;`. Immediate replies go to `replies`;
     /// requests for the app to `requests`.
     pub(crate) fn handle(

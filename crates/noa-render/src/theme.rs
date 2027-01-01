@@ -110,11 +110,7 @@ impl Theme {
     /// above mid-gray). Drives the polarity of noa's own chrome surfaces
     /// (sidebar / tab overview) so a light terminal theme gets light chrome.
     pub fn is_light(&self) -> bool {
-        let bg = self.default_bg;
-        // Rec. 709 luma on the raw 8-bit channels — polarity only needs a
-        // coarse split, not gamma-exact luminance.
-        let luma = 0.2126 * f32::from(bg.r) + 0.7152 * f32::from(bg.g) + 0.0722 * f32::from(bg.b);
-        luma > 127.5
+        self.default_bg.is_light()
     }
 
     /// Resolve a cell color to an RGBA tuple, `0..=1` per channel.

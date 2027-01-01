@@ -1609,6 +1609,7 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) card_seq: u64,
     pub(super) mirrored: Option<MirroredSize>,
     pub(super) panel: Option<crate::mirror_sync::HostPanel>,
+    pub(super) outbox: Option<Box<host_transfers::Outbox>>,
 }
 
 pub(super) struct MirroredSize {
@@ -1619,6 +1620,7 @@ pub(super) struct MirroredSize {
 impl RemoteSurfaceTransport {
     pub(super) fn detached(identity: crate::remote_attach::RemotePaneIdentity) -> Self {
         Self {
+            outbox: identity.is_device().then(Default::default),
             identity,
             state: Arc::new(Mutex::new(
                 crate::remote_attach::RemoteAttachState::Detached,
@@ -1861,6 +1863,9 @@ impl Surface {
                 self.host_links = Default::default();
                 if let Some(connection) = remote.connection.take() {
                     connection.shutdown_and_join();
+                }
+                if let Some(outbox) = &mut remote.outbox {
+                    outbox.stop();
                 }
             }
         }

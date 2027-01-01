@@ -439,7 +439,7 @@ fn the_notice_names_the_device() {
 
 const WINDOW: u64 = 10;
 
-struct LivePane {
+pub(in crate::app) struct LivePane {
     ipc_id: u64,
     terminal: Arc<Mutex<Terminal>>,
     resizes: crossbeam_channel::Receiver<GridSize>,
@@ -476,9 +476,9 @@ impl LivePane {
 }
 
 #[derive(Default)]
-struct HostTab {
+pub(in crate::app) struct HostTab {
     side: OperatingSide,
-    surfaces: HashMap<PaneId, Surface>,
+    pub(in crate::app) surfaces: HashMap<PaneId, Surface>,
     places: Vec<(PaneId, GridSize)>,
     acts: Vec<&'static str>,
 }
@@ -620,7 +620,12 @@ impl Host {
     }
 }
 
-fn open_pane(id: PaneId, size: GridSize, tab: &mut HostTab, shared: &Mutex<IpcShared>) -> LivePane {
+pub(in crate::app) fn open_pane(
+    id: PaneId,
+    size: GridSize,
+    tab: &mut HostTab,
+    shared: &Mutex<IpcShared>,
+) -> LivePane {
     const SAYS_ITS_SIZE: &str = "while read -r _; do stty size; done";
     let config = PtyConfig {
         size,

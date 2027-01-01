@@ -299,6 +299,12 @@ impl App {
     /// pane that still exists; other dialogs need nothing.
     pub(in crate::app) fn cancel_confirm_action(&mut self, action: ConfirmAction) {
         let (pane_id, bytes) = match &action {
+            ConfirmAction::Paste {
+                window_id, pane_id, ..
+            } => {
+                self.answer_about_sent_paths(*window_id, *pane_id, None);
+                return;
+            }
             ConfirmAction::KittyClipboardRead { pane_id, read, .. } => {
                 (*pane_id, read.reply_status(KittyClipboardStatus::Eperm))
             }

@@ -1414,6 +1414,7 @@ mod tests {
                 card_seq: 1,
                 mirrored: None,
                 panel: None,
+                outbox: None,
             }),
             grid_size,
             rect,

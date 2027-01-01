@@ -72,6 +72,8 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
 const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
 const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
+const WAITING_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP - ANSWER_BYTES_ON_THE_WAY;
+const WAITING_INPUTS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY - ANSWERS_ON_THE_WAY;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
@@ -1091,9 +1093,24 @@ impl<T> RemoteConnectionHandle<T> {
         }
     }
 
+    pub(crate) fn attached_as(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let takes_input = generation != DISCONNECTED_GENERATION
+            && self.state.lock().accepts_input()
+            && !self.shutdown.load(Ordering::Acquire);
+        takes_input.then_some(generation)
+    }
+
     pub(crate) fn takes_answer(&self, len: usize) -> bool {
         let pending = self.pending_input_bytes.load(Ordering::Acquire);
         pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
+    }
+
+    pub(crate) fn has_room_for(&self, waiting: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        let charge = waiting.max(REMOTE_INPUT_PENDING_MIN_CHARGE);
+        self.command_tx.len() < WAITING_INPUTS_ON_THE_WAY
+            && (pending == 0 || pending + charge <= WAITING_BYTES_ON_THE_WAY)
     }
 
     pub(crate) fn resize(&self, size: GridSize) -> bool {
@@ -1203,6 +1220,13 @@ impl<T> RemoteConnectionHandle<T> {
 }
 
 impl RemoteConnectionHandle {
+    pub(crate) fn device(&self) -> Option<(DeviceName, Arc<dyn DeviceLink>)> {
+        match &*self.credentials.lock() {
+            RemoteTarget::Address(_) => None,
+            RemoteTarget::Device { device, link, .. } => Some((device.clone(), Arc::clone(link))),
+        }
+    }
+
     pub(crate) fn manual_retry(&self, target: impl Into<RemoteTarget>) -> bool {
         if !matches!(self.state(), RemoteAttachState::Detached)
             || self.shutdown.load(Ordering::Acquire)

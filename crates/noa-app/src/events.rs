@@ -190,6 +190,12 @@ pub enum UserEvent {
     RemoteViewer(RemoteViewerEvent),
     HostFile(HostFileEvent),
     MirrorHeard,
+    HostTransferEnded {
+        window_id: WindowId,
+        pane_id: PaneId,
+        transfer: u64,
+        outcome: Result<Vec<String>, String>,
+    },
     RemoteDevices(RemoteDevicesEvent),
 }
 

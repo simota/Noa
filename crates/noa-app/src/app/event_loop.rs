@@ -505,6 +505,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::RemoteViewer(event) => self.on_remote_viewer_event(event),
             UserEvent::HostFile(event) => self.on_host_file_event(event),
             UserEvent::MirrorHeard => self.on_mirror_heard(event_loop),
+            UserEvent::HostTransferEnded {
+                window_id,
+                pane_id,
+                transfer,
+                outcome,
+            } => self.on_host_transfer_ended(window_id, pane_id, transfer, outcome),
             UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
             UserEvent::EmberApprove(id) => {
@@ -706,6 +712,7 @@ impl ApplicationHandler<UserEvent> for App {
         let held_remote_request_deadline = self.tick_held_remote_requests();
         let remote_layout_deadline = self.sync_remote_layout();
         let mirror_divider_deadline = self.tick_mirror_dividers();
+        let host_transfer_deadline = self.tick_host_transfers();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -729,6 +736,7 @@ impl ApplicationHandler<UserEvent> for App {
             remote_layout_deadline,
             native_mirror_close_deadline,
             mirror_divider_deadline,
+            host_transfer_deadline,
         ]
         .into_iter()
         .flatten()
@@ -1496,7 +1504,28 @@ impl App {
                     // behavior).
                     self.mark_focused_pane_user_input(window_id);
                     self.snap_focused_viewport_to_bottom(window_id);
-                    self.write_pty_bytes(window_id, bytes);
+                    let pressed_byte = pressed
+                        .then(|| {
+                            host_transfers::byte_of_key(&bytes, self.modifiers, || {
+                                input::encode_key_with_modes(
+                                    &event.logical_key,
+                                    Some(&unmodified_key),
+                                    Some(event.physical_key),
+                                    event.text.as_deref(),
+                                    self.modifiers,
+                                    alt_sends_esc,
+                                    false,
+                                    false,
+                                    0,
+                                    false,
+                                    false,
+                                    true,
+                                    event.repeat,
+                                )
+                            })
+                        })
+                        .flatten();
+                    self.type_key(window_id, event.physical_key, pressed_byte, bytes);
                 }
             }
             _ => {}
@@ -2633,7 +2662,7 @@ impl App {
             // Committed IME text follows the prompt like typed keys do.
             self.mark_pane_user_input(window_id, pane_id);
             self.snap_focused_viewport_to_bottom(window_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+            self.type_into_pane(window_id, pane_id, bytes);
         }
 
         // Pre-edit changes (Preedit/Enabled/Disabled) write no pty bytes and so

@@ -17,6 +17,7 @@ mod terminal;
 mod text_panel;
 mod theme_settings;
 
+pub(in crate::app) use clipboard_confirm::CLIPBOARD_READ_ARM_DELAY;
 pub(in crate::app) use copy_mode::{
     copy_mode_should_exit_for_pty_bytes, copy_mode_should_swallow_super_key,
 };

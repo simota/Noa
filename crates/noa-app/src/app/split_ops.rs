@@ -55,6 +55,7 @@ fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bo
         ConfirmAction::AttachRemote { .. }
         | ConfirmAction::ClipboardWrite { .. }
         | ConfirmAction::CloseTab { .. }
+        | ConfirmAction::CloseOnDevice { .. }
         | ConfirmAction::CloseWindow { .. }
         | ConfirmAction::Quit
         | ConfirmAction::ReviewWindows { .. }
@@ -358,7 +359,8 @@ impl App {
             DestPlacement::Insert(target, edge) => (target, edge),
             DestPlacement::Replace(target) => (target, Direction::Right),
         };
-        if self.move_pane_on_host((source_window, pane), (dest_window, target), edge) {
+        let zone = PaneZone::Edge(edge);
+        if self.move_pane_on_host((source_window, pane), (dest_window, target), zone) {
             return false;
         }
         if !self

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use noa_ipc::layout::SplitChild;
 use noa_ipc::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ErrorCode, EventKind,
-    LayoutApplied, LayoutChange, Notification, Scope, ScopeSet, WindowLayout, WireId,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ClosingPane, ErrorCode,
+    EventKind, LayoutApplied, LayoutChange, Notification, Scope, ScopeSet, WindowLayout, WireId,
 };
 use parking_lot::Mutex;
 
@@ -55,7 +55,10 @@ pub enum AwayReason {
 pub enum ApplyError {
     Stale { current: u64 },
     Refused { message: String },
+    LastPane,
+    ProgramsRunning { panes: Vec<ClosingPane> },
     Superseded,
+    HostStartedAgain,
     Away,
     Unknown,
 }
@@ -108,6 +111,7 @@ impl MirrorSync {
 
     pub fn apply(
         &self,
+        instance: &str,
         group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
@@ -122,9 +126,14 @@ impl MirrorSync {
             reply,
         };
         let mut state = self.shared.state.lock();
-        if !state.takes_orders {
+        let refusal = match state.takes_orders_for.as_deref() {
+            None => Some(ApplyError::Away),
+            Some(connected) if connected != instance => Some(ApplyError::HostStartedAgain),
+            Some(_) => None,
+        };
+        if let Some(refusal) = refusal {
             drop(state);
-            return (order.reply)(Err(ApplyError::Away));
+            return (order.reply)(Err(refusal));
         }
         let State { waiting, homes, .. } = &mut *state;
         let superseded = waiting.push(order, homes);
@@ -174,8 +183,10 @@ impl Order {
             | LayoutChange::NewTab { .. }
             | LayoutChange::NewWindow { .. } => false,
             LayoutChange::Equalize { window_id }
-            | LayoutChange::MoveTabToNewWindow { window_id } => *window_id == tab,
-            LayoutChange::Float { pane_id, .. }
+            | LayoutChange::MoveTabToNewWindow { window_id }
+            | LayoutChange::CloseTab { window_id, .. } => *window_id == tab,
+            LayoutChange::ClosePane { pane_id, .. }
+            | LayoutChange::Float { pane_id, .. }
             | LayoutChange::Split {
                 from_pane_id: pane_id,
                 ..
@@ -184,6 +195,10 @@ impl Order {
                 pane_id,
                 target_pane_id,
                 ..
+            }
+            | LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
             } => is_in_group(pane_id) || is_in_group(target_pane_id),
         }
     }
@@ -229,7 +244,7 @@ impl Waiting {
 #[derive(Default)]
 struct State {
     stopped: bool,
-    takes_orders: bool,
+    takes_orders_for: Option<String>,
     waiting: Waiting,
     homes: Homes,
     connection: Option<Connection>,
@@ -346,15 +361,13 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                         must_list = false;
                         last_listing_was_unreadable = false;
                         self.failures = 0;
+                        let instance = client.server_instance_id().to_owned();
                         let mut state = self.shared.state.lock();
-                        state.takes_orders = true;
+                        state.takes_orders_for = Some(instance.clone());
                         state.homes = Homes::default();
                         state.homes.change(&windows, &[]);
                         drop(state);
-                        self.tell(MirrorEvent::Replaced {
-                            instance: client.server_instance_id().to_owned(),
-                            windows,
-                        });
+                        self.tell(MirrorEvent::Replaced { instance, windows });
                     }
                     Err(ClientError::Protocol(_)) if !last_listing_was_unreadable => {
                         last_listing_was_unreadable = true;
@@ -421,7 +434,7 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
     fn give_up_connection(&self) {
         let mut state = self.shared.state.lock();
         state.connection = None;
-        state.takes_orders = false;
+        state.takes_orders_for = None;
         let waiting = std::mem::take(&mut state.waiting);
         drop(state);
         for order in waiting.0 {
@@ -493,6 +506,10 @@ fn send(client: &mut Client, order: Order) -> Result<bool, ClientError> {
         Ok(applied) => (Ok(applied), Ok(false)),
         Err(ClientError::StaleRevision { current }) => {
             (Err(ApplyError::Stale { current }), Ok(false))
+        }
+        Err(ClientError::LastPane) => (Err(ApplyError::LastPane), Ok(false)),
+        Err(ClientError::ProgramsRunning { panes }) => {
+            (Err(ApplyError::ProgramsRunning { panes }), Ok(false))
         }
         Err(ClientError::Rpc { code, .. }) if code == ErrorCode::OutcomeUnknown.code() => {
             (Err(ApplyError::Unknown), Ok(false))

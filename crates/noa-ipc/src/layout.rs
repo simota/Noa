@@ -28,6 +28,8 @@ pub struct TabLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<LayoutNode>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted_splits: bool,
     pub window_id: WireId,
 }
 
@@ -137,6 +139,7 @@ impl TabLayout {
             operated_by: self.operated_by.clone(),
             root: self.root.as_ref().and_then(|root| root.visible_part(shows)),
             title: self.title.clone(),
+            unlisted_splits: self.unlisted_splits,
             window_id: self.window_id,
         })
     }
@@ -217,6 +220,10 @@ pub enum LayoutChange {
         #[serde(deserialize_with = "variant_name")]
         edge: PaneSide,
     },
+    SwapPanes {
+        pane_id: WireId,
+        target_pane_id: WireId,
+    },
     SetTitle {
         window_id: WireId,
         #[serde(deserialize_with = "Option::deserialize")]
@@ -242,13 +249,47 @@ pub enum LayoutChange {
         #[serde(deserialize_with = "variant_name")]
         side: PaneSide,
     },
+    ClosePane {
+        pane_id: WireId,
+        confirmed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        named: Vec<ClosingPane>,
+    },
+    CloseTab {
+        window_id: WireId,
+        confirmed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        named: Vec<ClosingPane>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosingPane {
+    #[serde(deserialize_with = "variant_name")]
+    pub kind: ClosingPaneKind,
+    pub pane_id: WireId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClosingPaneKind {
+    Split,
+    Float,
+    Worker,
 }
 
 impl LayoutChange {
-    pub(crate) fn can_turn_auto_approve_on(&self) -> bool {
+    pub(crate) fn needs_input(&self) -> bool {
         match self {
             Self::SetAutoApprove { on, .. } => *on,
-            Self::MovePane { .. }
+            Self::ClosePane { .. }
+            | Self::CloseTab { .. }
+            | Self::MovePane { .. }
+            | Self::SwapPanes { .. }
             | Self::MoveTab { .. }
             | Self::MoveTabToNewWindow { .. }
             | Self::Float { .. } => true,

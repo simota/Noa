@@ -120,29 +120,29 @@ impl fmt::Display for LayoutFault {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CloseTarget {
+    Pane(HostPaneId),
+    Tab(HostTabId),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HiddenPane {
+pub struct ClosePlace {
+    pub target: CloseTarget,
     pub window: HostWindowId,
     pub tab: HostTabId,
     pub tab_title: String,
-    pub tab_index: usize,
-    pub pane: HostPaneId,
-    pub pane_index: usize,
+    pub revision: u64,
+    pub ends_its_tab: bool,
 }
 
 pub struct DeviceMirror {
     instance: String,
     windows: BTreeMap<HostWindowId, HeldWindow>,
-    hidden: BTreeMap<HostPaneId, HiddenBy>,
+    hidden_windows: BTreeSet<HostWindowId>,
     shown: Shown,
     allocate: Box<dyn FnMut() -> PaneId + Send>,
     batches: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HiddenBy {
-    ItsOwnClose,
-    TheLastSplitOfItsTab,
 }
 
 struct HeldWindow {
@@ -158,7 +158,7 @@ impl DeviceMirror {
         Self {
             instance: instance.into(),
             windows: BTreeMap::new(),
-            hidden: BTreeMap::new(),
+            hidden_windows: BTreeSet::new(),
             shown: Shown::default(),
             allocate: Box::new(allocate),
             batches: 0,
@@ -170,7 +170,7 @@ impl DeviceMirror {
             self.windows.remove(window);
         }
         let refused = self.hold(layouts);
-        self.forget_closed_panes();
+        self.forget_closed_windows();
         Changes {
             steps: self.show(),
             refused,
@@ -182,88 +182,70 @@ impl DeviceMirror {
         if self.instance != instance {
             self.instance = instance.to_owned();
             self.windows.clear();
-            self.hidden.clear();
+            self.hidden_windows.clear();
             steps = self.show();
         }
         let listed: BTreeSet<HostWindowId> =
             all.iter().map(|window| window.window_group_id.0).collect();
         self.windows.retain(|window, _| listed.contains(window));
         let refused = self.hold(all);
-        self.forget_closed_panes();
+        self.forget_closed_windows();
         steps.extend(self.show());
         Changes { steps, refused }
     }
 
-    pub fn hide(&mut self, pane: HostPaneId) -> Vec<Step> {
-        if let Some((splits, floats)) = self.panes_beside(pane) {
-            let shows_a_split = |mirror: &Self| {
-                splits
-                    .iter()
-                    .any(|split| !mirror.hidden.contains_key(split))
-            };
-            let had_a_split = shows_a_split(self);
-            self.hidden.insert(pane, HiddenBy::ItsOwnClose);
-            if had_a_split && !shows_a_split(self) {
-                for float in floats {
-                    self.hidden
-                        .entry(float)
-                        .or_insert(HiddenBy::TheLastSplitOfItsTab);
-                }
-            }
-        }
-        self.show()
-    }
-
-    pub fn reveal(&mut self, pane: HostPaneId) -> Vec<Step> {
-        let was_hidden = self.hidden.remove(&pane).is_some();
-        if was_hidden
-            && let Some((splits, floats)) = self.panes_beside(pane)
-            && splits.contains(&pane)
-        {
-            for float in floats {
-                if self.hidden.get(&float) == Some(&HiddenBy::TheLastSplitOfItsTab) {
-                    self.hidden.remove(&float);
-                }
-            }
+    pub fn hide_window(&mut self, window: HostWindowId) -> Vec<Step> {
+        if self.windows.contains_key(&window) {
+            self.hidden_windows.insert(window);
         }
         self.show()
     }
 
     pub fn reveal_window(&mut self, window: HostWindowId) -> Vec<Step> {
-        let places = self.places();
-        let revealed: Vec<HostPaneId> = self
-            .placed_tabs(&places)
-            .filter(|(owner, _, _)| *owner == window)
-            .flat_map(|(_, _, tab)| {
-                tab_panes(tab)
-                    .into_iter()
-                    .filter(|pane| places.holds(tab, *pane))
-            })
-            .collect();
-        for pane in &revealed {
-            self.hidden.remove(pane);
-        }
+        self.hidden_windows.remove(&window);
         self.show()
     }
 
-    pub fn hidden(&self) -> Vec<HiddenPane> {
+    pub fn target_of_closing(&self, pane: HostPaneId) -> Option<ClosePlace> {
         let places = self.places();
-        let mut hidden = Vec::new();
-        for (window, tab_index, tab) in self.placed_tabs(&places) {
-            for (pane_index, pane) in tab_panes(tab).into_iter().enumerate() {
-                if places.holds(tab, pane) && self.hidden.contains_key(&pane) {
-                    hidden.push(HiddenPane {
-                        window,
-                        tab: tab.window_id.0,
-                        tab_title: tab.title.clone(),
-                        tab_index,
-                        pane,
-                        pane_index,
-                    });
-                }
-            }
+        let (window, tab) = self
+            .placed_tabs(&places)
+            .find(|(_, tab)| places.holds(tab, pane))?;
+        let ends_its_tab = !tab.unlisted_splits && split_panes(&tab.root) == [pane];
+        let target = if ends_its_tab && tab.floats.is_empty() {
+            CloseTarget::Tab(tab.window_id.0)
+        } else {
+            CloseTarget::Pane(pane)
+        };
+        Some(ClosePlace {
+            ends_its_tab,
+            ..self.close_place(target, window, tab)
+        })
+    }
+
+    pub fn place_of(&self, target: CloseTarget) -> Option<ClosePlace> {
+        let places = self.places();
+        let (window, tab) = self.placed_tabs(&places).find(|(_, tab)| match target {
+            CloseTarget::Pane(pane) => places.holds(tab, pane),
+            CloseTarget::Tab(id) => tab.window_id.0 == id,
+        })?;
+        Some(self.close_place(target, window, tab))
+    }
+
+    fn close_place(
+        &self,
+        target: CloseTarget,
+        window: HostWindowId,
+        tab: &TabLayout,
+    ) -> ClosePlace {
+        ClosePlace {
+            target,
+            window,
+            tab: tab.window_id.0,
+            tab_title: tab.title.clone(),
+            revision: self.windows[&window].layout.revision,
+            ends_its_tab: matches!(target, CloseTarget::Tab(_)),
         }
-        hidden
     }
 
     pub fn windows(&self) -> impl Iterator<Item = &WindowLayout> {
@@ -281,13 +263,13 @@ impl DeviceMirror {
         ratio: f32,
     ) -> Option<ApplyLayoutParams> {
         let places = self.places();
-        let (window, _, layout) = self
+        let (window, layout) = self
             .placed_tabs(&places)
-            .find(|(_, _, candidate)| candidate.window_id.0 == tab)?;
+            .find(|(_, candidate)| candidate.window_id.0 == tab)?;
         let shows_any = |node: &LayoutNode| {
             split_panes([node])
                 .into_iter()
-                .any(|pane| places.holds(layout, pane) && !self.hidden.contains_key(&pane))
+                .any(|pane| places.holds(layout, pane))
         };
         let mut local_steps = local_path.iter();
         let mut path = Vec::new();
@@ -359,13 +341,9 @@ impl DeviceMirror {
         refused
     }
 
-    fn forget_closed_panes(&mut self) {
-        let open: BTreeSet<HostPaneId> = self
-            .windows()
-            .flat_map(|window| &window.tabs)
-            .flat_map(tab_panes)
-            .collect();
-        self.hidden.retain(|pane, _| open.contains(pane));
+    fn forget_closed_windows(&mut self) {
+        self.hidden_windows
+            .retain(|window| self.windows.contains_key(window));
     }
 
     fn places(&self) -> Places {
@@ -388,34 +366,21 @@ impl DeviceMirror {
     fn placed_tabs<'a>(
         &'a self,
         places: &'a Places,
-    ) -> impl Iterator<Item = (HostWindowId, usize, &'a TabLayout)> {
+    ) -> impl Iterator<Item = (HostWindowId, &'a TabLayout)> {
         self.windows.iter().flat_map(move |(window, held)| {
             held.layout
                 .tabs
                 .iter()
-                .enumerate()
-                .filter(move |(_, tab)| places.window_of_tab[&tab.window_id.0] == *window)
-                .map(move |(index, tab)| (*window, index, tab))
+                .filter(move |tab| places.window_of_tab[&tab.window_id.0] == *window)
+                .map(move |tab| (*window, tab))
         })
-    }
-
-    fn panes_beside(&self, pane: HostPaneId) -> Option<(Vec<HostPaneId>, Vec<HostPaneId>)> {
-        let places = self.places();
-        let (_, _, tab) = self
-            .placed_tabs(&places)
-            .find(|(_, _, tab)| places.holds(tab, pane))?;
-        let mut splits = split_panes(&tab.root);
-        splits.retain(|split| places.holds(tab, *split));
-        let mut floats: Vec<HostPaneId> = tab.floats.iter().map(|float| float.pane_id.0).collect();
-        floats.retain(|float| places.holds(tab, *float));
-        Some((splits, floats))
     }
 
     fn show(&mut self) -> Vec<Step> {
         let places = self.places();
         let mut next = Shown::default();
-        for pane in places.tab_of_pane.keys() {
-            if self.hidden.contains_key(pane) {
+        for (pane, tab) in &places.tab_of_pane {
+            if self.hidden_windows.contains(&places.window_of_tab[tab]) {
                 continue;
             }
             let local = match self.shown.panes.get(pane) {
@@ -424,7 +389,10 @@ impl DeviceMirror {
             };
             next.panes.insert(*pane, local);
         }
-        for (window, _, tab) in self.placed_tabs(&places) {
+        for (window, tab) in self.placed_tabs(&places) {
+            if self.hidden_windows.contains(&window) {
+                continue;
+            }
             let local = |pane: HostPaneId| {
                 next.panes
                     .get(&pane)

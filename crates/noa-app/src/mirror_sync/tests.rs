@@ -244,6 +244,7 @@ fn window(group: u64, revision: u64) -> WindowLayout {
                 rows: 24,
             }),
             title: "sh".to_owned(),
+            unlisted_splits: false,
             window_id: WireId(group),
         }],
         window_group_id: WireId(group),
@@ -302,8 +303,20 @@ fn apply(sync: &MirrorSync, expected: Option<u64>, change: LayoutChange) -> Answ
 }
 
 fn apply_to(group: u64, sync: &MirrorSync, expected: Option<u64>, change: LayoutChange) -> Answer {
+    let instance = noa_ipc::server::server_instance_id();
+    apply_for(instance, group, sync, expected, change)
+}
+
+fn apply_for(
+    instance: &str,
+    group: u64,
+    sync: &MirrorSync,
+    expected: Option<u64>,
+    change: LayoutChange,
+) -> Answer {
     let (answer, answers) = crossbeam_channel::bounded(1);
     sync.apply(
+        instance,
         group,
         expected,
         change,
@@ -528,7 +541,7 @@ fn a_connection_that_ends_is_made_again_to_the_same_instance() {
 fn a_host_that_was_started_again_is_listed_under_its_new_instance() {
     let host = Host::start("before");
     let link = host.link("before");
-    let (_sync, events) = follow(&link);
+    let (sync, events) = follow(&link);
     assert_eq!(next(&events), replaced(vec![window(1, 1)]));
 
     link.go_down();
@@ -548,6 +561,16 @@ fn a_host_that_was_started_again_is_listed_under_its_new_instance() {
             windows: vec![window(1, 1)],
         }
     );
+
+    let meant_for_the_first_start = apply(&sync, None, equalize());
+    assert_eq!(
+        meant_for_the_first_start.try_recv(),
+        Ok(Err(ApplyError::HostStartedAgain))
+    );
+    let last = ratio(1, &[], 0.5);
+    let meant_for_this_start = apply_for(OTHER_INSTANCE, 1, &sync, Some(1), last.clone());
+    assert_eq!(next(&meant_for_this_start), Ok(applied(2)));
+    assert_eq!(restarted.windows.applied(), [last]);
 }
 
 #[test]
@@ -665,6 +688,52 @@ fn a_change_is_answered_with_what_the_host_said() {
     assert_eq!(answer(None, move_tab), Err(ApplyError::Unknown));
     assert_eq!(host.windows.applied().len(), 5);
     assert!(events.is_empty());
+}
+
+#[test]
+fn a_refused_close_is_answered_with_its_reason() {
+    let ending = vec![ClosingPane {
+        kind: noa_ipc::ClosingPaneKind::Split,
+        pane_id: WireId(10),
+        program: Some("cargo".to_owned()),
+        running: true,
+    }];
+    let named = ending.clone();
+    let host = Host::with(
+        "close",
+        Windows {
+            on_apply: Box::new(move |_, change| match change {
+                LayoutChange::ClosePane { .. } => Err(IpcError::LastPane),
+                _ => Err(IpcError::ProgramsRunning {
+                    panes: named.clone(),
+                }),
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("close");
+    let (sync, events) = follow(&link);
+    next(&events);
+
+    let pane = LayoutChange::ClosePane {
+        pane_id: WireId(10),
+        confirmed: true,
+        named: ending.clone(),
+    };
+    let tab = LayoutChange::CloseTab {
+        window_id: WireId(1),
+        confirmed: false,
+        named: Vec::new(),
+    };
+    assert_eq!(
+        next(&apply(&sync, None, pane.clone())),
+        Err(ApplyError::LastPane)
+    );
+    assert_eq!(
+        next(&apply(&sync, None, tab.clone())),
+        Err(ApplyError::ProgramsRunning { panes: ending })
+    );
+    assert_eq!(host.windows.applied(), [pane, tab]);
 }
 
 #[test]
@@ -981,13 +1050,16 @@ fn the_sink_and_a_reply_may_send_the_next_change() {
         if matches!(event, MirrorEvent::Replaced { .. }) {
             let from_reply = from_sink.clone();
             let answer = answer.clone();
+            let instance = noa_ipc::server::server_instance_id();
             from_sink.upgrade().unwrap().wait().apply(
+                instance,
                 1,
                 None,
                 equalize(),
                 Box::new(move |first| {
                     answer.send(first).unwrap();
                     from_reply.upgrade().unwrap().wait().apply(
+                        instance,
                         1,
                         None,
                         equalize(),

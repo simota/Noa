@@ -1,3 +1,4 @@
+use HostFloatState::{Collapsed, Maximized, Normal};
 use noa_ipc::layout::{FloatAction as HostFloatAction, PaneSide, SplitChild};
 use noa_ipc::{ApplyLayoutParams, WireId};
 
@@ -24,7 +25,7 @@ impl Bench {
         let sent = Sent::default();
         let mut device = device(FakeLink::down(), FIRST, choice);
         let orders = Arc::clone(&sent);
-        device.send_to_host = Some(Box::new(move |params, asked| {
+        device.send_to_host = Some(Box::new(move |_, params, asked| {
             orders.lock().push((params, asked));
         }));
         let mut desk = FakeDesk::default();
@@ -56,8 +57,13 @@ impl Bench {
         asked: Asked,
         result: Result<LayoutApplied, ApplyError>,
     ) -> Option<String> {
-        self.device
-            .answered(Answer { asked, result }, &mut self.desk)
+        match self
+            .device
+            .answered(Answer { asked, result }, &mut self.desk)?
+        {
+            AfterAClose::Tell(notice) => Some(notice),
+            AfterAClose::Ask(..) => panic!("nothing was closed"),
+        }
     }
 
     fn answer_with_pane(&mut self, pane: HostPaneId) {
@@ -66,6 +72,40 @@ impl Bench {
             revision: 2,
         });
         assert_eq!(self.answer(Asked::Other { tab: 10 }, result), None);
+    }
+
+    fn focus(&mut self, pane: HostPaneId) {
+        let (tab, local) = self.desk.find(pane);
+        self.desk.tabs.get_mut(&tab).unwrap().focused = local;
+        self.desk.person_is_in = Some(tab);
+    }
+
+    fn focused_beside(&self, pane: HostPaneId) -> HostPaneId {
+        let tab = self.desk.tab_of(pane);
+        remote_of(&tab.surfaces[&tab.focused]).identity.pane_id
+    }
+
+    fn order_float(&mut self, float: HostPaneId, action: FloatAction) -> Asked {
+        self.order(float, HostOrder::Float(action));
+        let (_, asked) = self.sent().remove(0);
+        asked
+    }
+
+    fn float_command(
+        &mut self,
+        float: HostPaneId,
+        action: FloatAction,
+        (revision, after): (u64, Vec<WindowLayout>),
+        answer_comes_first: bool,
+    ) {
+        let asked = self.order_float(float, action);
+        if answer_comes_first {
+            assert_eq!(self.answer(asked, applied(revision)), None);
+            self.hear(after);
+        } else {
+            self.hear(after);
+            assert_eq!(self.answer(asked, applied(revision)), None);
+        }
     }
 
     fn drag_to(&mut self, ratio: f32) {
@@ -137,6 +177,210 @@ fn split_at(ratio: f64, first: LayoutNode, second: LayoutNode) -> LayoutNode {
 fn two_panes(revision: u64, ratio: f64) -> Vec<WindowLayout> {
     let root = split_at(ratio, pane(1), pane(2));
     vec![window(1, revision, vec![tab(10, root)])]
+}
+
+fn pane_1_under(floats: &[(HostPaneId, HostFloatState)]) -> TabLayout {
+    let float = |(pane, state): &(HostPaneId, HostFloatState)| FloatLayout {
+        cols: 40,
+        h: 0.5,
+        pane_id: (*pane).into(),
+        rows: 10,
+        state: *state,
+        w: 0.25,
+        x: 0.125,
+        y: 0.25,
+    };
+    TabLayout {
+        floats: floats.iter().map(float).collect(),
+        ..tab(10, pane(1))
+    }
+}
+
+fn floats_over_1(revision: u64, floats: &[(HostPaneId, HostFloatState)]) -> Vec<WindowLayout> {
+    vec![window(1, revision, vec![pane_1_under(floats)])]
+}
+
+#[test]
+fn a_float_collapsed_and_opened_again_is_what_the_close_command_closes() {
+    for answer_comes_first in [true, false] {
+        let mut bench = Bench::showing(floats_over_1(1, &[(2, Normal)]));
+        bench.focus(2);
+        let mut toggle = |revision, state| {
+            let after = (revision, floats_over_1(revision, &[(2, state)]));
+            bench.float_command(2, FloatAction::ToggleCollapse, after, answer_comes_first);
+            bench.focused_beside(1)
+        };
+        assert_eq!(toggle(2, Collapsed), 1);
+        assert_eq!(toggle(3, Normal), 2);
+
+        bench.device.close_pane(bench.focused_beside(1));
+        assert_eq!(
+            bench.only_sent().change,
+            unconfirmed(CloseTarget::Pane(2)),
+            "{answer_comes_first}"
+        );
+        bench.hear(floats_over_1(4, &[]));
+        assert_eq!(bench.desk.shown(), [[[1]]]);
+    }
+}
+
+#[test]
+fn a_close_of_the_only_split_names_the_tab_only_without_a_float_over_it() {
+    for (floats, target) in [
+        (&[(2, Normal)][..], CloseTarget::Pane(1)),
+        (&[(2, Collapsed)], CloseTarget::Pane(1)),
+        (&[], CloseTarget::Tab(10)),
+    ] {
+        let mut bench = Bench::showing(floats_over_1(7, floats));
+        bench.device.close_pane(1);
+        let sent = bench.only_sent();
+        assert_eq!(sent.change, unconfirmed(target));
+        assert_eq!(
+            sent.expected_revision,
+            Some(7),
+            "a float that came since is not closed along"
+        );
+    }
+}
+
+#[test]
+fn every_float_command_leaves_the_focus_where_it_belongs() {
+    use FloatAction as Do;
+    let cases = [
+        (Do::ToggleCollapse, Collapsed, 2, 1),
+        (Do::ToggleCollapse, Collapsed, 3, 3),
+        (Do::ToggleCollapse, Collapsed, 1, 1),
+        (Do::ToggleCollapse, Normal, 1, 2),
+        (Do::ToggleCollapse, Normal, 3, 2),
+        (Do::ToggleMaximize, Maximized, 1, 2),
+        (Do::ToggleMaximize, Normal, 2, 2),
+        (Do::ToggleFocus, Normal, 1, 2),
+        (Do::FocusNext, Normal, 1, 2),
+        (Do::FocusPrevious, Normal, 3, 2),
+        (Do::CycleAnchor, Normal, 1, 1),
+        (Do::CycleAnchor, Normal, 2, 2),
+    ];
+    for action in Do::ALL {
+        let is_tried = cases.iter().any(|(tried, ..)| *tried == action);
+        assert!(is_tried || action == Do::New, "{action:?}");
+    }
+    for (action, state, before, after) in cases {
+        for answer_comes_first in [true, false] {
+            let mut bench = Bench::showing(floats_over_1(1, &[(2, Normal), (3, Normal)]));
+            bench.focus(before);
+            let layout = (2, floats_over_1(2, &[(2, state), (3, Normal)]));
+            bench.float_command(2, action, layout, answer_comes_first);
+            assert_eq!(bench.focused_beside(1), after, "{action:?} from {before}");
+            bench.hear(floats_over_1(3, &[(2, Normal), (3, Normal)]));
+            assert_eq!(bench.focused_beside(1), after, "{action:?} once only");
+        }
+    }
+
+    let mut bench = Bench::showing(floats_over_1(1, &[(2, Collapsed)]));
+    bench.focus(1);
+    let opened = bench.order_float(2, Do::ToggleCollapse);
+    let made = bench.order_float(1, Do::New);
+    assert_eq!(bench.answer(opened, applied(2)), None);
+    let result = Ok(LayoutApplied {
+        pane_id: Some(4.into()),
+        revision: 3,
+    });
+    assert_eq!(bench.answer(made, result), None);
+    bench.hear(floats_over_1(3, &[(2, Normal), (4, Normal)]));
+    assert_eq!(bench.focused_beside(1), 4, "the new float came last");
+}
+
+#[test]
+fn a_new_float_takes_the_focus_only_from_a_person_who_is_still_in_its_tab() {
+    let layout = |revision, floats: &[(HostPaneId, HostFloatState)]| {
+        let tabs = vec![pane_1_under(floats), tab(20, pane(5))];
+        vec![window(1, revision, tabs)]
+    };
+    for (goes_to, focus_over_1) in [(None, 2), (Some(5), 1)] {
+        for answer_comes_first in [true, false] {
+            let mut bench = Bench::showing(layout(1, &[]));
+            bench.focus(1);
+            let asked = bench.order_float(1, FloatAction::New);
+            if let Some(pane) = goes_to {
+                bench.focus(pane);
+            }
+            let person_is_in = bench.desk.person_is_in;
+            let made = Ok(LayoutApplied {
+                pane_id: Some(2.into()),
+                revision: 2,
+            });
+            let shown = layout(2, &[(2, Normal)]);
+            if answer_comes_first {
+                assert_eq!(bench.answer(asked, made), None);
+                bench.hear(shown);
+            } else {
+                bench.hear(shown);
+                assert_eq!(bench.answer(asked, made), None);
+            }
+            assert_eq!(bench.focused_beside(1), focus_over_1, "{goes_to:?}");
+            assert_eq!(bench.desk.focused_as_ordered, [], "no tab is raised");
+            assert_eq!(bench.desk.person_is_in, person_is_in);
+
+            bench.focus(1);
+            bench.hear(layout(3, &[(2, Normal)]));
+            assert_eq!(bench.focused_beside(1), 1, "once only");
+        }
+    }
+}
+
+#[test]
+fn a_float_takes_the_focus_when_its_command_is_done_and_the_person_is_still_there() {
+    let collapsed = |revision| floats_over_1(revision, &[(2, Collapsed)]);
+    let opened = |revision| floats_over_1(revision, &[(2, Normal)]);
+    let bench = || {
+        let mut bench = Bench::showing(collapsed(1));
+        bench.focus(1);
+        let asked = bench.order_float(2, FloatAction::ToggleCollapse);
+        (bench, asked)
+    };
+
+    let (mut waits, asked) = bench();
+    waits.answer(asked, applied(3));
+    waits.hear(opened(2));
+    assert_eq!(waits.focused_beside(1), 1, "an older layout is no answer");
+    waits.hear(opened(3));
+    assert_eq!(waits.focused_beside(1), 2);
+
+    let (mut left, asked) = bench();
+    left.desk.person_is_in = None;
+    left.answer(asked, applied(2));
+    left.hear(opened(2));
+    left.desk.person_is_in = Some(left.desk.find(1).0);
+    left.hear(opened(3));
+    assert_eq!(left.focused_beside(1), 1);
+
+    let (mut refused, asked) = bench();
+    let message = "no".to_owned();
+    let said = refused.answer(asked, Err(ApplyError::Refused { message }));
+    assert!(said.is_some());
+    refused.hear(opened(2));
+    assert_eq!(refused.focused_beside(1), 1);
+
+    let (mut gone, asked) = bench();
+    gone.answer(asked, applied(2));
+    gone.hear(floats_over_1(3, &[]));
+    assert_eq!(gone.focused_beside(1), 1);
+}
+
+#[test]
+fn a_host_that_cannot_swap_is_asked_nothing_else() {
+    let mut bench = Bench::showing(two_panes(1, 0.5));
+    bench.order(1, HostOrder::for_drop(2, PaneZone::Center));
+    let (_, asked) = bench.sent().remove(0);
+    let message = "invalid params: unknown variant `swapPanes`".to_owned();
+    assert_eq!(
+        bench.answer(asked, Err(ApplyError::Refused { message })),
+        Some(
+            "home-mini refused the change: invalid params: unknown variant `swapPanes`".to_owned()
+        )
+    );
+    assert_eq!(bench.sent(), []);
+    assert_eq!(bench.desk.shown(), [[[1, 2]]]);
 }
 
 #[test]
@@ -219,6 +463,13 @@ fn every_host_command_names_the_pane_or_the_tab_it_was_given_in() {
                 pane_id: from_pane_id,
                 target_pane_id: 5.into(),
                 edge: PaneSide::Up,
+            },
+        ),
+        (
+            HostOrder::SwapPanes { target: 1 },
+            LayoutChange::SwapPanes {
+                pane_id: from_pane_id,
+                target_pane_id: 1.into(),
             },
         ),
     ] {
@@ -538,6 +789,7 @@ fn a_later_change_of_the_splits_drops_the_ratio_that_still_waits() {
         (1, beside(2), vec![(20, 0.75)]),
         (1, beside(4), vec![]),
         (3, beside(2), vec![]),
+        (1, HostOrder::SwapPanes { target: 2 }, vec![(20, 0.75)]),
         (1, HostOrder::SetTitle(None), vec![(10, 0.375), (20, 0.75)]),
     ] {
         let mut bench = Bench::showing(layout(1, 0.5));
@@ -629,6 +881,7 @@ fn any_refused_change_drops_the_waiting_ratios_of_its_own_tab_only() {
         HostOrder::Split(Direction::Right),
         HostOrder::EqualizeSplits,
         beside_2,
+        HostOrder::SwapPanes { target: 2 },
     ] {
         let mut bench = Bench::showing(layout(1, 0.5));
         let start = Instant::now();

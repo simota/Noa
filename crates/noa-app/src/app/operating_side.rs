@@ -190,6 +190,9 @@ impl OperatingSide {
     }
 
     pub(super) fn keep_live(&mut self, is_here: impl Fn(PaneId) -> bool) -> bool {
+        if let Some(operator) = &mut self.operator {
+            operator.settled.retain(|pane| is_here(*pane));
+        }
         self.drop_holds(|pane, hold| !is_here(pane) || hold.viewer.is_gone())
     }
 

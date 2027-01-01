@@ -283,6 +283,19 @@ impl HostFocus {
         }
     }
 
+    pub(super) fn after_pane_close(
+        self,
+        focused: PaneId,
+        closed: PaneId,
+        next_split: PaneId,
+    ) -> PaneId {
+        if self == Self::Stays && focused != closed {
+            focused
+        } else {
+            next_split
+        }
+    }
+
     pub(super) fn after_float_toggle(
         self,
         toggled: PaneId,
@@ -1311,6 +1324,9 @@ pub(super) enum ConfirmAction {
     },
     /// Close one native tab/session, discarding every pane in it.
     CloseTab { window_id: WindowId },
+    CloseOnDevice {
+        question: mirror_windows::CloseQuestion,
+    },
     /// Close every tab in one logical window group.
     CloseWindow { group: WindowGroupId },
     /// Quit the app, discarding every live session.

@@ -467,6 +467,26 @@ impl App {
         );
     }
 
+    pub(in crate::app) fn ask_to_close_on_the_device(
+        &mut self,
+        text: String,
+        question: mirror_windows::CloseQuestion,
+    ) {
+        let tab = question.window_id;
+        if self.overview_visible {
+            self.hide_tab_overview();
+            self.focus_tab(tab);
+        } else if self.tab_is_in_front(tab) == Some(false) {
+            self.focus_tab(tab);
+        }
+        self.open_confirm_dialog_armed(
+            tab,
+            text,
+            ConfirmAction::CloseOnDevice { question },
+            Some(Instant::now() + CLIPBOARD_READ_ARM_DELAY),
+        );
+    }
+
     /// Open the single app-wide confirmation dialog bound to `window_id`. Any
     /// existing dialog is replaced (the newest request wins).
     pub(in crate::app) fn open_confirm_dialog(
@@ -549,10 +569,6 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
-        let remembers = self
-            .confirm_dialog
-            .as_ref()
-            .is_some_and(|session| confirm_action_can_remember(&session.action));
         // Prompts that end sessions: a held key's repeat must not answer the
         // next prompt the previous press just opened ("Review Windows" opens
         // one prompt from another, and falls back to the plain quit or
@@ -583,13 +599,12 @@ impl App {
             self.request_window_redraw(window_id);
             return;
         }
-        let (confirm, remember) = match &event.logical_key {
-            Key::Named(NamedKey::Enter) => (true, false),
-            Key::Named(NamedKey::Escape) => (false, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("y") => (true, false),
-            Key::Character(s) if s.eq_ignore_ascii_case("n") => (false, false),
-            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => (true, true),
-            _ => return, // swallow anything else while modal
+        let Some((confirm, remember)) = self
+            .confirm_dialog
+            .as_ref()
+            .and_then(|session| session.action.answer_to(&event.logical_key))
+        else {
+            return;
         };
         if confirm
             && let Some(session) = &self.confirm_dialog
@@ -645,10 +660,13 @@ impl App {
             }
             ConfirmAction::ClipboardWrite { text } => self.write_text_to_clipboard(&text),
             ConfirmAction::ClosePane { window_id, pane_id } => {
-                self.close_pane(event_loop, window_id, pane_id)
+                self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows)
             }
             ConfirmAction::CloseTab { window_id } => {
                 self.close_tab(event_loop, window_id, HostFocus::Follows)
+            }
+            ConfirmAction::CloseOnDevice { question } => {
+                self.close_on_the_device_as_agreed(question)
             }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
@@ -661,6 +679,21 @@ impl App {
                 rest,
                 accepted,
             } => self.accept_reviewed_tab(event_loop, review, tab, rest, accepted),
+        }
+    }
+}
+
+impl ConfirmAction {
+    pub(in crate::app) fn answer_to(&self, key: &Key) -> Option<(bool, bool)> {
+        match key {
+            Key::Named(NamedKey::Enter) => Some((true, false)),
+            Key::Named(NamedKey::Escape) => Some((false, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("y") => Some((true, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("n") => Some((false, false)),
+            Key::Character(s) if s.eq_ignore_ascii_case("a") => {
+                confirm_action_can_remember(self).then_some((true, true))
+            }
+            _ => None,
         }
     }
 }

@@ -24,7 +24,7 @@ use crate::attach::{ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES};
 use crate::auth::ScopeSet;
 use crate::error::ErrorCode;
 use crate::layout::{
-    ApplyLayoutParams, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
+    ApplyLayoutParams, ClosingPane, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
 };
 use crate::protocol::{
     AttachConflictData, AttachParams, AttachResult, EventKind, GetTextResult, HelloResult,
@@ -1629,12 +1629,25 @@ struct RpcError {
     data: Value,
 }
 
+#[derive(serde::Deserialize)]
+struct ProgramsRunningData {
+    panes: Vec<ClosingPane>,
+}
+
 impl From<RpcError> for ClientError {
     fn from(error: RpcError) -> Self {
         if error.code == ErrorCode::StaleRevision.code()
             && let Some(current) = error.data.get("revision").and_then(Value::as_u64)
         {
             return Self::StaleRevision { current };
+        }
+        if error.code == ErrorCode::LastPane.code() {
+            return Self::LastPane;
+        }
+        if error.code == ErrorCode::ProgramsRunning.code()
+            && let Ok(ProgramsRunningData { panes }) = ProgramsRunningData::deserialize(&error.data)
+        {
+            return Self::ProgramsRunning { panes };
         }
         if error.code == ErrorCode::AttachConflict.code() {
             if let Ok(LeaseLostData { taken_over: true }) = LeaseLostData::deserialize(&error.data)
@@ -1680,6 +1693,10 @@ pub enum ClientError {
     Rpc { code: i64, message: String },
     #[error("stale revision; the window is at revision {current}")]
     StaleRevision { current: u64 },
+    #[error("last pane: nothing else would stay open at the host")]
+    LastPane,
+    #[error("the close needs a confirmation of every pane that ends with it")]
+    ProgramsRunning { panes: Vec<ClosingPane> },
     #[error("{ATTACH_HANDSHAKE_CLOSE_REASON}")]
     AttachHandshakeFailure,
     #[error("{ATTACH_TAKEN_OVER_CLOSE_REASON}")]

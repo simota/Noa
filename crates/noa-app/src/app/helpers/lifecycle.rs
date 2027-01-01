@@ -42,6 +42,18 @@ pub(crate) fn close_confirm_message(target: CloseConfirmTarget, running_programs
     }
 }
 
+pub(crate) fn close_pane_confirm_message(own_program: usize, float_programs: usize) -> String {
+    match (own_program, float_programs) {
+        (0, 0) => "Close this pane and its floating panes?".to_string(),
+        (_, 0) => close_confirm_message(CloseConfirmTarget::Pane, 1),
+        _ => close_confirm_plural(
+            own_program + float_programs,
+            "this pane and its floating panes",
+            "Close them?",
+        ),
+    }
+}
+
 pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, question: &str) -> String {
     if running_programs == 0 {
         return question.to_string();
@@ -60,6 +72,21 @@ pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, questio
 /// target.
 pub(crate) fn close_targets_pane(focused_is_float: bool, pane_count: usize) -> bool {
     focused_is_float || pane_count > 1
+}
+
+pub(crate) fn close_command_names_a_pane(
+    in_mirror: bool,
+    focused_is_float: bool,
+    pane_count: usize,
+) -> bool {
+    in_mirror || close_targets_pane(focused_is_float, pane_count)
+}
+
+pub(crate) fn quits_without_a_question(
+    confirm_quit: bool,
+    windows_are_mirrors: impl IntoIterator<Item = bool>,
+) -> bool {
+    !confirm_quit || windows_are_mirrors.into_iter().all(|is_mirror| is_mirror)
 }
 
 /// A tab's own panes that close with it, from its panes (`true` for a

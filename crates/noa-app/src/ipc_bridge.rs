@@ -260,6 +260,10 @@ impl IpcAttachPane {
             .map_err(|()| IpcError::PaneClosed)
     }
 
+    pub(crate) fn note_heard(&self, generation: u64) {
+        self.raw_output.note_heard(generation);
+    }
+
     fn detach(&self, generation: u64) {
         self.raw_output.detach(generation);
     }
@@ -492,7 +496,9 @@ impl AppIpcBackend {
         generation: u64,
         viewer: &ViewerDevice,
     ) -> Result<(), IpcError> {
-        if self.shared.lock().is_operated_by(pane, &viewer.name) {
+        if attach.raw_output.is_heard(generation)
+            && self.shared.lock().is_operated_by(pane, &viewer.name)
+        {
             return Ok(());
         }
         let (_, sized) = self.post(IpcActionKind::ViewerAct {
@@ -507,6 +513,25 @@ impl AppIpcBackend {
                 Err(RecvTimeoutError::Timeout) if attach.raw_output.is_active(generation) => {}
                 Err(_) => return Err(IpcError::PaneClosed),
             }
+        }
+    }
+
+    fn give_side_to(&self, pane: PaneRef, generation: u64, act: ViewerAct) -> Result<(), IpcError> {
+        let (_, heard) = self.post(match &self.viewer {
+            Some(viewer) => IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act,
+            },
+            None => IpcActionKind::ViewerLeft {
+                pane,
+                generation: generation - 1,
+            },
+        })?;
+        match heard.recv_timeout(REQUEST_TIMEOUT) {
+            Ok(_) | Err(RecvTimeoutError::Timeout) => Ok(()),
+            Err(RecvTimeoutError::Disconnected) => Err(IpcError::PaneClosed),
         }
     }
 
@@ -610,16 +635,9 @@ impl IpcBackend for AppIpcBackend {
         generation: u64,
         output: noa_ipc::AttachOutputSender,
     ) -> Result<Vec<u8>, IpcError> {
-        let seed = self.resolve_attach_pane(pane)?.open(generation, output)?;
-        if let Some(viewer) = &self.viewer {
-            self.post(IpcActionKind::ViewerAct {
-                pane,
-                generation,
-                viewer: viewer.clone(),
-                act: ViewerAct::Opened,
-            })?;
-        }
-        Ok(seed)
+        let attach = self.resolve_attach_pane(pane)?;
+        self.give_side_to(pane, generation, ViewerAct::Opened)?;
+        attach.open(generation, output)
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
@@ -645,19 +663,7 @@ impl IpcBackend for AppIpcBackend {
 
     fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
         self.resolve_attach_pane(pane)?.hand_over(successor)?;
-        self.post(match &self.viewer {
-            Some(viewer) => IpcActionKind::ViewerAct {
-                pane,
-                generation: successor,
-                viewer: viewer.clone(),
-                act: ViewerAct::TookOver,
-            },
-            None => IpcActionKind::ViewerLeft {
-                pane,
-                generation: successor - 1,
-            },
-        })
-        .map(|_| ())
+        self.give_side_to(pane, successor, ViewerAct::TookOver)
     }
 
     fn resize_pane(

@@ -239,6 +239,7 @@ pub(super) fn hear_viewer(
     if !needs_places {
         apply_pane_grid_resize(side, surfaces, &[]);
     }
+    attach.note_heard(generation);
     Ok(needs_places)
 }
 

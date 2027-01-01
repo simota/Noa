@@ -42,6 +42,7 @@ struct ActiveAttach {
 struct RawAttachState {
     closed: bool,
     newest_ended_generation: u64,
+    heard_generation: Option<u64>,
     active: Option<ActiveAttach>,
 }
 
@@ -196,6 +197,14 @@ impl RawAttachTap {
 
     pub(crate) fn is_active(&self, generation: u64) -> bool {
         self.state.lock().is_active(generation)
+    }
+
+    pub(crate) fn note_heard(&self, generation: u64) {
+        self.state.lock().heard_generation = Some(generation);
+    }
+
+    pub(crate) fn is_heard(&self, generation: u64) -> bool {
+        self.state.lock().heard_generation == Some(generation)
     }
 
     pub(crate) fn is_available(&self) -> bool {

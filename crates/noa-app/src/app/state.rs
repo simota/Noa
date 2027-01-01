@@ -1436,6 +1436,7 @@ pub(super) struct Surface {
     /// allocations and skip clean-row copies when the viewport is unchanged.
     pub(super) snapshot_recycle: noa_render::FrameSnapshotRecycle,
     drawn_dimmed: bool,
+    asks_handed_over: Option<Arc<noa_grid::AnswerColors>>,
     /// Mirrors `Terminal::has_kitty_animation` without needing the terminal
     /// lock to read it: cloned once from `Terminal::kitty_animation_flag` at
     /// surface creation, kept in sync by `noa-grid` on every Kitty graphics
@@ -1589,6 +1590,7 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) connection: Option<crate::remote_attach::RemoteConnectionHandle>,
     pub(super) card_seq: u64,
     pub(super) mirrored: Option<MirroredSize>,
+    pub(super) panel: Option<crate::mirror_sync::HostPanel>,
 }
 
 pub(super) struct MirroredSize {
@@ -1607,6 +1609,7 @@ impl RemoteSurfaceTransport {
             connection: None,
             card_seq: 1,
             mirrored: None,
+            panel: None,
         }
     }
 
@@ -1801,6 +1804,7 @@ impl Surface {
             scrollback_dirty: false,
             snapshot_recycle: noa_render::FrameSnapshotRecycle::default(),
             drawn_dimmed: false,
+            asks_handed_over: None,
             kitty_animation_flag,
             cursor_blink_state: CursorBlinkState::default(),
             cursor_glide: Default::default(),
@@ -1842,6 +1846,30 @@ impl Surface {
         }
     }
 
+    pub(super) fn hand_over_asks(&mut self, to: Option<&Arc<noa_grid::AnswerColors>>) {
+        let is_unchanged = match (&self.asks_handed_over, to) {
+            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+            (before, now) => before.is_none() && now.is_none(),
+        };
+        if is_unchanged {
+            return;
+        }
+        self.asks_handed_over = to.cloned();
+        let mut terminal = self.terminal.lock();
+        terminal.set_serves_clipboard(to.is_none());
+        terminal.set_answer_colors(to.cloned());
+    }
+
+    pub(super) fn posts_notices(&self) -> bool {
+        match &self.transport {
+            SurfaceTransport::Local(_) => self.asks_handed_over.is_none(),
+            SurfaceTransport::Remote(remote) => remote
+                .mirrored
+                .as_ref()
+                .is_none_or(|mirrored| mirrored.pane.serves_asks()),
+        }
+    }
+
     pub(super) fn follow_a_host_pane(&mut self, mirrored: crate::remote_attach::MirroredPane) {
         if let SurfaceTransport::Remote(remote) = &mut self.transport {
             remote.mirrored = Some(MirroredSize {
@@ -1849,6 +1877,13 @@ impl Surface {
                 viewer_size: None,
             });
             self.terminal.lock().set_keeps_view_on_resize(true);
+        }
+    }
+
+    pub(super) fn mirrored_pane(&self) -> Option<&Arc<crate::remote_attach::MirroredPane>> {
+        match &self.transport {
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => Some(&remote.mirrored.as_ref()?.pane),
         }
     }
 
@@ -1905,6 +1940,13 @@ impl Surface {
         }
         mirrored.pane.set_host_size(host_size);
         changes
+    }
+
+    pub(super) fn is_unlisted_remote(&self) -> bool {
+        match &self.transport {
+            SurfaceTransport::Local(_) => false,
+            SurfaceTransport::Remote(remote) => remote.panel.is_none(),
+        }
     }
 
     pub(super) fn is_remote(&self) -> bool {

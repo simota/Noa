@@ -11,6 +11,8 @@ use parking_lot::Condvar;
 use super::device::{DeviceLink, LinkAccess, LinkWake};
 use super::*;
 
+mod asks;
+
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 const PANE: u64 = 7;
 
@@ -634,9 +636,28 @@ pub(crate) fn attempt_on(
 pub(crate) struct EchoShell {
     seed: Mutex<&'static [u8]>,
     output: Mutex<Option<AttachOutputSender>>,
+    hands_asks_over: bool,
+    told_colors: Mutex<Vec<noa_ipc::PaneColors>>,
 }
 
 impl IpcBackend for EchoShell {
+    fn capabilities(&self) -> Vec<&'static str> {
+        let asks = self.hands_asks_over;
+        asks.then_some(noa_ipc::CAPABILITY_PANE_ASKS_V1)
+            .into_iter()
+            .collect()
+    }
+
+    fn take_asks(
+        &self,
+        _pane: PaneRef,
+        _generation: u64,
+        colors: noa_ipc::PaneColors,
+    ) -> Result<(), IpcError> {
+        self.told_colors.lock().push(colors);
+        Ok(())
+    }
+
     fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
         Arc::default()
     }
@@ -903,6 +924,7 @@ fn a_device_pane_types_loses_its_link_and_shows_the_new_seed() {
     let shell = Arc::new(EchoShell {
         seed: Mutex::new(b"\x1b[2J\x1b[Hfirst seed\r\n"),
         output: Mutex::new(None),
+        ..EchoShell::default()
     });
     let broadcaster = Broadcaster::new();
     let first = ForwardedServer::start(shell.clone(), broadcaster.clone(), "first", "token-a");

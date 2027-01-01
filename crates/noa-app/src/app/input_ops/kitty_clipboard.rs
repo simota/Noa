@@ -28,6 +28,9 @@ impl App {
             KittyClipboardRequest::Write(write) => {
                 self.kitty_clipboard_write(window_id, pane_id, write)
             }
+            KittyClipboardRequest::Reply(packet) => {
+                self.send_kitty_reply(window_id, pane_id, vec![packet])
+            }
         }
     }
 
@@ -179,7 +182,9 @@ impl App {
         let total: usize = packets.iter().map(Vec::len).sum();
         // A program that keeps asking without reading its replies would
         // otherwise grow the queue without bound: past the cap it gets EIO.
-        if self.queued_kitty_reply_bytes(pane_id) + total > MAX_QUEUED_REPLY_BYTES {
+        if self.queued_kitty_reply_bytes(pane_id) + total > MAX_QUEUED_REPLY_BYTES
+            || !self.pane_takes_answer(window_id, pane_id, total)
+        {
             log::warn!("failing an OSC 5522 read: the pane has not read earlier replies");
             let eio = read.reply_status(KittyClipboardStatus::Eio);
             self.send_kitty_reply(window_id, pane_id, vec![eio]);
@@ -218,7 +223,7 @@ impl App {
         }
         let Some((input, writer)) = local else {
             drop(pending);
-            self.write_pane_pty_bytes(window_id, pane_id, packets.concat());
+            self.write_pane_answer(window_id, pane_id, packets.concat());
             return;
         };
         // A small reply goes straight out when the budget has room; if it

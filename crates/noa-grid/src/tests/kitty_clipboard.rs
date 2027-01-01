@@ -356,3 +356,63 @@ fn kitty_paste_event_bytes_match_ghostty() {
         )
     );
 }
+
+fn kc_ask_everything(t: &mut Terminal) {
+    t.osc52_policy.allow_read = true;
+    Stream::new().feed(b"\x1b]52;c;aGk=\x07\x1b]52;c;?\x07", t);
+    kc_feed(t, &format!("type=read;{}", kc_b64("text/plain")));
+    kc_feed(t, "type=write:id=1");
+    kc_feed(
+        t,
+        &format!("type=wdata:mime={};{}", kc_b64("text/plain"), kc_b64("hi")),
+    );
+    kc_feed(t, "type=wdata");
+}
+
+#[test]
+fn a_terminal_whose_clipboard_is_served_elsewhere_neither_asks_nor_answers() {
+    let mut t = kc_terminal();
+    t.set_serves_clipboard(false);
+    kc_ask_everything(&mut t);
+    t.osc52_policy.allow_write = false;
+    kc_feed(&mut t, "type=write:id=2");
+    assert!(t.take_pending_clipboard_writes().is_empty());
+    assert!(t.take_pending_clipboard_reads().is_empty());
+    assert!(kc_requests(&mut t).is_empty());
+    assert!(t.take_pending_writes().is_empty());
+
+    t.osc52_policy.allow_write = true;
+    t.set_serves_clipboard(true);
+    kc_ask_everything(&mut t);
+    assert_eq!(t.take_pending_clipboard_writes(), ["hi"]);
+    assert_eq!(t.take_pending_clipboard_reads(), ["c"]);
+    assert_eq!(kc_requests(&mut t).len(), 2);
+}
+
+#[test]
+fn a_replica_that_serves_the_clipboard_hands_its_own_answers_to_the_app() {
+    let mut t = kc_terminal();
+    t.set_reply_writes_enabled(false);
+    t.osc52_policy.allow_write = false;
+    Stream::new().feed(b"\x1b[5n", &mut t);
+    kc_feed(&mut t, "type=write:id=2");
+
+    assert!(t.take_pending_writes().is_empty());
+    let refused = kc_osc("type=write:status=EPERM:id=2");
+    assert_eq!(kc_requests(&mut t), [KittyClipboardRequest::Reply(refused)]);
+}
+
+#[test]
+fn a_seed_ends_a_write_that_the_bytes_before_it_left_open() {
+    let mut t = kc_terminal();
+    let data = |text| format!("type=wdata:mime={};{}", kc_b64("text/plain"), kc_b64(text));
+    kc_feed(&mut t, "type=write");
+    kc_feed(&mut t, &data("before"));
+    t.set_seed_input(true);
+    Stream::new().feed(b"\x1bcseed", &mut t);
+    t.set_seed_input(false);
+
+    kc_feed(&mut t, &data("after"));
+    kc_feed(&mut t, "type=wdata");
+    assert!(kc_requests(&mut t).is_empty());
+}

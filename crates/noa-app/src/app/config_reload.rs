@@ -613,6 +613,7 @@ impl App {
                     .set_base_colors(default_fg, default_bg, cursor, palette);
             }
         }
+        self.tell_hosts_the_colors();
         self.refresh_macos_window_backgrounds();
     }
 

@@ -422,7 +422,7 @@ impl App {
             }
         };
         let reply = Terminal::osc52_read_reply(target, &text);
-        self.write_pane_pty_bytes(window_id, pane_id, reply);
+        self.write_pane_answer(window_id, pane_id, reply);
     }
 
     /// Raise a confirmation dialog before revealing the clipboard to a program

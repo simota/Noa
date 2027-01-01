@@ -10,6 +10,10 @@
 //! `bell` event via `canberra-gtk-play`; both degrade silently when the tool
 //! is missing.
 
+use std::borrow::Cow;
+
+use noa_remote::device::DeviceName;
+
 /// Whether a terminal-requested notification should surface. Ghostty suppresses
 /// notifications only for the window that *actually* holds OS focus (the user is
 /// looking at that terminal); a backgrounded app (`os_focused == None`, no
@@ -28,6 +32,18 @@ pub(crate) fn should_ring_audible_bell<Id: PartialEq>(
     target: Id,
 ) -> bool {
     audible_bell && (!when_unfocused || should_notify(os_focused, target))
+}
+
+pub(crate) fn title_from<'a>(
+    device: Option<&DeviceName>,
+    title: Option<&'a str>,
+) -> Option<Cow<'a, str>> {
+    let title = title.filter(|title| !title.is_empty());
+    match (device, title) {
+        (None, title) => title.map(Cow::Borrowed),
+        (Some(device), None) => Some(device.to_string().into()),
+        (Some(device), Some(title)) => Some(format!("{device} · {title}").into()),
+    }
 }
 
 /// The title to display: the requested one when non-empty, else `"Noa"`.
@@ -242,6 +258,20 @@ mod tests {
         assert!(!should_ring_audible_bell(true, true, Some(1), 1));
         assert!(should_ring_audible_bell(true, true, Some(2), 1));
         assert!(should_ring_audible_bell(true, true, None::<i32>, 1));
+    }
+
+    #[test]
+    fn a_notice_of_a_mirrored_pane_names_its_device() {
+        let home: DeviceName = "home-mini".parse().unwrap();
+        for (device, title, shown) in [
+            (None, Some("Build"), Some("Build")),
+            (None, None, None),
+            (Some(&home), Some("Build"), Some("home-mini · Build")),
+            (Some(&home), Some(""), Some("home-mini")),
+            (Some(&home), None, Some("home-mini")),
+        ] {
+            assert_eq!(title_from(device, title).as_deref(), shown);
+        }
     }
 
     #[test]

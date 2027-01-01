@@ -15,11 +15,11 @@ impl App {
         }
     }
 
-    fn session_card_is_remote(&self, card: &SessionCardId) -> bool {
+    fn session_card_is_unlisted_remote(&self, card: &SessionCardId) -> bool {
         self.windows
             .get(&WindowId::from(card.window_id.0))
             .and_then(|state| state.surfaces.get(&card.pane_id))
-            .is_some_and(Surface::is_remote)
+            .is_some_and(Surface::is_unlisted_remote)
     }
 
     /// Build the per-frame sidebar draw model for `window_id` (FR-2/FR-5), or
@@ -144,7 +144,7 @@ impl App {
             };
             let tab_title = self.tab_title_override_for_card(&card_rects.id);
             let mut lines: CardLines = card_lines(card, now, home, tab_title.as_deref());
-            lines.remote_unsupported = self.session_card_is_remote(&card_rects.id);
+            lines.remote_unsupported = self.session_card_is_unlisted_remote(&card_rects.id);
             let renaming = self
                 .sidebar_rename
                 .as_ref()
@@ -307,7 +307,7 @@ impl App {
                 let card = self.session_store.get(&drag.card)?;
                 let tab_title = self.tab_title_override_for_card(&drag.card);
                 let mut lines = card_lines(card, now, home, tab_title.as_deref());
-                lines.remote_unsupported = self.session_card_is_remote(&drag.card);
+                lines.remote_unsupported = self.session_card_is_unlisted_remote(&drag.card);
                 let local = layout_metrics.card_local_rects(drag.card, card_w);
                 let mut card_runs = Vec::new();
                 emit_card_text(

@@ -3,7 +3,7 @@ use std::fmt::Write;
 use noa_core::{CellAttrs, Color, Rgb};
 use noa_vt::{Charset, CharsetSlot};
 
-use crate::cell::{Cell, Row};
+use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
 use crate::cursor::{Cursor, CursorStyle, SavedCursor};
 use crate::screen::Screen;
 
@@ -42,12 +42,15 @@ impl Terminal {
     /// Encode the visible terminal state as a synthetic VT repaint stream.
     ///
     /// Feeding the returned bytes through [`noa_vt::Stream`] into a fresh
-    /// [`Terminal`] of the same size reconstructs the visible cells and the VT
-    /// state needed by client-mode attachment. Scrollback, most window
-    /// metadata, images, and hyperlinks are intentionally outside this seed;
-    /// task progress is included because it is live session UI state.
+    /// [`Terminal`] of the same size reconstructs the visible cells, their
+    /// hyperlinks, and the VT state needed by client-mode attachment.
+    /// Scrollback, most window metadata, images, and the links of saved
+    /// cursors and of an alternate screen that was left are intentionally
+    /// outside this seed; task progress is included because it is live session
+    /// UI state.
     pub fn synthetic_seed(&self) -> Vec<u8> {
         let mut seed = String::new();
+        let mut links = LinkPen::new(&self.hyperlinks);
         seed.push_str("\x1bc"); // RIS: make the seed independent of replica state.
         write_dynamic_colors(&mut seed, &self.colors);
 
@@ -70,7 +73,7 @@ impl Terminal {
             // or equivalent makes it visible without repainting it. Seed it
             // first so leaving vim/another alternate-screen TUI cannot reveal
             // a blank replica screen.
-            write_screen_snapshot(&mut seed, &self.primary, self.modes.autowrap());
+            write_screen_snapshot(&mut seed, &mut links, &self.primary, self.modes.autowrap());
 
             let mode = if self.modes.get(1049, false) {
                 1049
@@ -102,7 +105,12 @@ impl Terminal {
             seed.push_str("\x1b(B\x1b)B\x0f");
             write_kitty_keyboard_stack(&mut seed, self.kitty_keyboard.stack_values(true));
             if let Some(alt) = &self.alt {
-                write_screen_snapshot(&mut seed, alt, self.modes.autowrap());
+                write_screen_snapshot(
+                    &mut seed,
+                    &mut LinkPen::without_links(),
+                    alt,
+                    self.modes.autowrap(),
+                );
             }
             write_private_mode(&mut seed, 47, false);
             write_private_mode(&mut seed, 6, false);
@@ -111,7 +119,7 @@ impl Terminal {
         }
 
         let screen = self.active();
-        write_screen_snapshot(&mut seed, screen, self.modes.autowrap());
+        write_screen_snapshot(&mut seed, &mut links, screen, self.modes.autowrap());
 
         for mode in REPLAYED_PRIVATE_MODES {
             let enabled = if mode == 25 {
@@ -122,10 +130,23 @@ impl Terminal {
             write_private_mode(&mut seed, mode, enabled);
         }
         if self.modes.origin_mode() {
-            write_cursor_origin_relative(&mut seed, screen, screen.cursor, self.modes.autowrap());
+            write_cursor_origin_relative(
+                &mut seed,
+                &mut links,
+                screen,
+                screen.cursor,
+                self.modes.autowrap(),
+            );
         } else {
-            write_cursor(&mut seed, screen, screen.cursor, self.modes.autowrap());
+            write_cursor(
+                &mut seed,
+                &mut links,
+                screen,
+                screen.cursor,
+                self.modes.autowrap(),
+            );
         }
+        links.select(&mut seed, screen.cursor.hyperlink);
         write_ansi_mode(&mut seed, 2, self.modes.get(2, true));
         write_ansi_mode(&mut seed, 4, self.modes.insert_mode());
         write_ansi_mode(&mut seed, 12, self.modes.get(12, true));
@@ -174,6 +195,43 @@ impl Terminal {
     }
 }
 
+struct LinkPen<'a> {
+    registry: &'a [Hyperlink],
+    open: Option<HyperlinkId>,
+}
+
+impl<'a> LinkPen<'a> {
+    fn new(registry: &'a [Hyperlink]) -> Self {
+        LinkPen {
+            registry,
+            open: None,
+        }
+    }
+
+    fn without_links() -> Self {
+        LinkPen::new(&[])
+    }
+
+    fn select(&mut self, seed: &mut String, link: Option<HyperlinkId>) {
+        let target = link.and_then(|link| self.registry.get(link.get()));
+        let link = link.filter(|_| target.is_some());
+        if link == self.open {
+            return;
+        }
+        self.open = link;
+        match target {
+            Some(Hyperlink { uri, id: Some(id) }) => write!(seed, "\x1b]8;id={id};{uri}\x1b\\"),
+            Some(Hyperlink { uri, id: None }) => write!(seed, "\x1b]8;;{uri}\x1b\\"),
+            None => write!(seed, "\x1b]8;;\x1b\\"),
+        }
+        .expect("writing to String cannot fail");
+    }
+
+    fn close(&mut self, seed: &mut String) {
+        self.select(seed, None);
+    }
+}
+
 fn write_progress(seed: &mut String, progress: Option<TerminalProgress>) {
     let Some(progress) = progress else {
         return;
@@ -193,17 +251,22 @@ fn write_progress(seed: &mut String, progress: Option<TerminalProgress>) {
     .expect("writing to String cannot fail");
 }
 
-fn write_screen_snapshot(seed: &mut String, screen: &Screen, autowrap: bool) {
+fn write_screen_snapshot(
+    seed: &mut String,
+    links: &mut LinkPen<'_>,
+    screen: &Screen,
+    autowrap: bool,
+) {
     // Painting and saved-cursor reconstruction use absolute CUP coordinates.
     // Disable DECLRMM first so a saved coordinate outside the later margins
     // is not clamped before DECSC captures it.
     write_private_mode(seed, 69, false);
-    write_screen_geometry(seed, screen);
+    write_screen_geometry(seed, links, screen);
     if let Some(saved) = screen.saved_cursor {
-        write_saved_cursor(seed, screen, saved, autowrap);
+        write_saved_cursor(seed, links, screen, saved, autowrap);
     }
     write_horizontal_margins(seed, screen);
-    write_cursor(seed, screen, screen.cursor, autowrap);
+    write_cursor(seed, links, screen, screen.cursor, autowrap);
     write_cursor_style_exact(seed, screen.cursor.style);
 
     // Restore this screen's REP (`CSI b`) state last, after every other
@@ -213,6 +276,7 @@ fn write_screen_snapshot(seed: &mut String, screen: &Screen, autowrap: bool) {
     if let Some(ch) = screen.last_printed() {
         write_seed_last_printed(seed, ch);
     }
+    links.close(seed);
 }
 
 fn write_dynamic_colors(seed: &mut String, colors: &crate::osc::TerminalColors) {
@@ -239,11 +303,11 @@ fn write_osc_rgb(seed: &mut String, rgb: Rgb) {
         .expect("writing to String cannot fail");
 }
 
-fn write_screen_geometry(seed: &mut String, screen: &Screen) {
-    write_visible_grid(seed, screen);
+fn write_screen_geometry(seed: &mut String, links: &mut LinkPen<'_>, screen: &Screen) {
+    write_visible_grid(seed, links, screen);
     write_tabstops(seed, screen);
     write!(seed, "\x1b[1;{}r", screen.rows).expect("writing to String cannot fail");
-    write_wrapped_rows(seed, screen);
+    write_wrapped_rows(seed, links, screen);
     write!(
         seed,
         "\x1b[{};{}r",
@@ -268,7 +332,7 @@ fn write_horizontal_margins(seed: &mut String, screen: &Screen) {
     .expect("writing to String cannot fail");
 }
 
-fn write_wrapped_rows(seed: &mut String, screen: &Screen) {
+fn write_wrapped_rows(seed: &mut String, links: &mut LinkPen<'_>, screen: &Screen) {
     if screen.cols == 0 || screen.grid.len() < 2 {
         return;
     }
@@ -278,21 +342,21 @@ fn write_wrapped_rows(seed: &mut String, screen: &Screen) {
             continue;
         }
         if screen.grid[y].ends_with_wide_pad() {
-            write_wide_pad_wrap(seed, screen, y);
+            write_wide_pad_wrap(seed, links, screen, y);
             continue;
         }
 
         let (x, last) = pending_wrap_cell(screen, screen.cols - 1, y as u16);
         write_cup(seed, x, y as u16);
         write_pen(seed, last.fg, last.bg, last.underline_color, last.attrs);
-        write_cell(seed, last);
+        write_cell(seed, links, last);
 
         // SGR does not clear the deferred-wrap latch. Printing the next row's
         // existing first cell therefore recreates the logical soft-wrap
         // boundary without changing the visible contents.
         let first = &screen.grid[y + 1].cells[0];
         write_pen(seed, first.fg, first.bg, first.underline_color, first.attrs);
-        write_cell(seed, first);
+        write_cell(seed, links, first);
     }
     write_private_mode(seed, 7, false);
 }
@@ -304,7 +368,7 @@ fn write_wrapped_rows(seed: &mut String, screen: &Screen) {
 /// for that print so the scalar never joins a cluster ending in a ZWJ before
 /// it. The scalar lands on the next row, which is then repainted from the
 /// source.
-fn write_wide_pad_wrap(seed: &mut String, screen: &Screen, y: usize) {
+fn write_wide_pad_wrap(seed: &mut String, links: &mut LinkPen<'_>, screen: &Screen, y: usize) {
     let last_x = screen.cols - 1;
     let pad = &screen.grid[y].cells[usize::from(last_x)];
     write_cup(seed, last_x, y as u16);
@@ -315,7 +379,7 @@ fn write_wide_pad_wrap(seed: &mut String, screen: &Screen, y: usize) {
 
     write_cup(seed, 0, y as u16 + 1);
     seed.push_str("\x1b[0m\x1b[2K");
-    write_row_cells(seed, y + 1, &screen.grid[y + 1]);
+    write_row_cells(seed, links, y + 1, &screen.grid[y + 1]);
 }
 
 fn write_kitty_keyboard_stack(seed: &mut String, stack: &[u8]) {
@@ -324,13 +388,13 @@ fn write_kitty_keyboard_stack(seed: &mut String, stack: &[u8]) {
     }
 }
 
-fn write_visible_grid(seed: &mut String, screen: &Screen) {
+fn write_visible_grid(seed: &mut String, links: &mut LinkPen<'_>, screen: &Screen) {
     for (y, row) in screen.grid.iter().enumerate() {
-        write_row_cells(seed, y, row);
+        write_row_cells(seed, links, y, row);
     }
 }
 
-fn write_row_cells(seed: &mut String, y: usize, row: &Row) {
+fn write_row_cells(seed: &mut String, links: &mut LinkPen<'_>, y: usize, row: &Row) {
     let pad_x = row.ends_with_wide_pad().then(|| row.cells.len() - 1);
     for (x, cell) in row.cells.iter().enumerate() {
         if cell.attrs.contains(CellAttrs::WIDE_SPACER) || cell == &Cell::default() {
@@ -344,7 +408,7 @@ fn write_row_cells(seed: &mut String, y: usize, row: &Row) {
             // afterwards unless it sits on the last row.
             seed.push_str("\x1b[X");
         } else {
-            write_cell(seed, cell);
+            write_cell(seed, links, cell);
         }
     }
 }
@@ -352,7 +416,8 @@ fn write_row_cells(seed: &mut String, y: usize, row: &Row) {
 /// Repaint explicit cells rather than re-running grapheme segmentation. A
 /// screen can contain cells produced under different mode-2027 settings, and
 /// its stored width need not equal the width inferred from its current text.
-fn write_cell(seed: &mut String, cell: &Cell) {
+fn write_cell(seed: &mut String, links: &mut LinkPen<'_>, cell: &Cell) {
+    links.select(seed, cell.hyperlink);
     let cp = cell.ch as u32;
     let width = if cell.attrs.contains(CellAttrs::WIDE) {
         2
@@ -376,13 +441,20 @@ fn write_tabstops(seed: &mut String, screen: &Screen) {
     }
 }
 
-fn write_saved_cursor(seed: &mut String, screen: &Screen, cursor: SavedCursor, autowrap: bool) {
+fn write_saved_cursor(
+    seed: &mut String,
+    links: &mut LinkPen<'_>,
+    screen: &Screen,
+    cursor: SavedCursor,
+    autowrap: bool,
+) {
     if cursor.origin_mode {
         write!(seed, "\x1b[1;{}r", screen.rows).expect("writing to String cannot fail");
         write_private_mode(seed, 6, true);
     }
     write_cursor_state(
         seed,
+        links,
         screen,
         cursor.x,
         cursor.y,
@@ -393,6 +465,7 @@ fn write_saved_cursor(seed: &mut String, screen: &Screen, cursor: SavedCursor, a
         cursor.attrs,
         autowrap,
     );
+    links.close(seed);
     // DECSC captures the character sets too; designate the saved ones for
     // the save, then return to ASCII so later repainting is not translated.
     write_charset(seed, cursor.charset.designations());
@@ -410,9 +483,16 @@ fn write_saved_cursor(seed: &mut String, screen: &Screen, cursor: SavedCursor, a
     }
 }
 
-fn write_cursor(seed: &mut String, screen: &Screen, cursor: Cursor, autowrap: bool) {
+fn write_cursor(
+    seed: &mut String,
+    links: &mut LinkPen<'_>,
+    screen: &Screen,
+    cursor: Cursor,
+    autowrap: bool,
+) {
     write_cursor_state(
         seed,
+        links,
         screen,
         cursor.x,
         cursor.y,
@@ -427,6 +507,7 @@ fn write_cursor(seed: &mut String, screen: &Screen, cursor: Cursor, autowrap: bo
 
 fn write_cursor_origin_relative(
     seed: &mut String,
+    links: &mut LinkPen<'_>,
     screen: &Screen,
     cursor: Cursor,
     autowrap: bool,
@@ -442,7 +523,7 @@ fn write_cursor_origin_relative(
         write_private_mode(seed, 7, true);
         write_cup(seed, print_x.saturating_sub(left), relative_y);
         write_pen(seed, cell.fg, cell.bg, cell.underline_color, cell.attrs);
-        write_cell(seed, cell);
+        write_cell(seed, links, cell);
         write_wide_pad_after_latch(seed, screen, print_x, cursor.x, cursor.y);
         write_private_mode(seed, 7, autowrap);
     } else {
@@ -460,6 +541,7 @@ fn write_cursor_origin_relative(
 #[allow(clippy::too_many_arguments)]
 fn write_cursor_state(
     seed: &mut String,
+    links: &mut LinkPen<'_>,
     screen: &Screen,
     x: u16,
     y: u16,
@@ -478,7 +560,7 @@ fn write_cursor_state(
         write_private_mode(seed, 7, true);
         write_cup(seed, print_x, y);
         write_pen(seed, cell.fg, cell.bg, cell.underline_color, cell.attrs);
-        write_cell(seed, cell);
+        write_cell(seed, links, cell);
         write_wide_pad_after_latch(seed, screen, print_x, x, y);
         write_private_mode(seed, 7, autowrap);
     } else {
@@ -1498,6 +1580,253 @@ mod tests {
         assert_eq!(
             replica.take_pending_progress_update(),
             Some(crate::ProgressUpdate::Clear)
+        );
+    }
+
+    fn fed(size: GridSize, bytes: &str) -> Terminal {
+        let mut terminal = Terminal::new(size);
+        Stream::new().feed(bytes.as_bytes(), &mut terminal);
+        terminal
+    }
+
+    fn replay(source: &Terminal) -> Terminal {
+        let mut replica = Terminal::new(source.size);
+        replica.set_seed_input(true);
+        Stream::new().feed(&source.synthetic_seed(), &mut replica);
+        replica.set_seed_input(false);
+        replica
+    }
+
+    fn seed_text(source: &Terminal) -> String {
+        String::from_utf8(source.synthetic_seed()).unwrap()
+    }
+
+    fn link_of(terminal: &Terminal, link: Option<HyperlinkId>) -> Option<&Hyperlink> {
+        link.map(|link| &terminal.hyperlinks[link.get()])
+    }
+
+    fn uri_at(terminal: &Terminal, x: usize, y: usize) -> Option<&str> {
+        link_of(terminal, terminal.active().grid[y].cells[x].hyperlink)
+            .map(|link| link.uri.as_str())
+    }
+
+    fn assert_same_links(source: &Terminal, replica: &Terminal) {
+        let mut groups = std::collections::HashMap::new();
+        for (from, to) in [
+            (source.active(), replica.active()),
+            (&source.primary, &replica.primary),
+        ] {
+            for (y, (from, to)) in from.grid.iter().zip(to.grid.iter()).enumerate() {
+                assert_eq!(from.wrapped, to.wrapped, "row {y} wrap");
+                for (x, (from, to)) in from.cells.iter().zip(&to.cells).enumerate() {
+                    assert_eq!(from.text(), to.text(), "text at {x},{y}");
+                    assert_eq!(
+                        link_of(source, from.hyperlink),
+                        link_of(replica, to.hyperlink),
+                        "link at {x},{y}"
+                    );
+                    let group = groups.entry(from.hyperlink).or_insert(to.hyperlink);
+                    assert_eq!(*group, to.hyperlink, "group at {x},{y}");
+                }
+            }
+        }
+        let hosts = groups.len();
+        let viewers: std::collections::HashSet<_> = groups.into_values().collect();
+        assert_eq!(viewers.len(), hosts);
+    }
+
+    #[test]
+    fn seed_keeps_adjacent_links_apart_and_writes_each_run_once() {
+        let source = fed(
+            GridSize::new(20, 3),
+            "\x1b]8;id=a;https://x.test/1\x1b\\on e\x1b]8;id=b;https://x.test/1\x1b\\two\
+             \x1b]8;;https://x.test/1\x1b\\tre\x1b]8;;https://x.test/2\x1b\\日本\
+             \x1b]8;;\x1b\\end",
+        );
+        let replica = replay(&source);
+
+        assert_same_links(&source, &replica);
+        assert_eq!(uri_at(&replica, 2, 0), Some("https://x.test/1"));
+        assert_eq!(uri_at(&replica, 13, 0), Some("https://x.test/2"));
+        assert_eq!(uri_at(&replica, 14, 0), None);
+        let cells = &replica.active().grid[0].cells;
+        assert_ne!(cells[3].hyperlink, cells[4].hyperlink);
+        assert_ne!(cells[6].hyperlink, cells[7].hyperlink);
+        assert_eq!(seed_text(&source).matches("\x1b]8;").count(), 5);
+    }
+
+    #[test]
+    fn seed_keeps_one_link_in_two_places_together() {
+        let source = fed(
+            GridSize::new(12, 3),
+            "\x1b]8;id=a;https://x.test/\x1b\\one\x1b]8;;\x1b\\ plain\
+             \x1b[3;1H\x1b]8;id=a;https://x.test/\x1b\\two\x1b]8;;\x1b\\",
+        );
+        let replica = replay(&source);
+
+        assert_same_links(&source, &replica);
+        let grid = &replica.active().grid;
+        assert!(grid[0].cells[0].hyperlink.is_some());
+        assert_eq!(grid[0].cells[0].hyperlink, grid[2].cells[0].hyperlink);
+        assert_eq!(grid[0].cells[4].hyperlink, None);
+    }
+
+    #[test]
+    fn seed_keeps_links_over_soft_wraps_and_wide_margins_on_both_screens() {
+        for open in [
+            "\x1b]8;id=w;https://x.test/w\x1b\\",
+            "\x1b]8;;https://x.test/w\x1b\\",
+        ] {
+            for text in [
+                format!("ab{open}cdefghi\x1b]8;;\x1b\\j"),
+                format!("{open}abcdef\x1b]8;;\x1b\\g"),
+                format!("abcdef{open}g\x1b]8;;\x1b\\"),
+                format!("abc{open}de界fgh界i\x1b]8;;\x1b\\j"),
+                format!("abcde\x1b]8;;https://x.test/before\x1b\\{open}界\x1b]8;;\x1b\\界"),
+                format!("abcd{open}界\x1b]8;;\x1b\\界"),
+            ] {
+                let visible = fed(GridSize::new(6, 4), &text);
+                assert_same_links(&visible, &replay(&visible));
+                assert!(visible.active().grid[0].wrapped);
+                assert!(seed_text(&visible).contains("https://x.test/w"));
+
+                let mut hidden = fed(GridSize::new(6, 4), &format!("{text}\x1b[?1049hvim"));
+                let mut replica = replay(&hidden);
+                assert_same_links(&hidden, &replica);
+                for terminal in [&mut hidden, &mut replica] {
+                    Stream::new().feed(b"\x1b[?1049l", terminal);
+                }
+                assert_same_links(&hidden, &replica);
+            }
+        }
+    }
+
+    #[test]
+    fn text_after_the_seed_joins_the_open_link_of_the_active_screen() {
+        let open = "\x1b]8;id=p;https://x.test/pen\x1b\\";
+        for bytes in [
+            open.to_owned(),
+            format!("{open}abcdef"),
+            format!("{open}ab\x1b[?7labcdefg"),
+            format!("\x1b[2;3r\x1b[?6h{open}ab"),
+            format!("\x1b[2;3r\x1b[?6habcdef{open}"),
+            format!("{open}a\x1b]8;;https://x.test/next\x1b\\"),
+            format!("\x1b]8;;https://x.test/cell\x1b\\abcdef{open}"),
+            format!("{open}abcdef\x1b]8;;\x1b\\"),
+            format!("a\x1b[?1049h{open}b"),
+            format!("{open}a\x1b[?1049h\x1b]8;;\x1b\\b"),
+        ] {
+            let mut source = fed(GridSize::new(6, 4), &bytes);
+            let mut replica = replay(&source);
+            for terminal in [&mut source, &mut replica] {
+                Stream::new().feed(b"cd", terminal);
+            }
+            assert_same_links(&source, &replica);
+            assert_eq!(
+                link_of(&replica, replica.active().cursor.hyperlink),
+                link_of(&source, source.active().cursor.hyperlink),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_keeps_a_link_at_the_limits_of_osc_8() {
+        const PAYLOAD_BYTES: usize = 2048;
+        let every_ascii: String = (' '..='~').collect();
+        let special = format!("https://x.test/{every_ascii};;\u{a0}本✓😀\u{10ffff}");
+        let every_id_character: String = (' '..='~').filter(|c| !matches!(c, ':' | ';')).collect();
+        for params in [
+            String::new(),
+            format!("id={every_id_character}"),
+            format!("foo=bar:id={every_id_character}:baz"),
+            format!("id={}", "i".repeat(1000)),
+        ] {
+            let room = PAYLOAD_BYTES - params.len() - 1 - special.len();
+            let longest = format!("{special}{}", "u".repeat(room));
+            for uri in [special.as_str(), longest.as_str()] {
+                let source = fed(
+                    GridSize::new(6, 2),
+                    &format!("\x1b]8;{params};{uri}\x07ab\x1b]8;;\x07c"),
+                );
+                assert_eq!(uri_at(&source, 0, 0), Some(uri));
+                let replica = replay(&source);
+                assert_same_links(&source, &replica);
+                assert_eq!(replica.active().grid[0].cells[3], Cell::default());
+            }
+        }
+    }
+
+    #[test]
+    fn seed_holds_no_uri_that_is_neither_painted_nor_open() {
+        let link = "\x1b]8;id=s;https://secret.test/\x1b\\abcdef\x1b]8;;\x1b\\";
+        let open = "\x1b]8;;https://secret.test/\x1b\\";
+        for bytes in [
+            format!("{link}\x1b[2J\x1b[3J"),
+            format!("{link}\r\n1\r\n2\r\n3\r\n4"),
+            format!("{link}\x1b[1;1Habcdef"),
+            format!("{open}\x1b]8;;\x1b\\"),
+            format!("\x1b[?1049h{link}\x1b[?1049l"),
+            format!("\x1b[?1047h{link}\x1b[?1047l"),
+            format!("\x1b[?47h{link}\x1b[?47l"),
+            format!("\x1b[?1049h{open}\x1b[?1049l"),
+            format!("{open}\x1b7\x1b]8;;\x1b\\a"),
+            format!("{open}\x1b[?1049h\x1b]8;;\x1b\\a"),
+            format!("\x1b[?1049h{open}\x1b7\x1b]8;;\x1b\\\x1b[?1049l"),
+        ] {
+            let source = fed(GridSize::new(6, 4), &bytes);
+            assert!(!source.hyperlinks.is_empty());
+            let seed = seed_text(&source);
+            assert!(!seed.contains("secret.test"), "{bytes:?}");
+            assert!(!seed.contains("\x1b]8;"), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_restored_cursor_in_the_viewer_carries_no_link_of_a_painted_cell() {
+        let link = "\x1b]8;;https://x.test/\x1b\\abcdef\x1b]8;;\x1b\\";
+        for (bytes, restore) in [
+            (format!("{link}\x1b7"), "\x1b8"),
+            (format!("{link}\x1b[1;1H\x1b7\x1b[2;1H"), "\x1b8"),
+            (format!("{link}\x1b[?1049h{link}"), "\x1b[?1049l"),
+            (format!("{link}\x1b[?47h{link}"), "\x1b[?47l"),
+        ] {
+            let mut source = fed(GridSize::new(6, 4), &bytes);
+            let mut replica = replay(&source);
+            for terminal in [&mut source, &mut replica] {
+                Stream::new().feed(format!("{restore}Z").as_bytes(), terminal);
+            }
+            assert_same_links(&source, &replica);
+        }
+    }
+
+    #[test]
+    fn seed_of_a_screen_without_links_is_unchanged() {
+        let source = fed(
+            GridSize::new(4, 2),
+            "ab\x1b[31mc日\x1b[?1049h\x1b[2;3H\x1b[1mé",
+        );
+        let unchanged = b"\x1bc\x1b[?2026l\x1b[?6l\x1b[?7l\x1b[?2027h\x1b(B\x1b)B\x0f\x1b[?69l\
+              \x1b[1;1H\x1b[0m\x1b[>0;97;1$v\x1b[1;2H\x1b[0m\x1b[>0;98;1$v\x1b[1;3H\
+              \x1b[0;38;5;1m\x1b[>0;99;1$v\x1b[1;4H\x1b[0;38;5;1m\x1b[X\x1b[2;1H\
+              \x1b[0;38;5;1m\x1b[>0;26085;2$v\
+              \x1b[3g\x1b[1;2r\x1b[?7h\x1b[1;4H\x1b[0m\x1b[?2027l\xe3\x80\x80\x1b[?2027h\
+              \x1b[2;1H\x1b[0m\x1b[2K\x1b[2;1H\x1b[0;38;5;1m\x1b[>0;26085;2$v\x1b[?7l\
+              \x1b[1;2r\x1b[2;3H\x1b[0;38;5;1m\x1b(B\x1b)B\x0f\x1b7\x1b(B\x1b)B\x0f\
+              \x1b[?69l\x1b[2;3H\x1b[0;38;5;1m\x1b[1 q\x1b[>0;26085$s\x1b(B\x1b)B\x0f\
+              \x1b[?1049h\x1b[?6l\x1b[?7l\x1b(B\x1b)B\x0f\x1b[?69l\x1b[2;3H\
+              \x1b[0;1;38;5;1m\x1b[>0;233;1$v\
+              \x1b[3g\x1b[1;2r\x1b[?7h\x1b[?7l\x1b[1;2r\x1b[?69l\x1b[2;4H\x1b[0;1;38;5;1m\
+              \x1b[1 q\x1b[>0;233$s\
+              \x1b[?1l\x1b[?6l\x1b[?7h\x1b[?9l\x1b[?25h\x1b[?66l\x1b[?67l\x1b[?1000l\
+              \x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1007h\
+              \x1b[?1015l\x1b[?1016l\x1b[?1035h\x1b[?2004l\x1b[?2026l\x1b[?2027h\
+              \x1b[?2033l\x1b[?5522l\
+              \x1b[2;4H\x1b[0;1;38;5;1m\x1b[2l\x1b[4l\x1b[12h\x1b[20l\x1b(B\x1b)B\x0f\
+              \x1b[>1;0$q";
+        assert_eq!(
+            source.synthetic_seed().escape_ascii().to_string(),
+            unchanged.escape_ascii().to_string()
         );
     }
 }

@@ -46,16 +46,16 @@ impl App {
         else {
             return;
         };
-        if remote.panel.as_ref() == Some(now) {
+        if remote.panel.as_deref() == Some(now) {
             return;
         }
-        let before = remote.panel.replace(now.clone());
+        let before = remote.panel.replace(Box::new(now.clone()));
         self.refresh_remote_session_card(tab, pane);
         self.mark_overview_label_dirty(OverviewTileId::new(tab, pane));
         let id = Self::session_card_id(tab, pane);
         self.session_store.name_agent(id, kind_without_report(now));
         let at = crate::localtime::wall_clock_now();
-        for delta in news_of(id, before.as_ref(), now, at) {
+        for delta in news_of(id, before.as_deref(), now, at) {
             self.apply_session_delta(delta);
         }
         if before.is_some_and(|before| before.attention) && !now.attention {

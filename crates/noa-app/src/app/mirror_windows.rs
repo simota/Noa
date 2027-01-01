@@ -215,7 +215,7 @@ impl MirroredDevice {
     fn hear(&mut self, event: MirrorEvent, desk: &mut impl Desk) -> Option<String> {
         self.is_unsupported = event == MirrorEvent::Unsupported;
         if matches!(event, MirrorEvent::Away { .. }) {
-            self.expect_no_answer();
+            self.forget_orders();
         }
         let device = &self.device;
         match event {
@@ -482,7 +482,7 @@ impl MirroredDevice {
             Step::SetPanes { tab, panes } => {
                 if let Some(here) = self.tabs.get_mut(&tab) {
                     if !split_tree::same_splits_at_any_ratio(&here.shape.panes.tree, &panes.tree) {
-                        self.dividers.forget(tab);
+                        self.dividers.forget_ratios(tab);
                     }
                     here.shape.panes.clone_from(&panes);
                     let tab = here.tab;

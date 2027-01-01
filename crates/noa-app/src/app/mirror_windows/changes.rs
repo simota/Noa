@@ -31,7 +31,7 @@ pub(in crate::app) enum HostOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked {
     Ratio { tab: HostTabId },
-    TabToNewWindow,
+    TabToNewWindow { tab: HostTabId },
     Other,
 }
 
@@ -59,27 +59,41 @@ pub(super) fn orders_over(
 
 #[derive(Default)]
 pub(super) struct OnTheWay {
-    pane: Option<HostPaneId>,
-    tab: Option<HostTabId>,
+    panes: Vec<HostPaneId>,
+    tabs: Vec<HostTabId>,
+    to_focus: Option<HostPaneId>,
 }
 
-impl OnTheWay {
-    fn is_in(&self, window: &WindowLayout) -> bool {
-        window.tabs.iter().any(|tab| {
-            self.tab == Some(tab.window_id.0)
-                || self.pane.is_some_and(|pane| tab_panes(tab).contains(&pane))
-        })
+enum Wish {
+    Ratio(SplitRatio),
+    Step {
+        focused: PaneId,
+        direction: Direction,
+    },
+}
+
+impl Wish {
+    fn ratio_in(&self, tree: &SplitTree) -> Option<SplitRatio> {
+        match self {
+            Self::Ratio(ratio) => Some(ratio.clone()),
+            Self::Step { focused, direction } => {
+                stepped_split_ratio(tree, *focused, *direction, SPLIT_RESIZE_STEP_PX)
+            }
+        }
     }
 }
 
-#[derive(Clone)]
+struct TabWish {
+    tab: HostTabId,
+    wish: Wish,
+}
+
 struct Divider {
     tab: HostTabId,
     ratio: SplitRatio,
 }
 
 struct SentRatio {
-    divider: Divider,
     window: HostWindowId,
     at: Instant,
     answered_revision: Option<u64>,
@@ -87,19 +101,43 @@ struct SentRatio {
 
 #[derive(Default)]
 pub(super) struct Dividers {
-    wanted: VecDeque<Divider>,
+    waiting: VecDeque<TabWish>,
     sent: Option<SentRatio>,
 }
 
 impl Dividers {
-    fn want(&mut self, divider: Divider) {
-        self.wanted
-            .retain(|wanted| wanted.tab != divider.tab || wanted.ratio.path != divider.ratio.path);
-        self.wanted.push_back(divider);
+    fn forget(&mut self, tab: HostTabId) {
+        self.waiting.retain(|waiting| waiting.tab != tab);
     }
 
-    pub(super) fn forget(&mut self, tab: HostTabId) {
-        self.wanted.retain(|wanted| wanted.tab != tab);
+    pub(super) fn forget_ratios(&mut self, tab: HostTabId) {
+        self.waiting
+            .retain(|waiting| waiting.tab != tab || matches!(waiting.wish, Wish::Step { .. }));
+    }
+
+    fn next_in(&mut self, tree_of: impl Fn(HostTabId) -> Option<SplitTree>) -> Option<Divider> {
+        while let Some(TabWish { tab, wish }) = self.waiting.pop_front() {
+            let Some(mut tree) = tree_of(tab) else {
+                continue;
+            };
+            let Some(mut ratio) = wish.ratio_in(&tree) else {
+                continue;
+            };
+            ratio.apply_to(&mut tree);
+            while let Some(later) = self
+                .waiting
+                .front()
+                .filter(|later| later.tab == tab)
+                .and_then(|later| later.wish.ratio_in(&tree))
+                .filter(|later| later.path == ratio.path)
+            {
+                ratio = later;
+                ratio.apply_to(&mut tree);
+                self.waiting.pop_front();
+            }
+            return Some(Divider { tab, ratio });
+        }
+        None
     }
 }
 
@@ -113,11 +151,17 @@ impl MirroredDevice {
         let change = match order {
             HostOrder::NewTab => LayoutChange::NewTab { from_pane_id },
             HostOrder::NewWindow => LayoutChange::NewWindow { from_pane_id },
-            HostOrder::Split(direction) => LayoutChange::Split {
-                from_pane_id,
-                side: pane_side(direction),
-            },
-            HostOrder::EqualizeSplits => LayoutChange::Equalize { window_id },
+            HostOrder::Split(direction) => {
+                self.dividers.forget(id);
+                LayoutChange::Split {
+                    from_pane_id,
+                    side: pane_side(direction),
+                }
+            }
+            HostOrder::EqualizeSplits => {
+                self.dividers.forget(id);
+                LayoutChange::Equalize { window_id }
+            }
             HostOrder::MoveTab(amount) => LayoutChange::MoveTab {
                 window_id,
                 by: amount as i64,
@@ -132,16 +176,21 @@ impl MirroredDevice {
                 pane_id: from_pane_id,
                 action: host_float_action(action),
             },
-            HostOrder::MovePane { target, edge } => LayoutChange::MovePane {
-                pane_id: from_pane_id,
-                target_pane_id: target.into(),
-                edge: pane_side(edge),
-            },
+            HostOrder::MovePane { target, edge } => {
+                for changed in self.host_tab_of(target).into_iter().chain([id]) {
+                    self.dividers.forget(changed);
+                }
+                LayoutChange::MovePane {
+                    pane_id: from_pane_id,
+                    target_pane_id: target.into(),
+                    edge: pane_side(edge),
+                }
+            }
         };
         let asked = match change {
             LayoutChange::MoveTabToNewWindow { .. } => {
-                self.on_the_way.tab = Some(id);
-                Asked::TabToNewWindow
+                self.on_the_way.tabs.push(id);
+                Asked::TabToNewWindow { tab: id }
             }
             _ => Asked::Other,
         };
@@ -155,25 +204,22 @@ impl MirroredDevice {
 
     pub(super) fn want_ratio(&mut self, tab: WindowId, ratio: SplitRatio) {
         if let Some((_, tab)) = self.host_place(tab) {
-            self.dividers.want(Divider { tab, ratio });
+            self.dividers.waiting.retain(|earlier| {
+                let is_same_divider = matches!(
+                    &earlier.wish,
+                    Wish::Ratio(earlier) if earlier.path == ratio.path
+                );
+                earlier.tab != tab || !is_same_divider
+            });
+            let wish = Wish::Ratio(ratio);
+            self.dividers.waiting.push_back(TabWish { tab, wish });
         }
     }
 
     pub(super) fn step_ratio(&mut self, tab: WindowId, focused: PaneId, direction: Direction) {
-        let Some((_, id)) = self.host_place(tab) else {
-            return;
-        };
-        let mut tree = self.tabs[&id].shape.panes.tree.clone();
-        let sent = self.dividers.sent.as_ref();
-        let sent = sent.filter(|sent| !self.has_arrived(sent));
-        let under_way = sent.map(|sent| &sent.divider);
-        for divider in under_way.into_iter().chain(&self.dividers.wanted) {
-            if divider.tab == id {
-                divider.ratio.apply_to(&mut tree);
-            }
-        }
-        if let Some(ratio) = stepped_split_ratio(&tree, focused, direction, SPLIT_RESIZE_STEP_PX) {
-            self.dividers.want(Divider { tab: id, ratio });
+        if let Some((_, tab)) = self.host_place(tab) {
+            let wish = Wish::Step { focused, direction };
+            self.dividers.waiting.push_back(TabWish { tab, wish });
         }
     }
 
@@ -187,16 +233,16 @@ impl MirroredDevice {
             }
             let next = sent.at + BETWEEN_TWO_RATIOS;
             if now < next {
-                return (!self.dividers.wanted.is_empty()).then_some(next);
+                return (!self.dividers.waiting.is_empty()).then_some(next);
             }
         }
-        while let Some(divider) = self.dividers.wanted.pop_front() {
-            let path: Vec<SplitChild> = divider.ratio.path.iter().map(split_child).collect();
-            let tab = divider.tab;
-            if let Some(params) = self.mirror.divider_change(tab, &path, divider.ratio.ratio) {
+        let tabs = &self.tabs;
+        let tree_of = |tab| Some(tabs.get(&tab)?.shape.panes.tree.clone());
+        while let Some(Divider { tab, ratio }) = self.dividers.next_in(tree_of) {
+            let path: Vec<SplitChild> = ratio.path.iter().map(split_child).collect();
+            if let Some(params) = self.mirror.divider_change(tab, &path, ratio.ratio) {
                 self.dividers.sent = Some(SentRatio {
                     window: params.window_group_id.0,
-                    divider,
                     at: now,
                     answered_revision: None,
                 });
@@ -229,7 +275,7 @@ impl MirroredDevice {
                 (sent, _) => *sent = None,
             }
             if result.is_err() {
-                self.dividers.wanted.clear();
+                self.dividers.forget(tab);
                 if let Some(here) = self.tabs.get(&tab) {
                     desk.stop_divider_drag(here.tab);
                 }
@@ -238,14 +284,20 @@ impl MirroredDevice {
         let applied = match result {
             Ok(applied) => applied,
             Err(error) => {
-                if asked == Asked::TabToNewWindow {
-                    self.on_the_way.tab = None;
+                if let Asked::TabToNewWindow { tab } = asked {
+                    let tabs = &mut self.on_the_way.tabs;
+                    if let Some(at) = tabs.iter().position(|waiting| *waiting == tab) {
+                        tabs.remove(at);
+                    }
                 }
                 return said_of(&self.device, error);
             }
         };
-        let pane = applied.pane_id?;
-        self.on_the_way.pane = Some(pane.0);
+        let pane = applied.pane_id?.0;
+        self.on_the_way.to_focus = Some(pane);
+        if self.mirror.local_pane(pane).is_none() {
+            self.on_the_way.panes.push(pane);
+        }
         let waiting = std::mem::take(&mut self.not_chosen).into_values().collect();
         let chosen = self.keep_the_chosen(waiting);
         let refused = (!chosen.is_empty())
@@ -256,35 +308,43 @@ impl MirroredDevice {
     }
 
     pub(super) fn choose_windows_with_what_was_ordered(&mut self, windows: &[WindowLayout]) {
-        let Chosen::Only(chosen) = &mut self.chosen else {
-            return;
-        };
+        let OnTheWay { panes, tabs, .. } = &mut self.on_the_way;
         for window in windows {
-            if self.on_the_way.is_in(window) && chosen.insert(window.window_group_id.0) {
-                self.on_the_way.tab = None;
+            let panes_here: Vec<HostPaneId> = window.tabs.iter().flat_map(tab_panes).collect();
+            let has_tab = |id: &HostTabId| window.tabs.iter().any(|tab| tab.window_id.0 == *id);
+            let was_ordered =
+                panes.iter().any(|pane| panes_here.contains(pane)) || tabs.iter().any(has_tab);
+            let is_new_here = match &mut self.chosen {
+                Chosen::All => true,
+                Chosen::Only(chosen) => was_ordered && chosen.insert(window.window_group_id.0),
+            };
+            panes.retain(|pane| !panes_here.contains(pane));
+            if is_new_here {
+                tabs.retain(|tab| !has_tab(tab));
             }
         }
     }
 
     pub(super) fn focus_the_ordered_pane(&mut self, desk: &mut impl Desk) {
-        let here = self.on_the_way.pane.and_then(|pane| {
+        let here = self.on_the_way.to_focus.and_then(|pane| {
             let local = self.mirror.local_pane(pane)?;
             Some((*self.tab_of_pane.get(&local)?, local))
         });
         if let Some((tab, pane)) = here {
-            self.on_the_way.pane = None;
+            self.on_the_way.to_focus = None;
             desk.focus_ordered_pane(tab, pane);
         }
-    }
-
-    pub(super) fn expect_no_answer(&mut self) {
-        self.on_the_way = OnTheWay::default();
-        self.dividers.sent = None;
     }
 
     pub(super) fn forget_orders(&mut self) {
         self.on_the_way = OnTheWay::default();
         self.dividers = Dividers::default();
+    }
+
+    fn host_tab_of(&self, pane: HostPaneId) -> Option<HostTabId> {
+        let mut tabs = self.mirror.windows().flat_map(|window| &window.tabs);
+        let tab = tabs.find(|tab| tab_panes(tab).contains(&pane))?;
+        Some(tab.window_id.0)
     }
 
     fn host_place(&self, tab: WindowId) -> Option<(HostWindowId, HostTabId)> {

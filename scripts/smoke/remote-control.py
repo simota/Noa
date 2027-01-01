@@ -815,6 +815,30 @@ class Smoke:
         self.full_tab = [opened, split]
         return f"home and its mirror have the tabs {now}, mini still has {listed}"
 
+    def each_pane_takes_its_own_input(self, *hosts):
+        office = self.office.half
+        panes = {(host.name, pane): (host, pid) for host in hosts for pane, pid in host.half.pids().items()}
+        markers = {place: secrets.token_hex(8) for place in panes}
+        for (name, pane), marker in markers.items():
+            office.types(panes[name, pane][0], pane, f"echo {typed_apart(marker)}-$$")
+
+        def screens():
+            return {(host.name, pane): text for host in hosts for pane, text in office.screens(host).items()}
+
+        def without_their_marker():
+            shown = screens()
+            return [
+                place for place, (_, pid) in panes.items() if f"{markers[place]}-{pid}" not in shown.get(place, "")
+            ]
+        with contextlib.suppress(Failed):
+            until("the markers", lambda: not without_their_marker())
+        silent = without_their_marker()
+        check(not silent, f"the panes {silent} do not show the marker and the pid of their own shell")
+        for (_, pane), (host, _) in panes.items():
+            office.runs(host, pane)
+        strays = astray(markers, screens())
+        check(not strays, f"what was typed into one pane is in another: {strays}")
+
     def many_panes_take_their_own_input(self):
         home, office = self.home.half, self.office.half
         self.full_tab.append(self.pane_made_by("split-right", self.full_tab[-1]))
@@ -832,20 +856,11 @@ class Smoke:
             len(pids) == PANES and sizes[-1] == PANES_OF_A_FULL_TAB and sizes[-2] < PANES_OF_A_FULL_TAB,
             f"the tabs of home hold {sizes} panes",
         )
-        markers = {pane: secrets.token_hex(8) for pane in pids}
-        for pane, marker in markers.items():
-            office.types(self.home, pane, f"echo {typed_apart(marker)}-$$")
-
-        def without_their_marker():
-            shown = office.screens(self.home)
-            return [pane for pane in pids if f"{markers[pane]}-{pids[pane]}" not in shown.get(pane, "")]
-        with contextlib.suppress(Failed):
-            until("the markers", lambda: not without_their_marker())
-        silent = without_their_marker()
-        check(not silent, f"the panes {silent} do not show the marker and the pid of their own shell")
-        strays = astray(markers, office.screens(self.home))
-        check(not strays, f"what was typed into one pane is in another: {strays}")
-        return f"{len(pids)} panes in 2 windows with tabs of {sizes}, each with its own marker from its own shell"
+        self.each_pane_takes_its_own_input(self.home, self.mini)
+        return (
+            f"{len(pids)} panes in 2 windows with tabs of {sizes}; each of them and the pane of mini has "
+            f"its own marker alone, from its own shell"
+        )
 
     def a_closed_pane_ends_on_its_host(self):
         home, office = self.home.half, self.office.half

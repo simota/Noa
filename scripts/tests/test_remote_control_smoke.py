@@ -36,6 +36,12 @@ class RemoteControlSmoke(unittest.TestCase):
         )
         return int(started.stdout)
 
+    def says(self, shell, command):
+        done = subprocess.run(
+            [shell, "-c", command], env={"HOME": str(self.path)}, capture_output=True, text=True, check=True,
+        )
+        return done.stdout
+
     def test_only_what_the_run_started_is_ended(self):
         log = self.path / "log"
         log.touch()
@@ -107,8 +113,15 @@ class RemoteControlSmoke(unittest.TestCase):
         command = f"echo {smoke.typed_apart(marker)}"
         self.assertNotIn(marker, command)
         for shell in ("/bin/sh", "/bin/zsh"):
-            said = subprocess.run([shell, "-c", command], capture_output=True, text=True, check=True).stdout
-            self.assertEqual(said, f"{marker}\n")
+            self.assertEqual(self.says(shell, command), f"{marker}\n")
+
+    def test_a_shell_of_a_test_reads_no_startup_file_of_the_person_who_runs_it(self):
+        theirs = self.path / "theirs"
+        theirs.mkdir()
+        (theirs / ".zshenv").write_text("echo from-zshenv\n")
+        for variable in ("HOME", "ZDOTDIR"):
+            with mock.patch.dict(os.environ, {variable: str(theirs)}):
+                self.assertEqual(self.says("/bin/zsh", "echo done"), "done\n")
 
     def test_a_marker_in_the_pane_of_another_is_astray_typed_or_printed(self):
         markers = {1: "aaaaaaaa", 2: "bbbbbbbb"}
@@ -116,6 +129,42 @@ class RemoteControlSmoke(unittest.TestCase):
         self.assertEqual(smoke.astray(markers, own), [])
         self.assertEqual(smoke.astray(markers, own | {2: "bbbbbbbb aaaaaaaa"}), [(1, 2)])
         self.assertEqual(smoke.astray(markers, own | {1: 'aaaaaaaa echo bbbb""bbbb'}), [(2, 1)])
+
+    def test_input_that_also_reaches_a_pane_of_another_host_is_astray(self):
+        pids = {"home": {1: 1001, 2: 1002}, "mini": {1: 2001}}
+        home, mini = (
+            SimpleNamespace(name=name, half=SimpleNamespace(pids=lambda panes=panes: panes))
+            for name, panes in pids.items()
+        )
+
+        class Viewer:
+            runs = smoke.ViewerOfWindows.runs
+
+            def __init__(self, copied=None, to=None):
+                self.shown = {name: dict.fromkeys(panes, "") for name, panes in pids.items()}
+                self.copied, self.to, self.on_the_way = copied, to, {}
+
+            def types(self, host, pane, text):
+                for taken in (*self.on_the_way.pop((host.name, pane), ()), text):
+                    said = taken.removeprefix("echo ").replace('""', "").replace("$$", str(pids[host.name][pane]))
+                    self.shown[host.name][pane] += f"{taken}\n{said}\n"
+                if (host.name, pane) == self.copied:
+                    self.on_the_way[self.to] = [text]
+
+            def screens(self, host):
+                return dict(self.shown[host.name])
+
+            def shows(self, host, pane, text):
+                assert text in self.shown[host.name][pane]
+
+        run = smoke.Smoke(None)
+        run.office = SimpleNamespace(half=Viewer())
+        run.each_pane_takes_its_own_input(home, mini)
+        for copied, to in ((("home", 1), ("mini", 1)), (("mini", 1), ("home", 1)), (("home", 2), ("home", 1))):
+            run.office.half = Viewer(copied, to)
+            with self.assertRaises(smoke.Failed) as failure:
+                run.each_pane_takes_its_own_input(home, mini)
+            self.assertIn(f"in another: [({copied}, {to})]", str(failure.exception))
 
     def test_a_process_runs_until_it_ends_and_its_pid_may_be_given_again(self):
         with subprocess.Popen(["/bin/sleep", "600"]) as sleeper:

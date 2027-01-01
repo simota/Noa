@@ -5,6 +5,7 @@ use crossbeam_channel::{Receiver, Sender};
 use noa_core::GridSize;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use crate::data::FlowGate;
 use crate::reader::{spawn_reader, spawn_waiter};
 use crate::shell_integration;
 use crate::writer::PtyWriter;
@@ -79,6 +80,7 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     writer: PtyWriter,
     event_rx: Receiver<PtyEvent>,
+    gate: std::sync::Arc<FlowGate>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     child_pid: Option<u32>,
     started_at: std::time::Instant,
@@ -177,6 +179,7 @@ impl Pty {
         let (tx, event_rx) = pty_event_channel();
         let reader = spawn_reader(reader, poll_fd, nonblocking, tx.clone())
             .map_err(|e| PtyError::SpawnThread(e.to_string()))?;
+        let gate = reader.gate();
         let exited_at = std::sync::Arc::default();
         spawn_waiter(child, tx, reader, std::sync::Arc::clone(&exited_at))
             .map_err(|e| PtyError::SpawnThread(e.to_string()))?;
@@ -188,6 +191,7 @@ impl Pty {
             master,
             writer,
             event_rx,
+            gate,
             killer,
             child_pid,
             started_at,
@@ -227,6 +231,10 @@ impl Pty {
     /// Receiver for the PTY's output/lifecycle events.
     pub fn event_rx(&self) -> &Receiver<PtyEvent> {
         &self.event_rx
+    }
+
+    pub fn limit_read_ahead(&self, bytes: Option<usize>) {
+        self.gate.limit_read_ahead(bytes);
     }
 
     /// A cloneable, sendable handle for writing input to the PTY.

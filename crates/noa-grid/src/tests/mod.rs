@@ -97,6 +97,7 @@ include!("print_overwrite.rs");
 include!("erase_set_from.rs");
 include!("occupancy_watermark.rs");
 include!("scrollback_snapshot.rs");
+include!("history_rows.rs");
 
 include!("line_batch.rs");
 include!("repeat_char.rs");

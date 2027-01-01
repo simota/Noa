@@ -296,6 +296,12 @@ pub(crate) struct TrackedCopyModePoints {
     pub(crate) cursor_was_evicted: bool,
     pub(crate) anchor_was_evicted: bool,
 }
+
+pub(crate) struct ReplacedHistory {
+    pub(crate) rows_retained: usize,
+    pub(crate) row_number_shift: usize,
+}
+
 mod edit;
 mod line_batch;
 mod print;
@@ -718,7 +724,7 @@ impl Screen {
     // ── Kitty graphics placements ───────────────────────────────────
 
     /// Session-absolute row of grid row 0 (the top of the live area).
-    fn live_area_abs_top(&self) -> usize {
+    pub(crate) fn live_area_abs_top(&self) -> usize {
         self.rows_evicted + self.scrollback.len()
     }
 }

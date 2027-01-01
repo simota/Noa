@@ -118,6 +118,115 @@ impl Screen {
         dropped
     }
 
+    pub(crate) fn history_rows_before(&self, end: usize, max_bytes: usize) -> Vec<Row> {
+        let end = end.min(self.live_area_abs_top());
+        let mut rows = Vec::new();
+        let mut spent = 0;
+        for y in (0..end.saturating_sub(self.rows_evicted)).rev() {
+            let Some(row) = self.scrollback.row(y) else {
+                break;
+            };
+            spent += crate::snapshot::encoded_row_size(&row);
+            if spent > max_bytes && !rows.is_empty() {
+                break;
+            }
+            rows.push(row);
+        }
+        rows.reverse();
+        rows
+    }
+
+    pub(crate) fn replace_history_before(
+        &mut self,
+        end: usize,
+        rows: Vec<Row>,
+    ) -> Option<ReplacedHistory> {
+        let replaced = end.checked_sub(self.rows_evicted)?;
+        let inserted = rows.len();
+        if replaced == 0 && inserted == 0 {
+            return None;
+        }
+
+        let moved_row = |y: usize| {
+            let moved = (y + inserted).checked_sub(replaced)?;
+            let is_still_there = y >= replaced
+                || self
+                    .scrollback
+                    .row(y)
+                    .is_some_and(|old| Self::has_same_text(&old, &rows[moved]));
+            is_still_there.then_some(moved)
+        };
+        let moved_point =
+            |point: SelectionPoint| moved_row(point.y).map(|y| SelectionPoint::new(point.x, y));
+        let selection = self.selection.and_then(|selection| {
+            let (first, last) = selection.normalized();
+            (first.y..replaced.min(last.y + 1))
+                .all(|y| moved_row(y).is_some())
+                .then_some(())?;
+            Some(Selection::new(
+                moved_point(selection.anchor)?,
+                moved_point(selection.focus)?,
+            ))
+        });
+        let copy_mode_cursor = self.copy_mode_cursor.and_then(moved_point);
+        let copy_mode_anchor = self.copy_mode_anchor.and_then(moved_point);
+        let keeps_copy_mode_points = copy_mode_cursor.is_some() == self.copy_mode_cursor.is_some()
+            && copy_mode_anchor.is_some() == self.copy_mode_anchor.is_some();
+        let search_anchor = self.search_anchor();
+
+        let history_len = self.scrollback.len();
+        let mut history = rows;
+        self.scrollback
+            .for_each_row(replaced..history_len, |_, row| history.push(row.clone()));
+        self.scrollback.clear();
+        self.scrollback.prepend_rows(&history);
+        let evicted = history.len() - self.scrollback.len();
+
+        let numbers_in_use = history_len + self.grid.len();
+        let row_number_shift = numbers_in_use + inserted - replaced;
+        self.rows_evicted += numbers_in_use;
+        for placement in &mut self.kitty_placements {
+            placement.anchor_abs_row += row_number_shift;
+        }
+        self.prune_evicted_placements();
+        self.selection = selection;
+        if keeps_copy_mode_points {
+            self.copy_mode_cursor = copy_mode_cursor;
+            self.copy_mode_anchor = copy_mode_anchor;
+        } else {
+            self.invalidate_coordinate_space();
+        }
+        self.scroll_shift = 0;
+        self.note_scrollback_evictions(evicted);
+
+        if !self.search.query().is_empty() {
+            let moved = |point: SelectionPoint| {
+                let y = (point.y + inserted).saturating_sub(replaced + evicted);
+                SelectionPoint::new(point.x, y)
+            };
+            let anchor = match search_anchor {
+                SearchAnchor::Backward(point) => SearchAnchor::Backward(moved(point)),
+                SearchAnchor::Forward(point) => SearchAnchor::Forward(moved(point)),
+            };
+            let query = self.search.query().to_owned();
+            let matches = self.compute_search_matches(&query);
+            self.search.set_query(query, matches, anchor);
+        }
+
+        Some(ReplacedHistory {
+            rows_retained: inserted.saturating_sub(evicted),
+            row_number_shift,
+        })
+    }
+
+    fn has_same_text(a: &Row, b: &Row) -> bool {
+        a.cells.len() == b.cells.len()
+            && a.cells
+                .iter()
+                .zip(&b.cells)
+                .all(|(a, b)| a.ch == b.ch && a.combining() == b.combining())
+    }
+
     fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {
         let mut staging = Screen::with_scrollback(cols, 1, true);
         staging.set_scrollback_limit_bytes(usize::MAX);

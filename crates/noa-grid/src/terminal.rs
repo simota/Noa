@@ -13,7 +13,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::cell::{Hyperlink, HyperlinkId};
+use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
 use crate::charset::CharsetState;
 use crate::cursor::CursorStyle;
 use crate::kitty::ImageStore;
@@ -26,7 +26,7 @@ use crate::osc::{
 use crate::screen::Screen;
 use crate::search::SearchMatch;
 use crate::selection::SelectionPoint;
-use crate::snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
+use crate::snapshot::{HistoryPage, HistoryRows, ScrollbackSnapshot, ScrollbackSnapshotInput};
 use noa_core::{GridSize, Point};
 use noa_vt::{EraseDisplay, SgrAttr};
 
@@ -57,6 +57,22 @@ const _: () = assert!(HYPERLINK_REGISTRY_CAP < u16::MAX as usize);
 /// pruned first; if every mark is still reachable, the oldest is evicted.
 pub(crate) const SHELL_MARK_CAP: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPosition {
+    space: u64,
+    live_top: usize,
+}
+
+impl HistoryPosition {
+    pub const fn space(self) -> u64 {
+        self.space
+    }
+
+    pub const fn live_top(self) -> usize {
+        self.live_top
+    }
+}
+
 pub struct Terminal {
     pub primary: Screen,
     /// Alternate screen — populated in inc≥2.
@@ -71,6 +87,7 @@ pub struct Terminal {
     /// row numbers. Operations that rebuild or collapse the coordinate space
     /// advance it so remote clients can discard every cached row atomically.
     grid_coordinate_generation: u64,
+    history_space: u64,
     pub modes: ModeState,
     /// G0/G1 designation + active (GL) slot for `SCS`/`SO`/`SI`.
     charset: CharsetState,
@@ -272,6 +289,7 @@ impl Terminal {
             active_is_alt: false,
             screen_generation: 0,
             grid_coordinate_generation: 0,
+            history_space: 0,
             modes: ModeState::defaults(),
             charset: CharsetState::default(),
             rep_source: None,
@@ -348,6 +366,10 @@ impl Terminal {
 
     fn invalidate_grid_coordinate_space(&mut self) {
         self.grid_coordinate_generation = self.grid_coordinate_generation.wrapping_add(1);
+    }
+
+    fn start_new_history_space(&mut self) {
+        self.history_space += 1;
     }
 
     /// Set the cursor style DECSCUSR 0 resets to, and apply it immediately as
@@ -559,6 +581,7 @@ impl Terminal {
             .primary
             .prepend_plain_text_history(text, trailing_wrapped);
         if inserted > 0 {
+            self.start_new_history_space();
             self.invalidate_grid_coordinate_space();
             for mark in &mut self.shell_marks {
                 mark.point.y = mark.point.y.saturating_add(inserted);
@@ -666,15 +689,28 @@ impl Terminal {
     /// being replayed as VT input, so nothing in the snapshot can move the
     /// cursor, change the title, or otherwise act on the live session.
     pub fn restore_scrollback_snapshot(&mut self, snapshot: ScrollbackSnapshot) -> usize {
+        if snapshot.rows.is_empty() {
+            return 0;
+        }
+
+        let rows = self.rows_with_registered_links(snapshot);
+        let inserted = self.primary.prepend_row_history(rows);
+        if inserted > 0 {
+            self.start_new_history_space();
+            self.invalidate_grid_coordinate_space();
+            for mark in &mut self.shell_marks {
+                mark.point.y = mark.point.y.saturating_add(inserted);
+            }
+        }
+        inserted
+    }
+
+    fn rows_with_registered_links(&mut self, snapshot: ScrollbackSnapshot) -> Vec<Row> {
         let ScrollbackSnapshot {
             mut rows,
             hyperlinks,
             ..
         } = snapshot;
-        if rows.is_empty() {
-            return 0;
-        }
-
         // Unconditional, including for an empty table: skipping the pass would
         // leave any surviving id pointing into *this* terminal's registry,
         // where it names an unrelated URI.
@@ -689,15 +725,68 @@ impl Terminal {
                 }
             }
         }
+        rows
+    }
 
-        let inserted = self.primary.prepend_row_history(rows);
-        if inserted > 0 {
-            self.invalidate_grid_coordinate_space();
-            for mark in &mut self.shell_marks {
-                mark.point.y = mark.point.y.saturating_add(inserted);
-            }
+    pub fn history_position(&self) -> HistoryPosition {
+        HistoryPosition {
+            space: self.history_space,
+            live_top: self.primary.live_area_abs_top(),
         }
-        inserted
+    }
+
+    pub fn history_page(&self, space: u64, end: usize, max_bytes: usize) -> HistoryPage {
+        if space != self.history_space {
+            return HistoryPage::OtherSpace;
+        }
+        let rows = self.primary.history_rows_before(end, max_bytes);
+        if rows.is_empty() {
+            return HistoryPage::NothingOlder;
+        }
+        HistoryPage::Rows(HistoryRows {
+            first: end.min(self.primary.live_area_abs_top()) - rows.len(),
+            rows,
+            cols: self.primary.cols,
+            hyperlinks: self.hyperlinks.clone(),
+            max_bytes,
+        })
+    }
+
+    pub fn insert_history_before(
+        &mut self,
+        position: HistoryPosition,
+        oldest_page_first: Vec<ScrollbackSnapshot>,
+    ) -> Option<usize> {
+        let cols = usize::from(self.primary.cols);
+        let has_other_width = |page: &ScrollbackSnapshot| {
+            usize::from(page.cols) != cols || page.rows.iter().any(|row| row.cells.len() > cols)
+        };
+        if position.space != self.history_space
+            || position.live_top > self.primary.live_area_abs_top()
+            || oldest_page_first.iter().any(has_other_width)
+        {
+            return None;
+        }
+        if position.live_top < self.primary.rows_evicted() {
+            return Some(0);
+        }
+
+        let mut rows = Vec::new();
+        for page in oldest_page_first {
+            rows.extend(self.rows_with_registered_links(page));
+        }
+        for row in &mut rows {
+            row.cells.resize(cols, Cell::default());
+        }
+        let Some(replaced) = self.primary.replace_history_before(position.live_top, rows) else {
+            return Some(0);
+        };
+        self.start_new_history_space();
+        self.invalidate_grid_coordinate_space();
+        for mark in &mut self.shell_marks {
+            mark.point.y += replaced.row_number_shift;
+        }
+        Some(replaced.rows_retained)
     }
 
     /// Drop the oldest `count` rows of the primary screen's scrollback — the
@@ -830,6 +919,7 @@ impl Terminal {
             return false;
         }
 
+        self.start_new_history_space();
         self.invalidate_grid_coordinate_space();
 
         let at_prompt = self.cursor_is_at_prompt();
@@ -887,6 +977,7 @@ impl Terminal {
     }
 
     pub fn clear_scrollback(&mut self) {
+        self.start_new_history_space();
         if self.primary.scrollback_len() > 0 {
             self.invalidate_grid_coordinate_space();
         }
@@ -947,6 +1038,11 @@ impl Terminal {
     pub fn resize(&mut self, size: GridSize) {
         let columns_changed = size.cols != self.size.cols;
         let active_next_before = self.active_next_row();
+        let takes_history_back =
+            size.rows > self.primary.rows && self.primary.cursor.y + 1 == self.primary.rows;
+        if columns_changed || takes_history_back {
+            self.start_new_history_space();
+        }
         if columns_changed {
             self.invalidate_grid_coordinate_space();
         }

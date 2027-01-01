@@ -283,8 +283,9 @@ def first_difference(local, mirrored):
     if rows[0] != rows[1]:
         return f"{rows[1]} rows for {rows[0]}"
     for number, (there, here) in enumerate(zip(local["rows"], mirrored["rows"])):
-        if there["wrapped"] != here["wrapped"]:
-            return f"row {number} of {rows[0]} is wrapped on one side"
+        for mark, said in (("wrapped", "is wrapped"), ("endsWithWidePad", "ends with the filler of a wide character")):
+            if there[mark] != here[mark]:
+                return f"row {number} of {rows[0]} {said} on one side"
         if there["runs"] != here["runs"]:
             pairs = zip(there["runs"] + [None], here["runs"] + [None])
             run = next((pair for pair in pairs if pair[0] != pair[1]))
@@ -293,6 +294,10 @@ def first_difference(local, mirrored):
 
 
 class Feel(smoke.Smoke):
+    def __init__(self, world):
+        super().__init__(world)
+        self.runs = {}
+
     def devices_join(self):
         self.home, self.mini, self.office = (smoke.Device(self.world, name) for name in ("home", "mini", "office"))
         for device in (self.home, self.mini, self.office):
@@ -318,19 +323,25 @@ class Feel(smoke.Smoke):
         for pane in both.values():
             pane.types(f"stty -icanon; echo {smoke.typed_apart(ready)}; cat > /dev/null")
             pane.shows(ready)
-        times = {name: [] for name in both}
+        self.runs |= {name: [] for name in both}
         for _ in range(KEYS // KEYS_IN_A_ROW):
             for name, pane in both.items():
-                times[name] += pane.ask("echoed", "echo", KEYS_IN_A_ROW)["milliseconds"]
-        adds = [mirrored - local for mirrored, local in zip(times["mirrored"], times["local"])]
+                self.runs[name] += pane.ask("echoed", "echo", KEYS_IN_A_ROW)["milliseconds"]
+
+    @staticmethod
+    def judge_echo(times):
+        adds = [mirrored - local for mirrored, local in zip(times.get("mirrored", []), times.get("local", []))]
         for name, values in (times | {"adds": adds}).items():
-            print(
-                f"  {name}: p50 {percentile(values, 50):.2f}, p95 {percentile(values, 95):.2f}, "
-                f"max {max(values):.2f} ms of {len(values)} keys"
-            )
-        rows = [percentile(adds[at:at + KEYS_IN_A_ROW], 95) for at in range(0, KEYS, KEYS_IN_A_ROW)]
+            if values:
+                print(
+                    f"  {name}: p50 {percentile(values, 50):.2f}, p95 {percentile(values, 95):.2f}, "
+                    f"max {max(values):.2f} ms of {len(values)} keys"
+                )
+        if not adds:
+            return []
+        rows = [percentile(adds[at:at + KEYS_IN_A_ROW], 95) for at in range(0, len(adds), KEYS_IN_A_ROW)]
         print(f"  p95 added in each row of {KEYS_IN_A_ROW} keys: {listed(rows)} ms")
-        return times, [Check(f"echo: p95 added to {KEYS} keys", percentile(adds, 95), ECHO_ADDS_AT_MOST, "ms")]
+        return [Check(f"echo: p95 added to {len(adds)} keys", percentile(adds, 95), ECHO_ADDS_AT_MOST, "ms")]
 
     def flood(self, pane, seen_in):
         pane.types(f"sh {self.flood_program}")
@@ -358,11 +369,12 @@ class Feel(smoke.Smoke):
         ))
         self.flood_program.write_text(f"exec cat {f'{lines} ' * TIMES_THE_FLOOD_REPEATS}\n")
         office = self.office.half
+        runs = self.runs
         keys = self.mirrored.ask("echoed", "echo", KEYS_OVER_THE_SLOW_LINE)["milliseconds"]
+        runs["a key and its echo over the slow line"] = keys
         self.stop_from_the_viewer()
-        print(f"  a key and its echo over the slow line: {listed(keys)} ms")
         smoke.check(min(keys) >= ROUND_TRIP * 1000, "the line is faster than it says")
-        runs = {"began while mirrored": [], "began before": [], "host after ⌃C": [], "next one": []}
+        runs |= {"began while mirrored": [], "began before": [], "host after ⌃C": [], "next one": []}
         for _ in range(INTERRUPTS):
             self.flood(self.mirrored, self.mirrored)
             runs["began while mirrored"].append(self.stop_from_the_viewer()[0])
@@ -378,13 +390,17 @@ class Feel(smoke.Smoke):
             runs["host after ⌃C"].append(host)
             self.flood(self.mirrored, self.mirrored)
             runs["next one"].append(self.stop_from_the_viewer()[0])
+
+    @staticmethod
+    def judge_interrupt(runs):
         for name, values in runs.items():
-            print(f"  {name}: {listed(values)} ms")
-        return runs, [
-            Check("⌃C, began while mirrored: until still", max(runs["began while mirrored"]), STOPS_WITHIN, "ms"),
-            Check("⌃C, began before: after the host", max(runs["began before"]), STOPS_WITHIN, "ms"),
-            Check("⌃C, the one after it: until still", max(runs["next one"]), STOPS_WITHIN, "ms"),
-        ]
+            print(f"  {name}: {listed(values)} ms" if values else f"  {name}: none")
+        limited = {
+            "began while mirrored": "⌃C, began while mirrored: until still",
+            "began before": "⌃C, began before: after the host",
+            "next one": "⌃C, the one after it: until still",
+        }
+        return [Check(what, max(runs[name]), STOPS_WITHIN, "ms") for name, what in limited.items() if runs.get(name)]
 
     def idle(self):
         for host in (self.home.half, self.mini.half):
@@ -396,7 +412,11 @@ class Feel(smoke.Smoke):
         halves = {"viewer": self.office.half, "host": self.home.half, "local": self.mini.half}
         before = {name: usage(half.process.pid) for name, half in halves.items()}
         time.sleep(IDLE_FOR)
-        runs = {name: used_between(before[name], usage(half.process.pid)) for name, half in halves.items()}
+        for name, half in halves.items():
+            self.runs[name] = used_between(before[name], usage(half.process.pid))
+
+    @staticmethod
+    def judge_idle(runs):
         for name, used in runs.items():
             woke = ", ".join(
                 f"{thread} ×{of['threads']} {of['milliseconds']} ms"
@@ -406,8 +426,10 @@ class Feel(smoke.Smoke):
                 f"  {name}: {used['milliseconds']} ms CPU and {used['switches']} context switches in {IDLE_FOR} s, "
                 f"{used['threads']} threads; woke: {woke or 'none'}"
             )
+        if len(runs) < 3:
+            return []
         times = times_the_local_without_the_loop_for_orders(runs)
-        return runs, [Check(f"idle: CPU of {PANES} mirrored panes to local", times, SAME_ORDER, "×")]
+        return [Check(f"idle: CPU of {PANES} mirrored panes to local", times, SAME_ORDER, "×")]
 
     def screen(self):
         flooded, program = self.world.path / "flooded", self.world.path / "sequence"
@@ -417,7 +439,7 @@ class Feel(smoke.Smoke):
         program.write_text(SEQUENCE_PROGRAM.format(
             **pieces, flooded=flooded, size="{1} {0}".format(*SCREEN_AFTER_THE_RESIZE),
         ))
-        both, pictures = (self.local, self.mirrored), {}
+        both, pictures = (self.local, self.mirrored), self.runs
         for pane in both:
             pane.types(f"sh {program}")
             pane.shows("in the alternate screen")
@@ -441,10 +463,13 @@ class Feel(smoke.Smoke):
             pane.types("")
             pane.shows(r"(?m)^and a second line\s*$")
         pictures["flood, scrolling, paste"] = self.picture()
+
+    @staticmethod
+    def judge_screen(pictures):
         found = [difference for _, difference in pictures.values() if difference]
         for when, (rows, difference) in pictures.items():
             print(f"  {when}: {difference or 'equal'}, {rows} rows")
-        return pictures, [Check(f"same screen: pictures that differ, of {len(pictures)}", len(found), 0, "")]
+        return [Check(f"same screen: pictures that differ, of {len(pictures)}", len(found), 0, "")]
 
     def picture(self):
         def compare():
@@ -455,8 +480,8 @@ class Feel(smoke.Smoke):
         return compare()
 
     PARTS = {
-        "echo": (World, echo), "interrupt": (SlowWorld, interrupt), "idle": (World, idle),
-        "screen": (SlowWorld, screen),
+        "echo": (World, echo, judge_echo), "interrupt": (SlowWorld, interrupt, judge_interrupt),
+        "idle": (World, idle, judge_idle), "screen": (SlowWorld, screen, judge_screen),
     }
 
 
@@ -465,26 +490,30 @@ def listed(values):
 
 
 def measure(name, programs, deadline):
-    kind, part = Feel.PARTS[name]
+    kind, part, judge = Feel.PARTS[name]
     load = os.getloadavg()[0]
     print(f"{name}: 1-minute load {load:.1f}, {CORES} cores", flush=True)
-    runs = None
+    runs, broken_off = {}, None
     try:
         signal.setitimer(signal.ITIMER_REAL, max(0.001, deadline - time.monotonic()))
         with smoke.temporary_world(kind, programs) as world:
             feel = Feel(world)
+            runs = feel.runs
             feel.devices_join()
-            runs, checks = part(feel)
+            part(feel)
     except (smoke.Failed, smoke.OutOfTime, OSError, subprocess.SubprocessError) as failure:
-        print(f"  {failure}")
-        checks = [Check(f"{name}: broken off", math.inf, 0, "")]
+        broken_off = str(failure)
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
+    checks = judge(runs)
+    if broken_off is not None:
+        print(f"  broken off after the runs above: {broken_off}")
+        checks = [check for check in checks if not check.holds()] + [Check(f"{name}: broken off", math.inf, 0, "")]
     load_after = os.getloadavg()[0]
     print(f"  1-minute load after it {load_after:.1f}", flush=True)
     verdicts = [verdict(check.holds(), max(load, load_after), CORES) for check in checks]
     return {
-        "part": name, "load": load, "loadAfter": load_after, "runs": runs,
+        "part": name, "load": load, "loadAfter": load_after, "runs": runs, "brokenOff": broken_off,
         "checks": [
             {"what": check.what, "measured": None if math.isinf(check.measured) else check.measured,
              "limit": check.limit, "unit": check.unit, "verdict": said}

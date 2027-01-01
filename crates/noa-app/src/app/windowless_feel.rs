@@ -173,7 +173,11 @@ fn runs_of(terminal: &Terminal, row: &Row) -> Value {
         let text: String = run.iter().flat_map(Cell::text_chars).collect();
         json!([run.len(), text, describe(terminal, &run[0])])
     });
-    json!({ "wrapped": row.wrapped, "runs": runs.collect::<Vec<_>>() })
+    json!({
+        "wrapped": row.wrapped,
+        "endsWithWidePad": row.ends_with_wide_pad(),
+        "runs": runs.collect::<Vec<_>>(),
+    })
 }
 
 fn look(cell: &Cell) -> Cell {
@@ -222,6 +226,16 @@ mod tests {
         ] {
             assert_ne!(cells_after(other), plain, "{}", other.escape_ascii());
         }
+    }
+
+    #[test]
+    fn the_filler_before_a_wrapped_wide_character_is_not_a_space() {
+        let filled = cells_after("123456789界".as_bytes());
+        let spaced = cells_after("123456789 界".as_bytes());
+        assert_eq!(filled["rows"][0]["runs"], spaced["rows"][0]["runs"]);
+        assert_eq!(filled["rows"][1], spaced["rows"][1]);
+        assert_eq!(filled["rows"][0]["endsWithWidePad"], true);
+        assert_eq!(spaced["rows"][0]["endsWithWidePad"], false);
     }
 
     #[test]

@@ -46,8 +46,8 @@ class RemoteFeel(unittest.TestCase):
         local = {
             "size": [10, 2], "cursor": [3, 1],
             "rows": [
-                {"wrapped": False, "runs": [[3, "one", bold], [7, " " * 7, ""]]},
-                {"wrapped": True, "runs": [[10, "two" + " " * 7, ""]]},
+                {"wrapped": False, "endsWithWidePad": False, "runs": [[3, "one", bold], [7, " " * 7, ""]]},
+                {"wrapped": True, "endsWithWidePad": True, "runs": [[10, "two" + " " * 7, ""]]},
             ],
         }
         self.assertIsNone(feel.first_difference(local, copy.deepcopy(local)))
@@ -56,6 +56,8 @@ class RemoteFeel(unittest.TestCase):
             "cursor [4, 1] for [3, 1]": lambda it: it.update(cursor=[4, 1]),
             "1 rows for 2": lambda it: it["rows"].pop(),
             "row 1 of 2 is wrapped on one side": lambda it: it["rows"][1].update(wrapped=False),
+            "row 1 of 2 ends with the filler of a wide character on one side":
+                lambda it: it["rows"][1].update(endsWithWidePad=False),
             "row 1 of 2: [10, 'twO       ', ''] for [10, 'two       ', '']":
                 lambda it: it["rows"][1]["runs"][0].__setitem__(1, "twO       "),
             f"row 0 of 2: [3, 'one', ''] for [3, 'one', '{bold}']":
@@ -119,7 +121,8 @@ class RemoteFeel(unittest.TestCase):
         run = feel.Feel(None)
         run.local = run.mirrored = pane
         with contextlib.redirect_stdout(io.StringIO()):
-            return run.echo()[1]
+            run.echo()
+            return run.judge_echo(run.runs)
 
     def test_the_echo_is_judged_by_what_the_remote_way_adds_to_a_local_key(self):
         [check] = self.checks_of_the_echo(*[2.9] * 10)
@@ -129,17 +132,19 @@ class RemoteFeel(unittest.TestCase):
         self.assertAlmostEqual(check.measured, 12.9)
 
     def run_main(self, *arguments, parts, load):
-        said, file = io.StringIO(), self.path / "feel.json"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        said, file = io.StringIO(), Path(directory.name) / "feel.json"
 
         @contextlib.contextmanager
         def no_world(*_):
-            yield None
+            yield SimpleNamespace(path=Path(directory.name))
         with (
             mock.patch.object(feel.sys, "argv", ["remote-feel.py", "--json", str(file), *arguments]),
             mock.patch.object(feel.smoke, "built_programs", lambda *_: {}),
             mock.patch.object(feel.smoke, "temporary_world", no_world),
             mock.patch.object(feel.Feel, "devices_join", lambda _: None),
-            mock.patch.object(feel.Feel, "PARTS", {name: (None, part) for name, part in parts.items()}),
+            mock.patch.object(feel.Feel, "PARTS", {name: (None, *part) for name, part in parts.items()}),
             mock.patch.object(feel.os, "getloadavg", lambda: (load, 0, 0)),
             mock.patch.object(feel, "CORES", 10),
             contextlib.redirect_stdout(said),
@@ -148,20 +153,19 @@ class RemoteFeel(unittest.TestCase):
         return code, said.getvalue(), json.loads(file.read_text())
 
     def test_a_part_runs_alone_and_one_that_breaks_off_does_not_stop_the_others(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name)
-
         def breaks_off(_):
             raise feel.smoke.Failed("office: nothing is shown")
         parts = {
-            "echo": breaks_off,
-            "idle": lambda _: ({"all": [1.0, 2.0]}, [feel.Check("the larger", 2.0, 3.0, "ms")]),
+            "echo": (breaks_off, feel.Feel.judge_echo),
+            "idle": (
+                lambda run: run.runs.update(all=[1.0, 2.0]),
+                lambda runs: [feel.Check("the larger", max(runs["all"]), 3.0, "ms")],
+            ),
         }
         code, said, written = self.run_main(parts=parts, load=4.0)
         self.assertEqual(code, 1)
         self.assertIn("echo: 1-minute load 4.0, 10 cores\n", said)
-        self.assertIn("  office: nothing is shown\n", said)
+        self.assertIn("  broken off after the runs above: office: nothing is shown\n", said)
         self.assertRegex(said, r"echo: broken off +– +0 +4\.0–4\.0 +missed\n")
         self.assertRegex(said, r"the larger +2\.00 ms +3 ms +4\.0–4\.0 +passed\n")
         self.assertEqual([part["part"] for part in written["parts"]], ["echo", "idle"])
@@ -170,11 +174,77 @@ class RemoteFeel(unittest.TestCase):
 
         def takes_too_long(_):
             raise feel.subprocess.TimeoutExpired("Noa", 30)
-        code, said, _ = self.run_main(parts=parts | {"echo": takes_too_long}, load=4.0)
+        code, said, _ = self.run_main(parts=parts | {"echo": (takes_too_long, feel.Feel.judge_echo)}, load=4.0)
         self.assertEqual(code, 1)
         self.assertRegex(said, "the larger .* passed")
         code, _, written = self.run_main("idle", parts=parts, load=4.0)
         self.assertEqual((code, [part["part"] for part in written["parts"]]), (0, ["idle"]))
+
+    def broken_off(self, part, **stands_in):
+        _, *measured_and_judged = feel.Feel.PARTS[part]
+
+        def with_stand_ins(run):
+            vars(run).update(stands_in)
+            measured_and_judged[0](run)
+        code, said, written = self.run_main(parts={part: (with_stand_ins, measured_and_judged[1])}, load=4.0)
+        self.assertEqual(code, 1)
+        self.assertRegex(said, rf"{part}: broken off +– +0 +4\.0–4\.0 +missed\n")
+        self.assertEqual(written["parts"][0]["brokenOff"], "no prompt")
+        return said, written["parts"][0]
+
+    def test_the_tries_of_an_interrupt_before_one_that_breaks_off_are_told_and_judged(self):
+        half = SimpleNamespace(wait_for=lambda *_: None)
+        pane = SimpleNamespace(ask=lambda *_: {"milliseconds": [31.0]})
+        for tries, missed in (([140.0, 95.0], ["⌃C, began while mirrored: until still"]), ([95.0], [])):
+            stops = mock.Mock(side_effect=[(1.0, 1.0), *((it, 1.0) for it in tries), feel.smoke.Failed("no prompt")])
+            said, part = self.broken_off(
+                "interrupt", office=SimpleNamespace(half=half), mirrored=pane, flood=lambda *_: None,
+                stop_from_the_viewer=stops,
+            )
+            self.assertIn(f"  began while mirrored: {feel.listed(tries)} ms\n  began before: none\n", said)
+            self.assertEqual(part["runs"]["began while mirrored"], tries)
+            self.assertEqual([check["what"] for check in part["checks"]], [*missed, "interrupt: broken off"])
+            self.assertEqual({check["verdict"] for check in part["checks"]}, {"missed"})
+
+    def test_the_keys_before_a_row_that_breaks_off_are_told_and_judged(self):
+        row = {"milliseconds": [0.1] * feel.KEYS_IN_A_ROW}
+        slow = {"milliseconds": [9.1] * feel.KEYS_IN_A_ROW}
+        pane = SimpleNamespace(
+            types=lambda _: None, shows=lambda _: None,
+            ask=mock.Mock(side_effect=[row, slow, row, feel.smoke.Failed("no prompt")]),
+        )
+        said, part = self.broken_off("echo", local=pane, mirrored=pane)
+        self.assertIn("  local: p50 0.10, p95 0.10, max 0.10 ms of 100 keys\n", said)
+        self.assertRegex(said, r"echo: p95 added to 50 keys +9\.00 ms +3 ms +4\.0–4\.0 +missed\n")
+        self.assertEqual([len(part["runs"][name]) for name in ("local", "mirrored")], [100, 50])
+
+    def test_the_pictures_before_one_that_breaks_off_are_told_and_judged(self):
+        pane = SimpleNamespace(types=lambda _: None, shows=lambda _: None, resizes=lambda _: None)
+        pictures = mock.Mock(side_effect=[(30, "1 rows for 30"), feel.smoke.Failed("no prompt")])
+        said, part = self.broken_off("screen", local=pane, mirrored=pane, picture=pictures)
+        self.assertIn("  alternate screen: 1 rows for 30, 30 rows\n", said)
+        self.assertRegex(said, r"same screen: pictures that differ, of 1 +1\.00 +0 +4\.0–4\.0 +missed\n")
+        self.assertEqual(part["runs"], {"alternate screen": [30, "1 rows for 30"]})
+
+    def test_the_cpu_times_before_a_process_that_is_gone_are_told(self):
+        process = SimpleNamespace(pid=1)
+        half = SimpleNamespace(
+            process=process, order=lambda _: None, reaches=lambda *_: None, mirrors=lambda _: None,
+        )
+        device = SimpleNamespace(half=half)
+        nothing_used = feel.Usage(0.0, 0, {})
+        with (
+            mock.patch.object(feel, "usage", side_effect=[nothing_used] * 4 + [feel.smoke.Failed("no prompt")]),
+            mock.patch.object(feel, "SETTLES_FOR", 0), mock.patch.object(feel, "IDLE_FOR", 0),
+        ):
+            said, part = self.broken_off("idle", home=device, mini=device, office=device)
+        self.assertIn("  viewer: 0.0 ms CPU and 0 context switches", said)
+        self.assertEqual(list(part["runs"]), ["viewer"])
+
+    def test_every_part_may_break_off_before_its_first_run(self):
+        for name, (_, _, judge) in feel.Feel.PARTS.items():
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(all(check.holds() for check in judge({})))
 
 
 if __name__ == "__main__":

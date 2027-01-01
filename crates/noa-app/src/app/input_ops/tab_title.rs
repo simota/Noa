@@ -13,15 +13,15 @@ impl App {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.modal_ime_target(window_id).is_some() || self.refuse_in_mirror(window_id) {
+        if self.modal_ime_target(window_id).is_some() {
             return;
         }
         let Some(state) = self.windows.get(&window_id) else {
             return;
         };
-        let buffer = state
-            .title_override
-            .clone()
+        let buffer = self
+            .title_on_the_host(window_id)
+            .or_else(|| state.title_override.clone())
             .unwrap_or_else(|| state.title.clone());
         self.tab_title_prompt = Some(TabTitlePromptSession { window_id, buffer });
         state.window.request_redraw();
@@ -38,7 +38,16 @@ impl App {
                 let Some(session) = self.tab_title_prompt.take() else {
                     return;
                 };
-                self.set_tab_title(session.window_id, &session.buffer);
+                let title = session.buffer.trim();
+                if self.set_title_on_host(session.window_id, title) {
+                    self.request_window_redraw(session.window_id);
+                    return;
+                }
+                if let Some(state) = self.windows.get_mut(&session.window_id) {
+                    state.title_override = (!title.is_empty()).then(|| title.to_string());
+                    state.window.request_redraw();
+                }
+                self.keep_and_show_tab_titles();
             }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(session) = self.tab_title_prompt.as_mut() {
@@ -69,6 +78,10 @@ impl App {
             state.title_override = (!title.is_empty()).then(|| title.to_string());
             state.window.request_redraw();
         }
+        self.keep_and_show_tab_titles();
+    }
+
+    fn keep_and_show_tab_titles(&mut self) {
         // Manual titles persist across relaunch (REQ-TTL-10).
         self.persist_session();
         self.request_overview_redraw();

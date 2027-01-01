@@ -698,6 +698,7 @@ impl ApplicationHandler<UserEvent> for App {
         let permission_panel_deadline: Option<Instant> = None;
         let held_remote_request_deadline = self.tick_held_remote_requests();
         let remote_layout_deadline = self.sync_remote_layout();
+        let mirror_divider_deadline = self.tick_mirror_dividers();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -720,6 +721,7 @@ impl ApplicationHandler<UserEvent> for App {
             held_remote_request_deadline,
             remote_layout_deadline,
             native_mirror_close_deadline,
+            mirror_divider_deadline,
         ]
         .into_iter()
         .flatten()

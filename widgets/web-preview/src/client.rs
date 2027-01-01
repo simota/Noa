@@ -121,6 +121,7 @@ impl Client {
             stream: &client.stream,
             deadline: Some(deadline),
         })?;
+        send(&client.stream, &ClientMessage::ComesBackAfterACut)?;
         Ok(client)
     }
 
@@ -1099,6 +1100,23 @@ mod tests {
         }
         watched.link.reconnect();
         watched.expect_a_session();
+    }
+
+    #[test]
+    fn only_a_far_window_is_expected_to_come_back() {
+        let place = Place::new();
+        let session = attached();
+        let _server = place.serve(&session);
+        for (is_far, expected) in [(false, 0), (true, 1)] {
+            let mut watched = match is_far {
+                true => Relay::to(&place).watch(),
+                false => Watched::over(place.connect()),
+            };
+            watched.expect_a_session();
+            drop(watched);
+            eventually(|| session.watchers().is_empty());
+            assert_eq!(session.expected_to_come_back(), expected);
+        }
     }
 
     fn seqs_that_arrive_while_none_is_taken(

@@ -35,7 +35,7 @@ struct Entries {
     counts: [u64; 5],
     windows: BTreeSet<u64>,
     last_window: u64,
-    last_cli: Option<Instant>,
+    leased_at: Option<Instant>,
     last_wait: Option<Instant>,
     over: Option<String>,
     feedback: Feedback,
@@ -69,7 +69,7 @@ impl Board {
                 counts: [0, 0, before_the_first, before_the_first, now_ms],
                 windows: BTreeSet::new(),
                 last_window: 0,
-                last_cli: None,
+                leased_at: None,
                 last_wait: None,
                 over: None,
                 feedback: Feedback::default(),
@@ -273,13 +273,13 @@ impl Board {
         !self.entries().windows.is_empty()
     }
 
-    pub fn used_from_the_shell(&self, now: Instant) {
-        self.entries().last_cli = Some(now);
+    pub fn start_the_lease(&self, now: Instant) {
+        self.entries().leased_at = Some(now);
     }
 
-    pub fn was_used_from_the_shell_within(&self, lease: Duration) -> bool {
-        let last = self.entries().last_cli;
-        last.is_some_and(|used| used.elapsed() < lease)
+    pub fn is_within(&self, lease: Duration) -> bool {
+        let leased_at = self.entries().leased_at;
+        leased_at.is_some_and(|start| start.elapsed() < lease)
     }
 
     pub fn an_agent_waits_at(&self, now: Instant) {
@@ -293,7 +293,7 @@ impl Board {
 
     pub fn is_unused_at(&self, now: Instant, lease: Duration) -> bool {
         let entries = self.entries();
-        let used = entries.last_cli.unwrap_or(self.started);
+        let used = entries.leased_at.unwrap_or(self.started);
         entries.windows.is_empty() && now.duration_since(used) >= lease
     }
 

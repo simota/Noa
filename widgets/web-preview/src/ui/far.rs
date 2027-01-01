@@ -173,6 +173,8 @@ impl Session for FarSession {
 
     fn detach(&self, _watcher: u64) {}
 
+    fn expect_a_window_to_come_back(&self) {}
+
     fn ended(&self) -> Option<String> {
         None
     }

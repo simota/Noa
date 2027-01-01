@@ -16,6 +16,9 @@ fn main() -> ExitCode {
     if args.next_if(|command| command == BRIDGE).is_some() {
         return bridge::run(args.collect());
     }
+    if args.next_if(|command| command == bridge::STARTER).is_some() {
+        return bridge::start(args.collect());
+    }
     match args.map(|arg| arg.into_string()).collect() {
         Ok(args) => cli::run(args),
         Err(arg) => {

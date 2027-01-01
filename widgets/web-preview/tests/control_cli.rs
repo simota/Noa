@@ -178,6 +178,8 @@ impl Session for Page {
 
     fn detach(&self, _watcher: u64) {}
 
+    fn expect_a_window_to_come_back(&self) {}
+
     fn ended(&self) -> Option<String> {
         self.0.lock().unwrap().ended.clone()
     }

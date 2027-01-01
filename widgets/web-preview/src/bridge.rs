@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
@@ -19,6 +19,7 @@ use crate::client::Client;
 use crate::error::{Error, ErrorCode, Result};
 use crate::paths;
 
+pub const STARTER: &str = "start-for-bridge";
 const VERSION: u64 = 1;
 const MAX_GREETING: usize = 8 * 1024;
 const MAX_ERROR_CHARS: usize = 1_000;
@@ -124,8 +125,43 @@ fn directory_in(arguments: &[OsString]) -> Result<PathBuf> {
 
 fn connected(arguments: &[OsString]) -> Result<(PathBuf, UnixStream)> {
     let identity = paths::identity_of(&directory_in(arguments)?)?;
-    let service = Client::connect_or_start(&identity)?.into_stream();
-    Ok((identity, service))
+    let service = match Client::connect(&identity)? {
+        Some(service) => service,
+        None => {
+            start_outside_the_connection(arguments)?;
+            Client::connect_or_start(&identity)?
+        }
+    };
+    Ok((identity, service.into_stream()))
+}
+
+fn start_outside_the_connection(arguments: &[OsString]) -> Result<()> {
+    let starter = std::env::current_exe().and_then(|program| {
+        let mut starter = Command::new(program);
+        starter.arg(STARTER).args(arguments);
+        starter.stdin(Stdio::null()).output()
+    });
+    let said = starter.map_err(|error| unavailable(error.to_string()))?;
+    read_greeting(&mut &said.stdout[..]).map(drop)
+}
+
+pub fn start(arguments: Vec<OsString>) -> ExitCode {
+    let started = directory_in(&arguments)
+        .and_then(|directory| paths::identity_of(&directory))
+        .and_then(|identity| Client::connect_or_start(&identity).map(|_| identity));
+    let (identity, error) = match &started {
+        Ok(identity) => (Some(identity.as_path()), None),
+        Err(error) => (None, Some(shortened(&error.message))),
+    };
+    let told = write_greeting(&mut io::stdout(), identity, error.as_deref());
+    match told.is_ok() && started.is_ok() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+
+fn shortened(sentence: &str) -> String {
+    sentence.chars().take(MAX_ERROR_CHARS).collect()
 }
 
 pub fn join(connected: Result<(PathBuf, UnixStream)>, input: File, mut output: File) -> ExitCode {
@@ -142,8 +178,7 @@ pub fn join(connected: Result<(PathBuf, UnixStream)>, input: File, mut output: F
             ExitCode::SUCCESS
         }
         Err(error) => {
-            let sentence: String = error.message.chars().take(MAX_ERROR_CHARS).collect();
-            let _ = write_greeting(&mut output, None, Some(&sentence));
+            let _ = write_greeting(&mut output, None, Some(&shortened(&error.message)));
             ExitCode::FAILURE
         }
     }

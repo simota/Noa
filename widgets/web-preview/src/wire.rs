@@ -431,6 +431,7 @@ pub enum ClientMessage {
     FrameTaken {
         seq: u64,
     },
+    ComesBackAfterACut,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

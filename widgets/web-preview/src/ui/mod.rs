@@ -34,6 +34,8 @@ use crate::chrome::header::{self, Header};
 use crate::chrome::status::{Presence, StatusBar, show_status, status_bar};
 
 mod debug;
+#[cfg(test)]
+mod far;
 mod feedback;
 mod geometry;
 pub(crate) mod mobile;
@@ -62,6 +64,11 @@ pub(crate) use surface::CAN_SHOW_PAGES;
 pub(crate) const MIN_WINDOW: (f64, f64) = (560.0, 480.0);
 
 pub(crate) const SCREEN_NAME: &str = "Web Preview";
+
+pub(crate) fn title_with(place: &str) -> String {
+    format!("Noa · {SCREEN_NAME} — {place}")
+}
+
 const TWO_PANES_MIN_WINDOW: f32 = 900.0;
 const PAGE_MIN: f32 = 320.0;
 const SIDE_MIN: f32 = 280.0;
@@ -73,6 +80,7 @@ const PRESENCE_WIDTHS: (f32, f32) = (0.0, 420.0);
 const SIDE_TABS: [&str; 3] = ["デバッグ", FEEDBACK, "操作"];
 const FEEDBACK_TAB: usize = 1;
 const STEPS_TAB: usize = 2;
+const NO_FILES_TO_ANOTHER_MAC: &str = "この Mac のファイルは、別の Mac のページにはまだ渡せません";
 const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +470,7 @@ impl Panels {
 pub(crate) struct WebPreview {
     tree: UiTree,
     header: Header,
+    place: String,
     pane_switch: WidgetId,
     split: WidgetId,
     page_pane: WidgetId,
@@ -531,7 +540,27 @@ impl WebPreview {
         can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let state = UiState {
+        let state = Self::unconnected(None, can_show_pages, wake);
+        Self::build(&identity.display().to_string(), state, Some(link))
+    }
+
+    pub(crate) fn far(
+        host: String,
+        link: Box<dyn HostLink>,
+        can_show_pages: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let state = Self::unconnected(Some(host.clone()), can_show_pages, wake);
+        Self::build(&host, state, Some(link))
+    }
+
+    fn unconnected(
+        far_host: Option<String>,
+        can_show_pages: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> UiState {
+        UiState {
+            far_host,
             view: None,
             lost: None,
             mode: Mode::Browse,
@@ -555,13 +584,12 @@ impl WebPreview {
             frozen: Asked::Never,
             opened: Asked::Never,
             wake,
-        };
-        Self::build(identity, state, Some(link))
+        }
     }
 
     pub(crate) fn demo(demo: Demo) -> Self {
         let state = canned::state(demo);
-        let mut screen = Self::build(Path::new(canned::IDENTITY), state, None);
+        let mut screen = Self::build(canned::IDENTITY, state, None);
         if let Some((meta, picture)) = canned::frame(demo) {
             screen.panels.preview.frame(meta, picture);
         }
@@ -583,7 +611,7 @@ impl WebPreview {
         self.panels.preview.show_uploaded(&mut self.tree, picture);
     }
 
-    fn build(identity: &Path, state: UiState, link: Option<Box<dyn HostLink>>) -> Self {
+    fn build(place: &str, state: UiState, link: Option<Box<dyn HostLink>>) -> Self {
         let mut tree = UiTree::new();
         crate::appearance::install(&mut tree, Theme::dark());
         let root = tree.insert(
@@ -597,7 +625,7 @@ impl WebPreview {
         );
 
         let header = header::header(&mut tree, root, SCREEN_NAME);
-        header::set_context(&mut tree, &header, &identity.display().to_string());
+        header::set_context(&mut tree, &header, place);
 
         let toolbar_row = tree.insert(
             Some(root),
@@ -674,6 +702,7 @@ impl WebPreview {
         let mut screen = Self {
             tree,
             header,
+            place: place.to_owned(),
             pane_switch,
             split,
             page_pane,
@@ -715,6 +744,7 @@ impl WebPreview {
 
     fn sync(&mut self, text: &mut TextStore) {
         self.state.forget_a_still_that_is_gone();
+        self.name_the_directory_of_the_other_mac();
         self.show_how_many_wait_for_the_person(text);
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
@@ -729,6 +759,17 @@ impl WebPreview {
         show_status(&mut self.tree, &self.status, Some(&presence), &notice);
         self.synced = true;
         self.awaits_a_layout = true;
+    }
+
+    fn name_the_directory_of_the_other_mac(&mut self) {
+        if let (Some(host), Some(view)) = (&self.state.far_host, &self.state.view) {
+            let place = format!("{host}: {}", view.identity.display());
+            if self.place != place {
+                header::set_context(&mut self.tree, &self.header, &place);
+                surface::name_the_window(&title_with(&place));
+                self.place = place;
+            }
+        }
     }
 
     /// Asks once for the body that the panel shows, and forgets the one it left.
@@ -1090,6 +1131,31 @@ impl WebPreview {
         let was_open_before_this_window = self.state.view.is_none();
         if chooser.is_for_the_window && !was_open_before_this_window {
             self.chooser_to_show = Some((tab, chooser));
+        }
+    }
+
+    fn take_the_open_chooser(&mut self) -> Option<(u64, FileChooser)> {
+        let view = self.state.view.as_ref();
+        let open = view.and_then(|view| view.file_chooser).map(|open| open.id);
+        let is_open = |(_, chooser): &(u64, FileChooser)| Some(chooser.id) == open;
+        self.chooser_to_show.take().filter(is_open)
+    }
+
+    fn answer_the_chooser(&mut self, tab: u64, answer: Request) {
+        let request = match tab {
+            0 => answer,
+            tab => answer.in_tab(tab),
+        };
+        self.carry_out(vec![Action::Request(request)]);
+    }
+
+    fn turn_the_chooser_of_another_mac_away(&mut self) {
+        if self.state.far_host.is_none() {
+            return;
+        }
+        if let Some((tab, FileChooser { id, .. })) = self.take_the_open_chooser() {
+            self.answer_the_chooser(tab, Request::DismissChooser { id });
+            self.say(NO_FILES_TO_ANOTHER_MAC.into());
         }
     }
 
@@ -1587,10 +1653,7 @@ impl Screen for WebPreview {
     }
 
     fn take_file_dialogs(&mut self) -> Vec<FileDialogRequest> {
-        let view = self.state.view.as_ref();
-        let open = view.and_then(|view| view.file_chooser).map(|open| open.id);
-        let is_open = |(_, chooser): &(u64, FileChooser)| Some(chooser.id) == open;
-        let to_show = self.chooser_to_show.take().filter(is_open);
+        let to_show = self.take_the_open_chooser();
         let dialogs = to_show.into_iter().map(|(tab, chooser)| {
             self.choosers_on_show.push_back((tab, chooser.id));
             let title = if chooser.multiple {
@@ -1621,16 +1684,23 @@ impl Screen for WebPreview {
                 Request::DismissChooser { id }
             }
         };
-        let request = match tab {
-            0 => request,
-            tab => request.in_tab(tab),
-        };
-        self.carry_out(vec![Action::Request(request)]);
+        self.answer_the_chooser(tab, request);
         self.sync(text);
     }
 
     fn dispatch(&mut self, event: Event, text: &mut TextStore) {
         let event = match event {
+            Event::DragOver {
+                data: DragData::Files(_),
+                ..
+            } if self.state.far_host.is_some() => return,
+            Event::Drop {
+                data: DragData::Files(_),
+                ..
+            } if self.state.far_host.is_some() => {
+                self.say(NO_FILES_TO_ANOTHER_MAC.into());
+                return self.sync(text);
+            }
             Event::Drop {
                 pos,
                 data: data @ DragData::Files(_),
@@ -1702,6 +1772,7 @@ impl Screen for WebPreview {
         if let Some(taken) = taken {
             self.perform(taken);
         }
+        self.turn_the_chooser_of_another_mac_away();
         self.wake_the_panels(text);
     }
 
@@ -1809,6 +1880,10 @@ fn presence(state: &UiState) -> Presence {
         return Presence::demo("サンプルデータ。ブラウザは起動しません");
     }
     if let Some(reason) = &state.lost {
+        let reason = match &state.far_host {
+            Some(host) => format!("{host}: {reason}"),
+            None => reason.clone(),
+        };
         return Presence::new("接続が切れました", Tone::Critical, reason);
     }
     let Some(view) = &state.view else {
@@ -1957,6 +2032,7 @@ mod canned {
         let annotates = demo == Demo::Feedback;
         let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options | Demo::Raised);
         UiState {
+            far_host: None,
             view: Some(view(demo)),
             lost: None,
             mode: if annotates {

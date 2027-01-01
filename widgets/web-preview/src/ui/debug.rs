@@ -1078,6 +1078,7 @@ mod tests {
             style.flex_direction = FlexDirection::Column;
             let window = tree.insert(None, Container::new(style));
             let state = UiState {
+                far_host: None,
                 view: None,
                 lost: None,
                 mode: Mode::Browse,

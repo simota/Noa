@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import socket
 import tempfile
 import time
@@ -142,6 +143,8 @@ class RemoteFeel(unittest.TestCase):
     def test_the_bare_way_echoes_every_key_it_times(self):
         far = feel.BareWay.start("far-echo", stdout=feel.subprocess.PIPE)
         self.addCleanup(lambda: (far.kill(), far.wait(), far.stdout.close()))
+        told, _, _ = select.select([far.stdout], [], [], feel.smoke.READY)
+        self.assertTrue(told, "the far end names no port")
         line = socket.create_connection(("127.0.0.1", int(far.stdout.readline())))
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -149,6 +152,7 @@ class RemoteFeel(unittest.TestCase):
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(str(entrance))
         listener.listen()
+        listener.settimeout(feel.smoke.READY)
         way = object.__new__(feel.BareWay)
         way.near = feel.BareWay.start(
             "near-keys", entrance, stdin=feel.subprocess.PIPE, stdout=feel.subprocess.PIPE,

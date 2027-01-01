@@ -335,7 +335,7 @@ result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<random>/screen.png"
 - The file has mode 0600 in a directory of its own with mode 0700, in the temporary folder of the host's Noa.
 - A file is at most 64 MiB (`-32005`), and a connection has at most 4 unfinished files (`-32011`).
 - A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
-- Unfinished files are removed when the connection ends. A finished one is removed when another file is stored more than 48 hours after it was last written.
+- Unfinished files are removed when the connection ends. A finished one is removed when another file is stored more than 48 hours after its last part.
 
 `noa_ipc::Client` has `stat_file`, `read_whole_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
 

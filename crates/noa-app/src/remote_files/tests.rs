@@ -115,6 +115,26 @@ fn store(files: &mut RemoteFiles, name: &str) -> PathBuf {
     }
 }
 
+fn make_private_directory(path: &Path) {
+    let mut builder = DirBuilder::new();
+    builder.mode(DIRECTORY_MODE).create(path).unwrap();
+}
+
+fn write_private(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    fs::set_permissions(path, PermissionsExt::from_mode(FILE_MODE)).unwrap();
+}
+
+fn make_stale(path: &Path) {
+    let long_ago = SystemTime::now() - TEMP_PNG_MAX_AGE * 2;
+    File::open(path).unwrap().set_modified(long_ago).unwrap();
+}
+
+fn put_a_link_in_place_of(directory: &Path, elsewhere: &Path, moved: &Path) {
+    fs::rename(directory, moved).unwrap();
+    symlink(elsewhere, directory).unwrap();
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -307,43 +327,42 @@ fn only_stale_files_that_were_stored_here_are_removed_and_no_link_is_followed() 
     let place = Place::new();
     let mut files = place.files();
     let stale = store(&mut files, "stale");
-    let own = |name: &str| {
-        let directory = place.temporary().join(format!("{DIRECTORY_PREFIX}{name}"));
-        fs::DirBuilder::new()
-            .mode(DIRECTORY_MODE)
-            .create(&directory)
-            .unwrap();
+    let generated = || place.temporary().join(generated_name());
+    let own = || {
+        let directory = generated();
+        make_private_directory(&directory);
         directory
     };
-    let left_empty = own("empty");
+    let left_empty = own();
 
     let elsewhere = place.work("elsewhere");
-    fs::DirBuilder::new()
-        .mode(DIRECTORY_MODE)
-        .create(&elsewhere)
-        .unwrap();
+    make_private_directory(&elsewhere);
     let precious = elsewhere.join("precious");
-    fs::write(&precious, "precious").unwrap();
-    let linked_directory = place.temporary().join(format!("{DIRECTORY_PREFIX}link"));
+    write_private(&precious, "precious");
+    let linked_directory = generated();
     symlink(&elsewhere, &linked_directory).unwrap();
-    let holds_a_link = own("holds-a-link");
+    let holds_a_link = own();
     symlink(&precious, holds_a_link.join("link")).unwrap();
-    let holds_a_directory = own("holds-a-directory");
+    let holds_a_directory = own();
     fs::create_dir(holds_a_directory.join("directory")).unwrap();
-    let holds_more = own("holds-more");
-    fs::write(holds_more.join("one"), "").unwrap();
-    fs::write(holds_more.join("two"), "").unwrap();
-    let open_to_others = own("open-to-others");
-    fs::write(open_to_others.join("file"), "").unwrap();
+    let holds_more = own();
+    write_private(&holds_more.join("one"), "");
+    write_private(&holds_more.join("two"), "");
+    let holds_another_file = own();
+    fs::write(holds_another_file.join("file"), "").unwrap();
+    fs::set_permissions(
+        holds_another_file.join("file"),
+        PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    let open_to_others = own();
+    write_private(&open_to_others.join("file"), "");
     fs::set_permissions(&open_to_others, PermissionsExt::from_mode(0o755)).unwrap();
     let other_name = place.temporary().join("other");
-    fs::DirBuilder::new()
-        .mode(DIRECTORY_MODE)
-        .create(&other_name)
-        .unwrap();
-    fs::write(other_name.join("file"), "").unwrap();
-    let same_prefix = place.temporary().join(format!("{DIRECTORY_PREFIX}file"));
-    fs::write(&same_prefix, "").unwrap();
+    make_private_directory(&other_name);
+    write_private(&other_name.join("file"), "");
+    let no_directory = generated();
+    write_private(&no_directory, "");
 
     let now = SystemTime::now();
     remove_stale_files(&place.temporary(), now + TEMP_PNG_MAX_AGE / 2);
@@ -359,7 +378,110 @@ fn only_stale_files_that_were_stored_here_are_removed_and_no_link_is_followed() 
     assert!(holds_more.join("one").exists() && holds_more.join("two").exists());
     assert!(open_to_others.join("file").exists());
     assert!(other_name.join("file").exists());
-    assert!(same_prefix.exists());
+    assert!(holds_another_file.join("file").exists());
+    assert!(no_directory.exists());
+}
+
+#[test]
+fn a_directory_that_only_shares_the_prefix_is_kept() {
+    let place = Place::new();
+    let random = "0123456789abcdef0123456789abcdef";
+    let names = [
+        "backup".to_owned(),
+        String::new(),
+        random[1..].to_owned(),
+        format!("{random}0"),
+        random.to_uppercase(),
+        format!("{}g", &random[1..]),
+    ];
+    let kept = names.map(|name| {
+        let directory = place.temporary().join(format!("{DIRECTORY_PREFIX}{name}"));
+        make_private_directory(&directory);
+        let file = directory.join("file");
+        write_private(&file, "precious");
+        make_stale(&file);
+        file
+    });
+    store(&mut place.files(), "new");
+    for file in kept {
+        assert_eq!(fs::read(&file).unwrap(), b"precious", "{}", file.display());
+    }
+}
+
+#[test]
+fn a_directory_replaced_by_a_link_during_the_cleaning_loses_nothing_elsewhere() {
+    let place = Place::new();
+    let elsewhere = place.work("elsewhere");
+    make_private_directory(&elsewhere);
+    write_private(&elsewhere.join("f"), "precious");
+    make_stale(&elsewhere.join("f"));
+    let stored = store(&mut place.files(), "f");
+    make_stale(&stored);
+    let path = stored.parent().unwrap().to_owned();
+    let now = SystemTime::now();
+
+    let cleaned = StoreDirectory::open_unless_in_use(path.clone());
+    let cleaned = cleaned.unwrap().unwrap();
+    let content = cleaned.stale_content(now).unwrap().unwrap();
+    put_a_link_in_place_of(&path, &elsewhere, &place.work("moved"));
+    assert!(cleaned.stale_content(now).unwrap().is_none());
+    assert!(cleaned.remove_with(&content).is_err());
+
+    assert_eq!(fs::read(elsewhere.join("f")).unwrap(), b"precious");
+    assert!(!place.work("moved/f").exists());
+}
+
+#[test]
+fn an_unfinished_file_whose_directory_is_replaced_by_a_link_loses_nothing_elsewhere() {
+    let place = Place::new();
+    let elsewhere = place.work("elsewhere");
+    make_private_directory(&elsewhere);
+    write_private(&elsewhere.join("f"), "precious");
+    for finish in [true, false] {
+        let mut files = place.files();
+        let id = begin(&mut files, "f");
+        let moved = place.work(&format!("moved-{finish}"));
+        let directory = place.stored().pop().unwrap();
+        put_a_link_in_place_of(&directory, &elsewhere, &moved);
+        if finish {
+            let last = files.store(part(PartOf::Unfinished(id), 5, b" end", true));
+            assert!(matches!(last, Err(IpcError::Internal(_))), "{last:?}");
+        }
+        drop(files);
+        assert_eq!(fs::read(elsewhere.join("f")).unwrap(), b"precious");
+        assert!(!moved.join("f").exists());
+        fs::remove_file(&directory).unwrap();
+    }
+}
+
+#[test]
+fn a_file_that_replaces_an_unfinished_one_is_kept_and_not_answered_as_stored() {
+    let place = Place::new();
+    let mut files = place.files();
+    let id = begin(&mut files, "f");
+    let path = place.stored().pop().unwrap().join("f");
+    fs::rename(&path, place.work("moved")).unwrap();
+    write_private(&path, "precious");
+    let last = files.store(part(PartOf::Unfinished(id), 5, b" end", true));
+    assert!(matches!(last, Err(IpcError::Internal(_))), "{last:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"precious");
+}
+
+#[test]
+fn a_file_in_transfer_outlives_the_cleaning_however_slow_it_is() {
+    for end in [&b" end"[..], b""] {
+        let place = Place::new();
+        let (mut slow, mut other) = (place.files(), place.files());
+        let id = begin(&mut slow, "slow");
+        make_stale(&place.stored().pop().unwrap().join("slow"));
+        store(&mut other, "another");
+        let last = slow.store(part(PartOf::Unfinished(id), 5, end, true));
+        let Ok(Stored::Finished(path)) = last else {
+            panic!("{last:?}");
+        };
+        store(&mut other, "another");
+        assert_eq!(fs::read(path).unwrap(), [b"start", end].concat());
+    }
 }
 
 #[test]
@@ -367,9 +489,7 @@ fn a_new_file_removes_the_stale_ones() {
     let place = Place::new();
     let mut files = place.files();
     let stale = store(&mut files, "stale");
-    let long_ago = SystemTime::now() - TEMP_PNG_MAX_AGE * 2;
-    let file = File::options().write(true).open(&stale).unwrap();
-    file.set_modified(long_ago).unwrap();
+    make_stale(&stale);
     let kept = store(&mut files, "kept");
     store(&mut files, "another");
     assert!(!stale.exists());

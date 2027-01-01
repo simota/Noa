@@ -479,10 +479,11 @@ class Feel(smoke.Smoke):
             smoke.until("equal screens", lambda: compare()[1] is None, EQUAL_WITHIN)
         return compare()
 
-    PARTS = {
-        "echo": (World, echo, judge_echo), "interrupt": (SlowWorld, interrupt, judge_interrupt),
-        "idle": (World, idle, judge_idle), "screen": (SlowWorld, screen, judge_screen),
-    }
+
+Feel.PARTS = {
+    "echo": (World, Feel.echo, Feel.judge_echo), "interrupt": (SlowWorld, Feel.interrupt, Feel.judge_interrupt),
+    "idle": (World, Feel.idle, Feel.judge_idle), "screen": (SlowWorld, Feel.screen, Feel.judge_screen),
+}
 
 
 def listed(values):

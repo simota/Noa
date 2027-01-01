@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bench/remote-feel.py"
@@ -240,6 +240,11 @@ class RemoteFeel(unittest.TestCase):
             said, part = self.broken_off("idle", home=device, mini=device, office=device)
         self.assertIn("  viewer: 0.0 ms CPU and 0 context switches", said)
         self.assertEqual(list(part["runs"]), ["viewer"])
+
+    def test_what_measures_and_judges_a_part_is_callable_in_every_version_of_python(self):
+        for name, (_, *measured_and_judged) in feel.Feel.PARTS.items():
+            for function in measured_and_judged:
+                self.assertIsInstance(function, FunctionType, name)
 
     def test_every_part_may_break_off_before_its_first_run(self):
         for name, (_, _, judge) in feel.Feel.PARTS.items():

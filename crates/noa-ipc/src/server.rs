@@ -953,8 +953,9 @@ fn handle_connection(
             // config reload rotated the token or narrowed the scopes — an
             // unredeemed token must not still open a raw channel, and an
             // active one must not outlive the grant it was issued under.
-            for AttachLease { identity, .. } in session.attach_leases.into_values() {
-                if attach_registry.release_generation(identity) {
+            for lease in session.attach_leases.into_values() {
+                if attach_registry.release(&lease) {
+                    let identity = lease.identity;
                     let _ = backend.detach_attach(identity.pane, identity.generation);
                 }
             }
@@ -2251,9 +2252,10 @@ fn handle_detach(
     params: Value,
 ) -> Result<Value, RpcFail> {
     let p: DetachParams = serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if let Some(AttachLease { identity, .. }) = session.attach_leases.remove(&p.pane_id.0)
-        && attach_registry.release_generation(identity)
+    if let Some(lease) = session.attach_leases.remove(&p.pane_id.0)
+        && attach_registry.release(&lease)
     {
+        let identity = lease.identity;
         backend.detach_attach(identity.pane, identity.generation)?;
     }
     Ok(serde_json::to_value(OkResult::ok()).unwrap())

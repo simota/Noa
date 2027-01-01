@@ -704,7 +704,7 @@ fn title_prompt_and_process_monitor_ax_actions_and_non_modal_cache_isolation() {
     // Non-modal overlays (toast, scratch badge, child-exited bars) never mark
     // the window as having a modal open.
     cache.toast = Some(1);
-    cache.scratch_badge = Some(2);
+    cache.top_badge = Some(2);
     cache.child_exited = Some(3);
     assert!(!cache.has_modal());
 
@@ -989,7 +989,7 @@ fn clearing_a_tab_that_goes_behind_takes_down_every_card_it_shows_once() {
     confirm_sync_decision(&mut cache, Some((&quit, rect)), &colors);
     title_prompt_sync_decision(&mut cache, Some(("tab", rect)), &colors);
     cache.toast = Some(1);
-    cache.scratch_badge = Some(2);
+    cache.top_badge = Some(2);
     cache.child_exited = Some(3);
     assert!(cache.has_modal());
 
@@ -1001,10 +1001,10 @@ fn clearing_a_tab_that_goes_behind_takes_down_every_card_it_shows_once() {
         (cleared.theme_settings, cleared.process_monitor),
         (None, None)
     );
-    assert!(cleared.toast && cleared.scratch_badge && cleared.child_exited);
+    assert!(cleared.toast && cleared.top_badge && cleared.child_exited);
     assert!(!cache.has_modal());
     assert_eq!(
-        (cache.toast, cache.scratch_badge, cache.child_exited),
+        (cache.toast, cache.top_badge, cache.child_exited),
         (None, None, None)
     );
 

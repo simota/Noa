@@ -31,11 +31,7 @@ pub(crate) struct NativeOverlayCache {
     pub(crate) confirm: Option<u64>,
     pub(crate) title_prompt: Option<u64>,
     pub(crate) toast: Option<u64>,
-    /// The scratch terminal popup's identity badge (kaizen cycle 2) —
-    /// distinct from `toast` so a live resize-overlay toast on the popup
-    /// (if it were ever resizable) can never collide with this persistent
-    /// badge's cache slot.
-    pub(crate) scratch_badge: Option<u64>,
+    pub(crate) top_badge: Option<u64>,
     /// Every pane's child-exited bar, as one set.
     pub(crate) child_exited: Option<u64>,
     /// The pane whose child-exited bar the pointer is over; that bar is
@@ -472,6 +468,13 @@ pub(crate) fn child_exited_bars_hash(bars: &[ChildExitedBar]) -> Option<u64> {
         bar.hash_into(&mut hasher);
     }
     Some(hasher.finish())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TopBadge<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) accented_chars: usize,
+    pub(crate) area: PaneRectPt,
 }
 
 /// Theme-derived colors for the native overlays, resolved from the same

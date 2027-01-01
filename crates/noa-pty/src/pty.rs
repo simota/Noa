@@ -1,8 +1,11 @@
 //! [`Pty`] — owns the PTY master, spawns the child, and wires up the
 //! reader/waiter threads.
 
+use std::sync::{Arc, Weak};
+
 use crossbeam_channel::{Receiver, Sender};
 use noa_core::GridSize;
+use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::reader::{spawn_reader, spawn_waiter};
@@ -70,13 +73,15 @@ impl Default for PtyConfig {
     }
 }
 
+type Master = Mutex<Box<dyn MasterPty + Send>>;
+
 /// A spawned PTY + child shell.
 ///
 /// Holds the master end alive, exposes an event stream of [`PtyEvent`]s, a
 /// cloneable [`PtyWriter`], and a [`resize`](Pty::resize) method. Dropping the
 /// `Pty` kills the child and tears down the master.
 pub struct Pty {
-    master: Box<dyn MasterPty + Send>,
+    master: Arc<Master>,
     writer: PtyWriter,
     event_rx: Receiver<PtyEvent>,
     killer: Box<dyn ChildKiller + Send + Sync>,
@@ -185,7 +190,7 @@ impl Pty {
             .map_err(|e| PtyError::SpawnThread(e.to_string()))?;
 
         Ok(Self {
-            master,
+            master: Arc::new(Mutex::new(master)),
             writer,
             event_rx,
             killer,
@@ -240,7 +245,7 @@ impl Pty {
     /// without touching the `Pty` or the io read loop. `None` when the master
     /// exposes no fd or the `dup` fails.
     pub fn foreground_probe(&self) -> Option<ForegroundProcessProbe> {
-        ForegroundProcessProbe::from_master(self.master.as_ref())
+        ForegroundProcessProbe::from_master(self.master.lock().as_ref())
     }
 
     /// The direct child's pid (the shell, or the `-e` command), when the
@@ -252,13 +257,36 @@ impl Pty {
     /// The slave device path (`/dev/ttysNNN`), when the platform reports one.
     pub fn tty_name(&self) -> Option<String> {
         self.master
+            .lock()
             .tty_name()
             .map(|path| path.to_string_lossy().into_owned())
     }
 
     /// Resize the PTY, informing the kernel and signalling the child.
     pub fn resize(&self, size: GridSize) -> Result<()> {
-        self.master
+        self.resizer().resize(size)
+    }
+
+    /// A handle that resizes this PTY from another thread.
+    pub fn resizer(&self) -> PtyResizer {
+        PtyResizer(Arc::downgrade(&self.master))
+    }
+}
+
+/// Resizes a [`Pty`] that another thread owns. The new size is in the kernel
+/// when [`resize`](Self::resize) returns, so input written afterwards is read
+/// at that size. It does not keep the PTY open.
+#[derive(Clone)]
+pub struct PtyResizer(Weak<Master>);
+
+impl PtyResizer {
+    pub fn resize(&self, size: GridSize) -> Result<()> {
+        let master = self
+            .0
+            .upgrade()
+            .ok_or_else(|| PtyError::Resize("the pty is closed".to_string()))?;
+        master
+            .lock()
             .resize(PtySize {
                 rows: size.rows,
                 cols: size.cols,
@@ -1620,5 +1648,21 @@ mod tests {
         })
         .expect("spawn");
         pty.resize(GridSize::new(120, 40)).expect("resize");
+    }
+
+    #[test]
+    fn a_resizer_does_not_outlive_its_pty() {
+        let pty = Pty::spawn(PtyConfig {
+            command: Some(vec!["/bin/cat".to_string()]),
+            ..Default::default()
+        })
+        .expect("spawn");
+        let resizer = pty.resizer();
+        resizer.resize(GridSize::new(120, 40)).expect("resize");
+        let size = pty.master.lock().get_size().expect("size");
+        assert_eq!((size.cols, size.rows), (120, 40));
+
+        drop(pty);
+        assert!(resizer.resize(GridSize::new(80, 24)).is_err());
     }
 }

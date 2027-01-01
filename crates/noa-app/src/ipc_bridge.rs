@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 
-use noa_core::{CellAttrs, Color};
+use noa_core::{CellAttrs, Color, GridSize};
 use noa_grid::{Cell, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
@@ -26,8 +26,9 @@ use noa_ipc::{
     PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
     TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
 };
+use noa_remote::device::DeviceName;
 
-use crate::app::OpenSessions;
+use crate::app::{OpenSessions, ViewerAct, ViewerDevice};
 use crate::events::UserEvent;
 use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
@@ -124,6 +125,7 @@ pub(crate) struct IpcShared {
     /// `App::sync_ipc_snapshot` reports one in `removedPaneIds` if its Surface
     /// closes before it is listed again; it is in neither listing by then.
     pub(crate) unlisted_live: std::collections::HashSet<u64>,
+    pub(crate) operators: HashMap<u64, DeviceName>,
 }
 
 impl IpcShared {
@@ -175,6 +177,11 @@ impl IpcShared {
             .get(&key)
             .cloned()
             .ok_or(IpcError::PaneClosed)
+    }
+
+    fn is_operated_by(&self, pane: PaneRef, device: &DeviceName) -> bool {
+        let window = self.registry.resolve(pane).map(|(window, _)| window);
+        window.and_then(|window| self.operators.get(&window)) == Some(device)
     }
 
     pub(crate) fn resolve_attach_pane(&self, pane: PaneRef) -> Result<IpcAttachPane, IpcError> {
@@ -301,6 +308,16 @@ pub(crate) enum IpcActionKind {
         cols: u16,
         rows: u16,
     },
+    ViewerAct {
+        pane: PaneRef,
+        generation: u64,
+        viewer: ViewerDevice,
+        act: ViewerAct,
+    },
+    ViewerLeft {
+        pane: PaneRef,
+        generation: u64,
+    },
     /// `noa.newTab`/`noa.split` with agent-orchestration extensions.
     Spawn {
         target: SpawnTarget,
@@ -332,6 +349,8 @@ pub(crate) type IpcPendingTable = Arc<Mutex<HashMap<u64, PendingIpcAction>>>;
 /// at-least-once/timeout-may-still-execute semantics for `control`/`input`
 /// mutations rather than adding a cancellation path (spec F-7).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+const ATTACH_END_POLL: Duration = Duration::from_millis(50);
 
 /// Hard ceiling on `noa.getGrid`'s `rowCount`, independent of the client's
 /// requested value (F-1 / NFR-2/NFR-4): bounds how many rows a single call
@@ -416,6 +435,7 @@ pub(crate) struct AppIpcBackend {
     pub(crate) timeline: Option<Arc<crate::timeline::TimelineHandle>>,
     pub(crate) widgets: Option<Arc<crate::widget::WidgetHandle>>,
     pub(crate) clients: OpenSessions,
+    pub(crate) viewer: Option<ViewerDevice>,
 }
 
 impl AppIpcBackend {
@@ -441,10 +461,10 @@ impl AppIpcBackend {
         self.shared.lock().resolve_attach_pane(pane)
     }
 
-    /// Submit a mutation to the main thread and block for its reply
-    /// (DEC-C). A dropped reply sender (main thread tore the pane down
-    /// mid-flight) surfaces as `PaneClosed`; a timeout as `OutcomeUnknown`.
-    fn submit(&self, action: IpcActionKind) -> Result<IpcActionReply, IpcError> {
+    fn post(
+        &self,
+        action: IpcActionKind,
+    ) -> Result<(u64, Receiver<Result<IpcActionReply, IpcError>>), IpcError> {
         let request_id = self.next_request.fetch_add(1, Ordering::SeqCst);
         let (tx, rx): (Sender<Result<IpcActionReply, IpcError>>, Receiver<_>) = bounded(1);
         self.pending
@@ -454,6 +474,39 @@ impl AppIpcBackend {
             self.pending.lock().remove(&request_id);
             return Err(IpcError::Internal("event loop gone".to_string()));
         }
+        Ok((request_id, rx))
+    }
+
+    fn become_operator(
+        &self,
+        pane: PaneRef,
+        attach: &IpcAttachPane,
+        generation: u64,
+        viewer: &ViewerDevice,
+    ) -> Result<(), IpcError> {
+        if self.shared.lock().is_operated_by(pane, &viewer.name) {
+            return Ok(());
+        }
+        let (_, sized) = self.post(IpcActionKind::ViewerAct {
+            pane,
+            generation,
+            viewer: viewer.clone(),
+            act: ViewerAct::Typed,
+        })?;
+        loop {
+            match sized.recv_timeout(ATTACH_END_POLL) {
+                Ok(result) => return result.map(|_| ()),
+                Err(RecvTimeoutError::Timeout) if attach.raw_output.is_active(generation) => {}
+                Err(_) => return Err(IpcError::PaneClosed),
+            }
+        }
+    }
+
+    /// Submit a mutation to the main thread and block for its reply
+    /// (DEC-C). A dropped reply sender (main thread tore the pane down
+    /// mid-flight) surfaces as `PaneClosed`; a timeout as `OutcomeUnknown`.
+    fn submit(&self, action: IpcActionKind) -> Result<IpcActionReply, IpcError> {
+        let (request_id, rx) = self.post(action)?;
         match rx.recv_timeout(REQUEST_TIMEOUT) {
             Ok(result) => result,
             Err(_) => {
@@ -549,11 +602,24 @@ impl IpcBackend for AppIpcBackend {
         generation: u64,
         output: noa_ipc::AttachOutputSender,
     ) -> Result<Vec<u8>, IpcError> {
-        self.resolve_attach_pane(pane)?.open(generation, output)
+        let seed = self.resolve_attach_pane(pane)?.open(generation, output)?;
+        if let Some(viewer) = &self.viewer {
+            self.post(IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act: ViewerAct::Opened,
+            })?;
+        }
+        Ok(seed)
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
-        self.resolve_attach_pane(pane)?.write(generation, bytes)
+        let attach = self.resolve_attach_pane(pane)?;
+        if let Some(viewer) = self.viewer.as_ref().filter(|_| !is_focus_report(bytes)) {
+            self.become_operator(pane, &attach, generation, viewer)?;
+        }
+        attach.write(generation, bytes)
     }
 
     fn detach_attach(&self, pane: PaneRef, generation: u64) -> Result<(), IpcError> {
@@ -562,12 +628,28 @@ impl IpcBackend for AppIpcBackend {
         // a newer one because RawAttachTap performs the generation check.
         if let Ok(attach) = self.resolve_attach_pane(pane) {
             attach.detach(generation);
+            if self.viewer.is_some() {
+                self.post(IpcActionKind::ViewerLeft { pane, generation })?;
+            }
         }
         Ok(())
     }
 
     fn hand_over_attach(&self, pane: PaneRef, successor: u64) -> Result<(), IpcError> {
-        self.resolve_attach_pane(pane)?.hand_over(successor)
+        self.resolve_attach_pane(pane)?.hand_over(successor)?;
+        self.post(match &self.viewer {
+            Some(viewer) => IpcActionKind::ViewerAct {
+                pane,
+                generation: successor,
+                viewer: viewer.clone(),
+                act: ViewerAct::TookOver,
+            },
+            None => IpcActionKind::ViewerLeft {
+                pane,
+                generation: successor - 1,
+            },
+        })
+        .map(|_| ())
     }
 
     fn resize_pane(
@@ -578,11 +660,19 @@ impl IpcBackend for AppIpcBackend {
         rows: u16,
     ) -> Result<(), IpcError> {
         self.resolve_attach_pane(pane)?.validate()?;
-        self.submit(IpcActionKind::ResizePane {
-            pane,
-            generation,
-            cols,
-            rows,
+        self.submit(match &self.viewer {
+            Some(viewer) => IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act: ViewerAct::Wants(GridSize::new(cols, rows)),
+            },
+            None => IpcActionKind::ResizePane {
+                pane,
+                generation,
+                cols,
+                rows,
+            },
         })
         .map(|_| ())
     }
@@ -647,6 +737,10 @@ impl IpcBackend for AppIpcBackend {
         }
         capabilities
     }
+}
+
+fn is_focus_report(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\x1b[I" | b"\x1b[O")
 }
 
 /// Join screen rows into plain text for `noa.getText(source: "screen")` (live
@@ -1646,6 +1740,7 @@ mod tests {
             timeline: None,
             widgets: None,
             clients: OpenSessions::new(Arc::new(|_| true)),
+            viewer: None,
         };
         backend.hand_over_attach(pane, 2).unwrap();
         attach.shutdown();
@@ -1732,6 +1827,7 @@ mod tests {
                 timeline: None,
                 widgets: None,
                 clients: OpenSessions::new(Arc::new(|_| true)),
+                viewer: None,
             }),
             noa_ipc::Broadcaster::new(),
         )

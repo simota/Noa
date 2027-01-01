@@ -462,6 +462,7 @@ impl App {
                 link_click_in_flight: false,
                 file_drop: FileDropState::default(),
                 resize_throttle: crate::debounce::Throttle::new(RESIZE_REFLOW_THROTTLE_INTERVAL),
+                operating_side: Default::default(),
                 last_grid: None,
                 vt_resize_pending: Vec::new(),
                 resize_overlay: None,

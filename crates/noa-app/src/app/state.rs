@@ -580,6 +580,7 @@ pub(super) struct WindowState {
     /// `App::tick_resize_throttle`. Only the reflow + winsize are throttled —
     /// pane rects and pixel metrics stay live (see `apply_pane_layout_live`).
     pub(super) resize_throttle: crate::debounce::Throttle<Vec<(PaneId, GridSize)>>,
+    pub(super) operating_side: operating_side::OperatingSide,
     /// The focused pane's last laid-out grid size, for the resize-overlay
     /// change check (`resize-overlay = after-first` skips the first layout).
     pub(super) last_grid: Option<(PaneId, (u16, u16))>,
@@ -1535,6 +1536,8 @@ pub(super) enum SurfaceTransport {
     Remote(RemoteSurfaceTransport),
 }
 
+pub(super) type PtyResize = Box<dyn Fn(GridSize) -> noa_pty::Result<()> + Send>;
+
 pub(super) struct LocalSurfaceTransport {
     pub(super) pty_input_tx: crate::io_thread::PtyInputQueue,
     /// Main-thread handle to the PTY writer thread. Keyboard/paste/IME input
@@ -1554,7 +1557,7 @@ pub(super) struct LocalSurfaceTransport {
     /// `io_thread::spawn`'s `input_echo_served`.
     pub(super) input_echo_seq: Arc<AtomicU64>,
     pub(super) auto_approve_feedback_tx: Sender<crate::io_thread::AutoApproveFeedback>,
-    pub(super) resize_tx: Sender<GridSize>,
+    pub(super) resize_pty: PtyResize,
     pub(super) io_thread: Option<crate::io_thread::IoThreadHandle>,
     /// The shared cell backing this pane's io thread's `Redraw`/`PtyExit`/
     /// `Clipboard{Write,Read}`/`Notify`/`AutoApprove` event targets and its

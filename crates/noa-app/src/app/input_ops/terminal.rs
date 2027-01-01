@@ -39,6 +39,7 @@ impl App {
             io_thread.request_ipc_output_refresh();
         }
         if send_form_feed {
+            self.take_tab_back(window_id);
             self.write_pane_pty_bytes(window_id, pane_id, &b"\x0c"[..]);
         }
         // Ghostty's `select_all` commits its selection like a mouse release,

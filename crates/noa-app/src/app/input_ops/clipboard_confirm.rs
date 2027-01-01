@@ -362,6 +362,7 @@ impl App {
                     self.pane_kitty_keyboard_flags(window_id, pane_id),
                 ));
             }
+            self.take_tab_back(window_id);
             self.mark_pane_paste_input(window_id, pane_id);
             self.snap_pane_viewport_to_bottom(window_id, pane_id);
             self.write_pane_pty_bytes(window_id, pane_id, bytes);

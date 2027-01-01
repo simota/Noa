@@ -2,7 +2,7 @@
 //! can't be shared behind an `Arc` with the main thread), reads `PtyEvent`s,
 //! feeds bytes into the shared `Terminal` through one long-lived
 //! `noa_vt::Stream`, drains any reply bytes the terminal queued back out to
-//! the pty, and pokes the winit event loop to redraw. Resize, input, and
+//! the pty, and pokes the winit event loop to redraw. Input and
 //! explicit IPC viewport-refresh requests come in from the main thread over
 //! crossbeam channels.
 
@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use noa_core::GridSize;
 use noa_grid::Terminal;
 use noa_pty::{Pty, PtyWriter};
 use winit::event_loop::EventLoopProxy;
@@ -255,7 +254,6 @@ pub fn spawn(
     terminal: Arc<Mutex<Terminal>>,
     proxy: EventLoopProxy<UserEvent>,
     target: IoThreadTarget,
-    resize_rx: Receiver<GridSize>,
     input_rx: Receiver<QueuedPtyInput>,
     auto_approve_feedback_rx: Receiver<AutoApproveFeedback>,
     input_echo_seq: Arc<AtomicU64>,
@@ -340,10 +338,10 @@ pub fn spawn(
         // per-read chunk size) means every park below stays a plain block,
         // exactly as before the spin existed.
         let mut spin_traffic = SpinTraffic::default();
-        // One reusable eight-op `Select` for every park below, built once:
+        // One reusable seven-op `Select` for every park below, built once:
         // during a reader-bottlenecked flood this thread parks once per pty
         // sliver (tens of thousands of times per second), and re-registering
-        // all eight channels per park was measurable overhead. `ready`/
+        // all seven channels per park was measurable overhead. `ready`/
         // `ready_timeout` only report readiness — the fast-path `try_recv`s
         // at the top of the loop complete the actual operations — so the
         // registration list never needs to change between parks.
@@ -352,7 +350,6 @@ pub fn spawn(
         sel.recv(&ipc_output_refresh_rx);
         sel.recv(&reply_flush_rx);
         sel.recv(pty.event_rx());
-        sel.recv(&resize_rx);
         sel.recv(&input_rx);
         sel.recv(&auto_approve_feedback_rx);
         sel.recv(&auto_approve_rescan_rx);
@@ -361,7 +358,7 @@ pub fn spawn(
             // back to a blocking `Select`. During sustained output the pty
             // channel is almost always ready — while the control channels
             // are still polled every iteration, so a flood can't starve
-            // shutdown, resize, or user input (^C must reach the shell
+            // shutdown or user input (^C must reach the shell
             // mid-flood).
             match shutdown_rx.try_recv() {
                 Ok(()) | Err(TryRecvError::Disconnected) => break,
@@ -391,14 +388,6 @@ pub fn spawn(
                     did_work = true;
                 }
                 Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {}
-            }
-            match resize_rx.try_recv() {
-                Ok(size) => {
-                    let _ = pty.resize(size);
-                    did_work = true;
-                }
-                Err(TryRecvError::Disconnected) => break, // main thread / App dropped
                 Err(TryRecvError::Empty) => {}
             }
             match input_rx.try_recv() {
@@ -844,7 +833,6 @@ pub fn spawn(
                 while Instant::now() < spin_deadline {
                     if !pty.event_rx().is_empty()
                         || !input_rx.is_empty()
-                        || !resize_rx.is_empty()
                         || !shutdown_rx.is_empty()
                         || !ipc_output_refresh_rx.is_empty()
                         || !reply_flush_rx.is_empty()

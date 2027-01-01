@@ -8,11 +8,14 @@ use noa_ipc::{Client, IpcBackend, ServerHandle};
 use noa_remote::device::PublicKey;
 use noa_remote::trust::Access;
 
+use super::super::ViewerAct;
 use super::super::ipc::{
     PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
 };
 use super::*;
-use crate::ipc_bridge::{IpcAttachPane, PanelSurfaceFacts, bare_panel};
+use crate::ipc_bridge::{
+    IpcActionKind, IpcActionReply, IpcAttachPane, PanelSurfaceFacts, PendingIpcAction, bare_panel,
+};
 use crate::session_store::AgentKind;
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -575,6 +578,26 @@ fn sessions_over(
     (sessions, heard)
 }
 
+fn answer_first_input(backends: &BackendSource) {
+    let deadline = Instant::now() + DEADLINE;
+    let is_first_input = |asked: &PendingIpcAction| {
+        let IpcActionKind::ViewerAct { act, .. } = &asked.action else {
+            return false;
+        };
+        *act == ViewerAct::Typed
+    };
+    let asked = loop {
+        let mut pending = backends.pending.lock();
+        if let Some((_, asked)) = pending.extract_if(|_, asked| is_first_input(asked)).next() {
+            break asked;
+        }
+        drop(pending);
+        assert!(Instant::now() < deadline, "no input asks for its sizes");
+        std::thread::yield_now();
+    };
+    asked.reply.send(Ok(IpcActionReply::Ok)).unwrap();
+}
+
 fn sessions_without_a_publisher() -> (ViewerSessions, Receiver<UserEvent>) {
     let (mut sessions, _) = sessions_over(None, None);
     let (sender, heard) = mpsc::channel();
@@ -754,6 +777,53 @@ fn a_pane_attached_in_a_session_is_held_by_the_device_of_that_session() {
 }
 
 #[test]
+fn a_device_is_gone_when_the_end_of_its_session_is_told() {
+    let (mut sessions, heard) = sessions_over(None, None);
+    let (told, ends) = mpsc::channel();
+    let told = Mutex::new(told);
+    let snapshots = Arc::clone(&sessions.open.snapshots);
+    sessions.open = OpenSessions {
+        snapshots: Arc::clone(&snapshots),
+        ..OpenSessions::new(Arc::new(move |event| {
+            snapshots.publish(|| {});
+            told.lock().send(event).is_ok()
+        }))
+    };
+    let pane = {
+        let (input, _typed) = crate::io_thread::input_channel();
+        let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+        let tap = crate::io_thread::RawAttachTap::default();
+        let mut shared = sessions.backends.shared.lock();
+        let attach = IpcAttachPane::new(terminal, tap, input);
+        shared.attach_panes.insert((1, 1), attach);
+        shared.registry.mint(1, 1)
+    };
+    let session = sessions.open(&device("office")).unwrap();
+    ends.recv_timeout(DEADLINE).unwrap();
+    let mut client = connect(session.port, &session.token).unwrap();
+    client.reserve_attach_takeover(pane).unwrap();
+    let request_id = loop {
+        if let UserEvent::IpcAction { request_id } = heard.recv_timeout(DEADLINE).unwrap() {
+            break request_id;
+        }
+    };
+    let asked = sessions.backends.pending.lock().remove(&request_id);
+    let Some(IpcActionKind::ViewerAct { viewer, .. }) = asked.map(|asked| asked.action) else {
+        panic!("a takeover is told to the UI thread");
+    };
+    assert_eq!(viewer.name, device("office"));
+    assert!(!viewer.is_gone());
+
+    drop(session);
+    let ended = ends.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(
+        ended,
+        UserEvent::RemoteHost(RemoteHostEvent::SessionsChanged)
+    );
+    assert!(viewer.is_gone());
+}
+
+#[test]
 fn the_status_of_the_users_server_counts_no_viewer() {
     let (mut sessions, _heard) = sessions_over(None, None);
     let users = users_server(&sessions);
@@ -810,6 +880,7 @@ fn a_session_lists_and_attaches_panels_without_the_users_server() {
     assert!(panels[0].attachable);
     let mut attached = client.attach(pane).unwrap();
     attached.send_raw(b"ls\r").unwrap();
+    answer_first_input(&sessions.backends);
     typed.recv_timeout(DEADLINE).unwrap();
 
     drop(session);

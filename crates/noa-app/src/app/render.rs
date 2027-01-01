@@ -480,6 +480,7 @@ impl App {
         let copy_mode_pane = self.copy_mode_pane_for_redraw(window_id);
         let padding = self.padding;
         let overlay_panel = self.quick_terminal_overlay_panel_rect(window_id);
+        let pane_bounds = self.window_pane_bounds(window_id);
         // scratch-terminal kaizen item 4: resolved up front for the same
         // reason as `padding`/`sidebar_model` above — `state`/`gpu` are
         // borrowed mutably below, so this can't be read inline at the
@@ -1315,10 +1316,31 @@ impl App {
                     super::scratch_terminal::scratch_terminal_home_dir(),
                 )
             });
-            crate::macos_overlay::sync_scratch_badge(
+            let operating_notice = state.operating_side.notice();
+            let to_points = |area: PaneRectApp| {
+                crate::macos_overlay::PaneRectPt::from_px(area.x, area.y, area.w, area.h, scale)
+            };
+            let scratch_badge = scratch_badge_text.as_deref().map(|text| {
+                let window = &state.surface_config;
+                crate::macos_overlay::TopBadge {
+                    text,
+                    accented_chars: super::scratch_terminal::SCRATCH_TERMINAL_LABEL_PREFIX.len(),
+                    area: to_points(PaneRectApp::new(0, 0, window.width, window.height)),
+                }
+            });
+            let device = state.operating_side.operator().map(ToString::to_string);
+            let operator_badge = operating_notice
+                .as_deref()
+                .zip(device)
+                .map(|(text, device)| crate::macos_overlay::TopBadge {
+                    text,
+                    accented_chars: device.len(),
+                    area: to_points(pane_bounds),
+                });
+            crate::macos_overlay::sync_top_badge(
                 &state.window,
                 &mut state.native_overlays,
-                scratch_badge_text.as_deref(),
+                scratch_badge.or(operator_badge).as_ref(),
                 &colors,
             );
             state.native_overlays.child_exited_hovered = child_exited_hovered;
@@ -1590,6 +1612,25 @@ impl App {
         // resize toast and the visual-bell flash (both expire via
         // `tick_transient_overlays`).
         let now = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        if let Some(notice) = state.operating_side.notice() {
+            let surface_size = PixelSize {
+                w: state.surface_config.width,
+                h: state.surface_config.height,
+            };
+            let top_edge = PaneRectApp::new(pane_bounds.x, pane_bounds.y, pane_bounds.w, 0);
+            sidebar::draw_toast_card(
+                gpu,
+                state.font_px,
+                state.surface_config.format,
+                &view,
+                surface_size,
+                top_edge,
+                &notice,
+                crate::macos_overlay::ToastTone::Notice,
+                state.window.scale_factor() as f32,
+            );
+        }
         #[cfg(not(target_os = "macos"))]
         if let Some(toast) = state.resize_overlay.as_ref()
             && now < toast.until

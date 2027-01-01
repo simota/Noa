@@ -211,6 +211,22 @@ pub(super) fn retarget_surface_io(
     }
 }
 
+pub(super) fn split_with_place(
+    tree: &SplitTree,
+    (target, direction): (PaneId, Direction),
+    new_pane: PaneId,
+    bounds: PaneRectApp,
+) -> Option<(SplitTree, PaneRectApp)> {
+    let mut tree = tree.clone();
+    if !split_pane_in_direction(&mut tree, target, new_pane, direction) {
+        return None;
+    }
+    let (_, place) = split_tree::compute_layout(&tree, bounds)
+        .into_iter()
+        .find(|(pane, _)| *pane == new_pane)?;
+    Some((tree, place))
+}
+
 pub(super) fn can_split_pane(state: &WindowState, pane: PaneId, direction: Direction) -> bool {
     state.surfaces.get(&pane).is_some_and(|surface| {
         can_create_split_in_direction(state.pane_count(), surface.rect, direction)
@@ -237,16 +253,21 @@ impl App {
         let gpu = self.gpu.as_ref()?;
         let script_pane = self.script_spawn.as_ref().and_then(|spawn| spawn.pane_id);
         let state = self.windows.get(&window_id)?;
-        let target_rect = state.surfaces.get(&target)?.rect;
         if !can_split_pane(state, target, direction) {
             return None;
         }
         let new_pane = script_pane.unwrap_or_else(PaneId::alloc);
+        let (split_tree, place) = split_with_place(
+            &state.split_tree,
+            (target, direction),
+            new_pane,
+            self.window_pane_bounds(window_id),
+        )?;
         let auto_approve_enabled = state.auto_approve_enabled.clone();
         let redraw_floor = state.redraw_floor.clone();
 
         let grid_size = grid_size_for_pane_rect(
-            target_rect,
+            place,
             gpu.fonts.get(self.window_font_px(window_id)).metrics(),
             self.padding,
         );
@@ -255,7 +276,7 @@ impl App {
             window_id,
             new_pane,
             grid_size,
-            target_rect,
+            place,
             inherited_cwd,
             auto_approve_enabled,
             redraw_floor,
@@ -273,11 +294,7 @@ impl App {
                 surface.shutdown();
                 return None;
             };
-            if !split_pane_in_direction(&mut state.split_tree, target, new_pane, direction) {
-                let mut surface = new_surface;
-                surface.shutdown();
-                return None;
-            }
+            state.split_tree = split_tree;
             state.surfaces.insert(new_pane, new_surface);
             state.settle_focus(focus, new_pane);
             state.window.clone()
@@ -480,6 +497,7 @@ impl App {
         let Some(mut surface) = source_state.surfaces.remove(&pane) else {
             return false;
         };
+        let hold = source_state.operating_side.give_hold(pane);
         if source_state.mouse_capture_pane == Some(pane) {
             source_state.mouse_capture_pane = None;
         }
@@ -568,6 +586,7 @@ impl App {
         surface.reported_cell = None;
         surface.reported_pixel = None;
         dest_state.surfaces.insert(pane, surface);
+        dest_state.operating_side.take_hold(pane, hold);
         // P1 (review round 13): force `dest`'s renderer to fully rebuild this
         // pane's rows on its next frame. `PaneId` is process-global and never
         // reused ([`PaneId::alloc`]), so `dest`'s per-window `pane_render_cache`

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::Shutdown;
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
@@ -16,7 +16,7 @@ use noa_ipc::layout::SplitChild;
 use noa_ipc::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ClosingPane, ErrorCode,
     EventKind, LayoutApplied, LayoutChange, Notification, Panel, PanelAgent, PanelField, Scope,
-    ScopeSet, WindowLayout, WireId,
+    ScopeSet, Waker, Wakes, WindowLayout, WireId, wake_pair,
 };
 use parking_lot::Mutex;
 
@@ -147,9 +147,7 @@ impl MirrorSync {
         link: Arc<dyn DeviceLink>,
         sink: impl FnMut(MirrorEvent) + Send + 'static,
     ) -> io::Result<Self> {
-        let (wakes, waker) = UnixStream::pair()?;
-        wakes.set_nonblocking(true)?;
-        waker.set_nonblocking(true)?;
+        let (waker, wakes) = wake_pair()?;
         let shared = Arc::new(Shared {
             link,
             waker,
@@ -211,7 +209,7 @@ impl MirrorSync {
         let State { waiting, homes, .. } = &mut *state;
         let superseded = waiting.push(order, homes);
         drop(state);
-        self.shared.wake();
+        self.shared.waker.wake();
         if let Some(superseded) = superseded {
             (superseded.reply)(Err(ApplyError::Superseded));
         }
@@ -224,7 +222,7 @@ impl Drop for MirrorSync {
         state.stopped = true;
         state.hang_up();
         drop(state);
-        self.shared.wake();
+        self.shared.waker.wake();
     }
 }
 
@@ -338,15 +336,11 @@ struct Connection {
 
 struct Shared {
     link: Arc<dyn DeviceLink>,
-    waker: UnixStream,
+    waker: Waker,
     state: Mutex<State>,
 }
 
 impl Shared {
-    fn wake(&self) {
-        let _ = (&self.waker).write(&[0]);
-    }
-
     fn is_stopped(&self) -> bool {
         self.state.lock().stopped
     }
@@ -365,13 +359,13 @@ impl Shared {
             state.hang_up();
         }
         drop(state);
-        self.wake();
+        self.waker.wake();
     }
 }
 
 struct Worker<S> {
     shared: Arc<Shared>,
-    wakes: UnixStream,
+    wakes: Wakes,
     sink: S,
     told_away: Option<AwayReason>,
     next_listing: Option<Instant>,
@@ -584,23 +578,7 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
     }
 
     fn sleep(&self, socket: Option<&UnixStream>, until: Option<Instant>) {
-        let wait = until.map_or(-1, |until| {
-            let left = until.saturating_duration_since(Instant::now());
-            i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
-        });
-        let mut polled = [
-            self.wakes.as_raw_fd(),
-            // POSIX poll(): an entry whose fd is negative is ignored.
-            socket.map_or(-1, AsRawFd::as_raw_fd),
-        ]
-        .map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        // SAFETY: `polled` holds two entries.
-        unsafe { libc::poll(polled.as_mut_ptr(), 2, wait) };
-        while matches!((&self.wakes).read(&mut [0; 64]), Ok(1..)) {}
+        self.wakes.sleep(socket.map(AsRawFd::as_raw_fd), until);
     }
 }
 

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,6 +13,7 @@ use super::device::{DeviceLink, LinkAccess, LinkWake};
 use super::*;
 
 mod asks;
+mod rest;
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 const PANE: u64 = 7;
@@ -635,9 +637,10 @@ pub(crate) fn attempt_on(
 #[derive(Default)]
 pub(crate) struct EchoShell {
     seed: Mutex<&'static [u8]>,
-    output: Mutex<Option<AttachOutputSender>>,
+    outputs: Mutex<HashMap<PaneRef, AttachOutputSender>>,
     hands_asks_over: bool,
     told_colors: Mutex<Vec<noa_ipc::PaneColors>>,
+    sizes: Mutex<Vec<GridSize>>,
 }
 
 impl IpcBackend for EchoShell {
@@ -717,16 +720,16 @@ impl IpcBackend for EchoShell {
 
     fn open_attach(
         &self,
-        _pane: PaneRef,
+        pane: PaneRef,
         _generation: u64,
         output: AttachOutputSender,
     ) -> Result<Vec<u8>, IpcError> {
-        *self.output.lock() = Some(output);
+        self.outputs.lock().insert(pane, output);
         Ok(self.seed.lock().to_vec())
     }
 
-    fn write_attach(&self, _pane: PaneRef, _generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
-        let output = self.output.lock().clone();
+    fn write_attach(&self, pane: PaneRef, _generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        let output = self.outputs.lock().get(&pane).cloned();
         output
             .ok_or(IpcError::PaneClosed)?
             .send(bytes.to_vec())
@@ -737,9 +740,10 @@ impl IpcBackend for EchoShell {
         &self,
         _pane: PaneRef,
         _generation: u64,
-        _cols: u16,
-        _rows: u16,
+        cols: u16,
+        rows: u16,
     ) -> Result<(), IpcError> {
+        self.sizes.lock().push(GridSize::new(cols, rows));
         Ok(())
     }
 }
@@ -812,7 +816,7 @@ impl ForwardedServer {
             allowed_scopes: ScopeSet::parse_list("read,input,control,attach"),
             hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
             handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
-            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
+            max_connections: 4 * ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         let server = match client {
             Some(client) => {
@@ -923,7 +927,6 @@ fn relay(
 fn a_device_pane_types_loses_its_link_and_shows_the_new_seed() {
     let shell = Arc::new(EchoShell {
         seed: Mutex::new(b"\x1b[2J\x1b[Hfirst seed\r\n"),
-        output: Mutex::new(None),
         ..EchoShell::default()
     });
     let broadcaster = Broadcaster::new();
@@ -1261,9 +1264,11 @@ fn an_input_that_waits_for_the_old_connection_goes_nowhere_once_the_link_has_cha
             sent: sent.clone(),
         };
         let route = target(&link).route().unwrap().watch();
+        let (_sleeper, wakes) = wake_pair().unwrap();
         let mut attach = AttachOverRoute {
             attach: &mut raw,
             route: &route,
+            wakes: &wakes,
         };
         assert!(attach.send_raw(b"before").is_ok());
         assert!(attach.poll_raw().is_ok());

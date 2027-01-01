@@ -72,7 +72,7 @@ pub(crate) use input_queue::{
 pub(crate) use input_queue::{QueuedPtyInput, input_channel};
 pub(crate) use ipc_tap::IpcOutputTap;
 pub(crate) use overview::{OverviewPublish, publish_overview_snapshot};
-pub(crate) use raw_attach::RawAttachTap;
+pub(crate) use raw_attach::{RawAttachTap, TakenAsks};
 pub(crate) use redraw::{
     REDRAW_MIN_INTERVAL, RedrawDecision, RedrawFloor, RedrawFloorHandle,
     SYNCHRONIZED_OUTPUT_MAX_SUPPRESSION, decide_redraw_floor, redraw_floor_from_refresh_millihertz,

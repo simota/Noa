@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use noa_core::GridSize;
 use noa_grid::Terminal;
+use noa_ipc::Waker;
 use noa_remote::device::DeviceName;
 use parking_lot::{Condvar, Mutex};
 
@@ -29,6 +30,7 @@ pub(crate) struct MirroredPane {
     colors: Mutex<Option<Arc<noa_ipc::PaneColors>>>,
     is_operated_here: AtomicBool,
     host_hands_asks_over: AtomicBool,
+    sleeper: Mutex<Weak<Waker>>,
 }
 
 #[derive(Default)]
@@ -70,6 +72,13 @@ impl MirroredPane {
 
     pub(crate) fn set_colors(&self, colors: Arc<noa_ipc::PaneColors>) {
         *self.colors.lock() = Some(colors);
+        if let Some(sleeper) = self.sleeper.lock().upgrade() {
+            sleeper.wake();
+        }
+    }
+
+    pub(super) fn wake_on_new_colors(&self, sleeper: &Arc<Waker>) {
+        *self.sleeper.lock() = Arc::downgrade(sleeper);
     }
 
     pub(crate) fn set_operated_here(&self, is_operated_here: bool) {

@@ -7,8 +7,8 @@
 //! seed before the server performs any WebSocket writes.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -16,6 +16,8 @@ use rand::RngCore;
 
 use crate::auth::constant_time_eq;
 use crate::backend::PaneRef;
+#[cfg(unix)]
+use crate::rest::{Waker, Wakes, wake_pair};
 
 /// One-time attach reservations expire quickly so an abandoned control RPC
 /// cannot pin a pane indefinitely.
@@ -64,6 +66,7 @@ pub(crate) struct LeaseIdentity {
 struct LeaseEnd {
     taken_over: AtomicBool,
     expired: AtomicBool,
+    wakes: Mutex<Weak<OutputInner>>,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +79,10 @@ pub(crate) struct AttachLease {
 impl AttachLease {
     pub fn was_taken_over(&self) -> bool {
         self.end.taken_over.load(Ordering::Acquire)
+    }
+
+    pub fn wake_at_its_end(&self, receiver: &AttachOutputReceiver) {
+        *self.end.wakes.lock() = Arc::downgrade(&receiver.inner);
     }
 }
 
@@ -125,6 +132,8 @@ struct Issuer {
 struct RegistryState {
     panes: HashMap<PaneRef, LeaseEntry>,
     tokens: HashMap<String, PaneRef>,
+    #[cfg(test)]
+    activity_checks: HashMap<PaneRef, u32>,
 }
 
 /// Server-owned single-attach registry. Every mutation is generation-aware so
@@ -322,13 +331,16 @@ impl AttachRegistry {
     }
 
     pub fn is_active(&self, identity: LeaseIdentity) -> bool {
-        self.state
-            .lock()
-            .panes
-            .get(&identity.pane)
-            .is_some_and(|entry| {
-                entry.generation == identity.generation && matches!(entry.phase, LeasePhase::Active)
-            })
+        let state = self.state.lock();
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            *state.activity_checks.entry(identity.pane).or_default() += 1;
+            state
+        };
+        state.panes.get(&identity.pane).is_some_and(|entry| {
+            entry.generation == identity.generation && matches!(entry.phase, LeasePhase::Active)
+        })
     }
 
     /// `None` when `identity` does not own the pane's lease before
@@ -352,6 +364,23 @@ impl AttachRegistry {
             .panes
             .get(&identity.pane)
             .is_some_and(|entry| entry.generation == identity.generation)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl AttachRegistry {
+    pub fn activity_checks(&self, pane: PaneRef) -> u32 {
+        let state = self.state.lock();
+        state.activity_checks.get(&pane).copied().unwrap_or(0)
+    }
+
+    pub fn is_asleep(&self, pane: PaneRef) -> bool {
+        let state = self.state.lock();
+        let connection = state
+            .panes
+            .get(&pane)
+            .and_then(|entry| entry.end.wakes.lock().upgrade());
+        connection.is_some_and(|connection| connection.state.lock().parked)
     }
 }
 
@@ -402,10 +431,14 @@ fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
 }
 
 fn remove_pane(state: &mut RegistryState, pane: PaneRef) {
-    if let Some(entry) = state.panes.remove(&pane)
-        && let LeasePhase::Reserved { token, .. } = entry.phase
-    {
+    let Some(entry) = state.panes.remove(&pane) else {
+        return;
+    };
+    if let LeasePhase::Reserved { token, .. } = entry.phase {
         state.tokens.remove(&token);
+    }
+    if let Some(connection) = entry.end.wakes.lock().upgrade() {
+        connection.wake();
     }
 }
 
@@ -489,26 +522,7 @@ struct OutputInner {
     /// `None` if the pair couldn't be created (fd exhaustion): the connection
     /// still works, paced by its socket read timeout.
     #[cfg(unix)]
-    wake: Option<OutputWake>,
-}
-
-/// Lets a producer interrupt the receiver's `poll(2)`, which can't wait on a
-/// condvar and the socket at once. Both ends are non-blocking and close-on-exec
-/// (pty children must not inherit them).
-#[cfg(unix)]
-struct OutputWake {
-    tx: std::os::unix::net::UnixStream,
-    rx: std::os::unix::net::UnixStream,
-}
-
-#[cfg(unix)]
-impl OutputWake {
-    fn new() -> Option<Self> {
-        let (tx, rx) = std::os::unix::net::UnixStream::pair().ok()?;
-        tx.set_nonblocking(true).ok()?;
-        rx.set_nonblocking(true).ok()?;
-        Some(OutputWake { tx, rx })
-    }
+    wake: Option<(Waker, Wakes)>,
 }
 
 impl OutputInner {
@@ -517,16 +531,23 @@ impl OutputInner {
     /// `park` times out only causes one spurious return from the next `park`.
     #[cfg(unix)]
     fn wake_parked(&self, state: &mut OutputState) {
-        use std::io::Write as _;
-        if std::mem::take(&mut state.parked)
-            && let Some(wake) = &self.wake
-        {
-            let _ = (&wake.tx).write(&[1]);
+        if std::mem::take(&mut state.parked) {
+            self.wake();
         }
     }
 
     #[cfg(not(unix))]
     fn wake_parked(&self, _state: &mut OutputState) {}
+
+    #[cfg(unix)]
+    fn wake(&self) {
+        if let Some((waker, _)) = &self.wake {
+            waker.wake();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wake(&self) {}
 }
 
 /// Producer endpoint registered by the application raw tap. Cloning is
@@ -786,40 +807,21 @@ impl AttachOutputReceiver {
     /// paces the caller instead.
     #[cfg(unix)]
     pub fn park(&self, socket: std::os::fd::RawFd, timeout: Duration) -> bool {
-        use std::io::Read as _;
-        use std::os::fd::AsRawFd as _;
-
-        let Some(wake) = &self.inner.wake else {
+        let Some((_, wakes)) = &self.inner.wake else {
             return true;
         };
-        let timeout_ms = {
+        let until = {
             let mut state = self.inner.state.lock();
             if state.queue.is_empty() && !state.closed && state.sender_count != 0 {
                 state.parked = true;
-                timeout.as_millis() as libc::c_int
+                Instant::now().checked_add(timeout)
             } else {
-                0
+                Some(Instant::now())
             }
         };
-        let mut fds = [
-            libc::pollfd {
-                fd: socket,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake.rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: `fds` is a valid array of two `pollfd`s for the whole call.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        let is_readable = wakes.sleep(Some(socket), until);
         self.inner.state.lock().parked = false;
-        if fds[1].revents != 0 {
-            let _ = (&wake.rx).read(&mut [0u8; 8]);
-        }
-        ready < 0 || fds[0].revents != 0
+        is_readable
     }
 
     #[cfg(not(unix))]
@@ -862,7 +864,7 @@ fn open_output_channel(
         readable: Condvar::new(),
         writable: Condvar::new(),
         #[cfg(unix)]
-        wake: OutputWake::new(),
+        wake: wake_pair().ok(),
     });
     (
         AttachOutputSender {
@@ -962,6 +964,29 @@ mod tests {
             let (peer, socket) = UnixStream::pair().unwrap();
             drop(peer);
             assert!(receiver.park(socket.as_raw_fd(), LONG));
+        }
+
+        #[test]
+        fn whatever_ends_a_lease_ends_the_sleep_of_its_connection() {
+            type End = fn(&AttachRegistry);
+            let ends: [End; 3] = [
+                |registry| assert_eq!(registry.stop().len(), 1),
+                |registry| assert!(registry.take_over(7).is_ok()),
+                |registry| assert!(registry.release_pane(7).is_some()),
+            ];
+            for end in ends {
+                let registry = AttachRegistry::default();
+                let token = registry.reserve(7).unwrap().token;
+                let lease = registry.authenticate(token.as_bytes()).unwrap();
+                let (_sender, receiver) = output_channel();
+                let (_peer, socket) = UnixStream::pair().unwrap();
+                lease.wake_at_its_end(&receiver);
+                end(&registry);
+                let start = Instant::now();
+                assert!(!receiver.park(socket.as_raw_fd(), LONG));
+                assert!(start.elapsed() < LONG / 2);
+                assert!(!registry.is_active(lease.identity));
+            }
         }
     }
 

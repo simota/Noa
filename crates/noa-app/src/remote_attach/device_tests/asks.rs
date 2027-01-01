@@ -47,7 +47,7 @@ impl Recorder {
     }
 }
 
-fn colors(shade: u8) -> Arc<PaneColors> {
+pub(super) fn colors(shade: u8) -> Arc<PaneColors> {
     Arc::new(PaneColors {
         background: (shade, 0, 0),
         cursor: (0, shade, 0),

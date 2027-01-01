@@ -1180,3 +1180,145 @@ fn a_client_that_came_by_address_takes_no_asks() {
     );
     assert_eq!(by_address.home_dir(), None);
 }
+
+const BRIEFLY: Duration = Duration::from_millis(200);
+
+impl Host {
+    fn serve_by_address(&self) -> (ServerHandle, Client) {
+        let scopes = ScopeSet::from_strings(["attach"]);
+        let config = ServerConfig {
+            port: 0,
+            bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+            token: "token".to_string(),
+            allowed_scopes: scopes,
+            hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
+            handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            max_connections: ServerConfig::DEFAULT_MAX_CONNECTIONS,
+        };
+        let backend = Arc::new(self.backends.backend());
+        let server = Server::start(config, backend, self.broadcaster.clone()).unwrap();
+        let url = format!("ws://127.0.0.1:{}/", server.port());
+        let client = Client::connect(&url, "token", scopes).unwrap();
+        (server, client)
+    }
+
+    fn answer_once_heard<T: Send>(&self, ask: impl FnOnce() -> T + Send) -> T {
+        let stalled = self.tab.lock();
+        std::thread::scope(|scope| {
+            let (answered, answer) = crossbeam_channel::bounded(1);
+            scope.spawn(move || answered.send(ask()));
+            assert!(
+                answer.recv_timeout(BRIEFLY).is_err(),
+                "answered before the host heard of it"
+            );
+            drop(stalled);
+            answer.recv_timeout(DEADLINE).unwrap()
+        })
+    }
+}
+
+#[test]
+fn a_new_attach_is_answered_when_the_host_has_heard_of_it() {
+    for by_address in [false, true] {
+        let host = Host::with_panes(1);
+        let office = Device::named("office");
+        let (_server, mut former) = host.serve(&office);
+        let id = host.panes[0].ipc_id;
+        let mut raw = former.attach(id).unwrap();
+        former.take_asks(id, &told(5)).unwrap();
+        raw.send_raw(b"a").unwrap();
+        host.panes[0].next_input();
+        assert_eq!(host.who_serves(0), ServedBy::Device { shade: 5 });
+
+        let (_second_server, mut successor) = if by_address {
+            host.serve_by_address()
+        } else {
+            host.serve(&office)
+        };
+        let reservation = host.answer_once_heard(|| successor.reserve_attach_takeover(id).unwrap());
+        assert_eq!(host.who_serves(0), ServedBy::Host);
+        host.answer_once_heard(|| successor.open_reserved_attach(id, &reservation).unwrap());
+    }
+}
+
+#[test]
+fn input_of_a_new_attach_of_the_operating_device_waits_until_the_host_has_heard_of_it() {
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut former) = host.serve(&office);
+    let id = host.panes[0].ipc_id;
+    let mut raw = former.attach(id).unwrap();
+    former.take_asks(id, &told(5)).unwrap();
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+    let (_second_server, mut successor) = host.serve(&office);
+
+    let stalled = host.tab.lock();
+    let reservation = successor.reserve_attach_takeover(id).unwrap();
+    let mut raw = successor.open_reserved_attach(id, &reservation).unwrap();
+    raw.send_raw(b"b").unwrap();
+    let ahead = host.panes[0].typed.recv_timeout(BRIEFLY);
+    assert!(ahead.is_err(), "input went ahead of the host's side");
+    drop(stalled);
+
+    assert_eq!(host.panes[0].next_input(), b"b");
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+}
+
+const ASK_BACKGROUND: &[u8] = b"\x1b]11;?\x07";
+
+impl Host {
+    fn clipboard_asks(&self, pane: usize) -> usize {
+        let mut terminal = self.panes[pane].terminal.lock();
+        terminal.osc52_policy.allow_read = true;
+        noa_vt::Stream::new().feed(ASKS, &mut *terminal);
+        terminal.take_pending_clipboard_writes().len()
+            + terminal.take_pending_clipboard_reads().len()
+            + terminal.take_pending_kitty_clipboard().len()
+    }
+}
+
+#[test]
+fn a_silent_ui_thread_leaves_no_asks_of_a_former_attach_to_its_successor() {
+    for (by_address, takes_over) in [(true, true), (false, true), (true, false)] {
+        let host = Host::with_panes(1);
+        let office = Device::named("office");
+        let (_server, mut former) = host.serve(&office);
+        let id = host.panes[0].ipc_id;
+        let of_the_host = host.answers_to(0, ASK_BACKGROUND);
+        let mut raw = former.attach(id).unwrap();
+        former.take_asks(id, &told(5)).unwrap();
+        raw.send_raw(b"a").unwrap();
+        host.panes[0].next_input();
+        assert_ne!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        let (_second_server, mut successor) = if by_address {
+            host.serve_by_address()
+        } else {
+            host.serve(&office)
+        };
+
+        let mut stalled = host.tab.lock();
+        let reservation = if takes_over {
+            successor.reserve_attach_takeover(id).unwrap()
+        } else {
+            former.detach(id).unwrap();
+            successor.reserve_attach(id).unwrap()
+        };
+        if takes_over {
+            assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        }
+        let mut raw = successor.open_reserved_attach(id, &reservation).unwrap();
+        let input: &[u8] = if by_address { b"b" } else { b"\x1b[I" };
+        raw.send_raw(input).unwrap();
+        assert_eq!(host.panes[0].next_input(), input);
+        assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        assert_eq!(host.clipboard_asks(0), 3);
+
+        assert!(stalled.side.take_back());
+        stalled.lay_out();
+        assert!(stalled.side.hand_to(&office.viewer.name, [].into_iter()));
+        stalled.lay_out();
+        assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        assert_eq!(host.clipboard_asks(0), 3);
+    }
+}

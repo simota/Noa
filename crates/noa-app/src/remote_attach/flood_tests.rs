@@ -1151,12 +1151,14 @@ fn a_flood_changes_nothing_that_is_read_until_the_reader_is_at_the_bottom_again(
         assert_eq!(host.host.repaints.load(Ordering::Acquire), 2 * time - 1);
         assert_eq!(host.host.histories_given.load(Ordering::Acquire), fetched);
 
+        let back_at_the_bottom = Instant::now();
         viewer.terminal.lock().scroll_viewport_to_bottom();
         host.wait_until_seen_by(&viewer);
         assert_eq!(host.host.repaints.load(Ordering::Acquire), 2 * time);
         host.program.write(b"$ ");
         host.wait_until_seen_by(&viewer);
         wait_for_the_whole_history(&host, &viewer);
+        assert!(back_at_the_bottom.elapsed() < REMOTE_HEARTBEAT_INTERVAL / 2);
     }
     viewer.leave();
 }

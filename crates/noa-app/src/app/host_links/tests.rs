@@ -875,7 +875,7 @@ fn a_path_is_fetched_once_at_a_time_however_it_was_clicked() {
         copies += 1;
         world.disk.set_holds_reads(false);
         world.next_opened();
-        assert_eq!(world.disk.take_asked(), [read.clone()]);
+        assert_eq!(world.disk.take_asked(), std::slice::from_ref(&read));
         let kept = fs::read_dir(&world.temporary.0).unwrap();
         assert_eq!(kept.count(), copies);
         assert!(world.events.try_recv().is_err());

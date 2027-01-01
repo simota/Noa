@@ -23,7 +23,7 @@ pub fn mirror_windows(
     this_device: DeviceName,
     settings: impl Fn() -> Settings + Send + 'static,
     orders: &Receiver<String>,
-    tell: impl FnMut(Value),
+    tell: impl Fn(Value) + Clone + Send + 'static,
 ) {
     let events: EventSink = Arc::new(|_| true);
     let mut viewer = ViewerWithoutWindows {
@@ -66,7 +66,7 @@ struct ViewerWithoutWindows<T> {
     tell: T,
 }
 
-impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
+impl<T: Fn(Value) + Clone + Send + 'static> ViewerWithoutWindows<T> {
     fn follow(&mut self, order: &str) {
         if order == "wake" {
             return self.viewer.wake();
@@ -123,10 +123,7 @@ impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
                 let accepted = connection.expect("the pane has a connection").take_over();
                 (self.tell)(json!({ "event": "took-over", "accepted": accepted }));
             }
-            _ => {
-                let answer = windowless_feel::answer(surface, verb, text);
-                (self.tell)(answer.unwrap_or_else(|| panic!("no order of a viewer: {order}")));
-            }
+            _ => windowless_feel::follow(surface, (verb, text), &self.tell),
         }
     }
 

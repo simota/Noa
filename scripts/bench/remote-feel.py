@@ -338,8 +338,18 @@ class Feel(smoke.Smoke):
         time.sleep(FLOODS_FOR)
 
     def stop_from_the_viewer(self):
-        stopped = self.mirrored.ask("stopped", "interrupt")
-        return (stopped["changed"] - stopped["since"]) * 1000
+        home = self.home.half
+        mark = home.mark()
+        home.order(f"watch {self.at_home.at}")
+        viewer = self.mirrored.ask("stopped", "interrupt")
+        host = home.wait_for("stopped", mark)
+        for half, stopped in ((home, host), (self.office.half, viewer)):
+            smoke.check(stopped["isAtAPrompt"], f"{half.name} shows no prompt after ⌃C:\n{stopped['text']}")
+        smoke.check(
+            viewer["text"] == host["text"], f"after ⌃C home shows\n{host['text']}\nand office\n{viewer['text']}",
+        )
+        since = viewer["since"]
+        return (viewer["changed"] - since) * 1000, (host["changed"] - since) * 1000
 
     def interrupt(self):
         lines, self.flood_program = self.world.path / "lines", self.world.path / "flood"
@@ -347,7 +357,7 @@ class Feel(smoke.Smoke):
             f"\x1b[3{number % 8}m{number:07} flood \x1b[0m{'of a long build log ' * 3}\n" for number in range(80_000)
         ))
         self.flood_program.write_text(f"exec cat {f'{lines} ' * TIMES_THE_FLOOD_REPEATS}\n")
-        office, home = self.office.half, self.home.half
+        office = self.office.half
         keys = self.mirrored.ask("echoed", "echo", KEYS_OVER_THE_SLOW_LINE)["milliseconds"]
         self.stop_from_the_viewer()
         print(f"  a key and its echo over the slow line: {listed(keys)} ms")
@@ -355,7 +365,7 @@ class Feel(smoke.Smoke):
         runs = {"began while mirrored": [], "began before": [], "host after ⌃C": [], "next one": []}
         for _ in range(INTERRUPTS):
             self.flood(self.mirrored, self.mirrored)
-            runs["began while mirrored"].append(self.stop_from_the_viewer())
+            runs["began while mirrored"].append(self.stop_from_the_viewer()[0])
         for _ in range(INTERRUPTS):
             office.order(f"close-window {self.mirrored.at}")
             office.reaches("closing its window of home", lambda: not office.tabs(self.home))
@@ -363,14 +373,11 @@ class Feel(smoke.Smoke):
             office.order("open home")
             office.mirrors(self.home)
             self.mirrored.shows(FLOOD_LINE)
-            mark = home.mark()
-            home.order(f"watch {self.at_home.at}")
-            viewer = self.mirrored.ask("stopped", "interrupt")
-            host = home.wait_for("stopped", mark)
-            runs["began before"].append((viewer["changed"] - host["changed"]) * 1000)
-            runs["host after ⌃C"].append((host["changed"] - viewer["since"]) * 1000)
+            viewer, host = self.stop_from_the_viewer()
+            runs["began before"].append(viewer - host)
+            runs["host after ⌃C"].append(host)
             self.flood(self.mirrored, self.mirrored)
-            runs["next one"].append(self.stop_from_the_viewer())
+            runs["next one"].append(self.stop_from_the_viewer()[0])
         for name, values in runs.items():
             print(f"  {name}: {listed(values)} ms")
         return runs, [

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::super::ipc::{BackendSource, SharedService, add_attach_pane, end_attach_pane};
 use super::super::operating_side::{OperatingSide, hear_viewer};
 use super::super::remote_host::ViewerSessions;
-use super::super::windowless_feel::{self, Watch};
+use super::super::windowless_feel;
 use super::*;
 use crate::events::RemoteHostEvent;
 use crate::io_thread::{
@@ -168,14 +168,7 @@ impl HostWithoutWindows {
             .pane(pane.parse().expect("a pane"))
             .expect("the pane is open");
         let surface = &self.tab(window).expect("its tab is open").surfaces[&pane];
-        if verb == "watch" {
-            let (terminal, tell) = (Arc::clone(&surface.terminal), tell.clone());
-            let watch = Watch::start(&terminal.lock());
-            std::thread::spawn(move || tell(watch.until_still(&terminal)));
-            return;
-        }
-        let answer = windowless_feel::answer(surface, verb, rest);
-        tell(answer.unwrap_or_else(|| panic!("no order of a host: {order}")));
+        windowless_feel::follow(surface, (verb, rest), tell);
     }
 
     fn describe(&self) -> Value {

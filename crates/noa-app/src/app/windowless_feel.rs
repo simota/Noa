@@ -14,14 +14,19 @@ const REST_BETWEEN_KEYS: Duration = Duration::from_millis(20);
 const LOOK_FOR_AN_ECHO_EVERY: Duration = Duration::from_micros(50);
 const LOOK_FOR_A_CHANGE_EVERY: Duration = Duration::from_micros(500);
 const STILL_FOR: Duration = Duration::from_secs(1);
+const WAITS_FOR_A_PROMPT: Duration = Duration::from_secs(10);
 const CONTROL_C: &[u8] = b"\x03";
 const PROMPT: &str = "%";
 
-pub(super) fn answer(surface: &Surface, verb: &str, rest: &str) -> Option<Value> {
+pub(super) fn follow(
+    surface: &Surface,
+    (verb, rest): (&str, &str),
+    tell: &(impl Fn(Value) + Clone + Send + 'static),
+) {
     let queue = |bytes: &[u8]| surface.queue_input(bytes.into()) == QueueInputResult::Queued;
     let terminal = &surface.terminal;
     let typed = |accepted: bool| json!({ "event": "typed", "accepted": accepted });
-    Some(match verb {
+    tell(match verb {
         "type" => typed(queue(format!("{rest}\r").as_bytes())),
         "paste" => {
             let text: String = serde_json::from_str(rest).expect("a text in JSON");
@@ -40,20 +45,22 @@ pub(super) fn answer(surface: &Surface, verb: &str, rest: &str) -> Option<Value>
             let keys = rest.parse().expect("a number of keys");
             json!({ "event": "echoed", "milliseconds": echo_times(terminal, queue, keys) })
         }
-        "interrupt" => {
+        "watch" | "interrupt" => {
             let watch = Watch::start(&terminal.lock());
-            assert!(queue(CONTROL_C), "the pane takes no input");
-            watch.until_still(terminal)
+            let is_queued = verb == "watch" || queue(CONTROL_C);
+            assert!(is_queued, "the pane takes no input");
+            let (terminal, tell) = (Arc::clone(terminal), tell.clone());
+            std::thread::spawn(move || tell(watch.until_still(&terminal)));
+            return;
         }
         "text" => {
-            let rows = screen_of(&terminal.lock());
-            let text = |row: Vec<Cell>| row.iter().flat_map(Cell::text_chars).collect();
-            let lines: Vec<String> = rows.into_iter().map(text).collect();
-            json!({ "event": "text", "text": lines.join("\n") })
+            let terminal = terminal.lock();
+            let text = text_of(&screen_of(&terminal));
+            json!({ "event": "text", "text": text, "cursor": cursor_of(&terminal) })
         }
         "cells" => cells_of(&terminal.lock()),
-        _ => return None,
-    })
+        _ => panic!("no order of a pane: {verb}"),
+    });
 }
 
 fn echo_times(terminal: &Mutex<Terminal>, queue: impl Fn(&[u8]) -> bool, keys: u32) -> Vec<f64> {
@@ -84,14 +91,14 @@ fn echo_times(terminal: &Mutex<Terminal>, queue: impl Fn(&[u8]) -> bool, keys: u
     letters.map(time).collect()
 }
 
-pub(super) struct Watch {
+struct Watch {
     since: SystemTime,
     changed: SystemTime,
     shown: Vec<Vec<Cell>>,
 }
 
 impl Watch {
-    pub(super) fn start(terminal: &Terminal) -> Self {
+    fn start(terminal: &Terminal) -> Self {
         let now = SystemTime::now();
         Self {
             since: now,
@@ -100,14 +107,19 @@ impl Watch {
         }
     }
 
-    pub(super) fn until_still(mut self, terminal: &Mutex<Terminal>) -> Value {
-        while !self.is_still(&terminal.lock(), SystemTime::now()) {
+    fn until_still(mut self, terminal: &Mutex<Terminal>) -> Value {
+        let started = Instant::now();
+        let mut is_at_a_prompt = false;
+        while !is_at_a_prompt && started.elapsed() < WAITS_FOR_A_PROMPT {
             std::thread::sleep(LOOK_FOR_A_CHANGE_EVERY);
+            is_at_a_prompt = self.is_still(&terminal.lock(), SystemTime::now());
         }
         json!({
             "event": "stopped",
             "since": seconds(self.since),
             "changed": seconds(self.changed),
+            "isAtAPrompt": is_at_a_prompt,
+            "text": text_of(&self.shown),
         })
     }
 
@@ -128,6 +140,17 @@ fn screen_of(terminal: &Terminal) -> Vec<Vec<Cell>> {
     rows.map(|row| row.cells).collect()
 }
 
+fn cursor_of(terminal: &Terminal) -> [u16; 2] {
+    let cursor = &terminal.active().cursor;
+    [cursor.x, cursor.y]
+}
+
+fn text_of(screen: &[Vec<Cell>]) -> String {
+    let text = |row: &Vec<Cell>| row.iter().flat_map(Cell::text_chars).collect();
+    let lines: Vec<String> = screen.iter().map(text).collect();
+    lines.join("\n")
+}
+
 fn seconds(time: SystemTime) -> f64 {
     let time = time.duration_since(UNIX_EPOCH);
     time.expect("the time is after 1970").as_secs_f64()
@@ -139,7 +162,7 @@ fn cells_of(terminal: &Terminal) -> Value {
     json!({
         "event": "cells",
         "size": [terminal.size.cols, terminal.size.rows],
-        "cursor": [screen.cursor.x, screen.cursor.y],
+        "cursor": cursor_of(terminal),
         "rows": rows.map(|row| runs_of(terminal, &row)).collect::<Vec<_>>(),
     })
 }

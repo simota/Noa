@@ -475,7 +475,7 @@ def measure(name, programs, deadline):
             feel = Feel(world)
             feel.devices_join()
             runs, checks = part(feel)
-    except (smoke.Failed, smoke.OutOfTime) as failure:
+    except (smoke.Failed, smoke.OutOfTime, OSError, subprocess.SubprocessError) as failure:
         print(f"  {failure}")
         checks = [Check(f"{name}: broken off", math.inf, 0, "")]
     finally:

@@ -167,6 +167,12 @@ class RemoteFeel(unittest.TestCase):
         self.assertEqual([part["part"] for part in written["parts"]], ["echo", "idle"])
         self.assertEqual(written["parts"][1]["runs"], {"all": [1.0, 2.0]})
         self.assertEqual(self.run_main(parts=parts, load=40.0)[0], 2)
+
+        def takes_too_long(_):
+            raise feel.subprocess.TimeoutExpired("Noa", 30)
+        code, said, _ = self.run_main(parts=parts | {"echo": takes_too_long}, load=4.0)
+        self.assertEqual(code, 1)
+        self.assertRegex(said, "the larger .* passed")
         code, _, written = self.run_main("idle", parts=parts, load=4.0)
         self.assertEqual((code, [part["part"] for part in written["parts"]]), (0, ["idle"]))
 

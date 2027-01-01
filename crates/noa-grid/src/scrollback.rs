@@ -545,6 +545,24 @@ impl Page {
         }
     }
 
+    fn with_newest_rows(rows: &[Row], max_bytes: usize) -> Self {
+        let cols = rows.last().map_or(0, |row| row.cells.len() as u16);
+        let mut measured = Page::new(cols);
+        let fitting = rows
+            .iter()
+            .rev()
+            .take_while(|row| {
+                measured.pack_row(row);
+                measured.bytes <= max_bytes
+            })
+            .count();
+        let mut page = Page::new(cols);
+        for row in &rows[rows.len() - fitting..] {
+            page.pack_row(row);
+        }
+        page
+    }
+
     fn is_full(&self, row_cap: usize) -> bool {
         self.cell_count >= PAGE_CELL_CAPACITY || self.rows.len() >= row_cap
     }
@@ -2113,6 +2131,9 @@ impl PagedScrollback {
             let kept = self.take_tail(self.total_rows - count);
             self.clear();
             self.pack_rows(&kept);
+        } else {
+            let waiting = self.take_tail(self.total_rows - self.packed_rows());
+            self.pack_rows(&waiting);
         }
 
         let mut older = PagedScrollback::new(self.limit_bytes);
@@ -2126,10 +2147,22 @@ impl PagedScrollback {
             *end += rows.len();
         }
         let mut inserted = 0;
-        while let Some(slot) = older.pages.pop_back()
-            && self.total_bytes + slot.bytes <= self.limit_bytes
+        while let Some(mut slot) = older.pages.pop_back()
             && self.total_rows < self.limit_lines
         {
+            let room = self.limit_bytes.saturating_sub(self.total_bytes);
+            if slot.bytes > room {
+                if room < self.limit_bytes / 4 {
+                    break;
+                }
+                let end = rows.len() - inserted;
+                let page = Page::with_newest_rows(&rows[end - slot.rows..end], room);
+                if page.rows.is_empty() {
+                    break;
+                }
+                older.pages.clear();
+                slot = Arc::new(PageSlot::new(page, self.decompressed.clone()));
+            }
             self.total_bytes += slot.bytes;
             self.total_rows += slot.rows;
             inserted += slot.rows;
@@ -3455,6 +3488,21 @@ mod tests {
             assert!(scrollback.bytes() <= limit_bytes);
             assert_eq!(scrollback.evict_to_limit(), 0);
         }
+    }
+
+    #[test]
+    fn nothing_goes_in_front_of_a_page_that_was_cut() {
+        let mut scrollback = PagedScrollback::new(1400);
+        scrollback.set_limit_lines(8);
+        let blank = text_row("", 80);
+        let full = text_row(&"x".repeat(80), 80);
+        let rows = [blank.clone(), blank, full.clone(), full.clone()];
+
+        assert_eq!(scrollback.replace_rows_before(0, &rows), 1);
+
+        assert_eq!(scrollback.len(), 1);
+        assert_eq!(scrollback.row(0).unwrap().cells, full.cells);
+        assert!(scrollback.bytes() <= 1400);
     }
 
     #[test]

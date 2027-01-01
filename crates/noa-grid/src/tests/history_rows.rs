@@ -926,6 +926,46 @@ fn a_full_history_makes_room_only_among_the_inserted_rows() {
 }
 
 #[test]
+fn a_small_limit_keeps_the_newest_rows_that_fit() {
+    let plain = |name: &str, count: usize| -> Vec<u8> {
+        (0..count)
+            .flat_map(|n| format!("{name}{n:0>79}\r\n").into_bytes())
+            .collect()
+    };
+    let row_bytes = 80 * 8 + 8;
+    for limit in [20_000, 65_536, 70_000, 90_000, 200_000] {
+        for older in [20, 100, 101, 102, 103, 104, 200, 600] {
+            for newer in [0, 1, 10] {
+                let context = format!("{limit} bytes, {older} older, {newer} newer");
+                let mut host = Pane::with_output(80, 1, &plain("L", older));
+                let mut viewer = Viewer::attach(&host);
+                viewer.pane.terminal.set_scrollback_limit_bytes(limit);
+                let pages = fetch_all(&mut host, &mut viewer, &[1 << 20], NO_OUTPUT);
+                feed_both(&mut host, &mut viewer, &plain("N", newer));
+
+                let inserted = viewer.insert(pages).expect("the space is the same");
+
+                let kept = viewer.pane.history_len();
+                assert_eq!(kept, inserted + newer, "{context}");
+                assert_same_rows(&host, &viewer, &context);
+                assert!(
+                    inserted == older || kept * row_bytes >= limit / 4 * 3 - 2 * row_bytes,
+                    "{kept} rows kept, {context}"
+                );
+                if limit == 65_536 && newer == 0 {
+                    assert_eq!(inserted, older.min(100), "{context}");
+                }
+                assert!(kept * row_bytes <= limit + newer * row_bytes, "{context}");
+
+                viewer.pane.terminal.trim_memory();
+
+                assert_eq!(viewer.pane.history_len(), kept, "trimmed, {context}");
+            }
+        }
+    }
+}
+
+#[test]
 fn no_more_rows_are_taken_from_the_pages_than_the_viewer_may_keep() {
     type Limit = (fn(&mut Terminal), std::ops::RangeInclusive<usize>);
     let limits: [Limit; 4] = [

@@ -254,16 +254,23 @@ fn credentials_of(pane: PaneRef, port: u16) -> RemoteConnectionCredentials {
     )
 }
 
+fn terminal_of_a_viewer() -> Terminal {
+    let mut terminal = Terminal::new(SIZE);
+    terminal.set_reply_writes_enabled(false);
+    terminal
+}
+
 struct Viewer {
     handle: RemoteConnectionHandle,
     terminal: Arc<Mutex<Terminal>>,
     bells: Arc<AtomicUsize>,
     clipboard_writes: Arc<Mutex<Vec<String>>>,
+    clipboard_replies: Arc<Mutex<Vec<String>>>,
 }
 
 impl Viewer {
     fn of(pane: impl Into<ListedPane>) -> Self {
-        let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
+        let terminal = Arc::new(Mutex::new(terminal_of_a_viewer()));
         let notifier = Recorder::default();
         let handle = spawn_connection_manager(
             pane,
@@ -282,6 +289,7 @@ impl Viewer {
             terminal,
             bells: notifier.bells,
             clipboard_writes: notifier.clipboard_writes,
+            clipboard_replies: notifier.clipboard_replies,
         }
     }
 
@@ -308,6 +316,7 @@ impl Viewer {
 struct Recorder {
     bells: Arc<AtomicUsize>,
     clipboard_writes: Arc<Mutex<Vec<String>>>,
+    clipboard_replies: Arc<Mutex<Vec<String>>>,
 }
 
 impl ConnectionNotifier for Recorder {
@@ -320,15 +329,21 @@ impl ConnectionNotifier for Recorder {
     fn asks(&self, asks: RemoteAsks) {
         let mut writes = self.clipboard_writes.lock();
         writes.extend(asks.clipboard_writes);
-        writes.extend(asks.kitty_clipboard.into_iter().map(|request| {
-            let KittyClipboardRequest::Write(write) = request else {
-                panic!("{request:?}");
-            };
-            let [(_, data)] = &write.contents[..] else {
-                panic!("{} formats", write.contents.len());
-            };
-            String::from_utf8(data.to_vec()).unwrap()
-        }));
+        for request in asks.kitty_clipboard {
+            match request {
+                KittyClipboardRequest::Write(write) => {
+                    let [(_, data)] = &write.contents[..] else {
+                        panic!("{} formats", write.contents.len());
+                    };
+                    writes.push(String::from_utf8(data.to_vec()).unwrap());
+                }
+                KittyClipboardRequest::Reply(reply) => {
+                    let reply = String::from_utf8(reply).unwrap();
+                    self.clipboard_replies.lock().push(reply);
+                }
+                KittyClipboardRequest::Read(_) => panic!("{request:?}"),
+            }
+        }
     }
 }
 
@@ -786,8 +801,7 @@ fn a_copy_larger_than_a_viewer_may_owe_arrives_once_where_the_viewer_serves_the_
     }
 }
 
-fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
-    let mut host = HostPane::start();
+fn a_viewer_that_serves_the_clipboard_of(host: &HostPane) -> Viewer {
     let pane = Arc::new(MirroredPane::new(None));
     pane.set_colors(Arc::new(noa_ipc::PaneColors {
         background: (0, 0, 0),
@@ -802,7 +816,12 @@ fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
         mirrored: Some((SIZE, pane.clone())),
     });
     wait_until("the viewer serves the clipboard", || pane.serves_asks());
+    viewer
+}
 
+fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
+    let mut host = HostPane::start();
+    let viewer = a_viewer_that_serves_the_clipboard_of(&host);
     let held = viewer.terminal.lock();
     for piece in pieces {
         host.program.write(piece);
@@ -822,6 +841,44 @@ fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
     assert!(at_the_host.take_pending_kitty_clipboard().is_empty());
     drop(at_the_host);
     viewer.leave();
+}
+
+#[test]
+fn output_is_dropped_again_after_the_viewer_refused_a_kitty_copy_that_then_stops() {
+    let a_word = kitty_copied(COPIED);
+    for host_refuses_too in [true, false] {
+        for (allows_writes, most_bytes, error) in [(false, None, "EPERM"), (true, Some(2), "EFBIG")]
+        {
+            let mut host = HostPane::start();
+            let viewer = a_viewer_that_serves_the_clipboard_of(&host);
+            let refusing = [
+                Some(&viewer.terminal),
+                host_refuses_too.then_some(&host.terminal),
+            ];
+            for terminal in refusing.into_iter().flatten() {
+                let mut terminal = terminal.lock();
+                terminal.osc52_policy.allow_write = allows_writes;
+                terminal.kitty_clipboard_write_limit = most_bytes;
+            }
+            host.program.write(KITTY_COPY_BEGINS);
+            host.program.write(&a_word);
+            wait_until("the refusal", || {
+                !viewer.clipboard_replies.lock().is_empty()
+            });
+            let refusal = format!("\x1b]5522;type=write:status={error}:id=w1\x1b\\");
+            assert_eq!(*viewer.clipboard_replies.lock(), [refusal]);
+
+            let what = format!("a repaint after {error}, host refuses too: {host_refuses_too}");
+            wait_until(&what, || {
+                let held = viewer.terminal.lock();
+                write_little_text_in_many_bytes(&mut host.program);
+                drop(held);
+                host.wait_until_seen_by(&viewer);
+                host.host.repaints.load(Ordering::Acquire) > 0
+            });
+            viewer.leave();
+        }
+    }
 }
 
 struct PaneWithoutSockets {
@@ -845,7 +902,7 @@ impl PaneWithoutSockets {
             program: ProgramOutput::of(host.clone(), tap),
             host,
             sent,
-            viewer: Arc::new(Mutex::new(Terminal::new(SIZE))),
+            viewer: Arc::new(Mutex::new(terminal_of_a_viewer())),
             viewer_stream: noa_vt::Stream::new(),
             asked: Recorder::default(),
             applied_bytes: 0,
@@ -960,66 +1017,70 @@ fn an_osc_52_copy_arrives_once_wherever_it_is_cut_and_however_it_ends() {
 }
 
 #[test]
-fn output_between_the_packets_of_a_kitty_copy_is_kept_until_the_copy_ends() {
+fn a_chunk_of_output_between_the_packets_of_a_kitty_copy_is_kept() {
     let data = kitty_copied(&COPIED.repeat(COPIED_TIMES));
-    let text: &[u8] = b"still copying\r\n";
-    let an_error = kitty_copied("no base64!");
-    for (end, writes) in [(KITTY_COPY_ENDS, 1), (&an_error[..], 0)] {
-        let mut pane = PaneWithoutSockets::start();
-        let pieces = pieces_of(&data);
-        let until_its_end = [KITTY_COPY_BEGINS, text]
-            .into_iter()
-            .chain(pieces.iter().map(Vec::as_slice))
-            .chain([text, text, end]);
-        let wanted: usize = until_its_end.clone().map(<[u8]>::len).sum();
-        let arrived = pane.bytes_that_arrive_of(until_its_end.chain([text]));
-        assert_eq!(arrived, wanted);
-        assert_eq!(pane.asked.clipboard_writes.lock().len(), writes);
+    let pieces = pieces_of(&data);
+    let text = [b'x'; 64 * 1024];
+    let copy = [KITTY_COPY_BEGINS, &text]
+        .into_iter()
+        .chain(pieces.iter().map(Vec::as_slice))
+        .chain([&text[..], KITTY_COPY_ENDS]);
+    let mut pane = PaneWithoutSockets::start();
+    pane.assert_one_copy_arrives(copy, &"abc".repeat(COPIED_TIMES), "mixed with text");
+}
+
+#[test]
+fn one_chunk_after_a_string_that_must_arrive_is_kept_and_then_output_is_dropped() {
+    const TEXT: &[u8] = b"$ ";
+    let by_bel: &[&[u8]] = &[b"\x07", TEXT, TEXT];
+    let by_st: [(&[&[u8]], usize); 4] = [
+        (&[b"\x1b\\", TEXT, TEXT], 2),
+        (&[b"\x1b", b"\\", TEXT, TEXT], 3),
+        (&[b"\x1b\\", TEXT, b"$ \x1b", b"[m"], 3),
+        (&[b"\x1b\\$ ", TEXT, TEXT], 2),
+    ];
+    for begun in [
+        "\x1b]52;c;",
+        "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;",
+        "\x1b]1337;SetUserVar=a=",
+        "\x1bP$q",
+        "\x1b_Ga=q;",
+    ] {
+        let more_than_a_viewer_may_owe = format!("\x1b]52;c;{}\x07", COPIED.repeat(COPIED_TIMES));
+        let string = format!("{begun}{COPIED}");
+        let before_the_end = [more_than_a_viewer_may_owe, string].concat();
+        let pieces = pieces_of(before_the_end.as_bytes());
+        let is_an_osc = begun.starts_with("\x1b]");
+        let ends = by_st.iter().copied();
+        for (end, kept) in ends.chain(is_an_osc.then_some((by_bel, 2))) {
+            let wanted = before_the_end.len() + end[..kept].concat().len();
+            let mut pane = PaneWithoutSockets::start();
+            let output = pieces.iter().map(Vec::as_slice).chain(end.iter().copied());
+            assert_eq!(
+                pane.bytes_that_arrive_of(output),
+                wanted,
+                "{begun:?} {end:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn a_kitty_copy_that_only_the_host_refuses_arrives_once() {
     let data = kitty_copied(&COPIED.repeat(COPIED_TIMES));
-    let copied = "abc".repeat(COPIED_TIMES);
-    let text: &[u8] = b"still copying\r\n";
     let pieces = pieces_of(&data);
-    let copy = [KITTY_COPY_BEGINS, text]
+    let copy = [KITTY_COPY_BEGINS]
         .into_iter()
         .chain(pieces.iter().map(Vec::as_slice))
-        .chain([text, text, KITTY_COPY_ENDS]);
-    for (allows_writes, most_bytes) in [(false, None), (false, Some(1000)), (true, Some(1000))] {
+        .chain([KITTY_COPY_ENDS]);
+    for (allows_writes, most_bytes) in [(false, None), (true, Some(1000))] {
         let mut pane = PaneWithoutSockets::start();
         let mut host = pane.host.lock();
         host.osc52_policy.allow_write = allows_writes;
         host.kitty_clipboard_write_limit = most_bytes;
         drop(host);
         let host = format!("writes: {allows_writes}, at most {most_bytes:?}");
-        pane.assert_one_copy_arrives(copy.clone(), &copied, &host);
-    }
-}
-
-#[test]
-fn a_string_that_is_broken_off_arrives_up_to_the_byte_that_breaks_it_off() {
-    let text: &[u8] = b"$ ";
-    for begun in [
-        "\x1b]52;c;",
-        "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;",
-        "\x1bPq",
-        "\x1b_Ga=q;",
-    ] {
-        let string = format!("{begun}{}", COPIED.repeat(COPIED_TIMES)).into_bytes();
-        let pieces = pieces_of(&string);
-        for end in ["YWJj\x18", "YWJj\x1a", "YWJj\x1b[m"] {
-            let until_its_end = pieces.iter().map(Vec::as_slice).chain([end.as_bytes()]);
-            let wanted: usize = until_its_end.clone().map(<[u8]>::len).sum();
-            let mut pane = PaneWithoutSockets::start();
-            let arrived = pane.bytes_that_arrive_of(until_its_end.chain([text]));
-            assert_eq!(arrived, wanted, "{begun:?} {end:?}");
-            let is_a_copy = begun.starts_with("\x1b]52;") && end.contains('\x1b');
-            let writes = pane.asked.clipboard_writes.lock().len();
-            assert_eq!(writes, usize::from(is_a_copy), "{begun:?} {end:?}");
-        }
+        pane.assert_one_copy_arrives(copy.clone(), &"abc".repeat(COPIED_TIMES), &host);
     }
 }
 

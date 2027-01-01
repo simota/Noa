@@ -77,7 +77,6 @@ pub struct Parser {
     /// prints into the grid at the cursor.
     string_utf8_rem: u8,
     strings_no_repaint_restores: u64,
-    discarded_strings_no_repaint_restores: u64,
     escape_ended_a_string_no_repaint_restores: bool,
 }
 
@@ -110,7 +109,6 @@ impl Parser {
             utf8_min: 0,
             string_utf8_rem: 0,
             strings_no_repaint_restores: 0,
-            discarded_strings_no_repaint_restores: 0,
             escape_ended_a_string_no_repaint_restores: false,
         }
     }
@@ -220,25 +218,26 @@ impl Parser {
         self.strings_no_repaint_restores
     }
 
-    pub(crate) fn ends_of_strings_no_repaint_restores(&self) -> u64 {
-        self.strings_no_repaint_restores() + self.discarded_strings_no_repaint_restores
+    pub(crate) fn is_inside_a_string_no_repaint_restores(&self) -> bool {
+        match self.state {
+            State::DcsPassthrough | State::DcsEscape | State::ApcString | State::ApcEscape => true,
+            State::OscString => !self.osc_overflow && is_an_osc_no_repaint_restores(&self.osc),
+            _ => false,
+        }
     }
 
     pub(crate) fn may_be_inside_a_string_no_repaint_restores(&self) -> bool {
-        match self.state {
-            State::Escape
-            | State::DcsPassthrough
-            | State::DcsEscape
-            | State::ApcString
-            | State::ApcEscape => true,
+        let may_become_one = match self.state {
+            State::Escape => true,
             State::OscString => {
                 !self.osc_overflow
                     && OSCS_NO_REPAINT_RESTORES
                         .iter()
-                        .any(|start| start.starts_with(&self.osc) || self.osc.starts_with(start))
+                        .any(|start| start.starts_with(&self.osc))
             }
             _ => false,
-        }
+        };
+        may_become_one || self.is_inside_a_string_no_repaint_restores()
     }
 
     pub(crate) fn may_be_inside_the_st_of_a_string_no_repaint_restores(&self) -> bool {
@@ -298,13 +297,6 @@ impl Parser {
         // (3) "Anywhere" transitions.
         match b {
             0x18 | 0x1a => {
-                let discards_a_string_no_repaint_restores = match self.state {
-                    State::DcsPassthrough | State::ApcString => true,
-                    State::OscString => is_an_osc_no_repaint_restores(&self.osc),
-                    _ => false,
-                };
-                self.discarded_strings_no_repaint_restores +=
-                    u64::from(discards_a_string_no_repaint_restores);
                 sink(Action::Execute(b));
                 self.state = State::Ground;
                 return;
@@ -553,7 +545,6 @@ impl Parser {
         if b == b'\\' {
             self.finish_dcs(sink);
         } else {
-            self.discarded_strings_no_repaint_restores += 1;
             self.dcs.clear();
             self.dcs_overflow = false;
             self.goto(State::Escape, sink);
@@ -606,7 +597,6 @@ impl Parser {
             self.finish_apc(sink);
         } else {
             // Not an ST: abandon the APC and reprocess the byte from Escape.
-            self.discarded_strings_no_repaint_restores += 1;
             self.apc = Vec::new();
             self.apc_overflow = false;
             self.apc_data_start = None;
@@ -630,7 +620,6 @@ impl Parser {
                 // ECMA-48 / Ghostty 1.4.0: any other C1 aborts the APC, which
                 // is discarded unrun; an introducer then starts its own
                 // sequence.
-                self.discarded_strings_no_repaint_restores += 1;
                 self.apc = Vec::new();
                 self.apc_overflow = false;
                 self.apc_data_start = None;
@@ -829,7 +818,6 @@ impl Parser {
             let data = std::mem::take(&mut self.dcs);
             sink(Action::DcsDispatch(DcsPayload { data }));
         } else {
-            self.discarded_strings_no_repaint_restores += 1;
             self.dcs.clear();
             self.dcs_overflow = false;
         }
@@ -842,7 +830,6 @@ impl Parser {
             let data = std::mem::take(&mut self.apc);
             sink(Action::ApcDispatch { data });
         } else {
-            self.discarded_strings_no_repaint_restores += 1;
             self.apc = Vec::new();
             self.apc_overflow = false;
         }

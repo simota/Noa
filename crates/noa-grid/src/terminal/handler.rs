@@ -985,7 +985,6 @@ impl Handler for Terminal {
                 return;
             }
             let policy = crate::kitty_clipboard::WritePolicy {
-                is_served_elsewhere: !self.serves_clipboard,
                 deny: !self.osc52_policy.allow_write,
                 max_size: self.kitty_clipboard_write_limit,
             };

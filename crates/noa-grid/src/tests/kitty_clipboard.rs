@@ -390,47 +390,6 @@ fn a_terminal_whose_clipboard_is_served_elsewhere_neither_asks_nor_answers() {
 }
 
 #[test]
-fn a_write_refused_where_the_clipboard_is_served_elsewhere_lasts_until_its_end() {
-    let mime = kc_b64("a/b");
-    let data = format!("type=wdata:mime={mime};YWJj");
-    for (allow_write, limit) in [(false, None), (true, Some(2))] {
-        let mut t = kc_terminal();
-        t.osc52_policy.allow_write = allow_write;
-        t.kitty_clipboard_write_limit = limit;
-        let no_base64 = format!("type=wdata:mime={mime};?");
-        for end in ["type=wdata", &no_base64, "type=walias"] {
-            t.set_serves_clipboard(false);
-            for body in ["type=write", &data, &data] {
-                kc_feed(&mut t, body);
-                assert!(t.is_inside_a_kitty_clipboard_write(), "{body}");
-            }
-            kc_feed(&mut t, end);
-            assert!(!t.is_inside_a_kitty_clipboard_write(), "{end}");
-
-            for body in ["type=write", &data] {
-                kc_feed(&mut t, body);
-            }
-            t.set_serves_clipboard(true);
-            assert!(!t.is_inside_a_kitty_clipboard_write());
-            kc_feed(&mut t, "type=wdata");
-            assert!(kc_requests(&mut t).is_empty());
-            assert!(t.take_pending_writes().is_empty());
-        }
-    }
-}
-
-#[test]
-fn a_write_survives_a_change_of_the_side_that_serves_the_clipboard() {
-    let mut t = kc_terminal();
-    t.set_serves_clipboard(false);
-    kc_feed(&mut t, "type=write");
-    kc_feed(&mut t, &format!("type=wdata:mime={};YWJj", kc_b64("a/b")));
-    t.set_serves_clipboard(true);
-    kc_feed(&mut t, "type=wdata");
-    assert_eq!(&*kc_write(&mut t).contents[0].1, b"abc");
-}
-
-#[test]
 fn a_replica_that_serves_the_clipboard_hands_its_own_answers_to_the_app() {
     let mut t = kc_terminal();
     t.set_reply_writes_enabled(false);

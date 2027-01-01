@@ -87,8 +87,9 @@ struct RawAttachState {
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
     bytes_of_an_unfinished_picture: Option<usize>,
-    ends_of_strings_no_repaint_restores: u64,
+    strings_no_repaint_restores: u64,
     may_be_inside_the_st_of_a_string_no_repaint_restores: bool,
+    last_chunk_held_part_of_a_string_no_repaint_restores: bool,
     read_ahead: Option<ReadAhead>,
 }
 
@@ -217,8 +218,8 @@ impl RawAttachTap {
     /// only after that lock is released.
     pub(super) fn sink(&self, terminal: &Terminal, bytes: &[u8]) -> Option<RawAttachSink> {
         let mut state = self.state.lock();
-        let ended = self.parser.ends_of_strings_no_repaint_restores();
-        let ended_before = std::mem::replace(&mut state.ends_of_strings_no_repaint_restores, ended);
+        let ended = self.parser.strings_no_repaint_restores();
+        let ended_before = std::mem::replace(&mut state.strings_no_repaint_restores, ended);
         let inside_an_st = self
             .parser
             .may_be_inside_the_st_of_a_string_no_repaint_restores();
@@ -226,14 +227,21 @@ impl RawAttachTap {
             &mut state.may_be_inside_the_st_of_a_string_no_repaint_restores,
             inside_an_st,
         );
+        let may_be_inside = self.parser.may_be_inside_a_string_no_repaint_restores();
+        let holds_part_of_a_string = ended != ended_before
+            || inside_an_st_before && bytes.first() == Some(&b'\\')
+            || may_be_inside && self.parser.is_inside_a_string_no_repaint_restores();
+        let follows_part_of_a_string = std::mem::replace(
+            &mut state.last_chunk_held_part_of_a_string_no_repaint_restores,
+            holds_part_of_a_string,
+        );
         let active = state.active.clone()?;
         let unfinished = terminal.bytes_of_an_unfinished_picture();
         let unfinished_before =
             std::mem::replace(&mut state.bytes_of_an_unfinished_picture, unfinished);
-        let holds_the_program = ended != ended_before
-            || inside_an_st_before && bytes.first() == Some(&b'\\')
-            || self.parser.may_be_inside_a_string_no_repaint_restores()
-            || terminal.is_inside_a_kitty_clipboard_write()
+        let holds_the_program = holds_part_of_a_string
+            || follows_part_of_a_string
+            || may_be_inside
             || terminal.stores_a_picture()
             || unfinished.is_some() && unfinished != unfinished_before;
         Some(RawAttachSink {

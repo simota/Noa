@@ -5,6 +5,7 @@ use noa_vt::{Charset, CharsetSlot};
 
 use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
 use crate::cursor::{Cursor, CursorStyle, SavedCursor};
+use crate::osc::{HyperlinkOsc, parse_hyperlink_osc};
 use crate::screen::Screen;
 
 use super::Terminal;
@@ -213,23 +214,36 @@ impl<'a> LinkPen<'a> {
     }
 
     fn select(&mut self, seed: &mut String, link: Option<HyperlinkId>) {
-        let target = link.and_then(|link| self.registry.get(link.get()));
-        let link = link.filter(|_| target.is_some());
+        if link == self.open {
+            return;
+        }
+        let payload = link
+            .and_then(|link| self.registry.get(link.get()))
+            .and_then(hyperlink_osc_payload);
+        let link = link.filter(|_| payload.is_some());
         if link == self.open {
             return;
         }
         self.open = link;
-        match target {
-            Some(Hyperlink { uri, id: Some(id) }) => write!(seed, "\x1b]8;id={id};{uri}\x1b\\"),
-            Some(Hyperlink { uri, id: None }) => write!(seed, "\x1b]8;;{uri}\x1b\\"),
-            None => write!(seed, "\x1b]8;;\x1b\\"),
-        }
-        .expect("writing to String cannot fail");
+        let payload = payload.as_deref().unwrap_or("8;;");
+        write!(seed, "\x1b]{payload}\x1b\\").expect("writing to String cannot fail");
     }
 
     fn close(&mut self, seed: &mut String) {
         self.select(seed, None);
     }
+}
+
+fn hyperlink_osc_payload(link: &Hyperlink) -> Option<String> {
+    let Hyperlink { uri, id } = link;
+    let id = id.as_deref();
+    let payload = match id {
+        Some(id) => format!("8;id={id};{uri}"),
+        None => format!("8;;{uri}"),
+    };
+    let reads_back =
+        parse_hyperlink_osc(payload.as_bytes()) == Some(HyperlinkOsc::Start { uri, id });
+    reads_back.then_some(payload)
 }
 
 fn write_progress(seed: &mut String, progress: Option<TerminalProgress>) {
@@ -1779,6 +1793,68 @@ mod tests {
             let seed = seed_text(&source);
             assert!(!seed.contains("secret.test"), "{bytes:?}");
             assert!(!seed.contains("\x1b]8;"), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn seed_paints_a_restored_link_that_osc_8_cannot_carry_as_plain_text() {
+        let injected = "\x1b[31m\x1b]2;title\x07Z";
+        for (uri, id) in [
+            (format!("https://bad.test/\x1b\\{injected}"), None),
+            (format!("https://bad.test/\x07{injected}"), None),
+            (format!("https://bad.test/\x18{injected}"), None),
+            ("https://bad.test/\u{9c}".to_owned(), None),
+            ("https://bad.test/\x7f".to_owned(), None),
+            (String::new(), None),
+            (
+                "https://bad.test/".to_owned(),
+                Some(format!("a\x1b\\{injected}")),
+            ),
+            ("https://bad.test/".to_owned(), Some("a;b".to_owned())),
+            ("https://bad.test/".to_owned(), Some("a:b".to_owned())),
+            ("https://bad.test/".to_owned(), Some("é".to_owned())),
+            ("https://bad.test/".to_owned(), Some(String::new())),
+        ] {
+            let good = |uri: &str| Hyperlink {
+                uri: uri.to_owned(),
+                id: None,
+            };
+            let hyperlinks = vec![
+                good("https://x.test/1"),
+                Hyperlink { uri, id },
+                good("https://x.test/2"),
+            ];
+            let mut row = fed(GridSize::new(6, 1), "abcdef").primary.grid[0].clone();
+            for (x, cell) in row.cells.iter_mut().enumerate() {
+                cell.hyperlink = HyperlinkId::new(x / 2);
+            }
+            let mut source = fed(GridSize::new(6, 2), "1\r\n2");
+            source.restore_scrollback_snapshot(crate::ScrollbackSnapshot {
+                cols: 6,
+                saved_at: 0,
+                rows: vec![row],
+                hyperlinks,
+            });
+            source.resize(GridSize::new(6, 3));
+            let bad = &source.hyperlinks[1];
+            assert_eq!(
+                link_of(&source, source.active().grid[0].cells[2].hyperlink),
+                Some(bad)
+            );
+
+            let replica = replay(&source);
+
+            let links: Vec<_> = (0..6).map(|x| uri_at(&replica, x, 0)).collect();
+            let (first, last) = (Some("https://x.test/1"), Some("https://x.test/2"));
+            assert_eq!(links, [first, first, None, None, last, last], "{bad:?}");
+            for (from, to) in source.active().grid.iter().zip(&replica.active().grid) {
+                for (from, to) in from.cells.iter().zip(&to.cells) {
+                    assert_eq!((from.text(), from.fg), (to.text(), to.fg), "{bad:?}");
+                }
+            }
+            assert_cursor(source.active().cursor, replica.active().cursor);
+            assert_eq!(replica.title, source.title, "{bad:?}");
+            assert!(!seed_text(&source).contains("bad.test"), "{bad:?}");
         }
     }
 

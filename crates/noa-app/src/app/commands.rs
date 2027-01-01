@@ -3,6 +3,7 @@
 use super::overview::{OverviewCommandRoute, overview_command_route};
 use super::*;
 use crate::theme_settings::ThemeSettingsMode;
+use noa_remote::device::DeviceName;
 
 impl App {
     pub(in crate::app) fn command_is_enabled(
@@ -258,7 +259,9 @@ impl App {
             AppCommand::OpenRepoBrowser => {
                 self.open_helper_program(crate::helper_program::REPO_BROWSER)
             }
-            AppCommand::OpenWebPreview => self.open_web_preview(),
+            AppCommand::OpenWebPreview => {
+                self.open_helper_program(crate::helper_program::WEB_PREVIEW)
+            }
             AppCommand::OpenMobilePreview => {
                 self.open_helper_program(crate::helper_program::MOBILE_PREVIEW)
             }
@@ -428,21 +431,20 @@ impl App {
     /// it could not start, or why it exited unsuccessfully, is shown as a
     /// toast: the program is a separate process whose stderr nobody sees.
     fn open_helper_program(&mut self, helper: crate::helper_program::HelperProgram) {
+        if helper.bundled == crate::helper_program::WEB_PREVIEW.bundled
+            && let Some(window_id) = self.focused
+            && let Some(device) = self.mirror_device(window_id).cloned()
+        {
+            return self.open_web_preview_of(&device, window_id);
+        }
         let cwd = self.focused_pane_cwd();
         let args = crate::helper_program::launch_args(helper, cwd.as_deref());
         self.open_helper_program_with_args(helper, args);
     }
 
-    fn open_web_preview(&mut self) {
-        let mirror = self.focused.and_then(|window_id| {
-            let device = self.mirror_device(window_id)?.clone();
-            Some((device, self.focused_directory_on_host(window_id)))
-        });
-        let (device, directory) = match mirror {
-            None => return self.open_helper_program(crate::helper_program::WEB_PREVIEW),
-            Some(mirror) => mirror,
-        };
-        if let Err(why) = self.remote_viewer.open_web_preview(&device, directory) {
+    fn open_web_preview_of(&mut self, device: &DeviceName, window_id: WindowId) {
+        let directory = self.focused_directory_on_host(window_id);
+        if let Err(why) = self.remote_viewer.open_web_preview(device, directory) {
             self.show_error_toast(format!(
                 "Web Preview of {device} could not be opened: {why}"
             ));
@@ -565,11 +567,24 @@ mod tests {
             &body[..body.find("\n    }\n").expect(name)]
         };
         let dispatch = in_function("fn handle_app_command(");
-        assert!(dispatch.contains("AppCommand::OpenWebPreview => self.open_web_preview(),"));
-        let opens = in_function("fn open_web_preview(");
-        let here = "None => return self.open_helper_program(crate::helper_program::WEB_PREVIEW)";
-        assert!(opens.find("self.mirror_device(window_id)?").unwrap() < opens.find(here).unwrap());
-        assert_eq!(source.matches("helper_program::WEB_PREVIEW").count(), 1);
+        assert!(dispatch.contains(
+            "AppCommand::OpenWebPreview => {
+                self.open_helper_program(crate::helper_program::WEB_PREVIEW)
+            }"
+        ));
+        let opens = in_function("fn open_helper_program(");
+        let (_, after_the_signature) = opens.split_once(" {\n").unwrap();
+        assert!(after_the_signature.starts_with(
+            "        if helper.bundled == crate::helper_program::WEB_PREVIEW.bundled
+            && let Some(window_id) = self.focused
+            && let Some(device) = self.mirror_device(window_id).cloned()
+        {
+            return self.open_web_preview_of(&device, window_id);
+        }
+"
+        ));
+        assert!(!in_function("fn open_web_preview_of(").contains("open_helper_program"));
+        assert_eq!(source.matches("helper_program::WEB_PREVIEW").count(), 2);
     }
 
     #[test]

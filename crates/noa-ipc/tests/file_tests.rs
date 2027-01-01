@@ -340,6 +340,21 @@ fn a_file_of_one_mebibyte_goes_there_and_back_in_parts() {
 }
 
 #[test]
+fn the_version_of_a_file_comes_without_its_content() {
+    let disk = Disk::holding([pattern(200_000)]);
+    let host = Host::start(Some(&disk));
+    let version = host.client(&["input"]).file_version("/f").unwrap();
+    assert_eq!((version.size, &version.modified[..]), (200_000, "1"));
+    assert_eq!(
+        disk.take_asked(),
+        [Asked::Read {
+            offset: 0,
+            max_bytes: 0
+        }]
+    );
+}
+
+#[test]
 fn an_empty_file_goes_there_and_back() {
     let disk = Disk::holding([Vec::new()]);
     let host = Host::start(Some(&disk));

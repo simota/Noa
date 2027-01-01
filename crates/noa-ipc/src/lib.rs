@@ -41,7 +41,7 @@ pub use client::{
     Notification, SendTextOptions,
 };
 pub use error::{ErrorCode, IpcError};
-pub use file_client::FileTransferError;
+pub use file_client::{FileTransferError, FileVersion};
 pub use files::{CAPABILITY_HOST_FILES_V1, HostFile, HostFileKind, HostFiles};
 pub use layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, ClosingPane, ClosingPaneKind, LayoutApplied,

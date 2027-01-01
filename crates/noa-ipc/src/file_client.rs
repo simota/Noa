@@ -24,6 +24,12 @@ pub enum FileTransferError {
     Source(#[from] io::Error),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    pub size: u64,
+    pub modified: String,
+}
+
 impl Client {
     pub fn stat_file(&mut self, pane: u64, path: &str) -> Result<Option<HostFile>, ClientError> {
         let params = StatFileParams {
@@ -33,6 +39,17 @@ impl Client {
         let result: StatFileResult =
             self.request_with_timeout("noa.statFile", params, FILE_REQUEST_TIMEOUT)?;
         Ok(result.file)
+    }
+
+    pub fn file_version(&mut self, path: &str) -> Result<FileVersion, ClientError> {
+        let params = ReadFileParams {
+            path: path.to_owned(),
+            offset: 0,
+            max_bytes: 0,
+        };
+        let ReadFileResult { modified, size, .. } =
+            self.request_with_timeout("noa.readFile", params, FILE_REQUEST_TIMEOUT)?;
+        Ok(FileVersion { size, modified })
     }
 
     pub fn read_whole_file(

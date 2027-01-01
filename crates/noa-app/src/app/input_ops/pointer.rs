@@ -120,9 +120,6 @@ impl App {
         let Some(target) = self.split_drag_target_at_last_mouse_point(window_id) else {
             return false;
         };
-        if self.refuse_in_mirror(window_id) {
-            return true;
-        }
         let Some(state) = self.windows.get_mut(&window_id) else {
             return false;
         };
@@ -160,6 +157,13 @@ impl App {
             let Some(target) = state.active_split_drag.clone() else {
                 return false;
             };
+            if state.mirror.is_some() {
+                state.window.request_redraw();
+                if let Some(ratio) = target.ratio_at(point) {
+                    self.want_ratio_on_host(window_id, ratio);
+                }
+                return true;
+            }
             resize_split_to_drag_point(&mut state.split_tree, &target, point);
             state.window.clone()
         };
@@ -170,10 +174,14 @@ impl App {
     }
 
     pub(in crate::app) fn finish_active_split_drag(&mut self, window_id: WindowId) -> bool {
-        self.windows
-            .get_mut(&window_id)
-            .and_then(|state| state.active_split_drag.take())
-            .is_some()
+        let Some(state) = self.windows.get_mut(&window_id) else {
+            return false;
+        };
+        let was_dragged = state.active_split_drag.take().is_some();
+        if was_dragged && state.mirror.is_some() {
+            state.window.request_redraw();
+        }
+        was_dragged
     }
 
     pub(in crate::app) fn pane_cell_at_position(

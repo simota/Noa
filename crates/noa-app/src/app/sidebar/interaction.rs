@@ -125,10 +125,7 @@ impl App {
     /// failure is surfaced (not silently swallowed) so a dead `+` click leaves
     /// a trace instead of looking like a no-op.
     pub(super) fn open_tab_from_sidebar(&mut self, event_loop: &ActiveEventLoop) {
-        if self
-            .focused
-            .is_some_and(|window_id| self.refuse_in_mirror(window_id))
-        {
+        if self.route_in_mirror(AppCommand::NewTab) {
             return;
         }
         if let Err(err) = self.spawn_tab(event_loop, SpawnTarget::CurrentWindow) {
@@ -189,9 +186,6 @@ impl App {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.refuse_in_mirror(window_id) {
-            return;
-        }
         if self.sidebar_lists_tabs(window_id) {
             if self.can_rename_session(window_id) {
                 self.open_tab_title_prompt();
@@ -224,18 +218,18 @@ impl App {
     /// (tab-title REQ-TTL-11) — so a small correction doesn't require
     /// retyping.
     fn start_sidebar_rename(&mut self, window_id: WindowId, card: SessionCardId) {
-        if self.refuse_in_mirror(WindowId::from(card.window_id.0)) {
-            return;
-        }
         let tab_title = self.tab_title_override_for_card(&card);
-        let buffer = self
-            .session_store
-            .get(&card)
-            .map(|c| match (&c.name_override, tab_title) {
-                (None, Some(title)) => title,
-                _ => c.display_name().to_string(),
-            })
-            .unwrap_or_default();
+        let buffer = match self.title_on_the_host(WindowId::from(card.window_id.0)) {
+            Some(title) => title,
+            None => self
+                .session_store
+                .get(&card)
+                .map(|c| match (&c.name_override, tab_title) {
+                    (None, Some(title)) => title,
+                    _ => c.display_name().to_string(),
+                })
+                .unwrap_or_default(),
+        };
         self.sidebar_rename = Some(SidebarRenameSession {
             window_id,
             card,
@@ -259,10 +253,14 @@ impl App {
                 let Some(session) = self.sidebar_rename.take() else {
                     return;
                 };
-                self.session_store.apply(SessionDelta::Rename {
-                    id: session.card,
-                    name: committed_rename_name(&session.buffer),
-                });
+                let name = committed_rename_name(&session.buffer);
+                let tab = WindowId::from(session.card.window_id.0);
+                if !self.set_title_on_host(tab, &name) {
+                    self.session_store.apply(SessionDelta::Rename {
+                        id: session.card,
+                        name,
+                    });
+                }
                 self.request_sidebar_redraw();
             }
             Key::Named(NamedKey::Backspace) => {

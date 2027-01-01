@@ -1149,6 +1149,25 @@ impl App {
                 state.window.scale_factor() as f32,
             );
         }
+        let moving_divider = state
+            .active_split_drag
+            .as_ref()
+            .filter(|_| state.mirror.is_some())
+            .zip(state.last_mouse_point)
+            .and_then(|(drag, point)| drag.divider_at(point));
+        if let Some(line) = moving_divider {
+            let surface_size = PixelSize {
+                w: state.surface_config.width,
+                h: state.surface_config.height,
+            };
+            sidebar::draw_moving_divider(
+                gpu,
+                state.surface_config.format,
+                &view,
+                surface_size,
+                line,
+            );
+        }
         // Composite the session sidebar over the reserved left inset (FR-2/FR-5),
         // after the panes so it isn't overdrawn. The pane area was already inset
         // by `relayout_and_resize_window`, so this fills that band.

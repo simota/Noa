@@ -623,6 +623,65 @@ fn split_resize_drag_targets_nested_vertical_divider() {
 }
 
 #[test]
+fn a_dragged_divider_stands_where_the_split_will_be_divided() {
+    let bounds = Rect::new(10, 20, 101, 101);
+    let mut tree = SplitTree::split_even(
+        SplitOrientation::Horizontal,
+        SplitTree::leaf(PaneId::new(1)),
+        SplitTree::split_even(
+            SplitOrientation::Vertical,
+            SplitTree::leaf(PaneId::new(2)),
+            SplitTree::leaf(PaneId::new(3)),
+        ),
+    );
+    for (from, to) in [
+        (Point::new(60, 30), Point::new(90, 30)),
+        (Point::new(60, 30), Point::new(0, 500)),
+        (Point::new(80, 70), Point::new(80, 90)),
+    ] {
+        let drag = split_resize_drag_target_at_point(&tree, bounds, from).unwrap();
+        let line = drag.divider_at(to).unwrap();
+        let before = tree.clone();
+        resize_split_to_drag_point(&mut tree, &drag, to);
+        assert!(same_splits_at_any_ratio(&before, &tree));
+        for (_, pane) in compute_layout(&tree, bounds) {
+            let apart = pane.x + pane.w <= line.x
+                || line.x + line.w <= pane.x
+                || pane.y + pane.h <= line.y
+                || line.y + line.h <= pane.y;
+            assert!(apart, "{line:?} crosses {pane:?}");
+        }
+        tree = before;
+    }
+}
+
+#[test]
+fn a_drag_follows_its_divider_into_a_tree_with_other_ratios_but_not_other_splits() {
+    use SplitOrientation::{Horizontal, Vertical};
+    let bounds = Rect::new(0, 0, 201, 101);
+    let leaf = |pane| SplitTree::leaf(PaneId::new(pane));
+    let tree = |outer, orientation, last| {
+        let second = SplitTree::split(orientation, 0.5, leaf(2), leaf(last));
+        SplitTree::split(Horizontal, outer, leaf(1), second)
+    };
+    let was = tree(0.5, Horizontal, 3);
+    let inner = Point::new(150, 50);
+    let drag = split_resize_drag_target_at_point(&was, bounds, inner).unwrap();
+
+    let moved = tree(0.25, Horizontal, 3);
+    assert!(same_splits_at_any_ratio(&was, &moved));
+    let now = split_resize_drag_target_at_point(&moved, bounds, Point::new(125, 50)).unwrap();
+    assert_ne!(now, drag);
+    assert_eq!(drag.clone().in_tree(&moved, bounds), Some(now));
+
+    for other in [tree(0.5, Vertical, 3), tree(0.5, Horizontal, 4), leaf(1)] {
+        assert!(!same_splits_at_any_ratio(&was, &other));
+    }
+    assert_eq!(drag.clone().in_tree(&tree(0.5, Vertical, 3), bounds), None);
+    assert_eq!(drag.in_tree(&leaf(1), bounds), None);
+}
+
+#[test]
 fn resize_split_steps_two_leaf_boundary_and_clamps_at_pane_floor() {
     let left = PaneId::new(1);
     let right = PaneId::new(2);

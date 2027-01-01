@@ -176,6 +176,7 @@ pub(super) struct ChromeTextures {
     /// 1x1 opaque theme-tinted texture for pane scrollbars; each thumb and
     /// track takes its opacity when drawn.
     pub(super) scrollbar_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pub(super) moving_divider_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// 1x1 translucent-white texture for the `visual-bell` full-window flash.
     pub(super) bell_flash_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Debug-only instrumentation for NFR-2 (no rebuild while scrubbing the
@@ -217,6 +218,7 @@ impl ChromeTextures {
         self.tab_bar_scratch = None;
         self.context_menu_scratch = None;
         self.scrollbar_tex = None;
+        self.moving_divider_tex = None;
         self.bell_flash_tex = None;
         // `rebuild_count` is deliberately left untouched — it counts total
         // lazy-init rebuilds across the process lifetime (AC-18 asserts it
@@ -2073,6 +2075,7 @@ mod chrome_textures_tests {
         assert!(textures.tab_bar_scratch.is_none());
         assert!(textures.context_menu_scratch.is_none());
         assert!(textures.scrollbar_tex.is_none());
+        assert!(textures.moving_divider_tex.is_none());
         assert!(textures.bell_flash_tex.is_none());
     }
 

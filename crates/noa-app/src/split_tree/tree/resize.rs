@@ -21,18 +21,126 @@ pub struct SplitResizeDrag {
 /// coordinate space. App wiring can call this without constructing a window;
 /// layout-driven terminal and pty resizing remains a separate batch operation.
 pub fn resize_split(tree: &mut SplitTree, focused: PaneId, direction: Direction, step: u32) {
+    if let Some(change) = stepped_split_ratio(tree, focused, direction, step) {
+        change.apply_to(tree);
+    }
+}
+
+pub fn stepped_split_ratio(
+    tree: &SplitTree,
+    focused: PaneId,
+    direction: Direction,
+    step: u32,
+) -> Option<SplitRatio> {
     if step == 0 {
-        return;
+        return None;
     }
 
     let mut path = Vec::new();
-    let Some(target) =
-        find_resize_target(tree, focused, direction, RESIZE_LAYOUT_BOUNDS, &mut path).target
+    let target =
+        find_resize_target(tree, focused, direction, RESIZE_LAYOUT_BOUNDS, &mut path).target?;
+    let SplitTree::Split {
+        orientation, ratio, ..
+    } = split_node_at_path(tree, &target.path)?
     else {
-        return;
+        return None;
     };
+    let available = split_available(target.bounds, *orientation);
+    let ratio = resized_ratio(*ratio, available, target.grow_first, step)?;
+    Some(SplitRatio {
+        path: target.path,
+        ratio,
+    })
+}
 
-    apply_resize_target(tree, &target, step);
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplitRatio {
+    pub path: Vec<ChildSide>,
+    pub ratio: f32,
+}
+
+impl SplitRatio {
+    pub fn apply_to(&self, tree: &mut SplitTree) {
+        if let Some(SplitTree::Split { ratio, .. }) = split_node_at_path_mut(tree, &self.path) {
+            *ratio = self.ratio;
+        }
+    }
+}
+
+pub fn same_splits_at_any_ratio(one: &SplitTree, other: &SplitTree) -> bool {
+    match (one, other) {
+        (SplitTree::Leaf { pane: one }, SplitTree::Leaf { pane: other }) => one == other,
+        (
+            SplitTree::Split {
+                orientation: one,
+                first: one_first,
+                second: one_second,
+                ..
+            },
+            SplitTree::Split {
+                orientation: other,
+                first: other_first,
+                second: other_second,
+                ..
+            },
+        ) => {
+            one == other
+                && same_splits_at_any_ratio(one_first, other_first)
+                && same_splits_at_any_ratio(one_second, other_second)
+        }
+        _ => false,
+    }
+}
+
+impl SplitResizeDrag {
+    pub fn in_tree(self, tree: &SplitTree, tree_bounds: Rect) -> Option<Self> {
+        let mut bounds = tree_bounds;
+        let mut node = tree;
+        for side in &self.path {
+            let SplitTree::Split {
+                orientation,
+                ratio,
+                first,
+                second,
+            } = node
+            else {
+                return None;
+            };
+            let (first_bounds, second_bounds) = split_bounds(bounds, *orientation, *ratio);
+            (node, bounds) = match side {
+                ChildSide::First => (first, first_bounds),
+                ChildSide::Second => (second, second_bounds),
+            };
+        }
+        match node {
+            SplitTree::Split { orientation, .. } if *orientation == self.orientation => {
+                Some(Self { bounds, ..self })
+            }
+            SplitTree::Split { .. } | SplitTree::Leaf { .. } => None,
+        }
+    }
+
+    pub fn ratio_at(&self, point: Point) -> Option<SplitRatio> {
+        let available = split_available(self.bounds, self.orientation);
+        let requested = dragged_first_extent(self.bounds, self.orientation, point);
+        Some(SplitRatio {
+            path: self.path.clone(),
+            ratio: ratio_for_first_extent(requested, available)?,
+        })
+    }
+
+    pub fn divider_at(&self, point: Point) -> Option<Rect> {
+        let ratio = self.ratio_at(point)?.ratio;
+        let (first, _) = split_bounds(self.bounds, self.orientation, ratio);
+        Some(match self.orientation {
+            SplitOrientation::Horizontal => {
+                Rect::new(first.x + first.w, first.y, DIVIDER_WIDTH_PX, first.h)
+            }
+            SplitOrientation::Vertical => {
+                Rect::new(first.x, first.y + first.h, first.w, DIVIDER_WIDTH_PX)
+            }
+        })
+    }
 }
 
 /// Find the split boundary under `point` that can be resized by dragging.
@@ -47,22 +155,15 @@ pub fn split_resize_drag_target_at_point(
 
 /// Resize a captured split drag target so its divider follows `point`.
 pub fn resize_split_to_drag_point(tree: &mut SplitTree, drag: &SplitResizeDrag, point: Point) {
-    let Some(SplitTree::Split {
-        orientation, ratio, ..
-    }) = split_node_at_path_mut(tree, &drag.path)
-    else {
+    let Some(SplitTree::Split { orientation, .. }) = split_node_at_path(tree, &drag.path) else {
         return;
     };
     if *orientation != drag.orientation {
         return;
     }
-
-    let available = split_available(drag.bounds, *orientation);
-    let requested = dragged_first_extent(drag.bounds, *orientation, point);
-    let Some(new_ratio) = ratio_for_first_extent(requested, available) else {
-        return;
-    };
-    *ratio = new_ratio;
+    if let Some(change) = drag.ratio_at(point) {
+        change.apply_to(tree);
+    }
 }
 
 fn split_resize_drag_target_in_tree(
@@ -212,19 +313,18 @@ fn resize_target_for_current(
     })
 }
 
-fn apply_resize_target(tree: &mut SplitTree, target: &ResizeTarget, step: u32) {
-    let Some(SplitTree::Split {
-        orientation, ratio, ..
-    }) = split_node_at_path_mut(tree, &target.path)
-    else {
-        return;
-    };
-
-    let available = split_available(target.bounds, *orientation);
-    let Some(new_ratio) = resized_ratio(*ratio, available, target.grow_first, step) else {
-        return;
-    };
-    *ratio = new_ratio;
+fn split_node_at_path<'a>(tree: &'a SplitTree, path: &[ChildSide]) -> Option<&'a SplitTree> {
+    let mut current = tree;
+    for side in path {
+        let SplitTree::Split { first, second, .. } = current else {
+            return None;
+        };
+        current = match side {
+            ChildSide::First => first,
+            ChildSide::Second => second,
+        };
+    }
+    matches!(current, SplitTree::Split { .. }).then_some(current)
 }
 
 fn split_node_at_path_mut<'a>(

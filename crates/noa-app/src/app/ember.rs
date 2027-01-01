@@ -58,9 +58,11 @@ impl App {
     /// Hand Ember fresh rows when a pane's shown state changed (a no-op while
     /// Ember is hidden).
     pub(super) fn sync_ember(&mut self) {
+        let in_a_mirror = self.a_mirror_has_the_focus();
         let Some(ember) = self.ember.as_mut() else {
             return;
         };
+        ember.item.set_in_a_mirror(in_a_mirror);
         // Runs every event-loop pass, including during output floods, so the
         // unchanged case only hashes borrowed card fields.
         let cards: Vec<_> = self

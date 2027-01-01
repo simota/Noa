@@ -295,6 +295,7 @@ impl App {
                 close_targets_pane(state.is_float(state.focused_pane), state.pane_count())
             });
         menu.set_close_targets_pane(pane);
+        menu.set_in_a_mirror(self.a_mirror_has_the_focus());
     }
 
     pub(in crate::app) fn mark_focused_pane_user_input(&mut self, window_id: WindowId) {

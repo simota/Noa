@@ -2332,6 +2332,61 @@ pub(in crate::app) fn draw_scrollbar_thumbs(
     }
 }
 
+pub(in crate::app) fn draw_moving_divider(
+    gpu: &mut GpuState,
+    surface_format: wgpu::TextureFormat,
+    view: &wgpu::TextureView,
+    surface_size: PixelSize,
+    line: PaneRectApp,
+) {
+    ensure_card_pipeline(gpu, surface_format);
+    let ink = chrome().accent;
+    let GpuState {
+        device,
+        queue,
+        chrome_textures,
+        ..
+    } = gpu;
+    if ensure_tint_texture(
+        device,
+        queue,
+        &mut chrome_textures.moving_divider_tex,
+        "noa-moving-divider",
+        [ink.r, ink.g, ink.b, 255],
+    ) {
+        #[cfg(debug_assertions)]
+        chrome_textures.record_rebuild();
+    }
+    if let (Some(card), Some((_, tint_view))) = (
+        gpu.palette_card.as_ref(),
+        gpu.chrome_textures.moving_divider_tex.as_ref(),
+    ) {
+        card.pipeline.overlay_texture_cards(
+            &gpu.device,
+            &gpu.queue,
+            view,
+            surface_size,
+            &CardStyle {
+                background: [0.0; 4],
+                border_color: [0.0; 4],
+                focus_color: [0.0; 4],
+                corner_radius: 0.0,
+                border_width: 0.0,
+                focus_width: 0.0,
+                focus_glow_width: 0.0,
+            },
+            &[CardTexturePlacement {
+                texture_view: tint_view,
+                x: line.x,
+                y: line.y,
+                w: line.w,
+                h: line.h,
+                selected: false,
+            }],
+        );
+    }
+}
+
 /// Composite the `visual-bell` flash: a brief translucent white wash over the
 /// whole window.
 pub(in crate::app) fn draw_bell_flash(

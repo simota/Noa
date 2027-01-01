@@ -468,6 +468,11 @@ impl App {
                 .map(|(id, _)| *id),
             NameOverrideTarget::Terminal(pane) => self.script_pane_window(PaneId::new(pane)),
         };
+        if let (NameOverrideTarget::Tab(_), Some(window_id)) = (&target, window_id)
+            && self.set_title_on_host(window_id, title.as_deref().unwrap_or_default())
+        {
+            return;
+        }
         let Some(state) = window_id.and_then(|id| self.windows.get_mut(&id)) else {
             return;
         };

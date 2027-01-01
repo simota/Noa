@@ -39,7 +39,7 @@ use crate::protocol::{
     UpdateSubscriptionParams, WireId, is_grid_size, parse_attach_frame,
 };
 #[cfg(unix)]
-use crate::rest::has_something_to_read;
+use crate::rest::has_something_to_read_within;
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
 
@@ -211,16 +211,34 @@ impl io::Write for Stream {
 
 struct PacedStream {
     stream: Stream,
+    read_timeout: Duration,
     waits_for_bytes: bool,
     has_read_all: bool,
 }
 
+impl PacedStream {
+    fn set_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.read_timeout = timeout;
+        self.stream.set_read_timeout(timeout)
+    }
+}
+
+/// On macOS 26, a recv(2) that begins while either end of its Unix socket calls
+/// shutdown(2) can sleep on, as `ssh -L` shuts its end when the host has closed.
+/// A poll(2) before it does not.
 impl io::Read for PacedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(unix)]
-        if !self.waits_for_bytes && !has_something_to_read(self.stream.fd()) {
-            self.has_read_all = true;
-            return Err(io::ErrorKind::WouldBlock.into());
+        {
+            let patience = if self.waits_for_bytes {
+                self.read_timeout
+            } else {
+                Duration::ZERO
+            };
+            if !has_something_to_read_within(self.stream.fd(), patience) {
+                self.has_read_all = true;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
         }
         let read = self.stream.read(buf);
         self.has_read_all = read.as_ref().is_err_and(|error| {
@@ -1479,7 +1497,7 @@ fn attach_params(pane: u64, takeover: bool) -> AttachParams {
 }
 
 fn set_socket_read_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    let stream = &socket.get_mut().stream;
+    let stream = socket.get_mut();
     stream.set_read_timeout(timeout).map_err(io_error)
 }
 
@@ -1652,6 +1670,7 @@ fn websocket_handshake(
     stream.set_write_timeout(remaining).map_err(io_error)?;
     let stream = PacedStream {
         stream,
+        read_timeout: remaining,
         waits_for_bytes: true,
         has_read_all: false,
     };
@@ -3089,6 +3108,7 @@ mod tests {
         let (mut far, near) = UnixStream::pair().unwrap();
         let stream = PacedStream {
             stream: Stream::Unix(near),
+            read_timeout: Duration::from_millis(1),
             waits_for_bytes: true,
             has_read_all: false,
         };
@@ -3215,6 +3235,38 @@ mod tests {
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
         assert_eq!(received, b"last words");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_end_that_comes_as_a_read_begins_is_read_at_either_end_of_a_unix_socket() {
+        use std::io::{Read as _, Write as _};
+        use std::net::Shutdown;
+
+        let patience = Duration::from_secs(30);
+        let (ended, end) = std::sync::mpsc::channel();
+        for round in 0..40_000 {
+            let (near, far) = UnixStream::pair().unwrap();
+            let own = near.try_clone().unwrap();
+            let mut stream = PacedStream {
+                stream: Stream::Unix(near),
+                read_timeout: patience,
+                waits_for_bytes: true,
+                has_read_all: false,
+            };
+            let ended = ended.clone();
+            thread::spawn(move || {
+                let _ = stream.write_all(b"request");
+                stream.set_read_timeout(patience).unwrap();
+                ended.send(stream.read(&mut [0]).ok()).unwrap();
+            });
+            if round % 2 == 0 {
+                far.shutdown(Shutdown::Write).unwrap();
+            } else {
+                own.shutdown(Shutdown::Both).unwrap();
+            }
+            assert_eq!(end.recv_timeout(2 * patience), Ok(Some(0)), "round {round}");
+        }
     }
 
     #[cfg(unix)]

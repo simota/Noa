@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub fn wake_pair() -> io::Result<(Waker, Wakes)> {
     let (waker, wakes) = UnixStream::pair()?;
@@ -40,6 +40,16 @@ pub(crate) fn has_something_to_read(socket: RawFd) -> bool {
     poll(&mut [readable(socket)], 0) != 0
 }
 
+pub(crate) fn has_something_to_read_within(socket: RawFd, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        let ready = poll(&mut [readable(socket)], milliseconds_until(Some(until)));
+        if ready >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return ready != 0;
+        }
+    }
+}
+
 fn readable(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -68,8 +78,6 @@ fn milliseconds_until(until: Option<Instant>) -> libc::c_int {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(5);

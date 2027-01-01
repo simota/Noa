@@ -36,11 +36,16 @@ fn main() {
                 pane: EchoPane::start(),
                 broadcaster: Broadcaster::new(),
             };
-            run_host(hub_at(hub, socket), name, noa, sessions);
+            run_host(hub_at(hub, socket), name, noa, sessions, |order| {
+                panic!("no order of a host: {order}")
+            });
         }
         ["host-of-windows", hub, socket, name, noa] => {
-            let sessions = noa_app::serve_windows(tell).expect("the first shell starts");
-            run_host(hub_at(hub, socket), name, noa, sessions);
+            let (order, orders) = crossbeam_channel::unbounded();
+            let sessions = noa_app::serve_windows(orders, tell).expect("the first shell starts");
+            run_host(hub_at(hub, socket), name, noa, sessions, |line| {
+                order.send(line).expect("the windows are served")
+            });
         }
         ["viewer-of-windows", hub, socket, name] => run_viewer_of_windows(hub, socket, name),
         ["viewer", hub, socket, host] => run_viewer(hub_at(hub, socket), host),
@@ -84,7 +89,13 @@ fn all_scopes() -> ScopeSet {
     scopes
 }
 
-fn run_host(hub: HubAddress, name: &str, noa: &str, sessions: impl host::Sessions) {
+fn run_host(
+    hub: HubAddress,
+    name: &str,
+    noa: &str,
+    sessions: impl host::Sessions,
+    follow: impl Fn(String),
+) {
     let home = Home::of_this_process();
     let settings = host::Settings {
         hub,
@@ -99,7 +110,7 @@ fn run_host(hub: HubAddress, name: &str, noa: &str, sessions: impl host::Session
     for order in io::stdin().lines().map_while(Result::ok) {
         match order.as_str() {
             "wake" => host.wake(),
-            other => panic!("no order of a host: {other}"),
+            _ => follow(order),
         }
     }
 }

@@ -424,6 +424,9 @@ class Device:
 
 
 class World:
+    line_to_the_hub = LineToTheHub
+    looks_every = LOOKS_EVERY
+
     def __init__(self, path, programs):
         self.path = path
         self.noa, self.noa_hub, self.half = (programs[name] for name in ("Noa", "noa-hub", "remote-control"))
@@ -465,7 +468,7 @@ class World:
             f"ProxyCommand /usr/bin/nc -U {self.entrance}\n"
         )
         self.write_program(path / "bin/ssh", f"exec {SSH} -F {admin_config} \"$@\"")
-        self.line = LineToTheHub(self.entrance, config, self.hub / "sshd.log")
+        self.line = self.line_to_the_hub(self.entrance, config, self.hub / "sshd.log")
         self.watch.start()
 
     def new_key(self, name):
@@ -512,7 +515,7 @@ class World:
             return ours
 
     def keep_looking(self):
-        while not self.ended.wait(LOOKS_EVERY):
+        while not self.ended.wait(self.looks_every):
             self.running()
 
     def sockets(self):
@@ -1033,10 +1036,10 @@ class Smoke:
     )
 
 
-def built_programs():
+def built_programs(*options):
     names = ["Noa", "noa-hub", "remote-control"]
     return built([
-        "cargo", "build", "--locked", "-p", "noa", "-p", "noa-remote", "-p", "noa-app",
+        "cargo", "build", "--locked", *options, "-p", "noa", "-p", "noa-remote", "-p", "noa-app",
         "--bin", names[0], "--bin", names[1], "--example", names[2],
     ], names)
 
@@ -1072,6 +1075,21 @@ def run(smoke):
         print(f"ok {number} {name} ({time.monotonic() - started:.1f} s): {evidence}", flush=True)
 
 
+@contextlib.contextmanager
+def temporary_world(kind, programs):
+    path = Path(tempfile.mkdtemp(prefix="nrc-", dir="/tmp")).resolve()
+    world = None
+    try:
+        world = kind(path, programs)
+        yield world
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if world:
+            world.kill_all()
+        if path.exists():
+            shutil.rmtree(path)
+
+
 def main(smoke_of=Smoke, world_of=None, build=None, at_most=None):
     started = time.monotonic()
     at_most = at_most or TAKES_AT_MOST
@@ -1083,26 +1101,18 @@ def main(smoke_of=Smoke, world_of=None, build=None, at_most=None):
     options = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     signal.signal(signal.SIGALRM, out_of_time)
-    path = world = None
     try:
-        try:
-            signal.setitimer(signal.ITIMER_REAL, at_most)
-            programs = (build or built_programs)()
-            built = time.monotonic()
-            path = Path(tempfile.mkdtemp(prefix="nrc-", dir="/tmp")).resolve()
-            world = (world_of or World)(path, programs)
+        signal.setitimer(signal.ITIMER_REAL, at_most)
+        programs = (build or built_programs)()
+        built = time.monotonic()
+        with temporary_world(world_of or World, programs) as world:
             smoke = smoke_of(world)
             run(smoke)
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
     except (Failed, OutOfTime) as failure:
         print(failure, flush=True)
         return 1
     finally:
-        if world:
-            world.kill_all()
-        if path and path.exists():
-            shutil.rmtree(path)
+        signal.setitimer(signal.ITIMER_REAL, 0)
     total = time.monotonic() - started
     if total >= at_most:
         print(f"FAIL the run took {total:.3f} s, and less than {at_most} s are allowed", flush=True)

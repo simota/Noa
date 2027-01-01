@@ -7,6 +7,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -32,10 +34,12 @@ use crate::protocol::{
     SpawnParams, SplitDirection, SplitPlacement, TakeAsksParams, TextSource,
     UpdateSubscriptionParams, WireId,
 };
+#[cfg(unix)]
+use crate::rest::has_something_to_read;
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
 
-type Socket = WebSocket<Stream>;
+type Socket = WebSocket<PacedStream>;
 
 /// Default raw-socket poll bound used by a dedicated sync connection-manager
 /// thread. It keeps input/resize/shutdown command handling responsive without
@@ -146,6 +150,14 @@ impl Stream {
         }
     }
 
+    #[cfg(unix)]
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(stream) => stream.as_raw_fd(),
+            Self::Unix(stream) => stream.as_raw_fd(),
+        }
+    }
+
     fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_write_timeout(Some(timeout)),
@@ -190,6 +202,40 @@ impl io::Write for Stream {
             #[cfg(unix)]
             Self::Unix(stream) => stream.flush(),
         }
+    }
+}
+
+struct PacedStream {
+    stream: Stream,
+    waits_for_bytes: bool,
+    has_read_all: bool,
+}
+
+impl io::Read for PacedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        if !self.waits_for_bytes && !has_something_to_read(self.stream.fd()) {
+            self.has_read_all = true;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let read = self.stream.read(buf);
+        self.has_read_all = read.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        });
+        read
+    }
+}
+
+impl io::Write for PacedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -1109,6 +1155,24 @@ impl AttachClient {
         }
     }
 
+    #[cfg(unix)]
+    pub fn received_raw(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.socket.get_mut().waits_for_bytes = false;
+        let received = self.poll_raw();
+        self.socket.get_mut().waits_for_bytes = true;
+        received
+    }
+
+    #[cfg(unix)]
+    pub fn socket_at_rest(&self) -> Option<RawFd> {
+        let PacedStream {
+            stream,
+            has_read_all,
+            ..
+        } = self.socket.get_ref();
+        has_read_all.then(|| stream.fd())
+    }
+
     /// Sends an application-level `Ping` so a caller-driven heartbeat can
     /// detect a peer that has vanished without a TCP reset (e.g. a dropped
     /// Wi-Fi link) — an idle attach otherwise only ever sees read timeouts,
@@ -1226,14 +1290,13 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
 }
 
 fn set_socket_read_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    socket.get_mut().set_read_timeout(timeout).map_err(io_error)
+    let stream = &socket.get_mut().stream;
+    stream.set_read_timeout(timeout).map_err(io_error)
 }
 
 fn set_socket_write_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
-    socket
-        .get_mut()
-        .set_write_timeout(timeout)
-        .map_err(io_error)
+    let stream = &socket.get_mut().stream;
+    stream.set_write_timeout(timeout).map_err(io_error)
 }
 
 fn set_socket_io_timeout(socket: &mut Socket, timeout: Duration) -> Result<(), ClientError> {
@@ -1398,6 +1461,11 @@ fn websocket_handshake(
     let remaining = remaining_until(deadline)?;
     stream.set_read_timeout(remaining).map_err(io_error)?;
     stream.set_write_timeout(remaining).map_err(io_error)?;
+    let stream = PacedStream {
+        stream,
+        waits_for_bytes: true,
+        has_read_all: false,
+    };
     let (socket, _) =
         tungstenite::client::client_with_config(request, stream, Some(client_ws_config()))
             .map_err(handshake_error)?;
@@ -2772,6 +2840,82 @@ mod tests {
         client.update_subscription(&params).unwrap();
         drop(client);
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_channel_is_at_rest_only_once_every_message_of_one_write_was_taken() {
+        use std::io::Write as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = AttachResult {
+            attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
+            attach_token: "one-time-token".to_string(),
+        };
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.read().unwrap();
+            let seed_and_output = [
+                &[0x82, 4][..],
+                b"seed",
+                &[0x82, 0],
+                &[0x82, 3],
+                b"one",
+                &[0x8a, 0],
+                &[0x82, 3],
+                b"two",
+                &[0x82, 5],
+                b"th",
+            ];
+            let mut stream = socket.get_ref();
+            stream.write_all(&seed_and_output.concat()).unwrap();
+            socket
+        });
+
+        let mut raw = AttachClient::connect(1, &reservation).unwrap();
+        let socket = server.join().unwrap();
+        assert_eq!(raw.seed(), b"seed");
+        let mut taken = Vec::new();
+        while raw.socket_at_rest().is_none() {
+            taken.extend(raw.received_raw().unwrap());
+        }
+        assert_eq!(taken, [b"one", b"two"]);
+        assert!(raw.take_pong());
+
+        socket.get_ref().write_all(b"ree").unwrap();
+        let (_waker, wakes) = crate::wake_pair().unwrap();
+        assert!(wakes.sleep(raw.socket_at_rest(), None));
+        assert_eq!(raw.received_raw().unwrap().unwrap(), b"three");
+        assert_eq!(raw.socket_at_rest(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_raw_channel_read_after_an_idle_poll_is_not_at_rest_while_a_message_is_left() {
+        use std::io::Write as _;
+
+        let (mut far, near) = UnixStream::pair().unwrap();
+        let stream = PacedStream {
+            stream: Stream::Unix(near),
+            waits_for_bytes: true,
+            has_read_all: false,
+        };
+        let role = tungstenite::protocol::Role::Client;
+        let mut raw = AttachClient {
+            pane: 1,
+            socket: tungstenite::WebSocket::from_raw_socket(stream, role, None),
+            seed: Vec::new(),
+            pong_received: false,
+        };
+        raw.set_poll_timeout(Duration::from_millis(1)).unwrap();
+        assert_eq!(raw.poll_raw().unwrap(), None);
+        assert!(raw.socket_at_rest().is_some());
+
+        far.write_all(&[0x82, 1, b'A', 0x82, 1, b'B']).unwrap();
+        assert_eq!(raw.read_raw().unwrap(), b"A");
+        assert_eq!(raw.socket_at_rest(), None);
+        assert_eq!(raw.received_raw().unwrap().unwrap(), b"B");
     }
 
     #[test]

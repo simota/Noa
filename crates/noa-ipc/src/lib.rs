@@ -25,6 +25,8 @@ pub mod files;
 pub mod layout;
 pub mod protocol;
 pub mod push;
+#[cfg(unix)]
+mod rest;
 pub mod server;
 pub mod timeline;
 pub mod timeline_outbox;
@@ -57,6 +59,8 @@ pub use protocol::{
     SplitDirection, SplitPlacement, TextSource, UpdateSubscriptionParams, WireId, is_plain_shell,
 };
 pub use push::{Broadcaster, ChangedPanel, EventMask, PushQueue};
+#[cfg(unix)]
+pub use rest::{Waker, Wakes, wake_pair};
 pub use server::{
     ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, MESSAGE_TOO_BIG_REASON, Server,
     ServerConfig, ServerHandle, TOO_MANY_CONNECTIONS_REASON,

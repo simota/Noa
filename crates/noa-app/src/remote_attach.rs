@@ -7,6 +7,7 @@
 //! replayed into a later attach generation.
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
 use noa_grid::Terminal;
+use noa_ipc::{Waker, Wakes, wake_pair};
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 use winit::window::WindowId;
@@ -42,8 +44,6 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 const WAKE_CHANNEL_CAPACITY: usize = 1;
 const COMPLETION_CHANNEL_CAPACITY: usize = 2;
-/// Bounds the connection manager's idle raw read so queued input is serviced
-/// at the same cadence as the server-side attach reader.
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -415,6 +415,10 @@ trait ConnectionNotifier: Send + Sync + 'static {
         false
     }
 
+    fn overview_due_at(&self) -> Option<Instant> {
+        None
+    }
+
     /// A `BEL` (`0x07`) was drained from the attached pane's raw output.
     /// Mirrors the local pty path's sidebar-bell delta (`io_thread::feed`) so
     /// a remote pane's bell escalates to an attention request / sidebar
@@ -524,6 +528,10 @@ impl RemoteOverviewPublisher {
         timing.pending_at = pending_at;
     }
 
+    fn due_at(&self) -> Option<Instant> {
+        self.timing.lock().pending_at
+    }
+
     fn flush_if_due(&self, terminal: &Arc<Mutex<Terminal>>) -> bool {
         let now = Instant::now();
         {
@@ -583,6 +591,10 @@ impl<P: EventPort> ConnectionNotifier for WinitConnectionNotifier<P> {
 
     fn flush_overview_if_due(&self, terminal: &Arc<Mutex<Terminal>>) -> bool {
         self.overview.flush_if_due(terminal)
+    }
+
+    fn overview_due_at(&self) -> Option<Instant> {
+        self.overview.due_at()
     }
 
     fn mouse_shape_changed(&self) {
@@ -757,6 +769,13 @@ trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
+    fn received_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
+        self.poll_raw()
+    }
+    fn socket_at_rest(&self) -> Option<RawFd> {
+        None
+    }
+    fn rest(&self, _until: Option<Instant>) {}
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
@@ -878,6 +897,14 @@ impl AttachTransport for noa_ipc::AttachClient {
         noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
     }
 
+    fn received_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
+        noa_ipc::AttachClient::received_raw(self).map_err(AttachFailure::from)
+    }
+
+    fn socket_at_rest(&self) -> Option<RawFd> {
+        noa_ipc::AttachClient::socket_at_rest(self)
+    }
+
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
         noa_ipc::AttachClient::set_poll_timeout(self, timeout).map_err(|_| TransportFailure)
     }
@@ -973,6 +1000,7 @@ enum RemoteCommand {
 /// reach a later socket.
 pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     command_tx: Sender<RemoteCommand>,
+    sleeper: Arc<Waker>,
     wake_tx: Sender<()>,
     scrollback_wake_tx: Sender<()>,
     credentials: Arc<Mutex<T>>,
@@ -1001,6 +1029,7 @@ pub(crate) enum Offered {
 
 pub(crate) struct AnswerSender {
     command_tx: Sender<RemoteCommand>,
+    sleeper: Arc<Waker>,
     desired_size: Arc<Mutex<GridSize>>,
     generation: Arc<AtomicU64>,
     attached_as: u64,
@@ -1028,7 +1057,10 @@ impl AnswerSender {
             size: *self.desired_size.lock(),
             bytes,
         }) {
-            Ok(()) => Offered::Taken,
+            Ok(()) => {
+                self.sleeper.wake();
+                Offered::Taken
+            }
             Err(TrySendError::Full(_)) => Offered::NoRoom,
             Err(TrySendError::Disconnected(_)) => Offered::Ended,
         }
@@ -1061,11 +1093,7 @@ impl<T> RemoteConnectionHandle<T> {
             // channel-full case below — invalidate the generation so the
             // manager closes it and all later input is rejected until a
             // fresh attach completes.
-            let _guard = self.generation_guard.lock();
-            if self.generation.load(Ordering::Acquire) == generation {
-                self.generation
-                    .store(DISCONNECTED_GENERATION, Ordering::Release);
-            }
+            self.end_generation(generation);
             return false;
         };
         bytes.held_until_read = held;
@@ -1074,26 +1102,36 @@ impl<T> RemoteConnectionHandle<T> {
             size: *self.desired_size.lock(),
             bytes,
         }) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.sleeper.wake();
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 // Once any byte sequence is dropped, continuing the same raw
                 // stream would hide corruption from both ends. Invalidate the
                 // generation so the manager closes it and all later input is
                 // rejected until a fresh attach completes.
-                let _guard = self.generation_guard.lock();
-                if self.generation.load(Ordering::Acquire) == generation {
-                    self.generation
-                        .store(DISCONNECTED_GENERATION, Ordering::Release);
-                }
+                self.end_generation(generation);
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
+    fn end_generation(&self, generation: u64) {
+        let guard = self.generation_guard.lock();
+        if self.generation.load(Ordering::Acquire) == generation {
+            self.generation
+                .store(DISCONNECTED_GENERATION, Ordering::Release);
+        }
+        drop(guard);
+        self.sleeper.wake();
+    }
+
     pub(crate) fn answers(&self) -> AnswerSender {
         AnswerSender {
             command_tx: self.command_tx.clone(),
+            sleeper: Arc::clone(&self.sleeper),
             desired_size: Arc::clone(&self.desired_size),
             generation: Arc::clone(&self.generation),
             attached_as: self.generation.load(Ordering::Acquire),
@@ -1130,10 +1168,11 @@ impl<T> RemoteConnectionHandle<T> {
         if generation == DISCONNECTED_GENERATION {
             return true;
         }
-        match self
+        let sent = self
             .command_tx
-            .try_send(RemoteCommand::Resize { generation, size })
-        {
+            .try_send(RemoteCommand::Resize { generation, size });
+        self.sleeper.wake();
+        match sent {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
         }
@@ -1222,6 +1261,7 @@ impl<T> RemoteConnectionHandle<T> {
     fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         let _ = self.command_tx.try_send(RemoteCommand::Shutdown);
+        self.sleeper.wake();
         let _ = self.wake_tx.try_send(());
         let _ = self.scrollback_wake_tx.try_send(());
     }
@@ -1244,7 +1284,7 @@ impl RemoteConnectionHandle {
         let target = target.into();
         let previous = std::mem::replace(&mut *self.credentials.lock(), target.clone());
         if !target.shares_link_with(&previous) {
-            target.wake_on_change(&self.wake_tx);
+            target.wake_on_change(&self.wake_tx, &self.sleeper);
         }
         if self
             .command_tx
@@ -1349,9 +1389,14 @@ where
         server_instance,
         mirrored,
     } = pane.into();
-    target.wake_on_change(&wake_tx);
+    let (sleeper, wakes) = wake_pair()?;
+    let sleeper = Arc::new(sleeper);
+    target.wake_on_change(&wake_tx, &sleeper);
     let credentials = Arc::new(Mutex::new(target));
     let (viewer_size, mirrored) = mirrored.unzip();
+    if let Some(mirrored) = &mirrored {
+        mirrored.wake_on_new_colors(&sleeper);
+    }
     let desired_size = viewer_size.unwrap_or_else(|| terminal.lock().size);
     let desired_size = Arc::new(Mutex::new(desired_size));
     let scrollback_requested_generation = Arc::new(AtomicU64::new(DISCONNECTED_GENERATION));
@@ -1414,6 +1459,7 @@ where
                 clock,
                 notifier,
                 command_rx,
+                wakes,
                 wake_rx,
                 manager_requested_generation,
                 manager_scrollback_wake_tx,
@@ -1438,6 +1484,7 @@ where
 
     Ok(RemoteConnectionHandle {
         command_tx,
+        sleeper,
         wake_tx,
         scrollback_wake_tx,
         credentials,
@@ -1465,6 +1512,7 @@ fn run_connection_manager<F, C, N>(
     clock: C,
     notifier: N,
     command_rx: Receiver<RemoteCommand>,
+    wakes: Wakes,
     wake_rx: Receiver<()>,
     scrollback_requested_generation: Arc<AtomicU64>,
     scrollback_wake_tx: Sender<()>,
@@ -1636,6 +1684,7 @@ fn run_connection_manager<F, C, N>(
             &mut AttachOverRoute {
                 attach: &mut attach,
                 route: &watch,
+                wakes: &wakes,
             },
             &terminal,
             &mut stream,
@@ -2198,7 +2247,7 @@ where
         if let Err(failure) = control.tell_colors(pane_id) {
             return outcome_of_refused_resize(failure, attach, shutdown);
         }
-        match attach.poll_raw() {
+        match attach.received_raw() {
             Ok(Some(bytes)) => {
                 heartbeat.record_activity(Instant::now());
                 let _guard = generation_guard.lock();
@@ -2247,6 +2296,14 @@ where
             }
             Err(AttachFailure::TakenOver) => return ConnectedOutcome::TakenOver,
             Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
+        }
+        if command_rx.is_empty() {
+            let due = [
+                Some(heartbeat.due_at()),
+                redraw_deadline,
+                notifier.overview_due_at(),
+            ];
+            attach.rest(due.into_iter().flatten().min());
         }
     }
 }
@@ -2338,6 +2395,13 @@ impl Heartbeat {
     fn record_activity(&mut self, now: Instant) {
         self.last_activity = now;
         self.ping_sent_at = None;
+    }
+
+    fn due_at(&self) -> Instant {
+        match self.ping_sent_at {
+            Some(sent_at) => sent_at + REMOTE_HEARTBEAT_PONG_TIMEOUT,
+            None => self.last_activity + REMOTE_HEARTBEAT_INTERVAL,
+        }
     }
 
     fn poll(&mut self, now: Instant) -> HeartbeatAction {
@@ -2609,6 +2673,10 @@ mod tests {
     fn test_budgeted(bytes: &[u8]) -> BudgetedInput {
         BudgetedInput::reserve(bytes.to_vec(), Arc::new(AtomicUsize::new(0)))
             .unwrap_or_else(|_| panic!("test input is far under the byte cap"))
+    }
+
+    fn sleeper() -> Arc<Waker> {
+        Arc::new(wake_pair().unwrap().0)
     }
 
     #[derive(Default)]
@@ -4130,6 +4198,7 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -4163,6 +4232,7 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(1));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -4235,6 +4305,7 @@ mod tests {
         let desired_size = Arc::new(Mutex::new(GridSize::new(80, 24)));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),
@@ -4451,6 +4522,7 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let handle = RemoteConnectionHandle {
             command_tx,
+            sleeper: sleeper(),
             wake_tx,
             scrollback_wake_tx,
             credentials: Arc::new(Mutex::new(credentials())),

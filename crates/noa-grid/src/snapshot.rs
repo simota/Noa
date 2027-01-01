@@ -328,6 +328,11 @@ fn trimmed_cells(row: &Row) -> &[Cell] {
     &row.cells[..end]
 }
 
+pub(crate) fn free_trailing_blanks(row: &mut Row) {
+    row.cells.truncate(trimmed_cells(row).len());
+    row.cells.shrink_to_fit();
+}
+
 /// Text a persisted record shows where an image used to be.
 const IMAGE_MARKER: &str = "[image]";
 
@@ -460,6 +465,10 @@ pub fn encode_tail(
     }
 }
 
+pub const MAX_HISTORY_PAGE_ROWS: usize = 2048;
+
+const MAX_LONE_ROW_BYTES: usize = 60 * 1024;
+
 #[derive(Clone, Debug)]
 pub enum HistoryPage {
     Rows(HistoryRows),
@@ -485,7 +494,10 @@ pub struct EncodedHistoryRows {
 impl HistoryRows {
     pub fn encode(&self) -> Option<EncodedHistoryRows> {
         let rows = &self.rows[self.rows_over_the_budget()..];
-        let body = encode_body(rows, &self.hyperlinks);
+        let body = match rows {
+            [lone] => encode_lone_row(lone, &self.hyperlinks),
+            rows => encode_body(rows, &self.hyperlinks),
+        };
         Some(EncodedHistoryRows {
             first: self.end - rows.len(),
             bytes: frame(&body, self.cols, 0, rows.len() as u32)?,
@@ -511,6 +523,30 @@ impl HistoryRows {
         }
         start
     }
+}
+
+fn encode_lone_row(row: &Row, registry: &[Hyperlink]) -> Vec<u8> {
+    let without_links = |cell: &Cell| Cell {
+        hyperlink: None,
+        ..*cell
+    };
+    let layout = CellAttrs::WIDE | CellAttrs::WIDE_SPACER | CellAttrs::WIDE_PAD;
+    let characters_only = |cell: &Cell| Cell {
+        ch: cell.ch,
+        attrs: cell.attrs & layout,
+        ..Cell::default()
+    };
+    let simplified = |simplify: &dyn Fn(&Cell) -> Cell| {
+        let cells = row.cells.iter().map(simplify).collect();
+        encode_body(&[Row::from_cells(cells, row.wrapped, false)], registry)
+    };
+    let mut body = encode_body(std::slice::from_ref(row), registry);
+    for simplify in [&without_links as &dyn Fn(&Cell) -> Cell, &characters_only] {
+        if body.len() > MAX_LONE_ROW_BYTES {
+            body = simplified(simplify);
+        }
+    }
+    body
 }
 
 // ---------------------------------------------------------------------------

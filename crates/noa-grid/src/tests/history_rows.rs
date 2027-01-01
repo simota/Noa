@@ -1137,3 +1137,61 @@ fn a_random_insertion_is_refused_or_equals_the_host() {
         outcomes.after_eviction
     );
 }
+
+#[test]
+fn a_page_of_blank_rows_stops_at_the_row_limit_and_holds_no_cells() {
+    let host = Pane::with_output(4000, 1, "\r\n".repeat(5000).as_bytes());
+    let position = host.terminal.history_position();
+    let HistoryPage::Rows(rows) =
+        host.terminal
+            .history_page(position.space(), position.live_top(), 1 << 20)
+    else {
+        panic!("there is history");
+    };
+    assert_eq!(rows.rows.len(), crate::MAX_HISTORY_PAGE_ROWS);
+    assert!(rows.rows.iter().all(|row| row.cells.capacity() == 0));
+    let encoded = rows.encode().unwrap();
+    assert_eq!(
+        encoded.first,
+        position.live_top() - crate::MAX_HISTORY_PAGE_ROWS
+    );
+}
+
+fn lone_row_page(cols: u16, line: &str) -> Row {
+    let host = Pane::with_output(cols, 1, format!("{line}\r\n").as_bytes());
+    let position = host.terminal.history_position();
+    let HistoryPage::Rows(rows) =
+        host.terminal
+            .history_page(position.space(), position.live_top(), 1)
+    else {
+        panic!("there is history");
+    };
+    let encoded = rows.encode().unwrap();
+    let page = crate::snapshot::decode_within(&encoded.bytes, 64 * 1024).expect("it is small");
+    assert!(encoded.bytes.len() <= 64 * 1024);
+    let [row] = &page.rows[..] else {
+        panic!("{} rows", page.rows.len());
+    };
+    row.clone()
+}
+
+#[test]
+fn a_row_too_large_for_any_page_comes_without_its_links_or_as_characters() {
+    let mut links = "\x1b[31m界".to_owned();
+    for link in 0..78 {
+        let uri = "x".repeat(2000);
+        links.push_str(&format!("\x1b]8;;https://example.com/{link}/{uri}\x1b\\a"));
+    }
+    let row = lone_row_page(80, &links);
+    assert_eq!(text_of(&row).chars().filter(|ch| *ch == 'a').count(), 78);
+    assert!(row.cells[0].attrs.contains(CellAttrs::WIDE));
+    assert!(row.cells.iter().all(|cell| cell.hyperlink.is_none()));
+    assert!(row.cells.iter().all(|cell| cell.fg == Color::Palette(1)));
+
+    let colours: String = (0..4000)
+        .map(|n| format!("\x1b[38;2;{};{};7mb", n / 256, n % 256))
+        .collect();
+    let row = lone_row_page(4000, &colours);
+    assert_eq!(text_of(&row), "b".repeat(4000));
+    assert!(row.cells.iter().all(|cell| cell.fg == Color::Default));
+}

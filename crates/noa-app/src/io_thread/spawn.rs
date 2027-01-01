@@ -15,10 +15,9 @@ use parking_lot::Mutex;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use noa_grid::Terminal;
 use noa_pty::{Pty, PtyWriter};
-use winit::event_loop::EventLoopProxy;
 
 use crate::auto_approve::AutoApproveState;
-use crate::events::UserEvent;
+use crate::events::{EventPort, UserEvent};
 use crate::session_store::{SessionCardId, SessionDelta, SessionWindowId};
 use crate::split_tree::PaneId;
 
@@ -252,7 +251,7 @@ fn write_pty_bytes(writer: &PtyWriter, bytes: &[u8]) {
 pub fn spawn(
     pty: Pty,
     terminal: Arc<Mutex<Terminal>>,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     target: IoThreadTarget,
     input_rx: Receiver<QueuedPtyInput>,
     auto_approve_feedback_rx: Receiver<AutoApproveFeedback>,

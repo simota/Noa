@@ -4,6 +4,7 @@
 mod changes;
 #[cfg(test)]
 mod tests;
+pub(super) mod windowless;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -19,6 +20,7 @@ use self::changes::{
 use super::remote_viewer::DeviceLease;
 use super::*;
 use crate::commands::FloatAction;
+use crate::events::EventPort;
 use crate::floating::{FloatSet, FloatState, HostFloat};
 use crate::mirror::{
     Changes, ClosePlace, CloseTarget, DeviceMirror, HostPaneId, HostTabId, HostWindowId,
@@ -1424,41 +1426,14 @@ impl App {
         else {
             return;
         };
-        let SurfaceTransport::Remote(remote) = &mut surface.transport else {
-            return;
-        };
-        let Some(mirrored) = &remote.mirrored else {
-            return;
-        };
-        let viewer_size = mirrored.viewer_size.unwrap_or(surface.grid_size);
-        super::remote_ui::write_remote_status(&surface.terminal, "Connecting to remote pane…");
-        let connection = crate::remote_attach::spawn_remote_connection(
-            ListedPane {
-                target,
-                server_instance: Some(instance.to_owned()),
-                mirrored: Some((viewer_size, Arc::clone(&mirrored.pane))),
-            },
-            Arc::clone(&surface.terminal),
-            Arc::clone(&remote.state),
-            Arc::clone(&remote.attempts_past_largest),
-            crate::io_thread::OverviewPublish {
-                slot: Arc::clone(&surface.overview_snapshot),
-                visible: overview_visible,
-            },
+        connect_to_host(
+            surface,
+            (window_id, pane_id),
+            target,
+            instance,
+            overview_visible,
             proxy,
-            window_id,
-            pane_id,
         );
-        match connection {
-            Ok(connection) => remote.connection = Some(connection),
-            Err(error) => {
-                super::remote_ui::write_remote_status(
-                    &surface.terminal,
-                    "Failed to start remote connection.",
-                );
-                log::warn!("failed to start remote connection manager: {error}");
-            }
-        }
     }
 
     pub(super) fn held_focused_pane(&self, window_id: WindowId) -> Option<(PaneId, Holder)> {
@@ -1481,6 +1456,51 @@ impl App {
         {
             connection.take_over();
             state.window.request_redraw();
+        }
+    }
+}
+
+fn connect_to_host(
+    surface: &mut Surface,
+    (window_id, pane_id): (WindowId, PaneId),
+    target: RemoteTarget,
+    instance: &str,
+    overview_visible: Arc<AtomicBool>,
+    proxy: impl EventPort,
+) {
+    let SurfaceTransport::Remote(remote) = &mut surface.transport else {
+        return;
+    };
+    let Some(mirrored) = &remote.mirrored else {
+        return;
+    };
+    let viewer_size = mirrored.viewer_size.unwrap_or(surface.grid_size);
+    super::remote_ui::write_remote_status(&surface.terminal, "Connecting to remote pane…");
+    let connection = crate::remote_attach::spawn_remote_connection(
+        ListedPane {
+            target,
+            server_instance: Some(instance.to_owned()),
+            mirrored: Some((viewer_size, Arc::clone(&mirrored.pane))),
+        },
+        Arc::clone(&surface.terminal),
+        Arc::clone(&remote.state),
+        Arc::clone(&remote.attempts_past_largest),
+        crate::io_thread::OverviewPublish {
+            slot: Arc::clone(&surface.overview_snapshot),
+            visible: overview_visible,
+        },
+        proxy,
+        window_id,
+        pane_id,
+    );
+    match connection {
+        Ok(connection) => remote.connection = Some(connection),
+        Err(error) => {
+            super::remote_ui::write_remote_status(
+                &surface.terminal,
+                "Failed to start remote connection.",
+            );
+            log::warn!("failed to start remote connection manager: {error}");
         }
     }
 }

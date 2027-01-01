@@ -395,10 +395,10 @@ fn session_server(token: String) -> ServerConfig {
     }
 }
 
-struct ViewerSessions {
-    backends: BackendSource,
-    broadcaster: Broadcaster,
-    open: OpenSessions,
+pub(super) struct ViewerSessions {
+    pub(super) backends: BackendSource,
+    pub(super) broadcaster: Broadcaster,
+    pub(super) open: OpenSessions,
 }
 
 impl Sessions for ViewerSessions {

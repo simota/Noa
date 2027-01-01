@@ -1,5 +1,6 @@
 #[cfg(test)]
 pub(super) mod tests;
+pub(super) mod windowless;
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};

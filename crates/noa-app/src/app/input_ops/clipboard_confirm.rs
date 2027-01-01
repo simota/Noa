@@ -665,16 +665,7 @@ impl App {
 }
 
 fn needs_a_new_key_press(action: &ConfirmAction) -> bool {
-    matches!(
-        action,
-        ConfirmAction::ReviewWindows { .. }
-            | ConfirmAction::ReviewTab { .. }
-            | ConfirmAction::Quit
-            | ConfirmAction::CloseWindow { .. }
-            | ConfirmAction::CloseTab { .. }
-            | ConfirmAction::ClosePane { .. }
-            | ConfirmAction::TakeOverRemote { .. }
-    )
+    action.asks_to_close() || matches!(action, ConfirmAction::TakeOverRemote { .. })
 }
 
 /// Whether the dialog offers "allow and remember": an OSC 5522 request that

@@ -2,12 +2,17 @@ use std::collections::BTreeSet;
 
 use noa_grid::SelectionPoint;
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
-use noa_ipc::layout::{FloatLayout, SplitOrientation as HostSplit, TabLayout};
-use noa_ipc::{AttachOutputSender, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, IpcError};
+use noa_ipc::layout::{
+    FloatLayout, LayoutApplied, LayoutChange, PaneSide, SplitOrientation as HostSplit, TabLayout,
+};
+use noa_ipc::{AttachOutputSender, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, IpcError, WireId};
 
+use super::super::remote_layout::tests::{ServedHost, with_panes};
 use super::*;
 use crate::mirror_sync::AwayReason;
-use crate::remote_attach::device_tests::{FakeLink, ForwardedServer, attach_over_ipc, wait_until};
+use crate::remote_attach::device_tests::{
+    FakeLink, ForwardedServer, PATIENCE, attach_over_ipc, wait_until,
+};
 use crate::remote_attach::{RemoteAttachState, RemoteConnectionHandle};
 
 const FIRST: &str = "first start";
@@ -39,7 +44,7 @@ fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
         auto_approve: false,
         floats: Vec::new(),
         operated_by: None,
-        root,
+        root: Some(root),
         title: format!("tab {id}"),
         window_id: id.into(),
     }
@@ -458,6 +463,30 @@ impl Session {
             holds(&self.desk)
         });
     }
+
+    fn apply(&self, window: HostWindowId, change: LayoutChange) -> LayoutApplied {
+        let mut shown = self.device.mirror.windows();
+        let shown = shown.find(|shown| shown.window_group_id.0 == window);
+        let (answer, answers) = crossbeam_channel::bounded(1);
+        self.device._sync.as_ref().unwrap().apply(
+            window,
+            Some(shown.unwrap().revision),
+            change,
+            Box::new(move |result| answer.send(result).unwrap()),
+        );
+        answers.recv_timeout(PATIENCE).unwrap().unwrap()
+    }
+
+    fn trees(&self) -> Vec<(HostTabId, SplitTree)> {
+        let tabs = self.device.tabs.iter();
+        tabs.map(|(id, here)| {
+            let tab = &self.desk.tabs[&here.tab];
+            let host_pane = |pane| remote_of(&tab.surfaces[&pane]).identity.pane_id;
+            let tree = with_panes(&tab.tree, &|pane| PaneId::new(host_pane(pane)));
+            (*id, tree)
+        })
+        .collect()
+    }
 }
 
 fn is_connected(desk: &FakeDesk, host_pane: HostPaneId) -> bool {
@@ -547,6 +576,55 @@ fn a_pane_keeps_its_connection_scroll_position_and_selection_wherever_the_host_m
     session.device.hide(&[1, 4], &mut session.desk);
     assert_eq!(session.desk.shown(), [[[2, 3]]]);
     assert!(machine.closed.lock().is_empty());
+}
+
+#[test]
+fn a_mirror_ends_up_with_the_windows_a_host_lists_and_changes() {
+    let host = ServedHost::with_two_windows();
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        host.backend(),
+        host.broadcaster.clone(),
+        "mw-host",
+        "token-h",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-h");
+    let mut session = Session::start(link);
+    session.desk.connects = false;
+    session.follow_until("the host is listed", |desk| {
+        desk.shown() == [[[101, 102]], [[103, 104]]]
+    });
+    assert_eq!(session.trees(), host.trees());
+    let moved = session.desk.surface(101).terminal.clone();
+
+    let split = session.apply(
+        1,
+        LayoutChange::Split {
+            from_pane_id: WireId(102),
+            side: PaneSide::Down,
+        },
+    );
+    let created = split.pane_id.unwrap().0;
+    session.follow_until("the split is shown", |desk| {
+        desk.shown() == [[vec![101, 102, created]], [vec![103, 104]]]
+    });
+    assert_eq!(session.trees(), host.trees());
+
+    session.apply(
+        1,
+        LayoutChange::MovePane {
+            pane_id: WireId(101),
+            target_pane_id: WireId(104),
+            edge: PaneSide::Left,
+        },
+    );
+    session.follow_until("the pane is in the other window", |desk| {
+        desk.shown() == [[vec![102, created]], [vec![103, 101, 104]]]
+    });
+    assert!(Arc::ptr_eq(&session.desk.surface(101).terminal, &moved));
+    assert_eq!(session.trees(), host.trees());
+    let mirrored: Vec<_> = session.device.mirror.windows().cloned().collect();
+    assert_eq!(mirrored, host.listed());
 }
 
 #[test]

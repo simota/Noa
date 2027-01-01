@@ -186,6 +186,12 @@ pub trait IpcBackend: Send + Sync + 'static {
         Err(IpcError::Unsupported("resize_pane"))
     }
 
+    /// Called when a client's `noa.hello` is accepted, before the reply; the
+    /// server drops the result when that client's connection ends.
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
         Err(IpcError::Unsupported("list_windows"))
     }

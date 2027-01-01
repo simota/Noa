@@ -1,7 +1,8 @@
 use super::hit_test::{horizontal_divider_hit, vertical_divider_hit};
 use super::layout::{clamp_pane_extent_to_min_floor, first_extent, split_bounds};
 use super::types::{
-    DIVIDER_WIDTH_PX, Direction, MIN_PANE_SIZE_PX, PaneId, Point, Rect, SplitOrientation, SplitTree,
+    DIVIDER_WIDTH_PX, Direction, MIN_PANE_SIZE_PX, PaneId, Point, Rect, SplitOrientation,
+    SplitTree, normalized_ratio,
 };
 
 pub(super) const RESIZE_LAYOUT_BOUNDS: Rect = Rect::new(0, 0, 1001, 1001);
@@ -107,7 +108,7 @@ fn split_resize_drag_target_in_tree(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChildSide {
+pub enum ChildSide {
     First,
     Second,
 }
@@ -241,6 +242,48 @@ fn split_node_at_path_mut<'a>(
         };
     }
     matches!(current, SplitTree::Split { .. }).then_some(current)
+}
+
+pub fn set_split_ratio(
+    tree: &mut SplitTree,
+    bounds: Rect,
+    path: &[ChildSide],
+    ratio: f32,
+) -> Option<bool> {
+    let (mut node, mut bounds) = (tree, bounds);
+    for side in path {
+        let SplitTree::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } = node
+        else {
+            return None;
+        };
+        let (first_bounds, second_bounds) = split_bounds(bounds, *orientation, *ratio);
+        (node, bounds) = match side {
+            ChildSide::First => (&mut **first, first_bounds),
+            ChildSide::Second => (&mut **second, second_bounds),
+        };
+    }
+    let SplitTree::Split {
+        orientation,
+        ratio: current,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let available = split_available(bounds, *orientation);
+    if *current == ratio || available < MIN_PANE_SIZE_PX.saturating_mul(2) {
+        return Some(false);
+    }
+    let least = MIN_PANE_SIZE_PX as f32 / available as f32;
+    let kept = normalized_ratio(ratio).clamp(least, 1.0 - least);
+    let changed = *current != kept;
+    *current = kept;
+    Some(changed)
 }
 
 fn split_available(bounds: Rect, orientation: SplitOrientation) -> u32 {

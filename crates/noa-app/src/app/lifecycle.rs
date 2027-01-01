@@ -115,6 +115,21 @@ impl App {
         )
     }
 
+    pub(super) fn spawn_tab_behind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        group: GroupChoice<WindowGroupId>,
+        (window_id, pane): (WindowId, PaneId),
+    ) -> anyhow::Result<WindowId> {
+        let inherited_cwd = self.inheritable_pane_cwd(window_id, pane);
+        self.spawn_tab_with_initial_pane_in_group(
+            event_loop,
+            group,
+            InitialPane::Local { inherited_cwd },
+            TabOpening::Behind { beside: window_id },
+        )
+    }
+
     fn spawn_tab_with_initial_pane_in_group(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1435,23 +1450,16 @@ impl App {
             enabled: auto_approve_flag.clone(),
             guards: auto_approve_guards.clone(),
         };
-        let (ipc_tap, raw_attach_tap) = match ipc {
-            floating::IpcExposure::Listed => (
-                self.ipc_output_tap(window_id, pane_id),
-                self.register_ipc_attach_pane(
-                    window_id,
-                    pane_id,
-                    terminal.clone(),
-                    pty_input_tx.clone(),
-                ),
-            ),
-            // No id is minted and nothing is registered: the pane cannot be
-            // listed, resolved, attached to or pushed.
-            floating::IpcExposure::Hidden => (
-                ipc::hidden_ipc_output_tap(),
-                crate::io_thread::RawAttachTap::default(),
-            ),
+        let ipc_tap = match ipc {
+            floating::IpcExposure::Listed => self.ipc_output_tap(window_id, pane_id),
+            floating::IpcExposure::Hidden => ipc::hidden_ipc_output_tap(),
         };
+        let raw_attach_tap = self.register_ipc_attach_pane(
+            window_id,
+            pane_id,
+            terminal.clone(),
+            pty_input_tx.clone(),
+        );
         // Main-thread writer clone taken before `pty` moves into the io thread,
         // so keyboard/paste input writes straight to the writer thread.
         let pty_writer = pty.writer();

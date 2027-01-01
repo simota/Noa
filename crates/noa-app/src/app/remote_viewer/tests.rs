@@ -1,5 +1,5 @@
-use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use noa_config::RemoteName;
@@ -9,8 +9,10 @@ use noa_render::{CommandPaletteSnapshot, PaletteRow};
 use super::*;
 use crate::link_open::{LinkTarget, uri_target};
 use crate::split_tree::PaneId;
+use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(120);
+const SILENT: &str = "/silent";
 const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -155,6 +157,32 @@ impl Viewing for Started {
         Box::new(move || answer.recv().unwrap())
     }
 
+    fn host_noa(&self, name: &DeviceName) -> Option<HostNoa> {
+        match self.link(name) {
+            LinkNow::Up(access) => Some(HostNoa {
+                token: format!("secret of {}", access.socket.display()),
+                socket: access.socket,
+            }),
+            LinkNow::Down(_) => None,
+        }
+    }
+
+    fn bridge(&self, name: &DeviceName, directory: &Path) -> Result<Carrying, Reason> {
+        if let LinkNow::Down(reason) = self.link(name) {
+            return Err(reason);
+        }
+        let first = format!("{name}:{}\n", directory.display());
+        let is_silent = directory == Path::new(SILENT);
+        Ok(Box::new(move |mut here| {
+            if is_silent {
+                return Err(Reason::Lost);
+            }
+            here.write_all(first.as_bytes()).unwrap();
+            let _ = std::io::copy(&mut &*here, &mut here);
+            Ok(())
+        }))
+    }
+
     fn wake(&self) {
         self.0.did.send(Did::Wake).unwrap();
     }
@@ -177,7 +205,8 @@ struct World {
     did: Receiver<Did>,
     events: Receiver<RemoteViewerEvent>,
     opened: Receiver<String>,
-    _directory: TempDir,
+    failures: Receiver<String>,
+    directory: TempDir,
 }
 
 impl World {
@@ -204,15 +233,26 @@ impl World {
             }
         });
         let (told, events) = mpsc::channel();
-        let told = Mutex::new(told);
+        let (fails, failures) = mpsc::channel();
+        let told = Mutex::new((told, fails));
         let events_sink: EventSink = Arc::new(move |event| match event {
-            UserEvent::RemoteViewer(event) => told.lock().send(event).is_ok(),
+            UserEvent::RemoteViewer(event) => told.lock().0.send(event).is_ok(),
+            UserEvent::HelperProgramFailed(message) => told.lock().1.send(message).is_ok(),
             other => panic!("{other:?}"),
         });
         let mut viewer = RemoteViewer::with(launch, keep_unused, events_sink);
         let (opens, opened) = mpsc::channel();
         let opens = Mutex::new(opens);
         viewer.open_uri = Arc::new(move |uri| opens.lock().send(uri.to_owned()).unwrap());
+        viewer.runtime_directory = directory.0.join("r");
+        viewer.home = Some(directory.0.clone());
+        let web_preview = directory.0.join("web-preview");
+        viewer.find_web_preview = Arc::new(move || {
+            let is_there = web_preview.exists();
+            is_there
+                .then(|| web_preview.clone())
+                .ok_or_else(|| "not installed".to_owned())
+        });
         viewer.follow(&config(Some("noa@hub.example"), Some("office")));
         Self {
             viewer,
@@ -220,7 +260,8 @@ impl World {
             did,
             events,
             opened,
-            _directory: directory,
+            failures,
+            directory,
         }
     }
 
@@ -306,6 +347,40 @@ impl World {
             }
         };
         std::iter::repeat_with(next).take(count).collect()
+    }
+
+    fn installs_a_web_preview(&self, script: &str) {
+        let root = &self.directory.0;
+        std::fs::write(root.join("source"), format!("#!/bin/sh\n{script}")).unwrap();
+        // execve(2), ETXTBSY: this process may not write a program that it runs.
+        let mut install = std::process::Command::new("install");
+        install.args(["-m", "755", "source", "web-preview"]);
+        assert!(install.current_dir(root).status().unwrap().success());
+    }
+
+    fn places(&self) -> Vec<PathBuf> {
+        match std::fs::read_dir(self.directory.0.join("r")) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn previews(&mut self, device: &str, directory: &str) -> RunningPreview {
+        let before = self.places();
+        let opened = self
+            .viewer
+            .open_web_preview(&name(device), in_directory(directory));
+        assert_eq!(opened, Ok(()));
+        let mut place = PathBuf::new();
+        until("the start of the program", || {
+            let places = self.places();
+            let Some(new) = places.into_iter().find(|place| !before.contains(place)) else {
+                return false;
+            };
+            place = new;
+            place.join("started").exists()
+        });
+        RunningPreview { place }
     }
 
     fn ends(mut self, expected: &[Did]) {
@@ -849,4 +924,189 @@ fn a_link_that_cannot_be_forwarded_is_not_opened_and_the_reason_is_told() {
         "{left:?}"
     );
     assert_eq!(world.opened.try_iter().count(), 0);
+}
+
+const WEB_PREVIEW_THAT_STAYS: &str = r#"
+far=${1#--far=}
+place=${far%/p}
+{
+  printf '%s\n' "$@" "$NOA_WEB_PREVIEW_HOST_NOA"
+  pwd -P
+  env | grep -cF 'secret of /a'
+} >"$place/told"
+: >"$place/started"
+while [ -e "$place/started" ]; do sleep 0.02; done
+"#;
+
+fn in_directory(
+    directory: &str,
+) -> impl FnOnce() -> Result<PathBuf, String> + Send + 'static + use<> {
+    let directory = PathBuf::from(directory);
+    move || Ok(directory)
+}
+
+struct RunningPreview {
+    place: PathBuf,
+}
+
+impl RunningPreview {
+    fn text(&self, name: &str) -> String {
+        std::fs::read_to_string(self.place.join(name)).unwrap()
+    }
+
+    fn connects(&self) -> UnixStream {
+        let stream = UnixStream::connect(self.place.join("p")).unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        stream.set_write_timeout(Some(DEADLINE)).unwrap();
+        stream
+    }
+
+    fn is_refused(&self, reason: &str) {
+        let mut line = String::new();
+        self.connects().read_to_string(&mut line).unwrap();
+        assert!(line.ends_with('\n'), "{line:?}");
+        let told: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(told, json!({ "version": 1, "error": reason }));
+    }
+
+    fn is_bridged_to(&self, there: &str) {
+        let stream = self.connects();
+        let mut answers = BufReader::new(&stream);
+        let mut line = String::new();
+        answers.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("{there}\n"));
+        let sent: Vec<u8> = there.bytes().cycle().take(1024 * 1024).collect();
+        let mut returned = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                (&stream).write_all(&sent).unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+            answers.read_to_end(&mut returned).unwrap();
+        });
+        assert!(returned == sent);
+    }
+
+    fn knows(&self, socket: Value, token: Value) {
+        let expected = json!({ "version": 1, "socket": socket, "token": token });
+        until("the file of the host's Noa", || {
+            serde_json::from_str::<Value>(&self.text("noa.json")).unwrap() == expected
+        });
+        assert_eq!(self.mode_of("noa.json"), 0o600);
+    }
+
+    fn mode_of(&self, name: &str) -> u32 {
+        let found = std::fs::metadata(self.place.join(name)).unwrap();
+        found.permissions().mode() & 0o777
+    }
+
+    fn ends(self) {
+        std::fs::remove_file(self.place.join("started")).unwrap();
+        until("the end of the place", || !self.place.exists());
+    }
+}
+
+#[test]
+fn a_web_preview_reaches_its_directory_on_its_host_as_long_as_it_runs() {
+    let mut world = World::with_home_approved(Duration::ZERO);
+    world.approve("studio", 'C');
+    world.lists(&[("home", 'B', true), ("studio", 'C', true)]);
+    world.installs_a_web_preview(WEB_PREVIEW_THAT_STAYS);
+    let pane = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    world.links("home", LinkNow::Up(access("/a")));
+    until("the link", || pane.access_if_up().is_some());
+
+    let repo = "/repo with spaces/日本語";
+    let first = world.previews("home", repo);
+    let second = world.previews("home", "/b");
+    let away = world.previews("studio", "/c");
+    world.does(&[connect("studio")]);
+    let home = world.directory.0.canonicalize().unwrap();
+    for (preview, device) in [(&first, "home"), (&away, "studio")] {
+        let (place, home) = (preview.place.display(), home.display());
+        let told = format!("--far={place}/p\n--host={device}\n{place}/noa.json\n{home}\n0\n");
+        assert_eq!(preview.text("told"), told);
+    }
+    assert_eq!(first.mode_of(""), 0o700);
+
+    first.knows(json!("/a"), json!("secret of /a"));
+    away.knows(Value::Null, Value::Null);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| first.is_bridged_to(&format!("home:{repo}")));
+            scope.spawn(|| second.is_bridged_to("home:/b"));
+        }
+    });
+    away.is_refused("connecting");
+
+    drop(pane);
+    world.links("home", LinkNow::Down(Reason::Offline));
+    first.knows(Value::Null, Value::Null);
+    first.is_refused("the device is offline");
+    world.links("home", LinkNow::Up(access("/again")));
+    first.is_bridged_to(&format!("home:{repo}"));
+    for preview in [&first, &second] {
+        preview.knows(json!("/again"), json!("secret of /again"));
+    }
+
+    first.ends();
+    second.is_bridged_to("home:/b");
+    second.ends();
+    world.does(&[disconnect("home")]);
+    let (left, failures) = (away.place.clone(), world.failures.try_iter().count());
+    assert_eq!(failures, 0);
+    std::fs::remove_file(left.join("started")).unwrap();
+    until("the end of the last place", || !left.exists());
+    world.does(&[disconnect("studio")]);
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn the_end_of_the_viewer_leaves_no_place_of_a_web_preview() {
+    let mut world = World::with_home_approved(NEVER);
+    world.installs_a_web_preview(WEB_PREVIEW_THAT_STAYS);
+    let preview = world.previews("home", "/a");
+    world.viewer.quit().wait();
+    until("the end of the place", || !preview.place.exists());
+}
+
+#[test]
+fn a_host_that_ends_a_bridge_without_a_word_is_said_to_be_lost() {
+    let mut world = World::with_home_approved(NEVER);
+    world.installs_a_web_preview(WEB_PREVIEW_THAT_STAYS);
+    let preview = world.previews("home", SILENT);
+    world.links("home", LinkNow::Up(access("/a")));
+    preview.knows(json!("/a"), json!("secret of /a"));
+    preview.is_refused("the connection was lost");
+    preview.ends();
+}
+
+#[test]
+fn a_web_preview_that_cannot_start_or_fails_says_why_and_leaves_nothing() {
+    let mut world = World::with_home_approved(NEVER);
+    let home = name("home");
+    let failure = |world: &World| world.failures.recv_timeout(DEADLINE).unwrap();
+    let opens = |world: &mut World, directory: Result<&str, &str>| {
+        let directory = directory.map(PathBuf::from).map_err(str::to_owned);
+        world.viewer.open_web_preview(&home, || directory)
+    };
+    opens(&mut world, Ok("/a")).unwrap();
+    assert_eq!(
+        failure(&world),
+        "Could not start Web Preview: not installed"
+    );
+    opens(&mut world, Err("not known\nyet")).unwrap();
+    assert_eq!(failure(&world), "Could not start Web Preview: not known");
+    world.installs_a_web_preview("echo 'no screen' >&2; exit 3");
+    opens(&mut world, Ok("/a")).unwrap();
+    assert_eq!(
+        failure(&world),
+        "Web Preview exited (exit status: 3): no screen"
+    );
+    until("the end of the place", || world.places().is_empty());
+
+    world.viewer.follow(&config(None, Some("office")));
+    let refused = opens(&mut world, Ok("/a"));
+    assert_eq!(refused, Err("not connected".to_owned()));
 }

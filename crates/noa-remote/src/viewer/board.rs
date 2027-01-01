@@ -10,7 +10,7 @@ use super::{
     Trust,
 };
 use crate::device::{DeviceName, PublicKey, UserName};
-use crate::ssh::HubLink;
+use crate::ssh::{DeviceLink, HubLink};
 use crate::trust::{Access, ApprovedDevice, Role, TrustError, TrustStore};
 
 pub(super) struct Board {
@@ -53,6 +53,7 @@ struct Known {
 struct Slot {
     ticket: Ticket,
     link: Link,
+    way: Option<Arc<DeviceLink>>,
     asked: VecDeque<AskedForward>,
 }
 
@@ -289,6 +290,7 @@ impl Board {
         let slot = Slot {
             ticket,
             link,
+            way: None,
             asked,
         };
         state.links.insert(name.clone(), slot);
@@ -307,6 +309,15 @@ impl Board {
         match self.state().links.get(name) {
             Some(slot) => slot.link.clone(),
             None => Link::Down(Reason::NotConnected),
+        }
+    }
+
+    pub(super) fn way_to(&self, name: &DeviceName) -> Result<Arc<DeviceLink>, Reason> {
+        let state = self.state();
+        let slot = state.links.get(name).ok_or(Reason::NotConnected)?;
+        match &slot.link {
+            Link::Up(_) => slot.way.clone().ok_or(Reason::NotConnected),
+            Link::Down(reason) => Err(reason.clone()),
         }
     }
 
@@ -518,6 +529,14 @@ impl Board {
                 return Paused::Passed;
             }
             state = self.wait(state, left);
+        }
+    }
+
+    pub(super) fn has_a_way(&self, name: &DeviceName, ticket: Ticket, way: Arc<DeviceLink>) {
+        if let Some(slot) = self.state().links.get_mut(name)
+            && slot.ticket == ticket
+        {
+            slot.way = Some(way);
         }
     }
 

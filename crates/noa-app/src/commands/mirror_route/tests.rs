@@ -51,7 +51,7 @@ fn every_route() -> Vec<(AppCommand, MirrorRoute)> {
         (C::Spawn(spawn), Unavailable(Command)),
         (C::OpenAgentDashboard, Unavailable(Program)),
         (C::OpenRepoBrowser, Unavailable(Program)),
-        (C::OpenWebPreview, Unavailable(Program)),
+        (C::OpenWebPreview, Viewer),
         (C::OpenMobilePreview, Unavailable(Program)),
         (C::OpenDiscussion, Unavailable(Program)),
         (C::OpenCompetition, Unavailable(Program)),

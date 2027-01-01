@@ -99,7 +99,6 @@ impl AppCommand {
             Self::Spawn(..) => Unavailable(OnlyThere::Command),
             Self::OpenAgentDashboard
             | Self::OpenRepoBrowser
-            | Self::OpenWebPreview
             | Self::OpenMobilePreview
             | Self::OpenDiscussion
             | Self::OpenCompetition
@@ -183,7 +182,8 @@ impl AppCommand {
             | Self::NextNotification
             | Self::RenameSession
             | Self::ShowApprovalPanel
-            | Self::ReadOutput => Viewer,
+            | Self::ReadOutput
+            | Self::OpenWebPreview => Viewer,
         }
     }
 }

@@ -1,6 +1,7 @@
 mod board;
 mod directory;
 mod forwards;
+mod host_session;
 mod inner;
 mod master;
 mod outer;
@@ -15,9 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::device::DeviceName;
+use crate::session;
 use crate::ssh::HubAddress;
 use crate::trust::{Fingerprint, TrustError};
 use board::Board;
+pub use directory::SessionDir;
+pub use host_session::HostSession;
 use master::MasterWatch;
 
 pub const MAX_CONNECTED: usize = 16;
@@ -204,6 +208,14 @@ impl ViewerHandle {
 
     pub fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
         Forwarding(self.board.ask_for_forward(name, port))
+    }
+
+    pub fn open(
+        &self,
+        name: &DeviceName,
+        command: &session::Command,
+    ) -> Result<HostSession, Reason> {
+        HostSession::open(&*self.board.way_to(name)?, command)
     }
 
     pub fn wake(&self) {

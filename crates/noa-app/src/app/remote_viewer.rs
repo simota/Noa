@@ -1,17 +1,22 @@
 mod held;
 mod menu;
+mod preview;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Write;
 use std::num::NonZeroU16;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use noa_config::RemoteHub;
 use noa_remote::device::DeviceName;
+use noa_remote::session::Command as SessionCommand;
 use noa_remote::trust::{Fingerprint, Role, TrustStore};
 use noa_remote::viewer::{
     ConnectError, Device, Link, Notice, Reason, Settings, Trust, Viewer, ViewerHandle,
@@ -22,11 +27,13 @@ use parking_lot::Mutex;
 use super::remote_host::Quitting;
 use super::{App, AppConfig};
 use crate::events::{RemoteViewerEvent, UserEvent};
+use crate::helper_program::{self, WEB_PREVIEW};
 use crate::ipc_bridge::EventSink;
 use crate::link_open::{LoopbackUrl, open_uri_blocking};
 use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, PanesHere, RemoteToken};
 use held::HeldLinks;
 pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
+use preview::{HostNoa, Preview};
 
 const KEEP_UNUSED_LINK: Duration = Duration::from_secs(60);
 
@@ -75,7 +82,9 @@ pub(super) fn first_line(text: &str) -> String {
 }
 
 type Forwarding = Box<dyn FnOnce() -> Result<u16, Reason> + Send>;
+type Carrying = Box<dyn FnOnce(&UnixStream) -> Result<(), Reason> + Send>;
 type OpenUri = Arc<dyn Fn(&str) + Send + Sync>;
+type FindProgram = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
 
 fn link_failed(device: &DeviceName, url: &LoopbackUrl, reason: &Reason) -> UserEvent {
     UserEvent::RemoteViewer(RemoteViewerEvent::LinkFailed(format!(
@@ -85,12 +94,22 @@ fn link_failed(device: &DeviceName, url: &LoopbackUrl, reason: &Reason) -> UserE
     )))
 }
 
+fn preview_failed(problem: &str) -> UserEvent {
+    UserEvent::HelperProgramFailed(format!(
+        "Could not start {}: {}",
+        WEB_PREVIEW.title,
+        first_line(problem)
+    ))
+}
+
 trait Viewing: Send {
     fn devices(&self) -> Result<Vec<Device>, String>;
     fn connect(&self, name: &DeviceName) -> Result<(), Reason>;
     fn disconnect(&self, name: &DeviceName);
     fn link(&self, name: &DeviceName) -> LinkNow;
     fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding;
+    fn host_noa(&self, name: &DeviceName) -> Option<HostNoa>;
+    fn bridge(&self, name: &DeviceName, directory: &Path) -> Result<Carrying, Reason>;
     fn wake(&self);
     fn trust_store(&self) -> &TrustStore;
 }
@@ -120,6 +139,22 @@ impl Viewing for HubViewer {
     fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
         let forwarding = self.handle.forward(name, port);
         Box::new(move || forwarding.wait())
+    }
+
+    fn host_noa(&self, name: &DeviceName) -> Option<HostNoa> {
+        match self.handle.link(name) {
+            Link::Up(connected) => Some(HostNoa {
+                token: connected.token.reveal().to_owned(),
+                socket: connected.socket,
+            }),
+            Link::Down(_) => None,
+        }
+    }
+
+    fn bridge(&self, name: &DeviceName, directory: &Path) -> Result<Carrying, Reason> {
+        let command = SessionCommand::WebPreview(directory.to_owned());
+        let session = self.handle.open(name, &command)?;
+        Ok(Box::new(move |here| session.carry(here)))
     }
 
     fn wake(&self) {
@@ -255,6 +290,9 @@ enum Order {
     Hold(DeviceName, Arc<SharedLink>),
     Release(DeviceName),
     OpenLink(DeviceName, LoopbackUrl),
+    OpenPreview(Arc<DeviceLease>, PathBuf),
+    Bridge(u64, UnixStream),
+    PreviewEnded(u64),
     Quit,
 }
 
@@ -262,10 +300,15 @@ struct Worker {
     launch: Launch,
     events: EventSink,
     open_uri: OpenUri,
+    find_web_preview: FindProgram,
+    runtime_directory: PathBuf,
+    home: Option<PathBuf>,
     orders: Sender<Order>,
     list: Arc<Mutex<DeviceList>>,
     keep_unused: Duration,
     held: HeldLinks,
+    previews: HashMap<u64, Preview>,
+    newest_preview: u64,
     viewing: Result<Box<dyn Viewing>, Reason>,
 }
 
@@ -279,7 +322,10 @@ impl Worker {
             };
             match order {
                 Ok(Order::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(order) => self.follow(order),
+                Ok(order) => {
+                    self.follow(order);
+                    self.renew_previews();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -334,6 +380,18 @@ impl Worker {
                 self.held.release(&name, end);
             }
             Order::OpenLink(name, url) => self.open_link(name, url),
+            Order::OpenPreview(lease, directory) => {
+                if let Err(problem) = self.open_preview(lease, directory) {
+                    (self.events)(preview_failed(&problem));
+                }
+            }
+            Order::Bridge(preview, here) => {
+                self.renew_previews();
+                self.bridge(preview, here);
+            }
+            Order::PreviewEnded(preview) => {
+                self.previews.remove(&preview);
+            }
             Order::Quit => {}
         }
     }
@@ -380,6 +438,64 @@ impl Worker {
                 events(link_failed(&name, &url, reason));
             }
         }
+    }
+
+    fn host_noa(&self, name: &DeviceName) -> Option<HostNoa> {
+        self.viewing.as_ref().ok()?.host_noa(name)
+    }
+
+    fn open_preview(&mut self, lease: Arc<DeviceLease>, directory: PathBuf) -> Result<(), String> {
+        let program = (self.find_web_preview)()?;
+        self.newest_preview += 1;
+        let id = self.newest_preview;
+        let host_noa = self.host_noa(lease.name());
+        let serve = {
+            let orders = self.orders.clone();
+            move |stream| {
+                let _ = orders.send(Order::Bridge(id, stream));
+            }
+        };
+        let runtime = &self.runtime_directory;
+        let preview = Preview::open(lease, directory, runtime, host_noa, serve)?;
+        let (orders, events) = (self.orders.clone(), self.events.clone());
+        let (command, home) = (preview.command(&program), self.home.as_deref());
+        helper_program::start(WEB_PREVIEW, command, home, move |failure| {
+            let _ = orders.send(Order::PreviewEnded(id));
+            if let Some(message) = failure {
+                events(UserEvent::HelperProgramFailed(message));
+            }
+        })?;
+        self.previews.insert(id, preview);
+        Ok(())
+    }
+
+    fn renew_previews(&mut self) {
+        let viewing = self.viewing.as_ref().ok();
+        for preview in self.previews.values_mut() {
+            let host_noa = viewing.and_then(|viewing| viewing.host_noa(preview.lease.name()));
+            preview.renew(host_noa);
+        }
+    }
+
+    fn bridge(&self, preview: u64, here: UnixStream) {
+        let Some(preview) = self.previews.get(&preview) else {
+            return;
+        };
+        let carrying = match &self.viewing {
+            Ok(viewing) => viewing.bridge(preview.lease.name(), &preview.directory_there),
+            Err(reason) => Err(reason.clone()),
+        };
+        let carrying = carrying.map_err(|reason| {
+            let held_back = preview.lease.problem();
+            held_back.unwrap_or_else(|| sentence(&reason))
+        });
+        std::thread::spawn(move || {
+            let carried =
+                carrying.and_then(|carry| carry(&here).map_err(|reason| sentence(&reason)));
+            if let Err(problem) = carried {
+                let _ = (&here).write_all(&helper_program::bridge_refusal(&problem));
+            }
+        });
     }
 
     fn approve(&self, name: &DeviceName, fingerprint: &Fingerprint) -> Result<(), String> {
@@ -443,6 +559,9 @@ pub(super) struct RemoteViewer {
     launch: Option<Launch>,
     events: EventSink,
     open_uri: OpenUri,
+    find_web_preview: FindProgram,
+    runtime_directory: PathBuf,
+    home: Option<PathBuf>,
     keep_unused: Duration,
     hub: Option<RemoteHub>,
     running: Option<Running>,
@@ -471,6 +590,9 @@ impl RemoteViewer {
             launch: Some(launch),
             events,
             open_uri: Arc::new(open_uri_blocking),
+            find_web_preview: Arc::new(|| helper_program::program_path(WEB_PREVIEW)),
+            runtime_directory: default_runtime_directory(),
+            home: helper_program::home(),
             keep_unused,
             hub: None,
             running: None,
@@ -516,10 +638,15 @@ impl RemoteViewer {
             launch,
             events: self.events.clone(),
             open_uri: Arc::clone(&self.open_uri),
+            find_web_preview: Arc::clone(&self.find_web_preview),
+            runtime_directory: self.runtime_directory.clone(),
+            home: self.home.clone(),
             orders: orders.clone(),
             list: Arc::clone(&self.list),
             keep_unused: self.keep_unused,
             held: HeldLinks::default(),
+            previews: HashMap::new(),
+            newest_preview: 0,
             viewing: Err(Reason::Connecting),
         };
         std::thread::spawn(move || {
@@ -592,6 +719,25 @@ impl RemoteViewer {
         } else {
             (self.events)(link_failed(&device, &url, &Reason::NotConnected));
         }
+    }
+
+    pub(super) fn open_web_preview(
+        &mut self,
+        device: &DeviceName,
+        directory: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let lease = self.lease(device);
+        let lease = lease.ok_or_else(|| sentence(&Reason::NotConnected))?;
+        let (orders, events) = (lease.orders.clone(), self.events.clone());
+        std::thread::spawn(move || match directory() {
+            Ok(directory) => {
+                let _ = orders.send(Order::OpenPreview(lease, directory));
+            }
+            Err(problem) => {
+                events(preview_failed(&problem));
+            }
+        });
+        Ok(())
     }
 
     pub(super) fn wake(&self) {

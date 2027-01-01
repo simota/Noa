@@ -659,12 +659,39 @@ mod tests {
         );
     }
 
+    fn new_directory_below(parent: &std::path::Path) -> std::path::PathBuf {
+        let process = std::process::id();
+        (0..)
+            .map(|number| parent.join(format!("noa-scratch-terminal-{process}-{number}")))
+            .find(|directory| match std::fs::create_dir(directory) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => panic!("{}: {error}", directory.display()),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_directory_left_by_an_earlier_run_is_neither_used_nor_emptied() {
+        let parent = new_directory_below(&std::env::temp_dir());
+        let left_over = new_directory_below(&parent);
+        let file = left_over.join("kept");
+        std::fs::write(&file, "kept").unwrap();
+
+        let directory = new_directory_below(&parent);
+        assert_ne!(directory, left_over);
+        std::fs::remove_dir(&directory).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&left_over).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+    }
+
     #[test]
     fn over_a_mirror_it_starts_in_the_viewers_home_and_not_in_the_configured_directory() {
         let home = std::path::Path::new("/home/viewer");
-        let directory =
-            std::env::temp_dir().join(format!("noa-scratch-terminal-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = new_directory_below(&std::env::temp_dir());
         let configured = directory.to_str().unwrap().to_owned();
         let launch = noa_config::LaunchConfig {
             working_directory: noa_config::WorkingDirectory::Path(configured.clone()),
@@ -683,7 +710,7 @@ mod tests {
         assert_eq!(starts_in(over_a_mirror).as_deref(), home.to_str());
         let over_a_local_window = scratch_terminal_spawn_cwd(None);
         assert_eq!(starts_in(over_a_local_window), Some(configured));
-        std::fs::remove_dir_all(&directory).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
 
         let source = include_str!("scratch_terminal.rs");
         let spawn = &source[source.find("fn spawn_scratch_terminal(").unwrap()..];

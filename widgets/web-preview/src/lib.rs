@@ -6,6 +6,7 @@ pub mod client;
 pub mod error;
 pub mod feedback;
 pub mod frame;
+pub mod host_noa;
 pub mod jpeg;
 pub mod keys;
 pub mod limits;

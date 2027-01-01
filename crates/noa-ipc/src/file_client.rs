@@ -88,6 +88,15 @@ impl Client {
         name: &str,
         reader: impl Read,
     ) -> Result<String, FileTransferError> {
+        self.store_file_while(name, reader, || true)
+    }
+
+    pub fn store_file_while(
+        &mut self,
+        name: &str,
+        reader: impl Read,
+        is_wanted: impl Fn() -> bool,
+    ) -> Result<String, FileTransferError> {
         let limit = MAX_STORED_FILE_BYTES;
         let mut content = Vec::new();
         reader.take(limit + 1).read_to_end(&mut content)?;
@@ -98,6 +107,9 @@ impl Client {
         let mut file_id = None;
         let mut offset = 0;
         loop {
+            if !is_wanted() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
             let end = content.len().min(offset + MAX_FILE_PART_BYTES);
             let last = end == content.len();
             let params = StoreFileParams {

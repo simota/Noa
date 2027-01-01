@@ -24,12 +24,14 @@ use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::client::Link;
 use web_preview::frame::Rgba;
+use web_preview::host_noa;
 use web_preview::paths;
 
 use ui::mobile::MobilePreview;
+use ui::panel::FarHost;
 use ui::{CAN_SHOW_PAGES, Demo, MIN_WINDOW, WebPreview};
 
-const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --far=SOCKET --host=NAME\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback|missing|failed] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\n--far shows the session of another Mac, NAME, through the unix socket SOCKET, behind which `web-preview-control bridge --dir=PATH` runs there.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
+const USAGE: &str = "Usage: web-preview [--mobile] [--repo=PATH]\n       web-preview --far=SOCKET --host=NAME\n       web-preview --demo[=preview|debug|feedback|review|options|steps|raised|missing|crashed|failed] [--snapshot=PNG [--keys=SEQ] [--click=X,Y]] [--size=1280x860]\n       web-preview --mobile --demo[=preview|feedback|missing|failed] [--snapshot=PNG ...]\n\nPreviews a web page in an installed Chrome, Chromium, Edge or Brave, or with --mobile the screen of an iOS simulator or Android emulator.\nThe directory defaults to the current one; it names the session, and files open only inside its Git worktree.\n--far shows the session of another Mac, NAME, through the unix socket SOCKET, behind which `web-preview-control bridge --dir=PATH` runs there.\nNOA_WEB_PREVIEW_HOST_NOA then names the JSON file that says how to reach the Noa of NAME, {\"version\":1,\"socket\":SOCKET or null,\"token\":TOKEN}; pictures, files and agent panes go through it.\nDemos and snapshots start no browser.\n\n--keys=SEQ and --click=X,Y (logical px) send input before the snapshot, in command-line order: typed characters, <Enter> <Esc> <Space> <Tab> <S-Tab> <Up> <Down> <Left> <Right> <Backspace>, chords like <Cmd-K> <Cmd-Enter> (any other < is typed).";
 const DEFAULT_SIZE: (u32, u32) = (1280, 860);
 const LARGEST_SIZE: (u32, u32) = (3840, 2160);
 const SNAPSHOT_SCALE: f32 = 2.0;
@@ -197,6 +199,8 @@ fn main() -> Result<(), String> {
             let waker = setup.waker.clone();
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
             let link = Box::new(Link::far(socket, wake.clone()));
+            let noa = std::env::var_os(host_noa::VARIABLE).filter(|file| !file.is_empty());
+            let host = FarHost::reached_by(host, noa.map(PathBuf::from));
             Box::new(WebPreview::far(host, link, CAN_SHOW_PAGES, wake))
         })
         .run()

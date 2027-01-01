@@ -18,6 +18,9 @@ use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
+use web_preview::host_noa::{
+    Cargo, Errand, HostNoa, dismissal_of_the_chooser, name_the_paths_of_the_host,
+};
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
@@ -27,7 +30,7 @@ use web_preview::model::{
 use web_preview::proposal::Trial;
 use web_preview::review::{Progress, Speaker};
 use web_preview::steps::{Progress as Replayed, Steps};
-use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
+use web_preview::wire::{HistoryStep, Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -52,7 +55,8 @@ mod ways;
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
 use panel::{
-    Action, Asked, BodyOnShow, Mode, Panel, Side as StillSide, UiState, reaches_the_panels_first,
+    Action, Asked, BodyOnShow, Carried, FarHost, Mode, Panel, Side as StillSide, UiState,
+    reaches_the_panels_first,
 };
 use preview::Preview;
 use steps::StepsPanel;
@@ -217,6 +221,16 @@ impl Waiting {
 
     fn is_a_change_of_marks(self) -> bool {
         matches!(self, Waiting::Annotation { .. } | Waiting::Deletion)
+    }
+}
+
+fn leaves_the_page(request: &Request, state: &UiState) -> bool {
+    match request {
+        Request::Open { .. } | Request::Restart { .. } | Request::TabNew { .. } => true,
+        Request::TabSelect { tab } => state.view.as_ref().is_none_or(|view| view.tab != *tab),
+        Request::TabClose { tab } => state.view.as_ref().is_some_and(|view| view.tab == *tab),
+        Request::History { step } => *step != HistoryStep::Stop,
+        _ => false,
     }
 }
 
@@ -486,6 +500,7 @@ pub(crate) struct WebPreview {
     notice: String,
     is_notice_of_a_selector: bool,
     is_notice_of_a_failed_load: bool,
+    is_notice_of_an_ended_sending: bool,
     pane: Pane,
     layout: Option<Layout>,
     side_width: f32,
@@ -545,22 +560,24 @@ impl WebPreview {
     }
 
     pub(crate) fn far(
-        host: String,
+        host: FarHost,
         link: Box<dyn HostLink>,
         can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let state = Self::unconnected(Some(host.clone()), can_show_pages, wake);
-        Self::build(&host, state, Some(link))
+        let name = host.name.clone();
+        let state = Self::unconnected(Some(host), can_show_pages, wake);
+        Self::build(&name, state, Some(link))
     }
 
     fn unconnected(
-        far_host: Option<String>,
+        far_host: Option<FarHost>,
         can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> UiState {
         UiState {
             far_host,
+            carried: None,
             view: None,
             lost: None,
             mode: Mode::Browse,
@@ -725,6 +742,7 @@ impl WebPreview {
             notice: String::new(),
             is_notice_of_a_selector: false,
             is_notice_of_a_failed_load: false,
+            is_notice_of_an_ended_sending: false,
             pane: Pane::Page,
             layout: None,
             side_width: SIDE_WIDTH,
@@ -743,6 +761,13 @@ impl WebPreview {
     }
 
     fn sync(&mut self, text: &mut TextStore) {
+        let carried = self.state.carried.as_ref();
+        if carried.is_some_and(|carried| !carried.is_still_for(self.state.page())) {
+            self.end_what_is_carried(match self.state.view {
+                Some(_) => "ページが変わりました",
+                None => "接続が切れました",
+            });
+        }
         self.state.forget_a_still_that_is_gone();
         self.name_the_directory_of_the_other_mac();
         self.show_how_many_wait_for_the_person(text);
@@ -1007,7 +1032,7 @@ impl WebPreview {
                     self.pending.replies = asked_meanwhile;
                     self.state.opened = opened;
                 }
-                self.notice.clear();
+                self.forget_the_notice_of_the_last_page();
                 self.state.lost = None;
                 self.state.console.clear();
                 self.state.network.clear();
@@ -1102,7 +1127,7 @@ impl WebPreview {
         self.state.frozen = Asked::Never;
         self.state.opened = Asked::Never;
         self.state.wish = None;
-        self.say(String::new());
+        self.forget_the_notice_of_the_last_page();
         if let Some(taken) = self.panels.preview.leave_the_tab() {
             self.perform(taken);
         }
@@ -1150,7 +1175,7 @@ impl WebPreview {
     }
 
     fn turn_the_chooser_of_another_mac_away(&mut self) {
-        if self.state.far_host.is_none() {
+        if self.state.host_without_its_noa().is_none() {
             return;
         }
         if let Some((tab, FileChooser { id, .. })) = self.take_the_open_chooser() {
@@ -1323,6 +1348,13 @@ impl WebPreview {
         self.notice = notice;
         self.is_notice_of_a_selector = false;
         self.is_notice_of_a_failed_load = false;
+        self.is_notice_of_an_ended_sending = false;
+    }
+
+    fn forget_the_notice_of_the_last_page(&mut self) {
+        if !self.is_notice_of_an_ended_sending {
+            self.say(String::new());
+        }
     }
 
     fn on_change_of_marks(&mut self, id: u64, is_stored: bool) {
@@ -1388,6 +1420,80 @@ impl WebPreview {
     }
 
     fn perform(&mut self, action: Action) {
+        let leaves = |request| leaves_the_page(request, &self.state);
+        let sends_files = self.state.told_of_the_files_under_way().is_some();
+        if sends_files && action.asked().is_some_and(leaves) {
+            self.end_what_is_carried("ページを離れました");
+        }
+        if let (Some(noa), Action::Request(request)) = (self.state.noa_of_the_host(), &action)
+            && let Some(cargo) = Cargo::of(request)
+        {
+            return self.carry(noa.clone(), request.clone(), cargo);
+        }
+        self.perform_at_once(action);
+    }
+
+    fn carry(&mut self, noa: HostNoa, request: Request, cargo: Cargo) {
+        if let Some(told) = self.state.told_of_the_files_under_way() {
+            self.dismiss_the_chooser_of(&request);
+            return self.say(refusal_while(&told));
+        }
+        for waiting in self.panels.preview.rest(&self.tree) {
+            self.perform_at_once(waiting);
+        }
+        self.state.carried = Some(Carried {
+            request,
+            errand: Errand::start(noa, cargo, self.state.wake.clone()),
+            from: self.state.page().cloned(),
+        });
+    }
+
+    fn dismiss_the_chooser_of(&mut self, request: &Request) {
+        if let Some(dismissal) = dismissal_of_the_chooser(request) {
+            self.perform_at_once(Action::Request(dismissal));
+        }
+    }
+
+    fn end_what_is_carried(&mut self, why: &str) {
+        let Some(carried) = self.state.carried.take() else {
+            return;
+        };
+        if self.state.view.is_some() {
+            self.dismiss_the_chooser_of(&carried.request);
+        }
+        if let Some(files) = carried.files() {
+            self.say(format!("{why}。{files}はページに渡していません"));
+            self.is_notice_of_an_ended_sending = true;
+        }
+    }
+
+    fn give_what_was_carried(&mut self) {
+        let changes = [Waiting::Resize, Waiting::Appearance, Waiting::Trial];
+        let is_changing = changes.iter().any(|change| self.pending.has(*change));
+        let carried = self.state.carried.as_ref().filter(|_| !is_changing);
+        let paths = carried.and_then(|carried| carried.errand.poll());
+        let carried = self.state.carried.take_if(|_| paths.is_some());
+        let (Some(Carried { mut request, .. }), Some(paths)) = (carried, paths) else {
+            return;
+        };
+        match paths {
+            Ok(paths) => {
+                self.notice.clear();
+                name_the_paths_of_the_host(&mut request, paths);
+                self.perform_at_once(Action::Request(request));
+            }
+            Err(error) => {
+                self.dismiss_the_chooser_of(&request);
+                let failed = match request.inside() {
+                    Request::Restart { .. } => "ブラウザの場所を確かめられませんでした",
+                    _ => "ファイルをページに渡せませんでした",
+                };
+                self.say(format!("{failed}: {error}"));
+            }
+        }
+    }
+
+    fn perform_at_once(&mut self, action: Action) {
         if action == Action::SetMode(self.state.mode) {
             return;
         }
@@ -1503,6 +1609,7 @@ impl WebPreview {
                 Some(link) => link.reconnect(),
                 None => self.say(SENT_NOTHING_IN_A_DEMO.into()),
             },
+            Action::EndTheSending => self.end_what_is_carried("送信をやめました"),
         }
     }
 
@@ -1693,11 +1800,11 @@ impl Screen for WebPreview {
             Event::DragOver {
                 data: DragData::Files(_),
                 ..
-            } if self.state.far_host.is_some() => return,
+            } if self.state.host_without_its_noa().is_some() => return,
             Event::Drop {
                 data: DragData::Files(_),
                 ..
-            } if self.state.far_host.is_some() => {
+            } if self.state.host_without_its_noa().is_some() => {
                 self.say(NO_FILES_TO_ANOTHER_MAC.into());
                 return self.sync(text);
             }
@@ -1705,6 +1812,10 @@ impl Screen for WebPreview {
                 pos,
                 data: data @ DragData::Files(_),
             } => {
+                if let Some(told) = self.state.told_of_the_files_under_way() {
+                    self.say(refusal_while(&told));
+                    self.sync(text);
+                }
                 // winit 0.30 on macOS reports no pointer moves while files are dragged.
                 let pos = self.panels.preview.pointer_in_the_window().unwrap_or(pos);
                 let data_over = data.clone();
@@ -1772,6 +1883,7 @@ impl Screen for WebPreview {
         if let Some(taken) = taken {
             self.perform(taken);
         }
+        self.give_what_was_carried();
         self.turn_the_chooser_of_another_mac_away();
         self.wake_the_panels(text);
     }
@@ -1936,7 +2048,16 @@ fn told_of_a_trial(state: &UiState) -> Option<String> {
     Some(told)
 }
 
+fn refusal_while(told: &str) -> String {
+    format!("{told}。送り終わるまで、ほかのファイルは受け取れません")
+}
+
 fn what_the_page_does(state: &UiState) -> String {
+    if let (Some(_), Some(host)) = (&state.carried, &state.far_host) {
+        return state
+            .told_of_the_files_under_way()
+            .unwrap_or_else(|| format!("{host} でブラウザの場所を確かめています"));
+    }
     let Some(view) = &state.view else {
         return String::new();
     };
@@ -2033,6 +2154,7 @@ mod canned {
         let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options | Demo::Raised);
         UiState {
             far_host: None,
+            carried: None,
             view: Some(view(demo)),
             lost: None,
             mode: if annotates {

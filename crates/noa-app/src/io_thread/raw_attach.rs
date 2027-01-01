@@ -2,29 +2,64 @@
 //!
 //! This is intentionally separate from [`super::ipc_tap::IpcOutputTap`]:
 //! `noa.output` is a lossy, throttled row-diff notification, while an attach
-//! stream is byte-faithful and disconnects when backpressure cannot clear.
+//! stream is byte-faithful: it disconnects when backpressure cannot clear, or
+//! is repainted from a fresh seed when its viewer acknowledges output.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use noa_grid::Terminal;
-use noa_ipc::AttachOutputSender;
-use noa_pty::WriteGate;
+use noa_ipc::{AttachOutputSender, Reseed};
+use noa_pty::{ReadAhead, WriteGate};
 use noa_vt::SharedParser;
 
 use super::input_queue::{PtyInputQueue, QueueInputResult};
 
+pub(super) const READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES: NonZeroUsize =
+    NonZeroUsize::new(512 * 1024).unwrap();
+
 pub(super) trait RawAttachOutput: Send + Sync {
-    fn send(&self, bytes: Vec<u8>) -> bool;
+    fn repaints(&self) -> u64 {
+        0
+    }
+    fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool;
+    fn send_beside_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.send_unless_repainted_since(repaints, bytes)
+    }
+    fn is_acknowledged(&self) -> bool {
+        false
+    }
+    fn resume_after_seed(&self, _seed_bytes: usize) -> bool {
+        false
+    }
     fn close(&self);
 }
 
 struct ServerAttachOutput(AttachOutputSender);
 
 impl RawAttachOutput for ServerAttachOutput {
-    fn send(&self, bytes: Vec<u8>) -> bool {
-        self.0.send(bytes).is_ok()
+    fn repaints(&self) -> u64 {
+        self.0.repaints()
+    }
+
+    fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.0.send_unless_repainted_since(repaints, bytes).is_ok()
+    }
+
+    fn send_beside_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.0
+            .send_beside_a_picture_unless_repainted_since(repaints, bytes)
+            .is_ok()
+    }
+
+    fn is_acknowledged(&self) -> bool {
+        self.0.is_acknowledged()
+    }
+
+    fn resume_after_seed(&self, seed_bytes: usize) -> bool {
+        self.0.resume_after_seed(seed_bytes).is_ok()
     }
 
     fn close(&self) {
@@ -43,6 +78,8 @@ struct RawAttachState {
     closed: bool,
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
+    bytes_of_an_unfinished_picture: Option<usize>,
+    read_ahead: Option<ReadAhead>,
 }
 
 impl RawAttachState {
@@ -61,6 +98,15 @@ impl RawAttachState {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.generation == generation)
+    }
+
+    fn limit_read_ahead(&self) {
+        let Some(read_ahead) = &self.read_ahead else {
+            return;
+        };
+        let active = self.active.as_ref();
+        let is_acknowledged = active.is_some_and(|active| active.output.is_acknowledged());
+        read_ahead.limit(is_acknowledged.then_some(READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES));
     }
 }
 
@@ -102,7 +148,9 @@ impl RawAttachTap {
             if !state.admits(generation) {
                 return Err(());
             }
-            state.active.replace(ActiveAttach { generation, output })
+            let replaced = state.active.replace(ActiveAttach { generation, output });
+            state.limit_read_ahead();
+            replaced
         };
         if let Some(replaced) = replaced {
             replaced.output.close();
@@ -123,6 +171,33 @@ impl RawAttachTap {
         Ok(seed)
     }
 
+    pub(crate) fn reseed(&self, generation: u64, terminal: &Terminal) -> Result<Reseed, ()> {
+        let active = self.state.lock().active.clone();
+        let active = active
+            .filter(|active| active.generation == generation)
+            .ok_or(())?;
+        let Some(pending) = self.parser.pending_bytes() else {
+            return Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries);
+        };
+        let mut bytes = terminal.compact_seed();
+        bytes.extend_from_slice(title_sequence(&terminal.title).as_bytes());
+        bytes.extend_from_slice(&pending);
+        if !active.output.resume_after_seed(bytes.len()) {
+            return Err(());
+        }
+        Ok(Reseed::Seed {
+            bytes,
+            cols: terminal.size.cols,
+            rows: terminal.size.rows,
+        })
+    }
+
+    pub(crate) fn control_read_ahead_of(&self, pty: &noa_pty::Pty) {
+        let mut state = self.state.lock();
+        state.read_ahead = Some(pty.read_ahead());
+        state.limit_read_ahead();
+    }
+
     pub(super) fn parser(&self) -> SharedParser {
         self.parser.clone()
     }
@@ -130,11 +205,20 @@ impl RawAttachTap {
     /// Clone the currently active generation's sink. Called while the same
     /// Terminal lock that parsed the bytes is still held; sending happens
     /// only after that lock is released.
-    pub(super) fn sink(&self) -> Option<RawAttachSink> {
-        let active = self.state.lock().active.clone()?;
+    pub(super) fn sink(&self, terminal: &Terminal) -> Option<RawAttachSink> {
+        let mut state = self.state.lock();
+        let active = state.active.clone()?;
+        let unfinished = terminal.bytes_of_an_unfinished_picture();
+        let unfinished_before =
+            std::mem::replace(&mut state.bytes_of_an_unfinished_picture, unfinished);
+        let holds_a_picture = self.parser.is_inside_a_string_that_can_carry_a_picture()
+            || terminal.stores_a_picture()
+            || unfinished.is_some() && unfinished != unfinished_before;
         Some(RawAttachSink {
             generation: active.generation,
+            repaints: active.output.repaints(),
             output: active.output,
+            holds_a_picture,
         })
     }
 
@@ -182,9 +266,11 @@ impl RawAttachTap {
         let detached = {
             let mut state = self.state.lock();
             state.newest_ended_generation = state.newest_ended_generation.max(generation);
-            state
+            let detached = state
                 .active
-                .take_if(|active| active.generation <= generation)
+                .take_if(|active| active.generation <= generation);
+            state.limit_read_ahead();
+            detached
         };
         if let Some(detached) = detached {
             detached.output.close();
@@ -235,9 +321,16 @@ impl RawAttachTap {
     }
 }
 
+fn title_sequence(title: &str) -> String {
+    let title = title.replace(char::is_control, "");
+    format!("\x1b]2;{title}\x1b\\")
+}
+
 pub(super) struct RawAttachSink {
     generation: u64,
+    repaints: u64,
     output: Arc<dyn RawAttachOutput>,
+    holds_a_picture: bool,
 }
 
 impl RawAttachSink {
@@ -245,7 +338,15 @@ impl RawAttachSink {
         if bytes.is_empty() {
             return;
         }
-        if !self.output.send(bytes.to_vec()) {
+        let bytes = bytes.to_vec();
+        let is_taken = if self.holds_a_picture {
+            self.output
+                .send_beside_a_picture_unless_repainted_since(self.repaints, bytes)
+        } else {
+            self.output
+                .send_unless_repainted_since(self.repaints, bytes)
+        };
+        if !is_taken {
             tap.detach(self.generation);
         }
     }

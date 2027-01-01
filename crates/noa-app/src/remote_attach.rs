@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
 use noa_grid::Terminal;
+use noa_ipc::AttachOutput;
 use noa_remote::device::DeviceName;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use winit::window::WindowId;
 
 use crate::events::{EventPort, UserEvent};
@@ -26,6 +27,8 @@ use crate::split_tree::PaneId;
 mod device;
 #[cfg(test)]
 pub(crate) mod device_tests;
+#[cfg(test)]
+mod flood_tests;
 mod mirrored;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
@@ -47,6 +50,7 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 2;
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CALM_BEFORE_HISTORY: Duration = Duration::from_millis(500);
 const DISCONNECTED_GENERATION: u64 = 0;
 const MAX_COMMANDS_PER_POLL: usize = 64;
 /// How long an attach may go without any raw output before the heartbeat
@@ -755,6 +759,21 @@ trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        Ok(self.poll_raw()?.map(AttachOutput::Live))
+    }
+    fn applied(&mut self, _bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn bytes_until_acknowledgement(&self) -> usize {
+        usize::MAX
+    }
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn ask_for_a_repaint(&mut self, _unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
@@ -803,7 +822,8 @@ impl ControlTransport for noa_ipc::Client {
     }
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
-        noa_ipc::Client::reserve_attach(self, pane_id).map_err(|_| TransportFailure)
+        self.reserve_attach_acknowledged_if_supported(pane_id, false)
+            .map_err(|_| TransportFailure)
     }
 
     fn reserve(
@@ -811,12 +831,8 @@ impl ControlTransport for noa_ipc::Client {
         pane_id: u64,
         takes_over: bool,
     ) -> Result<Self::Reservation, ReserveFailure> {
-        let reserved = if takes_over {
-            self.reserve_attach_takeover(pane_id)
-        } else {
-            noa_ipc::Client::reserve_attach(self, pane_id)
-        };
-        reserved.map_err(ReserveFailure::from)
+        self.reserve_attach_acknowledged_if_supported(pane_id, takes_over)
+            .map_err(ReserveFailure::from)
     }
 
     fn open_reserved_attach(
@@ -874,6 +890,27 @@ impl AttachTransport for noa_ipc::AttachClient {
 
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
+    }
+
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        noa_ipc::AttachClient::poll_output(self).map_err(AttachFailure::from)
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::applied(self, bytes).map_err(|_| TransportFailure)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::acknowledge(self).map_err(|_| TransportFailure)
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        noa_ipc::AttachClient::bytes_until_acknowledgement(self)
+    }
+
+    fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::ask_for_a_repaint(self, unapplied_bytes)
+            .map_err(|_| TransportFailure)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
@@ -1338,6 +1375,8 @@ where
     let scrollback_generation = Arc::clone(&generation);
     let scrollback_generation_guard = Arc::clone(&generation_guard);
     let worker_requested_generation = Arc::clone(&scrollback_requested_generation);
+    let repaints_announced = Arc::new(AtomicU64::new(0));
+    let worker_repaints_announced = Arc::clone(&repaints_announced);
     let scrollback_shutdown = Arc::clone(&shutdown);
     let worker_cache = Arc::clone(&scrollback);
     let scrollback_notifier = notifier.clone();
@@ -1352,6 +1391,7 @@ where
                 scrollback_generation,
                 scrollback_generation_guard,
                 worker_requested_generation,
+                worker_repaints_announced,
                 scrollback_shutdown,
                 scrollback_wake_rx,
                 worker_cache,
@@ -1384,6 +1424,7 @@ where
                 command_rx,
                 wake_rx,
                 manager_requested_generation,
+                repaints_announced,
                 manager_scrollback_wake_tx,
                 thread_generation,
                 manager_generation_guard,
@@ -1435,6 +1476,7 @@ fn run_connection_manager<F, C, N>(
     command_rx: Receiver<RemoteCommand>,
     wake_rx: Receiver<()>,
     scrollback_requested_generation: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
     scrollback_wake_tx: Sender<()>,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
@@ -1614,6 +1656,7 @@ fn run_connection_manager<F, C, N>(
             &shutdown,
             &scrollback,
             &scrollback_requested_generation,
+            &repaints_announced,
             &scrollback_wake_tx,
             &desired_size,
             latest_size,
@@ -1684,6 +1727,7 @@ fn run_scrollback_worker<T, F, N>(
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
     requested_generation: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     wake_rx: Receiver<()>,
     cache: Arc<Mutex<Option<CachedRemoteScrollback>>>,
@@ -1716,6 +1760,7 @@ fn run_scrollback_worker<T, F, N>(
             }
         }
 
+        let repaints_before_fetch = repaints_announced.load(Ordering::Acquire);
         let requested = requested_generation.swap(DISCONNECTED_GENERATION, Ordering::AcqRel);
         if requested == DISCONNECTED_GENERATION
             || generation.load(Ordering::Acquire) != requested
@@ -1725,6 +1770,11 @@ fn run_scrollback_worker<T, F, N>(
         }
 
         let target = credentials.lock().clone().into();
+        let is_outdated = || {
+            shutdown.load(Ordering::Acquire)
+                || generation.load(Ordering::Acquire) != requested
+                || repaints_announced.load(Ordering::Acquire) != repaints_before_fetch
+        };
         let snapshot = match fetch_scrollback(&mut factory, &target) {
             Ok(snapshot) => snapshot,
             Err(ScrollbackFetchFailure::ReadScopeDenied) => {
@@ -1734,9 +1784,7 @@ fn run_scrollback_worker<T, F, N>(
             Err(ScrollbackFetchFailure::Transient) => {
                 let should_retry = {
                     let _guard = generation_guard.lock();
-                    if shutdown.load(Ordering::Acquire)
-                        || generation.load(Ordering::Acquire) != requested
-                    {
+                    if is_outdated() {
                         false
                     } else {
                         requested_generation.store(requested, Ordering::Release);
@@ -1755,7 +1803,7 @@ fn run_scrollback_worker<T, F, N>(
             }
         };
         let _guard = generation_guard.lock();
-        if shutdown.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != requested {
+        if is_outdated() {
             continue;
         }
         let merged = merge_scrollback_snapshot(&terminal, &snapshot);
@@ -2058,6 +2106,10 @@ where
     let seed = attach.take_seed();
     let seed_size = control.size_after_resize(initial_size);
     feed_remote_seed(stream, terminal, &seed, seed_size, notifier);
+    if attach.applied(seed.len()).is_err() {
+        close_attached_connection(pane_id, &mut control, &mut attach);
+        return Err(EstablishFailure::Transport);
+    }
     Ok(EstablishedConnection {
         control,
         attach,
@@ -2080,6 +2132,7 @@ fn run_connected<C, N>(
     shutdown: &AtomicBool,
     scrollback: &Arc<Mutex<Option<CachedRemoteScrollback>>>,
     scrollback_requested_generation: &AtomicU64,
+    repaints_announced: &AtomicU64,
     scrollback_wake_tx: &Sender<()>,
     desired_size: &Mutex<GridSize>,
     mut applied_size: GridSize,
@@ -2102,6 +2155,10 @@ where
     let mut redraw_deadline: Option<Instant> = None;
     let mut last_redraw: Option<Instant> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
+    let mut view = View::Follows;
+    let mut lacks_dropped_rows = false;
+    let mut history_due: Option<Instant> = None;
+    let mut size = SizeShown::of(terminal.lock().size);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -2155,36 +2212,124 @@ where
         if let Err(failure) = control.tell_colors(pane_id) {
             return outcome_of_refused_resize(failure, attach, shutdown);
         }
-        match attach.poll_raw() {
-            Ok(Some(bytes)) => {
+        let (here, is_at_the_bottom) = {
+            let terminal = terminal.lock();
+            (terminal.size, terminal.viewport_offset() == 0)
+        };
+        if let View::Kept { unapplied_bytes } = view
+            && is_at_the_bottom
+        {
+            if attach.ask_for_a_repaint(unapplied_bytes).is_err() {
+                return outcome_of_refused_request(attach, shutdown);
+            }
+            view = View::AwaitsARepaint;
+        }
+        lacks_dropped_rows = lacks_dropped_rows && !has_merged_history(scrollback, generation);
+        if size.has_changed_to(here)
+            && lacks_dropped_rows
+            && matches!(view, View::Follows)
+            && attach.ask_for_a_repaint(0).is_err()
+        {
+            return outcome_of_refused_request(attach, shutdown);
+        }
+        if history_due.is_some_and(|due| Instant::now() >= due) {
+            history_due = None;
+            schedule_scrollback_backfill(
+                generation,
+                scrollback_requested_generation,
+                scrollback_wake_tx,
+            );
+        }
+        match attach.poll_output() {
+            Ok(Some(AttachOutput::RepaintAnnounced)) => {
                 heartbeat.record_activity(Instant::now());
                 let _guard = generation_guard.lock();
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
                 }
-                terminal.lock().set_serves_clipboard(control.serves_asks());
-                let outcome = feed_remote_bytes(stream, terminal, &bytes, notifier);
-                if control.is_mirrored() {
-                    notifier.asks(outcome.asks);
-                }
-                if outcome.left_alternate_screen {
-                    schedule_scrollback_backfill(
-                        generation,
-                        scrollback_requested_generation,
-                        scrollback_wake_tx,
-                    );
-                }
-                retry_pending_scrollback_merge(terminal, generation, scrollback);
+                scrollback_requested_generation.store(DISCONNECTED_GENERATION, Ordering::Release);
+                repaints_announced.fetch_add(1, Ordering::AcqRel);
+                *scrollback.lock() = None;
+                history_due = None;
+            }
+            Ok(Some(AttachOutput::Repaint { seed, cols, rows })) => {
                 let now = Instant::now();
-                let (paint_now, deadline) =
-                    remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
-                redraw_deadline = deadline;
-                if paint_now {
-                    last_redraw = Some(now);
-                    notifier.redraw();
+                heartbeat.record_activity(now);
+                let guard = generation_guard.lock();
+                if active_generation.load(Ordering::Acquire) != generation {
+                    return ConnectedOutcome::Disconnected;
+                }
+                let shown = terminal.lock();
+                if shown.viewport_offset() > 0 {
+                    view = view.kept_after(seed.len());
+                    continue;
+                }
+                let seed_size = GridSize::new(cols, rows);
+                size.repainted(seed_size, shown.size);
+                *stream = noa_vt::Stream::new();
+                let is_synchronized = show_seed(stream, shown, &seed, seed_size, notifier);
+                drop(guard);
+                view = View::Follows;
+                lacks_dropped_rows = true;
+                history_due = Some(now + CALM_BEFORE_HISTORY);
+                (_, redraw_deadline) = remote_redraw_decision(is_synchronized, None, now);
+                last_redraw = Some(now);
+                if attach.applied(seed.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) if !matches!(view, View::Follows) => {
+                heartbeat.record_activity(Instant::now());
+                if matches!(view, View::Kept { .. }) {
+                    view = view.kept_after(bytes.len());
+                } else if attach.applied(bytes.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) => {
+                let now = Instant::now();
+                heartbeat.record_activity(now);
+                history_due = history_due.map(|_| now + CALM_BEFORE_HISTORY);
+                let mut unapplied = &bytes[..];
+                while !unapplied.is_empty() {
+                    let next = unapplied.len().min(attach.bytes_until_acknowledgement());
+                    let (bytes, rest) = unapplied.split_at(next);
+                    unapplied = rest;
+                    let guard = generation_guard.lock();
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        return ConnectedOutcome::Disconnected;
+                    }
+                    terminal.lock().set_serves_clipboard(control.serves_asks());
+                    let outcome = feed_remote_bytes(stream, terminal, bytes, notifier);
+                    if control.is_mirrored() {
+                        notifier.asks(outcome.asks);
+                    }
+                    if outcome.left_alternate_screen {
+                        schedule_scrollback_backfill(
+                            generation,
+                            scrollback_requested_generation,
+                            scrollback_wake_tx,
+                        );
+                    }
+                    retry_pending_scrollback_merge(terminal, generation, scrollback);
+                    drop(guard);
+                    let now = Instant::now();
+                    let (paint_now, deadline) =
+                        remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
+                    redraw_deadline = deadline;
+                    if paint_now {
+                        last_redraw = Some(now);
+                        notifier.redraw();
+                    }
+                    if attach.applied(bytes.len()).is_err() {
+                        return outcome_of_refused_request(attach, shutdown);
+                    }
                 }
             }
             Ok(None) => {
+                if attach.acknowledge().is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
                 let now = Instant::now();
                 if attach.take_pong() {
                     heartbeat.record_activity(now);
@@ -2204,6 +2349,60 @@ where
             Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Follows,
+    Kept { unapplied_bytes: usize },
+    AwaitsARepaint,
+}
+
+impl View {
+    fn kept_after(self, received_bytes: usize) -> Self {
+        let before = match self {
+            Self::Kept { unapplied_bytes } => unapplied_bytes,
+            Self::Follows | Self::AwaitsARepaint => 0,
+        };
+        Self::Kept {
+            unapplied_bytes: before + received_bytes,
+        }
+    }
+}
+
+struct SizeShown {
+    here: GridSize,
+    of_a_repaint_that_was_replaced: Option<(GridSize, GridSize)>,
+}
+
+impl SizeShown {
+    fn of(here: GridSize) -> Self {
+        Self {
+            here,
+            of_a_repaint_that_was_replaced: None,
+        }
+    }
+
+    fn has_changed_to(&mut self, here: GridSize) -> bool {
+        std::mem::replace(&mut self.here, here) != here
+    }
+
+    fn repainted(&mut self, seed: GridSize, here: GridSize) {
+        let sizes = (seed != here).then_some((seed, here));
+        self.here = if sizes == self.of_a_repaint_that_was_replaced {
+            here
+        } else {
+            seed
+        };
+        self.of_a_repaint_that_was_replaced = sizes;
+    }
+}
+
+fn has_merged_history(scrollback: &Mutex<Option<CachedRemoteScrollback>>, generation: u64) -> bool {
+    let cached = scrollback.lock();
+    cached
+        .as_ref()
+        .is_some_and(|cached| cached.generation == generation && cached.merged)
 }
 
 fn outcome_of_refused_resize(
@@ -2354,7 +2553,16 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     seed_size: GridSize,
     notifier: &N,
 ) {
-    let mut terminal = terminal.lock();
+    show_seed(stream, terminal.lock(), seed, seed_size, notifier);
+}
+
+fn show_seed<N: ConnectionNotifier>(
+    stream: &mut noa_vt::Stream,
+    mut terminal: MutexGuard<'_, Terminal>,
+    seed: &[u8],
+    seed_size: GridSize,
+    notifier: &N,
+) -> bool {
     let latest_size = terminal.size;
     if latest_size != seed_size {
         terminal.resize(seed_size);
@@ -2371,6 +2579,7 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     let progress = terminal.take_pending_progress_update();
     let _ = terminal.take_pending_progress_cue();
     let mouse_shape_changed = terminal.take_mouse_shape_changed();
+    let is_synchronized = terminal.modes.synchronized_output();
     notifier.publish_overview(&terminal);
     drop(terminal);
     if let Some(progress) = progress {
@@ -2380,6 +2589,7 @@ fn feed_remote_seed<N: ConnectionNotifier>(
         notifier.mouse_shape_changed();
     }
     notifier.redraw();
+    is_synchronized
 }
 
 /// Outcome of feeding one raw batch from the attached remote pane, reported
@@ -3926,6 +4136,7 @@ mod tests {
                 generation,
                 generation_guard,
                 requested_generation,
+                Arc::default(),
                 worker_shutdown,
                 wake_rx,
                 worker_cache,
@@ -3996,6 +4207,7 @@ mod tests {
                 Arc::new(AtomicU64::new(3)),
                 Arc::new(Mutex::new(())),
                 Arc::new(AtomicU64::new(3)),
+                Arc::default(),
                 worker_shutdown,
                 wake_rx,
                 worker_cache,
@@ -4235,6 +4447,7 @@ mod tests {
                 &shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -4293,6 +4506,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &Arc::new(Mutex::new(None)),
                 &AtomicU64::new(DISCONNECTED_GENERATION),
+                &AtomicU64::new(0),
                 &crossbeam_channel::bounded(1).0,
                 &Mutex::new(resized),
                 GridSize::new(80, 24),
@@ -4334,6 +4548,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &Arc::new(Mutex::new(None)),
                 &AtomicU64::new(DISCONNECTED_GENERATION),
+                &AtomicU64::new(0),
                 &crossbeam_channel::bounded(1).0,
                 &Mutex::new(size),
                 size,
@@ -4379,6 +4594,7 @@ mod tests {
                 &shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -4654,6 +4870,7 @@ mod tests {
                 worker_generation,
                 Arc::new(Mutex::new(())),
                 worker_requested_generation,
+                Arc::default(),
                 worker_shutdown,
                 wake_rx,
                 Arc::new(Mutex::new(None)),
@@ -4919,6 +5136,7 @@ mod tests {
                 &thread_shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),
@@ -4977,6 +5195,7 @@ mod tests {
                 &thread_shutdown,
                 &scrollback,
                 &scrollback_requested_generation,
+                &AtomicU64::new(0),
                 &scrollback_wake_tx,
                 &desired_size,
                 GridSize::new(80, 24),

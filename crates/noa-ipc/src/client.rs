@@ -20,17 +20,20 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
-use crate::attach::{ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES};
+use crate::attach::{
+    ATTACH_ACKNOWLEDGE_EVERY_BYTES, ATTACH_BINARY_CHUNK_BYTES, MAX_ATTACH_SEED_BYTES,
+};
 use crate::auth::ScopeSet;
 use crate::error::ErrorCode;
 use crate::layout::{
     ApplyLayoutParams, ClosingPane, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
 };
 use crate::protocol::{
-    AttachConflictData, AttachParams, AttachResult, EventKind, GetTextResult, HelloResult,
-    LeaseLostData, ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig,
-    SpawnParams, SplitDirection, SplitPlacement, TakeAsksParams, TextSource,
-    UpdateSubscriptionParams, WireId,
+    AttachAcknowledgement, AttachConflictData, AttachParams, AttachRepaint, AttachResult,
+    CAPABILITY_ATTACH_ACKNOWLEDGE, EventKind, GetTextResult, HelloResult, LeaseLostData,
+    ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig, SpawnParams,
+    SplitDirection, SplitPlacement, TakeAsksParams, TextSource, UpdateSubscriptionParams, WireId,
+    is_grid_size, parse_attach_frame,
 };
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
@@ -821,20 +824,35 @@ impl Client {
     }
 
     pub fn reserve_attach(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.reserve(pane, false)
+        self.reserve(pane, false, false)
     }
 
     /// [`Self::reserve_attach`] for a pane that may have an owner, whose raw
     /// channel then ends with [`ClientError::AttachTakenOver`]. A server that
     /// predates takeover answers [`ClientError::AttachHeld`].
     pub fn reserve_attach_takeover(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.reserve(pane, true)
+        self.reserve(pane, true, false)
     }
 
-    fn reserve(&mut self, pane: u64, takeover: bool) -> Result<AttachResult, ClientError> {
+    pub fn reserve_attach_acknowledged_if_supported(
+        &mut self,
+        pane: u64,
+        takeover: bool,
+    ) -> Result<AttachResult, ClientError> {
+        let acknowledge = self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE);
+        self.reserve(pane, takeover, acknowledge)
+    }
+
+    fn reserve(
+        &mut self,
+        pane: u64,
+        takeover: bool,
+        acknowledge: bool,
+    ) -> Result<AttachResult, ClientError> {
         let params = AttachParams {
             pane_id: WireId(pane),
             takeover,
+            acknowledge,
         };
         let reservation: AttachResult =
             self.request("noa.attach", params)
@@ -1028,6 +1046,17 @@ pub struct AttachClient {
     /// exposes it as a one-shot liveness signal for a caller-driven
     /// heartbeat; ordinary raw output never touches this flag.
     pong_received: bool,
+    acknowledges: bool,
+    applied_bytes: u64,
+    acknowledged_bytes: u64,
+    arriving_repaint: Option<(AttachRepaint, Vec<u8>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttachOutput {
+    Live(Vec<u8>),
+    RepaintAnnounced,
+    Repaint { seed: Vec<u8>, cols: u16, rows: u16 },
 }
 
 impl AttachClient {
@@ -1067,6 +1096,10 @@ impl AttachClient {
             socket,
             seed,
             pong_received: false,
+            acknowledges: reservation.acknowledge,
+            applied_bytes: 0,
+            acknowledged_bytes: 0,
+            arriving_repaint: None,
         })
     }
 
@@ -1092,21 +1125,124 @@ impl AttachClient {
     }
 
     pub fn read_raw(&mut self) -> Result<Vec<u8>, ClientError> {
-        read_raw_frame(&mut self.socket)
+        loop {
+            if let Some(bytes) = self.poll_raw()? {
+                return Ok(bytes);
+            }
+        }
     }
 
     /// Polls for one raw output frame. A socket read timeout is an idle poll,
     /// returned as `Ok(None)`; it is not a disconnect. This is the intended
     /// seam for a sync dedicated thread that must also service app commands.
     pub fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        Ok(match self.poll_output()? {
+            Some(AttachOutput::Live(bytes) | AttachOutput::Repaint { seed: bytes, .. }) => {
+                Some(bytes)
+            }
+            Some(AttachOutput::RepaintAnnounced) | None => None,
+        })
+    }
+
+    pub fn poll_output(&mut self) -> Result<Option<AttachOutput>, ClientError> {
         match poll_raw_frame(&mut self.socket)? {
-            RawPollEvent::Data(bytes) => Ok(Some(bytes)),
+            RawPollEvent::Data(bytes) => self.sort(bytes),
+            RawPollEvent::Text(text) => {
+                self.expect_repaint(&text)?;
+                Ok(Some(AttachOutput::RepaintAnnounced))
+            }
             RawPollEvent::Pong => {
                 self.pong_received = true;
                 Ok(None)
             }
             RawPollEvent::Idle => Ok(None),
         }
+    }
+
+    fn expect_repaint(&mut self, text: &str) -> Result<(), ClientError> {
+        let announced = parse_attach_frame(text)
+            .filter(|_| self.acknowledges && self.arriving_repaint.is_none())
+            .filter(|repaint: &AttachRepaint| {
+                (1..=MAX_ATTACH_SEED_BYTES as u64).contains(&repaint.seed_bytes)
+                    && is_grid_size(repaint.cols, repaint.rows)
+            });
+        let Some(announced) = announced else {
+            return Err(ClientError::Protocol(
+                "attach channel received an unexpected text frame".to_string(),
+            ));
+        };
+        self.arriving_repaint = Some((announced, Vec::new()));
+        Ok(())
+    }
+
+    fn sort(&mut self, bytes: Vec<u8>) -> Result<Option<AttachOutput>, ClientError> {
+        let Some((announced, seed)) = &mut self.arriving_repaint else {
+            return Ok(Some(AttachOutput::Live(bytes)));
+        };
+        seed.extend_from_slice(&bytes);
+        let AttachRepaint {
+            seed_bytes,
+            cols,
+            rows,
+        } = *announced;
+        match (seed.len() as u64).cmp(&seed_bytes) {
+            std::cmp::Ordering::Less => Ok(None),
+            std::cmp::Ordering::Equal => {
+                let seed = std::mem::take(seed);
+                self.arriving_repaint = None;
+                Ok(Some(AttachOutput::Repaint { seed, cols, rows }))
+            }
+            std::cmp::Ordering::Greater => Err(ClientError::Protocol(
+                "attach seed is longer than announced".to_string(),
+            )),
+        }
+    }
+
+    pub fn bytes_until_acknowledgement(&self) -> usize {
+        let unreported = self.applied_bytes - self.acknowledged_bytes;
+        ATTACH_ACKNOWLEDGE_EVERY_BYTES.saturating_sub(unreported) as usize
+    }
+
+    pub fn applied(&mut self, bytes: usize) -> Result<(), ClientError> {
+        self.applied_bytes += bytes as u64;
+        if self.bytes_until_acknowledgement() == 0 {
+            self.acknowledge()?;
+        }
+        Ok(())
+    }
+
+    pub fn acknowledge(&mut self) -> Result<(), ClientError> {
+        if self.applied_bytes == self.acknowledged_bytes {
+            return Ok(());
+        }
+        self.send_acknowledgement(false, false)
+    }
+
+    pub fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), ClientError> {
+        self.applied_bytes += unapplied_bytes as u64;
+        self.send_acknowledgement(true, unapplied_bytes == 0)
+    }
+
+    fn send_acknowledgement(
+        &mut self,
+        asks_for_a_repaint: bool,
+        unless_beside_a_picture: bool,
+    ) -> Result<(), ClientError> {
+        if !self.acknowledges {
+            self.acknowledged_bytes = self.applied_bytes;
+            return Ok(());
+        }
+        let acknowledgement = AttachAcknowledgement {
+            applied_bytes: self.applied_bytes,
+            asks_for_a_repaint,
+            unless_beside_a_picture,
+        };
+        let text = serde_json::to_string(&acknowledgement).expect("a number and flags serialize");
+        self.socket
+            .send(Message::Text(text))
+            .map_err(ClientError::transport)?;
+        self.acknowledged_bytes = self.applied_bytes;
+        Ok(())
     }
 
     /// Sends an application-level `Ping` so a caller-driven heartbeat can
@@ -1140,19 +1276,12 @@ impl AttachClient {
     }
 }
 
-fn read_raw_frame(socket: &mut Socket) -> Result<Vec<u8>, ClientError> {
-    loop {
-        if let RawPollEvent::Data(bytes) = poll_raw_frame(socket)? {
-            return Ok(bytes);
-        }
-    }
-}
-
 /// Outcome of one non-blocking-ish raw-attach socket poll. `Pong` is kept
 /// distinct from `Idle` so a caller-driven heartbeat (`AttachClient::take_pong`)
 /// can tell "the peer answered" from "nothing arrived before the timeout."
 enum RawPollEvent {
     Data(Vec<u8>),
+    Text(String),
     Pong,
     Idle,
 }
@@ -1204,6 +1333,7 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
     loop {
         match socket.read() {
             Ok(Message::Binary(bytes)) => return Ok(RawPollEvent::Data(bytes)),
+            Ok(Message::Text(text)) => return Ok(RawPollEvent::Text(text)),
             Ok(Message::Ping(payload)) => socket
                 .send(Message::Pong(payload))
                 .map_err(ClientError::transport)?,
@@ -2780,6 +2910,7 @@ mod tests {
         let reservation = AttachResult {
             attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
             attach_token: "one-time-token".to_string(),
+            acknowledge: false,
         };
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -2801,6 +2932,52 @@ mod tests {
         assert!(matches!(result, Err(ClientError::Transport(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
         server.join().unwrap();
+    }
+
+    fn answer_to_an_announced_repaint(announced: &Value) -> Result<(), ClientError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = AttachResult {
+            attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
+            attach_token: "token".to_string(),
+            acknowledge: true,
+        };
+        let announced = Message::Text(announced.to_string());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::Binary(Vec::new())).unwrap();
+            socket.send(announced).unwrap();
+            socket.send(Message::Binary(vec![b' '; 4])).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let mut client = AttachClient::connect(1, &reservation).unwrap();
+        let answer = loop {
+            match client.poll_output() {
+                Ok(None | Some(AttachOutput::RepaintAnnounced)) => {}
+                Ok(Some(_)) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        drop(client);
+        server.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_repaint_of_a_size_that_no_pane_may_have_is_refused() {
+        let repaint =
+            |cols: u16, rows: u16| serde_json::json!({ "repaint": 4, "cols": cols, "rows": rows });
+        for (cols, rows) in [(1, 1), (4096, 256), (256, 4096)] {
+            answer_to_an_announced_repaint(&repaint(cols, rows)).unwrap();
+        }
+        for (cols, rows) in [(0, 24), (80, 0), (4097, 1), (1, 4097), (4096, 257)] {
+            let answer = answer_to_an_announced_repaint(&repaint(cols, rows));
+            assert!(
+                matches!(answer, Err(ClientError::Protocol(_))),
+                "{cols} x {rows}: {answer:?}"
+            );
+        }
     }
 
     #[test]

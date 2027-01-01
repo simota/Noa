@@ -238,6 +238,13 @@ impl IpcAttachPane {
             .map_err(|()| IpcError::PaneClosed)
     }
 
+    fn reseed(&self, generation: u64) -> Result<noa_ipc::Reseed, IpcError> {
+        let terminal = self.terminal.lock();
+        self.raw_output
+            .reseed(generation, &terminal)
+            .map_err(|()| IpcError::PaneClosed)
+    }
+
     fn write(&self, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
         match self.raw_output.queue_input(generation, &self.input, bytes) {
             Ok(QueueInputResult::Queued | QueueInputResult::Deferred) => Ok(()),
@@ -619,6 +626,10 @@ impl IpcBackend for AppIpcBackend {
         Ok(seed)
     }
 
+    fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<noa_ipc::Reseed, IpcError> {
+        self.resolve_attach_pane(pane)?.reseed(generation)
+    }
+
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
         let attach = self.resolve_attach_pane(pane)?;
         if let Some(viewer) = self.viewer.as_ref().filter(|_| !acts_by_itself(bytes)) {
@@ -758,7 +769,10 @@ impl IpcBackend for AppIpcBackend {
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut capabilities = vec![noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1];
+        let mut capabilities = vec![
+            noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1,
+            noa_ipc::CAPABILITY_ATTACH_ACKNOWLEDGE,
+        ];
         if self.viewer.is_some() {
             capabilities.push(noa_ipc::CAPABILITY_PANE_ASKS_V1);
         }

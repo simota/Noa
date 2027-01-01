@@ -39,6 +39,7 @@ struct Ivars {
     status_item: Retained<AnyObject>,
     menu_open: Cell<bool>,
     badge: Cell<usize>,
+    in_a_mirror: Cell<bool>,
     rows: RefCell<Vec<PaneRow>>,
     /// The pane behind each row of the menu as it was last built; a row's
     /// tag indexes this.
@@ -120,6 +121,7 @@ impl Delegate {
             status_item,
             menu_open: Cell::new(false),
             badge: Cell::new(0),
+            in_a_mirror: Cell::new(false),
             rows: RefCell::new(Vec::new()),
             menu_panes: RefCell::new(Vec::new()),
         });
@@ -182,7 +184,11 @@ impl Delegate {
             }
         }
         add_separator(menu);
-        self.add_action(menu, "エンバーを開く", sel!(openEmber:), "");
+        let open = self.add_action(menu, "エンバーを開く", sel!(openEmber:), "");
+        let enabled = !self.ivars().in_a_mirror.get() || AppCommand::OpenEmber.works_in_a_mirror();
+        unsafe {
+            let _: () = msg_send![&*open, setEnabled: enabled];
+        }
         self.add_action(menu, "Hide Ember", sel!(hide:), "");
     }
 
@@ -345,6 +351,10 @@ impl EmberStatusItem {
             self.delegate.refresh_badge();
         }
     }
+
+    pub(crate) fn set_in_a_mirror(&self, in_a_mirror: bool) {
+        self.delegate.ivars().in_a_mirror.set(in_a_mirror);
+    }
 }
 
 impl Drop for EmberStatusItem {
@@ -457,6 +467,34 @@ mod tests {
             let approve: *mut AnyObject = msg_send![&*menu, itemAtIndex: 3isize];
             let _: () = msg_send![&*delegate, approve: approve];
             assert_eq!(*sent.borrow(), vec![7]);
+        }
+    }
+
+    #[test]
+    fn the_agent_cannot_be_opened_while_a_mirror_has_the_focus() {
+        unsafe {
+            let menu: Retained<AnyObject> =
+                msg_send![alloc(c"NSMenu"), initWithTitle: &*ns("Ember")];
+            let _: () = msg_send![&*menu, setAutoenablesItems: false];
+            let placeholder: Retained<AnyObject> = msg_send![class(c"NSObject"), new];
+            let delegate = Delegate::new(Box::new(|_| {}), placeholder);
+            delegate
+                .ivars()
+                .rows
+                .replace(vec![row(7, PaneState::Running)]);
+            let enabled_rows = |in_a_mirror| {
+                delegate.ivars().in_a_mirror.set(in_a_mirror);
+                delegate.rebuild(&menu);
+                let items = titles(&menu).into_iter();
+                items
+                    .filter(|item| item.1)
+                    .map(|item| item.0)
+                    .collect::<Vec<_>>()
+            };
+
+            assert_eq!(enabled_rows(false)[1..], ["エンバーを開く", "Hide Ember"]);
+            assert_eq!(enabled_rows(true)[1..], ["Hide Ember"]);
+            assert_eq!(enabled_rows(false)[1..], ["エンバーを開く", "Hide Ember"]);
         }
     }
 

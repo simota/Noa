@@ -212,6 +212,10 @@ pub(super) fn scratch_terminal_spawn_cwd(focused_pane_cwd: Option<String>) -> Op
     focused_pane_cwd
 }
 
+fn scratch_terminal_cwd_over_a_mirror(viewer_home: Option<std::path::PathBuf>) -> Option<String> {
+    viewer_home?.into_os_string().into_string().ok()
+}
+
 /// Fraction of the focused window's inner size the popup may occupy at most
 /// (R2/AC-10).
 const SCRATCH_TERMINAL_MAX_FRACTION: f32 = 0.9;
@@ -267,7 +271,11 @@ impl App {
         let anchor_inner_size = anchor_window.inner_size();
         let scale_factor = anchor_window.scale_factor();
 
-        let cwd = scratch_terminal_spawn_cwd(self.inheritable_focused_cwd());
+        let cwd = if self.mirror_device(anchor_window_id).is_some() {
+            scratch_terminal_cwd_over_a_mirror(dirs::home_dir())
+        } else {
+            scratch_terminal_spawn_cwd(self.inheritable_focused_cwd())
+        };
 
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -649,6 +657,36 @@ mod tests {
             scratch_terminal_spawn_cwd(Some("/tmp".to_string())),
             Some("/tmp".to_string())
         );
+    }
+
+    #[test]
+    fn over_a_mirror_it_starts_in_the_viewers_home_and_not_in_the_configured_directory() {
+        let home = std::path::Path::new("/home/viewer");
+        let configured = std::env::temp_dir().to_str().unwrap().to_owned();
+        let launch = noa_config::LaunchConfig {
+            working_directory: noa_config::WorkingDirectory::Path(configured.clone()),
+            ..Default::default()
+        };
+        let starts_in = |cwd| {
+            let request = crate::launch::PaneLaunchRequest {
+                cwd,
+                ..Default::default()
+            };
+            let size = noa_core::GridSize::new(80, 24);
+            crate::launch::pane_pty_config(&launch, size, request, Some(home)).cwd
+        };
+
+        let over_a_mirror = scratch_terminal_cwd_over_a_mirror(Some(home.to_path_buf()));
+        assert_eq!(starts_in(over_a_mirror).as_deref(), home.to_str());
+        let over_a_local_window = scratch_terminal_spawn_cwd(None);
+        assert_eq!(starts_in(over_a_local_window), Some(configured));
+
+        let source = include_str!("scratch_terminal.rs");
+        let spawn = &source[source.find("fn spawn_scratch_terminal(").unwrap()..];
+        assert!(spawn[..spawn.find("\n    }\n").unwrap()].contains(
+            "if self.mirror_device(anchor_window_id).is_some() {\n            \
+             scratch_terminal_cwd_over_a_mirror(dirs::home_dir())"
+        ));
     }
 
     // Kaizen item 5: the spawn-time window title includes the resolved cwd

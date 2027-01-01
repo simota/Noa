@@ -505,6 +505,21 @@ fn a_person_reads_why_nothing_changed() {
 }
 
 #[test]
+fn a_refusal_is_drawn_over_the_session_overview() {
+    let source = include_str!("../../overview/render.rs");
+    let in_function = |name: &str| {
+        let body = &source[source.find(name).expect(name)..];
+        &body[..body.find("\n    }\n").expect(name)]
+    };
+    let frame = in_function("fn present_overview_frame(");
+    let notice = frame.find("sidebar::draw_toast_card(").unwrap();
+    assert!(frame.rfind("overlay_texture_cards").unwrap() < notice);
+    assert!(notice < frame.find("gpu.queue.present(frame)").unwrap());
+    let native = in_function("fn redraw_overview(");
+    assert!(native.contains("self.sync_toast_over_overview();"));
+}
+
+#[test]
 fn the_route_is_applied_before_any_command_runs_and_only_in_a_mirror() {
     let source = include_str!("../../commands.rs");
     let body = &source[source.find("fn handle_app_command(").unwrap()..];

@@ -1181,6 +1181,27 @@ impl App {
             }
         }
 
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        #[cfg(not(target_os = "macos"))]
+        if let Some(toast) = host_state
+            .resize_overlay
+            .as_ref()
+            .filter(|toast| now < toast.until)
+        {
+            sidebar::draw_toast_card(
+                gpu,
+                host_state.font_px,
+                host_state.surface_config.format,
+                &view,
+                surface_size,
+                window_card_area(surface_size, None),
+                &toast.text,
+                toast.kind.tone(),
+                host_state.window.scale_factor() as f32,
+            );
+        }
         gpu.queue.present(frame);
 
         // Drive the quick-look zoom transition: repaint until it settles,

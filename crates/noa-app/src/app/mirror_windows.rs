@@ -941,6 +941,12 @@ impl App {
         state.mirror.as_ref().map(|mirror| &mirror.device)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn a_mirror_has_the_focus(&self) -> bool {
+        self.focused
+            .is_some_and(|window_id| self.mirror_device(window_id).is_some())
+    }
+
     pub(super) fn mirror_device_of_group(&self, group: WindowGroupId) -> Option<&DeviceName> {
         self.windows
             .values()

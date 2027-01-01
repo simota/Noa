@@ -135,14 +135,54 @@ fn the_process_ends_with_the_service_although_its_input_is_open() {
     drop(input);
 }
 
+fn fill(mut service: &UnixStream) {
+    service
+        .set_write_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    while service.write_all(&[0; 64 * 1024]).is_ok() {}
+}
+
+#[test]
+fn the_process_ends_with_the_service_although_nobody_reads_its_output() {
+    let place = Place::new();
+    let (mut bridge, output, service) = place.joined();
+    let input = bridge.stdin.take();
+    fill(&service);
+    drop(service);
+    assert!(ended(bridge).success());
+    drop((input, output));
+}
+
+#[test]
+fn a_slow_reader_gets_all_that_the_service_said_before_it_ended() {
+    let place = Place::new();
+    let (mut bridge, mut output, service) = place.joined();
+    let input = bridge.stdin.take();
+    let said = several_mib(3);
+    let mut heard = Vec::<u8>::new();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            (&service).write_all(&said).unwrap();
+            drop(service);
+        });
+        let mut piece = [0; 777];
+        loop {
+            match output.read(&mut piece).unwrap() {
+                0 => break,
+                read => heard.extend(&piece[..read]),
+            }
+        }
+    });
+    assert!(heard == said, "{} bytes arrived", heard.len());
+    assert!(ended(bridge).success());
+    drop(input);
+}
+
 #[test]
 fn the_process_ends_with_its_input_although_nobody_reads_its_output() {
     let place = Place::new();
     let (mut bridge, output, service) = place.joined();
-    service
-        .set_write_timeout(Some(Duration::from_millis(200)))
-        .unwrap();
-    while (&service).write_all(&[0; 64 * 1024]).is_ok() {}
+    fill(&service);
     drop(bridge.stdin.take());
     assert!(ended(bridge).success());
     drop(output);

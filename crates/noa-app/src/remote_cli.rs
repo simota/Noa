@@ -1532,15 +1532,28 @@ Waiting for approval
 
     #[test]
     fn a_host_without_the_web_preview_says_so_where_the_bridge_would_speak() {
+        if let Some((control, directory)) = bridge_for_the_child_of_a_test() {
+            let mut out = fs::File::create(control.with_file_name("told")).unwrap();
+            return become_bridge(Ok(control), &directory, &mut out).unwrap();
+        }
         let fixture = Fixture::new();
-        let control = fixture.root.join("web-preview-control");
-        fs::write(&control, "").unwrap();
-        for (found, expected) in [
-            (Err("it is not \"here\"".to_owned()), "it is not \"here\""),
-            (Ok(control), "cannot run "),
+        fs::write(fixture.root.join("web-preview-control"), "").unwrap();
+        let mut not_found = Vec::new();
+        let problem = Err("it is not \"here\"".to_owned());
+        become_bridge(problem, Path::new("/"), &mut not_found).unwrap();
+        let this_test = "a_host_without_the_web_preview_says_so_where_the_bridge_would_speak";
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", &format!("remote_cli::tests::{this_test}")])
+            .env("HOME", &fixture.root)
+            .env(BRIDGE, "/")
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let not_runnable = fs::read(fixture.root.join("told")).unwrap();
+        for (out, expected) in [
+            (not_found, "it is not \"here\""),
+            (not_runnable, "cannot run "),
         ] {
-            let mut out = Vec::new();
-            become_bridge(found, Path::new("/"), &mut out).unwrap();
             let line = String::from_utf8(out).unwrap();
             assert_eq!(line.matches('\n').count(), 1, "{line}");
             let told: serde_json::Value = serde_json::from_str(&line).unwrap();

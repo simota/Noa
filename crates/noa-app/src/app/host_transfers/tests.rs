@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -49,6 +49,10 @@ struct Host {
     asked_to_store: Mutex<usize>,
     refusal: Mutex<Option<String>>,
     has_no_clipboard_for_images: Mutex<bool>,
+    may_change_the_clipboard: Mutex<()>,
+    refuses_images: Mutex<bool>,
+    length_on_the_clipboard: Mutex<Option<usize>>,
+    lengths_seen_by_ctrl_v: Mutex<Vec<Option<usize>>>,
 }
 
 impl Host {
@@ -76,6 +80,10 @@ impl Host {
 
     fn type_in(&self, bytes: &[u8]) {
         let typed = String::from_utf8(bytes.to_vec()).unwrap();
+        for _ in bytes.iter().filter(|byte| **byte == CTRL_V) {
+            let seen = *self.length_on_the_clipboard.lock();
+            self.lengths_seen_by_ctrl_v.lock().push(seen);
+        }
         let mut arrived = self.arrived.lock();
         if let Some(Arrived::Input(text)) = arrived.last_mut() {
             text.push_str(&typed);
@@ -88,7 +96,7 @@ impl Host {
 struct FilesOfOneConnection {
     host: Arc<Host>,
     unfinished: Option<(String, usize)>,
-    stored: HashSet<String>,
+    stored: HashMap<String, usize>,
 }
 
 impl HostFiles for FilesOfOneConnection {
@@ -120,13 +128,19 @@ impl HostFiles for FilesOfOneConnection {
             return Ok(Stored::Unfinished(1));
         }
         let path = format!("/there/{name}");
-        self.stored.insert(path.clone());
+        self.stored.insert(path.clone(), length);
         self.host.arrived.lock().push(Arrived::Stored(name, length));
         Ok(Stored::Finished(path))
     }
 
     fn set_clipboard_image(&mut self, path: &str) -> Result<(), IpcError> {
-        assert!(self.stored.contains(path), "{path} is of no transfer");
+        let length = self.stored.get(path).copied();
+        assert!(length.is_some(), "{path} is of no transfer");
+        let _may = self.host.may_change_the_clipboard.lock();
+        if *self.host.refuses_images.lock() {
+            return Err(IpcError::Internal("busy".to_owned()));
+        }
+        *self.host.length_on_the_clipboard.lock() = length;
         self.host.arrived.lock().push(on_the_clipboard(path));
         Ok(())
     }
@@ -207,7 +221,7 @@ impl IpcBackend for Served {
         Some(Box::new(FilesOfOneConnection {
             host: Arc::clone(&self.0),
             unfinished: None,
-            stored: HashSet::new(),
+            stored: HashMap::new(),
         }))
     }
 }
@@ -334,12 +348,11 @@ impl Viewer {
 
     fn ctrl_v_with(&self, change: i64, png: Option<Vec<u8>>) -> Errand {
         let image = CopiedImage { change, png };
-        let clipboards = self.clipboards.clone();
         Errand::press_ctrl_v(
             self.route(),
             vec![CTRL_V],
             image,
-            clipboards,
+            &self.clipboards,
             self.report.clone(),
         )
     }
@@ -374,6 +387,45 @@ impl Viewer {
 
     fn wait_for(&self, expected: &[Arrived]) {
         wait_until(&format!("{expected:?}"), || self.host.arrived() == expected);
+    }
+
+    fn wait_for_ctrl_v_to_see(&self, lengths: &[usize]) {
+        let lengths: Vec<_> = lengths.iter().copied().map(Some).collect();
+        wait_until(&format!("⌃V sees {lengths:?}"), || {
+            *self.host.lengths_seen_by_ctrl_v.lock() == lengths
+        });
+    }
+
+    fn stored_lengths(&self) -> Vec<usize> {
+        let arrived = self.host.arrived().into_iter();
+        let lengths = arrived.filter_map(|arrived| match arrived {
+            Arrived::Stored(_, length) => Some(length),
+            _ => None,
+        });
+        lengths.collect()
+    }
+
+    fn press_ctrl_v_in_app(&mut self, change: i64, png: Vec<u8>) {
+        let clipboards = &self.clipboards;
+        if self.outbox.finds_there(clipboards, &device(), change) {
+            return self.type_text("\x16");
+        }
+        let errand = self.ctrl_v_with(change, Some(png));
+        self.outbox.send(errand, &mut self.pane);
+    }
+
+    fn paste_a_newer_image_elsewhere(&mut self, older: Vec<u8>, newer: Vec<u8>) {
+        self.host.take_parts_below(10);
+        self.press_ctrl_v_in_app(5, older);
+        self.wait_for_the_host_to_be_asked(1);
+        let (tell, ended) = unbounded();
+        let mut errand = self.ctrl_v_with(6, Some(newer));
+        errand.report = Arc::new(move |id, outcome| tell.send((id, outcome)).unwrap());
+        let mut other_pane = Outbox::default();
+        other_pane.send(errand, &mut self.pane);
+        let (id, outcome) = ended.recv_timeout(PATIENCE).unwrap();
+        other_pane.hear(id, outcome, &mut self.pane);
+        self.wait_for_ctrl_v_to_see(&[6]);
     }
 
     fn wait_for_the_host_to_be_asked(&self, times: usize) {
@@ -593,6 +645,120 @@ fn another_image_for_the_same_host_does_not_wait_for_a_large_one() {
     ];
     viewer.wait_for(&[small_one, large_one].concat());
     assert!(viewer.clipboards.holds(&device(), 5));
+}
+
+#[test]
+fn each_ctrl_v_finds_the_image_it_was_pressed_for() {
+    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
+    let mut viewer = Viewer::of_a_host("own-image");
+    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
+    viewer.press_ctrl_v_in_app(6, newer);
+
+    viewer.host.take_files(true);
+    let (id, outcome) = viewer.ended.recv_timeout(PATIENCE).unwrap();
+    let host = Arc::clone(&viewer.host);
+    let as_it_is = host.may_change_the_clipboard.lock();
+    viewer.outbox.hear(id, outcome, &mut viewer.pane);
+    viewer.wait_for_ctrl_v_to_see(&[6, 60]);
+    drop(as_it_is);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[6, 60, 6]);
+    assert_eq!(viewer.stored_lengths(), [6, 60]);
+    assert!(viewer.pane.notices.is_empty());
+}
+
+#[test]
+fn an_image_that_an_older_one_replaced_there_is_not_sent_again() {
+    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
+    let mut viewer = Viewer::of_a_host("replaced");
+    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
+    viewer.host.take_files(true);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[6, 60]);
+
+    viewer.press_ctrl_v_in_app(6, newer);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[6, 60, 6]);
+    assert_eq!(viewer.stored_lengths(), [6, 60]);
+}
+
+#[test]
+fn an_image_that_an_older_one_replaced_is_sent_again_over_a_new_connection() {
+    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
+    let mut viewer = Viewer::of_a_host("replaced-and-cut");
+    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
+    viewer.host.take_files(true);
+    viewer.finish();
+    for stream in viewer.files_server.relayed.lock().iter() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    viewer.press_ctrl_v_in_app(6, newer);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[6, 60, 6]);
+    assert_eq!(viewer.stored_lengths(), [6, 60, 6]);
+    assert!(viewer.pane.notices.is_empty());
+}
+
+#[test]
+fn ctrl_v_behind_a_transfer_is_held_with_its_image() {
+    let mut viewer = Viewer::of_a_host("held-image");
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    assert!(viewer.outbox.finds_there(&viewer.clipboards, &device(), 5));
+    viewer.host.take_files(false);
+    viewer.paste(vec![Content::Png(Vec::new())]);
+    assert!(!viewer.outbox.finds_there(&viewer.clipboards, &device(), 5));
+}
+
+#[test]
+fn an_image_stays_there_while_a_program_reads_it() {
+    let mut viewer = Viewer::of_a_host("stays");
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    let pressed_again = Instant::now();
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.press_ctrl_v_in_app(6, vec![0; 6]);
+    viewer.finish();
+    assert!(pressed_again.elapsed() >= courier::TIME_TO_READ_AN_IMAGE);
+    viewer.wait_for_ctrl_v_to_see(&[5, 5, 6]);
+}
+
+#[test]
+fn an_image_counts_as_gone_once_a_change_of_the_clipboard_there_fails() {
+    let mut viewer = Viewer::of_a_host("unsure");
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    *viewer.host.refuses_images.lock() = true;
+    viewer.press_ctrl_v_in_app(6, vec![0; 6]);
+    viewer.finish();
+    assert_eq!(
+        viewer.pane.notices,
+        ["Nothing was pasted: home-mini refused image.png: internal error: busy"]
+    );
+    for change in [5, 6] {
+        assert!(!viewer.clipboards.holds(&device(), change));
+    }
+    viewer.wait_for_ctrl_v_to_see(&[5]);
+}
+
+#[test]
+fn the_connection_of_an_image_ends_when_no_older_one_can_replace_it() {
+    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
+    let mut viewer = Viewer::of_a_host("no-connection-stays");
+    let connections = Arc::strong_count(&viewer.host);
+    let wait_for = |viewer: &Viewer, more: usize| {
+        wait_until("the connections end", || {
+            Arc::strong_count(&viewer.host) == connections + more
+        });
+    };
+    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
+    viewer.host.take_files(true);
+    viewer.finish();
+    wait_for(&viewer, 1);
+    viewer.press_ctrl_v_in_app(6, newer);
+    viewer.finish();
+    wait_for(&viewer, 0);
 }
 
 #[test]

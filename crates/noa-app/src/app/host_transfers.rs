@@ -9,6 +9,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use noa_remote::device::DeviceName;
 use winit::keyboard::PhysicalKey;
 
 use self::courier::{Cargo, Stop};
@@ -59,12 +60,13 @@ impl Errand {
         route: HostRoute,
         key: Vec<u8>,
         image: CopiedImage,
-        clipboards: HostClipboards,
+        clipboards: &HostClipboards,
         report: Report,
     ) -> Self {
+        let change = clipboards.to_change(&route.device, image);
         Self {
             route,
-            cargo: Cargo::Clipboard(image, clipboards),
+            cargo: Cargo::Clipboard(change),
             then: Then::Press(key),
             report,
         }
@@ -127,6 +129,10 @@ impl Outbox {
     fn has_a_transfer(&self) -> bool {
         let mut waiting = self.waiting.iter();
         self.under_way.is_some() || waiting.any(|next| matches!(next, Waiting::Errand(_)))
+    }
+
+    fn finds_there(&self, clipboards: &HostClipboards, device: &DeviceName, change: i64) -> bool {
+        !self.is_busy() && clipboards.holds(device, change)
     }
 
     pub(super) fn stop(&mut self) {
@@ -420,7 +426,9 @@ impl App {
         let route = self.route_to_host(window_id, pane_id);
         let to_send = route.and_then(|route| {
             let change = self.clipboard.change_of_lone_image()?;
-            let is_there = self.host_clipboards.holds(&route.device, change);
+            let clipboards = self.host_clipboards.clone();
+            let outbox = self.outbox(window_id, pane_id)?;
+            let is_there = outbox.finds_there(&clipboards, &route.device, change);
             (!is_there).then(|| {
                 let png = self.clipboard.image();
                 (route, CopiedImage { change, png })
@@ -429,9 +437,8 @@ impl App {
         let Some((route, image)) = to_send else {
             return self.type_into_pane(window_id, pane_id, key);
         };
-        let clipboards = self.host_clipboards.clone();
         let report = self.report_of_transfers(window_id, pane_id);
-        let errand = Errand::press_ctrl_v(route, key, image, clipboards, report);
+        let errand = Errand::press_ctrl_v(route, key, image, &self.host_clipboards, report);
         self.with_outbox(window_id, pane_id, |outbox, pane| outbox.send(errand, pane));
     }
 

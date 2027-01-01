@@ -53,7 +53,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 |---------|-------------|
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
-| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
+| `input` | sendText / statFile / readFile / storeFile; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
 | `attach` | attach / detach / resizePane |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -298,6 +298,47 @@ A question about closing a pane, a tab, a window or the app that is open at the 
 
 `expectedRevision` is required for `setRatio` and optional elsewhere. One that is not the window's current revision returns `-32021` with `"data":{"revision":<current>}`, and nothing changes. A value outside the limits above returns `-32602`; a number JSON cannot hold, such as `1e999`, is a parse error (`-32700`).
 
+### Files of the host (capability `hostFilesV1`)
+
+Only a server that Noa started for one remote device has the capability. Elsewhere the three methods are unknown (`-32601`). They run on the thread of their connection: a slow disk holds up the later requests of that connection and no other.
+
+#### noa.statFile (requires input)
+
+params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
+
+- `path` is the text in the pane's output. `~/` is the host's home, `/` starts an absolute path, and anything else is relative to the directory the pane last reported (OSC 7); without one the answer is `null`.
+- `path` in the result is absolute. Links are followed for `kind` and `size`.
+- `kind` is `file`, `directory` or `other`.
+- `openRefused` is `true` when the host itself would not open it on a click: it would launch, or it is a Finder alias.
+
+#### noa.readFile (requires input)
+
+params: `{"path":"/work/src/main.rs","offset":0,"maxBytes":65536}` / result: `{"data":"<base64>","modified":"1798784144.123456789","size":1204}`
+
+- A part is at most 64 KiB; a larger `maxBytes` is lowered to it. From `offset` = `size` on, `data` is empty.
+- `size` and `modified` are taken before the bytes are read. A file is read unchanged when they are the same in every part and in one more request at `offset` = `size`. `modified` is only for that comparison.
+- A path that is not absolute, cannot be opened or is no regular file returns `-32602`. A FIFO or device is refused without waiting for it.
+
+#### noa.storeFile (requires input)
+
+| params | type | required | description |
+|--------|----|------|------|
+| `name` | string | first part | the file's name |
+| `fileId` | string | later parts | from the answer to the first part |
+| `offset` | number | ✓ | bytes sent before this part |
+| `data` | string | ✓ | base64 of at most 64 KiB (`-32005` above it) |
+| `last` | boolean | ✓ | whether this part completes the file |
+
+result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<random>/screen.png"}` for the last part.
+
+- A name that is empty, `.` or `..`, holds a slash or NUL, or is over 255 bytes returns `-32602`.
+- The file has mode 0600 in a directory of its own with mode 0700, in the temporary folder of the host's Noa.
+- A file is at most 64 MiB (`-32005`), and a connection has at most 4 unfinished files (`-32011`).
+- A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
+- Unfinished files are removed when the connection ends. A finished one is removed when another file is stored more than 48 hours after it was last written.
+
+`noa_ipc::Client` has `stat_file`, `read_whole_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
+
 ### Repository widgets (capability `repoWidgetsV1`)
 
 The capability is advertised only when the repository widget service is
@@ -500,7 +541,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32008` | attach handshake failure |
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
 | `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written. `noa.windows.list` on a connection the app has not listed its windows for yet: try again |
-| `-32011` | limit reached: a spawn over its `maxChildren`, or a layout change that needs room for one more pane or float |
+| `-32011` | limit reached: a spawn over its `maxChildren`, a layout change that needs room for one more pane or float, or a `noa.storeFile` beyond 4 unfinished files |
 | `-32018` | unsupported: the server does not have the capability this method needs |
 | `-32019` | widget conflict: stale revision, changed request payload, another consumer, or incompatible lifecycle |
 | `-32020` | widget instance or owner pane not found |

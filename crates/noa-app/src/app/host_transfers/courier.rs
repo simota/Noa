@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::Read;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use noa_ipc::files::MAX_STORED_FILE_BYTES;
@@ -12,7 +13,7 @@ use noa_ipc::{
     FileTransferError, ScopeSet,
 };
 use noa_remote::device::DeviceName;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::clipboard::PasteContents;
 use crate::remote_attach::DeviceLink;
@@ -49,132 +50,92 @@ fn name_of(path: &Path) -> String {
     name.to_string_lossy().into_owned()
 }
 
-pub(in crate::app) struct CopiedImage {
-    pub(in crate::app) change: i64,
-    pub(in crate::app) png: Option<Vec<u8>>,
+pub(super) struct CopiedImage {
+    pub(super) change: i64,
+    pub(super) png: Option<Arc<Vec<u8>>>,
 }
 
-struct StoredImage {
-    client: Client,
-    socket: UnixStream,
-    path: String,
-}
-
-type ImageThere = Mutex<Option<StoredImage>>;
-
-struct Held {
+struct Shown {
     change: i64,
     stays_until: Instant,
 }
 
-impl Held {
-    fn from_now(change: i64) -> Self {
-        Self {
-            change,
-            stays_until: Instant::now() + TIME_TO_READ_AN_IMAGE,
-        }
-    }
+#[derive(Default)]
+struct ClipboardThere {
+    is_taken: bool,
+    shown: Option<Shown>,
 }
 
 #[derive(Default)]
-struct HostClipboard {
-    held: Mutex<Option<Held>>,
-    images: Mutex<ImagesThere>,
-}
-
-#[derive(Default)]
-struct ImagesThere {
-    in_use: HashMap<i64, Weak<ImageThere>>,
-    kept: Option<(i64, Arc<ImageThere>)>,
+pub(in crate::app) struct HostClipboard {
+    there: Mutex<ClipboardThere>,
+    is_free: Condvar,
 }
 
 impl HostClipboard {
-    fn image(&self, change: i64) -> Arc<ImageThere> {
-        let in_use = &mut self.images.lock().in_use;
-        in_use.retain(|_, image| image.strong_count() > 0);
-        if let Some(image) = in_use.get(&change).and_then(Weak::upgrade) {
-            return image;
-        }
-        let image = Arc::default();
-        in_use.insert(change, Arc::downgrade(&image));
-        image
+    pub(super) fn turn_if_it_shows(self: &Arc<Self>, change: i64) -> Option<Turn> {
+        let there = &mut *self.there.lock();
+        let shown = there.shown.as_ref().filter(|_| !there.is_taken)?;
+        (shown.change == change).then(|| self.take(there))
     }
 
-    fn keep_while_an_older_one_can_replace_it(&self, change: i64, image: &Arc<ImageThere>) {
-        let images = &mut *self.images.lock();
-        images.kept.take_if(|(kept, _)| *kept <= change);
-        let mut others = images.in_use.iter();
-        let can_be_replaced =
-            others.any(|(other, image)| *other < change && image.strong_count() > 0);
-        if images.kept.is_none() && can_be_replaced {
-            images.kept = Some((change, Arc::clone(image)));
-        }
+    fn turn(self: &Arc<Self>) -> Turn {
+        let mut there = self.there.lock();
+        self.is_free.wait_while(&mut there, |there| there.is_taken);
+        self.take(&mut there)
     }
 
-    fn change_to(
-        &self,
-        change: i64,
-        image: &mut StoredImage,
-        stop: &Stop,
-    ) -> Result<(), ClientError> {
-        let mut held = self.held.lock();
-        if let Some(held) = &*held {
-            std::thread::sleep(held.stays_until.saturating_duration_since(Instant::now()));
-        }
-        let to_shut = image.socket.try_clone();
-        if !to_shut.is_ok_and(|socket| stop.goes_on_over(socket)) {
-            return Err(ClientError::Closed("the transfer was stopped".to_owned()));
-        }
-        *held = None;
-        image.client.set_clipboard_image(&image.path)?;
-        *held = Some(Held::from_now(change));
-        stop.let_go();
+    fn take(self: &Arc<Self>, there: &mut ClipboardThere) -> Turn {
+        there.is_taken = true;
+        Turn(Arc::clone(self))
+    }
+}
+
+pub(super) struct Turn(Arc<HostClipboard>);
+
+impl Turn {
+    fn let_the_last_image_be_read(&self) {
+        let shown_until = self.0.there.lock().shown.as_ref().map(|it| it.stays_until);
+        let rest = shown_until.map(|until| until.saturating_duration_since(Instant::now()));
+        std::thread::sleep(rest.unwrap_or_default());
+    }
+
+    fn show<E>(&self, change: i64, set: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.0.there.lock().shown = None;
+        set()?;
+        self.0.there.lock().shown = Some(Shown {
+            change,
+            stays_until: Instant::now() + TIME_TO_READ_AN_IMAGE,
+        });
         Ok(())
     }
 }
 
-fn is_ready(held: &mut Option<Held>, change: i64) -> bool {
-    let is_held = held.as_ref().is_some_and(|held| held.change == change);
-    if is_held {
-        *held = Some(Held::from_now(change));
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut there = self.0.there.lock();
+        there.is_taken = false;
+        if let Some(shown) = &mut there.shown {
+            shown.stays_until = Instant::now() + TIME_TO_READ_AN_IMAGE;
+        }
+        self.0.is_free.notify_one();
     }
-    is_held
 }
 
-#[derive(Clone, Default)]
-pub(in crate::app) struct HostClipboards(Arc<Mutex<HashMap<DeviceName, Arc<HostClipboard>>>>);
+#[derive(Default)]
+pub(in crate::app) struct HostClipboards(Mutex<HashMap<DeviceName, Arc<HostClipboard>>>);
 
 impl HostClipboards {
-    fn of(&self, device: &DeviceName) -> Arc<HostClipboard> {
+    pub(super) fn of(&self, device: &DeviceName) -> Arc<HostClipboard> {
         Arc::clone(self.0.lock().entry(device.clone()).or_default())
     }
-
-    pub(in crate::app) fn holds(&self, device: &DeviceName, change: i64) -> bool {
-        let clipboard = self.of(device);
-        let held = clipboard.held.try_lock();
-        held.is_some_and(|mut held| is_ready(&mut held, change))
-    }
-
-    pub(super) fn to_change(&self, device: &DeviceName, copied: CopiedImage) -> ClipboardChange {
-        let clipboard = self.of(device);
-        let there = clipboard.image(copied.change);
-        ClipboardChange {
-            copied,
-            clipboard,
-            there,
-        }
-    }
 }
 
-pub(super) struct ClipboardChange {
-    copied: CopiedImage,
-    clipboard: Arc<HostClipboard>,
-    there: Arc<ImageThere>,
-}
+pub(super) type TurnWhenSet = Arc<Mutex<Option<Turn>>>;
 
 pub(super) enum Cargo {
     Contents(Vec<Content>),
-    Clipboard(ClipboardChange),
+    Clipboard(CopiedImage, TurnWhenSet),
 }
 
 #[derive(Default)]
@@ -201,10 +162,6 @@ impl Stop {
         !stopping.is_stopped
     }
 
-    fn let_go(&self) {
-        self.0.lock().socket = None;
-    }
-
     fn is_stopped(&self) -> bool {
         self.0.lock().is_stopped
     }
@@ -214,6 +171,7 @@ impl Stop {
 pub(in crate::app) struct HostRoute {
     pub(in crate::app) device: DeviceName,
     pub(in crate::app) link: Arc<dyn DeviceLink>,
+    pub(in crate::app) clipboard: Arc<HostClipboard>,
 }
 
 impl HostRoute {
@@ -223,7 +181,7 @@ impl HostRoute {
                 for content in &contents {
                     self.check(content)?;
                 }
-                let (mut client, _) = self.connect(stop)?;
+                let mut client = self.connect(stop)?;
                 if !client.has_capability(CAPABILITY_HOST_FILES_V1) {
                     let device = &self.device;
                     return Err(format!("the Noa on {device} cannot take files yet."));
@@ -233,52 +191,35 @@ impl HostRoute {
                     .map(|content| self.store(&mut client, &content))
                     .collect()
             }
-            Cargo::Clipboard(change) => {
-                self.change_clipboard(change, stop)?;
+            Cargo::Clipboard(image, turn) => {
+                *turn.lock() = Some(self.show(image, stop)?);
                 Ok(Vec::new())
             }
         }
     }
 
-    fn change_clipboard(&self, to: ClipboardChange, stop: &Stop) -> Result<(), String> {
-        let change = to.copied.change;
-        let mut there = to.there.lock();
-        if is_ready(&mut to.clipboard.held.lock(), change) {
-            return Ok(());
+    fn show(&self, image: CopiedImage, stop: &Stop) -> Result<Turn, String> {
+        if let Some(turn) = self.clipboard.turn_if_it_shows(image.change) {
+            return Ok(turn);
         }
-        let refused = |error| self.refusal(IMAGE_NAME, error);
-        let is_changed = match there.as_mut() {
-            Some(image) => match to.clipboard.change_to(change, image, stop) {
-                Err(error) if stop.is_stopped() => return Err(refused(error)),
-                changed => changed.is_ok(),
-            },
-            None => false,
-        };
-        if !is_changed {
-            let png = to.copied.png.ok_or("the copied image cannot be read.")?;
-            let image = there.insert(self.store_image(png, stop)?);
-            let changed = to.clipboard.change_to(change, image, stop);
-            changed.map_err(refused)?;
-        }
-        let clipboard = &to.clipboard;
-        clipboard.keep_while_an_older_one_can_replace_it(change, &to.there);
-        Ok(())
-    }
-
-    fn store_image(&self, png: Vec<u8>, stop: &Stop) -> Result<StoredImage, String> {
-        let (mut client, socket) = self.connect(stop)?;
+        let png = image.png.ok_or("the copied image cannot be read.")?;
+        let mut client = self.connect(stop)?;
         if !client.has_capability(CAPABILITY_CLIPBOARD_IMAGE_V1) {
             let device = &self.device;
             return Err(format!(
                 "the clipboard of {device} takes no images from here."
             ));
         }
-        let path = self.store(&mut client, &Content::Png(png))?;
-        Ok(StoredImage {
-            client,
-            socket,
-            path,
-        })
+        let path = self.store_as(IMAGE_NAME, &mut client, &png[..])?;
+        drop(png);
+        let turn = self.clipboard.turn();
+        turn.let_the_last_image_be_read();
+        if stop.is_stopped() {
+            return Err(self.connection_lost());
+        }
+        turn.show(image.change, || client.set_clipboard_image(&path))
+            .map_err(|error| self.refusal(IMAGE_NAME, error))?;
+        Ok(turn)
     }
 
     fn check(&self, content: &Content) -> Result<(), String> {
@@ -302,33 +243,40 @@ impl HostRoute {
         Ok(())
     }
 
-    fn connect(&self, stop: &Stop) -> Result<(Client, UnixStream), String> {
+    fn connect(&self, stop: &Stop) -> Result<Client, String> {
         let access = self.link.access_if_up().ok_or_else(|| self.is_away())?;
         let lost = |_| self.connection_lost();
         let socket = Client::open_unix(&access.socket, OPEN_TIMEOUT).map_err(lost)?;
-        let copy = || socket.try_clone().map_err(|_| self.connection_lost());
-        let (to_shut, to_keep) = (copy()?, copy()?);
+        let to_shut = socket.try_clone().map_err(|_| self.connection_lost())?;
         if !stop.goes_on_over(to_shut) {
             return Err(self.connection_lost());
         }
         let scopes = ScopeSet::from_strings(["input"]);
-        let client = access.connect_over(socket, scopes).map_err(lost)?;
-        Ok((client, to_keep))
+        access.connect_over(socket, scopes).map_err(lost)
     }
 
     fn store(&self, client: &mut Client, content: &Content) -> Result<String, String> {
         let name = content.name();
-        let stored = match content {
+        match content {
             Content::File(path) => {
                 let file = File::open(path).map_err(|error| unreadable(&name, &error))?;
-                client.store_file(&name, file)
+                self.store_as(&name, client, file)
             }
-            Content::Png(png) => client.store_file(&name, &png[..]),
-        };
+            Content::Png(png) => self.store_as(&name, client, &png[..]),
+        }
+    }
+
+    fn store_as(
+        &self,
+        name: &str,
+        client: &mut Client,
+        content: impl Read,
+    ) -> Result<String, String> {
+        let stored = client.store_file(name, content);
         stored.map_err(|error| match error {
-            FileTransferError::Request(error) => self.refusal(&name, error),
-            FileTransferError::TooLarge { .. } => too_large(&name),
-            FileTransferError::Source(error) => unreadable(&name, &error),
+            FileTransferError::Request(error) => self.refusal(name, error),
+            FileTransferError::TooLarge { .. } => too_large(name),
+            FileTransferError::Source(error) => unreadable(name, &error),
             FileTransferError::Changing => error.to_string(),
         })
     }

@@ -9,11 +9,10 @@ mod tests;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use noa_remote::device::DeviceName;
 use winit::keyboard::PhysicalKey;
 
-use self::courier::{Cargo, Stop};
-pub(super) use self::courier::{Content, CopiedImage, HostClipboards, HostRoute};
+use self::courier::{Cargo, CopiedImage, Stop, Turn, TurnWhenSet};
+pub(super) use self::courier::{Content, HostClipboards, HostRoute};
 use super::input_ops::CLIPBOARD_READ_ARM_DELAY;
 use super::*;
 
@@ -31,6 +30,7 @@ trait PaneThere {
     fn write(&mut self, bytes: Vec<u8>);
     fn asks_before_pasting(&mut self, text: &str) -> bool;
     fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>>;
+    fn copied_image(&mut self) -> Option<Vec<u8>>;
     fn tell(&mut self, notice: String);
 }
 
@@ -43,7 +43,7 @@ struct Errand {
 
 enum Then {
     PastePaths,
-    Press(Vec<u8>),
+    Press(Vec<u8>, TurnWhenSet),
 }
 
 impl Errand {
@@ -56,18 +56,12 @@ impl Errand {
         }
     }
 
-    fn press_ctrl_v(
-        route: HostRoute,
-        key: Vec<u8>,
-        image: CopiedImage,
-        clipboards: &HostClipboards,
-        report: Report,
-    ) -> Self {
-        let change = clipboards.to_change(&route.device, image);
+    fn press_ctrl_v(route: HostRoute, key: Vec<u8>, image: CopiedImage, report: Report) -> Self {
+        let turn = TurnWhenSet::default();
         Self {
             route,
-            cargo: Cargo::Clipboard(change),
-            then: Then::Press(key),
+            cargo: Cargo::Clipboard(image, Arc::clone(&turn)),
+            then: Then::Press(key, turn),
             report,
         }
     }
@@ -86,6 +80,7 @@ impl Errand {
 
 enum Waiting {
     Input(Vec<u8>),
+    Press(Vec<u8>, Option<Turn>),
     Errand(Errand),
 }
 
@@ -131,8 +126,14 @@ impl Outbox {
         self.under_way.is_some() || waiting.any(|next| matches!(next, Waiting::Errand(_)))
     }
 
-    fn finds_there(&self, clipboards: &HostClipboards, device: &DeviceName, change: i64) -> bool {
-        !self.is_busy() && clipboards.holds(device, change)
+    fn waiting_copy_of(&self, change: i64) -> Option<Arc<Vec<u8>>> {
+        self.waiting.iter().find_map(|next| match next {
+            Waiting::Errand(Errand {
+                cargo: Cargo::Clipboard(image, _),
+                ..
+            }) if image.change == change => image.png.clone(),
+            _ => None,
+        })
     }
 
     pub(super) fn stop(&mut self) {
@@ -176,6 +177,25 @@ impl Outbox {
             self.type_in(bytes, pane);
         }
         is_used_up
+    }
+
+    fn press_ctrl_v(
+        &mut self,
+        route: HostRoute,
+        key: Vec<u8>,
+        change: i64,
+        report: Report,
+        pane: &mut dyn PaneThere,
+    ) {
+        if !self.holds_for(pane)
+            && let Some(_turn) = route.clipboard.turn_if_it_shows(change)
+        {
+            return pane.write(key);
+        }
+        let waiting = self.waiting_copy_of(change);
+        let png = waiting.or_else(|| pane.copied_image().map(Arc::new));
+        let image = CopiedImage { change, png };
+        self.send(Errand::press_ctrl_v(route, key, image, report), pane);
     }
 
     fn send(&mut self, errand: Errand, pane: &mut dyn PaneThere) {
@@ -225,7 +245,10 @@ impl Outbox {
                 }
                 self.put_first(pane.begin_paste(&text));
             }
-            (Ok(_), Then::Press(key)) => self.put_first(Some(key)),
+            (Ok(_), Then::Press(key, turn)) => {
+                let turn = turn.lock().take();
+                self.waiting.push_front(Waiting::Press(key, turn));
+            }
             (Err(reason), _) => pane.tell(nothing_pasted(&reason)),
         }
         self.go_on(pane);
@@ -253,13 +276,14 @@ impl Outbox {
 
     fn go_on(&mut self, pane: &mut dyn PaneThere) {
         while self.waits_for_room() && self.holds_for(pane) {
-            if let Some(Waiting::Input(bytes)) = self.waiting.front()
+            if let Some(Waiting::Input(bytes) | Waiting::Press(bytes, _)) = self.waiting.front()
                 && !pane.has_room_for(bytes.len())
             {
                 return;
             }
             match self.waiting.pop_front() {
                 Some(Waiting::Input(bytes)) => pane.write(bytes),
+                Some(Waiting::Press(key, _turn)) => pane.write(key),
                 Some(Waiting::Errand(errand)) => self.start(errand),
                 None => return,
             }
@@ -353,6 +377,10 @@ impl PaneThere for PaneOfApp<'_> {
             .begin_paste(self.window_id, self.pane_id, text, false)
     }
 
+    fn copied_image(&mut self) -> Option<Vec<u8>> {
+        self.app.clipboard.image()
+    }
+
     fn tell(&mut self, notice: String) {
         self.app.show_error_toast(notice);
     }
@@ -424,22 +452,14 @@ impl App {
 
     fn press_ctrl_v(&mut self, window_id: WindowId, pane_id: PaneId, key: Vec<u8>) {
         let route = self.route_to_host(window_id, pane_id);
-        let to_send = route.and_then(|route| {
-            let change = self.clipboard.change_of_lone_image()?;
-            let clipboards = self.host_clipboards.clone();
-            let outbox = self.outbox(window_id, pane_id)?;
-            let is_there = outbox.finds_there(&clipboards, &route.device, change);
-            (!is_there).then(|| {
-                let png = self.clipboard.image();
-                (route, CopiedImage { change, png })
-            })
-        });
-        let Some((route, image)) = to_send else {
+        let to_send = route.and_then(|route| Some((route, self.clipboard.change_of_lone_image()?)));
+        let Some((route, change)) = to_send else {
             return self.type_into_pane(window_id, pane_id, key);
         };
         let report = self.report_of_transfers(window_id, pane_id);
-        let errand = Errand::press_ctrl_v(route, key, image, &self.host_clipboards, report);
-        self.with_outbox(window_id, pane_id, |outbox, pane| outbox.send(errand, pane));
+        self.with_outbox(window_id, pane_id, |outbox, pane| {
+            outbox.press_ctrl_v(route, key, change, report, pane)
+        });
     }
 
     pub(super) fn is_pane_of_a_device(&mut self, window_id: WindowId, pane_id: PaneId) -> bool {
@@ -462,7 +482,12 @@ impl App {
 
     fn route_to_host(&self, window_id: WindowId, pane_id: PaneId) -> Option<HostRoute> {
         let (device, link) = self.remote_connection(window_id, pane_id)?.device()?;
-        Some(HostRoute { device, link })
+        let clipboard = self.host_clipboards.of(&device);
+        Some(HostRoute {
+            device,
+            link,
+            clipboard,
+        })
     }
 
     fn report_of_transfers(&self, window_id: WindowId, pane_id: PaneId) -> Report {

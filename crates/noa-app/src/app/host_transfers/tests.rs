@@ -228,6 +228,8 @@ impl IpcBackend for Served {
 
 struct Pane {
     connection: RemoteConnectionHandle,
+    copied: Vec<u8>,
+    copies_read: usize,
     is_bracketed: bool,
     questions: Vec<String>,
     notices: Vec<String>,
@@ -258,8 +260,19 @@ impl PaneThere for Pane {
         crate::input::encode_paste(text, self.is_bracketed)
     }
 
+    fn copied_image(&mut self) -> Option<Vec<u8>> {
+        self.copies_read += 1;
+        Some(self.copied.clone())
+    }
+
     fn tell(&mut self, notice: String) {
         self.notices.push(notice);
+    }
+}
+
+impl HostClipboards {
+    fn holds(&self, device: &noa_remote::device::DeviceName, change: i64) -> bool {
+        self.of(device).turn_if_it_shows(change).is_some()
     }
 }
 
@@ -313,6 +326,8 @@ impl Viewer {
             host,
             pane: Pane {
                 connection,
+                copied: Vec::new(),
+                copies_read: 0,
                 is_bracketed: false,
                 questions: Vec::new(),
                 notices: Vec::new(),
@@ -334,6 +349,7 @@ impl Viewer {
         HostRoute {
             device: device(),
             link: self.files_link.clone(),
+            clipboard: self.clipboards.of(&device()),
         }
     }
 
@@ -347,14 +363,9 @@ impl Viewer {
     }
 
     fn ctrl_v_with(&self, change: i64, png: Option<Vec<u8>>) -> Errand {
+        let png = png.map(Arc::new);
         let image = CopiedImage { change, png };
-        Errand::press_ctrl_v(
-            self.route(),
-            vec![CTRL_V],
-            image,
-            &self.clipboards,
-            self.report.clone(),
-        )
+        Errand::press_ctrl_v(self.route(), vec![CTRL_V], image, self.report.clone())
     }
 
     fn press_ctrl_v(&mut self, change: i64) {
@@ -406,26 +417,29 @@ impl Viewer {
     }
 
     fn press_ctrl_v_in_app(&mut self, change: i64, png: Vec<u8>) {
-        let clipboards = &self.clipboards;
-        if self.outbox.finds_there(clipboards, &device(), change) {
-            return self.type_text("\x16");
-        }
-        let errand = self.ctrl_v_with(change, Some(png));
-        self.outbox.send(errand, &mut self.pane);
+        self.pane.copied = png;
+        let (route, report) = (self.route(), self.report.clone());
+        let pane = &mut self.pane;
+        self.outbox
+            .press_ctrl_v(route, vec![CTRL_V], change, report, pane);
     }
 
     fn paste_a_newer_image_elsewhere(&mut self, older: Vec<u8>, newer: Vec<u8>) {
         self.host.take_parts_below(10);
         self.press_ctrl_v_in_app(5, older);
         self.wait_for_the_host_to_be_asked(1);
+        self.press_ctrl_v_elsewhere(6, newer);
+        self.wait_for_ctrl_v_to_see(&[6]);
+    }
+
+    fn press_ctrl_v_elsewhere(&mut self, change: i64, png: Vec<u8>) {
         let (tell, ended) = unbounded();
-        let mut errand = self.ctrl_v_with(6, Some(newer));
+        let mut errand = self.ctrl_v_with(change, Some(png));
         errand.report = Arc::new(move |id, outcome| tell.send((id, outcome)).unwrap());
         let mut other_pane = Outbox::default();
         other_pane.send(errand, &mut self.pane);
         let (id, outcome) = ended.recv_timeout(PATIENCE).unwrap();
         other_pane.hear(id, outcome, &mut self.pane);
-        self.wait_for_ctrl_v_to_see(&[6]);
     }
 
     fn wait_for_the_host_to_be_asked(&self, times: usize) {
@@ -585,7 +599,7 @@ fn ctrl_v_with_an_image_that_cannot_be_read_is_told_and_what_waited_goes_on() {
 }
 
 #[test]
-fn two_panes_send_one_copied_image_to_a_host_once() {
+fn two_panes_that_send_one_copied_image_at_once_both_find_it() {
     let mut viewer = Viewer::of_a_host("two-panes");
     viewer.host.take_files(false);
     viewer.press_ctrl_v(5);
@@ -600,12 +614,7 @@ fn two_panes_send_one_copied_image_to_a_host_once() {
     viewer.finish();
     let (id, outcome) = ended.recv_timeout(PATIENCE).unwrap();
     other_pane.hear(id, outcome, &mut viewer.pane);
-
-    viewer.wait_for(&[
-        stored("image.png", 6),
-        on_the_clipboard("/there/image.png"),
-        input("\x16\x16"),
-    ]);
+    viewer.wait_for_ctrl_v_to_see(&[6, 6]);
 }
 
 #[test]
@@ -663,23 +672,7 @@ fn each_ctrl_v_finds_the_image_it_was_pressed_for() {
     drop(as_it_is);
     viewer.finish();
     viewer.wait_for_ctrl_v_to_see(&[6, 60, 6]);
-    assert_eq!(viewer.stored_lengths(), [6, 60]);
     assert!(viewer.pane.notices.is_empty());
-}
-
-#[test]
-fn an_image_that_an_older_one_replaced_there_is_not_sent_again() {
-    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
-    let mut viewer = Viewer::of_a_host("replaced");
-    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
-    viewer.host.take_files(true);
-    viewer.finish();
-    viewer.wait_for_ctrl_v_to_see(&[6, 60]);
-
-    viewer.press_ctrl_v_in_app(6, newer);
-    viewer.finish();
-    viewer.wait_for_ctrl_v_to_see(&[6, 60, 6]);
-    assert_eq!(viewer.stored_lengths(), [6, 60]);
 }
 
 #[test]
@@ -705,10 +698,74 @@ fn ctrl_v_behind_a_transfer_is_held_with_its_image() {
     let mut viewer = Viewer::of_a_host("held-image");
     viewer.press_ctrl_v_in_app(5, vec![0; 5]);
     viewer.finish();
-    assert!(viewer.outbox.finds_there(&viewer.clipboards, &device(), 5));
+    viewer.host.take_parts_below(10);
+    viewer.paste(vec![Content::Png(vec![0; 60])]);
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.press_ctrl_v_elsewhere(6, vec![0; 6]);
+    viewer.wait_for_ctrl_v_to_see(&[5, 6]);
+
+    viewer.host.take_files(true);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5, 6, 5]);
+}
+
+#[test]
+fn one_image_pressed_twice_in_a_row_goes_over_once() {
+    let mut viewer = Viewer::of_a_host("twice");
+    viewer.host.take_files(false);
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.host.take_files(true);
+    viewer.finish();
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.wait_for_ctrl_v_to_see(&[5, 5, 5]);
+    assert_eq!(viewer.stored_lengths(), [5]);
+}
+
+#[test]
+fn presses_that_wait_share_one_copy_of_their_image() {
+    let mut viewer = Viewer::of_a_host("one-copy");
     viewer.host.take_files(false);
     viewer.paste(vec![Content::Png(Vec::new())]);
-    assert!(!viewer.outbox.finds_there(&viewer.clipboards, &device(), 5));
+    for (change, copies_read) in [(5, 1), (5, 1), (6, 2), (5, 2), (6, 2)] {
+        viewer.press_ctrl_v_in_app(change, vec![0; change as usize]);
+        assert_eq!(viewer.pane.copies_read, copies_read);
+    }
+    viewer.host.take_files(true);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5, 5, 6, 5, 6]);
+}
+
+#[test]
+fn no_other_pane_changes_the_clipboard_there_before_the_key_is_sent() {
+    let viewer = Viewer::of_a_host("one-step");
+    let (mut outbox, mut pane) = outbox_that_waits_for_room(None);
+    pane.room = 5;
+    outbox.go_on(&mut pane);
+    outbox.send(viewer.ctrl_v(5), &mut pane);
+    let (id, outcome) = viewer.ended.recv_timeout(PATIENCE).unwrap();
+    let is_free = || viewer.clipboards.holds(&device(), 5);
+    assert!(!is_free());
+    outbox.hear(id, outcome, &mut pane);
+    assert_eq!(pane.written, "abcde");
+    assert!(!is_free());
+    pane.room = 1;
+    outbox.go_on(&mut pane);
+    assert_eq!(pane.written, "abcde\x16");
+    assert!(is_free());
+}
+
+#[test]
+fn a_press_that_is_stopped_before_its_key_lets_other_panes_go_on() {
+    let mut viewer = Viewer::of_a_host("stopped-press");
+    viewer.press_ctrl_v(5);
+    let ended = viewer.ended.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(ended.1, Ok(Vec::new()));
+    viewer
+        .outbox
+        .press(Some(ESCAPE), vec![ESCAPE], &mut viewer.pane);
+    viewer.press_ctrl_v_elsewhere(6, vec![0; 60]);
+    viewer.wait_for_ctrl_v_to_see(&[60]);
 }
 
 #[test]
@@ -743,22 +800,15 @@ fn an_image_counts_as_gone_once_a_change_of_the_clipboard_there_fails() {
 }
 
 #[test]
-fn the_connection_of_an_image_ends_when_no_older_one_can_replace_it() {
-    let (older, newer) = (vec![0; 60], b"pixels".to_vec());
+fn no_connection_outlasts_the_press_it_was_made_for() {
     let mut viewer = Viewer::of_a_host("no-connection-stays");
     let connections = Arc::strong_count(&viewer.host);
-    let wait_for = |viewer: &Viewer, more: usize| {
-        wait_until("the connections end", || {
-            Arc::strong_count(&viewer.host) == connections + more
-        });
-    };
-    viewer.paste_a_newer_image_elsewhere(older, newer.clone());
+    viewer.paste_a_newer_image_elsewhere(vec![0; 60], b"pixels".to_vec());
     viewer.host.take_files(true);
     viewer.finish();
-    wait_for(&viewer, 1);
-    viewer.press_ctrl_v_in_app(6, newer);
-    viewer.finish();
-    wait_for(&viewer, 0);
+    wait_until("the connections end", || {
+        Arc::strong_count(&viewer.host) == connections
+    });
 }
 
 #[test]
@@ -1073,6 +1123,10 @@ impl PaneThere for NarrowPane {
 
     fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>> {
         Some(text.into())
+    }
+
+    fn copied_image(&mut self) -> Option<Vec<u8>> {
+        None
     }
 
     fn tell(&mut self, notice: String) {

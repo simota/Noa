@@ -152,6 +152,10 @@ impl HostFiles for Files {
     fn store(&mut self, _: StoredPart) -> Result<Stored, IpcError> {
         panic!("a link stores nothing at the host")
     }
+
+    fn set_clipboard_image(&mut self, _: &str) -> Result<(), IpcError> {
+        panic!("a link copies nothing at the host")
+    }
 }
 
 struct Backend(Arc<Disk>);

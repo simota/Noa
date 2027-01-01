@@ -716,6 +716,42 @@ fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
     assert_eq!(window.dropped()[2], Path::new("/stored/3/a.png"));
 }
 
+#[test]
+fn a_file_dropped_during_a_composition_enters_its_text_and_ends_it_once() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    window.press_the_page();
+    window.send(Event::Composition {
+        text: "にほ".into(),
+        cursor: None,
+    });
+    let ended_before = window
+        .screen
+        .panels
+        .preview
+        .sessions_of_the_input_method_ended();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| !window.dropped().is_empty());
+    window.send(Event::Text("。".into()));
+    let entered = |window: &Far| -> Vec<String> {
+        let inputs = window.session.inputs().into_iter();
+        let entered = inputs.filter_map(|input| match input {
+            InputEvent::Insert { text } => Some(text),
+            _ => None,
+        });
+        entered.collect()
+    };
+    window.until(|window| entered(window).len() >= 2);
+    assert_eq!(entered(&window), ["にほ", "。"]);
+    let ended = window
+        .screen
+        .panels
+        .preview
+        .sessions_of_the_input_method_ended();
+    assert_eq!(ended, ended_before + 1);
+}
+
 fn key(key: Key) -> Event {
     let modifiers = Modifiers::on_apple();
     Event::KeyDown { key, modifiers }

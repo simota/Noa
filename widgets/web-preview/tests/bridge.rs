@@ -105,6 +105,18 @@ fn ended(mut bridge: Child) -> ExitStatus {
     }
 }
 
+fn assert_runs_on(bridge: &mut Child, time: Duration) {
+    let until = Instant::now() + time;
+    loop {
+        let status = bridge.try_wait().unwrap();
+        assert!(status.is_none(), "the bridge ended early: {status:?}");
+        if Instant::now() >= until {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn several_mib(seed: usize) -> Vec<u8> {
     (0..SEVERAL_MIB)
         .map(|at| (at.wrapping_mul(31).wrapping_add(seed) >> 3) as u8)
@@ -181,8 +193,7 @@ fn a_reader_that_pauses_gets_all_that_the_service_said_before_it_ended() {
     let said = several_mib(3);
     let sent = fill(&service, &said);
     drop(service);
-    thread::sleep(READER_PAUSE);
-    assert!(bridge.try_wait().unwrap().is_none());
+    assert_runs_on(&mut bridge, READER_PAUSE);
     let mut heard = Vec::new();
     output.read_to_end(&mut heard).unwrap();
     assert!(heard == said[..sent], "{} of {sent} bytes", heard.len());

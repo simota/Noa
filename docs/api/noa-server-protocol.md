@@ -505,7 +505,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32019` | widget conflict: stale revision, changed request payload, another consumer, or incompatible lifecycle |
 | `-32020` | widget instance or owner pane not found |
 | `-32021` | stale layout revision; `data.revision` is the window's current one |
-| `-32022` | busy: something is open at the host in a tab that `movePane` or `moveTabToNewWindow` concerns; nothing changed |
+| `-32022` | busy: something is open at the host in a tab that `movePane`, `swapPanes` or `moveTabToNewWindow` concerns; nothing changed |
 | `-32023` | last pane: `closePane` or `closeTab` would leave no tab open at the host; nothing closed |
 | `-32024` | `closePane` or `closeTab` needs a confirmation; `data.panes` lists what would end, and nothing closed |
 

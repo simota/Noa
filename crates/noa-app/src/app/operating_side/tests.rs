@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noa_ipc::{Client, Scope, ScopeSet, Server, ServerConfig, ServerHandle};
 
@@ -90,6 +90,20 @@ impl Tab {
         let grids = &self.grids;
         let needs_places = self.side.keep_live(|pane| grids.contains_key(&pane.get()));
         self.after(needs_places);
+    }
+
+    fn closes(&mut self, id: u64, places_of_the_rest: GridSize) {
+        self.grids.remove(&id);
+        self.places.remove(&id);
+        let grids = &self.grids;
+        self.side.keep_live(|pane| grids.contains_key(&pane.get()));
+        self.window_becomes(places_of_the_rest);
+    }
+
+    fn remembered(&self) -> BTreeSet<u64> {
+        let settled = self.side.operator.iter().flat_map(|side| &side.settled);
+        let panes = self.side.holds.keys().chain(settled);
+        panes.map(|pane| pane.get()).collect()
     }
 
     fn host_types(&mut self) {
@@ -342,6 +356,34 @@ fn a_pane_gets_the_size_of_the_side_that_typed_last() {
         assert_eq!(shown, *grids, "{case}");
         assert_eq!(tab.take_resizes(), *resizes, "{case}");
     }
+}
+
+#[test]
+fn a_closed_pane_leaves_nothing_behind_and_the_rest_keep_the_rule_of_the_operating_side() {
+    const ROOMY: GridSize = GridSize::new(100, 30);
+    const WHOLE: GridSize = GridSize::new(160, 48);
+    let [held, sized, float, split] = [1, 2, 3, 4];
+    let office = Device::named("office");
+    let mut tab = Tab::with_panes(&[held, sized, float, split]);
+    tab.act(&office, held, 1, ViewerAct::Wants(OFFICE));
+    tab.act(&office, sized, 1, ViewerAct::Wants(LAPTOP));
+    tab.act(&office, held, 1, ViewerAct::Typed);
+    assert_eq!(tab.take_resizes(), [(held, OFFICE), (sized, LAPTOP)]);
+
+    for (closed, rest) in [
+        (float, BTreeSet::from([held, sized, split])),
+        (sized, BTreeSet::from([held, split])),
+    ] {
+        tab.closes(closed, ROOMY);
+        assert_eq!(tab.operator().as_deref(), Some("office"));
+        assert_eq!(tab.take_resizes(), []);
+        assert_eq!(tab.remembered(), rest);
+    }
+
+    tab.closes(held, WHOLE);
+    assert_eq!(tab.operator(), None);
+    assert_eq!(tab.take_resizes(), [(split, WHOLE)]);
+    assert_eq!(tab.remembered(), BTreeSet::new());
 }
 
 #[test]

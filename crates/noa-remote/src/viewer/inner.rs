@@ -1,5 +1,6 @@
 use std::num::NonZeroU16;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -12,6 +13,7 @@ use super::stream::{Complaints, Lines};
 use super::{Connected, Forwarded, Reason, Token};
 use crate::device::DeviceName;
 use crate::reconnect::Backoff;
+use crate::session::Command;
 use crate::ssh::{DeviceLink, Process, SshError};
 
 const LOGIN_TIME: Duration = Duration::from_secs(45);
@@ -75,7 +77,7 @@ struct Connection {
     lines: Lines,
     master: Master,
     complaints: Complaints,
-    link: DeviceLink,
+    link: Arc<DeviceLink>,
     _directory: SessionDir,
 }
 
@@ -131,7 +133,7 @@ impl Attempt<'_> {
             Err(NotUp::Ended) => return Err(self.last_words(&mut complaints)),
         }
 
-        let (mut hello, stream) = link.open("hello", Stdio::null())?;
+        let (mut hello, stream) = link.open(&Command::Hello.to_string(), Stdio::null())?;
         let mut lines = Lines::new(stream, LONGEST_HELLO).map_err(no_socket)?;
         let answer = match self.first_line(&mut hello, &mut lines) {
             Err(Reason::Refused) if !link.is_up().unwrap_or(false) => return Err(Reason::Lost),
@@ -150,7 +152,7 @@ impl Attempt<'_> {
             lines,
             master: Master::new(master),
             complaints,
-            link,
+            link: Arc::new(link),
             _directory: directory,
         };
         self.publish(&mut connection, connected)?;
@@ -161,6 +163,8 @@ impl Attempt<'_> {
         if let Some(reason) = connection.end() {
             return Err(reason);
         }
+        self.board
+            .has_a_way(self.name, self.ticket, Arc::clone(&connection.link));
         self.board
             .is_up(self.name, self.ticket, &self.target, connected);
         Ok(())
@@ -196,13 +200,13 @@ impl Attempt<'_> {
     }
 
     fn watch(&self, connection: &mut Connection, forwards: &mut Forwards) -> Reason {
-        forwards.restore(&connection.link);
+        forwards.restore(&*connection.link);
         while self.stays(POLL) {
             if let Some(reason) = connection.end() {
                 return reason;
             }
             while let Some(asked) = self.board.next_asked_forward(self.name, self.ticket) {
-                let local = forwards.local_port(asked.port, &connection.link);
+                let local = forwards.local_port(asked.port, &*connection.link);
                 let is_lost = local == Err(Reason::Lost);
                 let _ = asked.answer.send(local.map(|local_port| Forwarded {
                     local_port,
@@ -331,7 +335,7 @@ mod tests {
                 lines: Lines::new(ours, LONGEST_HELLO).unwrap(),
                 master: Master::new(sleep()),
                 complaints: Complaints::new().unwrap().0,
-                link,
+                link: Arc::new(link),
                 _directory: directory,
             };
             let attempt = Attempt {

@@ -33,7 +33,14 @@ struct Watch {
     events: Mutex<Vec<Event>>,
     under_way: AtomicUsize,
     most_under_way: AtomicUsize,
-    rests: AtomicUsize,
+    turns: Mutex<Turns>,
+}
+
+#[derive(Default)]
+struct Turns {
+    asked_for: usize,
+    begun: usize,
+    ended: usize,
 }
 
 impl Watch {
@@ -97,10 +104,18 @@ impl AttachTransport for WatchedAttach {
     }
 
     fn rest(&self, until: Option<Instant>) {
-        self.watch.rests.fetch_add(1, AcqRel);
+        let Some(socket) = self.attach.socket_at_rest() else {
+            return;
+        };
+        let mut turns = self.watch.turns.lock();
+        turns.ended = turns.begun;
+        drop(turns);
         let until = until.filter(|_| self.timers == Timers::Fire);
-        if let Some(socket) = self.attach.socket_at_rest() {
-            self.wakes.sleep(Some(socket), until);
+        self.wakes.sleep(Some(socket), until);
+        let mut turns = self.watch.turns.lock();
+        if turns.begun < turns.asked_for {
+            turns.begun = turns.asked_for;
+            self.take_the_wake_that_asked();
         }
     }
 
@@ -118,6 +133,12 @@ impl AttachTransport for WatchedAttach {
 
     fn take_pong(&mut self) -> bool {
         self.attach.take_pong()
+    }
+}
+
+impl WatchedAttach {
+    fn take_the_wake_that_asked(&self) {
+        self.wakes.sleep(None, Some(Instant::now()));
     }
 }
 
@@ -235,10 +256,13 @@ impl Mirror {
     }
 
     fn wait_for_a_whole_turn(&self) {
-        let before = self.watch.rests.load(Acquire);
+        let mut turns = self.watch.turns.lock();
+        turns.asked_for += 1;
+        let this = turns.asked_for;
+        self.sleeper.wake();
+        drop(turns);
         wait_until("a turn of the attach loop", || {
-            self.sleeper.wake();
-            self.watch.rests.load(Acquire) >= before + 2
+            self.watch.turns.lock().ended >= this
         });
     }
 
@@ -290,6 +314,7 @@ fn a_size_that_is_said_after_its_output_is_repainted_without_a_timer() {
 
     mirror.watch.events.lock().clear();
     mirror.host_says(LARGER);
+    mirror.wait_until_asked(1);
     mirror.host.wait_until_shown_by(&mirror.terminal);
     mirror.wait_for_a_whole_turn();
     assert_eq!(
@@ -362,6 +387,7 @@ fn fifty_sizes_during_one_repaint_cost_one_more_for_the_last_of_them() {
     for (n, size) in fifty_sizes().enumerate() {
         mirror.host_draws_at(size, &format!("size {n}"));
         mirror.host_says(size);
+        mirror.wait_until_asked(1);
     }
     mirror.wait_for_a_whole_turn();
     assert_eq!(mirror.asked(), 1);

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::super::operating_side::OperatingSide;
 use super::super::remote_viewer::RemoteViewer;
+use super::super::windowless_feel;
 use super::changes::orders_over;
 use super::*;
 use crate::ipc_bridge::EventSink;
@@ -32,6 +33,7 @@ pub fn mirror_windows(
         desk: DeskInMemory {
             tabs: HashMap::new(),
             newest_id: 0,
+            grid: GRID,
             events,
         },
         told: HashMap::new(),
@@ -72,6 +74,12 @@ impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
         let mut words = order.splitn(4, ' ');
         let mut next = || words.next().unwrap_or_default();
         let (verb, device, pane, text) = (next(), next(), next(), next());
+        if verb == "resize" {
+            let cols = device.parse().expect("COLS");
+            self.desk.grid = GridSize::new(cols, pane.parse().expect("ROWS"));
+            let tabs: Vec<WindowId> = self.desk.tabs.keys().copied().collect();
+            return self.desk.settle(&tabs);
+        }
         let name: DeviceName = device.parse().expect("a device name");
         match verb {
             "open" => return self.open(&name),
@@ -102,14 +110,7 @@ impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
         let local = device.mirror.local_pane(host_pane);
         let tab = local.and_then(|local| Some((*device.tab_of_pane.get(&local)?, local)));
         let (tab, local) = tab.expect("the pane is shown");
-        let connection = || {
-            let surface = &self.desk.tabs[&tab].surfaces[&local];
-            let remote = remote_of(surface);
-            remote
-                .connection
-                .as_ref()
-                .expect("the pane has a connection")
-        };
+        let surface = &self.desk.tabs[&tab].surfaces[&local];
         match verb {
             "new-tab" => device.order(tab, host_pane, HostOrder::NewTab),
             "new-window" => device.order(tab, host_pane, HostOrder::NewWindow),
@@ -117,15 +118,15 @@ impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
             "split-down" => device.order(tab, host_pane, HostOrder::Split(Direction::Down)),
             "close-pane" => device.close_pane(host_pane),
             "close-window" => device.end_display_of(&[tab], &mut self.desk),
-            "type" => {
-                let accepted = connection().send_input(format!("{text}\r").into_bytes());
-                (self.tell)(json!({ "event": "typed", "accepted": accepted }));
-            }
             "take-over" => {
-                let accepted = connection().take_over();
+                let connection = remote_of(surface).connection.as_ref();
+                let accepted = connection.expect("the pane has a connection").take_over();
                 (self.tell)(json!({ "event": "took-over", "accepted": accepted }));
             }
-            _ => panic!("no order of a viewer: {order}"),
+            _ => {
+                let answer = windowless_feel::answer(surface, verb, text);
+                (self.tell)(answer.unwrap_or_else(|| panic!("no order of a viewer: {order}")));
+            }
         }
     }
 
@@ -229,6 +230,7 @@ struct TabInMemory {
 struct DeskInMemory {
     tabs: HashMap<WindowId, TabInMemory>,
     newest_id: u64,
+    grid: GridSize,
     events: EventSink,
 }
 
@@ -270,12 +272,12 @@ impl DeskInMemory {
 
 impl Desk for DeskInMemory {
     fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface {
-        let mut terminal = Terminal::new(GRID);
+        let mut terminal = Terminal::new(self.grid);
         terminal.set_reply_writes_enabled(false);
         let mut surface = Surface::new(
             Arc::new(Mutex::new(terminal)),
             SurfaceTransport::Remote(RemoteSurfaceTransport::detached(identity)),
-            GRID,
+            self.grid,
             PaneRectApp::new(0, 0, 0, 0),
             Arc::default(),
             Arc::default(),
@@ -342,7 +344,7 @@ impl Desk for DeskInMemory {
     fn settle(&mut self, changed: &[WindowId]) {
         for tab in changed {
             if let Some(tab) = self.tabs.get_mut(tab) {
-                let places: Vec<_> = tab.surfaces.keys().map(|pane| (*pane, GRID)).collect();
+                let places: Vec<_> = tab.surfaces.keys().map(|pane| (*pane, self.grid)).collect();
                 apply_pane_grid_resize(&mut OperatingSide::default(), &mut tab.surfaces, &places);
             }
         }

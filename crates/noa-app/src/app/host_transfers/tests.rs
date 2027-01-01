@@ -302,7 +302,7 @@ impl PaneThere for Pane {
 
 impl HostClipboards {
     fn holds(&self, device: &noa_remote::device::DeviceName, change: i64) -> bool {
-        self.of(device).turn_if_it_shows(change).is_some()
+        self.of(device).there.lock().shown == Some(change)
     }
 
     fn may_change(&self, device: &noa_remote::device::DeviceName) -> bool {
@@ -575,7 +575,7 @@ fn ctrl_v_with_an_image_stores_it_sets_the_clipboard_there_and_then_presses_the_
     viewer.press_ctrl_v(5);
     viewer.finish();
     let mut expected = first.to_vec();
-    expected[2] = input("\x16\x16");
+    expected.extend_from_slice(&first[1..]);
     viewer.wait_for(&expected);
 
     viewer.press_ctrl_v(6);
@@ -733,8 +733,41 @@ fn one_image_pressed_twice_in_a_row_goes_over_once() {
     viewer.host.take_files(true);
     viewer.finish();
     viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
     viewer.wait_for_ctrl_v_to_see(&[5, 5, 5]);
     assert_eq!(viewer.stored_lengths(), [5]);
+}
+
+#[test]
+fn ctrl_v_finds_its_image_whatever_the_host_copied_meanwhile() {
+    let mut viewer = Viewer::of_a_host("copied-there");
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5]);
+
+    *viewer.host.length_on_the_clipboard.lock() = Some(99);
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5, 5]);
+    assert_eq!(viewer.stored_lengths(), [5]);
+}
+
+#[test]
+fn an_image_whose_connection_was_lost_is_stored_anew() {
+    let mut viewer = Viewer::of_a_host("stored-and-cut");
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5]);
+    for stream in viewer.files_server.relayed.lock().iter() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    *viewer.host.length_on_the_clipboard.lock() = Some(99);
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    viewer.wait_for_ctrl_v_to_see(&[5, 5]);
+    assert_eq!(viewer.stored_lengths(), [5, 5]);
+    assert!(viewer.pane.notices.is_empty());
 }
 
 #[test]
@@ -860,14 +893,14 @@ fn an_image_counts_as_gone_once_a_change_of_the_clipboard_there_fails() {
 }
 
 #[test]
-fn no_connection_outlasts_the_press_it_was_made_for() {
-    let mut viewer = Viewer::of_a_host("no-connection-stays");
+fn only_the_connection_of_the_image_stored_last_outlasts_its_press() {
+    let mut viewer = Viewer::of_a_host("one-connection-stays");
     let connections = Arc::strong_count(&viewer.host);
     viewer.paste_a_newer_image_elsewhere(vec![0; 60], b"pixels".to_vec());
     viewer.host.take_files(true);
     viewer.finish();
-    wait_until("the connections end", || {
-        Arc::strong_count(&viewer.host) == connections
+    wait_until("the other connections end", || {
+        Arc::strong_count(&viewer.host) == connections + 1
     });
 }
 

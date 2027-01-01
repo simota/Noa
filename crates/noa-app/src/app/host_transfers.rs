@@ -186,11 +186,6 @@ impl Outbox {
         report: Report,
         pane: &mut dyn PaneThere,
     ) {
-        if !self.holds_for(pane)
-            && let Some(turn) = route.clipboard.turn_if_it_shows(change)
-        {
-            return pane.write(key, Some(turn));
-        }
         let waiting = self.waiting_copy_of(change);
         let png = waiting.or_else(|| pane.copied_image().map(Arc::new));
         let image = CopiedImage { change, png };

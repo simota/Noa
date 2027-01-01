@@ -40,7 +40,7 @@ impl App {
         }
         if send_form_feed {
             self.take_tab_back(window_id);
-            self.write_pane_pty_bytes(window_id, pane_id, &b"\x0c"[..]);
+            self.type_into_pane(window_id, pane_id, b"\x0c".to_vec());
         }
         // Ghostty's `select_all` commits its selection like a mouse release,
         // so it copies per `copy-on-select` too.
@@ -323,7 +323,7 @@ impl App {
         log_pty_input_result(result, len);
     }
 
-    fn remote_connection(
+    pub(in crate::app) fn remote_connection(
         &self,
         window_id: WindowId,
         pane_id: PaneId,

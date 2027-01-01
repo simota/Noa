@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use noa_grid::kitty_clipboard::ClipboardLocation;
 
 /// The text on the macOS find pasteboard (`NSPasteboardNameFind`), which
@@ -16,6 +17,8 @@ pub(crate) fn find_text() -> Option<String> {
 pub(crate) fn set_find_text(text: &str) {
     platform::set_find_text(text)
 }
+
+pub(crate) const TAKES_IMAGES: bool = cfg!(target_os = "macos");
 
 #[derive(Debug, Default)]
 pub(crate) struct SystemClipboard;
@@ -51,6 +54,20 @@ impl SystemClipboard {
     /// of raw pasteboard data.
     pub(crate) fn get_paste_contents(&mut self) -> anyhow::Result<PasteContents> {
         platform::get_paste_contents()
+    }
+
+    pub(crate) fn change_of_lone_image(&self) -> Option<i64> {
+        platform::change_of_lone_image()
+    }
+
+    pub(crate) fn image(&self) -> Option<Vec<u8>> {
+        platform::image()
+    }
+
+    pub(crate) fn set_image(&mut self, png: Vec<u8>) -> anyhow::Result<()> {
+        let image = [("image/png".to_owned(), Arc::from(png))];
+        self.write_mimes(ClipboardLocation::Standard, &image)?
+            .context("the clipboard of this system takes no image from Noa")
     }
 
     /// Whether this platform has the clipboard at `location` (macOS has no
@@ -524,6 +541,27 @@ mod platform {
         Ok(super::paste_contents_from_parts(Vec::new(), None, text))
     }
 
+    pub(super) fn change_of_lone_image() -> Option<i64> {
+        lone_image_in(&NSPasteboard::generalPasteboard())
+    }
+
+    fn lone_image_in(pasteboard: &NSPasteboard) -> Option<i64> {
+        let change = pasteboard.changeCount();
+        let types = pasteboard.types()?;
+        let holds_an_image = types.iter().any(|held| {
+            held.isEqualToString(unsafe { NSPasteboardTypePNG })
+                || held.isEqualToString(unsafe { NSPasteboardTypeTIFF })
+        });
+        let is_alone = holds_an_image
+            && file_urls(pasteboard).is_empty()
+            && pasteboard_text(pasteboard).is_none();
+        is_alone.then_some(change as i64)
+    }
+
+    pub(super) fn image() -> Option<Vec<u8>> {
+        image_png(&NSPasteboard::generalPasteboard())
+    }
+
     fn pasteboard_text(pasteboard: &NSPasteboard) -> Option<String> {
         pasteboard
             .stringForType(unsafe { NSPasteboardTypeString })
@@ -598,6 +636,14 @@ mod platform {
     }
 
     pub(super) fn set_find_text(_: &str) {}
+
+    pub(super) fn change_of_lone_image() -> Option<i64> {
+        None
+    }
+
+    pub(super) fn image() -> Option<Vec<u8>> {
+        None
+    }
 
     use std::path::PathBuf;
     use std::sync::{Mutex, MutexGuard};
@@ -773,6 +819,14 @@ mod platform {
     }
 
     pub(super) fn set_find_text(_: &str) {}
+
+    pub(super) fn change_of_lone_image() -> Option<i64> {
+        None
+    }
+
+    pub(super) fn image() -> Option<Vec<u8>> {
+        None
+    }
 
     pub(super) fn get_text() -> anyhow::Result<String> {
         anyhow::bail!("clipboard is not implemented on this platform")

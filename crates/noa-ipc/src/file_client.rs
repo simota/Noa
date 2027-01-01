@@ -5,7 +5,8 @@ use crate::WireId;
 use crate::client::{Client, ClientError};
 use crate::files::{
     HostFile, MAX_FILE_PART_BYTES, MAX_STORED_FILE_BYTES, ReadFileParams, ReadFileResult,
-    StatFileParams, StatFileResult, StoreFileParams, StoreFileResult,
+    SetClipboardImageParams, SetClipboardImageResult, StatFileParams, StatFileResult,
+    StoreFileParams, StoreFileResult,
 };
 use crate::widget::{base64_decode, base64_encode};
 
@@ -122,5 +123,14 @@ impl Client {
             }
             offset = end;
         }
+    }
+
+    pub fn set_clipboard_image(&mut self, stored: &str) -> Result<(), ClientError> {
+        let params = SetClipboardImageParams {
+            path: stored.to_owned(),
+        };
+        let _: SetClipboardImageResult =
+            self.request_with_timeout("noa.setClipboardImage", params, FILE_REQUEST_TIMEOUT)?;
+        Ok(())
     }
 }

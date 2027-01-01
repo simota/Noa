@@ -1850,7 +1850,7 @@ fn dispatch(
                 require_remote_windows(backend)?;
                 handle_apply_layout(backend, session, req.params)
             }
-            "noa.statFile" | "noa.readFile" | "noa.storeFile" => {
+            "noa.statFile" | "noa.readFile" | "noa.storeFile" | "noa.setClipboardImage" => {
                 let permitted = require_scope(session, Scope::Input);
                 let files = session
                     .files

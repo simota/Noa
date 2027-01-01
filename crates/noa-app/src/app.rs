@@ -85,6 +85,7 @@ mod floating;
 mod font_cache;
 mod helpers;
 mod host_links;
+mod host_transfers;
 mod idle_ember;
 mod input_ops;
 mod text_worker;
@@ -566,6 +567,7 @@ pub struct App {
     remote_viewer: remote_viewer::RemoteViewer,
     host_file_opener: host_links::HostFileOpener,
     mirrors: mirror_windows::MirrorWindows,
+    host_clipboards: host_transfers::HostClipboards,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
     /// failed (settings-panel-server-status), or `None` while the server is
@@ -1068,6 +1070,7 @@ impl App {
             remote_viewer,
             host_file_opener,
             mirrors: Default::default(),
+            host_clipboards: Default::default(),
             system_watch: None,
             ipc_last_error: None,
             remote_pending: Arc::new(Mutex::new(HashMap::new())),

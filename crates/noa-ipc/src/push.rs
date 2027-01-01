@@ -555,6 +555,11 @@ impl Broadcaster {
         Ok(sub_id)
     }
 
+    pub(crate) fn has_subscription(&self, conn_id: u64) -> bool {
+        let conns = self.conns.lock();
+        conns.get(&conn_id).is_some_and(|it| !it.subs.is_empty())
+    }
+
     pub fn remove_subscription(&self, conn_id: u64, subscription_id: u64) {
         let mut conns = self.conns.lock();
         let Some(entry) = conns.get_mut(&conn_id) else {

@@ -824,6 +824,27 @@ fn a_device_is_gone_when_the_end_of_its_session_is_told() {
 }
 
 #[test]
+fn the_connections_at_rest_of_a_revoked_device_are_cut_and_those_of_another_stay() {
+    let (mut sessions, _heard) = sessions_over(None, None);
+    let office = sessions.open(&device("office")).unwrap();
+    let laptop = sessions.open(&device("laptop")).unwrap();
+    let mut revoked: Vec<_> = (0..20)
+        .map(|_| connect(office.port, &office.token).unwrap())
+        .collect();
+    let mut kept = connect(laptop.port, &laptop.token).unwrap();
+    assert_eq!(sessions.broadcaster.connection_count(), 21);
+
+    drop(office.guard);
+    until("the end of the connections of the revoked device", || {
+        sessions.broadcaster.connection_count() == 1
+    });
+    for client in &mut revoked {
+        assert!(client.list_panels().is_err());
+    }
+    kept.list_panels().unwrap();
+}
+
+#[test]
 fn the_status_of_the_users_server_counts_no_viewer() {
     let (mut sessions, _heard) = sessions_over(None, None);
     let users = users_server(&sessions);

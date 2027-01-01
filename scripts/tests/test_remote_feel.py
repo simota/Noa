@@ -25,6 +25,13 @@ def used(milliseconds, of_the_loop=0.0):
     return {"milliseconds": milliseconds, "switches": 1, "threads": 1, "woke": woke}
 
 
+def pass_on(source, target):
+    with contextlib.suppress(OSError):
+        while data := source.recv(4096):
+            target.sendall(data)
+        target.shutdown(socket.SHUT_WR)
+
+
 class RemoteFeel(unittest.TestCase):
     def test_a_missed_limit_is_never_passed_and_is_not_judged_on_a_loaded_machine(self):
         self.assertEqual(feel.verdict(True, 50.0, 10), "passed")
@@ -113,13 +120,14 @@ class RemoteFeel(unittest.TestCase):
         self.assertEqual(feel.SlowLine.bytes_per_second * 8, 20_000_000)
 
     def checks_of_the_echo(self, *added):
-        rows = iter([row for more in added for row in (0.2, 0.2 + more)])
+        rows = iter([row for more in added for row in (0.2, 0.2 + more, 0.7)])
 
         def ask(event, verb, rest=""):
             return {"milliseconds": [next(rows)] * rest}
         pane = SimpleNamespace(types=lambda text: None, shows=lambda text: None, ask=ask)
         run = feel.Feel(None)
         run.local = run.mirrored = pane
+        run.bare_way = lambda: pane
         with contextlib.redirect_stdout(io.StringIO()):
             run.echo()
             return run.judge_echo(run.runs)
@@ -130,6 +138,29 @@ class RemoteFeel(unittest.TestCase):
         [check] = self.checks_of_the_echo(*[2.9] * 9, 12.9)
         self.assertFalse(check.holds())
         self.assertAlmostEqual(check.measured, 12.9)
+
+    def test_the_bare_way_echoes_every_key_it_times(self):
+        far = feel.BareWay.start("far-echo", stdout=feel.subprocess.PIPE)
+        self.addCleanup(lambda: (far.kill(), far.wait(), far.stdout.close()))
+        line = socket.create_connection(("127.0.0.1", int(far.stdout.readline())))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        entrance = Path(directory.name) / "bare"
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(entrance))
+        listener.listen()
+        way = object.__new__(feel.BareWay)
+        way.near = feel.BareWay.start(
+            "near-keys", entrance, stdin=feel.subprocess.PIPE, stdout=feel.subprocess.PIPE,
+        )
+        self.addCleanup(lambda: way.near.communicate())
+        viewer, _ = listener.accept()
+        for used in (listener, viewer, line):
+            self.addCleanup(used.close)
+        for ends in ((viewer, line), (line, viewer)):
+            feel.threading.Thread(target=pass_on, args=ends, daemon=True).start()
+        for keys in (3, 2):
+            self.assertEqual(len(way.ask("echoed", "echo", keys)["milliseconds"]), keys)
 
     def run_main(self, *arguments, parts, load):
         directory = tempfile.TemporaryDirectory()
@@ -211,9 +242,9 @@ class RemoteFeel(unittest.TestCase):
         slow = {"milliseconds": [9.1] * feel.KEYS_IN_A_ROW}
         pane = SimpleNamespace(
             types=lambda _: None, shows=lambda _: None,
-            ask=mock.Mock(side_effect=[row, slow, row, feel.smoke.Failed("no prompt")]),
+            ask=mock.Mock(side_effect=[row, slow, row, row, feel.smoke.Failed("no prompt")]),
         )
-        said, part = self.broken_off("echo", local=pane, mirrored=pane)
+        said, part = self.broken_off("echo", local=pane, mirrored=pane, bare_way=lambda: pane)
         self.assertIn("  local: p50 0.10, p95 0.10, max 0.10 ms of 100 keys\n", said)
         self.assertRegex(said, r"echo: p95 added to 50 keys +9\.00 ms +3 ms +4\.0–4\.0 +missed\n")
         self.assertEqual([len(part["runs"][name]) for name in ("local", "mirrored")], [100, 50])

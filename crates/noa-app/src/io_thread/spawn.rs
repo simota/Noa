@@ -28,6 +28,7 @@ use super::feed::{
     PtyDrainTerminalEvent, capture_pty_bytes, drain_queued_pty_data, exit_code_after_read_error,
     feed_terminal_batch, open_pty_capture,
 };
+use super::inbox::{Inbox, Sleep};
 use super::input_queue::{EchoStampedInput, QueuedPtyInput};
 use super::ipc_tap::{IpcOutputTap, flush_pending_ipc_output, force_ipc_output_refresh};
 use super::overview::{OverviewPublish, flush_pending_overview_publish};
@@ -344,18 +345,23 @@ pub fn spawn(
         // One reusable seven-op `Select` for every park below, built once:
         // during a reader-bottlenecked flood this thread parks once per pty
         // sliver (tens of thousands of times per second), and re-registering
-        // all seven channels per park was measurable overhead. `ready`/
-        // `ready_timeout` only report readiness — the fast-path `try_recv`s
-        // at the top of the loop complete the actual operations — so the
-        // registration list never needs to change between parks.
-        let mut sel = crossbeam_channel::Select::new();
-        sel.recv(&shutdown_rx);
-        sel.recv(&ipc_output_refresh_rx);
-        sel.recv(&reply_flush_rx);
-        sel.recv(pty.event_rx());
-        sel.recv(&input_rx);
-        sel.recv(&auto_approve_feedback_rx);
-        sel.recv(&auto_approve_rescan_rx);
+        // all seven channels per park was measurable overhead.
+        let shutdown_inbox = Inbox::new(&shutdown_rx);
+        let ipc_output_refresh_inbox = Inbox::new(&ipc_output_refresh_rx);
+        let reply_flush_inbox = Inbox::new(&reply_flush_rx);
+        let pty_inbox = Inbox::new(pty.event_rx());
+        let input_inbox = Inbox::new(&input_rx);
+        let auto_approve_feedback_inbox = Inbox::new(&auto_approve_feedback_rx);
+        let auto_approve_rescan_inbox = Inbox::new(&auto_approve_rescan_rx);
+        let mut sleep = Sleep::new([
+            &shutdown_inbox,
+            &ipc_output_refresh_inbox,
+            &reply_flush_inbox,
+            &pty_inbox,
+            &input_inbox,
+            &auto_approve_feedback_inbox,
+            &auto_approve_rescan_inbox,
+        ]);
         loop {
             // Fast path: poll every channel with `try_recv` before falling
             // back to a blocking `Select`. During sustained output the pty
@@ -363,12 +369,12 @@ pub fn spawn(
             // are still polled every iteration, so a flood can't starve
             // shutdown or user input (^C must reach the shell
             // mid-flood).
-            match shutdown_rx.try_recv() {
+            match shutdown_inbox.try_recv() {
                 Ok(()) | Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
             let mut did_work = false;
-            match ipc_output_refresh_rx.try_recv() {
+            match ipc_output_refresh_inbox.try_recv() {
                 Ok(()) => {
                     force_ipc_output_refresh(
                         &terminal,
@@ -382,7 +388,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match reply_flush_rx.try_recv() {
+            match reply_flush_inbox.try_recv() {
                 Ok(()) => {
                     let replies = terminal.lock().take_pending_writes();
                     if !replies.is_empty() {
@@ -393,7 +399,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match input_rx.try_recv() {
+            match input_inbox.try_recv() {
                 Ok(bytes) => {
                     if crate::app::ime_trace_enabled() {
                         if bytes.is_revocable() {
@@ -415,7 +421,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break, // main thread / App dropped
                 Err(TryRecvError::Empty) => {}
             }
-            match auto_approve_feedback_rx.try_recv() {
+            match auto_approve_feedback_inbox.try_recv() {
                 Ok(feedback) => {
                     auto_approve_state.apply_feedback(
                         feedback.signature,
@@ -433,7 +439,7 @@ pub fn spawn(
             // Polled after `auto_approve_feedback_rx` so a tight breaker-off
             // -> re-enable sequence applies the consumed feedback before
             // scanning the still-visible prompt.
-            match auto_approve_rescan_rx.try_recv() {
+            match auto_approve_rescan_inbox.try_recv() {
                 Ok(()) => {
                     if let Some(candidate) = rescan_auto_approve_at(
                         &terminal,
@@ -457,7 +463,7 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
-            match pty.event_rx().try_recv() {
+            match pty_inbox.try_recv() {
                 Ok(noa_pty::PtyEvent::Data(bytes)) => {
                     did_work = true;
                     let mut drained = Vec::new();
@@ -858,10 +864,7 @@ pub fn spawn(
             // Wake at whichever owed deadline comes first: an overview
             // trailing flush (Fix B defect 1), an IPC output trailing flush
             // (R-1), a withheld redraw, or an
-            // auto-approve stability rescan. `ready`/`ready_timeout` report
-            // readiness without receiving; the fast-path drains above
-            // complete the operation on the next iteration (a spurious
-            // wake-up just loops back here).
+            // auto-approve stability rescan.
             let next_deadline = [
                 publish_pending_at,
                 redraw_deadline,
@@ -871,14 +874,7 @@ pub fn spawn(
             .into_iter()
             .flatten()
             .min();
-            match next_deadline {
-                Some(deadline) => {
-                    let _ = sel.ready_timeout(deadline.saturating_duration_since(Instant::now()));
-                }
-                None => {
-                    let _ = sel.ready();
-                }
-            }
+            sleep.until_a_message_or(next_deadline);
         }
     });
     IoThreadHandle {

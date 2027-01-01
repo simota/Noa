@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvError, Select, Sender, TryRecvError};
 use parking_lot::{Mutex, MutexGuard};
 
 /// How recently the last pty write must have completed for the writer
@@ -266,7 +266,7 @@ impl PtyWriter {
                             }
                             match spun {
                                 Some(request) => request,
-                                None => match rx.recv() {
+                                None => match recv_without_yielding(&rx) {
                                     Ok(request) => request,
                                     Err(_) => return,
                                 },
@@ -388,6 +388,15 @@ impl PtyWriter {
     pub fn flush(&self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// `Receiver::recv` calls sched_yield(2) four times before it sleeps (crossbeam-channel 0.5.15,
+/// `flavors/list.rs`), and macOS keeps a thread that yields off a busy core for up to 10 ms
+/// each time, whatever arrives meanwhile. `Select::select` sleeps at once.
+fn recv_without_yielding<T>(messages: &Receiver<T>) -> Result<T, RecvError> {
+    let mut select = Select::new();
+    select.recv(messages);
+    select.select().recv(messages)
 }
 
 fn queue_full() -> io::Error {

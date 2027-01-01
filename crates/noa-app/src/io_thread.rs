@@ -29,6 +29,7 @@ use crate::session_overview::OVERVIEW_TILE_MIN_RENDER_INTERVAL;
 
 mod auto_approve;
 mod feed;
+mod inbox;
 mod input_queue;
 mod ipc_tap;
 mod overview;

@@ -1220,30 +1220,58 @@ fn a_prompt_goes_to_a_pane_of_the_host_that_works_in_the_same_directory() {
     assert_eq!(typed, [(2, PROMPT.to_owned()), (2, "\r".to_owned())]);
 }
 
+fn panes_of_this_worktree<const N: usize>(host: &FakeHost, cwds: [&str; N]) -> [bool; N] {
+    let panels = (1..).zip(cwds).map(|(id, cwd)| panel(id, cwd));
+    *host.desk.panels.lock().unwrap() = panels.collect();
+    let mut feedback = told_by_the_agent("/shots/3.png".into());
+    feedback.annotations[0].review = Review::default();
+    let mut window = Far::reaching(host, feedback);
+    window.screen.show_tab(FEEDBACK_TAB);
+    window.until(|window| window.screen.state.prompt.is_some());
+    window.press_from_the_keyboard("ペインを選ぶ");
+    window.until(|window| window.says("claude #1"));
+    let mut id = 0;
+    cwds.map(|cwd| {
+        id += 1;
+        let title = format!("claude #{id}");
+        let is_here = window.row_says(&title, "この worktree");
+        assert_ne!(is_here, window.row_says(&title, cwd), "{cwd}");
+        is_here
+    })
+}
+
 #[test]
 fn a_pane_in_a_worktree_inside_this_one_is_of_another() {
     let host = FakeHost::connected();
     let cwds = ["/repo/vendor/lib", "/repo/vendor/lib/src", "/repo/src"];
-    let listed = |worktrees: &[&'static str]| {
-        let panels = (1..).zip(cwds).map(|(id, cwd)| panel(id, cwd));
-        *host.desk.panels.lock().unwrap() = panels.collect();
-        host.desk.has_worktrees(worktrees.iter().copied());
-        let mut feedback = told_by_the_agent("/shots/3.png".into());
-        feedback.annotations[0].review = Review::default();
-        let mut window = Far::reaching(&host, feedback);
-        window.screen.show_tab(FEEDBACK_TAB);
-        window.until(|window| window.screen.state.prompt.is_some());
-        window.press_from_the_keyboard("ペインを選ぶ");
-        window.until(|window| window.says("claude #1"));
-        ["claude #1", "claude #2", "claude #3"].map(|title| {
-            let is_here = window.row_says(title, "この worktree");
-            let tells_its_path = window.row_says(title, "/repo/");
-            assert_ne!(is_here, tells_its_path, "{title}");
-            is_here
-        })
-    };
-    assert_eq!(listed(&[]), [false, false, false]);
-    assert_eq!(listed(&["/repo", "/repo/vendor/lib"]), [false, false, true]);
+    assert_eq!(panes_of_this_worktree(&host, cwds), [false, false, false]);
+    host.desk.has_worktrees(["/repo", "/repo/vendor/lib"]);
+    assert_eq!(panes_of_this_worktree(&host, cwds), [false, false, true]);
+}
+
+#[test]
+fn a_pane_behind_a_link_is_of_the_worktree_that_the_link_leads_to() {
+    let host = FakeHost::connected();
+    host.desk.has_worktrees(["/repo", "/repo/sub", "/lib"]);
+    let links = [("/repo/shared", "/lib/src"), ("/link", "/repo/src")];
+    let links = links.map(|(link, real)| (link.to_owned(), real.to_owned()));
+    host.desk.links.lock().unwrap().extend(links);
+    let cwds = ["/repo/src", "/repo/sub/src", "/repo/shared", "/link"];
+    assert_eq!(
+        panes_of_this_worktree(&host, cwds),
+        [true, false, false, true]
+    );
+}
+
+#[test]
+fn no_pane_of_a_host_that_tells_no_real_path_is_of_this_worktree() {
+    let host = FakeHost::connected();
+    host.desk.has_worktrees(["/repo"]);
+    *host.desk.tells_no_real_path.lock().unwrap() = true;
+    assert_eq!(
+        panes_of_this_worktree(&host, ["/repo", "/repo/src"]),
+        [false, false]
+    );
 }
 
 #[test]

@@ -747,23 +747,34 @@ fn is_of_the_worktree_there(
     panel: &Panel,
     identity: &Path,
 ) -> std::result::Result<bool, ClientError> {
-    let cwd = Path::new(&panel.cwd);
-    if cwd == identity {
-        return Ok(true);
+    match worktree_top_within(identity, host, panel) {
+        Ok(top) => Ok(top.is_some_and(|top| top == identity)),
+        Err(ClientError::Rpc { .. }) => Ok(false),
+        Err(error) => Err(error),
     }
-    for directory in cwd
+}
+
+fn worktree_top_within(
+    identity: &Path,
+    host: &mut Client,
+    panel: &Panel,
+) -> std::result::Result<Option<PathBuf>, ClientError> {
+    let pane = panel.pane_id.0;
+    let directory = host.stat_file(pane, &panel.cwd)?;
+    let Some(real) = directory.and_then(|directory| directory.real_path) else {
+        return Ok(None);
+    };
+    for above in Path::new(&real)
         .ancestors()
         .take_while(|above| above.starts_with(identity))
     {
-        let marks_a_worktree = directory.join(".git");
-        match host.stat_file(panel.pane_id.0, &marks_a_worktree.to_string_lossy()) {
-            Ok(None) => {}
-            Ok(Some(_)) => return Ok(directory == identity),
-            Err(ClientError::Rpc { .. }) => return Ok(false),
-            Err(error) => return Err(error),
+        let marks_a_worktree = above.join(".git");
+        let found = host.stat_file(pane, &marks_a_worktree.to_string_lossy())?;
+        if found.is_some() {
+            return Ok(Some(above.to_owned()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[derive(Deserialize)]

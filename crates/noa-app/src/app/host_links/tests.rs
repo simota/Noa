@@ -123,6 +123,7 @@ impl HostFiles for Files {
         Ok(state.files.get(&path).map(|file| HostFile {
             kind: file.kind,
             open_refused: file.open_refused,
+            real_path: None,
             size: file.size,
             path,
         }))

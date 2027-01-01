@@ -144,6 +144,7 @@ fn host_file(path: &str) -> HostFile {
         kind: HostFileKind::File,
         open_refused: path.ends_with(".sh"),
         path: format!("/work/{path}"),
+        real_path: (path == "link").then(|| "/real/file".to_owned()),
         size: 12,
     }
 }
@@ -317,6 +318,10 @@ fn a_stat_answers_what_the_host_found_or_nothing() {
         reply["result"],
         json!({ "file": { "kind": "file", "openRefused": true, "path": "/work/run.sh", "size": 12 } })
     );
+    let reply = host
+        .raw(&["input"])
+        .call("noa.statFile", json!({ "paneId": "3", "path": "link" }));
+    assert_eq!(reply["result"]["file"]["realPath"], "/real/file");
 }
 
 #[test]

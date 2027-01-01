@@ -338,10 +338,11 @@ Only a server that Noa started for one remote device has the capability. Elsewhe
 
 #### noa.statFile (requires input)
 
-params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
+params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","realPath":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
 
 - `path` is the text in the pane's output. `~/` is the host's home, `/` starts an absolute path, and anything else is relative to the directory the pane last reported (OSC 7); without one the answer is `null`.
 - `path` in the result is absolute, and without `.` and `..` unless a link on the way gives `..` another meaning. Links are followed for `kind` and `size`.
+- `realPath` is `path` with every link on the way resolved. It is absent when the host cannot resolve it or the result is not UTF-8, and a host older than the field never has it.
 - `kind` is `file`, `directory` or `other`.
 - `openRefused` is `true` when the host itself would not open it on a click: it would launch, or it is a Finder alias.
 

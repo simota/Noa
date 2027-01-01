@@ -27,6 +27,8 @@ pub struct Desk {
     pub panels: Mutex<Vec<Panel>>,
     pub typed: Mutex<Vec<(u64, String)>>,
     pub parts: Mutex<usize>,
+    pub links: Mutex<HashMap<String, String>>,
+    pub tells_no_real_path: Mutex<bool>,
     pub connections: Mutex<usize>,
     is_held: Mutex<bool>,
     let_go: Condvar,
@@ -177,11 +179,19 @@ impl HostFiles for Files {
             return Err(IpcError::UnknownPane);
         }
         let files = self.desk.files.lock().unwrap();
-        Ok(files.get(path).map(|content| HostFile {
-            kind: HostFileKind::File,
+        let (kind, size) = match files.get(path) {
+            Some(content) => (HostFileKind::File, content.len() as u64),
+            None if panels.iter().any(|panel| panel.cwd == path) => (HostFileKind::Directory, 0),
+            None => return Ok(None),
+        };
+        let links = self.desk.links.lock().unwrap();
+        let real_path = links.get(path).cloned().unwrap_or_else(|| path.into());
+        Ok(Some(HostFile {
+            kind,
             open_refused: false,
             path: path.into(),
-            size: content.len() as u64,
+            real_path: (!*self.desk.tells_no_real_path.lock().unwrap()).then_some(real_path),
+            size,
         }))
     }
 

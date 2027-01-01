@@ -19,8 +19,7 @@ use web_preview::paths;
 use web_preview::review::{Review, Said};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
-use web_preview::steps::{Deed, Step, StepOutcome, StepsGlance};
-use web_preview::wire::InputEvent;
+use web_preview::wire::{HistoryStep, InputEvent};
 
 use super::tests::plain_view;
 use super::*;
@@ -40,7 +39,6 @@ struct FarState {
     requests: Vec<Request>,
     watchers: Vec<Arc<Outbox>>,
     feedback: Feedback,
-    steps: Steps,
 }
 
 #[derive(Clone)]
@@ -76,10 +74,13 @@ impl FarSession {
 
     fn inputs(&self) -> Vec<InputEvent> {
         let state = self.state();
-        let inputs = state.requests.iter().filter_map(|request| match request {
-            Request::Input { event, .. } => Some(event.clone()),
-            _ => None,
-        });
+        let inputs = state
+            .requests
+            .iter()
+            .filter_map(|request| match request.inside() {
+                Request::Input { event, .. } => Some(event.clone()),
+                _ => None,
+            });
         inputs.collect()
     }
 
@@ -100,7 +101,6 @@ impl Session for FarSession {
                 screenshots: Vec::new(),
                 shortened: false,
             }),
-            Request::Steps => Reply::Steps(Box::new(state.steps.clone())),
             _ => Reply::Done,
         };
         state.requests.push(request);
@@ -168,7 +168,7 @@ fn waker(wake: Sender<()>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Far {
     fn open(identity: &Path, feedback: Feedback) -> Self {
-        Self::of(HOST.into(), identity, feedback)
+        Self::of(FarHost::reached_by(HOST.into(), None), identity, feedback)
     }
 
     fn reaching(host: &FakeHost, feedback: Feedback) -> Self {
@@ -192,7 +192,6 @@ impl Far {
             requests: Vec::new(),
             watchers: Vec::new(),
             feedback,
-            steps: Steps::default(),
         })));
         let server = Server::start(Arc::new(session.clone()), &service).unwrap();
         let listener = UnixListener::bind(&far).unwrap();
@@ -616,7 +615,7 @@ fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
     let (a, b) = (window.file("a.png"), window.file("b.png"));
     host.desk.hold();
     window.drop_on_the_page(vec![a.clone(), b]);
-    window.until(|window| window.says("studio へファイルを送っています（2 件）"));
+    assert!(window.says("a.png ほか 1 件を studio へ送っています"));
     assert!(window.given().is_empty());
     host.desk.let_go();
     window.until(|window| !window.dropped().is_empty());
@@ -642,180 +641,278 @@ fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
     assert_eq!(window.dropped()[2], Path::new("/stored/3/a.png"));
 }
 
-const GIVEN_UP: &str = "ページが操作されたため、ファイルは渡していません";
+fn key(key: Key) -> Event {
+    let modifiers = Modifiers::on_apple();
+    Event::KeyDown { key, modifiers }
+}
 
-#[test]
-fn a_file_is_not_given_to_what_took_the_place_where_it_was_dropped() {
-    let scroll = |window: &mut Far| {
-        window.send(Event::Wheel {
-            pos: window.middle_of_the_page(),
-            delta: Point::new(0.0, 40.0),
-            glide: false,
-        });
-        window.screen.tree.animate(1.0, &mut window.text);
-        let is_turn = |event: &InputEvent| matches!(event, InputEvent::Wheel { .. });
-        window.until(|window| window.session.inputs().iter().any(is_turn));
+fn with_command(letter: char) -> Event {
+    let modifiers = Modifiers {
+        meta: true,
+        command: true,
+        ..Modifiers::on_apple()
     };
-    let click = |window: &mut Far| window.press_the_page();
-    let resize = |window: &mut Far| {
-        let (width, height) = (Some(390), None);
-        let request = Request::Resize { width, height };
-        window.screen.carry_out(vec![Action::Request(request)]);
-        window.screen.sync(&mut window.text);
-    };
-    let let_an_agent_write = |window: &mut Far| {
-        window.session.state().steps.steps = vec![Step {
-            seq: 1,
-            by: Speaker::Agent,
-            deed: Deed::Enter,
-            element: None,
-            url: String::new(),
-            viewport: web_preview::model::Viewport::DESKTOP,
-            outcome: StepOutcome::default(),
-            obstacle: None,
-        }];
-        window.session.change(|view| {
-            let (revision, replaying) = (1, None);
-            view.steps = Some(StepsGlance {
-                revision,
-                replaying,
-            });
-        });
-    };
-    let replay = |window: &mut Far| {
-        window.session.change(|view| {
-            let replaying = Some(Replayed { done: 1, of: 3 });
-            view.steps = Some(StepsGlance {
-                revision: 0,
-                replaying,
-            });
-        });
-    };
-    let ways: [&dyn Fn(&mut Far); 5] = [&scroll, &click, &resize, &let_an_agent_write, &replay];
-    for moves_the_page in ways {
-        let host = FakeHost::connected();
-        let mut window = Far::reaching(&host, Feedback::default());
-        let file = window.file("a.png");
-        host.desk.hold();
-        window.drop_on_the_page(vec![file.clone()]);
-        window.until(|window| window.says("送っています"));
-        moves_the_page(&mut window);
-        window.until(|window| window.says(GIVEN_UP));
-        window.screen.say(String::new());
-        host.desk.let_go();
-        window.until(|window| window.says(GIVEN_UP));
-        assert!(window.given().is_empty());
-
-        window.drop_on_the_page(vec![file]);
-        window.until(|window| !window.dropped().is_empty());
-        assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
+    Event::KeyDown {
+        key: Key::Char(letter),
+        modifiers,
     }
 }
 
 #[test]
-fn the_page_hears_of_the_pointer_after_the_file_that_was_dropped_before_it_moved() {
-    let host = FakeHost::connected();
-    let mut window = Far::reaching(&host, Feedback::default());
-    let file = window.file("a.png");
-    host.desk.hold();
-    window.drop_on_the_page(vec![file]);
-    window.until(|window| window.says("送っています"));
-    window.point_beside_the_middle(20.0);
-    window.point_beside_the_middle(40.0);
-    host.desk.let_go();
-    window.until(|window| window.session.inputs().len() >= 2);
-    let inputs = window.session.inputs();
-    let [
-        InputEvent::Drop { x: dropped, .. },
-        InputEvent::Move { x: last, .. },
-    ] = inputs[..]
-    else {
-        panic!("{inputs:?}");
-    };
-    assert!(last > dropped);
-    window.point_beside_the_middle(20.0);
-    window.until(|window| window.session.inputs().len() == 3);
-}
-
-#[test]
-fn the_page_hears_of_the_pointer_when_the_file_that_was_dropped_is_not_given() {
-    let host = FakeHost::connected();
-    let mut window = Far::reaching(&host, Feedback::default());
-    let (file, folder) = (window.file("a.png"), window.directory.path().to_owned());
-    window.drop_on_the_page(vec![folder]);
-    window.point_beside_the_middle(20.0);
-    window.until(|window| window.says("はファイルではありません"));
-    window.until(|window| !window.session.inputs().is_empty());
-
-    host.desk.hold();
-    window.drop_on_the_page(vec![file]);
-    window.point_beside_the_middle(40.0);
-    window.press_the_page();
-    window.until(|window| window.says(GIVEN_UP) && window.session.inputs().len() >= 4);
-    let inputs = window.session.inputs();
-    let [
-        InputEvent::Move { x: first, .. },
-        InputEvent::Move { x: second, .. },
-        InputEvent::Press { .. },
-        InputEvent::Release { .. },
-    ] = inputs[..]
-    else {
-        panic!("{inputs:?}");
-    };
-    assert!(second > first);
-}
-
-#[test]
-fn a_file_dropped_again_before_the_first_is_stored_reaches_the_page_once() {
-    let host = FakeHost::connected();
-    let mut window = Far::reaching(&host, Feedback::default());
-    let file = window.file("a.png");
-    host.desk.hold();
-    window.drop_on_the_page(vec![file.clone()]);
-    window.until(|window| window.says("送っています"));
-    window.press_the_page();
-    window.until(|window| window.says(GIVEN_UP));
-    window.drop_on_the_page(vec![file]);
-    window.until(|window| window.says("送っています"));
-    assert!(!window.says(GIVEN_UP));
-    host.desk.let_go();
-    window.until(|window| !window.dropped().is_empty());
-    window.until(|window| window.screen.pending.replies.is_empty());
-    assert!(!window.says(GIVEN_UP));
-    assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
-}
-
-#[test]
-fn a_drop_that_waits_behind_another_is_given_up_when_the_page_takes_the_first() {
+fn the_page_takes_no_input_while_a_file_is_on_its_way_and_the_next_one_after_it() {
     let host = FakeHost::connected();
     let mut window = Far::reaching(&host, Feedback::default());
     let (a, b) = (window.file("a.png"), window.file("b.png"));
+    let (pos, button) = (window.middle_of_the_page(), PointerButton::Primary);
+    window.send(Event::PointerDown { pos, button });
     host.desk.hold();
     window.drop_on_the_page(vec![a]);
+    assert!(window.says("a.png を studio へ送っています"));
+
+    window.send(Event::PointerUp { pos, button });
+    window.point_beside_the_middle(20.0);
+    window.send(Event::Wheel {
+        pos,
+        delta: Point::new(0.0, 40.0),
+        glide: false,
+    });
+    window.press_the_page();
+    window.send(key(Key::ArrowDown));
+    window.send(Event::Text("gone ".into()));
     window.drop_on_the_page(vec![b]);
+    assert!(window.says("ほかのファイルは受け取れません"));
+    window.screen.tree.animate(2.0, &mut window.text);
+    window.until(|_| *host.desk.parts.lock().unwrap() == 1);
+
     host.desk.let_go();
-    window.until(|window| window.screen.pending.carried.is_empty());
-    assert!(window.screen.notice.contains(GIVEN_UP));
     window.until(|window| !window.dropped().is_empty());
-    assert_eq!(window.dropped(), [Path::new("/stored/1/a.png")]);
+    assert!(!window.says("送っています"));
+    window.send(Event::Text("あ".into()));
+    window.press_the_page();
+    window.until(|window| window.session.inputs().len() >= 6);
+    let inputs = window.session.inputs();
+    let [
+        InputEvent::Press { x, y, .. },
+        InputEvent::Release { .. },
+        InputEvent::Drop {
+            x: dropped_x,
+            y: dropped_y,
+            files,
+        },
+        InputEvent::Insert { text },
+        InputEvent::Press { .. },
+        InputEvent::Release { .. },
+    ] = &inputs[..]
+    else {
+        panic!("{inputs:?}");
+    };
+    assert_eq!((dropped_x, dropped_y), (x, y));
+    assert_eq!(files, &[PathBuf::from("/stored/1/a.png")]);
+    assert_eq!(text, "あ");
+    assert_eq!(host.desk.stored.lock().unwrap().len(), 1);
+}
+
+fn ends_the_sending(end: impl Fn(&mut Far), why: &str) {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let three_parts = window.directory.path().join("large.bin");
+    std::fs::write(&three_parts, vec![7; 150 * 1024]).unwrap();
+    let small = window.file("small.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![three_parts, small]);
+    window.until(|_| *host.desk.parts.lock().unwrap() == 1);
+    end(&mut window);
+    window.until(|window| window.screen.state.carried.is_none());
+    let told = format!("{why}。large.bin ほか 1 件はページに渡していません");
+    assert!(window.says(&told), "{}", window.screen.notice);
+    assert!(!window.says("送っています"));
+
+    host.desk.let_go();
+    window.until(|_| *host.desk.connections.lock().unwrap() == 0);
+    assert_eq!(*host.desk.parts.lock().unwrap(), 1);
+    assert!(host.desk.stored.lock().unwrap().is_empty());
+    window.shows(40);
+    window.press_the_page();
+    window.until(|window| window.session.inputs().len() >= 2);
+    let inputs = window.session.inputs();
+    assert!(
+        matches!(
+            inputs[..],
+            [InputEvent::Press { .. }, InputEvent::Release { .. }]
+        ),
+        "{inputs:?}"
+    );
+}
+
+fn asks(window: &mut Far, request: Request) {
+    window.screen.carry_out(vec![Action::Request(request)]);
+    window.screen.sync(&mut window.text);
 }
 
 #[test]
-fn a_file_stored_across_a_cut_is_not_given_to_the_next_session() {
+fn the_button_and_escape_end_a_sending() {
+    let why = "送信をやめました";
+    ends_the_sending(|window| window.press("送信をやめる"), why);
+    ends_the_sending(|window| window.send(key(Key::Escape)), why);
+    ends_the_sending(
+        |window| {
+            window.send(with_command('l'));
+            window.send(key(Key::Escape));
+        },
+        why,
+    );
+}
+
+#[test]
+fn what_leaves_the_page_ends_a_sending() {
+    let why = "ページを離れました";
+    ends_the_sending(
+        |window| {
+            window.send(with_command('l'));
+            window.send(Event::Text("localhost:4000".into()));
+            window.send(key(Key::Enter));
+            let is_open = |request: &Request| matches!(request, Request::Open { .. });
+            window.until(|window| window.session.was_asked(is_open));
+        },
+        why,
+    );
+    ends_the_sending(|window| window.send(with_command('r')), why);
+    ends_the_sending(
+        |window| {
+            asks(window, Request::TabSelect { tab: 9 });
+            window.session.change(|view| (view.tab, view.turn) = (9, 1));
+            window.until(|window| window.screen.state.view.as_ref().unwrap().tab == 9);
+        },
+        why,
+    );
+}
+
+#[test]
+fn a_page_that_was_left_by_someone_else_ends_a_sending() {
+    let why = "ページが変わりました";
+    ends_the_sending(
+        |window| {
+            window.session.change(|view| {
+                let now = view.now.get_or_insert_default();
+                now.documents += 1;
+            });
+        },
+        why,
+    );
+    ends_the_sending(
+        |window| {
+            window.session.change(|view| (view.tab, view.turn) = (9, 1));
+        },
+        why,
+    );
+}
+
+#[test]
+fn stopping_the_page_to_annotate_it_ends_a_sending() {
     let host = FakeHost::connected();
     let mut window = Far::reaching(&host, Feedback::default());
     let file = window.file("a.png");
     host.desk.hold();
     window.drop_on_the_page(vec![file]);
-    window.until(|window| window.says("送っています"));
-    let attached = window.session.state().watchers.len();
-    window.cut();
-    window.until(|window| {
-        window.session.state().watchers.len() > attached && window.screen.state.view.is_some()
-    });
+    window.press("注釈");
+    assert!(window.says("ページが変わりました。a.png はページに渡していません"));
     host.desk.let_go();
-    window.until(|window| window.screen.notice.contains("何も渡していません"));
+    window.until(|window| {
+        window
+            .session
+            .was_asked(|request| *request == Request::Freeze)
+    });
+    window.until(|_| *host.desk.connections.lock().unwrap() == 0);
+    window.screen.woken(&mut window.text);
     assert!(window.given().is_empty());
+}
+
+#[test]
+fn a_lost_connection_ends_a_sending() {
+    ends_the_sending(
+        |window| {
+            let attached = window.session.state().watchers.len();
+            window.cut();
+            window.until(|window| {
+                window.session.state().watchers.len() > attached
+                    && window.screen.state.view.is_some()
+            });
+        },
+        "接続が切れました",
+    );
+}
+
+#[test]
+fn the_rest_of_the_window_works_while_a_file_is_on_its_way() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.screen.show_tab(FEEDBACK_TAB);
+    let step = HistoryStep::Stop;
+    let (width, height) = (Some(390), None);
+    for request in [
+        Request::Resize { width, height },
+        Request::History { step },
+        Request::TabClose { tab: 9 },
+    ] {
+        asks(&mut window, request.clone());
+        window.until(|window| window.session.was_asked(|asked| *asked == request));
+    }
+    assert!(window.says("a.png を studio へ送っています"));
+    host.desk.let_go();
+    window.until(|window| !window.dropped().is_empty());
+}
+
+#[test]
+fn the_page_takes_input_again_when_a_file_is_not_stored() {
+    let mut host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.goes_away();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says(AWAY));
+    window.press_the_page();
+    window.until(|window| window.session.inputs().len() == 2);
+    assert!(window.dropped().is_empty());
+}
+
+#[test]
+fn a_chooser_is_dismissed_when_its_file_is_refused_or_its_sending_ends() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    for (id, before, end) in [
+        (7, None, Some("送信をやめる")),
+        (8, Some(window.file("b.png")), None),
+    ] {
+        window.session.change(|view| {
+            view.file_chooser = Some(FileChooser {
+                id,
+                multiple: false,
+                is_for_the_window: true,
+            });
+        });
+        window.until(|window| window.screen.chooser_to_show.is_some());
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        if let Some(before) = before {
+            window.drop_on_the_page(vec![before]);
+        }
+        let chosen = FileDialogResult::Opened(vec![file.clone()]);
+        window.screen.file_dialog_finished(chosen, &mut window.text);
+        window.screen.prepare(WINDOW, &mut window.text);
+        if let Some(end) = end {
+            window.press(end);
+        }
+        let dismissal = Request::DismissChooser { id };
+        window.until(|window| window.given().last() == Some(&dismissal));
+    }
+    assert!(window.says("b.png を studio へ送っています"));
+    host.desk.let_go();
+    window.until(|window| !window.dropped().is_empty());
+    assert_eq!(window.given().len(), 3);
 }
 
 #[test]
@@ -864,6 +961,9 @@ fn a_prompt_goes_to_a_pane_of_the_host_that_works_in_the_same_directory() {
     window.screen.show_tab(FEEDBACK_TAB);
     window.until(|window| window.screen.state.prompt.is_some());
     assert!(window.says("コピーしたプロンプトにある画像のパスは、studio のものです"));
+    window.press_from_the_keyboard("コピー");
+    let copied = window.screen.tree.clipboard().read_text();
+    assert_eq!(copied.as_deref(), Some(PROMPT));
 
     window.press_from_the_keyboard("ペインを選ぶ");
     window.until(|window| window.says("claude #1"));

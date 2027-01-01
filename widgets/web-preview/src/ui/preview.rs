@@ -582,6 +582,15 @@ impl Pointer {
         (told, false)
     }
 
+    fn rest(&mut self) -> Vec<Told> {
+        self.has_just_released = false;
+        let mut told = std::mem::take(&mut self.told);
+        told.extend(self.capture_lost().0);
+        told.extend(self.end_the_composition());
+        self.begin(Period::Nothing);
+        told
+    }
+
     fn wheel(&mut self, turn: WheelTurn) -> bool {
         let waits = matches!(self.period, Period::Input(_));
         if waits {
@@ -1323,6 +1332,10 @@ impl Card {
     }
 
     fn of(state: &UiState, has_picture: bool) -> Option<Card> {
+        if let Some(told) = state.told_of_the_files_under_way() {
+            let cause = format!("{told}。送り終わるまで、ページは操作できません。");
+            return Some(Card::stopped("ファイルを送っています", cause, [None, None]));
+        }
         if let Some(reason) = &state.lost {
             let ways = [Some(("再接続", WayOn::Reconnect)), None];
             let title = match &state.far_host {
@@ -1400,6 +1413,7 @@ struct CardWidgets {
     cause: WidgetId,
     browser: WidgetId,
     ways: [WidgetId; 2],
+    end_the_sending: WidgetId,
 }
 
 impl CardWidgets {
@@ -1438,6 +1452,7 @@ pub(crate) struct Preview {
     marks: Marks,
     submitted: Option<Submitted>,
     mods: Mods,
+    focused_before_the_rest: Option<u64>,
 }
 
 fn input(live: u64, event: InputEvent) -> Action {
@@ -1458,12 +1473,15 @@ pub(super) fn take_the_input_that_waits(message: &Message, tree: &UiTree) -> Vec
     let Some(area) = tree.root().and_then(|root| page_area(tree, root)) else {
         return Vec::new();
     };
-    let told = area.pointer.borrow_mut().flush().into_iter();
-    told.filter_map(|told| match told {
+    for_the_page(area.pointer.borrow_mut().flush())
+}
+
+fn for_the_page(told: Vec<Told>) -> Vec<Action> {
+    let inputs = told.into_iter().filter_map(|told| match told {
         Told::Page { live, event } => Some(input(live, event)),
         Told::Dragged | Told::Picked(_) | Told::Over(_) => None,
-    })
-    .collect()
+    });
+    inputs.collect()
 }
 
 pub(super) fn is_something_in_front_of(page: Rect, tree: &UiTree) -> bool {
@@ -1538,6 +1556,17 @@ impl Preview {
         let undecoded = self.display.undecoded.take()?;
         self.forget_what_is_being_decoded();
         Some(Action::FrameTaken(undecoded.seq))
+    }
+
+    pub(super) fn rest(&mut self, tree: &UiTree) -> Vec<Action> {
+        let has_the_focus = tree.focused() == Some(self.area);
+        self.focused_before_the_rest = has_the_focus.then_some(self.display.live);
+        let composes = !self.display.pointer.borrow().composition.is_empty();
+        let told = self.display.pointer.borrow_mut().rest();
+        if composes {
+            self.end_the_session_of_the_input_method();
+        }
+        for_the_page(told)
     }
 
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
@@ -2014,10 +2043,18 @@ impl Preview {
     }
 
     fn sync_card(&mut self, tree: &mut UiTree, state: &UiState) {
-        let card =
-            Card::of(state, self.display.picture.is_some()).filter(|_| !self.still.is_wanted());
+        let rests = state.told_of_the_files_under_way().is_some();
+        let card = Card::of(state, self.display.picture.is_some())
+            .filter(|_| rests || !self.still.is_wanted());
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
+        tree.set_hidden(self.card_widgets.end_the_sending, !rests);
+        if !rests
+            && self.focused_before_the_rest.take() == Some(self.display.live)
+            && tree.focused().is_none()
+        {
+            tree.set_focus(Some(self.area));
+        }
         let ways = card.as_ref().map_or([None, None], |card| card.ways);
         for (offered, way) in self.ways_offered.iter_mut().zip(ways) {
             let browser = self.card_widgets.entered_browser(tree);
@@ -2182,6 +2219,10 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
     let row = tree.insert(Some(content), Container::row().gap(gap));
     let ways = [Emphasis::Primary, Emphasis::Normal]
         .map(|strength| tree.insert(Some(row), emphasis::button("", strength)));
+    let end_the_sending = tree.insert(
+        Some(row),
+        emphasis::button("送信をやめる", Emphasis::Normal).cancel_button(true),
+    );
     tree.set_hidden(panel, true);
     CardWidgets {
         panel,
@@ -2189,6 +2230,7 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
         cause,
         browser,
         ways,
+        end_the_sending,
     }
 }
 
@@ -2262,6 +2304,7 @@ impl Panel for Preview {
             marks: Marks::default(),
             submitted: None,
             mods: Mods::default(),
+            focused_before_the_rest: None,
         }
     }
 
@@ -2352,6 +2395,9 @@ impl Panel for Preview {
             self.clear_comment(tree);
             self.end_the_mark(tree);
             return Vec::new();
+        }
+        if source == widgets.end_the_sending {
+            return vec![Action::EndTheSending];
         }
         let place = widgets.ways.iter().position(|way| *way == source);
         let action = place.and_then(|place| self.take_way(place));
@@ -2693,6 +2739,7 @@ mod tests {
             );
             let state = UiState {
                 far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Browse,

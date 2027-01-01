@@ -1210,6 +1210,7 @@ mod tests {
             let wakes = woken.clone();
             let state = UiState {
                 far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Annotate,
@@ -1917,7 +1918,7 @@ mod tests {
     #[test]
     fn a_window_of_another_mac_looks_for_no_pane_and_says_why() {
         let mut bench = Bench::new();
-        bench.state.far_host = Some("studio".into());
+        bench.state.far_host = Some(FarHost::reached_by("studio".into(), None));
         bench.sync();
         let hint = bench.panel.delivery.hint;
         assert!(!bench.tree.is_hidden(hint));

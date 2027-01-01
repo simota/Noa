@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 
 use noa_gpui_core::style::{
@@ -19,8 +19,7 @@ use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
 use web_preview::host_noa::{
-    Cargo, Porter, PorterNews, can_move_what_the_page_shows, dismissal_of_the_chooser,
-    name_the_paths_of_the_host,
+    Cargo, Errand, HostNoa, dismissal_of_the_chooser, name_the_paths_of_the_host,
 };
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
@@ -31,7 +30,7 @@ use web_preview::model::{
 use web_preview::proposal::Trial;
 use web_preview::review::{Progress, Speaker};
 use web_preview::steps::{Progress as Replayed, Steps};
-use web_preview::wire::{InputEvent, Reply, Request, UploadTo, replaced_by_another_open};
+use web_preview::wire::{HistoryStep, Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -56,7 +55,7 @@ mod ways;
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
 use panel::{
-    Action, Asked, BodyOnShow, FarHost, Mode, Panel, Side as StillSide, UiState,
+    Action, Asked, BodyOnShow, Carried, FarHost, Mode, Panel, Side as StillSide, UiState,
     reaches_the_panels_first,
 };
 use preview::Preview;
@@ -86,8 +85,6 @@ const SIDE_TABS: [&str; 3] = ["デバッグ", FEEDBACK, "操作"];
 const FEEDBACK_TAB: usize = 1;
 const STEPS_TAB: usize = 2;
 const NO_FILES_TO_ANOTHER_MAC: &str = "この Mac のファイルは、別の Mac のページにはまだ渡せません";
-const DROP_GIVEN_UP: &str =
-    "送っている間にページが操作されたため、ファイルは渡していません。もう一度ドロップしてください";
 const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,38 +224,14 @@ impl Waiting {
     }
 }
 
-struct Carried {
-    request: Request,
-    is_given_up: bool,
-}
-
-impl Carried {
-    fn is_a_drop(&self) -> bool {
-        matches!(
-            self.request.inside(),
-            Request::Input {
-                event: InputEvent::Drop { .. },
-                ..
-            }
-        )
+fn leaves_the_page(request: &Request, state: &UiState) -> bool {
+    match request {
+        Request::Open { .. } | Request::Restart { .. } => true,
+        Request::TabNew { .. } | Request::TabSelect { .. } => true,
+        Request::TabClose { tab } => state.view.as_ref().is_some_and(|view| view.tab == *tab),
+        Request::History { step } => *step != HistoryStep::Stop,
+        _ => false,
     }
-
-    fn is_a_waiting_drop(&self) -> bool {
-        self.is_a_drop() && !self.is_given_up
-    }
-}
-
-fn moves_the_pointer(action: &Action) -> bool {
-    let Action::Request(request) = action else {
-        return false;
-    };
-    matches!(
-        request.inside(),
-        Request::Input {
-            event: InputEvent::Move { .. },
-            ..
-        }
-    )
 }
 
 #[derive(Default)]
@@ -268,9 +241,6 @@ struct Pending {
     last_stored_change: u64,
     last_answered_prompt: u64,
     has_an_outdated_prompt_behind_changes: bool,
-    carried: BTreeMap<u64, Carried>,
-    move_after_the_drop: Option<Action>,
-    slow: Option<u64>,
 }
 
 impl Pending {
@@ -525,12 +495,12 @@ pub(crate) struct WebPreview {
     panels: Panels,
     state: UiState,
     link: Option<Box<dyn HostLink>>,
-    porter: Option<Porter>,
     pending: Pending,
     counters: Counters,
     notice: String,
     is_notice_of_a_selector: bool,
     is_notice_of_a_failed_load: bool,
+    is_notice_of_an_ended_sending: bool,
     pane: Pane,
     layout: Option<Layout>,
     side_width: f32,
@@ -596,11 +566,8 @@ impl WebPreview {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let name = host.name.clone();
-        let porter = host.noa.clone().map(|noa| Porter::start(noa, wake.clone()));
         let state = Self::unconnected(Some(host), can_show_pages, wake);
-        let mut screen = Self::build(&name, state, Some(link));
-        screen.porter = porter;
-        screen
+        Self::build(&name, state, Some(link))
     }
 
     fn unconnected(
@@ -610,6 +577,7 @@ impl WebPreview {
     ) -> UiState {
         UiState {
             far_host,
+            carried: None,
             view: None,
             lost: None,
             mode: Mode::Browse,
@@ -769,12 +737,12 @@ impl WebPreview {
             },
             state,
             link,
-            porter: None,
             pending: Pending::default(),
             counters: Counters::default(),
             notice: String::new(),
             is_notice_of_a_selector: false,
             is_notice_of_a_failed_load: false,
+            is_notice_of_an_ended_sending: false,
             pane: Pane::Page,
             layout: None,
             side_width: SIDE_WIDTH,
@@ -793,16 +761,23 @@ impl WebPreview {
     }
 
     fn sync(&mut self, text: &mut TextStore) {
+        let carried = self.state.carried.as_ref();
+        if carried.is_some_and(|carried| carried.from != self.state.document()) {
+            self.end_what_is_carried(match self.state.view {
+                Some(_) => "ページが変わりました",
+                None => "接続が切れました",
+            });
+        }
         self.state.forget_a_still_that_is_gone();
         self.name_the_directory_of_the_other_mac();
         self.show_how_many_wait_for_the_person(text);
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
         }
-        let notice = match self.told_of_what_is_carried() {
-            Some(told) => told,
-            None if self.notice.is_empty() => what_the_page_does(&self.state),
-            None => self.notice.clone(),
+        let notice = if self.notice.is_empty() {
+            what_the_page_does(&self.state)
+        } else {
+            self.notice.clone()
         };
         self.read_the_body_on_show(text);
         let presence = presence(&self.state);
@@ -1001,9 +976,6 @@ impl WebPreview {
     }
 
     fn ask(&mut self, request: Request, waiting: Waiting) -> bool {
-        if can_move_what_the_page_shows(&request) {
-            self.give_the_waiting_drops_up();
-        }
         let Some(link) = &self.link else {
             return false;
         };
@@ -1013,22 +985,6 @@ impl WebPreview {
             *asked = Asked::Open(id);
         }
         true
-    }
-
-    fn give_the_waiting_drops_up(&mut self) {
-        let mut gave_up = false;
-        for carried in self.pending.carried.values_mut() {
-            if carried.is_a_waiting_drop() {
-                carried.is_given_up = true;
-                gave_up = true;
-            }
-        }
-        if gave_up {
-            self.say(DROP_GIVEN_UP.into());
-        }
-        if let Some(moved) = self.pending.move_after_the_drop.take() {
-            self.perform(moved);
-        }
     }
 
     fn ask_what_is_new(&mut self) {
@@ -1076,7 +1032,7 @@ impl WebPreview {
                     self.pending.replies = asked_meanwhile;
                     self.state.opened = opened;
                 }
-                self.notice.clear();
+                self.forget_the_notice_of_the_last_page();
                 self.state.lost = None;
                 self.state.console.clear();
                 self.state.network.clear();
@@ -1138,12 +1094,8 @@ impl WebPreview {
             if view.load == Load::Loaded && self.is_notice_of_a_failed_load {
                 self.say(String::new());
             }
-            let is_replaying = view.steps.is_some_and(|steps| steps.replaying.is_some());
             let last = self.state.view.replace(view);
             self.follow_the_tab(last.map(|last| (last.tab, last.turn)));
-            if is_replaying {
-                self.give_the_waiting_drops_up();
-            }
         }
     }
 
@@ -1175,7 +1127,7 @@ impl WebPreview {
         self.state.frozen = Asked::Never;
         self.state.opened = Asked::Never;
         self.state.wish = None;
-        self.say(String::new());
+        self.forget_the_notice_of_the_last_page();
         if let Some(taken) = self.panels.preview.leave_the_tab() {
             self.perform(taken);
         }
@@ -1291,12 +1243,7 @@ impl WebPreview {
                 self.unfreeze((frozen.tab, frozen.target), false)
             }
             (Waiting::FreezeGivenUp, _) => {}
-            (Waiting::Steps, Ok(Reply::Steps(steps))) => {
-                let last = std::mem::replace(&mut self.state.steps, *steps);
-                if newest_act_of_an_agent(&self.state.steps) > newest_act_of_an_agent(&last) {
-                    self.give_the_waiting_drops_up();
-                }
-            }
+            (Waiting::Steps, Ok(Reply::Steps(steps))) => self.state.steps = *steps,
             (Waiting::Body { seq, is_finished }, result) => {
                 let is_it = |body: &&mut BodyOnShow| {
                     (body.seq, body.is_finished) == (seq, is_finished) && body.read.is_none()
@@ -1401,6 +1348,13 @@ impl WebPreview {
         self.notice = notice;
         self.is_notice_of_a_selector = false;
         self.is_notice_of_a_failed_load = false;
+        self.is_notice_of_an_ended_sending = false;
+    }
+
+    fn forget_the_notice_of_the_last_page(&mut self) {
+        if !self.is_notice_of_an_ended_sending {
+            self.say(String::new());
+        }
     }
 
     fn on_change_of_marks(&mut self, id: u64, is_stored: bool) {
@@ -1466,79 +1420,76 @@ impl WebPreview {
     }
 
     fn perform(&mut self, action: Action) {
-        let mut carried = self.pending.carried.values();
-        if moves_the_pointer(&action) && carried.any(Carried::is_a_waiting_drop) {
-            self.pending.move_after_the_drop = Some(action);
-            return;
+        let leaves = |request| leaves_the_page(request, &self.state);
+        let sends_files = self.state.told_of_the_files_under_way().is_some();
+        if sends_files && action.asked().is_some_and(leaves) {
+            self.end_what_is_carried("ページを離れました");
         }
-        if let (Some(porter), Action::Request(request)) = (&self.porter, &action)
+        if let (Some(noa), Action::Request(request)) = (self.state.noa_of_the_host(), &action)
             && let Some(cargo) = Cargo::of(request)
         {
-            let id = porter.carry(cargo);
-            let carried = Carried {
-                request: request.clone(),
-                is_given_up: false,
-            };
-            self.pending.carried.insert(id, carried);
-            return;
+            return self.carry(noa.clone(), request.clone(), cargo);
         }
         self.perform_at_once(action);
     }
 
-    fn told_of_what_is_carried(&self) -> Option<String> {
-        let pending = &self.pending;
-        let slow = pending.slow.filter(|id| pending.carried.contains_key(id))?;
-        let mut waiting = pending.carried.range(slow..).map(|(_, carried)| carried);
-        let carried = waiting.find(|carried| !carried.is_given_up)?;
-        let host = self.state.far_host.as_ref()?;
-        Some(match Cargo::of(&carried.request)? {
-            Cargo::Files(files) => {
-                format!("{host} へファイルを送っています（{} 件）", files.len())
-            }
-            Cargo::Browser(_) => format!("{host} でブラウザの場所を確かめています"),
-        })
+    fn carry(&mut self, noa: HostNoa, request: Request, cargo: Cargo) {
+        if let Some(told) = self.state.told_of_the_files_under_way() {
+            self.dismiss_the_chooser_of(&request);
+            return self.say(refusal_while(&told));
+        }
+        for waiting in self.panels.preview.rest(&self.tree) {
+            self.perform_at_once(waiting);
+        }
+        self.state.carried = Some(Carried {
+            request,
+            errand: Errand::start(noa, cargo, self.state.wake.clone()),
+            from: self.state.document(),
+        });
     }
 
-    fn hear_the_porter(&mut self) {
-        let news = self.porter.as_ref().map(Porter::poll);
-        for news in news.unwrap_or_default() {
-            match news {
-                PorterNews::IsSlow(id) => self.pending.slow = Some(id),
-                PorterNews::Done { id, paths } => self.on_carried(id, paths),
-            }
+    fn dismiss_the_chooser_of(&mut self, request: &Request) {
+        if let Some(dismissal) = dismissal_of_the_chooser(request) {
+            self.perform_at_once(Action::Request(dismissal));
         }
     }
 
-    fn on_carried(&mut self, id: u64, paths: Result<Vec<PathBuf>>) {
-        let Some(carried) = self.pending.carried.remove(&id) else {
-            return self.say("接続が切れたため、ページには何も渡していません".into());
-        };
-        if carried.is_given_up {
-            if !self.pending.carried.values().any(Carried::is_a_drop) {
-                self.say(DROP_GIVEN_UP.into());
-            }
+    fn end_what_is_carried(&mut self, why: &str) {
+        let Some(carried) = self.state.carried.take() else {
             return;
+        };
+        if self.state.view.is_some() {
+            self.dismiss_the_chooser_of(&carried.request);
         }
-        let moved = self.pending.move_after_the_drop.take();
-        let mut request = carried.request;
+        if let Some(files) = carried.files() {
+            self.say(format!("{why}。{files}はページに渡していません"));
+            self.is_notice_of_an_ended_sending = true;
+        }
+    }
+
+    fn give_what_was_carried(&mut self) {
+        let mut paths = None;
+        let arrived = self.state.carried.take_if(|carried| {
+            paths = carried.errand.poll();
+            paths.is_some()
+        });
+        let (Some(Carried { mut request, .. }), Some(paths)) = (arrived, paths) else {
+            return;
+        };
         match paths {
             Ok(paths) => {
+                self.notice.clear();
                 name_the_paths_of_the_host(&mut request, paths);
                 self.perform_at_once(Action::Request(request));
             }
             Err(error) => {
-                let failed = match Cargo::of(&request) {
-                    Some(Cargo::Browser(_)) => "ブラウザの場所を確かめられませんでした",
+                self.dismiss_the_chooser_of(&request);
+                let failed = match request.inside() {
+                    Request::Restart { .. } => "ブラウザの場所を確かめられませんでした",
                     _ => "ファイルをページに渡せませんでした",
                 };
-                if let Some(dismissal) = dismissal_of_the_chooser(&request) {
-                    self.perform_at_once(Action::Request(dismissal));
-                }
                 self.say(format!("{failed}: {error}"));
             }
-        }
-        if let Some(moved) = moved {
-            self.perform(moved);
         }
     }
 
@@ -1658,6 +1609,7 @@ impl WebPreview {
                 Some(link) => link.reconnect(),
                 None => self.say(SENT_NOTHING_IN_A_DEMO.into()),
             },
+            Action::EndTheSending => self.end_what_is_carried("送信をやめました"),
         }
     }
 
@@ -1860,6 +1812,10 @@ impl Screen for WebPreview {
                 pos,
                 data: data @ DragData::Files(_),
             } => {
+                if let Some(told) = self.state.told_of_the_files_under_way() {
+                    self.say(refusal_while(&told));
+                    self.sync(text);
+                }
                 // winit 0.30 on macOS reports no pointer moves while files are dragged.
                 let pos = self.panels.preview.pointer_in_the_window().unwrap_or(pos);
                 let data_over = data.clone();
@@ -1927,7 +1883,7 @@ impl Screen for WebPreview {
         if let Some(taken) = taken {
             self.perform(taken);
         }
-        self.hear_the_porter();
+        self.give_what_was_carried();
         self.turn_the_chooser_of_another_mac_away();
         self.wake_the_panels(text);
     }
@@ -2092,13 +2048,16 @@ fn told_of_a_trial(state: &UiState) -> Option<String> {
     Some(told)
 }
 
-fn newest_act_of_an_agent(steps: &Steps) -> Option<u64> {
-    let mut newest_first = steps.steps.iter().rev();
-    let act = newest_first.find(|step| step.by == Speaker::Agent)?;
-    Some(act.seq)
+fn refusal_while(told: &str) -> String {
+    format!("{told}。送り終わるまで、ほかのファイルは受け取れません")
 }
 
 fn what_the_page_does(state: &UiState) -> String {
+    if let (Some(_), Some(host)) = (&state.carried, &state.far_host) {
+        return state
+            .told_of_the_files_under_way()
+            .unwrap_or_else(|| format!("{host} でブラウザの場所を確かめています"));
+    }
     let Some(view) = &state.view else {
         return String::new();
     };
@@ -2195,6 +2154,7 @@ mod canned {
         let is_annotated = annotates || matches!(demo, Demo::Review | Demo::Options | Demo::Raised);
         UiState {
             far_host: None,
+            carried: None,
             view: Some(view(demo)),
             lost: None,
             mode: if annotates {

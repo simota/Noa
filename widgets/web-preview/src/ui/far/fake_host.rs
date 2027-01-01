@@ -26,6 +26,8 @@ pub struct Desk {
     pub stored: Mutex<Vec<(String, Vec<u8>)>>,
     pub panels: Mutex<Vec<Panel>>,
     pub typed: Mutex<Vec<(u64, String)>>,
+    pub parts: Mutex<usize>,
+    pub connections: Mutex<usize>,
     is_held: Mutex<bool>,
     let_go: Condvar,
 }
@@ -144,19 +146,32 @@ impl IpcBackend for Backend {
     }
 
     fn open_files(&self) -> Option<Box<dyn HostFiles>> {
-        Some(Box::new(Files(self.0.clone())))
+        *self.0.connections.lock().unwrap() += 1;
+        Some(Box::new(Files {
+            desk: self.0.clone(),
+            unfinished: None,
+        }))
     }
 }
 
-struct Files(Arc<Desk>);
+struct Files {
+    desk: Arc<Desk>,
+    unfinished: Option<(String, Vec<u8>)>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        *self.desk.connections.lock().unwrap() -= 1;
+    }
+}
 
 impl HostFiles for Files {
     fn stat(&mut self, pane: u64, path: &str) -> Answer<Option<HostFile>> {
-        let panels = self.0.panels.lock().unwrap();
+        let panels = self.desk.panels.lock().unwrap();
         if !panels.iter().any(|panel| panel.pane_id == WireId(pane)) {
             return Err(IpcError::UnknownPane);
         }
-        let files = self.0.files.lock().unwrap();
+        let files = self.desk.files.lock().unwrap();
         Ok(files.get(path).map(|content| HostFile {
             kind: HostFileKind::File,
             open_refused: false,
@@ -167,15 +182,15 @@ impl HostFiles for Files {
 
     fn read(&mut self, path: &str, offset: u64, max_bytes: usize) -> Answer<FilePart> {
         if offset == 0 {
-            self.0.reads.lock().unwrap().push(path.into());
+            self.desk.reads.lock().unwrap().push(path.into());
         }
-        let files = self.0.files.lock().unwrap();
+        let files = self.desk.files.lock().unwrap();
         let content = files
             .get(path)
             .ok_or_else(|| IpcError::InvalidParams(format!("cannot read {path}")))?;
         let start = content.len().min(offset as usize);
         let end = content.len().min(start + max_bytes);
-        let claimed = *self.0.claimed_size.lock().unwrap();
+        let claimed = *self.desk.claimed_size.lock().unwrap();
         Ok(FilePart {
             bytes: content[start..end].to_vec(),
             modified: "1".into(),
@@ -184,14 +199,20 @@ impl HostFiles for Files {
     }
 
     fn store(&mut self, part: StoredPart) -> Answer<Stored> {
-        self.0.wait_while_held();
-        assert!(part.last, "the files of these tests fit in one part");
-        let PartOf::New(name) = part.file else {
-            panic!("no file is unfinished");
+        *self.desk.parts.lock().unwrap() += 1;
+        self.desk.wait_while_held();
+        let (name, mut content) = match part.file {
+            PartOf::New(name) => (name.as_str().into(), Vec::new()),
+            PartOf::Unfinished(_) => self.unfinished.take().unwrap(),
         };
-        let mut stored = self.0.stored.lock().unwrap();
-        stored.push((name.as_str().into(), part.bytes));
-        let path = format!("/stored/{}/{}", stored.len(), name.as_str());
+        content.extend(part.bytes);
+        if !part.last {
+            self.unfinished = Some((name, content));
+            return Ok(Stored::Unfinished(1));
+        }
+        let mut stored = self.desk.stored.lock().unwrap();
+        let path = format!("/stored/{}/{name}", stored.len() + 1);
+        stored.push((name, content));
         Ok(Stored::Finished(path))
     }
 

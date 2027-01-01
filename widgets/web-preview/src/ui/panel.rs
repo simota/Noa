@@ -5,7 +5,7 @@ use std::sync::Arc;
 use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
-use web_preview::host_noa::HostNoa;
+use web_preview::host_noa::{Cargo, Errand, HostNoa, name_of};
 use web_preview::model::{
     Annotation, Appearance, Connection, ConsoleEntry, ElementInfo, Feedback, FrameMeta,
     FrozenFrame, NetworkEntry, PromptDraft, ResponseBody, SessionView, Target,
@@ -13,6 +13,8 @@ use web_preview::model::{
 use web_preview::proposal::Trial;
 use web_preview::steps::Steps;
 use web_preview::wire::{InputEvent, Request};
+
+use super::toolbar::has_a_page;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -50,20 +52,34 @@ impl FarHost {
     }
 }
 
-impl From<&str> for FarHost {
-    fn from(name: &str) -> Self {
-        Self::reached_by(name.into(), None)
-    }
-}
-
 impl fmt::Display for FarHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)
     }
 }
 
+pub(crate) struct Carried {
+    pub request: Request,
+    pub errand: Errand,
+    pub from: Option<(u64, Option<u64>)>,
+}
+
+impl Carried {
+    pub fn files(&self) -> Option<String> {
+        let Cargo::Files(files) = Cargo::of(&self.request)? else {
+            return None;
+        };
+        let (first, others) = files.split_first()?;
+        Some(match others.len() {
+            0 => format!("{} ", name_of(first)),
+            others => format!("{} ほか {others} 件", name_of(first)),
+        })
+    }
+}
+
 pub(crate) struct UiState {
     pub far_host: Option<FarHost>,
+    pub carried: Option<Carried>,
     pub view: Option<SessionView>,
     pub lost: Option<String>,
     pub mode: Mode,
@@ -101,6 +117,17 @@ impl UiState {
 
     pub fn host_without_its_noa(&self) -> Option<&FarHost> {
         self.far_host.as_ref().filter(|host| host.noa.is_none())
+    }
+
+    pub fn document(&self) -> Option<(u64, Option<u64>)> {
+        let view = self.view.as_ref().filter(|_| has_a_page(self))?;
+        Some((view.tab, view.now.map(|now| now.documents)))
+    }
+
+    pub fn told_of_the_files_under_way(&self) -> Option<String> {
+        let files = self.carried.as_ref()?.files()?;
+        let host = self.far_host.as_ref()?;
+        Some(format!("{files}を {host} へ送っています"))
     }
 
     pub fn chosen(&self) -> Option<&Annotation> {
@@ -185,6 +212,7 @@ pub(crate) enum Action {
     Copy(String),
     Notice(String),
     Reconnect,
+    EndTheSending,
 }
 
 impl Action {

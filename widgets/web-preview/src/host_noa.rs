@@ -1,10 +1,8 @@
-use std::cell::Cell;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
 
 use noa_ipc::files::MAX_STORED_FILE_BYTES;
 use noa_ipc::{
@@ -18,7 +16,6 @@ use crate::wire::{InputEvent, Request, UploadTo};
 pub const VARIABLE: &str = "NOA_WEB_PREVIEW_HOST_NOA";
 const VERSION: u64 = 1;
 const MAX_PICTURE_BYTES: u64 = 64 * 1024 * 1024;
-const SLOW_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostNoa {
@@ -48,7 +45,7 @@ fn in_mib(bytes: u64) -> u64 {
     bytes / (1024 * 1024)
 }
 
-fn name_of(file: &Path) -> String {
+pub fn name_of(file: &Path) -> String {
     let name = file.file_name().unwrap_or(file.as_os_str());
     name.to_string_lossy().into_owned()
 }
@@ -134,7 +131,7 @@ impl HostNoa {
             .map_err(|error| self.not_carried(&name_of(path), error))
     }
 
-    fn store(&self, files: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    fn store(&self, files: &[PathBuf], is_wanted: impl Fn() -> bool) -> Result<Vec<PathBuf>> {
         for file in files {
             can_be_stored(file)?;
         }
@@ -142,7 +139,7 @@ impl HostNoa {
         let stored = files.iter().map(|file| {
             let name = name_of(file);
             let content = File::open(file).map_err(|error| unreadable_here(&name, &error))?;
-            let stored = client.store_file(&name, content);
+            let stored = client.store_file_while(&name, content, &is_wanted);
             stored
                 .map(PathBuf::from)
                 .map_err(|error| self.not_carried(&name, error))
@@ -178,9 +175,9 @@ impl HostNoa {
         }
     }
 
-    fn carry(&self, cargo: &Cargo) -> Result<Vec<PathBuf>> {
+    fn carry(&self, cargo: &Cargo, is_wanted: impl Fn() -> bool) -> Result<Vec<PathBuf>> {
         match cargo {
-            Cargo::Files(files) => self.store(files),
+            Cargo::Files(files) => self.store(files, is_wanted),
             Cargo::Browser(browser) => self.find_browser(browser).map(|found| vec![found]),
         }
     }
@@ -249,11 +246,6 @@ pub fn name_the_paths_of_the_host(request: &mut Request, paths: Vec<PathBuf>) {
     }
 }
 
-pub fn can_move_what_the_page_shows(request: &Request) -> bool {
-    let rules = request.rules();
-    rules.may_change_the_session() && !rules.is_answered_while_held()
-}
-
 pub fn dismissal_of_the_chooser(request: &Request) -> Option<Request> {
     match request {
         Request::InTab { tab, request } => {
@@ -267,63 +259,22 @@ pub fn dismissal_of_the_chooser(request: &Request) -> Option<Request> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PorterNews {
-    IsSlow(u64),
-    Done {
-        id: u64,
-        paths: Result<Vec<PathBuf>>,
-    },
-}
+pub struct Errand(mpsc::Receiver<Option<Result<Vec<PathBuf>>>>);
 
-pub struct Porter {
-    orders: mpsc::Sender<(u64, Cargo)>,
-    news: mpsc::Receiver<PorterNews>,
-    newest: Cell<u64>,
-}
-
-impl Porter {
-    pub fn start(noa: HostNoa, wake: Arc<dyn Fn() + Send + Sync>) -> Porter {
-        let (orders, ordered) = mpsc::channel::<(u64, Cargo)>();
-        let (happened, news) = mpsc::channel();
+impl Errand {
+    pub fn start(noa: HostNoa, cargo: Cargo, wake: Arc<dyn Fn() + Send + Sync>) -> Errand {
+        let (told, news) = mpsc::channel();
         thread::spawn(move || {
-            let tell = |news| {
-                let is_heard = happened.send(news).is_ok();
+            let paths = noa.carry(&cargo, || told.send(None).is_ok());
+            if told.send(Some(paths)).is_ok() {
                 wake();
-                is_heard
-            };
-            for (id, cargo) in ordered {
-                let (done, carried) = mpsc::channel();
-                let noa = noa.clone();
-                thread::spawn(move || done.send(noa.carry(&cargo)));
-                let paths = carried.recv_timeout(SLOW_AFTER).or_else(|_| {
-                    tell(PorterNews::IsSlow(id));
-                    carried.recv()
-                });
-                let paths = paths.expect("the cargo is carried or refused");
-                if !tell(PorterNews::Done { id, paths }) {
-                    return;
-                }
             }
         });
-        Porter {
-            orders,
-            news,
-            newest: Cell::new(0),
-        }
+        Errand(news)
     }
 
-    pub fn carry(&self, cargo: Cargo) -> u64 {
-        let id = self.newest.get() + 1;
-        self.newest.set(id);
-        self.orders
-            .send((id, cargo))
-            .expect("the porter's thread runs as long as orders can be sent");
-        id
-    }
-
-    pub fn poll(&self) -> Vec<PorterNews> {
-        self.news.try_iter().collect()
+    pub fn poll(&self) -> Option<Result<Vec<PathBuf>>> {
+        self.0.try_iter().flatten().next()
     }
 }
 

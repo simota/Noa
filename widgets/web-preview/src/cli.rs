@@ -105,7 +105,9 @@ without a window ends 15 minutes after the last command.
 
 bridge joins its stdin and stdout to the session of PATH for a Web Preview window
 on another Mac, and starts the session if there is none. It takes no other
-option, prints one line of JSON of its own, and ends with either side.
+option, prints one line of JSON of its own, and ends with either side. After the
+session ended it still writes out what the session said: the caller must read
+the output to its end or close the input, or bridge keeps running.
 
 screenshot prints the absolute path of a PNG; --out copies it to a file that
 must not exist yet. record start answers once the first picture is taken, and

@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 
+use noa_grid::SelectionPoint;
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{
     AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, IpcError, Reseed, Server,
@@ -172,6 +173,7 @@ impl HostPane {
                 timeline: None,
                 widgets: None,
                 clients: OpenSessions::new(Arc::new(|_| true)),
+                viewer: None,
             },
             attached,
             size: Mutex::new(SIZE),
@@ -252,6 +254,12 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn screen(&self) -> Vec<String> {
+        let terminal = self.terminal.lock();
+        let rows = 0..terminal.size.rows;
+        rows.map(|y| row_text(&terminal, y)).collect()
+    }
+
     fn history_rows(&self) -> usize {
         self.terminal.lock().primary.scrollback_len()
     }
@@ -300,13 +308,19 @@ fn a_viewer_that_applies_nothing_does_not_stop_a_program_that_writes_fifty_megab
     let viewer = host.view();
 
     let held = viewer.terminal.lock();
-    for index in 0..WRITES {
-        let line = format!("\x1b[3{}mwrite {index} of a long build log\r\n", index % 8);
-        host.program
-            .write(line.repeat(64 * 1024 / line.len()).as_bytes());
-    }
-    host.program
-        .write(b"\x07\x1b]2;built\x1b\\\x1b]9;4;1;70\x1b\\\x1b[?2004h$ ");
+    let mut program = host.program;
+    let (finished, writer) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        for index in 0..WRITES {
+            let line = format!("\x1b[3{}mwrite {index} of a long build log\r\n", index % 8);
+            program.write(line.repeat(64 * 1024 / line.len()).as_bytes());
+        }
+        program.write(b"\x07\x1b]2;built\x1b\\\x1b]9;4;1;70\x1b\\\x1b[?2004h$ ");
+        let _ = finished.send(program);
+    });
+    host.program = writer
+        .recv_timeout(PATIENCE)
+        .expect("the program is held by a viewer that applies nothing");
     drop(held);
 
     host.wait_until_seen_by(&viewer);
@@ -381,7 +395,7 @@ fn random_writes_slow_reads_and_resizes_end_with_the_screen_of_the_host() {
     let viewer = host.view();
     let mut resizes = 0;
     for _ in 0..ROUNDS {
-        match dice.below(5) {
+        match dice.below(6) {
             0 => {
                 let held = viewer.terminal.lock();
                 for _ in 0..1 + dice.below(4) {
@@ -426,6 +440,17 @@ fn random_writes_slow_reads_and_resizes_end_with_the_screen_of_the_host() {
                     .history_is_withheld
                     .store(false, Ordering::Release);
             }
+            3 => {
+                let mut held = viewer.terminal.lock();
+                held.scroll_viewport_up(1 + dice.below(30));
+                let output = dice.output(MORE_THAN_A_VIEWER_MAY_OWE);
+                dice.write_in_pieces(&mut host.program, &output);
+                drop(held);
+                let bytes = dice.below(MORE_THAN_A_VIEWER_MAY_OWE);
+                let output = dice.output(bytes);
+                dice.write_in_pieces(&mut host.program, &output);
+                viewer.terminal.lock().scroll_viewport_to_bottom();
+            }
             _ => {
                 let bytes = dice.below(3000);
                 let output = dice.output(bytes);
@@ -462,30 +487,11 @@ fn wait_for_the_whole_history(host: &HostPane, viewer: &Viewer) {
     wait_until("the history", || viewer.history_rows() == rows);
 }
 
-#[test]
-fn typing_after_a_repaint_keeps_the_view_at_the_bottom() {
-    let mut host = HostPane::start();
-    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
-    host.host.history_is_withheld.store(true, Ordering::Release);
-
-    let mut held = viewer.terminal.lock();
-    held.scroll_viewport_up(50);
-    write_little_text_in_many_bytes(&mut host.program);
-    drop(held);
-    host.wait_until_seen_by(&viewer);
-
-    assert!(viewer.handle.send_input(b"x".to_vec()));
-    viewer.terminal.lock().scroll_viewport_to_bottom();
-    let typed = host.typed.recv_timeout(PATIENCE).unwrap();
-    assert_eq!(typed.as_ref(), b"x");
-    host.host
-        .history_is_withheld
-        .store(false, Ordering::Release);
-    wait_for_the_whole_history(&host, &viewer);
-    host.program.write(b"$ ");
-    host.wait_until_seen_by(&viewer);
-    assert_eq!(viewer.terminal.lock().viewport_offset(), 0);
-    viewer.leave();
+fn wait_until_the_history_is_merged(viewer: &Viewer) {
+    wait_until("the history is merged", || {
+        let generation = viewer.handle.generation.load(Ordering::Acquire);
+        has_merged_history(&viewer.handle.scrollback, generation)
+    });
 }
 
 fn repaint_with(host: &mut HostPane, viewer: &Viewer, lines: &str) {
@@ -499,37 +505,65 @@ fn repaint_with(host: &mut HostPane, viewer: &Viewer, lines: &str) {
 }
 
 #[test]
-fn a_repaint_moves_no_line_that_is_read_and_the_history_comes_when_the_reading_ends() {
+fn after_a_flood_at_the_bottom_the_screen_and_then_the_history_of_the_host_come_back() {
     let mut host = HostPane::start();
-    host.program.write("the same\r\n".repeat(100).as_bytes());
     let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
-    viewer.terminal.lock().scroll_viewport_up(190);
-    let screen = || {
-        let terminal = viewer.terminal.lock();
-        let rows = 0..terminal.size.rows;
-        rows.map(|y| row_text(&terminal, y)).collect::<Vec<_>>()
-    };
-    let read = screen();
-    assert!(read.iter().any(|row| row == "the same"), "{read:?}");
-    assert!(read.iter().any(|row| row == "old 3"), "{read:?}");
-
-    for time in 1..=5 {
-        repaint_with(&mut host, &viewer, "another line\r\n");
-        assert_eq!(screen(), read, "repaint {time}");
-    }
-    let fetched = host.host.histories_given.load(Ordering::Acquire);
-    let quiet_since = Instant::now();
-    wait_until(
-        "more than the calm after which a history is fetched",
-        || quiet_since.elapsed() > 2 * CALM_BEFORE_HISTORY,
-    );
-    assert_eq!(host.host.histories_given.load(Ordering::Acquire), fetched);
-    assert_eq!(screen(), read);
-
-    viewer.terminal.lock().scroll_viewport_to_bottom();
+    let missed: String = (0..500).map(|n| format!("missed {n}\r\n")).collect();
+    repaint_with(&mut host, &viewer, &missed);
     wait_for_the_whole_history(&host, &viewer);
-    let whole = host.terminal.lock().scrollback_text();
-    assert_eq!(viewer.terminal.lock().scrollback_text(), whole);
+    assert_eq!(
+        viewer.terminal.lock().scrollback_text(),
+        host.terminal.lock().scrollback_text()
+    );
+    viewer.leave();
+}
+
+fn flood_while_the_viewer_reads(host: &mut HostPane, viewer: &Viewer) {
+    let before = host.host.repaints.load(Ordering::Acquire);
+    let held = viewer.terminal.lock();
+    write_little_text_in_many_bytes(&mut host.program);
+    drop(held);
+    wait_until("the repaint is on its way", || {
+        host.host.repaints.load(Ordering::Acquire) == before + 1
+    });
+    for part in 0..50 {
+        let line = format!("\x1b[3{}mflood {part}\r\n", part % 8);
+        host.program.write(line.repeat(20).as_bytes());
+    }
+}
+
+fn assert_the_screen_stays(viewer: &Viewer, read: &[String]) {
+    let since = Instant::now();
+    wait_until("the screen stayed for a while", || {
+        assert_eq!(viewer.screen(), read);
+        since.elapsed() > 2 * CALM_BEFORE_HISTORY
+    });
+}
+
+#[test]
+fn a_flood_changes_nothing_that_is_read_until_the_reader_is_at_the_bottom_again() {
+    let mut host = HostPane::start();
+    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+    for time in 1..=2 {
+        viewer.terminal.lock().scroll_viewport_up(20);
+        let read = viewer.screen();
+        let fetched = host.host.histories_given.load(Ordering::Acquire);
+
+        flood_while_the_viewer_reads(&mut host, &viewer);
+        assert!(viewer.handle.send_input(b"x".to_vec()));
+        let typed = host.typed.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(typed.as_ref(), b"x");
+        assert_the_screen_stays(&viewer, &read);
+        assert_eq!(host.host.repaints.load(Ordering::Acquire), 2 * time - 1);
+        assert_eq!(host.host.histories_given.load(Ordering::Acquire), fetched);
+
+        viewer.terminal.lock().scroll_viewport_to_bottom();
+        host.wait_until_seen_by(&viewer);
+        assert_eq!(host.host.repaints.load(Ordering::Acquire), 2 * time);
+        host.program.write(b"$ ");
+        host.wait_until_seen_by(&viewer);
+        wait_for_the_whole_history(&host, &viewer);
+    }
     viewer.leave();
 }
 
@@ -551,155 +585,70 @@ fn a_window_that_grows_before_the_history_is_back_shows_what_the_host_shows() {
     viewer.leave();
 }
 
-fn colours_of_the_history(terminal: &Mutex<Terminal>) -> Vec<(String, noa_core::Color)> {
-    let terminal = terminal.lock();
-    (0..terminal.primary.scrollback_len())
-        .filter_map(|y| terminal.primary.absolute_row(y))
-        .map(|row| {
-            let text: String = row.cells.iter().map(|cell| cell.ch).collect();
-            (text, row.cells[0].fg)
-        })
-        .collect()
-}
-
-fn wait_until_no_gap_is_left(viewer: &Viewer) {
-    wait_until("the gap in the history is filled", || {
-        !viewer.terminal.lock().has_history_gap()
-    });
-}
-
 #[test]
-fn a_history_longer_than_one_fetch_keeps_its_rows_and_their_colours() {
-    let mut host = HostPane::start();
-    let viewer = host.view();
-    let words = "words ".repeat(10);
-    for part in 0..50 {
-        let lines = (0..100).map(|n| {
-            let n = part * 100 + n;
-            format!("\x1b[3{}m{n:>6} {words}\r\n", n % 8)
-        });
-        host.program.write(lines.collect::<String>().as_bytes());
-        host.wait_until_seen_by(&viewer);
-    }
-    let text = host.terminal.lock().scrollback_text().unwrap();
-    assert!(text.len() > noa_ipc::protocol::DEFAULT_TEXT_MAX_BYTES);
-
-    repaint_with(&mut host, &viewer, "");
-    wait_until_no_gap_is_left(&viewer);
-    assert_eq!(
-        colours_of_the_history(&viewer.terminal)[..4900],
-        colours_of_the_history(&host.terminal)[..4900]
-    );
-    assert_eq!(
-        viewer.terminal.lock().scrollback_text(),
-        host.terminal.lock().scrollback_text()
-    );
-
-    for rows in [30, 45] {
-        viewer.resize_as_the_window_does(GridSize::new(80, rows));
-        host.wait_until_seen_by(&viewer);
-    }
-    wait_until_no_gap_is_left(&viewer);
-    assert_eq!(
-        viewer.terminal.lock().scrollback_text(),
-        host.terminal.lock().scrollback_text()
-    );
-    viewer.leave();
-}
-
-#[test]
-fn a_window_that_grows_while_the_end_of_the_history_is_read_keeps_the_line_that_is_read() {
+fn a_window_that_changes_its_size_during_a_flood_keeps_the_line_that_is_read() {
     let mut host = HostPane::start();
     let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
     viewer.terminal.lock().set_keeps_view_on_resize(true);
-    viewer.terminal.lock().scroll_viewport_up(2);
+    viewer.terminal.lock().scroll_viewport_up(50);
     let top = || row_text(&viewer.terminal.lock(), 0);
     let read = top();
-    assert_eq!(read, "old 175");
+    assert_eq!(read, "old 127");
 
-    let missed: String = (0..40).map(|n| format!("missed {n}\r\n")).collect();
-    repaint_with(&mut host, &viewer, &missed);
-    assert_eq!(top(), read);
-    for (cols, rows) in [(80, 30), (100, 36)] {
-        viewer.resize_as_the_window_does(GridSize::new(cols, rows));
-        assert_eq!(top(), read);
-        host.wait_until_seen_by(&viewer);
+    flood_while_the_viewer_reads(&mut host, &viewer);
+    for (cols, rows) in [(80, 30), (100, 36), (60, 20)] {
+        let size = GridSize::new(cols, rows);
+        viewer.resize_as_the_window_does(size);
+        wait_until("the resize reaches the host", || {
+            host.terminal.lock().size == size
+        });
         assert_eq!(top(), read);
     }
+    assert_eq!(host.host.repaints.load(Ordering::Acquire), 1);
 
     viewer.terminal.lock().scroll_viewport_to_bottom();
-    wait_until_no_gap_is_left(&viewer);
-    assert_eq!(
-        viewer.terminal.lock().scrollback_text(),
-        host.terminal.lock().scrollback_text()
-    );
+    host.wait_until_seen_by(&viewer);
     viewer.leave();
 }
 
 #[test]
-fn a_history_that_the_host_cleared_in_dropped_output_goes_here_too() {
-    for (cleared, after) in [
-        ("\x1bc", ""),
-        ("\x1bc", "\r\nbuilt\r\n"),
-        ("\x1b[H\x1b[2J\x1b[3J", "\r\nbuilt\r\n"),
-    ] {
+fn a_new_width_keeps_the_selection_unless_rows_were_dropped_that_are_not_back_yet() {
+    for after_a_flood in [false, true] {
         let mut host = HostPane::start();
-        let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
-        repaint_with(&mut host, &viewer, &format!("{cleared}{after}"));
-        assert_eq!(viewer.history_rows(), 0);
+        host.program.write("the same\r\n".repeat(5000).as_bytes());
+        host.program.write(b"$ ");
+        let viewer = host.view();
+        if after_a_flood {
+            repaint_with(&mut host, &viewer, "$ ");
+        }
+        wait_for_the_whole_history(&host, &viewer);
+        wait_until_the_history_is_merged(&viewer);
+        let repaints = host.host.repaints.load(Ordering::Acquire);
+        assert_eq!(repaints > 0, after_a_flood);
 
-        let after = after.repeat(20);
-        host.program.write(after.as_bytes());
-        host.wait_until_seen_by(&viewer);
-        assert_eq!(
-            viewer.terminal.lock().scrollback_text(),
-            host.terminal.lock().scrollback_text()
-        );
+        let rows = viewer.history_rows();
+        viewer.terminal.lock().set_keeps_view_on_resize(true);
+        let points = [(2, rows - 100), (5, rows - 90)].map(|(x, y)| SelectionPoint::new(x, y));
+        viewer.terminal.lock().set_selection(points[0], points[1]);
+        let selected = viewer.terminal.lock().primary.selection;
+        let text = viewer.terminal.lock().selected_text();
+        assert!(text.as_ref().is_some_and(|text| text.contains("the same")));
+        for cols in [100, 60, 120, 80] {
+            let size = GridSize::new(cols, SIZE.rows);
+            viewer.resize_as_the_window_does(size);
+            wait_until("the resize reaches the host", || {
+                host.terminal.lock().size == size
+            });
+            host.program.write(b"$ ");
+            host.wait_until_seen_by(&viewer);
+            let shown = viewer.terminal.lock();
+            assert_eq!(shown.primary.scrollback_len(), rows, "{cols} columns");
+            assert_eq!(shown.primary.selection, selected, "{cols} columns");
+            assert_eq!(shown.selected_text(), text, "{cols} columns");
+        }
+        assert_eq!(host.host.repaints.load(Ordering::Acquire), repaints);
         viewer.leave();
     }
-}
-
-#[test]
-fn a_clear_that_the_viewer_has_seen_costs_it_nothing_at_the_next_repaint() {
-    let mut host = HostPane::start();
-    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
-    host.program.write(b"\x1b[3J");
-    for n in 0..100 {
-        host.program
-            .write(format!("\x1b[32mseen {n}\r\n").as_bytes());
-    }
-    host.wait_until_seen_by(&viewer);
-    let seen = colours_of_the_history(&viewer.terminal);
-    repaint_with(&mut host, &viewer, "");
-    assert_eq!(colours_of_the_history(&viewer.terminal), seen);
-    viewer.leave();
-}
-
-#[test]
-fn an_empty_history_of_an_empty_host_needs_no_second_fetch() {
-    let nothing = RemoteScrollbackSnapshot {
-        text: String::new(),
-        truncated: false,
-    };
-    let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
-    assert!(merge_scrollback_snapshot(&terminal, &nothing));
-    noa_vt::Stream::new().feed(b"$ ", &mut *terminal.lock());
-    assert!(!merge_scrollback_snapshot(&terminal, &nothing));
-}
-
-#[test]
-fn a_fetch_that_begins_below_the_gap_ends_the_wait_for_it() {
-    let lines: String = (0..100).map(|n| format!("line {n}\r\n")).collect();
-    let mut terminal = Terminal::new(SIZE);
-    noa_vt::Stream::new().feed(lines.as_bytes(), &mut terminal);
-    let newest_part = RemoteScrollbackSnapshot {
-        text: terminal.scrollback_text().unwrap()[300..].to_string(),
-        truncated: true,
-    };
-    let before = terminal.scrollback_text();
-    let terminal = Arc::new(Mutex::new(terminal));
-    assert!(merge_scrollback_snapshot(&terminal, &newest_part));
-    assert_eq!(terminal.lock().scrollback_text(), before);
 }
 
 #[test]
@@ -800,6 +749,7 @@ fn applied_output_is_reported_every_32_kib_however_it_arrives() {
         &AtomicBool::new(false),
         &Arc::new(Mutex::new(None)),
         &AtomicU64::new(DISCONNECTED_GENERATION),
+        &AtomicU64::new(0),
         &crossbeam_channel::bounded(1).0,
         &Mutex::new(SIZE),
         SIZE,
@@ -887,12 +837,7 @@ fn sleep_until(then: Instant) {
 
 fn last_change_of_the_screen(viewer: &Viewer, shows_the_end: impl Fn(&str) -> bool) -> Instant {
     const STILL: Duration = Duration::from_millis(250);
-    let screen = || {
-        let terminal = viewer.terminal.lock();
-        let rows = 0..terminal.size.rows;
-        rows.map(|y| row_text(&terminal, y) + "\n")
-            .collect::<String>()
-    };
+    let screen = || viewer.screen().join("\n") + "\n";
     let deadline = Instant::now() + PATIENCE;
     let mut shown = screen();
     let mut changed_at = Instant::now();
@@ -926,14 +871,14 @@ fn an_interrupt_stops_a_flood_of_one_letter_lines_that_is_seen_over_a_slow_line(
 }
 
 fn interrupt_over_a_slow_line(flood: &str) {
-    const TIMES: u32 = 10;
+    const TIMES: usize = 10;
     let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
         size: SIZE,
         command: Some(vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
-                "trap : INT; n=0; while :; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; read line; done"
+                "trap : INT; n=0; echo ready; while read line; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; done"
             ),
         ]),
         ..noa_pty::PtyConfig::default()
@@ -985,15 +930,20 @@ fn interrupt_over_a_slow_line(flood: &str) {
         }
     });
 
+    wait_until_the_history_is_merged(&viewer);
     let mut took = Vec::new();
     for time in 1..=TIMES {
-        std::thread::sleep(Duration::from_millis(300) + Duration::from_millis(13) * time);
+        let repaints = host.repaints.load(Ordering::Acquire);
+        assert!(viewer.handle.send_input(b"\r".to_vec()));
+        wait_until("the line is full of the output of this round", || {
+            host.repaints.load(Ordering::Acquire) > repaints + 2
+                && !viewer.screen().iter().any(|row| row.starts_with("stopped"))
+        });
         let pressed = Instant::now();
         assert!(viewer.handle.send_input(vec![3]));
         let end = format!("stopped {time}\n");
         let changed = last_change_of_the_screen(&viewer, |screen| screen.contains(&end));
         took.push(changed.saturating_duration_since(pressed));
-        assert!(viewer.handle.send_input(b"\r".to_vec()));
     }
     println!("from the interrupt to the last change of the screen: {took:?}");
 

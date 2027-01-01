@@ -489,6 +489,8 @@ pub(crate) fn spawn_waiter(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
 
     #[derive(Debug)]
@@ -667,7 +669,7 @@ mod tests {
         )
         .expect("spawn reader");
         let gate = handle.gate();
-        gate.limit_read_ahead(Some(4));
+        gate.limit_read_ahead(NonZeroUsize::new(4));
         for step in [b"ab".as_slice(), b"cd", b"ef"] {
             step_tx.send(ReadStep::Data(step)).unwrap();
         }

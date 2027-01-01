@@ -221,9 +221,7 @@ impl Screen {
             // rebuilding every logical line here would scan and repack the
             // entire history for a one-row growth, and could discard a
             // wide-wrap filler even though the columns have not changed.
-            let below_the_gap = self.scrollback.len() - self.rows_above_the_last_gap();
-            let wanted = usize::from(rows - self.rows).min(below_the_gap);
-            let mut grid = self.scrollback.take_tail(wanted);
+            let mut grid = self.scrollback.take_tail(usize::from(rows - self.rows));
             let pulled = grid.len() as u16;
             grid.append(self.grid.canonicalize());
             grid.resize_with(usize::from(rows), || Row::new(cols));
@@ -428,10 +426,6 @@ impl Screen {
                 .map_or(0, |r| r.new_base);
             grid_start = grid_start.max(old_top);
         }
-        let gaps = self.gaps_after_reflow(&line_remaps);
-        if let Some(last) = gaps.last() {
-            grid_start = grid_start.max(last.row);
-        }
         let grid_end = (grid_start + target_rows).min(reflowed_len);
 
         // Reflow trimming does not bump `rows_evicted` (pre-existing quirk:
@@ -459,7 +453,6 @@ impl Screen {
         }
 
         self.reanchor_placements_after_reflow(&line_remaps, grid_start, grid_end);
-        self.put_gaps_back(gaps, grid_start.saturating_sub(self.scrollback.len()));
 
         self.cursor.x = cursor_position.x.min(cols - 1);
         self.cursor.y = cursor_row.saturating_sub(grid_start).min(target_rows - 1) as u16;

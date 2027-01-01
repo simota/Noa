@@ -23,7 +23,7 @@ use crate::osc::{
     Notification, Osc52Policy, ProgressCue, ProgressUpdate, PromptClickEvents, TerminalColors,
     TerminalProgress,
 };
-use crate::screen::{FetchedHistory, HistoryAtRepaint, HistoryExtent, Screen};
+use crate::screen::Screen;
 use crate::search::SearchMatch;
 use crate::selection::SelectionPoint;
 use crate::snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
@@ -84,7 +84,6 @@ pub struct Terminal {
     /// output they would bypass printing or override the user's configured
     /// cursor style.
     seed_input: bool,
-    resets_keep_links: bool,
     /// Window title from OSC 0/2 (stored; unused by the inc-1 renderer).
     pub title: String,
     /// The cwd a title set by OSC 0/2 is bound to — a staleness fingerprint.
@@ -277,7 +276,6 @@ impl Terminal {
             charset: CharsetState::default(),
             rep_source: None,
             seed_input: false,
-            resets_keep_links: false,
             title: String::new(),
             title_cwd: None,
             title_set_since_cwd_report: false,
@@ -365,31 +363,6 @@ impl Terminal {
     /// program output (`false`, the default); see [`Self::synthetic_seed`].
     pub fn set_seed_input(&mut self, seed: bool) {
         self.seed_input = seed;
-    }
-
-    pub fn repaint(
-        &mut self,
-        stream: &mut noa_vt::Stream,
-        seed: &[u8],
-        seed_size: GridSize,
-        history: HistoryAtRepaint,
-    ) {
-        let kept = (history == HistoryAtRepaint::Kept).then(|| self.primary.take_history());
-        let size = self.size;
-        if size != seed_size {
-            self.resize(seed_size);
-        }
-        self.resets_keep_links = kept.is_some();
-        self.set_seed_input(true);
-        stream.feed(seed, self);
-        self.set_seed_input(false);
-        self.resets_keep_links = false;
-        if size != seed_size {
-            self.resize(size);
-        }
-        if let Some(kept) = kept {
-            self.primary.put_history_back_above_a_gap(kept);
-        }
     }
 
     /// Map a printed character through the active character set and
@@ -592,44 +565,6 @@ impl Terminal {
             }
         }
         inserted
-    }
-
-    pub fn has_history_gap(&self) -> bool {
-        self.primary.has_history_gap()
-    }
-
-    pub fn text_below_the_history_gap(&self) -> Option<String> {
-        self.primary.text_below_the_gap()
-    }
-
-    pub fn history_clears(&self) -> u64 {
-        self.primary.history_clears()
-    }
-
-    pub fn leave_history_gaps_open(&mut self) {
-        self.primary.forget_history_gaps();
-    }
-
-    pub fn complete_history(
-        &mut self,
-        text: &str,
-        above_the_rows_here: usize,
-        extent: HistoryExtent,
-    ) {
-        if !self.primary.has_history_gap() {
-            let above = &text[..above_the_rows_here];
-            self.prepend_scrollback_text(above, !above.is_empty() && !above.ends_with('\n'));
-            return;
-        }
-        self.invalidate_grid_coordinate_space();
-        let moved = self.primary.fill_history_gaps(FetchedHistory {
-            text,
-            above_the_rows_here,
-            extent,
-        });
-        for mark in &mut self.shell_marks {
-            mark.point.y = mark.point.y.saturating_add_signed(moved);
-        }
     }
 
     /// Serialize the newest rows of the **primary** screen into a

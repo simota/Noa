@@ -294,8 +294,9 @@ impl<A: AttachTransport> AttachTransport for AttachOverRoute<'_, A> {
         self.attach.bytes_until_acknowledgement()
     }
 
-    fn ask_for_a_repaint(&mut self) -> Result<(), TransportFailure> {
-        self.attach_if_route_holds()?.ask_for_a_repaint()
+    fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?
+            .ask_for_a_repaint(unapplied_bytes)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {

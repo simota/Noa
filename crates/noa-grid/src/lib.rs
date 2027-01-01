@@ -53,10 +53,7 @@ pub use osc::{
     TerminalProgress, local_file_uri_path,
 };
 pub use path::{PathMatch, detect_path_at_column};
-pub use screen::{
-    HistoryAtRepaint, HistoryExtent, KittyParent, KittyPlacement, Screen, VisibleKittyPlacement,
-    kitty_image_size, suffix_prefix_overlap,
-};
+pub use screen::{KittyParent, KittyPlacement, Screen, VisibleKittyPlacement, kitty_image_size};
 pub use search::{SearchAnchor, SearchMatch, SearchState};
 pub use selection::{Selection, SelectionPoint, SelectionSnapshot};
 pub use snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};

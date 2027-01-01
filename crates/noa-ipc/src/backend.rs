@@ -43,7 +43,6 @@ pub enum Reseed {
         bytes: Vec<u8>,
         cols: u16,
         rows: u16,
-        clears_history: bool,
     },
     TerminalIsInsideASequenceNoSeedCarries,
 }

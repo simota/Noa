@@ -30,7 +30,7 @@ pub mod widget;
 
 pub use attach::{
     ATTACH_BACKPRESSURE_TIMEOUT, ATTACH_OUTPUT_CAPACITY_BYTES, ATTACH_TOKEN_TTL,
-    ATTACH_UNACKNOWLEDGED_LIMIT_BYTES, AttachDelivery, AttachOutputError, AttachOutputSender,
+    ATTACH_UNACKNOWLEDGED_LIMIT_BYTES, AttachOutputError, AttachOutputSender,
 };
 pub use auth::{Scope, ScopeSet, constant_time_eq, load_or_create_token};
 pub use backend::{GridResult, IpcBackend, PaneRef, Reseed, SpawnTarget, TextResult, WindowRef};

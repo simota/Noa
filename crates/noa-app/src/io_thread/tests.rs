@@ -1,5 +1,3 @@
-use noa_ipc::{AttachDelivery, AttachOutputError};
-
 use super::*;
 
 fn test_overview_publish() -> OverviewPublish {
@@ -110,16 +108,12 @@ struct RecordingRawOutput {
 }
 
 impl RawAttachOutput for RecordingRawOutput {
-    fn send_unless_repainted_since(
-        &self,
-        _repaints: u64,
-        bytes: Vec<u8>,
-    ) -> Result<AttachDelivery, AttachOutputError> {
+    fn send_unless_repainted_since(&self, _repaints: u64, bytes: Vec<u8>) -> bool {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(AttachOutputError::Closed);
+            return false;
         }
         self.chunks.lock().push(bytes);
-        Ok(AttachDelivery::Queued)
+        true
     }
 
     fn close(&self) {
@@ -214,14 +208,10 @@ struct BlockingRawOutput {
 }
 
 impl RawAttachOutput for BlockingRawOutput {
-    fn send_unless_repainted_since(
-        &self,
-        _repaints: u64,
-        _bytes: Vec<u8>,
-    ) -> Result<AttachDelivery, AttachOutputError> {
+    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
         self.entered.wait();
         self.release.wait();
-        Ok(AttachDelivery::Queued)
+        true
     }
 
     fn close(&self) {}
@@ -305,11 +295,7 @@ fn raw_attach_late_registration_cannot_replace_a_newer_generation() {
     );
 
     assert!(!newer.closed.load(Ordering::SeqCst));
-    let terminal = Terminal::new(GridSize::new(8, 2));
-    raw_attach
-        .sink(&terminal)
-        .unwrap()
-        .send(&raw_attach, b"live");
+    raw_attach.sink().unwrap().send(&raw_attach, b"live");
     assert_eq!(newer.chunks.lock().as_slice(), &[b"live".to_vec()]);
 }
 
@@ -359,12 +345,8 @@ fn raw_attach_pane_shutdown_rejects_every_later_generation() {
 struct FailedRawOutput;
 
 impl RawAttachOutput for FailedRawOutput {
-    fn send_unless_repainted_since(
-        &self,
-        _repaints: u64,
-        _bytes: Vec<u8>,
-    ) -> Result<AttachDelivery, AttachOutputError> {
-        Err(AttachOutputError::Closed)
+    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
+        false
     }
 
     fn close(&self) {}
@@ -385,7 +367,7 @@ fn raw_attach_backpressure_failure_detaches_the_generation() {
         &raw_attach,
     );
 
-    assert!(raw_attach.sink(&terminal.lock()).is_none());
+    assert!(raw_attach.sink().is_none());
     let (input, _rx) = input_channel();
     assert_eq!(raw_attach.queue_input(9, &input, b"stale"), Err(()));
 }

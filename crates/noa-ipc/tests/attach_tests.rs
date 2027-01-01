@@ -155,7 +155,6 @@ impl IpcBackend for TestBackend {
             bytes,
             cols: 80,
             rows: 24,
-            clears_history: false,
         })
     }
 
@@ -2164,9 +2163,7 @@ impl RecordViewer {
                 self.shown_records += 1;
                 self.raw.applied(record.len()).unwrap();
             }
-            Some(AttachOutput::Repaint {
-                seed, cols, rows, ..
-            }) => {
+            Some(AttachOutput::Repaint { seed, cols, rows }) => {
                 assert_eq!((cols, rows), (80, 24));
                 let seeded = usize::from_le_bytes(seed[..].try_into().unwrap());
                 assert!(seeded > self.shown_records, "the seed shows nothing new");
@@ -2309,7 +2306,7 @@ fn a_viewer_that_asks_for_it_gets_a_repaint_although_it_is_not_behind() {
     backend.write_record();
     viewer.apply_until(|viewer| viewer.shown_records == 1);
 
-    viewer.raw.ask_for_a_repaint().unwrap();
+    viewer.raw.ask_for_a_repaint(0).unwrap();
     let deadline = Instant::now() + PATIENCE;
     let repaint = loop {
         assert!(Instant::now() < deadline, "no repaint came");
@@ -2321,6 +2318,25 @@ fn a_viewer_that_asks_for_it_gets_a_repaint_although_it_is_not_behind() {
         panic!("{repaint:?}");
     };
     assert_eq!(seed, 1usize.to_le_bytes());
+}
+
+#[test]
+fn a_viewer_that_applied_nothing_gets_one_repaint_when_it_asks_for_it() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    let written = leave_behind(&backend);
+    let deadline = Instant::now() + PATIENCE;
+    let mut unapplied = 0;
+    while unapplied as u64 <= ATTACH_UNACKNOWLEDGED_LIMIT_BYTES {
+        unapplied += read_output(&mut viewer.raw, deadline).unwrap().len();
+    }
+
+    viewer.raw.ask_for_a_repaint(unapplied).unwrap();
+    viewer.apply_until(|viewer| viewer.shown_records == written);
+    backend.write_record();
+    viewer.apply_until(|viewer| viewer.shown_records == written + 1);
+    assert_eq!(viewer.repaints, 1);
 }
 
 #[test]

@@ -822,12 +822,6 @@ pub struct AttachRepaint {
     pub seed_bytes: u64,
     pub cols: u16,
     pub rows: u16,
-    #[serde(
-        rename = "clearsHistory",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub clears_history: bool,
 }
 
 pub(crate) fn parse_attach_frame<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {

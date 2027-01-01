@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -108,7 +109,7 @@ impl Drop for PtyData {
 /// consumer, replacing what event-count backpressure alone used to provide.
 ///
 /// The reader bills every queued chunk's bytes here ([`FlowGate::add`]) and
-/// parks once the total in flight crosses its budget ([`FlowGate::wait_below`]);
+/// parks once the total in flight crosses its budget ([`FlowGate::wait_for_room`]);
 /// the consumer credits bytes back simply by dropping the [`PtyData`]
 /// ([`FlowGate::sub`], via `Drop`). Counting *bytes* instead of channel slots
 /// matters because pty reads are tty-output-queue sized (a few KiB), so a
@@ -131,13 +132,15 @@ impl FlowGate {
         }
     }
 
-    pub(crate) fn limit_read_ahead(&self, bytes: Option<usize>) {
-        let bytes = bytes.unwrap_or(IN_FLIGHT_BYTE_BUDGET);
-        self.read_ahead.store(bytes, Ordering::Relaxed);
-    }
-
-    pub(crate) fn wait_for_room(&self) {
-        self.wait_below(self.read_ahead.load(Ordering::Relaxed));
+    pub(crate) fn limit_read_ahead(&self, bytes: Option<NonZeroUsize>) {
+        let limit = bytes.map_or(IN_FLIGHT_BYTE_BUDGET, NonZeroUsize::get);
+        if self.read_ahead.load(Ordering::Relaxed) == limit {
+            return;
+        }
+        let in_flight = self.bytes.lock();
+        self.read_ahead.store(limit, Ordering::Relaxed);
+        drop(in_flight);
+        self.below.notify_all();
     }
 
     /// Bytes currently queued between reader and consumer.
@@ -156,16 +159,17 @@ impl FlowGate {
         self.below.notify_all();
     }
 
-    /// Park until the in-flight total drops below `budget`. Wakes on every
-    /// consumer-side drop. A consumer that disappears entirely still releases
-    /// the reader: dropping the event `Receiver` discards its queued
-    /// `PtyData`s (crossbeam discards on receiver disconnect), each of which
-    /// credits this gate on drop; the reader's next `send` then observes the
-    /// disconnect and exits. The periodic timeout is a plain re-check, never
-    /// an escape — the budget is a hard cap.
-    pub(crate) fn wait_below(&self, budget: usize) {
+    /// Park until the in-flight total drops below the read-ahead limit. Wakes
+    /// on every consumer-side drop and every new limit. A consumer that
+    /// disappears entirely still releases the reader: dropping the event
+    /// `Receiver` discards its queued `PtyData`s (crossbeam discards on
+    /// receiver disconnect), each of which credits this gate on drop; the
+    /// reader's next `send` then observes the disconnect and exits. The
+    /// periodic timeout is a plain re-check, never an escape — the budget is a
+    /// hard cap.
+    pub(crate) fn wait_for_room(&self) {
         let mut bytes = self.bytes.lock();
-        while *bytes >= budget {
+        while *bytes >= self.read_ahead.load(Ordering::Relaxed) {
             let _ = self.below.wait_for(&mut bytes, Duration::from_secs(1));
         }
     }
@@ -249,6 +253,7 @@ mod tests {
     fn wait_below_parks_until_a_consumer_drop_crosses_the_budget() {
         let pool = Arc::new(ReadBufferPool::new(8, 1));
         let gate = Arc::new(FlowGate::new());
+        gate.limit_read_ahead(NonZeroUsize::new(8));
         gate.add(10);
         let chunk = PtyData::pooled(
             vec![b'x'; 16],
@@ -259,7 +264,7 @@ mod tests {
 
         let waiter = {
             let gate = Arc::clone(&gate);
-            std::thread::spawn(move || gate.wait_below(8))
+            std::thread::spawn(move || gate.wait_for_room())
         };
         // Not a strict proof of parking, but gives the waiter a chance to
         // reach the condvar before the credit lands.
@@ -271,5 +276,45 @@ mod tests {
         drop(chunk); // credits 10 -> level 0 < 8, wakes the waiter
         waiter.join().expect("waiter returns after the credit");
         assert_eq!(gate.level(), 0);
+    }
+
+    fn wait_elsewhere(gate: &Arc<FlowGate>) -> crossbeam_channel::Receiver<()> {
+        let gate = Arc::clone(gate);
+        let (found_room, room) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            gate.wait_for_room();
+            let _ = found_room.send(());
+        });
+        room
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(10);
+    const LONG_ENOUGH_TO_PARK: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn a_reader_that_waits_goes_on_when_its_limit_is_raised_or_removed() {
+        for new_limit in [NonZeroUsize::new(11), None] {
+            let gate = Arc::new(FlowGate::new());
+            gate.limit_read_ahead(NonZeroUsize::new(8));
+            gate.add(10);
+            let room = wait_elsewhere(&gate);
+            assert!(room.recv_timeout(LONG_ENOUGH_TO_PARK).is_err());
+
+            gate.limit_read_ahead(new_limit);
+            room.recv_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("still waits with the limit {new_limit:?}"));
+        }
+    }
+
+    #[test]
+    fn the_smallest_limit_lets_the_reader_go_on_when_nothing_is_in_flight() {
+        let gate = Arc::new(FlowGate::new());
+        gate.limit_read_ahead(Some(NonZeroUsize::MIN));
+        wait_elsewhere(&gate).recv_timeout(PATIENCE).unwrap();
+        gate.add(1);
+        let room = wait_elsewhere(&gate);
+        assert!(room.recv_timeout(LONG_ENOUGH_TO_PARK).is_err());
+        gate.sub(1);
+        room.recv_timeout(PATIENCE).unwrap();
     }
 }

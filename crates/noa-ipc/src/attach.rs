@@ -420,12 +420,6 @@ fn random_token() -> String {
     token
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttachDelivery {
-    Queued,
-    LeftOut,
-}
-
 struct Acknowledged {
     given_bytes: u64,
     applied_bytes: u64,
@@ -559,7 +553,7 @@ impl AttachOutputSender {
         &self,
         repaints: u64,
         bytes: Vec<u8>,
-    ) -> Result<AttachDelivery, AttachOutputError> {
+    ) -> Result<(), AttachOutputError> {
         self.enqueue(Some(repaints), bytes, ATTACH_BACKPRESSURE_TIMEOUT)
     }
 
@@ -579,7 +573,7 @@ impl AttachOutputSender {
     }
 
     pub fn send_timeout(&self, bytes: Vec<u8>, timeout: Duration) -> Result<(), AttachOutputError> {
-        self.enqueue(None, bytes, timeout).map(|_| ())
+        self.enqueue(None, bytes, timeout)
     }
 
     fn enqueue(
@@ -587,9 +581,9 @@ impl AttachOutputSender {
         taken_in_after: Option<u64>,
         bytes: Vec<u8>,
         timeout: Duration,
-    ) -> Result<AttachDelivery, AttachOutputError> {
+    ) -> Result<(), AttachOutputError> {
         if bytes.is_empty() {
-            return Ok(AttachDelivery::Queued);
+            return Ok(());
         }
         if bytes.len() > ATTACH_OUTPUT_CAPACITY_BYTES {
             self.close();
@@ -607,19 +601,19 @@ impl AttachOutputSender {
                 let is_in_the_last_seed =
                     taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints);
                 if is_in_the_last_seed || !acknowledged.admits(queued) {
-                    return Ok(AttachDelivery::LeftOut);
+                    return Ok(());
                 }
                 state.queued_bytes += bytes.len();
                 state.queue.push_back(bytes);
                 self.inner.wake_parked(&mut state);
-                return Ok(AttachDelivery::Queued);
+                return Ok(());
             }
             if state.queued_bytes + bytes.len() <= ATTACH_OUTPUT_CAPACITY_BYTES {
                 state.queued_bytes += bytes.len();
                 state.queue.push_back(bytes);
                 self.inner.readable.notify_one();
                 self.inner.wake_parked(&mut state);
-                return Ok(AttachDelivery::Queued);
+                return Ok(());
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());

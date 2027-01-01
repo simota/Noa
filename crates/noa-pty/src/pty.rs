@@ -1,6 +1,7 @@
 //! [`Pty`] — owns the PTY master, spawns the child, and wires up the
 //! reader/waiter threads.
 
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -238,7 +239,7 @@ impl Pty {
         &self.event_rx
     }
 
-    pub fn limit_read_ahead(&self, bytes: Option<usize>) {
+    pub fn limit_read_ahead(&self, bytes: Option<NonZeroUsize>) {
         self.gate.limit_read_ahead(bytes);
     }
 

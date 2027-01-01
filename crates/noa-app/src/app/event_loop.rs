@@ -643,6 +643,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "macos")]
         self.sync_macos_close_menu_label();
         self.install_global_hotkey_if_needed();
+        let native_mirror_close_deadline = self.tick_native_mirror_closes(event_loop);
         // Keep the AppleScript snapshot fresh for synchronous property reads
         // (a no-op when the bridge was never installed).
         self.sync_applescript_snapshot();
@@ -719,6 +720,7 @@ impl ApplicationHandler<UserEvent> for App {
             permission_panel_deadline,
             held_remote_request_deadline,
             remote_layout_deadline,
+            native_mirror_close_deadline,
             mirror_divider_deadline,
         ]
         .into_iter()
@@ -888,7 +890,7 @@ impl App {
             WindowEvent::CloseRequested
                 if self.window_tab_hosting(window_id) == Some(sidebar::TabHosting::Native) =>
             {
-                self.request_close_tab(event_loop, window_id)
+                self.request_close_native_tab(event_loop, window_id)
             }
             WindowEvent::CloseRequested => self.request_close_window_of(event_loop, window_id),
             WindowEvent::RedrawRequested => self.redraw(window_id),

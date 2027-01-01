@@ -431,3 +431,25 @@ fn a_question_stays_unless_it_would_close_what_was_changed_from_afar() {
         assert_eq!(session.message, "Close it?", "{name}");
     }
 }
+
+fn typed(text: &str) -> Key {
+    Key::Character(text.into())
+}
+
+#[test]
+fn a_close_question_takes_the_keys_it_always_took() {
+    let answers = [
+        (Key::Named(NamedKey::Enter), Some((true, false))),
+        (typed("y"), Some((true, false))),
+        (Key::Named(NamedKey::Escape), Some((false, false))),
+        (typed("N"), Some((false, false))),
+        (typed("a"), None),
+        (typed("x"), None),
+        (Key::Named(NamedKey::Shift), None),
+    ];
+    for (name, action) in close_questions() {
+        for (key, answer) in &answers {
+            assert_eq!(action.answer_to(key), *answer, "{name}: {key:?}");
+        }
+    }
+}

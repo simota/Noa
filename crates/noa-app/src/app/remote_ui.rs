@@ -153,7 +153,9 @@ fn client_problem(error: &noa_ipc::ClientError) -> Cow<'static, str> {
             };
         }
         ClientError::Timeout(_) => "the device did not answer in time",
-        ClientError::Rpc { .. } => "the device refused it",
+        ClientError::Rpc { .. } | ClientError::LastPane | ClientError::ProgramsRunning { .. } => {
+            "the device refused it"
+        }
         ClientError::Protocol(_) | ClientError::MessageTooBig(_) => {
             "the device answered in a way that this Noa does not understand"
         }
@@ -2302,6 +2304,7 @@ mod tests {
                 rows: 24,
             }),
             title: (*title).to_owned(),
+            unlisted_splits: false,
             window_id: panes[0].into(),
         };
         WindowLayout {

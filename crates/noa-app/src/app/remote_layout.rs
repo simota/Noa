@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noa_ipc::layout::{
-    FloatAction, FloatLayout, FloatState as WireFloatState, LayoutApplied, LayoutChange,
-    LayoutNode, PaneSide, SplitChild, SplitOrientation as WireOrientation, TabLayout, WindowLayout,
+    ClosingPane, ClosingPaneKind, FloatAction, FloatLayout, FloatState as WireFloatState,
+    LayoutApplied, LayoutChange, LayoutNode, PaneSide, SplitChild,
+    SplitOrientation as WireOrientation, TabLayout, WindowLayout,
 };
 use noa_ipc::{IpcError, WireId};
 
@@ -271,6 +272,7 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
         operated_by: tab.operated_by(),
         root,
         title: tab.title(),
+        unlisted_splits: !every_split_is_listed(tab, tab.root()),
         window_id: u64::from(tab.window()).into(),
     })
 }
@@ -306,6 +308,15 @@ fn wire_node(
             }),
             (first, second) => first.or(second),
         },
+    }
+}
+
+fn every_split_is_listed(tab: &impl LiveTab, tree: &SplitTree) -> bool {
+    match tree {
+        SplitTree::Leaf { pane } => tab.attachable_grid(*pane).is_some(),
+        SplitTree::Split { first, second, .. } => {
+            every_split_is_listed(tab, first) && every_split_is_listed(tab, second)
+        }
     }
 }
 
@@ -596,6 +607,50 @@ impl RemoteLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closes {
+    Pane(WindowId, PaneId),
+    Tab(WindowId),
+}
+
+impl Closes {
+    fn for_pane(window: WindowId, pane: PaneId, is_float: bool, splits: usize) -> Self {
+        if close_targets_pane(is_float, splits) {
+            Self::Pane(window, pane)
+        } else {
+            Self::Tab(window)
+        }
+    }
+}
+
+trait ClosingHost {
+    fn ordinary_tab_count(&self) -> usize;
+    fn panes_ending_with(&self, closes: Closes) -> Vec<ClosingPane>;
+}
+
+fn close_from_afar<H: ClosingHost>(
+    host: &mut H,
+    closes: Closes,
+    confirmed: Option<&[ClosingPane]>,
+    carry_out: impl FnOnce(&mut H),
+) -> Result<(), IpcError> {
+    if matches!(closes, Closes::Tab(_)) && host.ordinary_tab_count() <= 1 {
+        return Err(IpcError::LastPane);
+    }
+    let panes = host.panes_ending_with(closes);
+    let is_agreed = match confirmed {
+        Some(named) => panes
+            .iter()
+            .all(|pane| named.iter().any(|known| known.pane_id == pane.pane_id)),
+        None => !panes.iter().any(|pane| pane.running),
+    };
+    if !is_agreed {
+        return Err(IpcError::ProgramsRunning { panes });
+    }
+    carry_out(host);
+    Ok(())
+}
+
 fn direction_of(side: PaneSide) -> Direction {
     match side {
         PaneSide::Left => Direction::Left,
@@ -738,6 +793,10 @@ impl App {
                 let (from, to) = (pane_id, target_pane_id);
                 self.move_pane_remotely(event_loop, group, from, to, edge)?
             }
+            LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
+            } => self.swap_panes_remotely(group, pane_id, target_pane_id)?,
             LayoutChange::SetTitle { window_id, title } => {
                 let window = self.remote_layout.tab(group, window_id)?;
                 let title: String = title
@@ -783,8 +842,51 @@ impl App {
                     .ok_or_else(|| IpcError::Internal("failed to spawn a pane".to_string()))?;
                 return Ok(Some((window, created)));
             }
+            LayoutChange::ClosePane {
+                pane_id,
+                confirmed,
+                named,
+            } => {
+                let (window, pane) = self.pane_in_group(group, pane_id)?;
+                let state = self
+                    .windows
+                    .get(&window)
+                    .filter(|state| {
+                        let surface = state.surfaces.get(&pane);
+                        surface.is_some_and(|surface| !surface.is_remote())
+                    })
+                    .ok_or(IpcError::UnknownPane)?;
+                let closes =
+                    Closes::for_pane(window, pane, state.is_float(pane), state.pane_count());
+                self.close_remotely(event_loop, closes, confirmed.then_some(&named))?;
+            }
+            LayoutChange::CloseTab {
+                window_id,
+                confirmed,
+                named,
+            } => {
+                let closes = Closes::Tab(self.remote_layout.tab(group, window_id)?);
+                self.close_remotely(event_loop, closes, confirmed.then_some(&named))?;
+            }
         }
         Ok(None)
+    }
+
+    fn close_remotely(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        closes: Closes,
+        confirmed: Option<&Vec<ClosingPane>>,
+    ) -> Result<(), IpcError> {
+        let confirmed = confirmed.map(Vec::as_slice);
+        close_from_afar(self, closes, confirmed, |app| match closes {
+            Closes::Pane(window, pane) => {
+                app.close_pane(event_loop, window, pane, HostFocus::Stays);
+            }
+            Closes::Tab(window) => {
+                app.close_tab(event_loop, window, app.focus_when_closing(window));
+            }
+        })
     }
 
     fn pane_in_group(&self, group: u64, pane: WireId) -> Result<(WindowId, PaneId), IpcError> {
@@ -879,6 +981,27 @@ impl App {
         })
     }
 
+    fn swap_panes_remotely(
+        &mut self,
+        group: u64,
+        pane: WireId,
+        target: WireId,
+    ) -> Result<(), IpcError> {
+        let (window, pane) = self.split_pane_in_group(group, pane)?;
+        let (target_window, target) = self.resolve_ipc_pane(target.0)?;
+        if window != target_window || pane == target {
+            return Err(IpcError::InvalidParams(
+                "only two panes of one tab can swap".to_string(),
+            ));
+        }
+        self.require_split_pane((target_window, target))?;
+        move_sessions(self, &[window], |app| {
+            app.commit_pane_swap(window, pane, target, HostFocus::Stays)
+                .then_some(())
+                .ok_or_else(|| IpcError::Internal("the panes could not swap".to_string()))
+        })
+    }
+
     fn open_tab_remotely(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -956,5 +1079,45 @@ impl App {
             }
         }
         Ok(None)
+    }
+}
+
+impl ClosingHost for App {
+    fn ordinary_tab_count(&self) -> usize {
+        self.window_order.len()
+    }
+
+    fn panes_ending_with(&self, closes: Closes) -> Vec<ClosingPane> {
+        let mut panes = match closes {
+            Closes::Pane(window, pane) => {
+                let mut panes = self.floats_closing_with_pane(window, pane);
+                panes.push((window, pane));
+                panes
+            }
+            Closes::Tab(window) => self.panes_closing_with_tab(window, floating::CloseScope::Tab),
+        };
+        panes.sort_unstable_by_key(|(_, pane)| pane.get());
+        panes
+            .into_iter()
+            .filter_map(|(window, pane)| {
+                let state = self.windows.get(&window)?;
+                let surface = state.surfaces.get(&pane)?;
+                let works_for_another = surface
+                    .orchestration
+                    .as_ref()
+                    .is_some_and(|orchestration| orchestration.parent.is_some());
+                let running = surface_has_running_program(surface);
+                Some(ClosingPane {
+                    kind: match (state.is_float(pane), works_for_another) {
+                        (false, _) => ClosingPaneKind::Split,
+                        (true, false) => ClosingPaneKind::Float,
+                        (true, true) => ClosingPaneKind::Worker,
+                    },
+                    pane_id: self.mint_ipc_pane(window, pane).into(),
+                    program: running.then(|| self.program_name(window, pane)).flatten(),
+                    running,
+                })
+            })
+            .collect()
     }
 }

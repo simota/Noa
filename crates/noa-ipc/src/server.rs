@@ -1515,6 +1515,7 @@ impl From<IpcError> for RpcFail {
     fn from(err: IpcError) -> Self {
         let data = match &err {
             IpcError::StaleRevision { current } => Some(serde_json::json!({ "revision": current })),
+            IpcError::ProgramsRunning { panes } => Some(serde_json::json!({ "panes": panes })),
             _ => None,
         };
         RpcFail {
@@ -2191,7 +2192,7 @@ fn handle_apply_layout(
         return Err(RpcFail::invalid_params());
     }
     let p: ApplyLayoutParams = parse_named_params(params)?;
-    if p.change.can_turn_auto_approve_on() {
+    if p.change.needs_input() {
         require_scope(session, Scope::Input)?;
     }
     p.validate()

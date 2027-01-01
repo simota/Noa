@@ -40,8 +40,8 @@ pub use client::{
 };
 pub use error::{ErrorCode, IpcError};
 pub use layout::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutApplied, LayoutChange, LayoutNode,
-    TabLayout, WindowLayout,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, ClosingPane, ClosingPaneKind, LayoutApplied,
+    LayoutChange, LayoutNode, TabLayout, WindowLayout,
 };
 pub use protocol::{
     AttachParams, AttachResult, Attr, CAPABILITY_BOARD_TAB, CAPABILITY_BOARD_TIMELINE_V1,

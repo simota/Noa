@@ -66,6 +66,7 @@ fn asks_about(action: &ConfirmAction, place: TabPlace) -> bool {
         | ConfirmAction::KittyClipboardWrite { window_id, .. }
         | ConfirmAction::ClosePane { window_id, .. }
         | ConfirmAction::CloseTab { window_id } => *window_id == place.tab,
+        ConfirmAction::CloseOnDevice { question } => question.window_id == place.tab,
         ConfirmAction::CloseWindow { group } => *group == place.group,
         ConfirmAction::ReviewWindows { review, .. } | ConfirmAction::ReviewTab { review, .. } => {
             match review {
@@ -88,6 +89,7 @@ impl ConfirmAction {
                 | Self::CloseWindow { .. }
                 | Self::CloseTab { .. }
                 | Self::ClosePane { .. }
+                | Self::CloseOnDevice { .. }
         )
     }
 }

@@ -244,6 +244,7 @@ fn window(group: u64, revision: u64) -> WindowLayout {
                 rows: 24,
             }),
             title: "sh".to_owned(),
+            unlisted_splits: false,
             window_id: WireId(group),
         }],
         window_group_id: WireId(group),
@@ -665,6 +666,52 @@ fn a_change_is_answered_with_what_the_host_said() {
     assert_eq!(answer(None, move_tab), Err(ApplyError::Unknown));
     assert_eq!(host.windows.applied().len(), 5);
     assert!(events.is_empty());
+}
+
+#[test]
+fn a_refused_close_is_answered_with_its_reason() {
+    let ending = vec![ClosingPane {
+        kind: noa_ipc::ClosingPaneKind::Split,
+        pane_id: WireId(10),
+        program: Some("cargo".to_owned()),
+        running: true,
+    }];
+    let named = ending.clone();
+    let host = Host::with(
+        "close",
+        Windows {
+            on_apply: Box::new(move |_, change| match change {
+                LayoutChange::ClosePane { .. } => Err(IpcError::LastPane),
+                _ => Err(IpcError::ProgramsRunning {
+                    panes: named.clone(),
+                }),
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("close");
+    let (sync, events) = follow(&link);
+    next(&events);
+
+    let pane = LayoutChange::ClosePane {
+        pane_id: WireId(10),
+        confirmed: true,
+        named: ending.clone(),
+    };
+    let tab = LayoutChange::CloseTab {
+        window_id: WireId(1),
+        confirmed: false,
+        named: Vec::new(),
+    };
+    assert_eq!(
+        next(&apply(&sync, None, pane.clone())),
+        Err(ApplyError::LastPane)
+    );
+    assert_eq!(
+        next(&apply(&sync, None, tab.clone())),
+        Err(ApplyError::ProgramsRunning { panes: ending })
+    );
+    assert_eq!(host.windows.applied(), [pane, tab]);
 }
 
 #[test]

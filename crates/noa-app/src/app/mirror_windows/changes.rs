@@ -2,13 +2,12 @@
 //! shown when the layout of the host says so
 //! (`docs/specs/remote-control.md` §5.1, §5.3).
 
+use noa_ipc::WireId;
 use noa_ipc::layout::{FloatAction as HostFloatAction, PaneSide, SplitChild};
-use noa_ipc::{ApplyLayoutParams, LayoutApplied, LayoutChange};
 
 use super::*;
-use crate::commands::{FloatAction, HostChange, MirrorRoute};
+use crate::commands::{HostChange, MirrorRoute};
 use crate::mirror::tab_panes;
-use crate::mirror_sync::ApplyError;
 use crate::split_tree::{ChildSide, SplitRatio, stepped_split_ratio};
 
 const BETWEEN_TWO_RATIOS: Duration = Duration::from_millis(50);
@@ -26,13 +25,36 @@ pub(in crate::app) enum HostOrder {
     ToggleAutoApprove,
     Float(FloatAction),
     MovePane { target: HostPaneId, edge: Direction },
+    SwapPanes { target: HostPaneId },
+}
+
+impl HostOrder {
+    pub(super) const fn for_drop(target: HostPaneId, zone: PaneZone) -> Self {
+        match zone {
+            PaneZone::Center => Self::SwapPanes { target },
+            PaneZone::Edge(edge) => Self::MovePane { target, edge },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Asked {
-    Ratio { tab: HostTabId },
-    TabToNewWindow { tab: HostTabId },
-    Other { tab: HostTabId },
+    Close(CloseTarget),
+    Ratio {
+        tab: HostTabId,
+    },
+    TabToNewWindow {
+        tab: HostTabId,
+    },
+    Float {
+        window: HostWindowId,
+        tab: HostTabId,
+        float: HostPaneId,
+        action: FloatAction,
+    },
+    Other {
+        tab: HostTabId,
+    },
 }
 
 pub(super) struct Answer {
@@ -61,7 +83,17 @@ pub(super) fn orders_over(
 pub(super) struct OnTheWay {
     panes: Vec<HostPaneId>,
     tabs: Vec<HostTabId>,
-    to_focus: Option<HostPaneId>,
+    to_focus: Vec<ToFocus>,
+}
+
+enum ToFocus {
+    NewPane(HostPaneId),
+    AfterFloat {
+        window: HostWindowId,
+        revision: u64,
+        float: HostPaneId,
+        action: FloatAction,
+    },
 }
 
 enum Wish {
@@ -148,6 +180,19 @@ impl MirroredDevice {
         };
         let from_pane_id = pane.into();
         let window_id = id.into();
+        let asked = match order {
+            HostOrder::MoveTabToNewWindow => {
+                self.on_the_way.tabs.push(id);
+                Asked::TabToNewWindow { tab: id }
+            }
+            HostOrder::Float(action) => Asked::Float {
+                window,
+                tab: id,
+                float: pane,
+                action,
+            },
+            _ => Asked::Other { tab: id },
+        };
         let change = match order {
             HostOrder::NewTab => LayoutChange::NewTab { from_pane_id },
             HostOrder::NewWindow => LayoutChange::NewWindow { from_pane_id },
@@ -186,13 +231,13 @@ impl MirroredDevice {
                     edge: pane_side(edge),
                 }
             }
-        };
-        let asked = match change {
-            LayoutChange::MoveTabToNewWindow { .. } => {
-                self.on_the_way.tabs.push(id);
-                Asked::TabToNewWindow { tab: id }
+            HostOrder::SwapPanes { target } => {
+                self.dividers.forget(id);
+                LayoutChange::SwapPanes {
+                    pane_id: from_pane_id,
+                    target_pane_id: target.into(),
+                }
             }
-            _ => Asked::Other { tab: id },
         };
         let params = ApplyLayoutParams {
             window_group_id: window.into(),
@@ -254,17 +299,26 @@ impl MirroredDevice {
     }
 
     fn has_arrived(&self, sent: &SentRatio) -> bool {
-        sent.answered_revision.is_some_and(|answered| {
-            self.mirror
-                .windows()
-                .find(|window| window.window_group_id.0 == sent.window)
-                .is_none_or(|window| window.revision >= answered)
-        })
+        sent.answered_revision
+            .is_some_and(|answered| self.shows_revision(sent.window, answered))
     }
 
-    pub(super) fn answered(&mut self, answer: Answer, desk: &mut impl Desk) -> Option<String> {
+    fn shows_revision(&self, window: HostWindowId, revision: u64) -> bool {
+        self.mirror
+            .windows()
+            .find(|shown| shown.window_group_id.0 == window)
+            .is_none_or(|shown| shown.revision >= revision)
+    }
+
+    pub(super) fn answered(&mut self, answer: Answer, desk: &mut impl Desk) -> Option<AfterAClose> {
         let Answer { asked, result } = answer;
-        let (Asked::Ratio { tab } | Asked::TabToNewWindow { tab } | Asked::Other { tab }) = asked;
+        let tab = match asked {
+            Asked::Close(target) => return self.hear_close_answer(target, result, desk),
+            Asked::Ratio { tab }
+            | Asked::TabToNewWindow { tab }
+            | Asked::Float { tab, .. }
+            | Asked::Other { tab } => tab,
+        };
         if result.is_err() {
             self.dividers.forget(tab);
         }
@@ -293,11 +347,32 @@ impl MirroredDevice {
                         tabs.remove(at);
                     }
                 }
-                return said_of(&self.device, error);
+                return said_of(&self.device, error).map(AfterAClose::Tell);
             }
         };
-        let pane = applied.pane_id?.0;
-        self.on_the_way.to_focus = Some(pane);
+        let made = applied.pane_id.map(|WireId(pane)| pane);
+        let to_focus = match asked {
+            Asked::Float {
+                window,
+                float,
+                action,
+                ..
+            } => Some(ToFocus::AfterFloat {
+                window,
+                revision: applied.revision,
+                float: made.unwrap_or(float),
+                action,
+            }),
+            _ => made.map(ToFocus::NewPane),
+        };
+        if made.is_some() {
+            self.on_the_way.to_focus.clear();
+        }
+        self.on_the_way.to_focus.extend(to_focus);
+        let Some(pane) = made else {
+            self.focus_the_ordered_pane(desk);
+            return None;
+        };
         if self.mirror.local_pane(pane).is_none() {
             self.on_the_way.panes.push(pane);
         }
@@ -307,7 +382,7 @@ impl MirroredDevice {
             .then(|| self.mirror.receive(chosen, &[]))
             .and_then(|changes| self.show(changes, desk));
         self.focus_the_ordered_pane(desk);
-        refused
+        refused.map(AfterAClose::Tell)
     }
 
     pub(super) fn choose_windows_with_what_was_ordered(&mut self, windows: &[WindowLayout]) {
@@ -329,14 +404,31 @@ impl MirroredDevice {
     }
 
     pub(super) fn focus_the_ordered_pane(&mut self, desk: &mut impl Desk) {
-        let here = self.on_the_way.to_focus.and_then(|pane| {
-            let local = self.mirror.local_pane(pane)?;
-            Some((*self.tab_of_pane.get(&local)?, local))
-        });
-        if let Some((tab, pane)) = here {
-            self.on_the_way.to_focus = None;
-            desk.focus_ordered_pane(tab, pane);
+        for waiting in std::mem::take(&mut self.on_the_way.to_focus) {
+            match waiting {
+                ToFocus::NewPane(pane) => match self.place_here(pane) {
+                    Some((tab, pane)) => desk.focus_ordered_pane(tab, pane),
+                    None => self.on_the_way.to_focus.push(waiting),
+                },
+                ToFocus::AfterFloat {
+                    window,
+                    revision,
+                    float,
+                    action,
+                } => {
+                    if !self.shows_revision(window, revision) {
+                        self.on_the_way.to_focus.push(waiting);
+                    } else if let Some((tab, float)) = self.place_here(float) {
+                        desk.focus_after_float(tab, float, action);
+                    }
+                }
+            }
         }
+    }
+
+    fn place_here(&self, pane: HostPaneId) -> Option<(WindowId, PaneId)> {
+        let local = self.mirror.local_pane(pane)?;
+        Some((*self.tab_of_pane.get(&local)?, local))
     }
 
     pub(super) fn forget_orders(&mut self) {
@@ -396,6 +488,9 @@ fn said_of(device: &DeviceName, error: ApplyError) -> Option<String> {
                 .collect();
             Some(format!("{device} refused the change: {reason}"))
         }
+        ApplyError::LastPane | ApplyError::ProgramsRunning { .. } => {
+            Some(format!("{device} refused the change."))
+        }
         ApplyError::Away => Some(format!("{device} is away. Nothing was changed.")),
         ApplyError::Unknown => Some(format!(
             "{device} did not answer. The change may or may not have been made."
@@ -410,6 +505,27 @@ pub(super) fn ordered_pane_takes_the_keyboard(
     device: &DeviceName,
 ) -> bool {
     focused_on == Some(device) && !an_overlay_has_it
+}
+
+pub(super) fn focus_after_float(
+    action: FloatAction,
+    float: PaneId,
+    floats: &FloatSet,
+    focused: PaneId,
+    split_focus: PaneId,
+) -> Option<PaneId> {
+    let now = floats.get(float)?.state;
+    match action {
+        FloatAction::New
+        | FloatAction::ToggleFocus
+        | FloatAction::FocusNext
+        | FloatAction::FocusPrevious
+        | FloatAction::ToggleCollapse
+        | FloatAction::ToggleMaximize => {
+            HostFocus::Follows.after_float_toggle(float, now, focused, false, split_focus)
+        }
+        FloatAction::CycleAnchor => None,
+    }
 }
 
 const fn pane_side(direction: Direction) -> PaneSide {
@@ -517,14 +633,14 @@ impl App {
         &mut self,
         (from, pane): (WindowId, PaneId),
         (to, target): (WindowId, PaneId),
-        edge: Direction,
+        zone: PaneZone,
     ) -> bool {
         if self.mirror_device(from) != self.mirror_device(to) {
             return self.refuse_in_mirror(from) || self.refuse_in_mirror(to);
         }
         match self.host_pane(to, target) {
             Some(target) => {
-                self.order_from_host(from, Some(pane), HostOrder::MovePane { target, edge })
+                self.order_from_host(from, Some(pane), HostOrder::for_drop(target, zone))
             }
             None => self.mirror_device(from).is_some(),
         }

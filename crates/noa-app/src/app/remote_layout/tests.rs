@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use super::super::floating::workers_closing_with;
 use super::super::ipc::{BackendSource, SharedService};
 use super::super::keyboard_owner::withdraw_close_question;
 use super::super::remote_host::Snapshots;
@@ -7,6 +8,7 @@ use super::*;
 use crate::events::RemoteHostEvent;
 use crate::floating::{FloatLayout as FloatBounds, FloatMetrics, FloatSet};
 use crate::ipc_bridge::{EventSink, IpcActionKind, IpcActionReply, IpcPendingTable};
+use crate::remote_attach::device_tests::wait_until;
 use crate::split_tree::{Point, extract_pane};
 use noa_ipc::IpcBackend;
 
@@ -217,6 +219,7 @@ fn a_nested_split_is_listed_with_its_ratios_grids_and_ipc_ids() {
                     }),
                 }),
                 title: "tab 10".to_string(),
+                unlisted_splits: false,
                 window_id: WireId(10),
             }],
         }]
@@ -465,7 +468,7 @@ fn a_moved_pane_changes_both_windows_and_no_other() {
 }
 
 #[test]
-fn a_moved_pane_stays_hidden_and_attached_whichever_window_was_sent_last() {
+fn a_moved_pane_stays_attached_whichever_window_was_sent_last() {
     use crate::mirror::DeviceMirror;
     let whole = beside(0.5, leaf(1), leaf(2));
     let before = |title: &str, renamed: WindowGroupId| {
@@ -498,8 +501,8 @@ fn a_moved_pane_stays_hidden_and_attached_whichever_window_was_sent_last() {
             refresh(&mut layout, &before("first", sent_last));
             let events = layout.take_events(true, start);
             mirror.receive(events.windows, &events.closed);
-            mirror.hide(102);
-            let local = [mirror.local_pane(101), mirror.local_pane(103)];
+            let local = [101, 102, 103].map(|pane| mirror.local_pane(pane));
+            assert!(local.iter().all(Option::is_some));
 
             let renamed_at = start + EVENT_INTERVAL * 2;
             refresh(&mut layout, &before("renamed", sent_last));
@@ -514,10 +517,8 @@ fn a_moved_pane_stays_hidden_and_attached_whichever_window_was_sent_last() {
                 layout.take_events(false, held.next.expect("the move is still to be sent"));
             mirror.receive(events.windows, &events.closed);
 
-            let hidden: Vec<_> = mirror.hidden().iter().map(|hidden| hidden.pane).collect();
-            assert_eq!(hidden, [102], "{sent_last:?} was sent last");
             assert_eq!(
-                [mirror.local_pane(101), mirror.local_pane(103)],
+                [101, 102, 103].map(|pane| mirror.local_pane(pane)),
                 local,
                 "{sent_last:?} was sent last"
             );
@@ -951,9 +952,78 @@ struct HostState {
     tabs: Vec<FakeTab>,
     newest_id: u64,
     question: Option<ConfirmDialogSession>,
+    programs: HashMap<PaneId, String>,
+    parents: Vec<(PaneId, PaneId)>,
+    asked: Vec<LayoutChange>,
+}
+
+impl ClosingHost for HostState {
+    fn ordinary_tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn panes_ending_with(&self, closes: Closes) -> Vec<ClosingPane> {
+        let (Closes::Pane(window, _) | Closes::Tab(window)) = closes;
+        let tab = self.tabs.iter().find(|tab| tab.window == window).unwrap();
+        let mut floats = FloatSet::default();
+        floats.adopt(tab.floats.clone());
+        let mut panes = match closes {
+            Closes::Pane(_, pane) => {
+                let mut panes = floats.closing_with_pane(pane, false, false);
+                panes.push(pane);
+                panes
+            }
+            Closes::Tab(_) => {
+                let mut panes = visible_pane_ids(&tab.root, None);
+                panes.extend(floats.closing_with_tab(false));
+                panes
+            }
+        };
+        panes.extend(workers_closing_with(&panes, &self.parents));
+        panes
+            .into_iter()
+            .map(|pane| ClosingPane {
+                kind: if self.parents.iter().any(|(worker, _)| *worker == pane) {
+                    ClosingPaneKind::Worker
+                } else if split_tree::contains_pane(&tab.root, pane) {
+                    ClosingPaneKind::Split
+                } else {
+                    ClosingPaneKind::Float
+                },
+                pane_id: ipc_id(window, pane).into(),
+                program: self.programs.get(&pane).cloned(),
+                running: self.programs.contains_key(&pane),
+            })
+            .collect()
+    }
 }
 
 impl HostState {
+    fn close(
+        &mut self,
+        closes: Closes,
+        confirmed: bool,
+        named: &[ClosingPane],
+    ) -> Result<Option<PaneId>, IpcError> {
+        close_from_afar(self, closes, confirmed.then_some(named), |host| {
+            let ending: Vec<PaneId> = host
+                .panes_ending_with(closes)
+                .iter()
+                .map(|pane| listed_pane(pane.pane_id.0))
+                .collect();
+            if let Closes::Tab(window) = closes {
+                host.tabs.retain(|tab| tab.window != window);
+            }
+            for tab in &mut host.tabs {
+                tab.floats.retain(|float| !ending.contains(&float.id));
+                for pane in &ending {
+                    extract_pane(&mut tab.root, *pane);
+                }
+            }
+        })?;
+        Ok(None)
+    }
+
     fn next_id(&mut self) -> u64 {
         self.newest_id += 1;
         self.newest_id
@@ -972,7 +1042,34 @@ impl HostState {
     }
 
     fn change(&mut self, change: LayoutChange) -> Result<Option<PaneId>, IpcError> {
+        self.asked.push(change.clone());
         match change {
+            LayoutChange::ClosePane {
+                pane_id,
+                confirmed,
+                named,
+            } => {
+                let pane = listed_pane(pane_id.0);
+                let is_float = |tab: &FakeTab| tab.floats.iter().any(|float| float.id == pane);
+                let mut tabs = self.tabs.iter();
+                let tab = tabs
+                    .find(|tab| is_float(tab) || split_tree::contains_pane(&tab.root, pane))
+                    .ok_or(IpcError::UnknownPane)?;
+                let splits = visible_pane_ids(&tab.root, None).len();
+                let closes = Closes::for_pane(tab.window, pane, is_float(tab), splits);
+                self.close(closes, confirmed, &named)
+            }
+            LayoutChange::CloseTab {
+                window_id,
+                confirmed,
+                named,
+            } => {
+                let window = WindowId::from(window_id.0);
+                if self.tabs.iter().all(|tab| tab.window != window) {
+                    return Err(IpcError::UnknownPane);
+                }
+                self.close(Closes::Tab(window), confirmed, &named)
+            }
             LayoutChange::Split { from_pane_id, side } => self
                 .split(listed_pane(from_pane_id.0), direction_of(side))
                 .map(Some),
@@ -987,6 +1084,15 @@ impl HostState {
                 let to = self.tab_of(target).ok_or(IpcError::UnknownPane)?;
                 split_pane_in_direction(&mut to.root, target, moved, direction_of(edge));
                 Ok(None)
+            }
+            LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
+            } => {
+                let (pane, target) = (listed_pane(pane_id.0), listed_pane(target_pane_id.0));
+                let tab = self.tab_of(pane).ok_or(IpcError::UnknownPane)?;
+                let is_swapped = split_tree::swap_pane(&mut tab.root, pane, target);
+                is_swapped.then_some(None).ok_or(IpcError::UnknownPane)
             }
             _ => Err(IpcError::Unsupported("change")),
         }
@@ -1042,6 +1148,9 @@ impl ServedHost {
             tabs,
             newest_id: 50,
             question,
+            programs: HashMap::new(),
+            parents: Vec::new(),
+            asked: Vec::new(),
         }));
         let (sender, heard) = crossbeam_channel::unbounded();
         let events: EventSink = Arc::new(move |event| sender.send(event).is_ok());
@@ -1066,6 +1175,94 @@ impl ServedHost {
             FakeTab::new(SECOND, 20, stacked(0.75, leaf(3), leaf(4))),
         ];
         Self::start(tabs, None)
+    }
+
+    pub(in crate::app) fn with_one_pane_in_each_of_two_windows() -> Self {
+        let tabs = vec![
+            FakeTab::new(FIRST, 10, leaf(1)),
+            FakeTab::new(SECOND, 20, leaf(2)),
+        ];
+        Self::start(tabs, None)
+    }
+
+    fn with_two_windows_whose_first_holds_two_panes() -> Self {
+        let tabs = vec![
+            FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2))),
+            FakeTab::new(SECOND, 20, leaf(3)),
+        ];
+        Self::start(tabs, None)
+    }
+
+    pub(in crate::app) fn with_panes_left_out_of_the_listing() -> Self {
+        let beside_a_remote_pane =
+            FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2))).with_remote_pane(2);
+        let floats_over_a_remote_pane = FakeTab::new(SECOND, 20, leaf(3))
+            .with_remote_pane(3)
+            .with_float(4, FloatAnchor::Tab, |_| {})
+            .with_float(5, FloatAnchor::Tab, |_| {});
+        Self::start(vec![beside_a_remote_pane, floats_over_a_remote_pane], None)
+    }
+
+    pub(in crate::app) fn run(&self, ipc_id: u64, program: &str) {
+        let pane = listed_pane(ipc_id);
+        let program = program.to_string();
+        self.state.lock().programs.insert(pane, program);
+    }
+
+    pub(in crate::app) fn asked(&self) -> Vec<LayoutChange> {
+        self.state.lock().asked.clone()
+    }
+
+    fn close_pane(&self, ipc_id: u64, agreed: Option<&[ClosingPane]>) -> Result<(), IpcError> {
+        let change = LayoutChange::ClosePane {
+            pane_id: WireId(ipc_id),
+            confirmed: agreed.is_some(),
+            named: agreed.unwrap_or_default().to_vec(),
+        };
+        self.close_in_its_window(change, |tab| {
+            crate::mirror::tab_panes(tab).contains(&ipc_id)
+        })
+    }
+
+    fn close_tab(&self, tab: u64, agreed: Option<&[ClosingPane]>) -> Result<(), IpcError> {
+        let change = LayoutChange::CloseTab {
+            window_id: WireId(tab),
+            confirmed: agreed.is_some(),
+            named: agreed.unwrap_or_default().to_vec(),
+        };
+        self.close_in_its_window(change, |listed| listed.window_id.0 == tab)
+    }
+
+    fn close_in_its_window(
+        &self,
+        change: LayoutChange,
+        holds_it: impl Fn(&TabLayout) -> bool,
+    ) -> Result<(), IpcError> {
+        let backend = self.backend();
+        let mut listed = None;
+        wait_until("the listing", || {
+            listed = backend.list_windows().ok();
+            listed.is_some()
+        });
+        let listed = listed.unwrap();
+        let window = listed
+            .iter()
+            .find(|window| window.tabs.iter().any(&holds_it));
+        let group = window.expect("it is listed").window_group_id.0;
+        backend.apply_layout(group, None, change).map(|_| ())
+    }
+
+    pub(in crate::app) fn open_panes(&self) -> Vec<u64> {
+        let state = self.state.lock();
+        let panes = state.tabs.iter().flat_map(|tab| {
+            let floats = tab.floats.iter().map(|float| float.id);
+            let splits = visible_pane_ids(&tab.root, None);
+            splits
+                .into_iter()
+                .chain(floats)
+                .map(|pane| ipc_id(tab.window, pane))
+        });
+        panes.collect()
     }
 
     pub(in crate::app) fn backend(&self) -> Arc<dyn IpcBackend> {
@@ -1258,4 +1455,205 @@ fn a_pane_is_named_by_one_id_on_every_refresh() {
         panic!("the tab holds one pane");
     };
     assert_eq!(pane_id.0, listed_before);
+}
+
+fn named(result: Result<(), IpcError>) -> Vec<(ClosingPaneKind, u64, Option<String>)> {
+    let Err(IpcError::ProgramsRunning { panes }) = result else {
+        panic!("the close was {result:?}");
+    };
+    panes
+        .into_iter()
+        .map(|pane| (pane.kind, pane.pane_id.0, pane.program))
+        .collect()
+}
+
+fn ending(result: Result<(), IpcError>) -> Vec<ClosingPane> {
+    match result {
+        Err(IpcError::ProgramsRunning { panes }) => panes,
+        other => panic!("the close was {other:?}"),
+    }
+}
+
+#[test]
+fn two_closes_in_a_row_leave_the_last_pane_of_the_host_open() {
+    let in_one_tab = ServedHost::start(
+        vec![FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2)))],
+        None,
+    );
+    let in_two_windows = ServedHost::with_one_pane_in_each_of_two_windows();
+    for host in [in_one_tab, in_two_windows] {
+        host.close_pane(101, None).unwrap();
+        let last = host.close_pane(102, None);
+        assert!(matches!(last, Err(IpcError::LastPane)), "{last:?}");
+        assert_eq!(host.open_panes(), [102]);
+    }
+}
+
+#[test]
+fn a_confirmation_never_closes_the_last_pane_or_tab() {
+    let tab = FakeTab::new(FIRST, 10, leaf(1)).with_float(3, FloatAnchor::Tab, |_| {});
+    let host = ServedHost::start(vec![tab], None);
+    host.run(101, "cargo");
+    for agreed in [None, Some(&[][..])] {
+        let last = host.close_pane(101, agreed);
+        assert!(matches!(last, Err(IpcError::LastPane)), "{last:?}");
+        let last = host.close_tab(10, agreed);
+        assert!(matches!(last, Err(IpcError::LastPane)), "{last:?}");
+    }
+    assert_eq!(host.open_panes(), [101, 103]);
+    host.close_pane(103, None).unwrap();
+    assert_eq!(host.open_panes(), [101]);
+}
+
+#[test]
+fn a_tab_of_splits_is_the_last_of_the_host_as_a_whole() {
+    let tab = FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2)));
+    let host = ServedHost::start(vec![tab], None);
+    let last = host.close_tab(10, None);
+    assert!(matches!(last, Err(IpcError::LastPane)), "{last:?}");
+    assert_eq!(host.open_panes(), [101, 102]);
+}
+
+#[test]
+fn a_close_names_the_floats_and_workers_that_go_with_a_pane() {
+    let tab = FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2)))
+        .with_float(3, FloatAnchor::Pane(pane(1)), |_| {})
+        .with_float(4, FloatAnchor::Pane(pane(2)), |_| {});
+    let host = ServedHost::start(vec![tab], None);
+    host.state.lock().parents = vec![(pane(4), pane(3))];
+    host.run(104, "claude");
+
+    let refused = named(host.close_pane(101, None));
+    assert_eq!(
+        refused,
+        [
+            (ClosingPaneKind::Float, 103, None),
+            (ClosingPaneKind::Split, 101, None),
+            (ClosingPaneKind::Worker, 104, Some("claude".to_string())),
+        ]
+    );
+    assert_eq!(host.open_panes(), [101, 102, 103, 104]);
+
+    let agreed = ending(host.close_pane(101, None));
+    host.close_pane(101, Some(&agreed)).unwrap();
+    assert_eq!(host.open_panes(), [102]);
+}
+
+#[test]
+fn a_confirmation_closes_no_more_than_the_question_named() {
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
+    host.run(101, "cargo");
+    let first = ending(host.close_tab(10, None));
+    assert_eq!(first.len(), 2);
+
+    let split = LayoutChange::Split {
+        from_pane_id: WireId(102),
+        side: PaneSide::Down,
+    };
+    let created = host.backend().apply_layout(1, None, split).unwrap();
+    let second = ending(host.close_tab(10, Some(&first)));
+    assert_eq!(second.len(), 3);
+    assert!(
+        second
+            .iter()
+            .any(|pane| Some(pane.pane_id) == created.pane_id)
+    );
+    assert_eq!(host.open_panes().len(), 4);
+
+    host.close_tab(10, Some(&second)).unwrap();
+    assert_eq!(host.open_panes(), [103]);
+}
+
+#[test]
+fn a_worker_that_came_since_the_question_is_asked_about() {
+    let tab = FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2)))
+        .with_float(3, FloatAnchor::Pane(pane(1)), |_| {})
+        .with_float(4, FloatAnchor::Pane(pane(2)), |_| {});
+    let host = ServedHost::start(vec![tab], None);
+    host.run(101, "cargo");
+    let first = ending(host.close_pane(101, None));
+    assert_eq!(first.len(), 2);
+
+    host.state.lock().parents = vec![(pane(4), pane(3))];
+    let second = ending(host.close_pane(101, Some(&first)));
+    assert_eq!(second.len(), 3);
+    assert_eq!(host.open_panes(), [101, 102, 103, 104]);
+    host.close_pane(101, Some(&second)).unwrap();
+    assert_eq!(host.open_panes(), [102]);
+}
+
+#[test]
+fn fewer_panes_than_the_question_named_close_without_another_one() {
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
+    host.run(101, "cargo");
+    let asked = ending(host.close_tab(10, None));
+    assert_eq!(asked.len(), 2);
+    host.close_pane(102, None).unwrap();
+    host.close_tab(10, Some(&asked)).unwrap();
+    assert_eq!(host.open_panes(), [103]);
+}
+
+#[test]
+fn an_agreement_is_about_the_panes_and_not_about_what_runs_in_them() {
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
+    host.run(101, "cargo");
+    let asked = ending(host.close_tab(10, None));
+    host.run(101, "vim");
+    host.run(102, "claude");
+    host.close_tab(10, Some(&asked)).unwrap();
+    assert_eq!(host.open_panes(), [103]);
+}
+
+#[test]
+fn a_remote_close_leaves_the_keyboard_of_the_host_where_it_was() {
+    let (focused, closed, beside_it) = (pane(1), pane(2), pane(3));
+    let mut tree = beside(0.5, leaf(1), beside(0.5, leaf(2), leaf(3)));
+    let outcome = split_tree::close_pane_with_zoom(&mut tree, closed, Some(focused));
+    assert_eq!(outcome.zoomed, Some(focused));
+    let next = outcome.close_outcome.next_focus.unwrap();
+    assert_eq!(next, beside_it);
+    let stays = HostFocus::Stays;
+    assert_eq!(stays.after_pane_close(focused, closed, next), focused);
+    assert_eq!(stays.after_pane_close(closed, closed, next), next);
+    let follows = HostFocus::Follows;
+    assert_eq!(follows.after_pane_close(focused, closed, next), next);
+}
+
+#[test]
+fn a_pane_beside_one_the_listing_leaves_out_closes_alone() {
+    let host = ServedHost::with_panes_left_out_of_the_listing();
+    let mut tabs = Vec::new();
+    wait_until("the listing", || {
+        let listed = host.backend().list_windows();
+        tabs = listed
+            .into_iter()
+            .flatten()
+            .flat_map(|it| it.tabs)
+            .collect();
+        !tabs.is_empty()
+    });
+    assert!(tabs.iter().all(|tab| tab.unlisted_splits));
+    host.close_pane(101, None).unwrap();
+    host.close_pane(104, None).unwrap();
+    assert_eq!(host.open_panes(), [102, 103, 105]);
+}
+
+#[test]
+fn a_remote_close_takes_the_functions_of_a_local_one_and_asks_nothing_at_the_host() {
+    let source = include_str!("../remote_layout.rs");
+    let body = &source[source.find("fn close_remotely(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("app.close_pane(event_loop, window, pane, HostFocus::Stays)"));
+    assert!(body.contains("app.close_tab(event_loop, window,"));
+    assert!(!body.contains("request_close"));
+}
+
+#[test]
+fn a_remote_swap_waits_for_the_keyboard_of_the_host_as_a_move_does_and_leaves_its_focus() {
+    let source = include_str!("../remote_layout.rs");
+    let body = &source[source.find("fn swap_panes_remotely(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let busy = body.find("move_sessions(self, &[window], |app|").unwrap();
+    let swap = body.find("app.commit_pane_swap(window, pane, target, HostFocus::Stays)");
+    assert!(busy < swap.unwrap());
 }

@@ -202,8 +202,8 @@ on the machine the command belongs to:
 
 | Runs on | Actions |
 |---|---|
-| That device | New Tab, New Window, Add Pane, Resize Split, Equalize Splits, Move Tab, Move Tab to New Window, Set Tab Title, Rename Session, Toggle Auto Approve, new float and float collapse / maximize / anchor |
-| This machine | everything that only looks or moves here: copy, search, scrolling, copy mode, font size, zoom, focus, tab selection, palette, settings, Clear Scrollback (of the copy kept here), Quick Terminal, Scratch Terminal (opens in this machine's home) |
+| That device | New Tab, New Window, Close Tab (⌘W; the last pane open there stays open and only its window here closes), Add Pane, Resize Split, Equalize Splits, Move Tab, Move Tab to New Window, Set Tab Title, Rename Session, Toggle Auto Approve, new float and float collapse / maximize / anchor |
+| This machine | everything that only looks or moves here: copy, search, scrolling, copy mode, font size, zoom, focus, tab selection, palette, settings, Clear Scrollback (of the copy kept here), Quick Terminal, Scratch Terminal (opens in this machine's home), Close Window and Quit (the panes there stay open) |
 | The pane there, from here | Paste, Compose Prompt |
 | Not available here | widget programs, `spawn:` commands, Clear, Discard Restored History, Checkpoint Scrollback |
 

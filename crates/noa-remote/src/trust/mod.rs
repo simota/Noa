@@ -2,7 +2,7 @@ mod contents;
 mod fingerprint;
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -92,10 +92,20 @@ pub enum TrustError {
 pub struct Revision(Option<FileIdentity>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     inode: u64,
     size: u64,
     changed: (i64, i64),
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(found: &Metadata) -> Self {
+        Self {
+            inode: found.ino(),
+            size: found.size(),
+            changed: (found.ctime(), found.ctime_nsec()),
+        }
+    }
 }
 
 pub struct TrustStore {
@@ -178,6 +188,23 @@ impl TrustStore {
 
     pub fn list(&self) -> Result<Listing, TrustError> {
         Ok(self.load()?.into_listing())
+    }
+
+    pub(crate) fn list_if_changed(
+        &self,
+        last_read: &mut Option<FileIdentity>,
+    ) -> Result<Option<Listing>, TrustError> {
+        let now = fs::metadata(&self.file).map(|found| FileIdentity::from(&found));
+        if now.is_ok_and(|now| *last_read == Some(now)) {
+            return Ok(None);
+        }
+        *last_read = None;
+        let Some((identity, bytes)) = read(&self.file)? else {
+            return Ok(Some(Contents::default().into_listing()));
+        };
+        let listing = self.parse(&bytes)?.into_listing();
+        *last_read = Some(identity);
+        Ok(Some(listing))
     }
 
     pub fn revision(&self) -> Result<Revision, TrustError> {
@@ -266,14 +293,9 @@ fn read(path: &Path) -> Result<Option<(FileIdentity, Vec<u8>)>, TrustError> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         result => result.doing("cannot read", path)?,
     };
-    let found = file.metadata().doing("cannot read", path)?;
+    let identity = FileIdentity::from(&file.metadata().doing("cannot read", path)?);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).doing("cannot read", path)?;
-    let identity = FileIdentity {
-        inode: found.ino(),
-        size: found.size(),
-        changed: (found.ctime(), found.ctime_nsec()),
-    };
     Ok(Some((identity, bytes)))
 }
 
@@ -308,4 +330,98 @@ fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    type Change = fn(&TrustStore, Role, &ApprovedDevice);
+
+    pub(crate) const WAYS_TO_LOSE_AN_APPROVAL: [(&str, Change); 4] = [
+        ("a revocation", |store, role, device| {
+            let shown = device.key.fingerprint();
+            store.revoke(role, &device.name, &shown).unwrap();
+        }),
+        ("another file of the same size", |store, _, device| {
+            let text = fs::read_to_string(&store.file).unwrap();
+            let other = text.replace(&device.key.to_string(), &key('Z').to_string());
+            assert_ne!(other, text);
+            assert_eq!(other.len(), text.len());
+            put_in_its_place(store, other.as_bytes());
+        }),
+        ("no file", |store, _, _| {
+            fs::remove_file(&store.file).unwrap();
+        }),
+        ("a damaged file", |store, _, _| {
+            fs::write(&store.file, "{").unwrap();
+        }),
+    ];
+
+    pub(crate) fn put_in_its_place(store: &TrustStore, contents: &[u8]) {
+        let beside = store.directory.join("other.json");
+        fs::write(&beside, contents).unwrap();
+        fs::rename(beside, &store.file).unwrap();
+    }
+
+    pub(crate) fn key(last: char) -> PublicKey {
+        let zeros = "A".repeat(42);
+        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{zeros}{last}")
+            .parse()
+            .unwrap()
+    }
+
+    pub(crate) fn approve(store: &TrustStore, role: Role, device: &ApprovedDevice) {
+        let ApprovedDevice { name, key } = device;
+        if store.request(role, name, key).unwrap() != Access::Approved {
+            store.approve(role, name, &key.fingerprint()).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::testing::TempDir;
+
+    #[test]
+    fn only_a_file_with_another_identity_than_the_last_one_read_is_parsed() {
+        let temp = TempDir::new();
+        let store = TrustStore::new(&temp.0);
+        fs::write(&store.file, "{").unwrap();
+        let identity = FileIdentity::from(&fs::metadata(&store.file).unwrap());
+
+        let mut last_read = Some(identity);
+        assert!(matches!(store.list_if_changed(&mut last_read), Ok(None)));
+        assert_eq!(last_read, Some(identity));
+        for other in [
+            FileIdentity {
+                inode: identity.inode + 1,
+                ..identity
+            },
+            FileIdentity {
+                size: identity.size + 1,
+                ..identity
+            },
+            FileIdentity {
+                changed: (identity.changed.0, identity.changed.1 + 1),
+                ..identity
+            },
+        ] {
+            let mut last_read = Some(other);
+            for _ in 0..2 {
+                let looked = store.list_if_changed(&mut last_read);
+                assert!(matches!(looked, Err(TrustError::Damaged { .. })));
+                assert_eq!(last_read, None);
+            }
+        }
+
+        fs::remove_file(&store.file).unwrap();
+        let mut last_read = Some(identity);
+        for _ in 0..2 {
+            let listing = store.list_if_changed(&mut last_read).unwrap().unwrap();
+            assert_eq!(listing, Contents::default().into_listing());
+            assert_eq!(last_read, None);
+        }
+    }
 }

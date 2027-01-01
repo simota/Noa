@@ -94,6 +94,14 @@ fn link_failed(device: &DeviceName, url: &LoopbackUrl, reason: &Reason) -> UserE
     )))
 }
 
+fn preview_failed(problem: &str) -> UserEvent {
+    UserEvent::HelperProgramFailed(format!(
+        "Could not start {}: {}",
+        WEB_PREVIEW.title,
+        first_line(problem)
+    ))
+}
+
 trait Viewing: Send {
     fn devices(&self) -> Result<Vec<Device>, String>;
     fn connect(&self, name: &DeviceName) -> Result<(), Reason>;
@@ -294,6 +302,7 @@ struct Worker {
     open_uri: OpenUri,
     find_web_preview: FindProgram,
     runtime_directory: PathBuf,
+    home: Option<PathBuf>,
     orders: Sender<Order>,
     list: Arc<Mutex<DeviceList>>,
     keep_unused: Duration,
@@ -373,11 +382,7 @@ impl Worker {
             Order::OpenLink(name, url) => self.open_link(name, url),
             Order::OpenPreview(lease, directory) => {
                 if let Err(problem) = self.open_preview(lease, directory) {
-                    (self.events)(UserEvent::HelperProgramFailed(format!(
-                        "Could not start {}: {}",
-                        WEB_PREVIEW.title,
-                        first_line(&problem)
-                    )));
+                    (self.events)(preview_failed(&problem));
                 }
             }
             Order::Bridge(preview, here) => {
@@ -453,7 +458,8 @@ impl Worker {
         let runtime = &self.runtime_directory;
         let preview = Preview::open(lease, directory, runtime, host_noa, serve)?;
         let (orders, events) = (self.orders.clone(), self.events.clone());
-        helper_program::start(WEB_PREVIEW, preview.command(&program), move |failure| {
+        let (command, home) = (preview.command(&program), self.home.as_deref());
+        helper_program::start(WEB_PREVIEW, command, home, move |failure| {
             let _ = orders.send(Order::PreviewEnded(id));
             if let Some(message) = failure {
                 events(UserEvent::HelperProgramFailed(message));
@@ -555,6 +561,7 @@ pub(super) struct RemoteViewer {
     open_uri: OpenUri,
     find_web_preview: FindProgram,
     runtime_directory: PathBuf,
+    home: Option<PathBuf>,
     keep_unused: Duration,
     hub: Option<RemoteHub>,
     running: Option<Running>,
@@ -585,6 +592,7 @@ impl RemoteViewer {
             open_uri: Arc::new(open_uri_blocking),
             find_web_preview: Arc::new(|| helper_program::program_path(WEB_PREVIEW)),
             runtime_directory: default_runtime_directory(),
+            home: helper_program::home(),
             keep_unused,
             hub: None,
             running: None,
@@ -632,6 +640,7 @@ impl RemoteViewer {
             open_uri: Arc::clone(&self.open_uri),
             find_web_preview: Arc::clone(&self.find_web_preview),
             runtime_directory: self.runtime_directory.clone(),
+            home: self.home.clone(),
             orders: orders.clone(),
             list: Arc::clone(&self.list),
             keep_unused: self.keep_unused,
@@ -715,11 +724,19 @@ impl RemoteViewer {
     pub(super) fn open_web_preview(
         &mut self,
         device: &DeviceName,
-        directory: PathBuf,
+        directory: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> Result<(), String> {
         let lease = self.lease(device);
         let lease = lease.ok_or_else(|| sentence(&Reason::NotConnected))?;
-        self.order(Order::OpenPreview(lease, directory));
+        let (orders, events) = (lease.orders.clone(), self.events.clone());
+        std::thread::spawn(move || match directory() {
+            Ok(directory) => {
+                let _ = orders.send(Order::OpenPreview(lease, directory));
+            }
+            Err(problem) => {
+                events(preview_failed(&problem));
+            }
+        });
         Ok(())
     }
 

@@ -438,28 +438,15 @@ impl App {
             let device = self.mirror_device(window_id)?.clone();
             Some((device, self.focused_directory_on_host(window_id)))
         });
-        let opened = match mirror {
+        let (device, directory) = match mirror {
             None => return self.open_helper_program(crate::helper_program::WEB_PREVIEW),
-            Some((device, Some(directory))) => {
-                let opened = self.remote_viewer.open_web_preview(&device, directory);
-                opened.map_err(|why| format!("Web Preview of {device} could not be opened: {why}"))
-            }
-            Some((device, None)) => Err(format!(
-                "The directory of this pane on {device} is not known yet."
-            )),
+            Some(mirror) => mirror,
         };
-        if let Err(message) = opened {
-            self.show_error_toast(message);
+        if let Err(why) = self.remote_viewer.open_web_preview(&device, directory) {
+            self.show_error_toast(format!(
+                "Web Preview of {device} could not be opened: {why}"
+            ));
         }
-    }
-
-    fn focused_directory_on_host(&self, window_id: WindowId) -> Option<std::path::PathBuf> {
-        let state = self.windows.get(&window_id)?;
-        let surface = state.surfaces.get(&state.focused_pane)?;
-        let SurfaceTransport::Remote(remote) = &surface.transport else {
-            return None;
-        };
-        remote.panel.as_ref()?.known_directory()
     }
 
     fn open_helper_program_with_args(

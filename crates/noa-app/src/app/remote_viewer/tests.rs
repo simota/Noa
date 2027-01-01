@@ -245,6 +245,7 @@ impl World {
         let opens = Mutex::new(opens);
         viewer.open_uri = Arc::new(move |uri| opens.lock().send(uri.to_owned()).unwrap());
         viewer.runtime_directory = directory.0.join("r");
+        viewer.home = Some(directory.0.clone());
         let web_preview = directory.0.join("web-preview");
         viewer.find_web_preview = Arc::new(move || {
             let is_there = web_preview.exists();
@@ -368,7 +369,7 @@ impl World {
         let before = self.places();
         let opened = self
             .viewer
-            .open_web_preview(&name(device), directory.into());
+            .open_web_preview(&name(device), in_directory(directory));
         assert_eq!(opened, Ok(()));
         let mut place = PathBuf::new();
         until("the start of the program", || {
@@ -926,11 +927,21 @@ fn a_link_that_cannot_be_forwarded_is_not_opened_and_the_reason_is_told() {
 const WEB_PREVIEW_THAT_STAYS: &str = r#"
 far=${1#--far=}
 place=${far%/p}
-printf '%s\n' "$@" >"$place/arguments"
-env >"$place/environment"
+{
+  printf '%s\n' "$@" "$NOA_WEB_PREVIEW_HOST_NOA"
+  pwd -P
+  env | grep -c 'secret of'
+} >"$place/told"
 : >"$place/started"
 while [ -e "$place/started" ]; do sleep 0.02; done
 "#;
+
+fn in_directory(
+    directory: &str,
+) -> impl FnOnce() -> Result<PathBuf, String> + Send + 'static + use<> {
+    let directory = PathBuf::from(directory);
+    move || Ok(directory)
+}
 
 struct RunningPreview {
     place: PathBuf,
@@ -1009,16 +1020,12 @@ fn a_web_preview_reaches_its_directory_on_its_host_as_long_as_it_runs() {
     let second = world.previews("home", "/b");
     let away = world.previews("studio", "/c");
     world.does(&[connect("studio")]);
-    let place = first.place.display();
-    assert_eq!(
-        first.text("arguments"),
-        format!("--far={place}/p\n--host=home\n")
-    );
-    let environment = first.text("environment");
-    let variable = format!("NOA_WEB_PREVIEW_HOST_NOA={place}/noa.json");
-    assert!(environment.lines().any(|line| line == variable));
-    assert!(!environment.contains("secret of"));
-    assert!(away.text("arguments").ends_with("--host=studio\n"));
+    let home = world.directory.0.canonicalize().unwrap();
+    for (preview, device) in [(&first, "home"), (&away, "studio")] {
+        let (place, home) = (preview.place.display(), home.display());
+        let told = format!("--far={place}/p\n--host={device}\n{place}/noa.json\n{home}\n0\n");
+        assert_eq!(preview.text("told"), told);
+    }
     assert_eq!(first.mode_of(""), 0o700);
 
     first.knows(json!("/a"), json!("secret of /a"));
@@ -1078,13 +1085,19 @@ fn a_web_preview_that_cannot_start_or_fails_says_why_and_leaves_nothing() {
     let mut world = World::with_home_approved(NEVER);
     let home = name("home");
     let failure = |world: &World| world.failures.recv_timeout(DEADLINE).unwrap();
-    world.viewer.open_web_preview(&home, "/a".into()).unwrap();
+    let opens = |world: &mut World, directory: Result<&str, &str>| {
+        let directory = directory.map(PathBuf::from).map_err(str::to_owned);
+        world.viewer.open_web_preview(&home, || directory)
+    };
+    opens(&mut world, Ok("/a")).unwrap();
     assert_eq!(
         failure(&world),
         "Could not start Web Preview: not installed"
     );
+    opens(&mut world, Err("not known\nyet")).unwrap();
+    assert_eq!(failure(&world), "Could not start Web Preview: not known");
     world.installs_a_web_preview("echo 'no screen' >&2; exit 3");
-    world.viewer.open_web_preview(&home, "/a".into()).unwrap();
+    opens(&mut world, Ok("/a")).unwrap();
     assert_eq!(
         failure(&world),
         "Web Preview exited (exit status: 3): no screen"
@@ -1092,6 +1105,6 @@ fn a_web_preview_that_cannot_start_or_fails_says_why_and_leaves_nothing() {
     until("the end of the place", || world.places().is_empty());
 
     world.viewer.follow(&config(None, Some("office")));
-    let refused = world.viewer.open_web_preview(&home, "/a".into());
+    let refused = opens(&mut world, Ok("/a"));
     assert_eq!(refused, Err("not connected".to_owned()));
 }

@@ -615,3 +615,39 @@ fn a_connection_that_ends_in_the_middle_leaves_no_file() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn a_pane_that_no_listing_has_tells_its_own_directory_as_it_is_now() {
+    let place = Place::new();
+    let pane = place.pane();
+    let float = {
+        let terminal = noa_grid::Terminal::new(noa_core::GridSize::new(80, 24));
+        let terminal = Arc::new(Mutex::new(terminal));
+        let (input, _typed) = crate::io_thread::input_channel();
+        let attach = IpcAttachPane::new(terminal.clone(), RawAttachTap::default(), input);
+        let mut shared = pane.shared.lock();
+        shared.attach_panes.insert((10, 2), attach);
+        Pane {
+            id: shared.registry.mint(10, 2),
+            terminal,
+            shared: pane.shared.clone(),
+        }
+    };
+    let (_server, url) = serve(&place, &pane);
+    let mut client = connect(&url);
+    assert!(pane.shared.lock().panels.is_empty());
+    let mut directory_of = |pane: &Pane| {
+        let found = client.stat_file(pane.id, ".").unwrap()?;
+        assert_eq!(found.kind, HostFileKind::Directory);
+        Some(PathBuf::from(found.path))
+    };
+
+    assert_eq!(directory_of(&float), None);
+    for name in ["with spaces", "日本語"] {
+        let directory = place.work(name);
+        fs::create_dir(&directory).unwrap();
+        float.terminal.lock().cwd = Some(directory.to_str().unwrap().to_owned());
+        assert_eq!(directory_of(&float), Some(directory));
+    }
+    assert_eq!(directory_of(&pane), Some(place.0.join("work")));
+}

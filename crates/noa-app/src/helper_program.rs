@@ -235,16 +235,21 @@ pub(crate) fn open(
     let mut command = Command::new(program_path(helper)?);
     configure_ember_owner(helper, &mut command);
     command.args(args);
-    start(helper, command, |failure| {
+    start(helper, command, home().as_deref(), |failure| {
         if let Some(message) = failure {
             on_failure(message);
         }
     })
 }
 
+pub(crate) fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 pub(crate) fn start(
     helper: HelperProgram,
     mut command: Command,
+    home: Option<&Path>,
     on_end: impl FnOnce(Option<String>) + Send + 'static,
 ) -> Result<(), String> {
     let HelperProgram {
@@ -256,7 +261,7 @@ pub(crate) fn start(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .process_group(0);
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = home {
         command.current_dir(home);
     }
     let mut child = command.spawn().map_err(|err| {
@@ -373,9 +378,9 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("noa-dashboard-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = format!("noa-dashboard-{name}-{:032x}", rand::random::<u128>());
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir(&dir).unwrap();
         dir
     }
 

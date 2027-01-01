@@ -1091,6 +1091,14 @@ impl<T> RemoteConnectionHandle<T> {
         }
     }
 
+    pub(crate) fn attached_as(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let takes_input = generation != DISCONNECTED_GENERATION
+            && self.state.lock().accepts_input()
+            && !self.shutdown.load(Ordering::Acquire);
+        takes_input.then_some(generation)
+    }
+
     pub(crate) fn takes_answer(&self, len: usize) -> bool {
         let pending = self.pending_input_bytes.load(Ordering::Acquire);
         pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
@@ -1203,6 +1211,13 @@ impl<T> RemoteConnectionHandle<T> {
 }
 
 impl RemoteConnectionHandle {
+    pub(crate) fn device(&self) -> Option<(DeviceName, Arc<dyn DeviceLink>)> {
+        match &*self.credentials.lock() {
+            RemoteTarget::Address(_) => None,
+            RemoteTarget::Device { device, link, .. } => Some((device.clone(), Arc::clone(link))),
+        }
+    }
+
     pub(crate) fn manual_retry(&self, target: impl Into<RemoteTarget>) -> bool {
         if !matches!(self.state(), RemoteAttachState::Detached)
             || self.shutdown.load(Ordering::Acquire)

@@ -1608,7 +1608,7 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) connection: Option<crate::remote_attach::RemoteConnectionHandle>,
     pub(super) card_seq: u64,
     pub(super) mirrored: Option<MirroredSize>,
-    pub(super) panel: Option<crate::mirror_sync::HostPanel>,
+    pub(super) panel: Option<Box<crate::mirror_sync::HostPanel>>,
     pub(super) outbox: Option<Box<host_transfers::Outbox>>,
 }
 
@@ -2019,7 +2019,7 @@ impl Surface {
     pub(super) fn host_panel(&self) -> Option<&crate::mirror_sync::HostPanel> {
         match &self.transport {
             SurfaceTransport::Local(_) => None,
-            SurfaceTransport::Remote(remote) => remote.panel.as_ref(),
+            SurfaceTransport::Remote(remote) => remote.panel.as_deref(),
         }
     }
 

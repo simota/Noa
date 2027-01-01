@@ -1385,7 +1385,7 @@ fn what_the_host_lists_as_read_is_read_only_while_the_host_operates() {
         let SurfaceTransport::Remote(remote) = &mut surface.transport else {
             panic!("a mirrored pane is remote");
         };
-        remote.panel = Some(listed(attention));
+        remote.panel = Some(Box::new(listed(attention)));
         assert_eq!(surface.is_read_at_the_host(), !attention);
     }
 }

@@ -3,11 +3,11 @@ use super::super::*;
 /// How long a hover-path probe answer stays authoritative before a
 /// background revalidation is kicked off (files appear and vanish under a
 /// live shell).
-const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+pub(in crate::app) const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 /// Probe-cache size cap; completed entries are dropped wholesale when full
 /// (hover churn is tiny — this only guards unbounded growth over a long
 /// session), while in-flight entries always survive.
-const PATH_PROBE_CACHE_CAP: usize = 1024;
+pub(in crate::app) const PATH_PROBE_CACHE_CAP: usize = 1024;
 /// Global cap on concurrently outstanding probe workers. A wedged network
 /// volume holds its slot until the stat returns; once every slot is
 /// occupied, new probes are deferred (retried by later hover events) rather
@@ -371,6 +371,9 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return self.hover_mirrored_link(window_id, pane_id);
+        }
         let cell = surface.last_mouse_cell?;
 
         let terminal = surface.terminal.lock();
@@ -604,6 +607,11 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return link_modifier_held(self.modifiers)
+                .then(|| surface.clicked_mirrored_link(self.config.link_osc8))
+                .flatten();
+        }
         let hover_link = surface.hover_link?;
         let cell = surface.last_mouse_cell?;
 
@@ -660,7 +668,7 @@ impl App {
 
 /// The viewport underline range for a match spanning `start..=end`
 /// (`(row index in line.rows, x)` corners).
-fn hover_range(
+pub(in crate::app) fn hover_range(
     line: &noa_grid::LogicalLine<'_>,
     start: (usize, u16),
     end: (usize, u16),
@@ -674,7 +682,10 @@ fn hover_range(
     }
 }
 
-fn path_hover_range(line: &noa_grid::LogicalLine<'_>, m: &noa_grid::PathMatch) -> HoverLink {
+pub(in crate::app) fn path_hover_range(
+    line: &noa_grid::LogicalLine<'_>,
+    m: &noa_grid::PathMatch,
+) -> HoverLink {
     hover_range(line, (m.start_row, m.start_x), (m.end_row, m.end_x))
 }
 

@@ -24,6 +24,12 @@ pub enum FileTransferError {
     Source(#[from] io::Error),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    pub size: u64,
+    pub modified: String,
+}
+
 impl Client {
     pub fn stat_file(&mut self, pane: u64, path: &str) -> Result<Option<HostFile>, ClientError> {
         let params = StatFileParams {
@@ -35,14 +41,34 @@ impl Client {
         Ok(result.file)
     }
 
+    pub fn file_version(&mut self, path: &str) -> Result<FileVersion, ClientError> {
+        let params = ReadFileParams {
+            path: path.to_owned(),
+            offset: 0,
+            max_bytes: 0,
+        };
+        let ReadFileResult { modified, size, .. } =
+            self.request_with_timeout("noa.readFile", params, FILE_REQUEST_TIMEOUT)?;
+        Ok(FileVersion { size, modified })
+    }
+
     pub fn read_whole_file(
         &mut self,
         path: &str,
         limit: u64,
     ) -> Result<Vec<u8>, FileTransferError> {
+        let (_, bytes) = self.read_versioned_file(path, limit)?;
+        Ok(bytes)
+    }
+
+    pub fn read_versioned_file(
+        &mut self,
+        path: &str,
+        limit: u64,
+    ) -> Result<(FileVersion, Vec<u8>), FileTransferError> {
         for _ in 0..READ_ATTEMPTS {
-            if let Some(bytes) = self.read_unless_it_changes(path, limit)? {
-                return Ok(bytes);
+            if let Some(read) = self.read_unless_it_changes(path, limit)? {
+                return Ok(read);
             }
         }
         Err(FileTransferError::Changing)
@@ -52,7 +78,7 @@ impl Client {
         &mut self,
         path: &str,
         limit: u64,
-    ) -> Result<Option<Vec<u8>>, FileTransferError> {
+    ) -> Result<Option<(FileVersion, Vec<u8>)>, FileTransferError> {
         let mut bytes = Vec::new();
         let mut first_version = None;
         loop {
@@ -67,13 +93,16 @@ impl Client {
             if part.size > limit {
                 return Err(FileTransferError::TooLarge { limit });
             }
-            let version = (part.size, part.modified);
+            let version = FileVersion {
+                size: part.size,
+                modified: part.modified,
+            };
             if *first_version.get_or_insert_with(|| version.clone()) != version {
                 return Ok(None);
             }
             let data = base64_decode(&part.data).map_err(ClientError::Protocol)?;
             if data.is_empty() {
-                return Ok((offset == part.size).then_some(bytes));
+                return Ok((offset == version.size).then_some((version, bytes)));
             }
             if offset + data.len() as u64 > part.size {
                 return Ok(None);

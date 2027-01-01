@@ -7,7 +7,7 @@ use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use noa_ipc::files::{FileName, FilePart, MAX_STORED_FILE_BYTES, PartOf, Stored, StoredPart};
@@ -50,14 +50,21 @@ impl RemoteFiles {
 impl HostFiles for RemoteFiles {
     fn stat(&mut self, pane: PaneRef, path: &str) -> Result<Option<HostFile>, IpcError> {
         let pane = self.shared.lock().resolve_attach_pane(pane)?;
-        let Some(path) = resolve_hover_path_with(path, pane.cwd().as_deref(), self.home.as_deref())
-        else {
+        let named = match path.strip_prefix("file://") {
+            Some(_) => noa_grid::local_file_uri_path(path),
+            None => Some(path.to_owned()),
+        };
+        let Some(path) = named.and_then(|path| {
+            resolve_hover_path_with(&path, pane.cwd().as_deref(), self.home.as_deref())
+        }) else {
             return Ok(None);
         };
         let Ok(metadata) = fs::metadata(&path) else {
             return Ok(None);
         };
+        let path = plainest_path(path, &metadata);
         Ok(Some(HostFile {
+            id: Some(format!("{}.{}", metadata.dev(), metadata.ino())),
             kind: kind_of(&metadata),
             open_refused: openable_file_link(&path).is_err(),
             path: path_text(path)?,
@@ -110,6 +117,26 @@ impl HostFiles for RemoteFiles {
         self.unfinished.insert(id, file);
         Ok(Stored::Unfinished(id))
     }
+}
+
+fn plainest_path(path: PathBuf, metadata: &Metadata) -> PathBuf {
+    let plain = without_detours(&path);
+    let is_the_same = fs::metadata(&plain)
+        .is_ok_and(|found| (found.dev(), found.ino()) == (metadata.dev(), metadata.ino()));
+    if is_the_same { plain } else { path }
+}
+
+pub(crate) fn without_detours(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            component => plain.push(component),
+        }
+    }
+    plain
 }
 
 fn kind_of(metadata: &Metadata) -> HostFileKind {
@@ -212,7 +239,7 @@ impl Drop for UnfinishedFile {
     }
 }
 
-fn log_failure(path: &Path, removed: io::Result<()>) {
+pub(crate) fn log_failure(path: &Path, removed: io::Result<()>) {
     if let Err(err) = removed {
         log::warn!("remote files: cannot remove {}: {err}", path.display());
     }

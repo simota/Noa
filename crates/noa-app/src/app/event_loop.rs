@@ -503,6 +503,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::RemoteHost(event) => self.on_remote_host_event(event),
             UserEvent::RemoteViewer(event) => self.on_remote_viewer_event(event),
+            UserEvent::HostFile(event) => self.on_host_file_event(event),
             UserEvent::MirrorHeard => self.on_mirror_heard(event_loop),
             UserEvent::RemoteDevices(event) => self.on_remote_devices_event(event),
             UserEvent::HelperProgramFailed(message) => self.show_error_toast(message),
@@ -2188,6 +2189,7 @@ impl App {
                             LinkTarget::OnDevice(device, url) => {
                                 self.remote_viewer.open_link(device, url);
                             }
+                            LinkTarget::HostFile(link) => self.open_host_file(window_id, link),
                             LinkTarget::FileUri(path) => {
                                 if self.modifiers.alt_key() {
                                     self.open_file_preview(window_id, path, None);

@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use noa_ipc::files::MAX_STORED_FILE_BYTES;
@@ -50,22 +50,39 @@ fn name_of(path: &Path) -> String {
 
 pub(in crate::app) struct CopiedImage {
     pub(in crate::app) change: i64,
-    pub(in crate::app) png: Vec<u8>,
+    pub(in crate::app) png: Option<Vec<u8>>,
 }
 
-type HeldImage = Arc<Mutex<Option<i64>>>;
+#[derive(Default)]
+struct HostClipboard {
+    held: Mutex<Option<i64>>,
+    on_the_way: Mutex<HashMap<i64, Weak<Mutex<()>>>>,
+}
+
+impl HostClipboard {
+    fn turn_to_send(&self, change: i64) -> Arc<Mutex<()>> {
+        let mut on_the_way = self.on_the_way.lock();
+        on_the_way.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = on_the_way.get(&change).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::default();
+        on_the_way.insert(change, Arc::downgrade(&turn));
+        turn
+    }
+}
 
 #[derive(Clone, Default)]
-pub(in crate::app) struct HostClipboards(Arc<Mutex<HashMap<DeviceName, HeldImage>>>);
+pub(in crate::app) struct HostClipboards(Arc<Mutex<HashMap<DeviceName, Arc<HostClipboard>>>>);
 
 impl HostClipboards {
-    fn of(&self, device: &DeviceName) -> HeldImage {
+    fn of(&self, device: &DeviceName) -> Arc<HostClipboard> {
         Arc::clone(self.0.lock().entry(device.clone()).or_default())
     }
 
     pub(in crate::app) fn holds(&self, device: &DeviceName, change: i64) -> bool {
         let clipboard = self.of(device);
-        let held = clipboard.try_lock();
+        let held = clipboard.held.try_lock();
         held.is_some_and(|held| *held == Some(change))
     }
 }
@@ -125,18 +142,26 @@ impl HostRoute {
             }
             Cargo::Clipboard(image, clipboards) => {
                 let clipboard = clipboards.of(&self.device);
-                let mut held = clipboard.lock();
-                if *held != Some(image.change) {
-                    let mut client = self.connect(stop)?;
-                    if client.has_capability(CAPABILITY_CLIPBOARD_IMAGE_V1) {
-                        let content = Content::Png(image.png);
-                        let stored = self.store(&mut client, &content)?;
-                        client
-                            .set_clipboard_image(&stored)
-                            .map_err(|error| self.refusal(&content.name(), error))?;
-                    }
-                    *held = Some(image.change);
+                let turn = clipboard.turn_to_send(image.change);
+                let _turn = turn.lock();
+                if *clipboard.held.lock() == Some(image.change) {
+                    return Ok(Vec::new());
                 }
+                let png = image.png.ok_or("the copied image cannot be read.")?;
+                let mut client = self.connect(stop)?;
+                if !client.has_capability(CAPABILITY_CLIPBOARD_IMAGE_V1) {
+                    let device = &self.device;
+                    return Err(format!(
+                        "the clipboard of {device} takes no images from here."
+                    ));
+                }
+                let content = Content::Png(png);
+                let stored = self.store(&mut client, &content)?;
+                let mut held = clipboard.held.lock();
+                client
+                    .set_clipboard_image(&stored)
+                    .map_err(|error| self.refusal(&content.name(), error))?;
+                *held = Some(image.change);
                 Ok(Vec::new())
             }
         }

@@ -72,6 +72,8 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
 const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
 const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
+const WAITING_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP - ANSWER_BYTES_ON_THE_WAY;
+const WAITING_INPUTS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY - ANSWERS_ON_THE_WAY;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
@@ -1102,6 +1104,13 @@ impl<T> RemoteConnectionHandle<T> {
     pub(crate) fn takes_answer(&self, len: usize) -> bool {
         let pending = self.pending_input_bytes.load(Ordering::Acquire);
         pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
+    }
+
+    pub(crate) fn has_room_for(&self, waiting: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        let charge = waiting.max(REMOTE_INPUT_PENDING_MIN_CHARGE);
+        self.command_tx.len() < WAITING_INPUTS_ON_THE_WAY
+            && (pending == 0 || pending + charge <= WAITING_BYTES_ON_THE_WAY)
     }
 
     pub(crate) fn resize(&self, size: GridSize) -> bool {

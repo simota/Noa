@@ -17,6 +17,7 @@ use super::input_ops::CLIPBOARD_READ_ARM_DELAY;
 use super::*;
 
 const SLOW_AFTER: Duration = Duration::from_millis(500);
+const ROOM_RETRY: Duration = Duration::from_millis(5);
 const CTRL_C: u8 = 0x03;
 const CTRL_V: u8 = 0x16;
 const ESCAPE: u8 = 0x1b;
@@ -25,9 +26,10 @@ type Report = Arc<dyn Fn(u64, Result<Vec<String>, String>) + Send + Sync>;
 
 trait PaneThere {
     fn attached_as(&self) -> Option<u64>;
+    fn has_room_for(&self, length: usize) -> bool;
     fn write(&mut self, bytes: Vec<u8>);
     fn asks_before_pasting(&mut self, text: &str) -> bool;
-    fn paste(&mut self, text: &str);
+    fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>>;
     fn tell(&mut self, notice: String);
 }
 
@@ -115,7 +117,16 @@ pub(super) struct Outbox {
 
 impl Outbox {
     fn is_busy(&self) -> bool {
-        self.under_way.is_some()
+        self.under_way.is_some() || !self.waiting.is_empty()
+    }
+
+    fn waits_for_room(&self) -> bool {
+        self.under_way.is_none() && !self.waiting.is_empty()
+    }
+
+    fn has_a_transfer(&self) -> bool {
+        let mut waiting = self.waiting.iter();
+        self.under_way.is_some() || waiting.any(|next| matches!(next, Waiting::Errand(_)))
     }
 
     pub(super) fn stop(&mut self) {
@@ -131,8 +142,12 @@ impl Outbox {
         }
         let is_still_attached = pane.attached_as() == self.attached_as;
         if !is_still_attached {
+            pane.tell(if self.has_a_transfer() {
+                nothing_pasted("the connection was lost.")
+            } else {
+                "The connection was lost before all input was sent.".to_owned()
+            });
             self.stop();
-            pane.tell(nothing_pasted("the connection was lost."));
         }
         is_still_attached
     }
@@ -140,15 +155,13 @@ impl Outbox {
     fn type_in(&mut self, bytes: Vec<u8>, pane: &mut dyn PaneThere) {
         if !self.holds_for(pane) {
             pane.write(bytes);
-        } else if let Some(Waiting::Input(input)) = self.waiting.back_mut() {
-            input.extend(bytes);
         } else {
             self.waiting.push_back(Waiting::Input(bytes));
         }
     }
 
     fn press(&mut self, key: Option<u8>, bytes: Vec<u8>, pane: &mut dyn PaneThere) -> bool {
-        let ends_the_transfer = self.is_busy() && matches!(key, Some(CTRL_C | ESCAPE));
+        let ends_the_transfer = self.has_a_transfer() && matches!(key, Some(CTRL_C | ESCAPE));
         if ends_the_transfer {
             self.stop();
         }
@@ -204,9 +217,9 @@ impl Outbox {
                     self.under_way = Some(UnderWay::Question);
                     return;
                 }
-                pane.paste(&text);
+                self.put_first(pane.begin_paste(&text));
             }
-            (Ok(_), Then::Press(key)) => pane.write(key),
+            (Ok(_), Then::Press(key)) => self.put_first(Some(key)),
             (Err(reason), _) => pane.tell(nothing_pasted(&reason)),
         }
         self.go_on(pane);
@@ -219,18 +232,30 @@ impl Outbox {
         if self.holds_for(pane) {
             self.under_way = None;
             if let Some(text) = agreed {
-                pane.paste(text);
+                self.put_first(pane.begin_paste(text));
             }
             self.go_on(pane);
         }
         true
     }
 
+    fn put_first(&mut self, input: Option<Vec<u8>>) {
+        if let Some(bytes) = input {
+            self.waiting.push_front(Waiting::Input(bytes));
+        }
+    }
+
     fn go_on(&mut self, pane: &mut dyn PaneThere) {
-        while let Some(next) = self.waiting.pop_front() {
-            match next {
-                Waiting::Input(bytes) => pane.write(bytes),
-                Waiting::Errand(errand) => return self.start(errand),
+        while self.waits_for_room() && self.holds_for(pane) {
+            if let Some(Waiting::Input(bytes)) = self.waiting.front()
+                && !pane.has_room_for(bytes.len())
+            {
+                return;
+            }
+            match self.waiting.pop_front() {
+                Some(Waiting::Input(bytes)) => pane.write(bytes),
+                Some(Waiting::Errand(errand)) => self.start(errand),
+                None => return,
             }
         }
     }
@@ -290,6 +315,11 @@ impl PaneThere for PaneOfApp<'_> {
         connection.attached_as()
     }
 
+    fn has_room_for(&self, length: usize) -> bool {
+        let connection = self.app.remote_connection(self.window_id, self.pane_id);
+        connection.is_none_or(|connection| connection.has_room_for(length))
+    }
+
     fn write(&mut self, bytes: Vec<u8>) {
         self.app
             .write_pane_pty_bytes(self.window_id, self.pane_id, bytes);
@@ -312,13 +342,9 @@ impl PaneThere for PaneOfApp<'_> {
         asks
     }
 
-    fn paste(&mut self, text: &str) {
-        let encoded = self
-            .app
-            .begin_paste(self.window_id, self.pane_id, text, false);
-        if let Some(bytes) = encoded {
-            self.write(bytes);
-        }
+    fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>> {
+        self.app
+            .begin_paste(self.window_id, self.pane_id, text, false)
     }
 
     fn tell(&mut self, notice: String) {
@@ -395,8 +421,10 @@ impl App {
         let to_send = route.and_then(|route| {
             let change = self.clipboard.change_of_lone_image()?;
             let is_there = self.host_clipboards.holds(&route.device, change);
-            let png = (!is_there).then(|| self.clipboard.image())??;
-            Some((route, CopiedImage { change, png }))
+            (!is_there).then(|| {
+                let png = self.clipboard.image();
+                (route, CopiedImage { change, png })
+            })
         });
         let Some((route, image)) = to_send else {
             return self.type_into_pane(window_id, pane_id, key);
@@ -472,6 +500,7 @@ impl App {
     }
 
     pub(super) fn tick_host_transfers(&mut self) -> Option<Instant> {
+        let next_try = self.send_waiting_input();
         let now = Instant::now();
         let mut notices = Vec::new();
         let surfaces = self
@@ -488,6 +517,28 @@ impl App {
         for notice in notices {
             self.show_notice_toast(notice);
         }
-        next
+        next.into_iter().chain(next_try).min()
+    }
+
+    fn send_waiting_input(&mut self) -> Option<Instant> {
+        let mut waiting = Vec::new();
+        for (window_id, state) in &mut self.windows {
+            for (pane_id, surface) in &mut state.surfaces {
+                if surface
+                    .outbox()
+                    .is_some_and(|outbox| outbox.waits_for_room())
+                {
+                    waiting.push((*window_id, *pane_id));
+                }
+            }
+        }
+        let mut still_waits = false;
+        for (window_id, pane_id) in waiting {
+            still_waits |= self.with_outbox(window_id, pane_id, |outbox, pane| {
+                outbox.go_on(pane);
+                outbox.waits_for_room()
+            }) == Some(true);
+        }
+        still_waits.then(|| Instant::now() + ROOM_RETRY)
     }
 }

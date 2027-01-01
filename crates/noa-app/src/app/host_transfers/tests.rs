@@ -44,7 +44,7 @@ fn on_the_clipboard(path: &str) -> Arrived {
 struct Host {
     arrived: Mutex<Vec<Arrived>>,
     outputs: Mutex<Vec<AttachOutputSender>>,
-    takes_files: Mutex<bool>,
+    takes_parts_below: Mutex<usize>,
     takes_files_again: Condvar,
     asked_to_store: Mutex<usize>,
     refusal: Mutex<Option<String>>,
@@ -66,7 +66,11 @@ impl Host {
     }
 
     fn take_files(&self, takes_files: bool) {
-        *self.takes_files.lock() = takes_files;
+        self.take_parts_below(if takes_files { usize::MAX } else { 0 });
+    }
+
+    fn take_parts_below(&self, length: usize) {
+        *self.takes_parts_below.lock() = length;
         self.takes_files_again.notify_all();
     }
 
@@ -98,11 +102,11 @@ impl HostFiles for FilesOfOneConnection {
 
     fn store(&mut self, part: StoredPart) -> Result<Stored, IpcError> {
         *self.host.asked_to_store.lock() += 1;
-        let mut takes_files = self.host.takes_files.lock();
-        while !*takes_files {
-            self.host.takes_files_again.wait(&mut takes_files);
+        let mut limit = self.host.takes_parts_below.lock();
+        while part.bytes.len() >= *limit {
+            self.host.takes_files_again.wait(&mut limit);
         }
-        drop(takes_files);
+        drop(limit);
         if let Some(refusal) = self.host.refusal.lock().clone() {
             return Err(IpcError::Internal(refusal));
         }
@@ -220,6 +224,10 @@ impl PaneThere for Pane {
         self.connection.attached_as()
     }
 
+    fn has_room_for(&self, length: usize) -> bool {
+        self.connection.has_room_for(length)
+    }
+
     fn write(&mut self, bytes: Vec<u8>) {
         self.connection.send_input(bytes);
     }
@@ -232,8 +240,8 @@ impl PaneThere for Pane {
         asks
     }
 
-    fn paste(&mut self, text: &str) {
-        self.write(crate::input::encode_paste(text, self.is_bracketed).unwrap());
+    fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>> {
+        crate::input::encode_paste(text, self.is_bracketed)
     }
 
     fn tell(&mut self, notice: String) {
@@ -321,10 +329,11 @@ impl Viewer {
     }
 
     fn ctrl_v(&self, change: i64) -> Errand {
-        let image = CopiedImage {
-            change,
-            png: b"pixels".to_vec(),
-        };
+        self.ctrl_v_with(change, Some(b"pixels".to_vec()))
+    }
+
+    fn ctrl_v_with(&self, change: i64, png: Option<Vec<u8>>) -> Errand {
+        let image = CopiedImage { change, png };
         let clipboards = self.clipboards.clone();
         Errand::press_ctrl_v(
             self.route(),
@@ -351,8 +360,15 @@ impl Viewer {
     }
 
     fn finish(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
         while self.outbox.is_busy() {
-            self.hear_an_end();
+            assert!(Instant::now() < deadline, "what waits goes on");
+            if self.outbox.under_way.is_some() {
+                self.hear_an_end();
+            } else {
+                self.outbox.go_on(&mut self.pane);
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -488,15 +504,32 @@ fn ctrl_v_with_an_image_stores_it_sets_the_clipboard_there_and_then_presses_the_
 }
 
 #[test]
-fn ctrl_v_reaches_a_host_whose_clipboard_takes_no_image_as_before() {
+fn ctrl_v_with_an_image_never_reaches_a_host_whose_clipboard_takes_none() {
     let mut viewer = Viewer::of_a_host("no-clipboard");
     *viewer.host.has_no_clipboard_for_images.lock() = true;
     viewer.press_ctrl_v(5);
     viewer.type_text("3j");
     viewer.finish();
-    viewer.wait_for(&[input("\x163j")]);
-    assert!(viewer.clipboards.holds(&device(), 5));
-    assert!(viewer.pane.notices.is_empty());
+    viewer.wait_for(&[input("3j")]);
+    assert_eq!(
+        viewer.pane.notices,
+        ["Nothing was pasted: the clipboard of home-mini takes no images from here."]
+    );
+    assert!(!viewer.clipboards.holds(&device(), 5));
+}
+
+#[test]
+fn ctrl_v_with_an_image_that_cannot_be_read_is_told_and_what_waited_goes_on() {
+    let mut viewer = Viewer::of_a_host("unreadable");
+    let errand = viewer.ctrl_v_with(5, None);
+    viewer.outbox.send(errand, &mut viewer.pane);
+    viewer.type_text("3j");
+    viewer.finish();
+    viewer.wait_for(&[input("3j")]);
+    assert_eq!(
+        viewer.pane.notices,
+        ["Nothing was pasted: the copied image cannot be read."]
+    );
 }
 
 #[test]
@@ -521,6 +554,67 @@ fn two_panes_send_one_copied_image_to_a_host_once() {
         on_the_clipboard("/there/image.png"),
         input("\x16\x16"),
     ]);
+}
+
+#[test]
+fn another_image_for_the_same_host_does_not_wait_for_a_large_one() {
+    let mut viewer = Viewer::of_a_host("two-images");
+    viewer.host.take_parts_below(10);
+    let large = viewer.ctrl_v_with(5, Some(vec![0; 60]));
+    viewer.outbox.send(large, &mut viewer.pane);
+    viewer.wait_for_the_host_to_be_asked(1);
+
+    let (tell, ended) = unbounded();
+    let mut small = viewer.ctrl_v(6);
+    small.report = Arc::new(move |id, outcome| tell.send((id, outcome)).unwrap());
+    let mut other_pane = Outbox::default();
+    other_pane.send(small, &mut viewer.pane);
+    other_pane.type_in(b"b".to_vec(), &mut viewer.pane);
+    let (id, outcome) = ended.recv_timeout(PATIENCE).unwrap();
+    other_pane.hear(id, outcome, &mut viewer.pane);
+    let small_one = [
+        stored("image.png", 6),
+        on_the_clipboard("/there/image.png"),
+        input("\x16b"),
+    ];
+    viewer.wait_for(&small_one);
+    assert!(viewer.clipboards.holds(&device(), 6));
+    assert!(
+        viewer.ended.is_empty(),
+        "the large image is still under way"
+    );
+
+    viewer.host.take_files(true);
+    viewer.finish();
+    let large_one = [
+        stored("image.png", 60),
+        on_the_clipboard("/there/image.png"),
+        input("\x16"),
+    ];
+    viewer.wait_for(&[small_one, large_one].concat());
+    assert!(viewer.clipboards.holds(&device(), 5));
+}
+
+#[test]
+fn pastes_that_wait_arrive_whole_however_much_they_are_together() {
+    let mut viewer = Viewer::of_a_host("large-pastes");
+    viewer.host.take_files(false);
+    viewer.paste(vec![Content::Png(Vec::new())]);
+    let paste = |letter: &str| letter.repeat(5 << 20);
+    viewer.type_text(&paste("a"));
+    viewer.type_text(&paste("b"));
+    viewer.type_text("\r");
+    viewer.host.take_files(true);
+    viewer.finish();
+
+    let all_input = ["/there/image.png", &paste("a"), &paste("b"), "\r"].concat();
+    wait_until("all input", || {
+        viewer.host.typed().len() >= all_input.len() || viewer.pane.attached_as().is_none()
+    });
+    assert!(viewer.host.typed() == all_input);
+    assert!(viewer.pane.attached_as().is_some());
+    assert_eq!(viewer.host.outputs.lock().len(), 1);
+    assert!(viewer.pane.notices.is_empty());
 }
 
 #[test]
@@ -783,6 +877,93 @@ fn what_waits_goes_on_only_after_the_answer_about_an_unsafe_path() {
         };
         viewer.wait_for(&[stored("two\nlines", 0), input(arrives)]);
     }
+}
+
+#[derive(Default)]
+struct NarrowPane {
+    attached_as: Option<u64>,
+    room: usize,
+    written: String,
+    notices: Vec<String>,
+}
+
+impl PaneThere for NarrowPane {
+    fn attached_as(&self) -> Option<u64> {
+        self.attached_as
+    }
+
+    fn has_room_for(&self, length: usize) -> bool {
+        length <= self.room
+    }
+
+    fn write(&mut self, bytes: Vec<u8>) {
+        self.room -= bytes.len();
+        self.written.push_str(std::str::from_utf8(&bytes).unwrap());
+    }
+
+    fn asks_before_pasting(&mut self, _: &str) -> bool {
+        false
+    }
+
+    fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>> {
+        Some(text.into())
+    }
+
+    fn tell(&mut self, notice: String) {
+        self.notices.push(notice);
+    }
+}
+
+fn outbox_that_waits_for_room(then: Option<Errand>) -> (Outbox, NarrowPane) {
+    let mut outbox = Outbox {
+        attached_as: Some(1),
+        ..Outbox::default()
+    };
+    for input in ["abc", "de"] {
+        outbox.waiting.push_back(Waiting::Input(input.into()));
+    }
+    outbox.waiting.extend(then.map(Waiting::Errand));
+    let pane = NarrowPane {
+        attached_as: Some(1),
+        ..NarrowPane::default()
+    };
+    (outbox, pane)
+}
+
+#[test]
+fn input_goes_on_whole_and_in_order_as_the_connection_has_room() {
+    let (mut outbox, mut pane) = outbox_that_waits_for_room(None);
+    assert!(!outbox.press(Some(ESCAPE), vec![ESCAPE], &mut pane));
+    for (room, written) in [(2, ""), (4, "abc"), (2, "abcde"), (1, "abcde\x1b")] {
+        assert!(outbox.is_busy());
+        pane.room = room;
+        outbox.go_on(&mut pane);
+        assert_eq!(pane.written, written);
+    }
+    assert!(!outbox.is_busy());
+}
+
+#[test]
+fn escape_ends_a_transfer_that_waits_behind_input() {
+    let viewer = Viewer::of_a_host("behind-input");
+    let (mut outbox, mut pane) = outbox_that_waits_for_room(Some(viewer.ctrl_v(1)));
+    assert!(outbox.press(Some(ESCAPE), vec![ESCAPE], &mut pane));
+    assert!(!outbox.is_busy());
+    assert_eq!(pane.written, "");
+}
+
+#[test]
+fn input_that_waits_for_room_reaches_no_later_attachment() {
+    let (mut outbox, mut pane) = outbox_that_waits_for_room(None);
+    pane.attached_as = Some(2);
+    pane.room = 100;
+    outbox.go_on(&mut pane);
+    assert!(!outbox.is_busy());
+    assert_eq!(pane.written, "");
+    assert_eq!(
+        pane.notices,
+        ["The connection was lost before all input was sent."]
+    );
 }
 
 fn surface_of(endpoint: &str) -> Surface {

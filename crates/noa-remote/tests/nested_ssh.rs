@@ -1,6 +1,7 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpListener};
+use std::num::NonZeroU16;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,7 +18,7 @@ use noa_remote::hub;
 use noa_remote::registry;
 use noa_remote::ssh::{
     Client, DeviceKey, DeviceLink, ForceCommandEndingWithStdin, HubLink, InnerSshd, PrivateDir,
-    Process, SshdSession, UserName,
+    Process, SshError, SshdSession, UserName,
 };
 use serde_json::{Value, json};
 
@@ -581,6 +582,64 @@ fn an_echo_comes_back_through_both_layers_and_only_from_the_permitted_port() {
         mirror.master.has_ended().unwrap().then_some(())
     });
     assert!(!link.is_up().unwrap());
+}
+
+/// OpenSSH `channel_input_open_failure` and `reason2txt`: what the client writes when the
+/// server does not permit the destination of a forward.
+const NOT_PERMITTED: &str = "open failed: administratively prohibited";
+
+#[test]
+fn a_forward_reaches_localhost_and_no_other_host() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let echo = EchoServer::start();
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
+    let route = chain.route(chain.host.key.public());
+    let _mirror = chain.mirror(&route, &sshd);
+    let refusals = || {
+        let log = chain.viewer.read_log("inner.log");
+        log.matches(NOT_PERMITTED).count()
+    };
+    let echo_through = |name: &str, destination: &str| {
+        let local = chain.viewer.path(name);
+        let socket = local.to_str().unwrap().replace('%', "%%");
+        let socket = socket.replace('\\', r"\\").replace(':', r"\:");
+        let forward = format!("{socket}:{destination}:{}", echo.port);
+        let ssh = route.ssh(&["-O", "forward", "-L", &forward, "home"]);
+        let (_, status) = Running::start(ssh).output();
+        assert!(status.success(), "{destination}");
+        echoed(&local, b"hello")
+    };
+    assert_eq!(echo_through("l", "localhost"), b"hello");
+    assert_eq!(refusals(), 0);
+    let others = ["192.0.2.1", "noa.invalid", "0.0.0.0", "127.0.0.1"];
+    for (number, other) in others.into_iter().enumerate() {
+        assert_eq!(echo_through(&format!("o{number}"), other), b"", "{other}");
+        until("the refusal", || (refusals() == number + 1).then_some(()));
+    }
+}
+
+#[test]
+fn a_forward_that_cannot_have_both_addresses_keeps_neither() {
+    let temp = TempDir::new();
+    let chain = Chain::new(&temp.0);
+    let sshd = chain.inner_sshd(chain.viewer.key.public(), 1, FORCED);
+    let route = chain.route(chain.host.key.public());
+    let _mirror = chain.mirror(&route, &sshd);
+    let (v4, v6) = (
+        IpAddr::from(Ipv4Addr::LOCALHOST),
+        IpAddr::from(Ipv6Addr::LOCALHOST),
+    );
+    for (taken, other) in [(v4, v6), (v6, v4)] {
+        let program = TcpListener::bind((taken, 0)).unwrap();
+        let port = program.local_addr().unwrap().port();
+        let host_port = NonZeroU16::new(1).unwrap();
+        let error = route.link.forward_loopback(port, host_port).unwrap_err();
+        assert!(matches!(error, SshError::Failed { .. }), "{error}");
+        until("the other address", || {
+            TcpListener::bind((other, port)).ok()
+        });
+    }
 }
 
 #[test]

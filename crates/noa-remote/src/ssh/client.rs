@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::net::Ipv6Addr;
+use std::num::NonZeroU16;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -411,6 +412,24 @@ impl DeviceLink {
         let forward = format!("{socket}:127.0.0.1:{port}");
         Ok(self.link.command(&["-O", "forward", "-L", &forward]))
     }
+
+    pub fn forward_loopback(&self, local: u16, port: NonZeroU16) -> Result<(), SshError> {
+        let opened = self
+            .link
+            .ask(&mut self.loopback_command("forward", local, port));
+        if let Err(SshError::Failed { .. }) = &opened {
+            let _ = self
+                .link
+                .ask(&mut self.loopback_command("cancel", local, port));
+        }
+        opened
+    }
+
+    fn loopback_command(&self, operation: &str, local: u16, port: NonZeroU16) -> Command {
+        let [v4, v6] =
+            ["127.0.0.1", "[::1]"].map(|address| format!("{address}:{local}:localhost:{port}"));
+        self.link.command(&["-O", operation, "-L", &v4, "-L", &v6])
+    }
 }
 
 #[cfg(test)]
@@ -690,7 +709,23 @@ mod tests {
             "--",
             "noa-home-mini",
         ];
-        assert_eq!(fixture.arguments(&forward), with(base, &expected));
+        assert_eq!(fixture.arguments(&forward), with(base.clone(), &expected));
+
+        let port = NonZeroU16::new(3000).unwrap();
+        for operation in ["forward", "cancel"] {
+            let command = device.loopback_command(operation, 50_000, port);
+            let expected = [
+                "-O",
+                operation,
+                "-L",
+                "127.0.0.1:50000:localhost:3000",
+                "-L",
+                "[::1]:50000:localhost:3000",
+                "--",
+                "noa-home-mini",
+            ];
+            assert_eq!(fixture.arguments(&command), with(base.clone(), &expected));
+        }
     }
 
     #[test]

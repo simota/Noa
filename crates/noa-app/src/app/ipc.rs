@@ -1236,27 +1236,11 @@ impl App {
         terminal: Arc<Mutex<Terminal>>,
         input: crate::io_thread::PtyInputQueue,
     ) -> crate::io_thread::RawAttachTap {
-        let raw_output = crate::io_thread::RawAttachTap::default();
-        let id = SessionCardId::new(
-            crate::session_store::SessionWindowId(u64::from(window_id)),
-            pane_id,
-        );
-        let key = registry_key(id);
-        let mut shared = self.ipc_shared.lock();
-        shared.registry.mint(key.0, key.1);
-        shared.attach_panes.insert(
-            key,
-            crate::ipc_bridge::IpcAttachPane::new(terminal, raw_output.clone(), input),
-        );
-        raw_output
+        add_attach_pane(&self.ipc_shared, window_id, pane_id, terminal, input)
     }
 
     pub(super) fn cleanup_ipc_attach_pane(&self, window_id: WindowId, pane_id: PaneId) {
-        let key = (u64::from(window_id), pane_id.get());
-        let attach = self.ipc_shared.lock().attach_panes.remove(&key);
-        if let Some(attach) = attach {
-            attach.shutdown();
-        }
+        end_attach_pane(&self.ipc_shared, window_id, pane_id);
     }
 
     /// The orchestrator IPC pane `pane` was spawned for, when it is a
@@ -1725,6 +1709,32 @@ fn auto_split_order(
             [(window, pane, long), (window, pane, short)]
         })
         .collect()
+}
+
+pub(super) fn add_attach_pane(
+    shared: &Mutex<IpcShared>,
+    window_id: WindowId,
+    pane_id: PaneId,
+    terminal: Arc<Mutex<Terminal>>,
+    input: crate::io_thread::PtyInputQueue,
+) -> crate::io_thread::RawAttachTap {
+    let raw_output = crate::io_thread::RawAttachTap::default();
+    let key = (u64::from(window_id), pane_id.get());
+    let mut shared = shared.lock();
+    shared.registry.mint(key.0, key.1);
+    shared.attach_panes.insert(
+        key,
+        crate::ipc_bridge::IpcAttachPane::new(terminal, raw_output.clone(), input),
+    );
+    raw_output
+}
+
+pub(super) fn end_attach_pane(shared: &Mutex<IpcShared>, window_id: WindowId, pane_id: PaneId) {
+    let key = (u64::from(window_id), pane_id.get());
+    let attach = shared.lock().attach_panes.remove(&key);
+    if let Some(attach) = attach {
+        attach.shutdown();
+    }
 }
 
 /// The output tap of a pane IPC must not see (floating-panes REQ-023): it

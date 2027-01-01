@@ -1,12 +1,15 @@
 mod board;
 mod directory;
+mod forwards;
 mod inner;
 mod master;
 mod outer;
 mod stream;
 
 use std::fmt;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -15,6 +18,7 @@ use crate::device::DeviceName;
 use crate::ssh::HubAddress;
 use crate::trust::{Fingerprint, TrustError};
 use board::Board;
+use master::MasterWatch;
 
 pub const MAX_CONNECTED: usize = 16;
 
@@ -121,6 +125,23 @@ pub enum ConnectError {
     Trust(#[from] TrustError),
 }
 
+pub struct Forwarding(Receiver<Result<Forwarded, Reason>>);
+
+impl Forwarding {
+    pub fn wait(self) -> Result<u16, Reason> {
+        let forwarded = self.0.recv().unwrap_or(Err(Reason::NotConnected))?;
+        if forwarded.by.has_ended() {
+            return Err(Reason::Lost);
+        }
+        Ok(forwarded.local_port)
+    }
+}
+
+struct Forwarded {
+    local_port: u16,
+    by: MasterWatch,
+}
+
 pub struct Viewer;
 
 impl Viewer {
@@ -179,6 +200,10 @@ impl ViewerHandle {
 
     pub fn wait_for_change(&self, name: &DeviceName, from: &Link, within: Duration) -> Link {
         self.board.wait_for_change(name, from, within)
+    }
+
+    pub fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
+        Forwarding(self.board.ask_for_forward(name, port))
     }
 
     pub fn wake(&self) {

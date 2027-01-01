@@ -3,7 +3,26 @@
 use crate::auto_approve::AutoApproveSignature;
 use crate::session_store::{SessionCardId, SessionDelta};
 use crate::{AppCommand, split_tree::PaneId};
+use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
+
+pub(crate) struct EventLoopIsGone;
+
+pub(crate) trait EventPort: Clone + Send + Sync + 'static {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone>;
+}
+
+impl EventPort for EventLoopProxy<UserEvent> {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone> {
+        Self::send_event(self, event).map_err(|_| EventLoopIsGone)
+    }
+}
+
+impl EventPort for crate::ipc_bridge::EventSink {
+    fn send_event(&self, event: UserEvent) -> Result<(), EventLoopIsGone> {
+        self(event).then_some(()).ok_or(EventLoopIsGone)
+    }
+}
 
 /// Events posted from the io thread to the winit event loop via
 /// [`winit::event_loop::EventLoopProxy`].
@@ -176,6 +195,7 @@ pub enum UserEvent {
 pub enum RemoteViewerEvent {
     Changed,
     ApprovalFailed(String),
+    LinkFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

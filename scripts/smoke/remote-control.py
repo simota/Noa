@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Usage: python3 -I -B scripts/smoke/remote-control.py [--json]
 
-The acceptance criteria of stage S1 in docs/specs/remote-control.md, on one machine.
+The acceptance criteria of the stages S1 and S2 in docs/specs/remote-control.md, on one machine.
 """
 
 import argparse
@@ -35,6 +35,8 @@ REVOKED_WITHIN = 2
 LINE_STOPS_FOR = 3
 TAKES_AT_MOST = 180
 LOOKS_EVERY = 0.2
+PANES = 30
+PANES_OF_A_FULL_TAB = 9
 PART = 8
 SWAP_HIDDEN_FROM_OFFICE = "swap-hidden-from-office"
 OTHER_KEY = "the device has another key than the one that was approved"
@@ -65,6 +67,23 @@ def until(what, ready, within=READY):
         check(time.monotonic() < deadline, f"{what}: not within {within} s")
         time.sleep(0.02)
     return value
+
+
+def the_only(found, what):
+    found = list(found)
+    check(len(found) == 1, f"{what}: 1 expected, found {found}")
+    return found[0]
+
+
+def typed_apart(marker):
+    return f'{marker[:4]}""{marker[4:]}'
+
+
+def astray(markers, screens):
+    return [
+        (pane, other) for pane, marker in markers.items() for other, text in screens.items()
+        if other != pane and (marker in text or typed_apart(marker) in text)
+    ]
 
 
 def record_noa_hub(program, hub, *arguments):
@@ -110,6 +129,17 @@ def processes():
         if not state.startswith("Z"):
             found[int(pid)] = Process(int(parent), " ".join(start[:5]), "".join(start[5:]))
     return found
+
+
+def running_now(pids):
+    found = processes()
+    missing = [pid for pid in pids if pid not in found]
+    check(not missing, f"the processes {missing} do not run")
+    return {(pid, found[pid].start) for pid in pids}
+
+
+def still_running(those):
+    return those & {(pid, process.start) for pid, process in processes().items()}
 
 
 class LineToTheHub:
@@ -196,12 +226,24 @@ class Half:
                 if left <= 0 or not self.reader.is_alive():
                     break
                 self.news.wait(left)
+        raise self.failure(what, within)
+
+    def reaches(self, what, ready, within=READY):
+        deadline = time.monotonic() + within
+        while not (value := ready()):
+            if time.monotonic() >= deadline or not self.reader.is_alive():
+                raise self.failure(what, within)
+            with self.news:
+                self.news.wait(0.05)
+        return value
+
+    def failure(self, what, within):
         self.errors.seek(0)
         last = [
-            {key: value for key, value in event.items() if key != "token"}
-            for event in self.events if event["event"] not in ("output", "typed")
+            str({key: value for key, value in event.items() if key != "token"})[:300]
+            for event in self.events if event["event"] not in ("output", "typed", "screens")
         ][-4:]
-        raise Failed(
+        return Failed(
             f"{self.name}: {what}: not within {within} s; last events {last} "
             f"{self.errors.read().decode(errors='replace')[-400:]}"
         )
@@ -234,6 +276,61 @@ class Half:
         check(code == 0, f"{self.name} ended with {code}")
 
 
+class HostOfWindows(Half):
+    def tabs(self):
+        return self.seen("windows")[-1]["tabs"]
+
+    def pids(self):
+        return {pane["pane"]: pane["pid"] for tab in self.tabs() for pane in tab["panes"]}
+
+
+class ViewerOfWindows(Half):
+    def tabs(self, host):
+        mirrors = [event for event in self.seen("mirror") if event["device"] == host.name]
+        return mirrors[-1]["tabs"] if mirrors else []
+
+    def states(self, host):
+        return {pane["pane"]: pane["state"] for tab in self.tabs(host) for pane in tab["panes"]}
+
+    def states_since(self, mark, host, pane):
+        mirrors = [event for event in self.seen("mirror", mark) if event["device"] == host.name]
+        panes = [shown for event in mirrors for tab in event["tabs"] for shown in tab["panes"]]
+        return {shown["state"] for shown in panes if shown["pane"] == pane}
+
+    def screens(self, host):
+        mark = self.mark()
+        self.order(f"screens {host.name}")
+        shown = self.wait_for("screens", mark, device=host.name)["panes"]
+        return {int(pane): text for pane, text in shown.items()}
+
+    def types(self, host, pane, text):
+        mark = self.mark()
+        self.order(f"type {host.name} {pane} {text}")
+        check(self.wait_for("typed", mark)["accepted"], f"{self.name}: pane {pane} of {host.name} takes no input")
+
+    def shows(self, host, pane, text):
+        self.reaches(
+            f"showing {text!r} in pane {pane} of {host.name}", lambda: text in self.screens(host).get(pane, ""),
+        )
+
+    def runs(self, host, pane, command="echo {}"):
+        marker = secrets.token_hex(8)
+        self.types(host, pane, command.format(typed_apart(marker)))
+        self.shows(host, pane, marker)
+        return marker
+
+    def mirrors(self, host, state="connected"):
+        def matches():
+            states = self.states(host).values()
+            return places(self.tabs(host)) == places(host.half.tabs()) and all(now == state for now in states)
+        self.reaches(f"showing the windows of {host.name} as they are there, every pane {state}", matches)
+
+
+def places(tabs):
+    by_window = sorted(tabs, key=lambda tab: tab["window"])
+    return [(tab["window"], tab["tab"], [pane["pane"] for pane in tab["panes"]]) for tab in by_window]
+
+
 class Device:
     def __init__(self, world, name, home=None):
         self.world, self.name = world, name
@@ -241,8 +338,9 @@ class Device:
         self.home.mkdir(mode=0o700)
         (self.home / ".ssh").mkdir(mode=0o700)
         shutil.copy(world.known_hosts, self.home / ".ssh/known_hosts")
+        (self.home / ".zshrc").write_text("PS1='%% '\n")
         self.environment = {
-            "HOME": str(self.home), "USER": USER, "LOGNAME": USER, "LANG": "C.UTF-8",
+            "HOME": str(self.home), "USER": USER, "LOGNAME": USER, "LANG": "C.UTF-8", "SHELL": "/bin/zsh",
             "TMPDIR": str(self.home), "PATH": f"{world.path / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
         }
 
@@ -288,8 +386,8 @@ class Device:
         check(self.devices()["name"] == self.name, f"{self.name}: its config does not name it")
         self.world.put_the_recorder_before_noa_hub()
 
-    def start(self, role, *arguments):
-        return Half(
+    def start(self, role, *arguments, kind=Half):
+        return kind(
             f"{self.home.name} ({role})",
             [self.world.half, role, self.hub, str(self.world.entrance), *arguments],
             self.environment,
@@ -300,6 +398,13 @@ class Device:
 
     def start_viewer(self, host):
         return self.start("viewer", host.name)
+
+    def start_host_of_windows(self):
+        self.half = self.start("host-of-windows", self.name, self.world.host_program, kind=HostOfWindows)
+        self.half.wait_for("online")
+
+    def start_viewer_of_windows(self):
+        self.half = self.start("viewer-of-windows", self.name, kind=ViewerOfWindows)
 
     def outer_ssh(self):
         mark = f"{self.home}/r/"
@@ -644,11 +749,257 @@ class Smoke:
                 connect_anew(self.viewer)
         return f"{len(took)} of 5 ended, after at most {max(took)} s: {took}"
 
+    def open_windows(self, viewer, *hosts):
+        for host in hosts:
+            viewer.half.order(f"open {host.name}")
+            fingerprint = host.fingerprint()
+
+            def trusts():
+                viewer.half.order(f"approve {host.name} {fingerprint}")
+                return fingerprint in [known["fingerprint"] for known in viewer.devices()["hosts"]]
+            until(f"{viewer.name} trusts {host.name}", trusts)
+            host.approve("viewer", viewer)
+        viewer.half.order("wake")
+
+    def pane_made_by(self, order, pane):
+        host, viewer = self.home.half, self.office.half
+        before = set(host.pids())
+        viewer.order(f"{order} home {pane}")
+        made = the_only(
+            host.reaches(f"a pane made by {order}", lambda: set(host.pids()) - before), f"the panes that {order} made",
+        )
+        viewer.reaches(f"showing the pane that {order} made", lambda: made in viewer.states(self.home))
+        return made
+
+    def is_closed(self, pane, processes_of_it):
+        host = self.home.half
+        host.reaches(f"pane {pane} is closed", lambda: pane not in host.pids())
+        until(f"the end of the processes of pane {pane}", lambda: not still_running(processes_of_it))
+        self.office.half.mirrors(self.home)
+
+    def two_hosts_are_mirrored(self):
+        for half in (self.viewer, self.host):
+            half.end()
+        self.mini, self.laptop = (Device(self.world, name) for name in ("mini", "laptop"))
+        for device in (self.mini, self.laptop):
+            device.join()
+        for host in (self.home, self.mini):
+            host.start_host_of_windows()
+        self.office.start_viewer_of_windows()
+        self.open_windows(self.office, self.home, self.mini)
+        for host in (self.home, self.mini):
+            self.office.half.mirrors(host)
+            pane = the_only(host.half.pids(), f"the panes of {host.name}")
+            self.office.half.runs(host, pane)
+        return "home and mini list 1 window each, and office shows both"
+
+    def a_new_tab_and_a_split_reach_their_host_alone(self):
+        home, mini = self.home.half, self.mini.half
+        mark, listed = mini.mark(), places(mini.tabs())
+        window, tab, [first] = the_only(places(home.tabs()), "the tabs of home")
+        other = the_only(mini.pids(), "the panes of mini")
+        opened = self.pane_made_by("new-tab", first)
+        split = self.pane_made_by("split-right", opened)
+        now = places(home.tabs())
+        check(
+            len(now) == 2 and now[0] == (window, tab, [first]) and now[1][::2] == (window, [opened, split]),
+            f"home has the tabs {now} after a new tab and a split of it",
+        )
+        self.office.half.mirrors(self.home)
+        self.office.half.runs(self.mini, other)
+        shown = places(self.office.half.tabs(self.mini))
+        check(
+            not mini.seen("windows", mark) and shown == listed,
+            f"what was ordered from home changed mini from {listed} to {places(mini.tabs())}",
+        )
+        self.full_tab = [opened, split]
+        return f"home and its mirror have the tabs {now}, mini still has {listed}"
+
+    def each_pane_takes_its_own_input(self, *hosts):
+        office = self.office.half
+        panes = {(host.name, pane): (host, pid) for host in hosts for pane, pid in host.half.pids().items()}
+        markers = {place: secrets.token_hex(8) for place in panes}
+        for (name, pane), marker in markers.items():
+            office.types(panes[name, pane][0], pane, f"echo {typed_apart(marker)}-$$")
+
+        def screens():
+            return {(host.name, pane): text for host in hosts for pane, text in office.screens(host).items()}
+
+        def without_their_marker():
+            shown = screens()
+            return [
+                place for place, (_, pid) in panes.items() if f"{markers[place]}-{pid}" not in shown.get(place, "")
+            ]
+        with contextlib.suppress(Failed):
+            until("the markers", lambda: not without_their_marker())
+        silent = without_their_marker()
+        check(not silent, f"the panes {silent} do not show the marker and the pid of their own shell")
+        for (_, pane), (host, _) in panes.items():
+            office.runs(host, pane)
+        strays = astray(markers, screens())
+        check(not strays, f"what was typed into one pane is in another: {strays}")
+
+    def many_panes_take_their_own_input(self):
+        home, office = self.home.half, self.office.half
+        self.full_tab.append(self.pane_made_by("split-right", self.full_tab[-1]))
+        for pane in self.full_tab:
+            self.pane_made_by("split-down", self.pane_made_by("split-down", pane))
+        while len(home.pids()) < PANES:
+            order = "new-tab" if len({tab["window"] for tab in home.tabs()}) > 1 else "new-window"
+            pane = self.pane_made_by(order, self.full_tab[0])
+            for _ in range(min(2, PANES - len(home.pids()))):
+                pane = self.pane_made_by("split-right", pane)
+        office.mirrors(self.home)
+        pids = home.pids()
+        sizes = sorted(len(panes) for _, _, panes in places(office.tabs(self.home)))
+        check(
+            len(pids) == PANES and sizes[-1] == PANES_OF_A_FULL_TAB and sizes[-2] < PANES_OF_A_FULL_TAB,
+            f"the tabs of home hold {sizes} panes",
+        )
+        self.each_pane_takes_its_own_input(self.home, self.mini)
+        return (
+            f"{len(pids)} panes in 2 windows with tabs of {sizes}; each of them and the pane of mini has "
+            f"its own marker alone, from its own shell"
+        )
+
+    def a_closed_pane_ends_on_its_host(self):
+        home, office = self.home.half, self.office.half
+        idle, busy = [panes for _, _, panes in places(home.tabs()) if len(panes) == 3][0][:2]
+        shell = running_now([home.pids()[idle]])
+        office.order(f"close-pane home {idle}")
+        self.is_closed(idle, shell)
+
+        marker = office.runs(self.home, busy, "sh -c 'echo {}-$$; exec sleep 600'")
+        program = office.reaches(
+            "the pid of the program", lambda: re.search(rf"{marker}-(\d+)\s", office.screens(self.home).get(busy, "")),
+        )
+        running = running_now([home.pids()[busy], int(program[1])])
+        mark = office.mark()
+        office.order(f"close-pane home {busy}")
+        question = office.wait(
+            f"asking before pane {busy} closes with its program",
+            lambda event: event["event"] == "question" and event["device"] == "home", mark,
+        )["text"]
+        check(
+            busy in home.pids() and still_running(running) == running,
+            f"pane {busy} or its program ended before the close was confirmed",
+        )
+        office.order("agree home")
+        self.is_closed(busy, running)
+
+        mini = self.mini.half
+        last, pid = the_only(mini.pids().items(), "the panes of mini")
+        shell, mark = running_now([pid]), office.mark()
+        office.order(f"close-pane mini {last}")
+        notice = office.wait(
+            "saying that the last pane of mini stays open",
+            lambda event: event["event"] == "notice" and "last pane of mini stays open" in event["text"], mark,
+        )["text"]
+        office.reaches("closing its window of mini", lambda: not office.tabs(self.mini))
+        office.order("open mini")
+        office.mirrors(self.mini)
+        office.runs(self.mini, last)
+        check(mini.pids() == {last: pid} and still_running(shell) == shell, f"mini lost its last pane: {mini.pids()}")
+        return f"pane {idle} ended; pane {busy} ended after {question!r}; mini: {notice!r}"
+
+    def prints_while_away(self, leaves, comes_back):
+        home = self.home.half
+        pane = next(iter(home.pids()))
+        go, done = (self.world.path / f"{name}-{secrets.token_hex(4)}" for name in ("go", "done"))
+        marker = secrets.token_hex(8)
+        self.office.half.runs(
+            self.home, pane,
+            f"echo {{}}; until [ -e {go} ]; do sleep 0.05; done; echo {typed_apart(marker)}; touch {done}",
+        )
+        listed, shells = places(home.tabs()), running_now(home.pids().values())
+        leaves(pane)
+        go.touch()
+        until(f"pane {pane} of home goes on without a viewer", done.exists)
+        check(places(home.tabs()) == listed, f"home had the tabs {listed} and has {places(home.tabs())}")
+        check(still_running(shells) == shells, f"these shells of home ended: {shells - still_running(shells)}")
+        comes_back()
+        self.office.half.mirrors(self.home)
+        self.office.half.shows(self.home, pane, marker)
+        return len(shells)
+
+    def panes_outlive_their_mirror(self):
+        office = self.office
+
+        def close_the_window(pane):
+            tabs = places(self.home.half.tabs())
+            window = next(window for window, _, panes in tabs if pane in panes)
+            others = [tab for tab in tabs if tab[0] != window]
+            office.half.order(f"close-window home {pane}")
+            office.half.reaches(
+                f"closing its window {window} of home alone", lambda: places(office.half.tabs(self.home)) == others,
+            )
+
+        def end_the_viewer(_):
+            mark = self.home.half.mark()
+            office.half.end()
+            self.home.half.wait(
+                "noticing that office left",
+                lambda event: event["event"] == "gone" and event["device"] == "office", mark, 2 * READY,
+            )
+
+        def start_again():
+            office.start_viewer_of_windows()
+            office.half.order("open home")
+        after_the_window = self.prints_while_away(close_the_window, lambda: office.half.order("open home"))
+        after_the_viewer = self.prints_while_away(end_the_viewer, start_again)
+        return (
+            f"{after_the_window} shells ran on without the window and {after_the_viewer} without the viewer, "
+            f"and what they printed is shown"
+        )
+
+    def exit_removes_a_pane_on_both_sides(self):
+        home = self.home.half
+        listed = places(home.tabs())
+        pane = next(panes for _, _, panes in listed if len(panes) == 3)[1]
+        shell = running_now([home.pids()[pane]])
+        self.office.half.types(self.home, pane, "exit")
+        self.is_closed(pane, shell)
+        left = [(window, tab, [other for other in panes if other != pane]) for window, tab, panes in listed]
+        check(places(home.tabs()) == left, f"home has the tabs {places(home.tabs())} after the exit in pane {pane}")
+        return f"pane {pane} is gone at home and in the mirror"
+
+    def a_second_viewer_takes_a_pane_over(self):
+        home, office = self.home, self.office
+        self.laptop.start_viewer_of_windows()
+        laptop = self.laptop.half
+        self.open_windows(self.laptop, home)
+        laptop.mirrors(home, "held by office")
+        office.half.mirrors(home)
+        pane = next(iter(home.half.pids()))
+        laptop.order(f"take-over home {pane}")
+        laptop.reaches(f"taking pane {pane} over", lambda: laptop.states(home).get(pane) == "connected")
+        office.half.reaches(
+            f"saying that pane {pane} was taken", lambda: office.half.states(home).get(pane, "").startswith("held by"),
+        )
+        mark, laptop_mark = office.half.mark(), laptop.mark()
+        others = [other for other in home.half.pids() if other != pane]
+
+        def all_others(are_connected):
+            states = office.half.states(home)
+            return all((states.get(other) == "connected") == are_connected for other in others)
+        os.kill(office.outer_ssh(), signal.SIGKILL)
+        office.half.reaches("losing its connection", lambda: all_others(False))
+        office.half.reaches("connecting its other panes again", lambda: all_others(True))
+        laptop.runs(home, pane)
+        here, there = office.half.states_since(mark, home, pane), laptop.states_since(laptop_mark, home, pane)
+        check(
+            here and all(state.startswith("held by") for state in here),
+            f"office did not leave pane {pane} to laptop: {here}",
+        )
+        check(there <= {"connected"}, f"laptop lost pane {pane} again: {there}")
+        return f"laptop was refused, took pane {pane}, and kept it while office connected {len(others)} others again"
+
     def nothing_is_left(self):
         world = self.world
         world.running()
-        for half in (self.viewer, self.host):
-            half.end()
+        devices = self.office, self.laptop, self.home, self.mini
+        for device in devices:
+            device.half.end()
         with contextlib.suppress(Failed):
             until("the end of all processes", lambda: not world.running())
         left = {pid: process.command for pid, process in world.running().items()}
@@ -657,7 +1008,7 @@ class Smoke:
         world.line = None
         sockets = world.sockets()
         check(not sockets, f"sockets are left: {sockets}")
-        kept = [str(entry) for home in (self.home, self.office) for entry in (home.home / "r").iterdir()]
+        kept = [str(entry) for device in devices for entry in (device.home / "r").iterdir()]
         check(not kept, f"runtime directories are left: {kept}")
         shutil.rmtree(world.path)
         check(not world.path.exists(), f"{world.path} is left")
@@ -665,7 +1016,10 @@ class Smoke:
 
     STEPS = (
         two_devices_join, a_pane_is_attached, an_unapproved_device_reaches_nothing, swapped_keys_are_refused,
-        the_hub_sees_no_plain_text, the_line_comes_back, revoke_ends_the_connection, nothing_is_left,
+        the_hub_sees_no_plain_text, the_line_comes_back, revoke_ends_the_connection, two_hosts_are_mirrored,
+        a_new_tab_and_a_split_reach_their_host_alone, many_panes_take_their_own_input,
+        a_closed_pane_ends_on_its_host, panes_outlive_their_mirror, exit_removes_a_pane_on_both_sides,
+        a_second_viewer_takes_a_pane_over, nothing_is_left,
     )
 
 

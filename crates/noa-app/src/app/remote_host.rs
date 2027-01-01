@@ -21,7 +21,7 @@ use noa_remote::trust::{Fingerprint, PendingDevice, Role, TrustStore};
 use parking_lot::{Condvar, Mutex};
 
 use super::ipc::BackendSource;
-use super::{App, AppConfig};
+use super::{App, AppConfig, ViewerDevice};
 use crate::events::{RemoteHostEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
 pub(super) use system::SystemWatch;
@@ -408,16 +408,18 @@ impl Sessions for ViewerSessions {
             .map(|byte| format!("{byte:02x}"))
             .collect();
         let session = self.open.begin()?;
+        let alive = Arc::new(());
+        let viewer = ViewerDevice::new(device.clone(), &alive);
         let server = Server::start_for_client(
             device.to_string(),
             session_server(token.clone()),
-            Arc::new(self.backends.backend()),
+            Arc::new(self.backends.backend_of(Some(viewer))),
             self.broadcaster.clone(),
         )?;
         Ok(Session {
             port: server.port(),
             token,
-            guard: Box::new((server, session)),
+            guard: Box::new((server, alive, session)),
         })
     }
 }
@@ -678,6 +680,7 @@ impl App {
                 self.refresh_remote_devices();
             }
             RemoteHostEvent::SessionsChanged => {
+                self.on_viewer_sessions_changed();
                 let snapshots = Arc::clone(&self.remote_host.sessions.snapshots);
                 snapshots.publish(|| {
                     self.publish_ipc_snapshots();

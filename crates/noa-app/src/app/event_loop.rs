@@ -1468,6 +1468,9 @@ impl App {
                     self.end_copy_mode_for_window(window_id);
                 }
                 if let Some(bytes) = bytes {
+                    if pressed && !closes_held_pane_exempt(&event.logical_key, self.modifiers) {
+                        self.take_tab_back(window_id);
+                    }
                     if pressed {
                         // A later pty-bound repeat/press for the same physical
                         // key supersedes an older copy-mode-consumed press;
@@ -2159,6 +2162,7 @@ impl App {
                     // Without a hovered link this falls through to the
                     // existing click handling below.
                     if let Some(target) = self.open_hovered_link(window_id) {
+                        self.take_tab_back(window_id);
                         if let Some(state) = self.windows.get_mut(&window_id) {
                             state.link_click_in_flight = true;
                         }
@@ -2228,6 +2232,17 @@ impl App {
                     }
                 }
             }
+        }
+
+        if state == ElementState::Pressed
+            && scripted.is_none()
+            && self.take_tab_back(window_id)
+            && let Some(position) = self
+                .windows
+                .get(&window_id)
+                .and_then(|tab| tab.last_mouse_physical_position)
+        {
+            self.on_cursor_moved(window_id, position);
         }
 
         let pane_id = self.windows.get(&window_id).map(|tab| {
@@ -2592,6 +2607,7 @@ impl App {
             if Self::ime_commit_should_end_copy_mode(false, &event, true) {
                 self.end_copy_mode_for_window(window_id);
             }
+            self.take_tab_back(window_id);
             // Committed IME text follows the prompt like typed keys do.
             self.mark_pane_user_input(window_id, pane_id);
             self.snap_focused_viewport_to_bottom(window_id);

@@ -238,6 +238,18 @@ impl IoThreadHandle {
     }
 }
 
+fn next_input<T>(
+    input_rx: &Receiver<T>,
+    resize_rx: &Receiver<GridSize>,
+    resize: impl FnOnce(GridSize),
+) -> Result<T, TryRecvError> {
+    let input = input_rx.try_recv()?;
+    if let Some(size) = resize_rx.try_iter().last() {
+        resize(size);
+    }
+    Ok(input)
+}
+
 fn write_pty_bytes(writer: &PtyWriter, bytes: &[u8]) {
     if crate::app::ime_trace_enabled() {
         eprintln!("[ime-trace] io write: {:?}", String::from_utf8_lossy(bytes));
@@ -401,7 +413,10 @@ pub fn spawn(
                 Err(TryRecvError::Disconnected) => break, // main thread / App dropped
                 Err(TryRecvError::Empty) => {}
             }
-            match input_rx.try_recv() {
+            let input = next_input(&input_rx, &resize_rx, |size| {
+                let _ = pty.resize(size);
+            });
+            match input {
                 Ok(bytes) => {
                     if crate::app::ime_trace_enabled() {
                         eprintln!(
@@ -893,5 +908,27 @@ pub fn spawn(
         reply_flush_tx,
         auto_approve_rescan_tx,
         join: Some(join),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_sent_before_an_input_is_applied_before_it() {
+        let (resize_tx, resize_rx) = crossbeam_channel::unbounded();
+        let (input_tx, input_rx) = crossbeam_channel::unbounded();
+        let mut applied = Vec::new();
+
+        resize_tx.send(GridSize::new(100, 30)).unwrap();
+        assert!(next_input(&input_rx, &resize_rx, |size| applied.push(size)).is_err());
+        assert!(applied.is_empty());
+
+        resize_tx.send(GridSize::new(120, 40)).unwrap();
+        input_tx.send("ls").unwrap();
+        let input = next_input(&input_rx, &resize_rx, |size| applied.push(size));
+        assert_eq!(input, Ok("ls"));
+        assert_eq!(applied, [GridSize::new(120, 40)]);
     }
 }

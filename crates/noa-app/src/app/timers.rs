@@ -693,7 +693,7 @@ impl App {
         }
         for state in self.windows.values_mut() {
             if let Some(targets) = state.resize_throttle.poll(now) {
-                apply_pane_grid_resize(state, &targets);
+                apply_pane_grid_resize(&mut state.operating_side, &mut state.surfaces, &targets);
                 // The reflowed grid must repaint; the surface/rects were
                 // already live, so this shows the freshly reflowed content.
                 state.window.request_redraw();

@@ -578,6 +578,7 @@ pub(super) struct WindowState {
     /// `App::tick_resize_throttle`. Only the reflow + winsize are throttled —
     /// pane rects and pixel metrics stay live (see `apply_pane_layout_live`).
     pub(super) resize_throttle: crate::debounce::Throttle<Vec<(PaneId, GridSize)>>,
+    pub(super) operating_side: operating_side::OperatingSide,
     /// The focused pane's last laid-out grid size, for the resize-overlay
     /// change check (`resize-overlay = after-first` skips the first layout).
     pub(super) last_grid: Option<(PaneId, (u16, u16))>,

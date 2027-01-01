@@ -25,6 +25,7 @@ trait LiveTab {
     fn floats(&self) -> &[Float];
     fn attachable_grid(&self, pane: PaneId) -> Option<GridSize>;
     fn auto_approves(&self) -> bool;
+    fn operated_by(&self) -> Option<String>;
     fn applied_title(&self) -> &str;
     fn title(&self) -> String;
 }
@@ -62,6 +63,13 @@ impl LiveTab for HostTab<'_> {
 
     fn auto_approves(&self) -> bool {
         self.state.auto_approve_enabled.load(Ordering::Relaxed)
+    }
+
+    fn operated_by(&self) -> Option<String> {
+        self.state
+            .operating_side
+            .operator()
+            .map(ToString::to_string)
     }
 
     fn applied_title(&self) -> &str {
@@ -221,6 +229,7 @@ fn hash_facts(tab: &impl LiveTab, hasher: &mut DefaultHasher) {
     }
     tab.applied_title().hash(hasher);
     tab.auto_approves().hash(hasher);
+    tab.operated_by().hash(hasher);
     hash_grids(tab, tab.root(), hasher);
     for float in tab.floats() {
         hash_grid(tab, float.id, hasher);
@@ -259,7 +268,7 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
     Some(TabLayout {
         auto_approve: tab.auto_approves(),
         floats,
-        operated_by: None,
+        operated_by: tab.operated_by(),
         root,
         title: tab.title(),
         window_id: u64::from(tab.window()).into(),

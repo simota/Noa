@@ -411,6 +411,7 @@ impl App {
         terminal
             .lock()
             .grant_kitty_clipboard(&pw, true, false, true);
+        self.take_tab_back(window_id);
         let bytes = paste_event(
             &pw,
             location,

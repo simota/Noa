@@ -45,6 +45,7 @@ struct FakeTab {
     remote_panes: HashSet<PaneId>,
     title: String,
     auto_approves: bool,
+    operated_by: Option<String>,
 }
 
 impl FakeTab {
@@ -59,6 +60,7 @@ impl FakeTab {
             remote_panes: HashSet::new(),
             title: format!("tab {id}"),
             auto_approves: false,
+            operated_by: None,
         }
     }
 
@@ -117,6 +119,10 @@ impl LiveTab for &FakeTab {
 
     fn auto_approves(&self) -> bool {
         self.auto_approves
+    }
+
+    fn operated_by(&self) -> Option<String> {
+        self.operated_by.clone()
     }
 
     fn applied_title(&self) -> &str {
@@ -256,6 +262,26 @@ fn a_float_is_listed_in_fractions_of_the_tab_whatever_it_is_anchored_to() {
             (107, WireFloatState::Collapsed),
         ]
     );
+}
+
+#[test]
+fn a_change_of_the_operating_side_is_an_event_under_the_same_revision() {
+    let mut layout = RemoteLayout::default();
+    let mut tab = FakeTab::new(FIRST, 10, leaf(1));
+    refresh(&mut layout, std::slice::from_ref(&tab));
+    let mut now = Instant::now();
+    layout.take_events(true, now);
+
+    for operator in [Some("office-mbp"), Some("laptop"), None] {
+        tab.operated_by = operator.map(str::to_owned);
+        refresh(&mut layout, std::slice::from_ref(&tab)).unwrap();
+        now += EVENT_INTERVAL;
+        let events = layout.take_events(true, now);
+
+        assert_eq!(events.windows.len(), 1);
+        assert_eq!(events.windows[0].revision, 1);
+        assert_eq!(events.windows[0].tabs[0].operated_by.as_deref(), operator);
+    }
 }
 
 #[test]

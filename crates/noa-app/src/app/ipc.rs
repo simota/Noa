@@ -57,7 +57,12 @@ impl BackendSource {
     }
 
     pub(super) fn backend(&self) -> AppIpcBackend {
+        self.backend_of(None)
+    }
+
+    pub(super) fn backend_of(&self, viewer: Option<ViewerDevice>) -> AppIpcBackend {
         AppIpcBackend {
+            viewer,
             shared: self.shared.clone(),
             events: self.events.clone(),
             pending: self.pending.clone(),
@@ -687,6 +692,18 @@ impl App {
             IpcActionKind::Spawn { target, params } => self
                 .execute_ipc_spawn(event_loop, target, params)
                 .map(IpcActionReply::NewPane),
+            IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer,
+                act,
+            } => self
+                .on_viewer_act(pane, &viewer, generation, act)
+                .map(|()| IpcActionReply::Ok),
+            IpcActionKind::ViewerLeft { pane, generation } => {
+                self.on_viewer_left(pane, generation);
+                Ok(IpcActionReply::Ok)
+            }
             IpcActionKind::ResizePane {
                 pane,
                 generation,

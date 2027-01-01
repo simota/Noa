@@ -1465,17 +1465,18 @@ impl App {
                 surface.last_mouse_pixel = None;
                 surface.reported_cell = None;
                 surface.reported_pixel = None;
-                surfaces.push((*id, surface));
+                surfaces.push((*id, surface, source_state.operating_side.give_hold(*id)));
             }
         }
         let Some(dest_state) = self.windows.get_mut(&dest_window) else {
-            for (_, mut surface) in surfaces {
+            for (_, mut surface, _) in surfaces {
                 surface.shutdown();
             }
             return;
         };
-        for (id, surface) in surfaces {
+        for (id, surface, hold) in surfaces {
             dest_state.surfaces.insert(id, surface);
+            dest_state.operating_side.take_hold(id, hold);
             dest_state.renderer.invalidate_pane(render_pane_id(id));
         }
         dest_state.floats.adopt(floats);

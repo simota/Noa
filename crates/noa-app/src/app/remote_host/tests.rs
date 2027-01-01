@@ -12,7 +12,7 @@ use super::super::ipc::{
     PublishedSnapshot, SharedService, SnapshotStep, next_snapshot, server_status,
 };
 use super::*;
-use crate::ipc_bridge::{IpcAttachPane, PanelSurfaceFacts, bare_panel};
+use crate::ipc_bridge::{IpcActionKind, IpcAttachPane, PanelSurfaceFacts, bare_panel};
 use crate::session_store::AgentKind;
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -751,6 +751,53 @@ fn a_pane_attached_in_a_session_is_held_by_the_device_of_that_session() {
             can_take_over: true,
         }) if holder == "office"
     ));
+}
+
+#[test]
+fn a_device_is_gone_when_the_end_of_its_session_is_told() {
+    let (mut sessions, heard) = sessions_over(None, None);
+    let (told, ends) = mpsc::channel();
+    let told = Mutex::new(told);
+    let snapshots = Arc::clone(&sessions.open.snapshots);
+    sessions.open = OpenSessions {
+        snapshots: Arc::clone(&snapshots),
+        ..OpenSessions::new(Arc::new(move |event| {
+            snapshots.publish(|| {});
+            told.lock().send(event).is_ok()
+        }))
+    };
+    let pane = {
+        let (input, _typed) = crate::io_thread::input_channel();
+        let terminal = Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24))));
+        let tap = crate::io_thread::RawAttachTap::default();
+        let mut shared = sessions.backends.shared.lock();
+        let attach = IpcAttachPane::new(terminal, tap, input);
+        shared.attach_panes.insert((1, 1), attach);
+        shared.registry.mint(1, 1)
+    };
+    let session = sessions.open(&device("office")).unwrap();
+    ends.recv_timeout(DEADLINE).unwrap();
+    let mut client = connect(session.port, &session.token).unwrap();
+    client.reserve_attach_takeover(pane).unwrap();
+    let request_id = loop {
+        if let UserEvent::IpcAction { request_id } = heard.recv_timeout(DEADLINE).unwrap() {
+            break request_id;
+        }
+    };
+    let asked = sessions.backends.pending.lock().remove(&request_id);
+    let Some(IpcActionKind::ViewerAct { viewer, .. }) = asked.map(|asked| asked.action) else {
+        panic!("a takeover is told to the UI thread");
+    };
+    assert_eq!(viewer.name, device("office"));
+    assert!(!viewer.is_gone());
+
+    drop(session);
+    let ended = ends.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(
+        ended,
+        UserEvent::RemoteHost(RemoteHostEvent::SessionsChanged)
+    );
+    assert!(viewer.is_gone());
 }
 
 #[test]

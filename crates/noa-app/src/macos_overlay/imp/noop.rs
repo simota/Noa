@@ -46,9 +46,9 @@ pub(in crate::macos_overlay) fn rebuild_toast(
     _: &OverlayColors,
 ) {
 }
-pub(in crate::macos_overlay) fn rebuild_scratch_badge(
+pub(in crate::macos_overlay) fn rebuild_top_badge(
     _: &Window,
-    _: Option<&str>,
+    _: Option<&crate::macos_overlay::TopBadge>,
     _: &OverlayColors,
 ) {
 }

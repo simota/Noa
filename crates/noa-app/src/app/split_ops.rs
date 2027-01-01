@@ -476,6 +476,7 @@ impl App {
         let Some(mut surface) = source_state.surfaces.remove(&pane) else {
             return false;
         };
+        let hold = source_state.operating_side.give_hold(pane);
         if source_state.mouse_capture_pane == Some(pane) {
             source_state.mouse_capture_pane = None;
         }
@@ -564,6 +565,7 @@ impl App {
         surface.reported_cell = None;
         surface.reported_pixel = None;
         dest_state.surfaces.insert(pane, surface);
+        dest_state.operating_side.take_hold(pane, hold);
         // P1 (review round 13): force `dest`'s renderer to fully rebuild this
         // pane's rows on its next frame. `PaneId` is process-global and never
         // reused ([`PaneId::alloc`]), so `dest`'s per-window `pane_render_cache`

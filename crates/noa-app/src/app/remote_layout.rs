@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -14,6 +14,7 @@ use super::keyboard_owner::move_sessions;
 use super::*;
 use crate::debounce::Throttle;
 use crate::floating::{Float, FloatAnchor, FloatState, MAX_PER_ANCHOR};
+use crate::ipc_bridge::IpcShared;
 use crate::split_tree::{ChildSide, set_split_ratio};
 
 const EVENT_INTERVAL: Duration = Duration::from_millis(50);
@@ -535,6 +536,23 @@ impl RemoteLayout {
         events
     }
 
+    fn publish(
+        &mut self,
+        listing: Option<Vec<WindowLayout>>,
+        shared: &Mutex<IpcShared>,
+        broadcaster: &noa_ipc::Broadcaster,
+    ) -> Option<Instant> {
+        if let Some(windows) = listing {
+            shared.lock().windows = Some(Arc::new(windows));
+        }
+        let has_subscribers = self.has_news() && broadcaster.has_layout_subscribers();
+        let events = self.take_events(has_subscribers, Instant::now());
+        if !(events.windows.is_empty() && events.closed.is_empty()) {
+            broadcaster.broadcast_layout(events.windows, events.closed);
+        }
+        events.next
+    }
+
     fn listed(&self, group: u64) -> Option<&WindowLayout> {
         self.windows
             .iter()
@@ -609,17 +627,9 @@ impl App {
             |window| HostTab::of(self, window),
             |window, pane| self.mint_ipc_pane(window, pane),
         );
-        if let Some(windows) = listing {
-            self.ipc_shared.lock().windows = Some(Arc::new(windows));
-        }
-        let has_subscribers = layout.has_news() && self.ipc_broadcaster.has_layout_subscribers();
-        let events = layout.take_events(has_subscribers, Instant::now());
+        let next = layout.publish(listing, &self.ipc_shared, &self.ipc_broadcaster);
         self.remote_layout = layout;
-        if !(events.windows.is_empty() && events.closed.is_empty()) {
-            self.ipc_broadcaster
-                .broadcast_layout(events.windows, events.closed);
-        }
-        events.next
+        next
     }
 
     fn ordinary_tabs(&self) -> impl Iterator<Item = PlacedTab> {

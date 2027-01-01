@@ -1,10 +1,13 @@
 use std::cell::Cell;
 
 use super::super::ipc::{BackendSource, SharedService};
+use super::super::keyboard_owner::withdraw_close_question;
+use super::super::remote_host::Snapshots;
 use super::*;
+use crate::events::RemoteHostEvent;
 use crate::floating::{FloatLayout as FloatBounds, FloatMetrics, FloatSet};
 use crate::ipc_bridge::{EventSink, IpcActionKind, IpcActionReply, IpcPendingTable};
-use crate::split_tree::Point;
+use crate::split_tree::{Point, extract_pane};
 use noa_ipc::IpcBackend;
 
 const FIRST: WindowGroupId = WindowGroupId(1);
@@ -916,6 +919,239 @@ fn backend_source(events: EventSink, pending: IpcPendingTable) -> BackendSource 
         clients: OpenSessions::new(events.clone()),
         events,
     }
+}
+
+struct HostState {
+    tabs: Vec<FakeTab>,
+    newest_id: u64,
+    question: Option<ConfirmDialogSession>,
+}
+
+impl HostState {
+    fn next_id(&mut self) -> u64 {
+        self.newest_id += 1;
+        self.newest_id
+    }
+
+    fn tab_of(&mut self, pane: PaneId) -> Option<&mut FakeTab> {
+        let mut tabs = self.tabs.iter_mut();
+        tabs.find(|tab| split_tree::contains_pane(&tab.root, pane))
+    }
+
+    fn split(&mut self, target: PaneId, direction: Direction) -> Result<PaneId, IpcError> {
+        let created = pane(self.next_id());
+        let tab = self.tab_of(target).ok_or(IpcError::UnknownPane)?;
+        let is_added = split_pane_in_direction(&mut tab.root, target, created, direction);
+        is_added.then_some(created).ok_or_else(no_room_for_a_pane)
+    }
+
+    fn change(&mut self, change: LayoutChange) -> Result<Option<PaneId>, IpcError> {
+        match change {
+            LayoutChange::Split { from_pane_id, side } => self
+                .split(listed_pane(from_pane_id.0), direction_of(side))
+                .map(Some),
+            LayoutChange::MovePane {
+                pane_id,
+                target_pane_id,
+                edge,
+            } => {
+                let (moved, target) = (listed_pane(pane_id.0), listed_pane(target_pane_id.0));
+                let from = self.tab_of(moved).ok_or(IpcError::UnknownPane)?;
+                extract_pane(&mut from.root, moved);
+                let to = self.tab_of(target).ok_or(IpcError::UnknownPane)?;
+                split_pane_in_direction(&mut to.root, target, moved, direction_of(edge));
+                Ok(None)
+            }
+            _ => Err(IpcError::Unsupported("change")),
+        }
+    }
+
+    fn carry_out(
+        &mut self,
+        action: IpcActionKind,
+        layout: &mut RemoteLayout,
+        publish: impl Fn(&[FakeTab], &mut RemoteLayout),
+    ) -> Result<IpcActionReply, IpcError> {
+        match action {
+            IpcActionKind::NewTab { .. } => {
+                let id = self.next_id();
+                self.tabs.push(FakeTab::new(FIRST, id, leaf(id)));
+                Ok(IpcActionReply::NewPane(ipc_id(window(id), pane(id))))
+            }
+            IpcActionKind::Split { pane, .. } => self
+                .split(listed_pane(pane), Direction::Right)
+                .map(|created| IpcActionReply::NewPane(ipc_id(window(0), created))),
+            IpcActionKind::ApplyLayout {
+                window_group,
+                expected_revision,
+                change,
+            } => {
+                publish(&self.tabs, layout);
+                let before = layout.check(window_group, expected_revision)?;
+                let created = self.change(change)?;
+                publish(&self.tabs, layout);
+                Ok(IpcActionReply::LayoutApplied(LayoutApplied {
+                    pane_id: created.map(|pane| ipc_id(window(0), pane).into()),
+                    revision: layout.revision_after(window_group, None, before),
+                }))
+            }
+            _ => Err(IpcError::Unsupported("action")),
+        }
+    }
+}
+
+fn listed_pane(ipc_id: u64) -> PaneId {
+    pane(ipc_id - 100)
+}
+
+pub(in crate::app) struct ServedHost {
+    state: Arc<Mutex<HostState>>,
+    backends: BackendSource,
+    pub(in crate::app) broadcaster: noa_ipc::Broadcaster,
+}
+
+impl ServedHost {
+    fn start(tabs: Vec<FakeTab>, question: Option<ConfirmDialogSession>) -> Self {
+        let state = Arc::new(Mutex::new(HostState {
+            tabs,
+            newest_id: 50,
+            question,
+        }));
+        let (sender, heard) = crossbeam_channel::unbounded();
+        let events: EventSink = Arc::new(move |event| sender.send(event).is_ok());
+        let host = Self {
+            state: Arc::clone(&state),
+            backends: backend_source(events, Arc::default()),
+            broadcaster: noa_ipc::Broadcaster::new(),
+        };
+        let shared = Arc::clone(&host.backends.shared);
+        let pending = Arc::clone(&host.backends.pending);
+        let clients = Arc::clone(&host.backends.clients.snapshots);
+        let broadcaster = host.broadcaster.clone();
+        std::thread::spawn(move || {
+            act_as_the_ui_thread(&state, &heard, &shared, &pending, &clients, &broadcaster);
+        });
+        host
+    }
+
+    pub(in crate::app) fn with_two_windows() -> Self {
+        let tabs = vec![
+            FakeTab::new(FIRST, 10, beside(0.25, leaf(1), leaf(2))),
+            FakeTab::new(SECOND, 20, stacked(0.75, leaf(3), leaf(4))),
+        ];
+        Self::start(tabs, None)
+    }
+
+    pub(in crate::app) fn backend(&self) -> Arc<dyn IpcBackend> {
+        Arc::new(self.backends.backend())
+    }
+
+    pub(in crate::app) fn listed(&self) -> Vec<WindowLayout> {
+        self.backends.backend().list_windows().unwrap()
+    }
+
+    pub(in crate::app) fn trees(&self) -> Vec<(u64, SplitTree)> {
+        let state = self.state.lock();
+        let in_ipc_ids = |tab: &FakeTab| {
+            let tree = with_panes(&tab.root, &|pane| PaneId::new(ipc_id(tab.window, pane)));
+            (u64::from(tab.window), tree)
+        };
+        state.tabs.iter().map(in_ipc_ids).collect()
+    }
+}
+
+pub(in crate::app) fn with_panes(tree: &SplitTree, name: &impl Fn(PaneId) -> PaneId) -> SplitTree {
+    match tree {
+        SplitTree::Leaf { pane } => SplitTree::leaf(name(*pane)),
+        SplitTree::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } => SplitTree::split(
+            *orientation,
+            *ratio,
+            with_panes(first, name),
+            with_panes(second, name),
+        ),
+    }
+}
+
+fn act_as_the_ui_thread(
+    state: &Mutex<HostState>,
+    heard: &crossbeam_channel::Receiver<UserEvent>,
+    shared: &Mutex<IpcShared>,
+    pending: &IpcPendingTable,
+    clients: &Snapshots,
+    broadcaster: &noa_ipc::Broadcaster,
+) {
+    let mut layout = RemoteLayout::default();
+    let publish = |tabs: &[FakeTab], layout: &mut RemoteLayout| {
+        let listing = refresh(layout, tabs);
+        layout.publish(listing, shared, broadcaster)
+    };
+    loop {
+        let due = publish(&state.lock().tabs, &mut layout);
+        let event = match due {
+            Some(due) => heard.recv_deadline(due),
+            None => heard.recv().map_err(Into::into),
+        };
+        match event {
+            Ok(UserEvent::IpcAction { request_id }) => {
+                let Some(asked) = pending.lock().remove(&request_id) else {
+                    continue;
+                };
+                let mut state = state.lock();
+                let result = state.carry_out(asked.action, &mut layout, |tabs, layout| {
+                    publish(tabs, layout);
+                });
+                withdraw_close_question(&mut state.question, &result);
+                drop(state);
+                let _ = asked.reply.send(result);
+            }
+            Ok(UserEvent::RemoteHost(RemoteHostEvent::SessionsChanged)) => clients.publish(|| {
+                publish(&state.lock().tabs, &mut layout);
+            }),
+            Ok(event) => panic!("{event:?} is nothing a client asks for"),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+#[test]
+fn an_applied_change_takes_a_close_question_away_and_a_new_tab_or_split_leaves_it() {
+    let question = ConfirmDialogSession {
+        window_id: window(10),
+        message: "Close it?".to_string(),
+        hint: String::new(),
+        action: ConfirmAction::CloseTab {
+            window_id: window(10),
+        },
+        armed_at: None,
+    };
+    let host = ServedHost::start(vec![FakeTab::new(FIRST, 10, leaf(1))], Some(question));
+    let message = || {
+        let state = host.state.lock();
+        let question = state.question.as_ref();
+        question.map(|question| question.message.clone())
+    };
+    let unchanged = Some("Close it?".to_string());
+
+    host.backend().new_tab(None).unwrap();
+    assert_eq!(message(), unchanged);
+    let right = noa_ipc::SplitDirection::Horizontal;
+    host.backend().split(101, right).unwrap();
+    assert_eq!(message(), unchanged);
+    let split = LayoutChange::Split {
+        from_pane_id: WireId(101),
+        side: PaneSide::Down,
+    };
+    let stale = host.backend().apply_layout(1, Some(99), split.clone());
+    assert!(matches!(stale, Err(IpcError::StaleRevision { .. })));
+    assert_eq!(message(), unchanged);
+    host.backend().apply_layout(1, None, split).unwrap();
+    assert_eq!(message(), None);
 }
 
 #[test]

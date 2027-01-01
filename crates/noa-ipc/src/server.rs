@@ -541,11 +541,17 @@ fn disconnect_after_grace(mut open_streams: Vec<Weak<TcpStream>>) {
     thread::spawn(move || {
         thread::sleep(SHUTDOWN_GRACE);
         for stream in open_streams.iter().filter_map(Weak::upgrade) {
-            if let Err(err) = stream.shutdown(Shutdown::Both) {
-                log::debug!("noa-ipc: connection already closed at shutdown: {err}");
-            }
+            disconnect(&stream);
         }
     });
+}
+
+/// RFC 1122, 4.2.2.13: a connection that is closed with unread input is reset, and the peer
+/// loses what was still on its way to it. A shutdown discards that input first.
+fn disconnect(stream: &TcpStream) {
+    if let Err(err) = stream.shutdown(Shutdown::Both) {
+        log::debug!("noa-ipc: connection already closed at shutdown: {err}");
+    }
 }
 
 /// Outcome of reserving a per-remote-IP connection slot in the accept loop.
@@ -633,6 +639,8 @@ enum StreamMode {
         deadline: Instant,
     },
     Connected,
+    #[cfg(unix)]
+    ReadsWhatHasArrived,
 }
 
 /// Wraps the raw `TcpStream` so every read/write during the WS handshake is
@@ -721,6 +729,14 @@ impl DeadlineStream {
     fn never_wait_to_write(&self) -> io::Result<()> {
         self.inner.set_write_timeout(Some(ATTACH_READ_POLL))
     }
+
+    #[cfg(unix)]
+    fn never_wait_to_read(&mut self) {
+        self.mode = StreamMode::ReadsWhatHasArrived;
+    }
+
+    #[cfg(not(unix))]
+    fn never_wait_to_read(&mut self) {}
 }
 
 impl io::Read for DeadlineStream {
@@ -733,7 +749,15 @@ impl io::Read for DeadlineStream {
                     "hello deadline exceeded",
                 ));
             }
+            #[cfg(unix)]
+            StreamMode::ReadsWhatHasArrived
+                if !crate::rest::has_something_to_read(self.park_handle()) =>
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             StreamMode::AwaitingHello { .. } | StreamMode::Connected => {}
+            #[cfg(unix)]
+            StreamMode::ReadsWhatHasArrived => {}
         }
         (&*self.inner).read(buf)
     }
@@ -1188,6 +1212,7 @@ fn run_attach_connection(
     let Ok(seed) = opened else {
         return close_attach_failure(ws);
     };
+    ws.get_mut().never_wait_to_read();
     let served = if lease.acknowledges {
         ws.get_ref().never_wait_to_write()?;
         let served =
@@ -1201,6 +1226,7 @@ fn run_attach_connection(
     if lease.was_taken_over() {
         return close_taken_over(ws);
     }
+    disconnect(&ws.get_ref().inner);
     served
 }
 
@@ -3115,6 +3141,56 @@ mod tests {
             .unwrap();
         let bound = stream.inner.read_timeout().unwrap().unwrap();
         assert!(bound <= HANDSHAKE_IO_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_never_waits_to_read_gives_what_has_arrived_and_then_the_end() {
+        let (mut client, server) = tcp_pair();
+        server.set_read_timeout(None).unwrap();
+        let mut stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+        stream.never_wait_to_read();
+        let (read, of_read) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let nothing = io::Read::read(&mut stream, &mut [0; 8]);
+            read.send((nothing, stream)).unwrap();
+        });
+        let (nothing, mut stream) = of_read
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the read waits for bytes");
+        assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let mut next = || {
+            wait_until_something_arrived(&stream.inner);
+            io::Read::read(&mut stream, &mut [0; 8]).unwrap()
+        };
+        io::Write::write_all(&mut client, b"key").unwrap();
+        assert_eq!(next(), 3);
+        drop(client);
+        assert_eq!(next(), 0);
+    }
+
+    #[cfg(unix)]
+    fn wait_until_something_arrived(stream: &TcpStream) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !crate::rest::has_something_to_read(std::os::fd::AsRawFd::as_raw_fd(stream)) {
+            assert!(Instant::now() < deadline, "nothing arrives");
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_peer_whose_last_words_were_not_read_gets_everything_and_the_end() {
+        let (mut client, mut server) = tcp_pair();
+        io::Write::write_all(&mut client, b"unread").unwrap();
+        wait_until_something_arrived(&server);
+        io::Write::write_all(&mut server, b"the last output").unwrap();
+        disconnect(&server);
+        drop(server);
+        let mut arrived = Vec::new();
+        io::Read::read_to_end(&mut client, &mut arrived).unwrap();
+        assert_eq!(arrived, b"the last output");
     }
 
     // ---- R-4: post-handshake timeouts + exit-path cleanup guarantee ----

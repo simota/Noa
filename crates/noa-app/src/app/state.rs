@@ -1970,7 +1970,7 @@ impl Surface {
         let changes = self.grid_size != grid;
         if changes {
             self.grid_size = grid;
-            self.terminal.lock().resize(grid);
+            mirrored.pane.resize_as_the_host_did(&self.terminal, grid);
         }
         mirrored.pane.set_host_size(host_size);
         changes

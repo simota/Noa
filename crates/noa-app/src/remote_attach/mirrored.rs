@@ -26,6 +26,7 @@ pub(crate) struct MirroredPane {
     this_device: Option<DeviceName>,
     host_size: Mutex<Option<GridSize>>,
     host_size_changed: Condvar,
+    has_a_new_size: AtomicBool,
     lease: Mutex<Lease>,
     colors: Mutex<Option<Arc<noa_ipc::PaneColors>>>,
     is_operated_here: AtomicBool,
@@ -72,13 +73,29 @@ impl MirroredPane {
 
     pub(crate) fn set_colors(&self, colors: Arc<noa_ipc::PaneColors>) {
         *self.colors.lock() = Some(colors);
+        self.wake();
+    }
+
+    pub(super) fn wake_on_news(&self, sleeper: &Arc<Waker>) {
+        *self.sleeper.lock() = Arc::downgrade(sleeper);
+    }
+
+    fn wake(&self) {
         if let Some(sleeper) = self.sleeper.lock().upgrade() {
             sleeper.wake();
         }
     }
 
-    pub(super) fn wake_on_new_colors(&self, sleeper: &Arc<Waker>) {
-        *self.sleeper.lock() = Arc::downgrade(sleeper);
+    pub(crate) fn resize_as_the_host_did(&self, terminal: &Mutex<Terminal>, size: GridSize) {
+        let mut terminal = terminal.lock();
+        terminal.resize(size);
+        self.has_a_new_size.store(true, Ordering::Release);
+        drop(terminal);
+        self.wake();
+    }
+
+    pub(crate) fn takes_a_new_size(&self) -> bool {
+        self.has_a_new_size.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn set_operated_here(&self, is_operated_here: bool) {
@@ -309,6 +326,7 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
         }
         if let Some(pane) = &self.pane {
             pane.host_hands_asks_over.store(false, Ordering::Release);
+            pane.has_a_new_size.store(false, Ordering::Release);
         }
         let reservation = match self.pane.clone() {
             Some(pane) => self.reserve_for_mirror(&pane, pane_id),
@@ -369,6 +387,12 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
     fn size_after_resize(&self, sent: GridSize) -> GridSize {
         let host_size = self.pane.as_ref().and_then(|pane| pane.host_size());
         host_size.unwrap_or(sent)
+    }
+
+    fn takes_a_new_size(&self) -> bool {
+        self.pane
+            .as_ref()
+            .is_some_and(|pane| pane.takes_a_new_size())
     }
 
     fn get_scrollback(

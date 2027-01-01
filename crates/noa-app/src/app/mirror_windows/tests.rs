@@ -1391,6 +1391,34 @@ fn what_the_host_lists_as_read_is_read_only_while_the_host_operates() {
 }
 
 #[test]
+fn only_a_grid_that_the_host_changed_is_a_new_size_for_the_attach_of_a_pane() {
+    let (_, mut desk) = all_windows();
+    let identity = RemotePaneIdentity {
+        endpoint: "device:home-mini".to_owned(),
+        pane_id: 1,
+        cached_title: None,
+        server_instance: None,
+    };
+    let mut surface = desk.new_pane(identity, MirroredPane::new(None));
+    let here = surface.grid_size;
+    let pane = surface.mirrored_pane().unwrap().clone();
+    let larger = GridSize::new(here.cols + 20, here.rows + 6);
+    for (host_size, is_new) in [
+        (Some(here), false),
+        (Some(larger), true),
+        (Some(larger), false),
+        (None, false),
+    ] {
+        surface.follow_host_size(host_size);
+        assert_eq!(pane.takes_a_new_size(), is_new, "{host_size:?}");
+    }
+    assert_eq!(surface.terminal.lock().size, larger);
+
+    assert_eq!(surface.grid_for(here), here);
+    assert!(!pane.takes_a_new_size());
+}
+
+#[test]
 fn a_viewer_applies_its_own_clipboard_settings_to_a_mirrored_pane() {
     use noa_config::ClipboardAccess::{Allow, Ask, Deny};
     use noa_grid::kitty_clipboard::KittyClipboardRequest;

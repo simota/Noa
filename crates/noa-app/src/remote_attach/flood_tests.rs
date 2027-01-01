@@ -20,6 +20,7 @@ use crate::io_thread::{
 };
 use crate::ipc_bridge::{AppIpcBackend, IpcAttachPane, IpcShared};
 
+mod host_sizes;
 mod styled;
 
 const MORE_THAN_A_VIEWER_MAY_OWE: usize = 2 * noa_ipc::ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize;
@@ -37,6 +38,7 @@ struct Host {
     pages_asked_for: AtomicUsize,
     each_page_waits_for: Mutex<Option<Receiver<()>>>,
     repaints: AtomicUsize,
+    each_repaint_waits_for: Mutex<Option<Receiver<()>>>,
 }
 
 impl IpcBackend for Host {
@@ -136,6 +138,10 @@ impl IpcBackend for Host {
     }
 
     fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<Reseed, IpcError> {
+        let go_ahead = self.each_repaint_waits_for.lock().clone();
+        if let Some(go_ahead) = go_ahead {
+            let _ = go_ahead.recv();
+        }
         let reseeded = self.app.reseed_attach(pane, generation)?;
         self.repaints.fetch_add(1, Ordering::AcqRel);
         Ok(reseeded)
@@ -227,6 +233,7 @@ impl HostPane {
             pages_asked_for: AtomicUsize::default(),
             each_page_waits_for: Mutex::default(),
             repaints: AtomicUsize::default(),
+            each_repaint_waits_for: Mutex::default(),
         });
         let config = ServerConfig {
             port: 0,
@@ -256,9 +263,13 @@ impl HostPane {
     }
 
     fn wait_until_seen_by(&self, viewer: &Viewer) {
+        self.wait_until_shown_by(&viewer.terminal);
+    }
+
+    fn wait_until_shown_by(&self, terminal: &Mutex<Terminal>) {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            let shown = state_of(&viewer.terminal.lock());
+            let shown = state_of(&terminal.lock());
             let wanted = state_of(&self.terminal.lock());
             if shown == wanted {
                 return;

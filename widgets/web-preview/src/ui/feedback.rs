@@ -20,7 +20,7 @@ use web_preview::model::{Feedback, Mark, PromptDraft};
 use web_preview::review::{Progress, Seen};
 use web_preview::wire::Request;
 
-use super::panel::{Action, Mode, Panel, UiState};
+use super::panel::{Action, FarHost, Mode, Panel, UiState};
 use super::review::{Conversation, Handing, counted, look_of, not_handed_over};
 use crate::appearance::{font, space};
 use crate::chrome::destructive;
@@ -45,8 +45,13 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 fn no_panes_of(host: &str) -> String {
     format!(
-        "{host} のペインにはまだ送信できません。コピーしたプロンプトにある画像のパスは、{host} のものです"
+        "{host} のペインにはまだ送信できません。{}",
+        whose_pictures(host)
     )
+}
+
+fn whose_pictures(host: &str) -> String {
+    format!("コピーしたプロンプトにある画像のパスは、{host} のものです")
 }
 
 trait Post {
@@ -601,7 +606,7 @@ impl Delivery {
         tree: &mut UiTree,
         text: &mut TextStore,
         prompt: &Prompt,
-        host: Option<&str>,
+        host: Option<&FarHost>,
     ) {
         if !self.listing_shown {
             self.show_listing(tree, text);
@@ -623,9 +628,7 @@ impl Delivery {
             sendable && self.usable_pane().is_some() && self.sending.is_none(),
         );
         let refusal = self.chosen.as_ref().and_then(|pane| pane.refusal.as_ref());
-        let hint = if let Some(host) = host {
-            no_panes_of(host)
-        } else if let Some((pane, _)) = &self.sending {
+        let hint = if let Some((pane, _)) = &self.sending {
             format!("{}へ送信しています…", title_of(pane))
         } else if let Some(refusal) = refusal {
             format!("送信できません: {refusal}。ペインの一覧を開くと調べ直します")
@@ -633,6 +636,12 @@ impl Delivery {
             "送信先のペインを選ぶと送信できます".into()
         } else {
             String::new()
+        };
+        let hint = match host {
+            None => hint,
+            Some(FarHost { name, noa: None }) => no_panes_of(name),
+            Some(FarHost { name, .. }) if hint.is_empty() => whose_pictures(name),
+            Some(FarHost { name, .. }) => format!("{hint}\n{}", whose_pictures(name)),
         };
         tree.set_hidden(self.hint, hint.is_empty());
         set_label(tree, self.hint, hint);
@@ -726,8 +735,8 @@ impl Delivery {
         if state.demo {
             return vec![Action::Notice(NO_PANES_IN_A_DEMO.into())];
         }
-        if let Some(host) = &state.far_host {
-            return vec![Action::Notice(no_panes_of(host))];
+        if let Some(host) = state.host_without_its_noa() {
+            return vec![Action::Notice(no_panes_of(&host.name))];
         }
         let Some(view) = &state.view else {
             return vec![Action::Notice("接続してから選んでください".into())];
@@ -932,7 +941,13 @@ impl FeedbackPanel {
 
 impl Panel for FeedbackPanel {
     fn build(tree: &mut UiTree, parent: WidgetId, state: &UiState) -> Self {
-        let start: StartPost = Box::new(|wake| Box::new(Courier::start(wake)));
+        let noa = state.noa_of_the_host().cloned();
+        let start: StartPost = Box::new(move |wake| {
+            Box::new(match &noa {
+                Some(noa) => Courier::to_the_host(noa.clone(), wake),
+                None => Courier::start(wake),
+            })
+        });
         Self::with_post(tree, parent, state, start)
     }
 
@@ -941,7 +956,7 @@ impl Panel for FeedbackPanel {
         if self.prompt.sync(tree, state) {
             self.delivery.result = None;
         }
-        let host = state.far_host.as_deref();
+        let host = state.far_host.as_ref();
         self.delivery.sync(tree, text, &self.prompt, host);
     }
 
@@ -1195,6 +1210,7 @@ mod tests {
             let wakes = woken.clone();
             let state = UiState {
                 far_host: None,
+                carried: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Annotate,
@@ -1902,7 +1918,7 @@ mod tests {
     #[test]
     fn a_window_of_another_mac_looks_for_no_pane_and_says_why() {
         let mut bench = Bench::new();
-        bench.state.far_host = Some("studio".into());
+        bench.state.far_host = Some(FarHost::reached_by("studio".into(), None));
         bench.sync();
         let hint = bench.panel.delivery.hint;
         assert!(!bench.tree.is_hidden(hint));

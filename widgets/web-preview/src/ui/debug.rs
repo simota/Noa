@@ -1079,6 +1079,7 @@ mod tests {
             let window = tree.insert(None, Container::new(style));
             let state = UiState {
                 far_host: None,
+                carried: None,
                 view: None,
                 lost: None,
                 mode: Mode::Browse,

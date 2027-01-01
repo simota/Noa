@@ -472,6 +472,20 @@ fn nothing_is_sent_of_a_file_that_is_too_large_or_cannot_be_read() {
 }
 
 #[test]
+fn no_further_part_is_sent_once_the_file_is_not_wanted() {
+    let content = pattern(3 * MAX_FILE_PART_BYTES);
+    let disk = Disk::holding([]);
+    let host = Host::start(Some(&disk));
+    let mut client = host.client(&["input"]);
+    let asked = std::cell::Cell::new(0);
+    let is_wanted = || asked.replace(asked.get() + 1) == 0;
+    let stored = client.store_file_while("large", &content[..], is_wanted);
+    assert!(matches!(stored, Err(FileTransferError::Source(_))));
+    assert_eq!(disk.take_asked().len(), 1);
+    assert!(disk.stored.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_name_that_is_not_one_of_a_file_is_refused() {
     let disk = Disk::holding([]);
     let host = Host::start(Some(&disk));

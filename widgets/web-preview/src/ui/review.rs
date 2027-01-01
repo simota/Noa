@@ -522,15 +522,19 @@ impl Conversation {
         for (number, control) in self.places.into_iter().enumerate() {
             let is_shown = number == shown;
             tree.set_hidden(control, !is_shown);
-            tree.set_enabled(control, browses);
+            tree.set_enabled(control, browses && state.far_host.is_none());
             if is_shown {
                 let place = PLACES[number].iter().position(|place| *place == still);
                 select_segment(tree, control, place.unwrap_or_default());
             }
         }
-        let evidence = match browses {
-            true => evidence_of(annotation),
-            false => "注釈モードを終えると、修正前と修正後を見比べられます".into(),
+        let evidence = match (&state.far_host, browses) {
+            (Some(host), _) => {
+                let told = format!("撮影した画面は {host} にあり、ここではまだ表示できません");
+                [told, evidence_of(annotation)].join("\n").trim_end().into()
+            }
+            (None, true) => evidence_of(annotation),
+            (None, false) => "注釈モードを終えると、修正前と修正後を見比べられます".into(),
         };
         tree.set_hidden(self.evidence, evidence.is_empty());
         set_label(tree, self.evidence, evidence);

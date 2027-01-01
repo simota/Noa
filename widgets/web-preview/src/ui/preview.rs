@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1299,23 +1300,23 @@ impl Way {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Card {
-    title: &'static str,
+    title: Cow<'static, str>,
     cause: String,
     ways: [Option<(&'static str, WayOn)>; 2],
 }
 
 impl Card {
-    fn waiting(title: &'static str) -> Self {
+    fn waiting(title: impl Into<Cow<'static, str>>) -> Self {
         Self::stopped(title, "", [None, None])
     }
 
     fn stopped(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         cause: impl Into<String>,
         ways: [Option<(&'static str, WayOn)>; 2],
     ) -> Self {
         Self {
-            title,
+            title: title.into(),
             cause: cause.into(),
             ways,
         }
@@ -1324,10 +1325,17 @@ impl Card {
     fn of(state: &UiState, has_picture: bool) -> Option<Card> {
         if let Some(reason) = &state.lost {
             let ways = [Some(("再接続", WayOn::Reconnect)), None];
-            return Some(Card::stopped("接続が切れました", reason, ways));
+            let title = match &state.far_host {
+                Some(host) => format!("{host} との接続が切れました").into(),
+                None => Cow::from("接続が切れました"),
+            };
+            return Some(Card::stopped(title, reason, ways));
         }
         let Some(view) = &state.view else {
-            return Some(Card::waiting("接続しています"));
+            return Some(Card::waiting(match &state.far_host {
+                Some(host) => format!("{host} に接続しています").into(),
+                None => Cow::from("接続しています"),
+            }));
         };
         let has_address = has_an_address(view);
         match (&view.phase, &view.load) {
@@ -1335,8 +1343,14 @@ impl Card {
             (Phase::NoBrowser { searched }, _) => Some(Card::stopped(
                 "ブラウザが見つかりません",
                 format!(
-                    "Chrome、Chromium、Edge、Brave のどれかが必要です。\n探した場所: {}",
-                    searched.join("、")
+                    "Chrome、Chromium、Edge、Brave のどれかが必要です。\n探した場所: {}{}",
+                    searched.join("、"),
+                    state
+                        .far_host
+                        .as_ref()
+                        .map_or_else(String::new, |host| format!(
+                            "\n{host} のブラウザの場所は、ここではまだ指定できません。"
+                        ))
                 ),
                 [Some(("再試行", WayOn::Search)), None],
             )),
@@ -2014,11 +2028,11 @@ impl Preview {
         }
         if let Some(card) = &card {
             let widgets = &self.card_widgets;
-            say(tree, widgets.title, card.title);
+            say(tree, widgets.title, &card.title);
             say(tree, widgets.cause, &card.cause);
             tree.set_hidden(widgets.cause, card.cause.is_empty());
             let searches = card.ways[0].is_some_and(|(_, way)| way == WayOn::Search);
-            tree.set_hidden(widgets.browser, !searches);
+            tree.set_hidden(widgets.browser, !searches || state.far_host.is_some());
             for (button, way) in widgets.ways.into_iter().zip(card.ways) {
                 tree.set_hidden(button, way.is_none());
                 if let Some((label, _)) = way {
@@ -2675,6 +2689,7 @@ mod tests {
                 }),
             );
             let state = UiState {
+                far_host: None,
                 view: Some(view()),
                 lost: None,
                 mode: Mode::Browse,

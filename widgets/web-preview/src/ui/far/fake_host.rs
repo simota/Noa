@@ -243,7 +243,7 @@ impl FakeHost {
         host
     }
 
-    fn write(&self, socket: Option<PathBuf>, token: &str) {
+    fn write(&self, socket: Option<PathBuf>, token: Option<&str>) {
         let written = serde_json::json!({"version": 1, "socket": socket, "token": token});
         let next = self.directory.path().join("next.json");
         std::fs::write(&next, written.to_string()).unwrap();
@@ -251,7 +251,7 @@ impl FakeHost {
     }
 
     pub fn goes_away(&mut self) {
-        self.write(None, "");
+        self.write(None, None);
         self.server = None;
     }
 
@@ -280,7 +280,7 @@ impl FakeHost {
             }
         });
         self.server = Some(server);
-        self.write(Some(socket), &token);
+        self.write(Some(socket), Some(&token));
     }
 }
 

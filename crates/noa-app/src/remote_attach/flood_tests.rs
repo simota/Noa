@@ -836,6 +836,7 @@ fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
     let arrived = viewer.clipboard_writes.lock().clone();
     let lengths: Vec<usize> = arrived.iter().map(String::len).collect();
     assert!(arrived == wanted, "{lengths:?}");
+    assert!(viewer.clipboard_replies.lock().is_empty());
     let mut at_the_host = host.terminal.lock();
     assert!(at_the_host.take_pending_clipboard_writes().is_empty());
     assert!(at_the_host.take_pending_kitty_clipboard().is_empty());
@@ -935,6 +936,7 @@ impl PaneWithoutSockets {
         let writes = std::mem::take(&mut *self.asked.clipboard_writes.lock());
         let lengths: Vec<usize> = writes.iter().map(String::len).collect();
         assert!(writes == [copied], "{cut}: {lengths:?}");
+        assert!(self.asked.clipboard_replies.lock().is_empty(), "{cut}");
         assert_eq!(arrived, wanted, "{cut}");
         let mut host = self.host.lock();
         assert!(host.take_pending_clipboard_writes().is_empty(), "{cut}");

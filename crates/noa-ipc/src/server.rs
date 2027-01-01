@@ -3436,7 +3436,7 @@ mod tests {
         }
 
         fn acknowledges(pane: PaneRef) -> bool {
-            pane % 2 == 0
+            pane.is_multiple_of(2)
         }
 
         fn next(raw: &mut AttachClient) -> Result<Vec<u8>, ClientError> {

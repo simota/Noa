@@ -281,6 +281,19 @@ impl HostFocus {
         }
     }
 
+    pub(super) fn after_pane_close(
+        self,
+        focused: PaneId,
+        closed: PaneId,
+        next_split: PaneId,
+    ) -> PaneId {
+        if self == Self::Stays && focused != closed {
+            focused
+        } else {
+            next_split
+        }
+    }
+
     pub(super) fn after_float_toggle(
         self,
         toggled: PaneId,

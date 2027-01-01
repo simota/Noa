@@ -910,6 +910,22 @@ impl NativeCloses {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticePlace {
+    Window,
+    System,
+}
+
+impl NoticePlace {
+    fn with(tabs: &[WindowId]) -> Self {
+        if tabs.is_empty() {
+            Self::System
+        } else {
+            Self::Window
+        }
+    }
+}
+
 fn closes_the_whole_window(asked: &[WindowId], tabs: &[WindowId]) -> bool {
     tabs.len() == 1 || tabs.iter().filter(|tab| asked.contains(tab)).count() > 1
 }
@@ -1237,7 +1253,12 @@ impl App {
             self.mirrors.keep_unless_over(device);
             self.withdraw_a_close_question_that_is_over();
             match next {
-                Some(AfterAClose::Tell(notice)) => self.show_error_toast(notice),
+                Some(AfterAClose::Tell(notice)) => match NoticePlace::with(&self.window_order) {
+                    NoticePlace::Window => self.show_error_toast(notice),
+                    NoticePlace::System => {
+                        crate::notification::post_notification(None, &notice);
+                    }
+                },
                 Some(AfterAClose::Ask(text, question)) => {
                     self.ask_to_close_on_the_device(text, question)
                 }

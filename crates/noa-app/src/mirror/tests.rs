@@ -61,6 +61,7 @@ fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
         operated_by: None,
         root: Some(root),
         title: format!("tab {id}"),
+        unlisted_splits: false,
         window_id: id.into(),
     }
 }
@@ -727,12 +728,20 @@ fn a_close_names_the_tab_for_its_only_split_and_the_pane_for_any_other() {
         root: None,
         ..tab_with_float(12, pane(6), 7)
     };
+    let beside_an_unlisted_pane = TabLayout {
+        unlisted_splits: true,
+        ..tab(13, pane(8))
+    };
     let bench = Bench::showing(vec![
         window(1, 4, vec![tab_with_float(10, pane(1), 2)]),
         window(
             2,
             9,
-            vec![tab(11, split(0.5, pane(3), pane(4))), only_a_float],
+            vec![
+                tab(11, split(0.5, pane(3), pane(4))),
+                only_a_float,
+                beside_an_unlisted_pane,
+            ],
         ),
     ]);
     let closing = |pane| {
@@ -743,6 +752,7 @@ fn a_close_names_the_tab_for_its_only_split_and_the_pane_for_any_other() {
     assert_eq!(closing(2), Some((CloseTarget::Pane(2), 1, 10, 4)));
     assert_eq!(closing(3), Some((CloseTarget::Pane(3), 2, 11, 9)));
     assert_eq!(closing(7), Some((CloseTarget::Pane(7), 2, 12, 9)));
+    assert_eq!(closing(8), Some((CloseTarget::Pane(8), 2, 13, 9)));
     assert_eq!(closing(99), None);
 
     let place = |target| Some(bench.mirror.place_of(target)?.window);

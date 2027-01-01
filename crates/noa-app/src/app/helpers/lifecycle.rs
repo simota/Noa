@@ -74,6 +74,21 @@ pub(crate) fn close_targets_pane(focused_is_float: bool, pane_count: usize) -> b
     focused_is_float || pane_count > 1
 }
 
+pub(crate) fn close_command_names_a_pane(
+    in_mirror: bool,
+    focused_is_float: bool,
+    pane_count: usize,
+) -> bool {
+    in_mirror || close_targets_pane(focused_is_float, pane_count)
+}
+
+pub(crate) fn quits_without_a_question(
+    confirm_quit: bool,
+    windows_are_mirrors: impl IntoIterator<Item = bool>,
+) -> bool {
+    !confirm_quit || windows_are_mirrors.into_iter().all(|is_mirror| is_mirror)
+}
+
 /// A tab's own panes that close with it, from its panes (`true` for a
 /// float) and `closing_floats`, the floats that close along: every split
 /// pane, and only those floats (a window float carried to another tab is

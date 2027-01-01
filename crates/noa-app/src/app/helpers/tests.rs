@@ -2653,3 +2653,19 @@ fn close_targets_the_focused_float_before_the_tab() {
     assert!(close_targets_pane(false, 2));
     assert!(!close_targets_pane(false, 1));
 }
+
+#[test]
+fn the_close_command_names_the_pane_in_a_mirror_whatever_the_tab_shows() {
+    assert!(close_command_names_a_pane(true, false, 1));
+    assert!(close_command_names_a_pane(false, true, 1));
+    assert!(close_command_names_a_pane(false, false, 2));
+    assert!(!close_command_names_a_pane(false, false, 1));
+}
+
+#[test]
+fn quitting_asks_nothing_when_only_mirrors_are_open() {
+    assert!(quits_without_a_question(true, [true, true]));
+    assert!(!quits_without_a_question(true, [true, false]));
+    assert!(!quits_without_a_question(true, [false]));
+    assert!(quits_without_a_question(false, [false]));
+}

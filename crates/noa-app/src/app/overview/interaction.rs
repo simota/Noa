@@ -205,12 +205,10 @@ impl App {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
     ) {
-        if self.tab_running_program_count(window_id) == 0 {
-            self.close_tab(event_loop, window_id, HostFocus::Follows);
-            return;
+        if self.tab_running_program_count(window_id) > 0 {
+            self.hide_tab_overview();
+            self.focus_tab(window_id);
         }
-        self.hide_tab_overview();
-        self.focus_tab(window_id);
         self.request_close_tab(event_loop, window_id);
     }
 

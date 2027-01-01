@@ -28,6 +28,8 @@ pub struct TabLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<LayoutNode>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlisted_splits: bool,
     pub window_id: WireId,
 }
 
@@ -137,6 +139,7 @@ impl TabLayout {
             operated_by: self.operated_by.clone(),
             root: self.root.as_ref().and_then(|root| root.visible_part(shows)),
             title: self.title.clone(),
+            unlisted_splits: self.unlisted_splits,
             window_id: self.window_id,
         })
     }
@@ -259,6 +262,8 @@ pub enum LayoutChange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosingPane {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<u64>,
     #[serde(deserialize_with = "variant_name")]
     pub kind: ClosingPaneKind,
     pub pane_id: WireId,

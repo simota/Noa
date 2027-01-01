@@ -625,7 +625,11 @@ impl App {
                 // no dialog is ever opened and the pane is closed for real
                 // before this replies `Ok`.
                 let (window_id, pane_id) = self.resolve_ipc_pane(pane)?;
-                self.close_pane(event_loop, window_id, pane_id);
+                refuse_for_another_device(
+                    self.mirror_device(window_id),
+                    "closing a pane of another device",
+                )?;
+                self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
                 // Like a spawn: a client listing right after this reply must
                 // no longer see the pane.
                 self.publish_ipc_snapshots();
@@ -1066,12 +1070,10 @@ impl App {
         &self,
         window: Option<WindowId>,
     ) -> Result<(), noa_ipc::IpcError> {
-        match window.and_then(|window_id| self.mirror_device(window_id)) {
-            Some(_) => Err(noa_ipc::IpcError::Unsupported(
-                "a tab in a window of another device",
-            )),
-            None => Ok(()),
-        }
+        refuse_for_another_device(
+            window.and_then(|window_id| self.mirror_device(window_id)),
+            "a tab in a window of another device",
+        )
     }
 
     /// A new tab with `spawn`'s overrides, in `window`'s group (the focused
@@ -1587,6 +1589,16 @@ fn surface_facts(surface: &Surface, window: &WindowState) -> PanelSurfaceFacts {
             argv: spawn.argv.clone(),
             started_at: spawn.started_at,
         }),
+    }
+}
+
+fn refuse_for_another_device(
+    device: Option<&noa_remote::device::DeviceName>,
+    asked: &'static str,
+) -> Result<(), noa_ipc::IpcError> {
+    match device {
+        Some(_) => Err(noa_ipc::IpcError::Unsupported(asked)),
+        None => Ok(()),
     }
 }
 
@@ -2612,6 +2624,22 @@ mod orchestration_limit_tests {
 
         assert!(check_paste_mode(4, true, true).is_ok());
         assert!(check_paste_mode(4, false, false).is_ok());
+    }
+
+    #[test]
+    fn a_client_of_this_machine_closes_no_pane_of_another_device() {
+        let device = "home-mini".parse().unwrap();
+        let refused = refuse_for_another_device(Some(&device), "closing it").unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "unsupported backend operation: closing it"
+        );
+        assert!(refuse_for_another_device(None, "closing it").is_ok());
+
+        let source = include_str!("ipc.rs");
+        let body = &source[source.find("IpcActionKind::ClosePane { pane } =>").unwrap()..];
+        let refuses = body.find("refuse_for_another_device(").unwrap();
+        assert!(refuses < body.find("self.close_pane(").unwrap());
     }
 
     // refuseShell: a shell in front right now refuses the text; an agent, or

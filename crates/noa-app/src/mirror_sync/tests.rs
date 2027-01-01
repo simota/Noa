@@ -244,6 +244,7 @@ fn window(group: u64, revision: u64) -> WindowLayout {
                 rows: 24,
             }),
             title: "sh".to_owned(),
+            unlisted_splits: false,
             window_id: WireId(group),
         }],
         window_group_id: WireId(group),
@@ -670,6 +671,7 @@ fn a_change_is_answered_with_what_the_host_said() {
 #[test]
 fn a_refused_close_is_answered_with_its_reason() {
     let ending = vec![ClosingPane {
+        command: Some(7),
         kind: noa_ipc::ClosingPaneKind::Split,
         pane_id: WireId(10),
         program: Some("cargo".to_owned()),

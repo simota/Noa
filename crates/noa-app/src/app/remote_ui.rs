@@ -2304,6 +2304,7 @@ mod tests {
                 rows: 24,
             }),
             title: (*title).to_owned(),
+            unlisted_splits: false,
             window_id: panes[0].into(),
         };
         WindowLayout {

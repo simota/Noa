@@ -46,6 +46,7 @@ fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
         operated_by: None,
         root: Some(root),
         title: format!("tab {id}"),
+        unlisted_splits: false,
         window_id: id.into(),
     }
 }
@@ -1348,6 +1349,53 @@ fn a_pane_or_tab_closes_on_the_host_and_goes_when_its_layout_arrives() {
 }
 
 #[test]
+fn a_pane_that_looks_alone_here_closes_without_the_rest_of_its_tab_there() {
+    let host = ServedHost::with_panes_left_out_of_the_listing();
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        host.backend(),
+        host.broadcaster.clone(),
+        "mw-alone",
+        "token-c",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-c");
+    let mut session = Session::start(link);
+    session.desk.connects = false;
+    session.follow_until("the host is listed", |desk| desk.tabs.len() == 2);
+
+    session.device.close_pane(104);
+    session.follow_until("the float is gone", |desk| {
+        desk.shown() == [[[101]], [[105]]]
+    });
+    session.device.close_pane(101);
+    session.follow_until("the pane is gone", |desk| desk.shown() == [[[105]]]);
+    assert_eq!(
+        host.asked(),
+        [104, 101].map(|pane| unconfirmed(CloseTarget::Pane(pane)))
+    );
+    assert_eq!(host.open_panes(), [102, 103, 105]);
+}
+
+#[test]
+fn a_pane_that_came_to_the_tab_since_it_was_shown_stays_open() {
+    let host = ServedHost::with_one_pane_in_each_of_two_windows();
+    let (_server, _link, mut session) = serve(&host, "mw-moved");
+    let split = LayoutChange::Split {
+        from_pane_id: WireId(101),
+        side: noa_ipc::layout::PaneSide::Right,
+    };
+    host.backend().apply_layout(1, None, split).unwrap();
+    session.device.close_pane(101);
+    assert_eq!(
+        session.next_said(),
+        AfterAClose::Tell(
+            "The windows of home-mini changed. Close again if you still want to.".to_owned()
+        )
+    );
+    assert_eq!(host.open_panes().len(), 3);
+}
+
+#[test]
 fn a_tab_closed_from_its_bar_goes_with_all_its_panes() {
     let host = ServedHost::with_two_windows();
     let (_server, _link, mut session) = serve(&host, "mw-tab");
@@ -1425,6 +1473,9 @@ fn the_last_pane_of_the_device_stays_open_and_only_its_window_here_goes() {
         )
     );
     assert!(session.desk.tabs.is_empty());
+    assert_eq!(NoticePlace::with(&session.desk.order), NoticePlace::System);
+    let another = [WindowId::from(1)];
+    assert_eq!(NoticePlace::with(&another), NoticePlace::Window);
     assert!(session.device.is_over());
     assert_eq!(host.trees().len(), 1);
 
@@ -1557,12 +1608,12 @@ fn each_way_to_close_here_reaches_the_device_or_ends_only_the_display() {
     let ways = [
         (
             lifecycle,
-            "fn close_tab(",
+            "fn request_close_tab(",
             "self.close_on_the_device(window_id, None)",
         ),
         (
             lifecycle,
-            "fn close_pane(",
+            "fn request_close_pane(",
             "self.close_on_the_device(window_id, Some(pane_id))",
         ),
         (
@@ -1590,7 +1641,7 @@ fn each_way_to_close_here_reaches_the_device_or_ends_only_the_display() {
         (
             include_str!("../overview/interaction.rs"),
             "fn close_tab_from_overview(",
-            "self.close_tab(",
+            "self.request_close_tab(",
         ),
         (
             include_str!("../sidebar/tabs.rs"),
@@ -1607,6 +1658,11 @@ fn each_way_to_close_here_reaches_the_device_or_ends_only_the_display() {
         let body = &source[source.find(function).expect(function)..];
         let body = &body[..body.find("\n    }\n").expect(function)];
         assert!(body.contains(call), "{function} {call}");
+    }
+    for teardown in ["pub(super) fn close_tab(", "pub(super) fn close_pane("] {
+        let body = &lifecycle[lifecycle.find(teardown).expect(teardown)..];
+        let body = &body[..body.find("\n    }\n").expect(teardown)];
+        assert!(!body.contains("on_the_device"), "{teardown}");
     }
     for (source, call) in [
         (

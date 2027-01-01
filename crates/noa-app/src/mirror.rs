@@ -210,7 +210,7 @@ impl DeviceMirror {
         let (window, tab) = self
             .placed_tabs(&places)
             .find(|(_, tab)| places.holds(tab, pane))?;
-        let target = if split_panes(&tab.root) == [pane] {
+        let target = if !tab.unlisted_splits && split_panes(&tab.root) == [pane] {
             CloseTarget::Tab(tab.window_id.0)
         } else {
             CloseTarget::Pane(pane)

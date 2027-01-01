@@ -263,6 +263,7 @@ fn wire_tab(tab: &impl LiveTab, pane_ids: &impl Fn(WindowId, PaneId) -> u64) -> 
         operated_by: None,
         root,
         title: tab.title(),
+        unlisted_splits: !every_split_is_listed(tab, tab.root()),
         window_id: u64::from(tab.window()).into(),
     })
 }
@@ -298,6 +299,15 @@ fn wire_node(
             }),
             (first, second) => first.or(second),
         },
+    }
+}
+
+fn every_split_is_listed(tab: &impl LiveTab, tree: &SplitTree) -> bool {
+    match tree {
+        SplitTree::Leaf { pane } => tab.attachable_grid(*pane).is_some(),
+        SplitTree::Split { first, second, .. } => {
+            every_split_is_listed(tab, first) && every_split_is_listed(tab, second)
+        }
     }
 }
 
@@ -634,12 +644,8 @@ fn is_named(pane: &ClosingPane, named: &[ClosingPane]) -> bool {
     let Some(known) = named.iter().find(|known| known.pane_id == pane.pane_id) else {
         return false;
     };
-    let is_another_program = pane
-        .program
-        .as_ref()
-        .zip(known.program.as_ref())
-        .is_some_and(|(now, named)| now != named);
-    !pane.running || (known.running && !is_another_program)
+    !pane.running
+        || (known.running && (&known.command, &known.program) == (&pane.command, &pane.program))
 }
 
 fn direction_of(side: PaneSide) -> Direction {
@@ -867,7 +873,9 @@ impl App {
     ) -> Result<(), IpcError> {
         let confirmed = confirmed.map(Vec::as_slice);
         close_from_afar(self, closes, confirmed, |app| match closes {
-            Closes::Pane(window, pane) => app.close_pane(event_loop, window, pane),
+            Closes::Pane(window, pane) => {
+                app.close_pane(event_loop, window, pane, HostFocus::Stays);
+            }
             Closes::Tab(window) => {
                 app.close_tab(event_loop, window, app.focus_when_closing(window));
             }
@@ -1070,16 +1078,19 @@ impl ClosingHost for App {
                     .orchestration
                     .as_ref()
                     .is_some_and(|orchestration| orchestration.parent.is_some());
-                let running = surface_has_running_program(surface);
+                let command = surface_has_running_program(surface)
+                    .then(|| surface.terminal.lock().running_command())
+                    .flatten();
                 Some(ClosingPane {
+                    command,
                     kind: match (state.is_float(pane), works_for_another) {
                         (false, _) => ClosingPaneKind::Split,
                         (true, false) => ClosingPaneKind::Float,
                         (true, true) => ClosingPaneKind::Worker,
                     },
                     pane_id: self.mint_ipc_pane(window, pane).into(),
-                    program: running.then(|| self.program_name(window, pane)).flatten(),
-                    running,
+                    program: command.and_then(|_| self.pane_foreground_process(window, pane)),
+                    running: command.is_some(),
                 })
             })
             .collect()

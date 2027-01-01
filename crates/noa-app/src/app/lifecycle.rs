@@ -1947,6 +1947,9 @@ impl App {
     }
 
     pub(super) fn request_close_tab(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        if self.close_on_the_device(window_id, None) {
+            return;
+        }
         let running = self.tab_closing_running_panes(window_id, floating::CloseScope::Tab);
         if !running.is_empty() {
             // Only the front tab of a shared OS window draws the
@@ -1983,7 +1986,7 @@ impl App {
         close_tab_confirm_message(&state.title, &programs)
     }
 
-    pub(super) fn program_name(&self, window_id: WindowId, pane_id: PaneId) -> Option<String> {
+    fn program_name(&self, window_id: WindowId, pane_id: PaneId) -> Option<String> {
         let card = Self::session_card_id(window_id, pane_id);
         self.session_store.get(&card)?.process.clone()
     }
@@ -1994,9 +1997,6 @@ impl App {
         window_id: WindowId,
         focus: HostFocus,
     ) {
-        if self.close_on_the_device(window_id, None) {
-            return;
-        }
         // Before the surfaces are torn down and their keys are gone: a closed
         // tab's record must not outlive the tab.
         self.discard_window_records(window_id);
@@ -2321,7 +2321,11 @@ impl App {
             return;
         };
         let pane_id = state.focused_pane;
-        if close_targets_pane(state.is_float(pane_id), state.pane_count()) {
+        if close_command_names_a_pane(
+            state.mirror.is_some(),
+            state.is_float(pane_id),
+            state.pane_count(),
+        ) {
             self.request_close_pane(event_loop, window_id, pane_id);
         } else {
             self.request_close_tab(event_loop, window_id);
@@ -2344,7 +2348,7 @@ impl App {
             self.close_tab(event_loop, window_id, HostFocus::Follows);
             return;
         }
-        self.close_pane(event_loop, window_id, pane_id);
+        self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
     }
 
     pub(super) fn request_close_pane(
@@ -2353,6 +2357,9 @@ impl App {
         window_id: WindowId,
         pane_id: PaneId,
     ) {
+        if self.close_on_the_device(window_id, Some(pane_id)) {
+            return;
+        }
         // floating-panes REQ-013: the pane's floats close with it, so their
         // running programs count too.
         let float_programs = self.pane_float_running_program_count(window_id, pane_id);
@@ -2366,7 +2373,7 @@ impl App {
             );
             return;
         }
-        self.close_pane(event_loop, window_id, pane_id);
+        self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows);
     }
 
     pub(super) fn close_pane(
@@ -2374,10 +2381,8 @@ impl App {
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
         pane_id: PaneId,
+        focus: HostFocus,
     ) {
-        if self.close_on_the_device(window_id, Some(pane_id)) {
-            return;
-        }
         if self
             .windows
             .get(&window_id)
@@ -2395,7 +2400,7 @@ impl App {
             .get(&window_id)
             .is_some_and(|state| state.contains_pane(pane_id) && state.pane_count() <= 1);
         if should_close_tab {
-            self.close_tab(event_loop, window_id, HostFocus::Follows);
+            self.close_tab(event_loop, window_id, focus);
             return;
         }
 
@@ -2464,9 +2469,12 @@ impl App {
                     state.return_pane =
                         floating::return_pane_after_close(state.return_pane, pane_id, next_split);
                 } else {
-                    state.focused_pane = next_split;
+                    state.focused_pane = focus.after_pane_close(losing, pane_id, next_split);
                 }
-                state.last_mouse_pane = Some(state.focused_pane);
+                state.last_mouse_pane = match focus {
+                    HostFocus::Follows => Some(state.focused_pane),
+                    HostFocus::Stays => state.last_mouse_pane.filter(|pane| *pane != pane_id),
+                };
                 if state.focused_pane != losing {
                     let losing_preedit = state.end_pane_preedit(losing) || closing_preedit;
                     split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
@@ -2476,7 +2484,7 @@ impl App {
         };
 
         if tab_should_close {
-            self.close_tab(event_loop, window_id, HostFocus::Follows);
+            self.close_tab(event_loop, window_id, focus);
             return;
         }
         // The surviving tab's tile must recomposite without the closed pane
@@ -2499,7 +2507,8 @@ impl App {
         // (including the popup's) on actual process exit, so this only
         // matters for the confirm-quit path below, not orphaned ptys.
         self.destroy_scratch_terminal();
-        if !self.config.confirm_quit {
+        let windows_are_mirrors = self.windows.values().map(|state| state.mirror.is_some());
+        if quits_without_a_question(self.config.confirm_quit, windows_are_mirrors) {
             event_loop.exit();
             return;
         }

@@ -157,6 +157,8 @@ params: `{"paneId":"1"}` / result: `{"ok":true}`
 
 The `control` scope is treated as authorized automation, so the pane closes immediately even if a process is running, without going through the GUI confirmation dialog (the confirm dialog normally shown by e.g. cmd+w is skipped). `ok:true` is returned only after the close has actually been dispatched.
 
+A pane that this Noa mirrors from another device is refused (`-32603`) and nothing closes, here or there: the `control` scope of one machine does not end programs on another.
+
 ### noa.attach (requires attach)
 
 | params | type | required | description |
@@ -238,6 +240,7 @@ params: `{}` / result: `{"windows":[WindowLayout]}`
 ```
 
 - `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
+- `unlistedSplits` is `true` when the tab also has split panes that the listing leaves out, and absent otherwise.
 - `operatedBy` names the device that types into the tab. Absent means the host itself.
 - A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
 - `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills, and a collapsed one the size it opens to. The rectangle is the one the host stores: the host draws a float no smaller than its minimum size, which these numbers do not include.
@@ -272,17 +275,17 @@ A question about closing a pane, a tab, a window or the app that is open at the 
 
 1. When no other tab would stay open at the host, it returns `-32023`, also with `confirmed`. The Quick Terminal and the Scratch Terminal do not count as open.
 2. With `"confirmed":false`, when a program still runs in a pane that would end, it returns `-32024`. `data.panes` lists every pane that would end: the panes themselves, the floats that close with them and the workers that end with those.
-3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. When a pane would end that `named` does not list, or a program that it does not name, it returns `-32024` again with the new list.
+3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. Every running pane must still have the `command` and `program` of `named`. When a pane would end that `named` does not list, or another program than it names, it returns `-32024` again with the new list.
 
 ```json
 {"panes":[
-  {"kind":"split","paneId":"11","running":true,"program":"cargo"},
+  {"kind":"split","paneId":"11","running":true,"program":"cargo","command":4},
   {"kind":"float","paneId":"14","running":false},
-  {"kind":"worker","paneId":"15","running":true}
+  {"kind":"worker","paneId":"15","running":true,"command":1}
 ]}
 ```
 
-`kind` is `split`, `float` or `worker`. `program` is absent while nothing runs or the name is not known yet.
+`kind` is `split`, `float` or `worker`. `program` is the foreground process at the moment of the answer; it is absent while nothing runs or the name cannot be read. `command` tells one command of the pane's shell from the next and is present while one runs.
 
 `moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
 

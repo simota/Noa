@@ -659,7 +659,7 @@ impl App {
             }
             ConfirmAction::ClipboardWrite { text } => self.write_text_to_clipboard(&text),
             ConfirmAction::ClosePane { window_id, pane_id } => {
-                self.close_pane(event_loop, window_id, pane_id)
+                self.close_pane(event_loop, window_id, pane_id, HostFocus::Follows)
             }
             ConfirmAction::CloseTab { window_id } => {
                 self.close_tab(event_loop, window_id, HostFocus::Follows)

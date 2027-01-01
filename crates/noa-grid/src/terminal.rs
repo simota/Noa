@@ -13,7 +13,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::cell::{Hyperlink, HyperlinkId};
+use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
 use crate::charset::CharsetState;
 use crate::cursor::CursorStyle;
 use crate::kitty::ImageStore;
@@ -26,7 +26,7 @@ use crate::osc::{
 use crate::screen::Screen;
 use crate::search::SearchMatch;
 use crate::selection::SelectionPoint;
-use crate::snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
+use crate::snapshot::{HistoryPage, HistoryRows, ScrollbackSnapshot, ScrollbackSnapshotInput};
 use noa_core::{GridSize, Point};
 use noa_vt::{EraseDisplay, SgrAttr};
 
@@ -56,6 +56,22 @@ const _: () = assert!(HYPERLINK_REGISTRY_CAP < u16::MAX as usize);
 /// trimmed history are useless (`scroll_to_prompt` skips them), so those are
 /// pruned first; if every mark is still reachable, the oldest is evicted.
 pub(crate) const SHELL_MARK_CAP: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryPosition {
+    space: u64,
+    live_top: usize,
+}
+
+impl HistoryPosition {
+    pub const fn space(self) -> u64 {
+        self.space
+    }
+
+    pub const fn live_top(self) -> usize {
+        self.live_top
+    }
+}
 
 pub struct Terminal {
     pub primary: Screen,
@@ -666,15 +682,29 @@ impl Terminal {
     /// being replayed as VT input, so nothing in the snapshot can move the
     /// cursor, change the title, or otherwise act on the live session.
     pub fn restore_scrollback_snapshot(&mut self, snapshot: ScrollbackSnapshot) -> usize {
+        if snapshot.rows.is_empty() {
+            return 0;
+        }
+
+        let rows = self.rows_with_registered_links(snapshot);
+        let old_live_top = self.primary.live_area_abs_top();
+        let inserted = self.primary.prepend_row_history(rows);
+        let row_number_shift = self.primary.live_area_abs_top() - old_live_top;
+        if row_number_shift > 0 {
+            self.invalidate_grid_coordinate_space();
+            for mark in &mut self.shell_marks {
+                mark.point.y += row_number_shift;
+            }
+        }
+        inserted
+    }
+
+    fn rows_with_registered_links(&mut self, snapshot: ScrollbackSnapshot) -> Vec<Row> {
         let ScrollbackSnapshot {
             mut rows,
             hyperlinks,
             ..
         } = snapshot;
-        if rows.is_empty() {
-            return 0;
-        }
-
         // Unconditional, including for an empty table: skipping the pass would
         // leave any surviving id pointing into *this* terminal's registry,
         // where it names an unrelated URI.
@@ -689,15 +719,66 @@ impl Terminal {
                 }
             }
         }
+        rows
+    }
 
-        let inserted = self.primary.prepend_row_history(rows);
-        if inserted > 0 {
-            self.invalidate_grid_coordinate_space();
-            for mark in &mut self.shell_marks {
-                mark.point.y = mark.point.y.saturating_add(inserted);
-            }
+    pub fn history_position(&self) -> HistoryPosition {
+        HistoryPosition {
+            space: self.primary.history_space(),
+            live_top: self.primary.live_area_abs_top(),
         }
-        inserted
+    }
+
+    pub fn history_page(&self, space: u64, end: usize, max_bytes: usize) -> HistoryPage {
+        if space != self.primary.history_space() {
+            return HistoryPage::OtherSpace;
+        }
+        let rows = self.primary.history_rows_before(end, max_bytes);
+        if rows.is_empty() {
+            return HistoryPage::NothingOlder;
+        }
+        HistoryPage::Rows(HistoryRows {
+            end: end.min(self.primary.live_area_abs_top()),
+            rows,
+            cols: self.primary.cols,
+            hyperlinks: self.hyperlinks.clone(),
+            max_bytes,
+        })
+    }
+
+    pub fn insert_history_before(
+        &mut self,
+        position: HistoryPosition,
+        oldest_page_first: Vec<ScrollbackSnapshot>,
+    ) -> Option<usize> {
+        let cols = usize::from(self.primary.cols);
+        let has_other_width = |page: &ScrollbackSnapshot| {
+            usize::from(page.cols) != cols || page.rows.iter().any(|row| row.cells.len() > cols)
+        };
+        if position.space != self.primary.history_space()
+            || oldest_page_first.iter().any(has_other_width)
+        {
+            return None;
+        }
+        if position.live_top < self.primary.rows_evicted() {
+            return Some(0);
+        }
+
+        let mut rows = Vec::new();
+        for page in oldest_page_first {
+            rows.extend(self.rows_with_registered_links(page));
+        }
+        rows.drain(..rows.len().saturating_sub(self.primary.history_row_limit()));
+        for row in &mut rows {
+            row.cells.resize(cols, Cell::default());
+        }
+        self.invalidate_grid_coordinate_space();
+        self.shell_marks
+            .retain(|mark| mark.point.y >= position.live_top);
+        for mark in &mut self.shell_marks {
+            mark.point.y += rows.len();
+        }
+        Some(self.primary.replace_history_before(position.live_top, rows))
     }
 
     /// Drop the oldest `count` rows of the primary screen's scrollback — the

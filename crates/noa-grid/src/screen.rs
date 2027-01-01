@@ -13,6 +13,7 @@ use noa_core::{CellAttrs, Point};
 use noa_vt::{EraseDisplay, EraseLine};
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 /// Default `scrollback-limit-bytes`: total bytes of *scrollback* storage kept
@@ -281,6 +282,7 @@ pub struct Screen {
     /// `rows_evicted + history_index` stays valid, and a coordinate below the
     /// current `rows_evicted` denotes content that has scrolled off for good.
     rows_evicted: usize,
+    history_space: u64,
     /// Rows scrolled off the top by scrollback-recording full-viewport
     /// scrolls since the last snapshot (`take_scroll_shift`). Lets the
     /// renderer treat such a scroll as a translation of its cached row
@@ -296,6 +298,12 @@ pub(crate) struct TrackedCopyModePoints {
     pub(crate) cursor_was_evicted: bool,
     pub(crate) anchor_was_evicted: bool,
 }
+
+fn unused_history_space() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 mod edit;
 mod line_batch;
 mod print;
@@ -347,6 +355,7 @@ impl Screen {
             coordinate_generation: 0,
             scroll_shift: 0,
             rows_evicted: 0,
+            history_space: unused_history_space(),
             last_printed: None,
         }
     }
@@ -417,6 +426,14 @@ impl Screen {
             shift(&mut selection.anchor);
             shift(&mut selection.focus);
         }
+    }
+
+    pub(crate) const fn history_space(&self) -> u64 {
+        self.history_space
+    }
+
+    fn start_new_history_space(&mut self) {
+        self.history_space = unused_history_space();
     }
 
     pub(super) fn invalidate_coordinate_space(&mut self) {
@@ -718,7 +735,7 @@ impl Screen {
     // ── Kitty graphics placements ───────────────────────────────────
 
     /// Session-absolute row of grid row 0 (the top of the live area).
-    fn live_area_abs_top(&self) -> usize {
+    pub(crate) fn live_area_abs_top(&self) -> usize {
         self.rows_evicted + self.scrollback.len()
     }
 }

@@ -121,6 +121,11 @@ mod state;
 mod timers;
 mod window_resize;
 
+#[doc(hidden)]
+pub use mirror_windows::windowless::mirror_windows;
+#[doc(hidden)]
+pub use remote_layout::windowless::serve_windows;
+
 use applescript::ScriptSpawn;
 pub use config::AppConfig;
 use config_reload::ConfigWatcher;

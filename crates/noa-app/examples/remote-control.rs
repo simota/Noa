@@ -20,7 +20,9 @@ use noa_remote::{host, host::Host};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: remote-control host HUB HUB_SOCKET NAME NOA | \
-                     remote-control viewer HUB HUB_SOCKET HOST";
+                     remote-control viewer HUB HUB_SOCKET HOST | \
+                     remote-control host-of-windows HUB HUB_SOCKET NAME NOA | \
+                     remote-control viewer-of-windows HUB HUB_SOCKET NAME";
 const PANE: PaneRef = 1;
 const TICK: Duration = Duration::from_millis(50);
 const LINK_POLL: Duration = Duration::from_millis(50);
@@ -29,7 +31,18 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments[..] {
-        ["host", hub, socket, name, noa] => run_host(hub_at(hub, socket), name, noa),
+        ["host", hub, socket, name, noa] => {
+            let sessions = EchoSessions {
+                pane: EchoPane::start(),
+                broadcaster: Broadcaster::new(),
+            };
+            run_host(hub_at(hub, socket), name, noa, sessions);
+        }
+        ["host-of-windows", hub, socket, name, noa] => {
+            let sessions = noa_app::serve_windows(tell).expect("the first shell starts");
+            run_host(hub_at(hub, socket), name, noa, sessions);
+        }
+        ["viewer-of-windows", hub, socket, name] => run_viewer_of_windows(hub, socket, name),
         ["viewer", hub, socket, host] => run_viewer(hub_at(hub, socket), host),
         _ => panic!("{USAGE}"),
     }
@@ -71,7 +84,7 @@ fn all_scopes() -> ScopeSet {
     scopes
 }
 
-fn run_host(hub: HubAddress, name: &str, noa: &str) {
+fn run_host(hub: HubAddress, name: &str, noa: &str, sessions: impl host::Sessions) {
     let home = Home::of_this_process();
     let settings = host::Settings {
         hub,
@@ -81,10 +94,6 @@ fn run_host(hub: HubAddress, name: &str, noa: &str) {
         directory: home.remote,
         runtime: home.runtime,
         program: noa.into(),
-    };
-    let sessions = EchoSessions {
-        pane: EchoPane::start(),
-        broadcaster: Broadcaster::new(),
     };
     let host = Host::start(settings, sessions, |notice| tell(notice_event(notice)));
     for order in io::stdin().lines().map_while(Result::ok) {
@@ -294,15 +303,37 @@ enum Order {
     Resize(u16, u16),
 }
 
-fn run_viewer(hub: HubAddress, host: &str) {
+fn viewer_settings(hub: HubAddress) -> viewer::Settings {
     let home = Home::of_this_process();
-    let settings = viewer::Settings {
+    viewer::Settings {
         hub,
         known_hosts: home.known_hosts,
         directory: home.remote,
         runtime_directory: home.runtime,
-    };
-    let viewer = Viewer::start(settings, |_| {});
+    }
+}
+
+fn run_viewer_of_windows(hub: &str, socket: &str, name: &str) {
+    let address = hub_at(hub, socket);
+    let (order, orders) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lines().map_while(Result::ok) {
+            if order.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    noa_app::mirror_windows(
+        noa_config::RemoteHub::parse(hub).expect("a hub address"),
+        name.parse().expect("a device name"),
+        move || viewer_settings(address.clone()),
+        &orders,
+        tell,
+    );
+}
+
+fn run_viewer(hub: HubAddress, host: &str) {
+    let viewer = Viewer::start(viewer_settings(hub), |_| {});
     let host: DeviceName = host.parse().expect("a device name");
     let (order, orders) = mpsc::channel();
     thread::scope(|scope| {

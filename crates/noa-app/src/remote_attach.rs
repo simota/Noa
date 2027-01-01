@@ -17,10 +17,9 @@ use noa_core::GridSize;
 use noa_grid::Terminal;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
-use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
 
-use crate::UserEvent;
+use crate::events::{EventPort, UserEvent};
 use crate::session_store::{SessionCardId, SessionDelta, SessionWindowId};
 use crate::split_tree::PaneId;
 
@@ -490,15 +489,15 @@ impl RemoteOverviewPublisher {
 }
 
 #[derive(Clone)]
-struct WinitConnectionNotifier {
-    proxy: EventLoopProxy<UserEvent>,
+struct WinitConnectionNotifier<P> {
+    proxy: P,
     window_id: WindowId,
     pane_id: PaneId,
     overview: RemoteOverviewPublisher,
     attempts_past_largest: Arc<AtomicU64>,
 }
 
-impl ConnectionNotifier for WinitConnectionNotifier {
+impl<P: EventPort> ConnectionNotifier for WinitConnectionNotifier<P> {
     fn attempts_past_largest(&self, count: u64) {
         self.attempts_past_largest.store(count, Ordering::Release);
     }
@@ -1095,7 +1094,7 @@ pub(crate) fn spawn_remote_connection(
     state: Arc<Mutex<RemoteAttachState>>,
     attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     window_id: WindowId,
     pane_id: PaneId,
 ) -> std::io::Result<RemoteConnectionHandle> {
@@ -1120,7 +1119,7 @@ pub(crate) fn spawn_remote_connection_with_clock<C: Clock>(
     state: Arc<Mutex<RemoteAttachState>>,
     attempts_past_largest: Arc<AtomicU64>,
     overview: crate::io_thread::OverviewPublish,
-    proxy: EventLoopProxy<UserEvent>,
+    proxy: impl EventPort,
     window_id: WindowId,
     pane_id: PaneId,
     clock: C,

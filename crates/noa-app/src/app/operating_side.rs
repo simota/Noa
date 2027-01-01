@@ -185,7 +185,7 @@ impl OperatingSide {
         self.end_without_a_hold() || let_go
     }
 
-    fn leave(&mut self, pane: PaneId, generation: u64) -> bool {
+    pub(super) fn leave(&mut self, pane: PaneId, generation: u64) -> bool {
         self.drop_holds(|held, hold| held == pane && hold.generation <= generation)
     }
 
@@ -209,7 +209,7 @@ impl OperatingSide {
     }
 }
 
-fn hear_viewer(
+pub(super) fn hear_viewer(
     side: &mut OperatingSide,
     surfaces: &mut HashMap<PaneId, Surface>,
     attach: &IpcAttachPane,

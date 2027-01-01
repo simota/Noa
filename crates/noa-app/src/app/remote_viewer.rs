@@ -124,13 +124,17 @@ fn launch_viewer(hub: &RemoteHub, notices: Notices) -> Result<Box<dyn Viewing>, 
             .parse()
             .map_err(|error| format!("remote-hub: {error}"))?,
         known_hosts: home.join(".ssh").join("known_hosts"),
-        directory: directory.clone(),
+        directory,
         runtime_directory: default_runtime_directory(),
     };
-    Ok(Box::new(HubViewer {
+    Ok(start_viewer(settings, notices))
+}
+
+fn start_viewer(settings: Settings, notices: Notices) -> Box<dyn Viewing> {
+    Box::new(HubViewer {
+        store: TrustStore::new(settings.directory.clone()),
         handle: Viewer::start(settings, notices),
-        store: TrustStore::new(directory),
-    }))
+    })
 }
 
 struct LinkState {
@@ -409,6 +413,17 @@ impl RemoteViewer {
         Self::with(Box::new(launch_viewer), KEEP_UNUSED_LINK, events)
     }
 
+    pub(super) fn of(
+        hub: RemoteHub,
+        settings: impl Fn() -> Settings + Send + 'static,
+        events: EventSink,
+    ) -> Self {
+        let launch = move |_: &RemoteHub, notices| Ok(start_viewer(settings(), notices));
+        let mut viewer = Self::with(Box::new(launch), KEEP_UNUSED_LINK, events);
+        viewer.hub = Some(hub);
+        viewer
+    }
+
     fn with(launch: Launch, keep_unused: Duration, events: EventSink) -> Self {
         Self {
             launch: Some(launch),
@@ -487,7 +502,7 @@ impl RemoteViewer {
         self.list.lock().clone()
     }
 
-    fn lease(&mut self, name: &DeviceName) -> Option<Arc<DeviceLease>> {
+    pub(super) fn lease(&mut self, name: &DeviceName) -> Option<Arc<DeviceLease>> {
         if !self.is_configured() {
             return None;
         }

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Context;
 use noa_grid::kitty_clipboard::ClipboardLocation;
 
 /// The text on the macOS find pasteboard (`NSPasteboardNameFind`), which
@@ -16,6 +17,8 @@ pub(crate) fn find_text() -> Option<String> {
 pub(crate) fn set_find_text(text: &str) {
     platform::set_find_text(text)
 }
+
+pub(crate) const TAKES_IMAGES: bool = cfg!(target_os = "macos");
 
 #[derive(Debug, Default)]
 pub(crate) struct SystemClipboard;
@@ -51,6 +54,12 @@ impl SystemClipboard {
     /// of raw pasteboard data.
     pub(crate) fn get_paste_contents(&mut self) -> anyhow::Result<PasteContents> {
         platform::get_paste_contents()
+    }
+
+    pub(crate) fn set_image(&mut self, png: Vec<u8>) -> anyhow::Result<()> {
+        let image = [("image/png".to_owned(), Arc::from(png))];
+        self.write_mimes(ClipboardLocation::Standard, &image)?
+            .context("the clipboard of this system takes no image from Noa")
     }
 
     /// Whether this platform has the clipboard at `location` (macOS has no

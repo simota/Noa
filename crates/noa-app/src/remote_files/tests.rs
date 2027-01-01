@@ -17,8 +17,11 @@ use noa_ipc::{
 
 use super::*;
 use crate::app::{OpenSessions, ViewerDevice};
+use crate::events::UserEvent;
 use crate::io_thread::RawAttachTap;
-use crate::ipc_bridge::{AppIpcBackend, IpcAttachPane};
+use crate::ipc_bridge::{
+    AppIpcBackend, IpcActionKind, IpcActionReply, IpcAttachPane, IpcPendingTable,
+};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 const TOKEN: &str = "remote-files-token";
@@ -72,7 +75,13 @@ impl Place {
 
     fn files_of(&self, pane: &Pane) -> RemoteFiles {
         let home = self.0.join("home").into_os_string();
-        RemoteFiles::within(pane.shared.clone(), Some(home), self.temporary())
+        let set_clipboard = Box::new(|_| panic!("the clipboard was set"));
+        RemoteFiles::within(
+            pane.shared.clone(),
+            Some(home),
+            self.temporary(),
+            set_clipboard,
+        )
     }
 }
 
@@ -357,19 +366,67 @@ fn only_the_backend_of_a_remote_device_opens_files() {
         clients: OpenSessions::new(Arc::new(|_| true)),
         viewer,
     };
+    let clipboard = noa_ipc::CAPABILITY_CLIPBOARD_IMAGE_V1;
     assert!(backend(None).open_files().is_none());
+    assert!(!backend(None).capabilities().contains(&clipboard));
 
     let device = ViewerDevice::new("office-mbp".parse().unwrap(), &Arc::new(()));
     fs::write(place.work("f"), "content").unwrap();
-    let mut files = backend(Some(device)).open_files().unwrap();
+    let backend = backend(Some(device));
+    let offers_its_clipboard = backend.capabilities().contains(&clipboard);
+    assert_eq!(offers_its_clipboard, cfg!(target_os = "macos"));
+    let mut files = backend.open_files().unwrap();
     let file = files.stat(pane.id, "f").unwrap().unwrap();
     assert_eq!(files.read(&file.path, 0, 16).unwrap().bytes, b"content");
+}
+
+#[test]
+fn the_image_is_set_by_the_main_thread_of_the_host() {
+    let place = Place::new();
+    let pane = place.pane();
+    let image = [PNG_SIGNATURE, b"pixels"].concat();
+    let pending = IpcPendingTable::default();
+    let main_thread = {
+        let (pending, image) = (pending.clone(), image.clone());
+        move |event| {
+            let UserEvent::IpcAction { request_id } = event else {
+                panic!("{event:?}");
+            };
+            let asked = pending.lock().remove(&request_id).unwrap();
+            let IpcActionKind::SetClipboardImage { png } = asked.action else {
+                panic!("another action");
+            };
+            assert_eq!(png, image);
+            asked.reply.send(Ok(IpcActionReply::Ok)).is_ok()
+        }
+    };
+    let device = ViewerDevice::new("office-mbp".parse().unwrap(), &Arc::new(()));
+    let backend = AppIpcBackend {
+        shared: pane.shared.clone(),
+        events: Arc::new(main_thread),
+        pending,
+        next_request: Arc::default(),
+        timeline: None,
+        widgets: None,
+        clients: OpenSessions::new(Arc::new(|_| true)),
+        viewer: Some(device),
+    };
+    let mut files = backend.open_files().unwrap();
+    let Stored::Finished(path) = files
+        .store(part(new_file("image.png"), 0, &image, true))
+        .unwrap()
+    else {
+        panic!("the only part ends the file");
+    };
+    files.set_clipboard_image(&path).unwrap();
+    fs::remove_dir_all(Path::new(&path).parent().unwrap()).unwrap();
 }
 
 struct Backend {
     shared: Arc<Mutex<IpcShared>>,
     home: OsString,
     temporary: PathBuf,
+    clipboard: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl IpcBackend for Backend {
@@ -398,15 +455,28 @@ impl IpcBackend for Backend {
         Err(IpcError::UnknownPane)
     }
     fn open_files(&self) -> Option<Box<dyn HostFiles>> {
+        let clipboard = Arc::clone(&self.clipboard);
         Some(Box::new(RemoteFiles::within(
             self.shared.clone(),
             Some(self.home.clone()),
             self.temporary.clone(),
+            Box::new(move |png| {
+                clipboard.lock().push(png);
+                Ok(())
+            }),
         )))
     }
 }
 
 fn serve(place: &Place, pane: &Pane) -> (ServerHandle, String) {
+    serve_with_clipboard(place, pane, Arc::default())
+}
+
+fn serve_with_clipboard(
+    place: &Place,
+    pane: &Pane,
+    clipboard: Arc<Mutex<Vec<Vec<u8>>>>,
+) -> (ServerHandle, String) {
     let scopes = ScopeSet::from_strings(["input"]);
     let server = Server::start_for_client(
         "office-mbp".to_owned(),
@@ -423,6 +493,7 @@ fn serve(place: &Place, pane: &Pane) -> (ServerHandle, String) {
             shared: pane.shared.clone(),
             home: place.0.join("home").into_os_string(),
             temporary: place.temporary(),
+            clipboard,
         }),
         Broadcaster::new(),
     )
@@ -454,6 +525,36 @@ fn a_file_of_one_mebibyte_goes_to_the_host_and_back() {
 
     let too_large = client.read_whole_file(&path, found.size - 1);
     assert!(matches!(too_large, Err(FileTransferError::TooLarge { .. })));
+}
+
+#[test]
+fn only_a_png_this_connection_stored_goes_on_the_clipboard() {
+    let place = Place::new();
+    let clipboard = Arc::<Mutex<Vec<Vec<u8>>>>::default();
+    let (_server, url) = serve_with_clipboard(&place, &place.pane(), clipboard.clone());
+    let (mut client, mut other) = (connect(&url), connect(&url));
+    let image = [PNG_SIGNATURE, b"pixels"].concat();
+    let stored = client.store_file("image.png", &image[..]).unwrap();
+    let text = client.store_file("image.png", &b"no image"[..]).unwrap();
+    let not_stored = place.work("own.png");
+    fs::write(&not_stored, &image).unwrap();
+
+    let beside_it = format!("{stored}/../image.png");
+    for path in [not_stored.to_str().unwrap(), &beside_it, &text, ""] {
+        let refused = client.set_clipboard_image(path);
+        assert!(refused.is_err(), "{path} was taken");
+    }
+    let of_another_connection = other.set_clipboard_image(&stored).unwrap_err();
+    assert!(
+        of_another_connection
+            .to_string()
+            .contains("this connection did not store it"),
+        "{of_another_connection}"
+    );
+    assert!(clipboard.lock().is_empty());
+
+    client.set_clipboard_image(&stored).unwrap();
+    assert_eq!(*clipboard.lock(), [image]);
 }
 
 #[test]

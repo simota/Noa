@@ -978,6 +978,21 @@ fn last_change_of_the_screen(
     }
 }
 
+fn rest_of_the_batch(
+    first: &noa_pty::PtyData,
+    mut next: impl FnMut() -> Option<noa_pty::PtyData>,
+) -> Vec<noa_pty::PtyData> {
+    let mut size = first.len();
+    let mut rest = Vec::new();
+    while size < 1024 * 1024
+        && let Some(bytes) = next()
+    {
+        size += bytes.len();
+        rest.push(bytes);
+    }
+    rest
+}
+
 struct RunningProgram {
     pty: noa_pty::Pty,
     host: Arc<Host>,
@@ -1029,21 +1044,17 @@ impl RunningProgram {
             }
             behind.send(()).unwrap();
             while let Some(bytes) = waiting.pop_front() {
-                let chunks = waiting.len().min(1024 * 1024 / bytes.len() - 1);
-                program.write_batch(bytes, waiting.drain(..chunks));
+                let rest = rest_of_the_batch(&bytes, || waiting.pop_front());
+                program.write_batch(bytes, rest);
             }
             loop {
                 let next = crossbeam_channel::select! {
                     recv(output) -> event => match event {
                         Ok(noa_pty::PtyEvent::Data(bytes)) => {
-                            let mut size = bytes.len();
-                            let mut rest = Vec::new();
-                            while size < 1024 * 1024
-                                && let Ok(noa_pty::PtyEvent::Data(bytes)) = output.try_recv()
-                            {
-                                size += bytes.len();
-                                rest.push(bytes);
-                            }
+                            let rest = rest_of_the_batch(&bytes, || match output.try_recv() {
+                                Ok(noa_pty::PtyEvent::Data(bytes)) => Some(bytes),
+                                _ => None,
+                            });
                             program.write_batch(bytes, rest);
                             ControlFlow::Continue(())
                         }
@@ -1113,7 +1124,9 @@ fn interrupt_over_a_slow_line(flood: &str) {
             program.host.repaints.load(Ordering::Acquire) > repaints + 2
                 && !viewer.screen().iter().any(|row| row.starts_with("stopped"))
         });
-        took.push(interrupt_seen_by(&viewer, &format!("stopped {time}\n")));
+        let pressed = Instant::now();
+        let ended = interrupt_and_see_the_end(&viewer, &format!("stopped {time}\n"));
+        took.push(ended.saturating_duration_since(pressed));
     }
     println!("from the interrupt to the last change of the screen: {took:?}");
 
@@ -1121,14 +1134,17 @@ fn interrupt_over_a_slow_line(flood: &str) {
     program.end();
 }
 
-fn interrupt_seen_by(viewer: &Viewer, end: &str) -> Duration {
-    let pressed = Instant::now();
+fn interrupt_and_see_the_end(viewer: &Viewer, end: &str) -> Instant {
     assert!(viewer.handle.send_input(vec![3]));
-    let changed =
-        last_change_of_the_screen(&viewer.terminal, Duration::from_micros(200), |screen| {
-            screen.contains(end)
-        });
-    changed.saturating_duration_since(pressed)
+    last_change_of_the_screen(&viewer.terminal, Duration::from_micros(200), |screen| {
+        screen.contains(end)
+    })
+}
+
+fn signed_milliseconds(from: Instant, to: Instant) -> f64 {
+    let after = to.saturating_duration_since(from).as_secs_f64();
+    let before = from.saturating_duration_since(to).as_secs_f64();
+    (after - before) * 1e3
 }
 
 #[test]
@@ -1174,19 +1190,19 @@ fn interrupt_a_flood_that_ran_before(flood: &str) {
             viewer.screen().iter().filter(|row| !row.is_empty()).count() > SIZE.rows as usize / 2
         });
         let pressed = Instant::now();
-        let (took, ended_there) = std::thread::scope(|scope| {
+        let (ended_here, ended_there) = std::thread::scope(|scope| {
             let ended_there = scope.spawn(|| end_at_the_host(&program));
-            let took = interrupt_seen_by(&viewer, END);
-            (took, ended_there.join().unwrap())
+            let ended_here = interrupt_and_see_the_end(&viewer, END);
+            (ended_here, ended_there.join().unwrap())
         });
-        at_the_viewer.push(took);
-        after_the_host.push((pressed + took).saturating_duration_since(ended_there));
+        at_the_viewer.push(ended_here.saturating_duration_since(pressed));
+        after_the_host.push(signed_milliseconds(ended_there, ended_here));
         viewer.leave();
         program.end();
     }
     println!("from the interrupt to the last change of the screen of the host: {at_the_host:?}");
     println!("from the interrupt to the last change of the screen: {at_the_viewer:?}");
     println!(
-        "from the last change at the host to the last change of the screen: {after_the_host:?}"
+        "from the last change at the host to the last change of the screen, in ms: {after_the_host:.1?}"
     );
 }

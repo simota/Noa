@@ -36,6 +36,7 @@ fn request_message(id: u64, request: &Request) -> ClientMessage {
         id,
         protocol_version: PROTOCOL_VERSION,
         request: request.clone(),
+        comes_back_after_a_cut: false,
     }
 }
 
@@ -63,6 +64,7 @@ fn send(stream: &UnixStream, message: &ClientMessage) -> Result<()> {
 pub struct Client {
     stream: UnixStream,
     last_id: u64,
+    comes_back_after_a_cut: bool,
 }
 
 impl Client {
@@ -97,7 +99,11 @@ impl Client {
                 "プレビューのサービスが別のユーザーのものです。接続しません",
             ));
         }
-        Ok(Some(Client { stream, last_id: 0 }))
+        Ok(Some(Client {
+            stream,
+            last_id: 0,
+            comes_back_after_a_cut: false,
+        }))
     }
 
     pub fn connect_or_start(identity: &Path) -> Result<Client> {
@@ -115,13 +121,13 @@ impl Client {
     }
 
     fn connect_far(socket: &Path, deadline: Instant) -> Result<Client> {
-        let client = Self::connect_at(socket, deadline)?
+        let mut client = Self::connect_at(socket, deadline)?
             .ok_or_else(|| unavailable(format!("接続口が開いていません: {}", socket.display())))?;
         bridge::read_greeting(&mut ReadBefore {
             stream: &client.stream,
             deadline: Some(deadline),
         })?;
-        send(&client.stream, &ClientMessage::ComesBackAfterACut)?;
+        client.comes_back_after_a_cut = true;
         Ok(client)
     }
 
@@ -440,9 +446,16 @@ impl Worker {
     }
 
     fn attach(&mut self) -> Result<()> {
-        let stream = Arc::new((self.connect)()?.stream);
+        let client = (self.connect)()?;
+        let stream = Arc::new(client.stream);
         let attach = next_id(&self.last_id);
-        send(&stream, &request_message(attach, &Request::Attach))?;
+        let message = ClientMessage::Request {
+            id: attach,
+            protocol_version: PROTOCOL_VERSION,
+            request: Request::Attach,
+            comes_back_after_a_cut: client.comes_back_after_a_cut,
+        };
+        send(&stream, &message)?;
         self.connections += 1;
         self.stream = Some(stream.clone());
         self.events.put(LinkEvent::Connected);
@@ -867,7 +880,11 @@ mod tests {
         let connect = Box::new(move || {
             let (stream, host) = UnixStream::pair().unwrap();
             hosts.send(host).unwrap();
-            Ok(Client { stream, last_id: 0 })
+            Ok(Client {
+                stream,
+                last_id: 0,
+                comes_back_after_a_cut: false,
+            })
         });
         (connect, connected)
     }
@@ -911,7 +928,11 @@ mod tests {
         let refused = || Err(unavailable("no host is running"));
         let hangs_up_before_the_attach = || {
             let (stream, _) = UnixStream::pair().unwrap();
-            Ok(Client { stream, last_id: 0 })
+            Ok(Client {
+                stream,
+                last_id: 0,
+                comes_back_after_a_cut: false,
+            })
         };
         for fail in [
             refused as fn() -> Result<Client>,
@@ -1117,6 +1138,27 @@ mod tests {
             eventually(|| session.watchers().is_empty());
             assert_eq!(session.expected_to_come_back(), expected);
         }
+    }
+
+    #[test]
+    fn a_service_from_before_the_mark_still_gets_the_attach_first() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Before {
+            Request { id: u64, request: Request },
+        }
+        let place = Place::new();
+        let service = UnixListener::bind(&place.socket).unwrap();
+        let mut watched = Relay::to(&place).watch();
+        let (mut stream, _) = service.accept().unwrap();
+        let first = wire::read_message(&mut stream, MAX_CLIENT_JSON);
+        let Ok(Some((Before::Request { id, request }, _))) = first else {
+            panic!("the first message is none of an older version");
+        };
+        assert_eq!(request, Request::Attach);
+        let result = Ok(Reply::Session(Box::new(session_view())));
+        wire::write_message(&mut stream, &ServerMessage::Reply { id, result }, &[]).unwrap();
+        watched.expect_a_session();
     }
 
     fn seqs_that_arrive_while_none_is_taken(

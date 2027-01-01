@@ -569,12 +569,14 @@ impl Peer {
                     }
                     continue;
                 }
-                Ok(ClientMessage::ComesBackAfterACut) => {
-                    comes_back = true;
-                    continue;
-                }
-                Ok(ClientMessage::Request { id, request, .. }) => {
+                Ok(ClientMessage::Request {
+                    id,
+                    request,
+                    comes_back_after_a_cut,
+                    ..
+                }) => {
                     if request == Request::Attach && attached.is_none() {
+                        comes_back = comes_back_after_a_cut;
                         let outbox = Outbox::new();
                         attached = Some((self.session.attach(outbox.clone()), outbox.clone()));
                         let _ = due.send(Due::Events(outbox));
@@ -793,6 +795,7 @@ mod tests {
                 id,
                 protocol_version: PROTOCOL_VERSION,
                 request,
+                comes_back_after_a_cut: false,
             });
         }
 
@@ -1064,6 +1067,7 @@ mod tests {
                     id: 1,
                     protocol_version: PROTOCOL_VERSION,
                     request: Request::Status,
+                    comes_back_after_a_cut: false,
                 },
                 &[],
             );

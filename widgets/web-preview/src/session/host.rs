@@ -3671,6 +3671,7 @@ mod tests {
                 id,
                 protocol_version: PROTOCOL_VERSION,
                 request,
+                comes_back_after_a_cut: false,
             };
             write_message(&mut &self.0, &message, &[]).unwrap();
             loop {

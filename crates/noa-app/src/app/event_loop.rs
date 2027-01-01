@@ -2172,6 +2172,9 @@ impl App {
                         }
                         match target {
                             LinkTarget::Uri(uri) => link_open::open_uri(&uri),
+                            LinkTarget::OnDevice(device, url) => {
+                                self.remote_viewer.open_link(device, url);
+                            }
                             LinkTarget::FileUri(path) => {
                                 if self.modifiers.alt_key() {
                                     self.open_file_preview(window_id, path, None);

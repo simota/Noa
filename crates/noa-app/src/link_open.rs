@@ -3,6 +3,10 @@
 //! program running in the shell can set one), so only a small set of
 //! obviously-safe schemes is ever handed to `open`.
 
+use std::num::NonZeroU16;
+
+use noa_remote::device::DeviceName;
+
 /// The Cmd+click open target the hover-link machinery resolved: an OSC 8 /
 /// auto-detected URI (dispatched through the scheme allowlist below), the
 /// local path of an OSC 8 `file://` link, or a filesystem path already
@@ -16,6 +20,82 @@ pub enum LinkTarget {
         line: Option<u32>,
         column: Option<u32>,
     },
+    OnDevice(DeviceName, LoopbackUrl),
+}
+
+pub(crate) fn uri_target(uri: &str, mirrored_from: Option<DeviceName>) -> LinkTarget {
+    match (mirrored_from, LoopbackUrl::parse(uri)) {
+        (Some(device), Some(url)) => LinkTarget::OnDevice(device, url),
+        _ => LinkTarget::Uri(uri.to_owned()),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LoopbackUrl {
+    scheme: String,
+    host: String,
+    written_port: String,
+    port: NonZeroU16,
+    rest: String,
+}
+
+impl LoopbackUrl {
+    fn parse(uri: &str) -> Option<Self> {
+        let (scheme, after_scheme) = uri.split_once("://")?;
+        let default_port = match scheme.to_ascii_lowercase().as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let end = after_scheme.find(['/', '?', '#']);
+        let (authority, rest) = after_scheme.split_at(end.unwrap_or(after_scheme.len()));
+        let host_length = match authority.strip_prefix("[::1]") {
+            Some(after_host) => authority.len() - after_host.len(),
+            None => authority.find(':').unwrap_or(authority.len()),
+        };
+        let (host, written_port) = authority.split_at(host_length);
+        let is_loopback = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]
+            .iter()
+            .any(|loopback| host.eq_ignore_ascii_case(loopback));
+        if !is_loopback {
+            return None;
+        }
+        let port = match written_port {
+            "" | ":" => NonZeroU16::new(default_port)?,
+            _ => {
+                let digits = written_port.strip_prefix(':')?;
+                let is_number = digits.bytes().all(|byte| byte.is_ascii_digit());
+                digits.parse().ok().filter(|_| is_number)?
+            }
+        };
+        Some(Self {
+            scheme: scheme.to_owned(),
+            host: host.to_owned(),
+            written_port: written_port.to_owned(),
+            port,
+            rest: rest.to_owned(),
+        })
+    }
+
+    pub(crate) fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+
+    pub(crate) fn through(&self, local_port: u16) -> String {
+        let Self {
+            scheme, host, rest, ..
+        } = self;
+        let host = match host.as_str() {
+            "0.0.0.0" => "localhost",
+            host => host,
+        };
+        let port = if local_port == self.port.get() {
+            self.written_port.clone()
+        } else {
+            format!(":{local_port}")
+        };
+        format!("{scheme}://{host}{port}{rest}")
+    }
 }
 
 const ALLOWED_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
@@ -363,6 +443,105 @@ mod tests {
             std::fs::canonicalize(dir.join("notes.md")).unwrap()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn through(uri: &str, local_port: u16) -> Option<(u16, String)> {
+        let url = LoopbackUrl::parse(uri)?;
+        Some((url.port().get(), url.through(local_port)))
+    }
+
+    #[test]
+    fn a_loopback_url_keeps_everything_but_its_port() {
+        for (uri, port, expected) in [
+            ("http://localhost:3000", 3000, "http://localhost:5001"),
+            (
+                "http://localhost:3000/a/b?next=http://localhost:3000/#c:1",
+                3000,
+                "http://localhost:5001/a/b?next=http://localhost:3000/#c:1",
+            ),
+            (
+                "http://localhost:3000?q=a@b",
+                3000,
+                "http://localhost:5001?q=a@b",
+            ),
+            ("http://localhost#top", 80, "http://localhost:5001#top"),
+            ("http://127.0.0.1/", 80, "http://127.0.0.1:5001/"),
+            ("https://localhost/x", 443, "https://localhost:5001/x"),
+            ("http://localhost:/x", 80, "http://localhost:5001/x"),
+            ("HTTPS://LocalHost:8443/X", 8443, "HTTPS://LocalHost:5001/X"),
+            ("http://[::1]:3000/x", 3000, "http://[::1]:5001/x"),
+            ("http://[::1]", 80, "http://[::1]:5001"),
+            ("http://0.0.0.0:3000/x", 3000, "http://localhost:5001/x"),
+        ] {
+            assert_eq!(through(uri, 5001), Some((port, expected.to_owned())));
+        }
+    }
+
+    #[test]
+    fn a_loopback_url_whose_port_is_had_here_too_stays_as_it_is_written() {
+        for (uri, port) in [
+            ("http://localhost:3000/x", 3000),
+            ("http://localhost/x", 80),
+            ("https://[::1]:443/x", 443),
+        ] {
+            assert_eq!(through(uri, port), Some((port, uri.to_owned())));
+        }
+        let (_, any_address) = through("http://0.0.0.0:3000/x", 3000).unwrap();
+        assert_eq!(any_address, "http://localhost:3000/x");
+    }
+
+    #[test]
+    fn every_other_url_of_a_mirrored_pane_opens_as_it_is() {
+        for uri in [
+            "http://localhost.example.com:3000/",
+            "http://example.com/http://localhost:3000",
+            "http://localhost.:3000/",
+            "http://127.0.0.2:3000/",
+            "http://192.168.0.5:3000/",
+            "http://[::2]:3000/",
+            "http://[::1]x:3000/",
+            "http://me@localhost:3000/",
+            "http://me:secret@localhost:3000/",
+            "http://localhost:3000@example.com/",
+            "http://localhost:0/",
+            "http://localhost:65536/",
+            "http://localhost:+80/",
+            "http://localhost:80a/",
+            "http://localhost\\@example.com/",
+            "http:localhost:3000",
+            "ftp://localhost:3000/",
+            "mailto:me@localhost",
+            "localhost:3000",
+            "",
+        ] {
+            let target = uri_target(uri, Some("home".parse().unwrap()));
+            assert_eq!(target, LinkTarget::Uri(uri.to_owned()));
+        }
+    }
+
+    #[test]
+    fn only_a_pane_of_a_device_opens_a_loopback_url_on_its_host() {
+        use crate::remote_attach::{RemotePaneIdentity, RemotePlace};
+        let uri = "http://localhost:3000/";
+        let as_it_is = LinkTarget::Uri(uri.to_owned());
+        assert_eq!(uri_target(uri, None), as_it_is);
+
+        let home: DeviceName = "home".parse().unwrap();
+        let on_home = LinkTarget::OnDevice(home.clone(), LoopbackUrl::parse(uri).unwrap());
+        let of_device = RemotePlace::Device(home).to_string();
+        for (endpoint, expected) in [
+            ("server.local:61771", as_it_is.clone()),
+            ("127.0.0.1:61771", as_it_is),
+            (&of_device, on_home),
+        ] {
+            let identity = RemotePaneIdentity {
+                endpoint: endpoint.to_owned(),
+                pane_id: 1,
+                cached_title: None,
+                server_instance: None,
+            };
+            assert_eq!(uri_target(uri, identity.device()), expected, "{endpoint}");
+        }
     }
 
     #[test]

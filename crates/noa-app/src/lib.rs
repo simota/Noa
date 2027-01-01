@@ -97,6 +97,7 @@ mod program_resume;
 mod record_view;
 mod remote_attach;
 mod remote_cli;
+mod remote_files;
 mod scrollback_crypt;
 mod scrollback_persist;
 mod search_prompt;

@@ -703,7 +703,7 @@ fn resolve_hover_path(path: &str, cwd: Option<&str>) -> Option<std::path::PathBu
 /// Pure core of [`resolve_hover_path`] with `$HOME` injected, so tests can
 /// exercise `~/` expansion without mutating process-global environment
 /// state (cargo runs tests multi-threaded; `set_var` is unsafe there).
-fn resolve_hover_path_with(
+pub(crate) fn resolve_hover_path_with(
     path: &str,
     cwd: Option<&str>,
     home: Option<&std::ffi::OsStr>,

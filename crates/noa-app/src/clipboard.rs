@@ -190,7 +190,8 @@ pub(crate) fn file_urls_to_paste_string(paths: &[PathBuf]) -> String {
 /// once-per-process sweep reclaims it. Generous because the pasted *path* may
 /// still be referenced by a long-running program; without any sweep the files
 /// accumulate forever on platforms whose temp dir is never cleaned.
-const TEMP_PNG_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(48 * 60 * 60);
+pub(crate) const TEMP_PNG_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(48 * 60 * 60);
 
 /// Saves `png_bytes` to a fresh file in the system temp dir and returns its
 /// path. Used to give pasted clipboard images a real path to paste, matching

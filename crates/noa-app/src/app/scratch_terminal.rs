@@ -662,7 +662,10 @@ mod tests {
     #[test]
     fn over_a_mirror_it_starts_in_the_viewers_home_and_not_in_the_configured_directory() {
         let home = std::path::Path::new("/home/viewer");
-        let configured = std::env::temp_dir().to_str().unwrap().to_owned();
+        let directory =
+            std::env::temp_dir().join(format!("noa-scratch-terminal-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let configured = directory.to_str().unwrap().to_owned();
         let launch = noa_config::LaunchConfig {
             working_directory: noa_config::WorkingDirectory::Path(configured.clone()),
             ..Default::default()
@@ -680,6 +683,7 @@ mod tests {
         assert_eq!(starts_in(over_a_mirror).as_deref(), home.to_str());
         let over_a_local_window = scratch_terminal_spawn_cwd(None);
         assert_eq!(starts_in(over_a_local_window), Some(configured));
+        std::fs::remove_dir_all(&directory).unwrap();
 
         let source = include_str!("scratch_terminal.rs");
         let spawn = &source[source.find("fn spawn_scratch_terminal(").unwrap()..];

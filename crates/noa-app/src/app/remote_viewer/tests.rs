@@ -374,8 +374,10 @@ impl World {
         let mut place = PathBuf::new();
         until("the start of the program", || {
             let places = self.places();
-            let new = places.into_iter().find(|place| !before.contains(place));
-            place = new.unwrap_or_default();
+            let Some(new) = places.into_iter().find(|place| !before.contains(place)) else {
+                return false;
+            };
+            place = new;
             place.join("started").exists()
         });
         RunningPreview { place }
@@ -930,7 +932,7 @@ place=${far%/p}
 {
   printf '%s\n' "$@" "$NOA_WEB_PREVIEW_HOST_NOA"
   pwd -P
-  env | grep -c 'secret of'
+  env | grep -cF 'secret of /a'
 } >"$place/told"
 : >"$place/started"
 while [ -e "$place/started" ]; do sleep 0.02; done

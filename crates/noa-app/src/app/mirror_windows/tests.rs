@@ -482,10 +482,10 @@ impl IpcBackend for Machine {
         pane: PaneRef,
         _: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<noa_ipc::AttachSeed, IpcError> {
         self.outputs.lock().insert(pane, output);
         self.attached.lock().push(pane);
-        Ok(format!("\x1bcseed of {pane}\r\n").into_bytes())
+        Ok(format!("\x1bcseed of {pane}\r\n").into_bytes().into())
     }
 
     fn write_attach(&self, pane: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {

@@ -73,6 +73,7 @@ struct LeaseEnd {
 pub(crate) struct AttachLease {
     pub identity: LeaseIdentity,
     pub acknowledges: bool,
+    pub is_told_history: bool,
     end: Arc<LeaseEnd>,
 }
 
@@ -119,6 +120,7 @@ struct LeaseEntry {
     generation: u64,
     phase: LeasePhase,
     acknowledges: bool,
+    is_told_history: bool,
     end: Arc<LeaseEnd>,
 }
 
@@ -222,6 +224,7 @@ impl AttachRegistry {
                     expires_at: now + ATTACH_TOKEN_TTL,
                 },
                 acknowledges: false,
+                is_told_history: false,
                 end: end.clone(),
             },
         );
@@ -231,17 +234,19 @@ impl AttachRegistry {
             lease: AttachLease {
                 identity: LeaseIdentity { pane, generation },
                 acknowledges: false,
+                is_told_history: false,
                 end,
             },
         })
     }
 
-    pub fn expect_acknowledgements(&self, identity: LeaseIdentity) {
+    pub fn expect_acknowledgements(&self, identity: LeaseIdentity, is_told_history: bool) {
         let mut state = self.state.lock();
         if let Some(entry) = state.panes.get_mut(&identity.pane)
             && entry.generation == identity.generation
         {
             entry.acknowledges = true;
+            entry.is_told_history = is_told_history;
         }
     }
 
@@ -288,6 +293,7 @@ impl AttachRegistry {
                 generation: entry.generation,
             },
             acknowledges: entry.acknowledges,
+            is_told_history: entry.is_told_history,
             end: entry.end.clone(),
         };
 

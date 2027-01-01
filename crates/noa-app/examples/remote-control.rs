@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::backend::{AttachSeed, GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::protocol::{Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
     AttachOutputSender, Broadcaster, Client, ClientError, IpcError, Scope, ScopeSet, Server,
@@ -238,13 +238,15 @@ impl IpcBackend for EchoPane {
         _pane: PaneRef,
         generation: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         self.change(|screen| {
             if matches!(screen.output, Some((newer, _)) if newer > generation) {
                 return Err(IpcError::PaneClosed);
             }
             screen.output = Some((generation, output));
-            Ok(format!("seed {}x{}\r\n", screen.cols, screen.rows).into_bytes())
+            Ok(format!("seed {}x{}\r\n", screen.cols, screen.rows)
+                .into_bytes()
+                .into())
         })
     }
 

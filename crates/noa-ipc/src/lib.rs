@@ -22,6 +22,7 @@ pub mod client;
 pub mod error;
 mod file_client;
 pub mod files;
+pub mod history;
 pub mod layout;
 pub mod protocol;
 pub mod push;
@@ -38,7 +39,9 @@ pub use attach::{
     AttachOutputSender, acknowledged_output_channel,
 };
 pub use auth::{Scope, ScopeSet, constant_time_eq, load_or_create_token};
-pub use backend::{GridResult, IpcBackend, PaneRef, Reseed, SpawnTarget, TextResult, WindowRef};
+pub use backend::{
+    AttachSeed, GridResult, IpcBackend, PaneRef, Reseed, SpawnTarget, TextResult, WindowRef,
+};
 pub use client::{
     AttachClient, AttachOutput, Client, ClientError, DEFAULT_ATTACH_POLL_TIMEOUT,
     MAX_SEND_TEXT_BYTES, Notification, SendTextOptions,
@@ -47,6 +50,10 @@ pub use error::{ErrorCode, IpcError};
 pub use file_client::FileTransferError;
 pub use files::{
     CAPABILITY_CLIPBOARD_IMAGE_V1, CAPABILITY_HOST_FILES_V1, HostFile, HostFileKind, HostFiles,
+};
+pub use history::{
+    CAPABILITY_STYLED_HISTORY_V1, HistoryAnswer, HistoryPosition, MAX_HISTORY_PAGE_BYTES,
+    StyledRows,
 };
 pub use layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, ClosingPane, ClosingPaneKind, LayoutApplied,

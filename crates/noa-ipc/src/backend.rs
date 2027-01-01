@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::AttachOutputSender;
 use crate::error::IpcError;
 use crate::files::HostFiles;
+use crate::history::{HistoryAnswer, HistoryPosition};
 use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
 use crate::protocol::{PaneColors, Panel, Row, SpawnParams, SplitDirection, TextSource};
 use crate::timeline::{TimelineCall, TimelineError};
@@ -39,9 +40,24 @@ pub enum SpawnTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachSeed {
+    pub bytes: Vec<u8>,
+    pub history: Option<HistoryPosition>,
+}
+
+impl From<Vec<u8>> for AttachSeed {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            history: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reseed {
     Seed {
-        bytes: Vec<u8>,
+        seed: AttachSeed,
         cols: u16,
         rows: u16,
     },
@@ -100,6 +116,14 @@ pub trait IpcBackend: Send + Sync + 'static {
         row_count: u64,
     ) -> Result<GridResult, IpcError>;
 
+    fn get_history(
+        &self,
+        _pane: PaneRef,
+        _before: HistoryPosition,
+    ) -> Result<HistoryAnswer, IpcError> {
+        Err(IpcError::Unsupported("get_history"))
+    }
+
     /// `paste`: `true` sends `text` through the bracketed-paste-aware
     /// encoding (the default); `false` writes `text`'s UTF-8 bytes to the
     /// pty as-is (see [`crate::protocol::SendTextParams::paste`]).
@@ -153,7 +177,7 @@ pub trait IpcBackend: Send + Sync + 'static {
         _pane: PaneRef,
         _generation: u64,
         _output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         Err(IpcError::Unsupported("open_attach"))
     }
 

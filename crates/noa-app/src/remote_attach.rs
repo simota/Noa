@@ -2435,8 +2435,8 @@ where
                 styled_history.follow(None);
                 repaint_for_history.want(now);
                 repaint_for_history.output_at(now);
-            } else if attach.ask_for_a_repaint(0).is_err() {
-                return outcome_of_refused_request(attach, shutdown);
+            } else {
+                lacks_a_repaint_of_its_size = true;
             }
         }
         match styled_history.take_fate() {

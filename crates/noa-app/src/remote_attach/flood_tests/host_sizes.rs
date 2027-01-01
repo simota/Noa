@@ -22,6 +22,12 @@ enum Timers {
     NeverFire,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryOfTheHost {
+    Styled,
+    Text,
+}
+
 #[derive(Default)]
 struct Watch {
     events: Mutex<Vec<Event>>,
@@ -128,7 +134,13 @@ struct Mirror {
 
 impl Mirror {
     fn start(timers: Timers) -> Self {
+        Self::of_a_host_with(HistoryOfTheHost::Styled, timers)
+    }
+
+    fn of_a_host_with(history: HistoryOfTheHost, timers: Timers) -> Self {
         let host = HostPane::start();
+        let is_styled = history == HistoryOfTheHost::Styled;
+        host.host.names_styled_history.store(is_styled, Release);
         let pane = Arc::new(MirroredPane::new(None));
         pane.set_host_size(Some(SIZE));
         let (sleeper, wakes) = wake_pair().unwrap();
@@ -164,7 +176,7 @@ impl Mirror {
             let (pane_id, sleeper) = (host.pane, sleeper.clone());
             move || {
                 let styled_history = StyledHistory::new(sleeper);
-                assert!(connection.seed_positions.is_some());
+                assert_eq!(connection.seed_positions.is_some(), is_styled);
                 styled_history.begin(connection.seed_positions);
                 let (_commands, command_rx) = crossbeam_channel::bounded(1);
                 let (history_wake, _history_woken) = crossbeam_channel::bounded(1);
@@ -299,16 +311,48 @@ fn fifty_sizes() -> impl Iterator<Item = GridSize> {
 
 #[test]
 fn fifty_sizes_in_a_row_have_one_repaint_under_way_and_end_with_the_screen_of_the_host() {
-    let mut mirror = Mirror::start(Timers::NeverFire);
-    for (n, size) in fifty_sizes().enumerate() {
-        mirror.host_draws_at(size, &format!("size {n}"));
-        mirror.host_says(size);
+    for history in [HistoryOfTheHost::Styled, HistoryOfTheHost::Text] {
+        let mut mirror = Mirror::of_a_host_with(history, Timers::NeverFire);
+        for (n, size) in fifty_sizes().enumerate() {
+            mirror.host_draws_at(size, &format!("size {n}"));
+            mirror.host_says(size);
+        }
+        mirror.host.wait_until_shown_by(&mirror.terminal);
+        mirror.wait_for_a_whole_turn();
+        assert!(mirror.asked() > 0);
+        assert_eq!(mirror.watch.most_under_way.load(Acquire), 1);
+        mirror.end();
     }
-    mirror.host.wait_until_shown_by(&mirror.terminal);
-    mirror.wait_for_a_whole_turn();
-    assert!(mirror.asked() > 0);
-    assert_eq!(mirror.watch.most_under_way.load(Acquire), 1);
-    mirror.end();
+}
+
+#[test]
+fn a_size_said_during_the_repaint_of_another_costs_one_more_whatever_history_the_host_has() {
+    for history in [HistoryOfTheHost::Styled, HistoryOfTheHost::Text] {
+        let mut mirror = Mirror::of_a_host_with(history, Timers::NeverFire);
+        let held = mirror.hold_each_repaint();
+        let first = GridSize::new(60, 20);
+        mirror.host_draws_at(first, "first");
+        mirror.host_says(first);
+        mirror.wait_until_asked(1);
+        mirror.host_says(LARGER);
+        mirror.wait_for_a_whole_turn();
+        assert_eq!(mirror.asked(), 1);
+
+        held.send_timeout((), PATIENCE).unwrap();
+        wait_until("the repaint of the first size", || {
+            mirror.watch.times(Event::RepaintArrived) == 1
+        });
+        mirror.wait_for_a_whole_turn();
+        assert_eq!(mirror.asked(), 2);
+
+        mirror.host_draws_at(LARGER, "last");
+        mirror.let_repaints_go(held);
+        mirror.host.wait_until_shown_by(&mirror.terminal);
+        mirror.wait_for_a_whole_turn();
+        assert_eq!(mirror.asked(), 2);
+        assert_eq!(mirror.watch.most_under_way.load(Acquire), 1);
+        mirror.end();
+    }
 }
 
 #[test]

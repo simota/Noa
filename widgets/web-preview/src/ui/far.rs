@@ -315,6 +315,14 @@ impl Far {
         self.send(Event::Drop { pos, data });
     }
 
+    fn point_beside_the_middle(&mut self, right: f32) {
+        let middle = self.middle_of_the_page();
+        let pos = Point::new(middle.x + right, middle.y);
+        self.send(Event::PointerMove { pos });
+        self.screen.tree.animate(1.0, &mut self.text);
+        self.screen.prepare(WINDOW, &mut self.text);
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         let file = self.directory.path().join(name);
         std::fs::write(&file, name).unwrap();
@@ -674,7 +682,16 @@ fn a_file_is_not_given_to_what_took_the_place_where_it_was_dropped() {
             });
         });
     };
-    let ways: [&dyn Fn(&mut Far); 4] = [&scroll, &click, &resize, &let_an_agent_write];
+    let replay = |window: &mut Far| {
+        window.session.change(|view| {
+            let replaying = Some(Replayed { done: 1, of: 3 });
+            view.steps = Some(StepsGlance {
+                revision: 0,
+                replaying,
+            });
+        });
+    };
+    let ways: [&dyn Fn(&mut Far); 5] = [&scroll, &click, &resize, &let_an_agent_write, &replay];
     for moves_the_page in ways {
         let host = FakeHost::connected();
         let mut window = Far::reaching(&host, Feedback::default());
@@ -693,6 +710,79 @@ fn a_file_is_not_given_to_what_took_the_place_where_it_was_dropped() {
         window.until(|window| !window.dropped().is_empty());
         assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
     }
+}
+
+#[test]
+fn the_page_hears_of_the_pointer_after_the_file_that_was_dropped_before_it_moved() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says("送っています"));
+    window.point_beside_the_middle(20.0);
+    window.point_beside_the_middle(40.0);
+    host.desk.let_go();
+    window.until(|window| window.session.inputs().len() >= 2);
+    let inputs = window.session.inputs();
+    let [
+        InputEvent::Drop { x: dropped, .. },
+        InputEvent::Move { x: last, .. },
+    ] = inputs[..]
+    else {
+        panic!("{inputs:?}");
+    };
+    assert!(last > dropped);
+    window.point_beside_the_middle(20.0);
+    window.until(|window| window.session.inputs().len() == 3);
+}
+
+#[test]
+fn the_page_hears_of_the_pointer_when_the_file_that_was_dropped_is_not_given() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let (file, folder) = (window.file("a.png"), window.directory.path().to_owned());
+    window.drop_on_the_page(vec![folder]);
+    window.point_beside_the_middle(20.0);
+    window.until(|window| window.says("はファイルではありません"));
+    window.until(|window| !window.session.inputs().is_empty());
+
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.point_beside_the_middle(40.0);
+    window.press_the_page();
+    window.until(|window| window.says(GIVEN_UP) && window.session.inputs().len() >= 4);
+    let inputs = window.session.inputs();
+    let [
+        InputEvent::Move { x: first, .. },
+        InputEvent::Move { x: second, .. },
+        InputEvent::Press { .. },
+        InputEvent::Release { .. },
+    ] = inputs[..]
+    else {
+        panic!("{inputs:?}");
+    };
+    assert!(second > first);
+}
+
+#[test]
+fn a_file_dropped_again_before_the_first_is_stored_reaches_the_page_once() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file.clone()]);
+    window.until(|window| window.says("送っています"));
+    window.press_the_page();
+    window.until(|window| window.says(GIVEN_UP));
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says("送っています"));
+    assert!(!window.says(GIVEN_UP));
+    host.desk.let_go();
+    window.until(|window| !window.dropped().is_empty());
+    window.until(|window| window.screen.pending.replies.is_empty());
+    assert!(!window.says(GIVEN_UP));
+    assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
 }
 
 #[test]

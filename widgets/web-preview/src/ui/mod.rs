@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -233,16 +233,32 @@ struct Carried {
 }
 
 impl Carried {
-    fn is_a_waiting_drop(&self) -> bool {
-        let is_dropped = matches!(
+    fn is_a_drop(&self) -> bool {
+        matches!(
             self.request.inside(),
             Request::Input {
                 event: InputEvent::Drop { .. },
                 ..
             }
-        );
-        is_dropped && !self.is_given_up
+        )
     }
+
+    fn is_a_waiting_drop(&self) -> bool {
+        self.is_a_drop() && !self.is_given_up
+    }
+}
+
+fn moves_the_pointer(action: &Action) -> bool {
+    let Action::Request(request) = action else {
+        return false;
+    };
+    matches!(
+        request.inside(),
+        Request::Input {
+            event: InputEvent::Move { .. },
+            ..
+        }
+    )
 }
 
 #[derive(Default)]
@@ -252,7 +268,8 @@ struct Pending {
     last_stored_change: u64,
     last_answered_prompt: u64,
     has_an_outdated_prompt_behind_changes: bool,
-    carried: HashMap<u64, Carried>,
+    carried: BTreeMap<u64, Carried>,
+    move_after_the_drop: Option<Action>,
     slow: Option<u64>,
 }
 
@@ -984,17 +1001,16 @@ impl WebPreview {
     }
 
     fn ask(&mut self, request: Request, waiting: Waiting) -> bool {
+        if can_move_what_the_page_shows(&request) {
+            self.give_the_waiting_drops_up();
+        }
         let Some(link) = &self.link else {
             return false;
         };
-        let moves_the_page = can_move_what_the_page_shows(&request);
         let id = link.request(request);
         self.pending.replies.insert(id, waiting);
         if let Some(asked) = waiting.asked_in(&mut self.state) {
             *asked = Asked::Open(id);
-        }
-        if moves_the_page {
-            self.give_the_waiting_drops_up();
         }
         true
     }
@@ -1009,6 +1025,9 @@ impl WebPreview {
         }
         if gave_up {
             self.say(DROP_GIVEN_UP.into());
+        }
+        if let Some(moved) = self.pending.move_after_the_drop.take() {
+            self.perform(moved);
         }
     }
 
@@ -1119,8 +1138,12 @@ impl WebPreview {
             if view.load == Load::Loaded && self.is_notice_of_a_failed_load {
                 self.say(String::new());
             }
+            let is_replaying = view.steps.is_some_and(|steps| steps.replaying.is_some());
             let last = self.state.view.replace(view);
             self.follow_the_tab(last.map(|last| (last.tab, last.turn)));
+            if is_replaying {
+                self.give_the_waiting_drops_up();
+            }
         }
     }
 
@@ -1443,6 +1466,11 @@ impl WebPreview {
     }
 
     fn perform(&mut self, action: Action) {
+        let mut carried = self.pending.carried.values();
+        if moves_the_pointer(&action) && carried.any(Carried::is_a_waiting_drop) {
+            self.pending.move_after_the_drop = Some(action);
+            return;
+        }
         if let (Some(porter), Action::Request(request)) = (&self.porter, &action)
             && let Some(cargo) = Cargo::of(request)
         {
@@ -1458,10 +1486,10 @@ impl WebPreview {
     }
 
     fn told_of_what_is_carried(&self) -> Option<String> {
-        let carried = self.pending.carried.get(&self.pending.slow?)?;
-        if carried.is_given_up {
-            return None;
-        }
+        let pending = &self.pending;
+        let slow = pending.slow.filter(|id| pending.carried.contains_key(id))?;
+        let mut waiting = pending.carried.range(slow..).map(|(_, carried)| carried);
+        let carried = waiting.find(|carried| !carried.is_given_up)?;
         let host = self.state.far_host.as_ref()?;
         Some(match Cargo::of(&carried.request)? {
             Cargo::Files(files) => {
@@ -1486,8 +1514,12 @@ impl WebPreview {
             return self.say("接続が切れたため、ページには何も渡していません".into());
         };
         if carried.is_given_up {
-            return self.say(DROP_GIVEN_UP.into());
+            if !self.pending.carried.values().any(Carried::is_a_drop) {
+                self.say(DROP_GIVEN_UP.into());
+            }
+            return;
         }
+        let moved = self.pending.move_after_the_drop.take();
         let mut request = carried.request;
         match paths {
             Ok(paths) => {
@@ -1504,6 +1536,9 @@ impl WebPreview {
                 }
                 self.say(format!("{failed}: {error}"));
             }
+        }
+        if let Some(moved) = moved {
+            self.perform(moved);
         }
     }
 

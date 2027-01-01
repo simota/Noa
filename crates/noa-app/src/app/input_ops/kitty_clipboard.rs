@@ -10,6 +10,7 @@ use noa_grid::kitty_clipboard::{
 
 use super::super::*;
 use super::clipboard_confirm::CLIPBOARD_READ_ARM_DELAY;
+use crate::remote_attach::{AnswerSender, Offered};
 
 impl App {
     pub(in crate::app) fn handle_kitty_clipboard(
@@ -182,9 +183,7 @@ impl App {
         let total: usize = packets.iter().map(Vec::len).sum();
         // A program that keeps asking without reading its replies would
         // otherwise grow the queue without bound: past the cap it gets EIO.
-        if self.queued_kitty_reply_bytes(pane_id) + total > MAX_QUEUED_REPLY_BYTES
-            || !self.pane_takes_answer(window_id, pane_id, total)
-        {
+        if self.queued_kitty_reply_bytes(pane_id) + total > MAX_QUEUED_REPLY_BYTES {
             log::warn!("failing an OSC 5522 read: the pane has not read earlier replies");
             let eio = read.reply_status(KittyClipboardStatus::Eio);
             self.send_kitty_reply(window_id, pane_id, vec![eio]);
@@ -200,59 +199,29 @@ impl App {
     /// each waiting for budget to free up, and replies arriving meanwhile
     /// queue behind it.
     fn send_kitty_reply(&mut self, window_id: WindowId, pane_id: PaneId, packets: Vec<Vec<u8>>) {
-        let total: usize = packets.iter().map(Vec::len).sum();
-        let local = self
+        let path = self
             .windows
             .get(&window_id)
             .and_then(|state| state.surfaces.get(&pane_id))
             .and_then(|surface| match &surface.transport {
-                SurfaceTransport::Local(local) => {
-                    Some((local.pty_input_tx.clone(), local.pty_writer.clone()))
+                SurfaceTransport::Local(local) => Some(ReplyPath::Pane {
+                    input: local.pty_input_tx.clone(),
+                    writer: local.pty_writer.clone(),
+                }),
+                SurfaceTransport::Remote(remote) => {
+                    let connection = remote.connection.as_ref()?;
+                    Some(ReplyPath::Device(connection.answers()))
                 }
-                SurfaceTransport::Remote(_) => None,
             });
         // Only panes with a reply still streaming need a queue.
         self.kitty_reply_queues
             .retain(|pane, queue| *pane == pane_id || queue.lock().draining);
-        let queue = self.kitty_reply_queues.entry(pane_id).or_default().clone();
-        let mut pending = queue.lock();
-        if pending.draining {
-            pending.queued_bytes += total;
-            pending.packets.extend(packets);
-            return;
-        }
-        let Some((input, writer)) = local else {
-            drop(pending);
-            self.write_pane_answer(window_id, pane_id, packets.concat());
+        let Some(path) = path else {
+            log::warn!("failed to send an OSC 5522 reply: the pane is gone");
             return;
         };
-        // A small reply goes straight out when the budget has room; if it
-        // doesn't, it waits in the queue like a large one rather than being
-        // dropped.
-        if total <= STREAMED_REPLY_BYTES {
-            let bytes = packets.concat();
-            if let Some(reserved) = input.reserve(bytes.clone().into_boxed_slice()) {
-                if writer.write_reserved(reserved).is_err() {
-                    log::warn!("failed to send an OSC 5522 reply: the pane is gone");
-                }
-                return;
-            }
-        }
-        pending.queued_bytes += total;
-        pending.packets.extend(packets);
-        pending.draining = true;
-        drop(pending);
-        let drain = queue.clone();
-        let spawned = std::thread::Builder::new()
-            .name("noa-kitty-clipboard-reply".to_string())
-            .spawn(move || drain_kitty_replies(&drain, &input, &writer));
-        if let Err(err) = spawned {
-            log::warn!("failed to start the OSC 5522 reply thread: {err}");
-            let mut pending = queue.lock();
-            pending.packets.clear();
-            pending.queued_bytes = 0;
-            pending.draining = false;
-        }
+        let queue = self.kitty_reply_queues.entry(pane_id).or_default();
+        send_replies(queue, path, packets);
     }
 
     /// Bytes of OSC 5522 replies already waiting for the pane.
@@ -429,13 +398,84 @@ impl App {
     }
 }
 
-/// Helper-thread body for [`App::send_kitty_reply`]: write queued packets
-/// until the queue is empty, then hand back to direct writes.
-fn drain_kitty_replies(
-    queue: &Mutex<KittyReplyQueue>,
-    input: &crate::io_thread::PtyInputQueue,
-    writer: &noa_pty::PtyWriter,
+pub(in crate::app) enum ReplyPath {
+    Pane {
+        input: crate::io_thread::PtyInputQueue,
+        writer: noa_pty::PtyWriter,
+    },
+    Device(AnswerSender),
+}
+
+impl ReplyPath {
+    /// The most bytes of several packets that may go out as one write. A host
+    /// knows an answer by its first bytes, so one must fit a single message
+    /// (`docs/api/noa-server-protocol.md`, `noa.resizePane`).
+    fn joins_up_to(&self) -> usize {
+        match self {
+            Self::Pane { .. } => STREAMED_REPLY_BYTES,
+            Self::Device(_) => noa_ipc::ATTACH_BINARY_CHUNK_BYTES,
+        }
+    }
+
+    fn offer(&self, bytes: &[u8]) -> Offered {
+        match self {
+            Self::Pane { input, writer } => match input.reserve(bytes.into()) {
+                Some(reserved) => match writer.write_reserved(reserved) {
+                    Ok(()) => Offered::Taken,
+                    Err(_) => Offered::Ended,
+                },
+                None => Offered::NoRoom,
+            },
+            Self::Device(answers) => answers.offer(bytes),
+        }
+    }
+}
+
+pub(in crate::app) fn send_replies(
+    queue: &Arc<Mutex<KittyReplyQueue>>,
+    path: ReplyPath,
+    packets: Vec<Vec<u8>>,
 ) {
+    let total: usize = packets.iter().map(Vec::len).sum();
+    let mut pending = queue.lock();
+    if pending.draining {
+        pending.queued_bytes += total;
+        pending.packets.extend(packets);
+        return;
+    }
+    // A small reply goes straight out when the budget has room; if it
+    // doesn't, it waits in the queue like a large one rather than being
+    // dropped.
+    if total <= path.joins_up_to() {
+        match path.offer(&packets.concat()) {
+            Offered::Taken => return,
+            Offered::Ended => {
+                log::warn!("failed to send an OSC 5522 reply: the pane is gone");
+                return;
+            }
+            Offered::NoRoom => {}
+        }
+    }
+    pending.queued_bytes += total;
+    pending.packets.extend(packets);
+    pending.draining = true;
+    drop(pending);
+    let drain = queue.clone();
+    let spawned = std::thread::Builder::new()
+        .name("noa-kitty-clipboard-reply".to_string())
+        .spawn(move || drain_kitty_replies(&drain, &path));
+    if let Err(err) = spawned {
+        log::warn!("failed to start the OSC 5522 reply thread: {err}");
+        let mut pending = queue.lock();
+        pending.packets.clear();
+        pending.queued_bytes = 0;
+        pending.draining = false;
+    }
+}
+
+/// Helper-thread body for [`send_replies`]: write queued packets
+/// until the queue is empty, then hand back to direct writes.
+fn drain_kitty_replies(queue: &Mutex<KittyReplyQueue>, path: &ReplyPath) {
     loop {
         // `draining` stays set until a packet has been written and nothing
         // is left, so a reply sent meanwhile queues rather than overtakes.
@@ -454,14 +494,15 @@ fn drain_kitty_replies(
         // A program that stops reading leaves the budget full; give up
         // rather than wait on it forever.
         let deadline = std::time::Instant::now() + REPLY_STALL_LIMIT;
-        let reserved = loop {
-            match input.reserve(packet.clone().into_boxed_slice()) {
-                Some(reserved) => break Some(reserved),
-                None if std::time::Instant::now() >= deadline => break None,
-                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        let written = loop {
+            match path.offer(&packet) {
+                Offered::Taken => break true,
+                Offered::NoRoom if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Offered::NoRoom | Offered::Ended => break false,
             }
         };
-        let written = reserved.is_some_and(|reserved| writer.write_reserved(reserved).is_ok());
         if !written {
             log::warn!("abandoning OSC 5522 replies: the pane stopped reading or closed");
             let mut pending = queue.lock();
@@ -473,8 +514,8 @@ fn drain_kitty_replies(
     }
 }
 
-/// Read replies above this go out packet by packet; see
-/// [`App::send_kitty_reply`].
+/// Read replies to a pane of this machine above this go out packet by packet;
+/// see [`App::send_kitty_reply`].
 const STREAMED_REPLY_BYTES: usize = 1 << 20;
 /// Most reply bytes queued for one pane; a read past it fails with EIO.
 const MAX_QUEUED_REPLY_BYTES: usize = 64 * 1024 * 1024;

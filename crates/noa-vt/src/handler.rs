@@ -49,6 +49,8 @@ pub enum DsrKind {
     CursorPosition,
     /// `CSI ? 6 n` — DECXCPR, the cursor position plus a page number.
     ExtendedCursorPosition,
+    /// `CSI ? 996 n` — whether the colors are dark or light.
+    ColorScheme,
     /// `CSI ? 998 n` — window visibility report (DEC mode 2033's query form).
     Visibility,
 }

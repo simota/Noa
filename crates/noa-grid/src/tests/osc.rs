@@ -1040,6 +1040,33 @@ fn color_queries_take_the_answer_colors_until_the_program_sets_its_own() {
 }
 
 #[test]
+fn the_color_scheme_is_that_of_the_background_the_program_is_told() {
+    const DARK: &[u8] = b"\x1b[?997;1n";
+    const LIGHT: &[u8] = b"\x1b[?997;2n";
+    let mut t = Terminal::new(GridSize::new(80, 24));
+    let scheme_after = |bytes: &[u8], t: &mut Terminal| {
+        let mut stream = Stream::new();
+        stream.feed(bytes, t);
+        stream.feed(b"\x1b[?996n", t);
+        t.take_pending_writes()
+    };
+    assert_eq!(scheme_after(b"", &mut t), DARK);
+
+    t.set_answer_colors(Some(std::sync::Arc::new(crate::AnswerColors {
+        foreground: Rgb::new(0, 0, 0),
+        background: Rgb::new(250, 250, 250),
+        cursor: Rgb::new(0, 0, 0),
+        palette: Box::new(xterm_palette()),
+    })));
+    assert_eq!(scheme_after(b"", &mut t), LIGHT);
+    assert_eq!(scheme_after(b"\x1b]11;#101010\x07", &mut t), DARK);
+    assert_eq!(scheme_after(b"\x1b]111\x07", &mut t), LIGHT);
+
+    t.set_answer_colors(None);
+    assert_eq!(scheme_after(b"", &mut t), DARK);
+}
+
+#[test]
 fn osc_resets_restore_active_base_colors() {
     let mut palette = xterm_palette();
     palette[1] = Rgb::new(0x12, 0x34, 0x56);

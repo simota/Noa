@@ -207,7 +207,7 @@ impl TerminalColors {
         self.default_fg.unwrap_or(base)
     }
 
-    fn query_default_bg(&self, answers: Option<&AnswerColors>) -> Rgb {
+    pub(crate) fn query_default_bg(&self, answers: Option<&AnswerColors>) -> Rgb {
         let base = answers.map_or(self.base_bg, |answers| answers.background);
         self.default_bg.unwrap_or(base)
     }

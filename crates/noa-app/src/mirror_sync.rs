@@ -57,6 +57,7 @@ pub struct HostPanel {
     pub pane: u64,
     pub process: Option<String>,
     pub agent: Option<AgentStatus>,
+    pub agent_without_report: Option<String>,
     pub attention: bool,
     pub busy: bool,
     pub cwd: String,
@@ -72,14 +73,26 @@ const SHOWN_FIELDS: [PanelField; 5] = [
 
 impl HostPanel {
     fn of(panel: Panel, home_there: Option<&str>) -> Self {
+        let kind = panel.agent.as_ref().and_then(|agent| agent.kind.clone());
+        let agent = panel.agent.and_then(agent_status);
         Self {
             pane: panel.pane_id.0,
             process: panel.process,
-            agent: panel.agent.and_then(agent_status),
+            agent_without_report: kind.filter(|_| agent.is_none()),
+            agent,
             attention: panel.attention,
             busy: panel.busy,
             cwd: format_cwd(&panel.cwd, home_there, usize::MAX),
         }
+    }
+
+    pub(crate) fn beside(&self, title: &str) -> String {
+        let listed = [self.process.as_deref().unwrap_or_default(), &self.cwd];
+        let shown = listed.into_iter().filter(|part| !part.is_empty());
+        std::iter::once(title)
+            .chain(shown)
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 

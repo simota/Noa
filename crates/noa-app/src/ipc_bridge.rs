@@ -241,8 +241,8 @@ impl IpcAttachPane {
     fn write(&self, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
         match self.raw_output.queue_input(generation, &self.input, bytes) {
             Ok(QueueInputResult::Queued | QueueInputResult::Deferred) => Ok(()),
-            Ok(QueueInputResult::Dropped) => Err(IpcError::Internal(
-                "attach input queue capacity exceeded".to_string(),
+            Ok(QueueInputResult::Dropped) => Err(IpcError::NotReady(
+                "the pane has not read its earlier input".to_string(),
             )),
             Ok(QueueInputResult::Disconnected) => Err(IpcError::PaneClosed),
             Err(()) => Err(IpcError::PaneClosed),
@@ -778,9 +778,11 @@ impl IpcBackend for AppIpcBackend {
 }
 
 fn acts_by_itself(bytes: &[u8]) -> bool {
-    let is_focus_report = matches!(bytes, b"\x1b[I" | b"\x1b[O");
-    let is_clipboard_answer = bytes.starts_with(b"\x1b]52;") || bytes.starts_with(b"\x1b]5522;");
-    is_focus_report || is_clipboard_answer
+    matches!(bytes, b"\x1b[I" | b"\x1b[O") || is_clipboard_answer(bytes)
+}
+
+pub(crate) fn is_clipboard_answer(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b]52;") || bytes.starts_with(b"\x1b]5522;")
 }
 
 fn answer_colors(told: noa_ipc::PaneColors) -> noa_grid::AnswerColors {

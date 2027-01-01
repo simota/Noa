@@ -1082,6 +1082,43 @@ fn a_program_is_served_by_the_side_that_operates_its_tab() {
 }
 
 #[test]
+fn the_color_scheme_is_that_of_the_side_that_operates_the_tab() {
+    const ASK: &[u8] = b"\x1b[?996n";
+    let [dark, light] = ["\x1b[?997;1n", "\x1b[?997;2n"];
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let id = host.panes[0].ipc_id;
+    let mut raw = client.attach(id).unwrap();
+    let with_background = |background| noa_ipc::PaneColors {
+        background,
+        ..told(1)
+    };
+    client
+        .take_asks(id, &with_background((250, 250, 250)))
+        .unwrap();
+    assert_eq!(host.answers_to(0, ASK), dark);
+
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+    assert_eq!(host.answers_to(0, ASK), light);
+
+    client.take_asks(id, &with_background((9, 9, 9))).unwrap();
+    assert_eq!(host.answers_to(0, ASK), dark);
+
+    client
+        .take_asks(id, &with_background((250, 250, 250)))
+        .unwrap();
+    assert_eq!(host.answers_to(0, ASK), light);
+    {
+        let mut tab = host.tab.lock();
+        assert!(tab.side.take_back());
+        tab.lay_out();
+    }
+    assert_eq!(host.answers_to(0, ASK), dark);
+}
+
+#[test]
 fn a_device_that_does_not_take_the_asks_of_its_attach_leaves_them_to_the_host() {
     let host = Host::with_panes(1);
     let office = Device::named("office");

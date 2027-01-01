@@ -191,6 +191,26 @@ fn what_a_seed_or_the_fetched_history_holds_triggers_nothing() {
 }
 
 #[test]
+fn a_write_that_a_seed_holds_is_not_completed_by_live_output() {
+    let shell = EchoShell {
+        hands_asks_over: true,
+        ..EchoShell::default()
+    };
+    *shell.seed.lock() =
+        b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;b2xk\x07";
+    let viewer = Viewer::attach("seed-write", shell, |link| {
+        let (listed, pane) = mirrored(link, GridSize::new(80, 24));
+        pane.set_colors(colors(1));
+        pane.set_operated_here(true);
+        listed
+    });
+    viewer.the_program_writes(b"\x1b]5522;type=wdata\x07");
+
+    assert_eq!(viewer.recorder.heard(), Heard::default());
+    assert_joins(viewer.handle);
+}
+
+#[test]
 fn a_host_is_told_the_colors_at_every_attach_and_after_a_change() {
     let shell = EchoShell {
         hands_asks_over: true,

@@ -149,7 +149,8 @@ pub trait IpcBackend: Send + Sync + 'static {
 
     /// Delivers one raw binary client frame to the attached pane's PTY input
     /// path. The generation prevents a stale socket from writing into a newer
-    /// attach lease.
+    /// attach lease. [`IpcError::NotReady`]: the pane has no room for the
+    /// frame yet, so none of it was written.
     fn write_attach(
         &self,
         _pane: PaneRef,

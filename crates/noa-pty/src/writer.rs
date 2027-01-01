@@ -129,6 +129,10 @@ impl<T> BudgetedWrite<T> {
         }
     }
 
+    pub fn is_revocable(&self) -> bool {
+        self.pass.is_some()
+    }
+
     pub fn revocable_by(self, gate: &WriteGate, generation: u64) -> Self {
         BudgetedWrite {
             pass: Some(WritePass {

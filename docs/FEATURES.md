@@ -22,7 +22,7 @@ A from-scratch DFA parser plus a `Handler` trait separating parsing from state.
 
 - **Full C0 / CSI / SGR set**: 16-color + 256-color + truecolor, bold / faint / italic / inverse / invisible / strike, underline variants (single / double / curly / dotted / dashed)
 - **Cursor, erase, scroll, insert/delete families**: ICH / IL / DL / DCH / ECH / SU / SD / REP, etc.
-- **DA / DSR responses**: DA1 `ESC[?62;4;22c`, cursor position report (CPR, and DECXCPR `CSI ? 6 n` with page 1), DECRQCRA screen checksums (opt-in, `vt-xt-checksum-report`), etc.
+- **DA / DSR responses**: DA1 `ESC[?62;4;22c`, cursor position report (CPR, and DECXCPR `CSI ? 6 n` with page 1), color scheme report (`CSI ? 996 n`, dark or light by the background), DECRQCRA screen checksums (opt-in, `vt-xt-checksum-report`), etc.
 - **DEC private modes**: DECAWM, DECTCEM, DECCKM, DECNKM / DECPAM, DECBKM, DECLRMM, DECOM, etc.
 - **ANSI modes**: IRM (4), LNM (20); KAM (2) and SRM (12) are tracked for DECRQM only. DECRQM reports the unimplemented ANSI modes 1, 5, 7, 10, 11 and 13–19, and DECECM (`?117`), as permanently reset
 - **Mouse tracking**: X10 / 1000 / 1002 / 1003, encodings Legacy / UTF-8 (1005) / Urxvt (1015) / SGR (1006)

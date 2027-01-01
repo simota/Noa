@@ -981,6 +981,7 @@ fn host_panel(pane: u64, process: &str, cwd: &str) -> HostPanel {
         pane,
         process: Some(process.to_owned()),
         agent: None,
+        agent_without_report: None,
         attention: false,
         busy: true,
         cwd: cwd.to_owned(),
@@ -1051,6 +1052,28 @@ fn the_panels_follow_every_listing_and_then_each_change() {
     host.sends(&[lost]);
     assert_eq!(next(&events), replaced(vec![window(1, 1)]));
     assert_eq!(next(&events), listed);
+}
+
+#[test]
+fn an_agent_that_has_not_reported_yet_is_still_named() {
+    let told = |state: Option<&str>| {
+        let mut panel = panel(10, "node", "/");
+        panel.agent = Some(PanelAgent {
+            blocked: None,
+            detail: None,
+            kind: Some("codex".to_owned()),
+            seq: 0,
+            state: state.map(str::to_owned),
+        });
+        HostPanel::of(panel, None)
+    };
+    let silent = told(None);
+    assert_eq!(silent.agent, None);
+    assert_eq!(silent.agent_without_report.as_deref(), Some("codex"));
+
+    let running = told(Some("running"));
+    assert_eq!(running.agent.unwrap().app.as_deref(), Some("codex"));
+    assert_eq!(running.agent_without_report, None);
 }
 
 #[test]

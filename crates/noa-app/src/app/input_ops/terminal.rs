@@ -367,10 +367,7 @@ impl App {
     ) -> crate::io_thread::QueueInputResult {
         let bytes: Box<[u8]> = bytes.into();
         if ime_trace_enabled() {
-            eprintln!(
-                "[ime-trace] pty write: {:?}",
-                String::from_utf8_lossy(&bytes)
-            );
+            eprintln!("[ime-trace] pty write: {}", ime_trace_text(&bytes));
         }
         let Some(surface) = self
             .windows
@@ -438,6 +435,14 @@ pub(crate) fn ime_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("NOA_IME_TRACE").is_some())
 }
 
+pub(crate) fn ime_trace_text(bytes: &[u8]) -> String {
+    if crate::ipc_bridge::is_clipboard_answer(bytes) {
+        format!("a clipboard answer of {} bytes", bytes.len())
+    } else {
+        format!("{:?}", String::from_utf8_lossy(bytes))
+    }
+}
+
 fn log_pty_input_result(result: crate::io_thread::QueueInputResult, bytes_len: usize) {
     match result {
         crate::io_thread::QueueInputResult::Queued => {}
@@ -458,7 +463,22 @@ fn log_pty_input_result(result: crate::io_thread::QueueInputResult, bytes_len: u
 
 #[cfg(test)]
 mod tests {
-    use super::ime_trace_enabled;
+    use super::{ime_trace_enabled, ime_trace_text};
+
+    #[test]
+    fn a_trace_shows_what_was_typed_and_not_what_the_clipboard_holds() {
+        let secret = "aGFybWxlc3M=";
+        for answer in [
+            noa_grid::Terminal::osc52_read_reply("c", "harmless"),
+            format!("\x1b]5522;type=read:status=DATA;{secret}\x1b\\").into_bytes(),
+        ] {
+            assert!(String::from_utf8_lossy(&answer).contains(secret));
+            let shown = ime_trace_text(&answer);
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains(&answer.len().to_string()), "{shown}");
+        }
+        assert_eq!(ime_trace_text(b"ls\r"), "\"ls\\r\"");
+    }
 
     // `ime_trace_enabled` caches its `std::env::var_os` read in a
     // process-lifetime `OnceLock`. This only pins the caching contract

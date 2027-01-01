@@ -22,6 +22,20 @@ impl App {
             .is_some_and(Surface::is_unlisted_remote)
     }
 
+    pub(in crate::app) fn home_of_card<'a>(
+        &self,
+        card: &SessionCardId,
+        home_here: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let surface = self
+            .windows
+            .get(&WindowId::from(card.window_id.0))
+            .and_then(|state| state.surfaces.get(&card.pane_id));
+        surface.map_or(home_here, |surface| {
+            surface.home_of_its_directory(home_here)
+        })
+    }
+
     /// Build the per-frame sidebar draw model for `window_id` (FR-2/FR-5), or
     /// `None` when the window has no visible sidebar. Reads only the store and
     /// the pure layout — never a `Terminal` (AC-17). Computed before the redraw
@@ -143,6 +157,7 @@ impl App {
                 continue;
             };
             let tab_title = self.tab_title_override_for_card(&card_rects.id);
+            let home = self.home_of_card(&card_rects.id, home);
             let mut lines: CardLines = card_lines(card, now, home, tab_title.as_deref());
             lines.remote_unsupported = self.session_card_is_unlisted_remote(&card_rects.id);
             let renaming = self
@@ -306,6 +321,7 @@ impl App {
             .and_then(|drag| {
                 let card = self.session_store.get(&drag.card)?;
                 let tab_title = self.tab_title_override_for_card(&drag.card);
+                let home = self.home_of_card(&drag.card, home);
                 let mut lines = card_lines(card, now, home, tab_title.as_deref());
                 lines.remote_unsupported = self.session_card_is_unlisted_remote(&drag.card);
                 let local = layout_metrics.card_local_rects(drag.card, card_w);

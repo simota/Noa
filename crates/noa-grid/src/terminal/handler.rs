@@ -824,6 +824,16 @@ impl Handler for Terminal {
                 self.pending_writes
                     .extend_from_slice(format!("\x1b[?{row};{col};1R").as_bytes());
             }
+            DsrKind::ColorScheme => {
+                let answers = self.answer_colors.as_deref();
+                let scheme = if self.colors.query_default_bg(answers).is_light() {
+                    2
+                } else {
+                    1
+                };
+                self.pending_writes
+                    .extend_from_slice(format!("\x1b[?997;{scheme}n").as_bytes());
+            }
             DsrKind::Visibility => self
                 .pending_writes
                 .extend_from_slice(super::visibility_report(self.visible)),
@@ -971,6 +981,9 @@ impl Handler for Terminal {
             return;
         }
         if let Some(body) = data.strip_prefix(crate::kitty_clipboard::OSC_NUMBER) {
+            if self.seed_input {
+                return;
+            }
             let policy = crate::kitty_clipboard::WritePolicy {
                 deny: !self.osc52_policy.allow_write,
                 max_size: self.kitty_clipboard_write_limit,

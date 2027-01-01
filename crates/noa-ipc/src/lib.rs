@@ -31,8 +31,8 @@ pub mod timeline_outbox;
 pub mod widget;
 
 pub use attach::{
-    ATTACH_BACKPRESSURE_TIMEOUT, ATTACH_OUTPUT_CAPACITY_BYTES, ATTACH_TOKEN_TTL, AttachOutputError,
-    AttachOutputSender,
+    ATTACH_BACKPRESSURE_TIMEOUT, ATTACH_BINARY_CHUNK_BYTES, ATTACH_OUTPUT_CAPACITY_BYTES,
+    ATTACH_TOKEN_TTL, AttachOutputError, AttachOutputSender,
 };
 pub use auth::{Scope, ScopeSet, constant_time_eq, load_or_create_token};
 pub use backend::{GridResult, IpcBackend, PaneRef, SpawnTarget, TextResult, WindowRef};

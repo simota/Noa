@@ -96,6 +96,7 @@ pub const ATTACH_TAKEN_OVER_CLOSE_REASON: &str = "attach taken over by another c
 
 const ATTACH_PATH: &str = "/attach";
 const ATTACH_READ_POLL: Duration = Duration::from_millis(1);
+const ATTACH_INPUT_RETRY: Duration = Duration::from_millis(5);
 /// Bound one output-drain turn so a continuously refilled PTY queue cannot
 /// starve client input waiting on the same WebSocket.
 const ATTACH_OUTPUT_BYTES_PER_POLL: usize = 64 * 1024;
@@ -1239,6 +1240,7 @@ fn run_raw_loop(
     // A socket read returning `WouldBlock` proves tungstenite holds no buffered
     // frame, so only then is it safe to sleep on the socket.
     let mut socket_ready = true;
+    let mut without_room: Option<(Vec<u8>, Instant)> = None;
     loop {
         if shutdown.load(Ordering::SeqCst) || !registry.is_active(identity) {
             return Ok(());
@@ -1248,6 +1250,17 @@ fn run_raw_loop(
             return Ok(());
         }
 
+        if let Some((bytes, until)) = &without_room {
+            match backend.write_attach(identity.pane, identity.generation, bytes) {
+                Ok(()) => without_room = None,
+                Err(IpcError::NotReady(_)) if Instant::now() < *until => {
+                    std::thread::sleep(ATTACH_INPUT_RETRY);
+                }
+                Err(_) => return Ok(()),
+            }
+            continue;
+        }
+
         if !socket_ready {
             socket_ready = receiver.park(ws.get_ref().park_handle(), ATTACH_PARK_POLL);
             continue;
@@ -1255,11 +1268,12 @@ fn run_raw_loop(
 
         match ws.read() {
             Ok(Message::Binary(bytes)) => {
-                if backend
-                    .write_attach(identity.pane, identity.generation, &bytes)
-                    .is_err()
-                {
-                    return Ok(());
+                match backend.write_attach(identity.pane, identity.generation, &bytes) {
+                    Ok(()) => {}
+                    Err(IpcError::NotReady(_)) => {
+                        without_room = Some((bytes, Instant::now() + WRITE_TIMEOUT));
+                    }
+                    Err(_) => return Ok(()),
                 }
             }
             Ok(Message::Ping(payload)) => {

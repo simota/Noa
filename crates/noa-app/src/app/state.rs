@@ -1886,6 +1886,11 @@ impl Surface {
         }
     }
 
+    pub(super) fn is_read_at_the_host(&self) -> bool {
+        let is_listed_as_read = self.host_panel().is_some_and(|panel| !panel.attention);
+        is_listed_as_read && !self.posts_notices()
+    }
+
     pub(super) fn follow_a_host_pane(&mut self, mirrored: crate::remote_attach::MirroredPane) {
         if let SurfaceTransport::Remote(remote) = &mut self.transport {
             remote.mirrored = Some(MirroredSize {
@@ -1958,11 +1963,19 @@ impl Surface {
         changes
     }
 
-    pub(super) fn is_unlisted_remote(&self) -> bool {
+    pub(super) fn host_panel(&self) -> Option<&crate::mirror_sync::HostPanel> {
         match &self.transport {
-            SurfaceTransport::Local(_) => false,
-            SurfaceTransport::Remote(remote) => remote.panel.is_none(),
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => remote.panel.as_ref(),
         }
+    }
+
+    pub(super) fn is_unlisted_remote(&self) -> bool {
+        self.is_remote() && self.host_panel().is_none()
+    }
+
+    pub(super) fn home_of_its_directory<'a>(&self, home_here: Option<&'a str>) -> Option<&'a str> {
+        home_here.filter(|_| !self.is_remote())
     }
 
     pub(super) fn is_remote(&self) -> bool {

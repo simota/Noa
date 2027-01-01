@@ -210,7 +210,7 @@ The caller serves what the pane's programs ask for while its device operates the
 
 - Clipboard reads and writes (OSC 52, OSC 5522): the host neither carries them out, asks nor answers. The caller finds them in the raw output and sends an answer as raw input.
 - Notices (OSC 9, OSC 777, bell): the host marks its tab and sends no system notice.
-- Color questions (OSC 4, 10, 11, 12): the host answers with `colors`; a color that the program set itself wins. A later call replaces the colors.
+- Color questions (OSC 4, 10, 11, 12 and the color scheme, `CSI ? 996 n`): the host answers with `colors`; a color that the program set itself wins. A later call replaces the colors.
 
 While the host or another device operates the tab, and for a pane without this call, the host does all of it.
 
@@ -450,8 +450,9 @@ The seed reconstructs the visible grid and terminal modes; it intentionally excl
 
 Client-to-PTY input is also bounded end to end: at most 8 MiB per pane may be
 pending across the attach, IO, and PTY-writer queues, with small messages
-charged at least 1 KiB to bound container overhead. Exceeding that budget
-disconnects the raw channel instead of retaining unbounded input.
+charged at least 1 KiB to bound container overhead. While a message does not
+fit, the server reads no further input from the raw channel; after 5 seconds
+without room it disconnects instead of retaining unbounded input.
 
 Closing a raw WebSocket tears down only the attach subscription. Attach connections share the server's connection limit (32 by default) with control connections.
 

@@ -238,7 +238,10 @@ impl IoThreadHandle {
 
 fn write_pty_bytes(writer: &PtyWriter, bytes: &[u8]) {
     if crate::app::ime_trace_enabled() {
-        eprintln!("[ime-trace] io write: {:?}", String::from_utf8_lossy(bytes));
+        eprintln!(
+            "[ime-trace] io write: {}",
+            crate::app::ime_trace_text(bytes)
+        );
     }
     if let Err(err) = writer.write(bytes).and_then(|_| writer.flush()) {
         log::warn!("failed to write bytes to pty: {err}");
@@ -392,10 +395,13 @@ pub fn spawn(
             match input_rx.try_recv() {
                 Ok(bytes) => {
                     if crate::app::ime_trace_enabled() {
-                        eprintln!(
-                            "[ime-trace] io write: {:?}",
-                            String::from_utf8_lossy(bytes.as_ref())
-                        );
+                        if bytes.is_revocable() {
+                            let len = bytes.as_ref().len();
+                            eprintln!("[ime-trace] io write: {len} bytes of an attach");
+                        } else {
+                            let text = crate::app::ime_trace_text(bytes.as_ref());
+                            eprintln!("[ime-trace] io write: {text}");
+                        }
                     }
                     // Stamped so the echo generation advances at the real
                     // PTY write, not at queue time (see `EchoStampedInput`).

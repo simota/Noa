@@ -401,6 +401,8 @@ struct Machine {
     sizes: Mutex<BTreeSet<(PaneRef, u16, u16)>>,
     closed: Mutex<Vec<PaneRef>>,
     on_apply: Option<OnApply>,
+    clipboard_answers: Mutex<Vec<Vec<u8>>>,
+    offered_answers: AtomicUsize,
 }
 
 type OnApply = Box<dyn Fn(LayoutChange) -> Result<LayoutApplied, IpcError> + Send + Sync>;
@@ -487,6 +489,14 @@ impl IpcBackend for Machine {
     }
 
     fn write_attach(&self, pane: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        if crate::ipc_bridge::is_clipboard_answer(bytes) {
+            let offered = self.offered_answers.fetch_add(1, Ordering::AcqRel);
+            if offered % 50 == 1 {
+                return Err(IpcError::NotReady("no room".to_owned()));
+            }
+            self.clipboard_answers.lock().push(bytes.to_vec());
+            return Ok(());
+        }
         let output = self.outputs.lock().get(&pane).cloned();
         output
             .ok_or(IpcError::PaneClosed)?
@@ -1281,6 +1291,105 @@ fn a_mirror_serves_its_programs_exactly_while_this_device_operates_the_tab() {
 }
 
 #[test]
+fn a_clipboard_answer_above_the_cap_of_the_connection_arrives_whole_and_in_order() {
+    use crate::app::input_ops::{ReplyPath, send_replies};
+    use noa_grid::kitty_clipboard::KittyClipboardRequest;
+    let machine = Arc::new(Machine {
+        windows: Mutex::new(vec![window(1, 1, vec![tab(10, pane(1))])]),
+        ..Machine::default()
+    });
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        machine.clone(),
+        Broadcaster::new(),
+        "mw-answer",
+        "token-a",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let mut session = Session::start(link);
+    session.follow_until("the pane is attached", |desk| {
+        !desk.tabs.is_empty() && is_connected(desk, 1)
+    });
+    let connection = session.desk.connection(1);
+
+    let mut terminal = Terminal::new(GridSize::new(80, 24));
+    let ask = b"\x1b]5522;type=read;aW1hZ2UvcG5n\x07";
+    noa_vt::Stream::new().feed(ask, &mut terminal);
+    let asked = terminal.take_pending_kitty_clipboard().remove(0);
+    let KittyClipboardRequest::Read(read) = asked else {
+        panic!("{asked:?}");
+    };
+    let image: Vec<u8> = (0..7 << 20).map(|at: usize| (at / 4096) as u8).collect();
+    let packets = read.reply_packets(&[], &[Some(image)]);
+    let whole = packets.concat();
+    assert!(!connection.takes_answer(whole.len()));
+
+    let queue = Arc::default();
+    send_replies(&queue, ReplyPath::Device(connection.answers()), packets);
+    send_replies(
+        &queue,
+        ReplyPath::Device(connection.answers()),
+        vec![read.reply_status(noa_grid::kitty_clipboard::KittyClipboardStatus::Eperm)],
+    );
+    assert!(connection.send_input(b"typed".to_vec()));
+
+    let last = read.reply_status(noa_grid::kitty_clipboard::KittyClipboardStatus::Eperm);
+    wait_until("the last answer", || {
+        machine.clipboard_answers.lock().last() == Some(&last)
+    });
+    let arrived = machine.clipboard_answers.lock().concat();
+    assert!(arrived == [whole, last].concat(), "{}", arrived.len());
+    wait_until("the end of the queue", || !queue.lock().draining);
+    assert_eq!(connection.state(), RemoteAttachState::Connected);
+    assert_eq!(machine.attached.lock().len(), 1);
+}
+
+#[test]
+fn a_directory_of_the_host_is_not_shortened_by_the_home_of_this_device() {
+    let home_here = Some("/Users/bob");
+    let card = |surface: &Surface| {
+        let home = surface.home_of_its_directory(home_here);
+        crate::sidebar::format_cwd("/Users/bob/src", home, usize::MAX)
+    };
+    let mirrored = surface_of(RemotePaneIdentity {
+        endpoint: "device:home-mini".to_owned(),
+        pane_id: 1,
+        cached_title: None,
+        server_instance: None,
+    });
+    assert_eq!(card(&mirrored), "/Users/bob/src");
+}
+
+#[test]
+fn what_the_host_lists_as_read_is_read_only_while_the_host_operates() {
+    let (_, mut desk) = all_windows();
+    let listed = |attention| HostPanel {
+        pane: 1,
+        process: None,
+        agent: None,
+        agent_without_report: None,
+        attention,
+        busy: false,
+        cwd: String::new(),
+    };
+    let identity = RemotePaneIdentity {
+        endpoint: "device:home-mini".to_owned(),
+        pane_id: 1,
+        cached_title: None,
+        server_instance: None,
+    };
+    let mut surface = desk.new_pane(identity, MirroredPane::new(None));
+    assert!(!surface.is_read_at_the_host());
+    for attention in [false, true] {
+        let SurfaceTransport::Remote(remote) = &mut surface.transport else {
+            panic!("a mirrored pane is remote");
+        };
+        remote.panel = Some(listed(attention));
+        assert_eq!(surface.is_read_at_the_host(), !attention);
+    }
+}
+
+#[test]
 fn a_viewer_applies_its_own_clipboard_settings_to_a_mirrored_pane() {
     use noa_config::ClipboardAccess::{Allow, Ask, Deny};
     use noa_grid::kitty_clipboard::KittyClipboardRequest;
@@ -1323,6 +1432,7 @@ fn a_pane_is_described_by_what_the_host_lists_whichever_arrives_first() {
         pane,
         process: Some(process.to_owned()),
         agent: None,
+        agent_without_report: None,
         attention: false,
         busy: false,
         cwd: "~/src".to_owned(),

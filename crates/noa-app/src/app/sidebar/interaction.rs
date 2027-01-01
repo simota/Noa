@@ -383,7 +383,8 @@ impl App {
             .filter_map(|id| {
                 let card = self.session_store.get(&id)?;
                 let tab_title = self.tab_title_override_for_card(&id);
-                let lines = card_lines(card, now, home.as_deref(), tab_title.as_deref());
+                let home = self.home_of_card(&id, home.as_deref());
+                let lines = card_lines(card, now, home, tab_title.as_deref());
                 Some(crate::command_palette::PaletteSession {
                     card: id,
                     title: palette_session_title(card, &lines),

@@ -70,6 +70,8 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// overhead is bounded along with payload bytes, mirroring
 /// `io_thread::input_queue`'s `PTY_INPUT_PENDING_MIN_CHARGE`.
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
+const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
+const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
@@ -986,6 +988,49 @@ pub(crate) struct RemoteConnectionHandle<T = RemoteTarget> {
     joins: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Offered {
+    Taken,
+    NoRoom,
+    Ended,
+}
+
+pub(crate) struct AnswerSender {
+    command_tx: Sender<RemoteCommand>,
+    desired_size: Arc<Mutex<GridSize>>,
+    generation: Arc<AtomicU64>,
+    attached_as: u64,
+    pending_input_bytes: Arc<AtomicUsize>,
+}
+
+impl AnswerSender {
+    pub(crate) fn offer(&self, answer: &[u8]) -> Offered {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == DISCONNECTED_GENERATION || generation != self.attached_as {
+            return Offered::Ended;
+        }
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        if pending + answer.len() > ANSWER_BYTES_ON_THE_WAY
+            || self.command_tx.len() >= ANSWERS_ON_THE_WAY
+        {
+            return Offered::NoRoom;
+        }
+        let pending = Arc::clone(&self.pending_input_bytes);
+        let Ok(bytes) = BudgetedInput::reserve(answer.to_vec(), pending) else {
+            return Offered::NoRoom;
+        };
+        match self.command_tx.try_send(RemoteCommand::Input {
+            generation,
+            size: *self.desired_size.lock(),
+            bytes,
+        }) {
+            Ok(()) => Offered::Taken,
+            Err(TrySendError::Full(_)) => Offered::NoRoom,
+            Err(TrySendError::Disconnected(_)) => Offered::Ended,
+        }
+    }
+}
+
 impl<T> RemoteConnectionHandle<T> {
     const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1033,6 +1078,16 @@ impl<T> RemoteConnectionHandle<T> {
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub(crate) fn answers(&self) -> AnswerSender {
+        AnswerSender {
+            command_tx: self.command_tx.clone(),
+            desired_size: Arc::clone(&self.desired_size),
+            generation: Arc::clone(&self.generation),
+            attached_as: self.generation.load(Ordering::Acquire),
+            pending_input_bytes: Arc::clone(&self.pending_input_bytes),
         }
     }
 

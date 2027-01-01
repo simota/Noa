@@ -32,7 +32,7 @@ pub const ATTACH_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Payload bound for every raw attach Binary message. Keeping application
 /// chunks well below both peers' 256 KiB WebSocket frame cap makes large
 /// seeds, pastes, and PTY bursts independent of tungstenite fragmentation.
-pub(crate) const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
+pub const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Aggregate client-side seed cap. It covers the maximum valid two-screen
 /// grid (2 × `MAX_RESIZE_CELLS`) even when every cell carries full RGB/SGR

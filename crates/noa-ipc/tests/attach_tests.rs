@@ -52,6 +52,8 @@ struct TestBackend {
     resize_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     closes_before_hand_over: AtomicBool,
     asks: Mutex<Vec<(PaneRef, PaneColors)>>,
+    has_no_room: AtomicBool,
+    refused_inputs: AtomicUsize,
 }
 
 impl TestBackend {
@@ -83,6 +85,8 @@ impl TestBackend {
             resize_gate: Mutex::new(None),
             closes_before_hand_over: AtomicBool::new(false),
             asks: Mutex::new(Vec::new()),
+            has_no_room: AtomicBool::new(false),
+            refused_inputs: AtomicUsize::new(0),
         }
     }
 
@@ -242,6 +246,10 @@ impl IpcBackend for TestBackend {
             .contains_key(&(pane, generation))
         {
             return Err(IpcError::PaneClosed);
+        }
+        if self.has_no_room.load(Ordering::SeqCst) {
+            self.refused_inputs.fetch_add(1, Ordering::SeqCst);
+            return Err(IpcError::NotReady("no room".to_string()));
         }
         self.inputs
             .lock()
@@ -1020,6 +1028,31 @@ fn typed_client_splits_large_input_without_changing_byte_order() {
         .flat_map(|(_, _, bytes)| bytes.iter().copied())
         .collect::<Vec<_>>();
     assert_eq!(received, input);
+}
+
+#[test]
+fn input_waits_for_room_in_the_pane_while_its_output_goes_on() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut raw = control.attach(1).unwrap();
+    backend.has_no_room.store(true, Ordering::SeqCst);
+    raw.send_raw(b"first").unwrap();
+    raw.send_raw(b"second").unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while backend.refused_inputs.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "the input was not offered again");
+        std::thread::yield_now();
+    }
+    backend.output().send(b"output".to_vec()).unwrap();
+    assert_eq!(read_output(&mut raw, deadline).unwrap(), b"output");
+
+    backend.has_no_room.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        backend.input_rx.recv_timeout(PATIENCE).unwrap();
+    }
+    let inputs = backend.inputs.lock().unwrap();
+    let inputs: Vec<&[u8]> = inputs.iter().map(|(_, _, bytes)| &bytes[..]).collect();
+    assert_eq!(inputs, [&b"first"[..], b"second"]);
 }
 
 #[test]

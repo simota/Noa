@@ -416,3 +416,17 @@ fn a_seed_ends_a_write_that_the_bytes_before_it_left_open() {
     kc_feed(&mut t, "type=wdata");
     assert!(kc_requests(&mut t).is_empty());
 }
+
+#[test]
+fn a_write_that_a_seed_holds_is_not_completed_by_the_bytes_after_it() {
+    let mut t = kc_terminal();
+    let data = format!("type=wdata:mime={};{}", kc_b64("text/plain"), kc_b64("old"));
+    t.set_seed_input(true);
+    kc_feed(&mut t, "type=write");
+    kc_feed(&mut t, &data);
+    t.set_seed_input(false);
+
+    kc_feed(&mut t, "type=wdata");
+    assert!(kc_requests(&mut t).is_empty());
+    assert!(t.take_pending_writes().is_empty());
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::session_store::{SessionDelta, WallClock};
+use crate::session_store::{AgentKind, SessionDelta, WallClock};
 
 fn news_of(
     id: SessionCardId,
@@ -19,13 +19,18 @@ fn news_of(
             id,
             status: now.agent.clone(),
             at,
-            reports: 1,
+            reports: u64::from(before.is_some()),
         });
     }
     if now.attention && !before.is_some_and(|before| before.attention) {
         news.push(SessionDelta::Attention { id });
     }
     news
+}
+
+fn kind_without_report(panel: &HostPanel) -> AgentKind {
+    let named = panel.agent_without_report.as_deref();
+    named.map_or(AgentKind::Generic, AgentKind::from_spawn)
 }
 
 impl App {
@@ -46,7 +51,9 @@ impl App {
         }
         let before = remote.panel.replace(now.clone());
         self.refresh_remote_session_card(tab, pane);
+        self.mark_overview_label_dirty(OverviewTileId::new(tab, pane));
         let id = Self::session_card_id(tab, pane);
+        self.session_store.name_agent(id, kind_without_report(now));
         let at = crate::localtime::wall_clock_now();
         for delta in news_of(id, before.as_ref(), now, at) {
             self.apply_session_delta(delta);
@@ -87,6 +94,7 @@ mod tests {
             pane: 1,
             process: Some("zsh".to_owned()),
             agent: None,
+            agent_without_report: None,
             attention: false,
             busy: false,
             cwd: "~".to_owned(),
@@ -114,5 +122,57 @@ mod tests {
             ..asking.clone()
         };
         assert!(news_of(id, Some(&asking), &moved, at).is_empty());
+    }
+
+    #[test]
+    fn a_silent_agent_has_its_kind_until_the_host_no_longer_names_it() {
+        let id = SessionCardId::new(SessionWindowId(1), PaneId::new(1));
+        let at = crate::localtime::wall_clock_now();
+        let mut store = SessionStore::new();
+        store.apply(SessionDelta::Upsert {
+            id,
+            seq: 1,
+            name: String::new(),
+            cwd: String::new(),
+            busy: false,
+            updated_at: at,
+            preview: None,
+        });
+        let silent = HostPanel {
+            pane: 1,
+            process: None,
+            agent: None,
+            agent_without_report: Some("codex".to_owned()),
+            attention: false,
+            busy: false,
+            cwd: "/".to_owned(),
+        };
+        let gone = HostPanel {
+            agent_without_report: None,
+            ..silent.clone()
+        };
+        for (panel, kind) in [(silent, AgentKind::Codex), (gone, AgentKind::Generic)] {
+            store.name_agent(id, kind_without_report(&panel));
+            assert_eq!(store.get(&id).unwrap().agent.kind, kind);
+        }
+    }
+
+    #[test]
+    fn a_tile_shows_the_process_and_directory_of_the_host_after_its_title() {
+        let mut panel = HostPanel {
+            pane: 1,
+            process: Some("cargo".to_owned()),
+            agent: None,
+            agent_without_report: None,
+            attention: false,
+            busy: true,
+            cwd: "~/src".to_owned(),
+        };
+        let title = "home-mini · Build";
+        assert_eq!(panel.beside(title), "home-mini · Build · cargo · ~/src");
+        panel.process = None;
+        assert_eq!(panel.beside(title), "home-mini · Build · ~/src");
+        panel.cwd.clear();
+        assert_eq!(panel.beside(title), title);
     }
 }

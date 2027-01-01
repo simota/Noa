@@ -100,9 +100,6 @@ const ATTACH_INPUT_RETRY: Duration = Duration::from_millis(5);
 /// Bound one output-drain turn so a continuously refilled PTY queue cannot
 /// starve client input waiting on the same WebSocket.
 const ATTACH_OUTPUT_BYTES_PER_POLL: usize = 64 * 1024;
-/// Longest a parked raw connection sleeps before rechecking shutdown and its
-/// lease; output and client input wake it immediately.
-const ATTACH_PARK_POLL: Duration = Duration::from_millis(50);
 
 fn connection_ws_config() -> WebSocketConfig {
     #[allow(deprecated)]
@@ -1164,6 +1161,7 @@ fn run_attach_connection(
     };
 
     let (output, receiver) = output_channel();
+    lease.wake_at_its_end(&receiver);
     // The backend performs raw-tap registration and seed snapshot atomically.
     // Only after it returns do we touch the socket, so a Terminal lock held by
     // the application can never include a WebSocket write.
@@ -1262,7 +1260,7 @@ fn run_raw_loop(
         }
 
         if !socket_ready {
-            socket_ready = receiver.park(ws.get_ref().park_handle(), ATTACH_PARK_POLL);
+            socket_ready = receiver.park(ws.get_ref().park_handle(), Duration::MAX);
             continue;
         }
 
@@ -3054,6 +3052,199 @@ mod tests {
         }
         fn close_pane(&self, _pane: PaneRef) -> Result<(), IpcError> {
             Err(IpcError::PaneClosed)
+        }
+    }
+
+    #[cfg(unix)]
+    mod raw_channels_at_rest {
+        use super::*;
+        use crate::client::{AttachClient, Client, ClientError};
+
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        #[derive(Default)]
+        struct EchoBackend {
+            outputs: Mutex<HashMap<PaneRef, crate::AttachOutputSender>>,
+        }
+
+        impl IpcBackend for EchoBackend {
+            fn list_panels(&self) -> Arc<Vec<Panel>> {
+                NoopBackend.list_panels()
+            }
+            fn get_text(
+                &self,
+                pane: PaneRef,
+                source: crate::protocol::TextSource,
+                max_bytes: usize,
+            ) -> Result<crate::backend::TextResult, IpcError> {
+                NoopBackend.get_text(pane, source, max_bytes)
+            }
+            fn get_grid(
+                &self,
+                pane: PaneRef,
+                start_row: u64,
+                row_count: u64,
+            ) -> Result<crate::backend::GridResult, IpcError> {
+                NoopBackend.get_grid(pane, start_row, row_count)
+            }
+            fn send_text(
+                &self,
+                pane: PaneRef,
+                text: &str,
+                paste: bool,
+                require_paste_mode: bool,
+                refuse_shell: bool,
+            ) -> Result<(), IpcError> {
+                NoopBackend.send_text(pane, text, paste, require_paste_mode, refuse_shell)
+            }
+            fn focus_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
+                NoopBackend.focus_pane(pane)
+            }
+            fn new_tab(
+                &self,
+                window: Option<crate::backend::WindowRef>,
+            ) -> Result<PaneRef, IpcError> {
+                NoopBackend.new_tab(window)
+            }
+            fn split(
+                &self,
+                pane: PaneRef,
+                direction: crate::protocol::SplitDirection,
+            ) -> Result<PaneRef, IpcError> {
+                NoopBackend.split(pane, direction)
+            }
+            fn close_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
+                NoopBackend.close_pane(pane)
+            }
+            fn validate_attach(&self, _pane: PaneRef) -> Result<(), IpcError> {
+                Ok(())
+            }
+            fn open_attach(
+                &self,
+                pane: PaneRef,
+                _generation: u64,
+                output: crate::AttachOutputSender,
+            ) -> Result<Vec<u8>, IpcError> {
+                self.outputs.lock().unwrap().insert(pane, output);
+                Ok(Vec::new())
+            }
+            fn write_attach(
+                &self,
+                pane: PaneRef,
+                _generation: u64,
+                bytes: &[u8],
+            ) -> Result<(), IpcError> {
+                let output = self.outputs.lock().unwrap()[&pane].clone();
+                output
+                    .send(bytes.to_vec())
+                    .map_err(|_| IpcError::PaneClosed)
+            }
+        }
+
+        struct Host {
+            registry: AttachRegistry,
+            server: ServerHandle,
+        }
+
+        impl Host {
+            fn start() -> Self {
+                let broadcaster = Broadcaster::new();
+                let config = ServerConfig {
+                    port: 0,
+                    bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+                    token: "token".to_string(),
+                    allowed_scopes: ScopeSet::parse_list("read,attach"),
+                    hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
+                    handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+                    max_connections: 64,
+                };
+                let backend = Arc::new(EchoBackend::default());
+                Self {
+                    registry: broadcaster.attach_registry(),
+                    server: Server::start(config, backend, broadcaster).unwrap(),
+                }
+            }
+
+            fn client(&self) -> Client {
+                let url = format!("ws://127.0.0.1:{}/", self.server.port());
+                Client::connect(&url, "token", ScopeSet::parse_list("read,attach")).unwrap()
+            }
+
+            fn attach(&self, pane: PaneRef) -> (Client, AttachClient) {
+                let mut client = self.client();
+                let raw = client.attach(pane).unwrap();
+                self.wait_until_asleep(pane);
+                (client, raw)
+            }
+
+            fn wait_until_asleep(&self, pane: PaneRef) {
+                let deadline = Instant::now() + PATIENCE;
+                while !self.registry.is_asleep(pane) {
+                    assert!(Instant::now() < deadline, "pane {pane} never came to rest");
+                    thread::yield_now();
+                }
+            }
+        }
+
+        fn next(raw: &mut AttachClient) -> Result<Vec<u8>, ClientError> {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                if let Some(bytes) = raw.poll_raw()? {
+                    return Ok(bytes);
+                }
+                assert!(Instant::now() < deadline, "nothing came");
+            }
+        }
+
+        #[test]
+        fn twenty_of_them_turn_fewer_than_five_times_a_second_each() {
+            let host = Host::start();
+            let panes = 1..=20;
+            let _attached: Vec<_> = panes.clone().map(|pane| host.attach(pane)).collect();
+            let turns = || {
+                panes
+                    .clone()
+                    .map(|pane| host.registry.activity_checks(pane))
+            };
+
+            let (began, before) = (Instant::now(), turns().collect::<Vec<_>>());
+            thread::sleep(Duration::from_secs(1));
+            let after = turns().collect::<Vec<_>>();
+            let seconds = began.elapsed().as_secs_f64();
+            for (before, after) in before.into_iter().zip(after) {
+                assert!(before > 0);
+                let rate = f64::from(after - before) / seconds;
+                assert!(rate < 5.0, "{rate} turns a second");
+            }
+        }
+
+        #[test]
+        fn input_wakes_one_and_its_output_comes_back() {
+            let host = Host::start();
+            let (_client, mut raw) = host.attach(1);
+            for key in [b"a", b"b"] {
+                raw.send_raw(key).unwrap();
+                assert_eq!(next(&mut raw).unwrap(), key);
+                host.wait_until_asleep(1);
+            }
+        }
+
+        #[test]
+        fn a_takeover_a_detach_and_a_shutdown_end_one() {
+            let host = Host::start();
+            let (_former, mut raw) = host.attach(1);
+            let mut owner = host.client();
+            let reservation = owner.reserve_attach_takeover(1).unwrap();
+            assert!(matches!(next(&mut raw), Err(ClientError::AttachTakenOver)));
+
+            let mut raw = owner.open_reserved_attach(1, &reservation).unwrap();
+            host.wait_until_asleep(1);
+            owner.detach(1).unwrap();
+            assert!(next(&mut raw).is_err());
+
+            let (_client, mut raw) = host.attach(1);
+            drop(host.server);
+            assert!(next(&mut raw).is_err());
         }
     }
 

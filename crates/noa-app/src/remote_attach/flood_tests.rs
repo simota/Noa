@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
 
+use noa_grid::kitty_clipboard::KittyClipboardRequest;
 use noa_grid::{SelectionPoint, VisibleKittyPlacement};
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{
@@ -317,7 +318,17 @@ impl ConnectionNotifier for Recorder {
     }
 
     fn asks(&self, asks: RemoteAsks) {
-        self.clipboard_writes.lock().extend(asks.clipboard_writes);
+        let mut writes = self.clipboard_writes.lock();
+        writes.extend(asks.clipboard_writes);
+        writes.extend(asks.kitty_clipboard.into_iter().map(|request| {
+            let KittyClipboardRequest::Write(write) = request else {
+                panic!("{request:?}");
+            };
+            let [(_, data)] = &write.contents[..] else {
+                panic!("{} formats", write.contents.len());
+            };
+            String::from_utf8(data.to_vec()).unwrap()
+        }));
     }
 }
 
@@ -720,9 +731,62 @@ fn text_after_a_picture_that_was_broken_off_is_dropped() {
     viewer.leave();
 }
 
+const COPIED: &str = "YWJj";
+const COPIED_TIMES: usize = 64 * 1024;
+const OSC_52_COPY_OF_ONE_WORD: &[u8] = b"\x1b]52;c;YWJj\x07";
+const KITTY_COPY_BEGINS: &[u8] = b"\x1b]5522;type=write:id=w1\x1b\\";
+const KITTY_COPY_ENDS: &[u8] = b"\x1b]5522;type=wdata\x1b\\";
+
+fn kitty_copied(data: &str) -> Vec<u8> {
+    format!("\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;{data}\x1b\\").into_bytes()
+}
+
+fn pieces_of(output: &[u8]) -> Vec<Vec<u8>> {
+    output.chunks(64 * 1024).map(<[u8]>::to_vec).collect()
+}
+
+fn kitty_copy_cut_before_its_last(bytes: usize) -> Vec<Vec<u8>> {
+    let data = kitty_copied(&COPIED.repeat(COPIED_TIMES));
+    let copy = [KITTY_COPY_BEGINS, &data, KITTY_COPY_ENDS].concat();
+    let (before, last) = copy.split_at(copy.len() - bytes);
+    let mut pieces = pieces_of(before);
+    pieces.extend((!last.is_empty()).then(|| last.to_vec()));
+    pieces
+}
+
+fn kitty_copy_in_short_packets() -> Vec<Vec<u8>> {
+    let packet = kitty_copied(&COPIED.repeat(COPIED_TIMES / 64));
+    let mut pieces = vec![KITTY_COPY_BEGINS.to_vec()];
+    pieces.extend(std::iter::repeat_n(packet, 64));
+    pieces.push(KITTY_COPY_ENDS.to_vec());
+    pieces
+}
+
 #[test]
 fn a_copy_larger_than_a_viewer_may_owe_arrives_once_where_the_viewer_serves_the_clipboard() {
-    const REPEATS: usize = 64 * 1024;
+    let copied = "abc".repeat(COPIED_TIMES);
+    let osc_52 = format!("\x1b]52;c;{}\x07", COPIED.repeat(COPIED_TIMES)).into_bytes();
+    let mut a_short_one_after_it = pieces_of(&osc_52);
+    a_short_one_after_it.push(OSC_52_COPY_OF_ONE_WORD.to_vec());
+    for (pieces, wanted) in [
+        (pieces_of(&osc_52), vec![copied.clone()]),
+        (a_short_one_after_it, vec![copied.clone(), "abc".to_owned()]),
+        (kitty_copy_cut_before_its_last(0), vec![copied.clone()]),
+        (
+            kitty_copy_cut_before_its_last(KITTY_COPY_ENDS.len()),
+            vec![copied.clone()],
+        ),
+        (
+            kitty_copy_cut_before_its_last(KITTY_COPY_ENDS.len() - 1),
+            vec![copied.clone()],
+        ),
+        (kitty_copy_in_short_packets(), vec![copied.clone()]),
+    ] {
+        assert_copies_arrive_once(&pieces, &wanted);
+    }
+}
+
+fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
     let mut host = HostPane::start();
     let pane = Arc::new(MirroredPane::new(None));
     pane.set_colors(Arc::new(noa_ipc::PaneColors {
@@ -740,18 +804,51 @@ fn a_copy_larger_than_a_viewer_may_owe_arrives_once_where_the_viewer_serves_the_
     wait_until("the viewer serves the clipboard", || pane.serves_asks());
 
     let held = viewer.terminal.lock();
-    let copy = format!("\x1b]52;c;{}\x07", "YWJj".repeat(REPEATS));
-    host.program
-        .write_batch(&b""[..], copy.as_bytes().chunks(64 * 1024));
+    for piece in pieces {
+        host.program.write(piece);
+    }
     drop(held);
-    wait_until("the copy", || !viewer.clipboard_writes.lock().is_empty());
+    wait_until("every copy", || {
+        viewer.clipboard_writes.lock().len() >= wanted.len()
+    });
     assert_eq!(host.host.repaints.load(Ordering::Acquire), 0);
 
     repaint_with(&mut host, &viewer, "$ ");
     let arrived = viewer.clipboard_writes.lock().clone();
-    assert!(arrived == ["abc".repeat(REPEATS)], "{}", arrived.len());
-    let at_the_host = host.terminal.lock().take_pending_clipboard_writes();
-    assert!(at_the_host.is_empty());
+    let lengths: Vec<usize> = arrived.iter().map(String::len).collect();
+    assert!(arrived == wanted, "{lengths:?}");
+    let mut at_the_host = host.terminal.lock();
+    assert!(at_the_host.take_pending_clipboard_writes().is_empty());
+    assert!(at_the_host.take_pending_kitty_clipboard().is_empty());
+    drop(at_the_host);
+    viewer.leave();
+}
+
+#[test]
+fn a_flood_of_linked_lines_is_dropped_like_plain_lines() {
+    const LINE_BYTES: usize = 128;
+    const CHUNKS: usize = 16;
+    let open = format!("{}\x1b]8;;https://example.com/", "x".repeat(64));
+    let close = "\x1b\\item\x1b]8;;\x1b\\\r\n";
+    let path = "p".repeat(LINE_BYTES - open.len() - close.len());
+    let flood = format!("{open}{path}{close}").repeat(CHUNKS * 64 * 1024 / LINE_BYTES);
+    let (first, rest) = flood.as_bytes().split_at(open.len() + path.len() / 2);
+    let (rest, last) = rest.split_at(rest.len() / (64 * 1024) * (64 * 1024));
+
+    let mut host = HostPane::start();
+    let viewer = host.view();
+    let held = viewer.terminal.lock();
+    host.program.write(first);
+    for piece in pieces_of(rest) {
+        host.program.write(&piece);
+    }
+    drop(held);
+    wait_until("a repaint", || {
+        host.host.repaints.load(Ordering::Acquire) > 0
+    });
+    host.program.write(last);
+    host.program.write(b"$ ");
+    host.wait_until_seen_by(&viewer);
     viewer.leave();
 }
 

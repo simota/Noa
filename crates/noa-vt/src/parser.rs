@@ -24,6 +24,7 @@ pub(crate) const MAX_ALLOCATING_OSC_BYTES: usize = 8 * (1 << 20);
 /// (5522) and program status (7501); and program resume (7577), whose
 /// 64-argument reports outgrow 2 KiB.
 const ALLOCATING_OSCS: [&[u8]; 7] = [b"52", b"66", b"72", b"99", b"5522", b"7501", b"7577"];
+const OSCS_NO_REPAINT_RESTORES: [&[u8]; 3] = [b"52;", b"1337;", b"5522;"];
 /// DCS now carries SIXEL image data in addition to small query protocols.
 /// Overflow still drops the unterminated payload, but the cap must be large
 /// enough for ordinary CLI-generated images.
@@ -75,6 +76,7 @@ pub struct Parser {
     /// Without this, a Japanese OSC title terminates mid-scalar and its tail
     /// prints into the grid at the cursor.
     string_utf8_rem: u8,
+    strings_no_repaint_restores: u64,
 }
 
 impl Default for Parser {
@@ -105,6 +107,7 @@ impl Parser {
             utf8_rem: 0,
             utf8_min: 0,
             string_utf8_rem: 0,
+            strings_no_repaint_restores: 0,
         }
     }
 
@@ -209,16 +212,25 @@ impl Parser {
         Some(bytes)
     }
 
-    pub(crate) fn is_inside_a_string(&self) -> bool {
-        matches!(
-            self.state,
-            State::OscString
-                | State::DcsPassthrough
-                | State::DcsEscape
-                | State::ApcString
-                | State::ApcEscape
-                | State::SosPmApcString
-        )
+    pub(crate) fn strings_no_repaint_restores(&self) -> u64 {
+        self.strings_no_repaint_restores
+    }
+
+    pub(crate) fn may_be_inside_a_string_no_repaint_restores(&self) -> bool {
+        match self.state {
+            State::Escape
+            | State::DcsPassthrough
+            | State::DcsEscape
+            | State::ApcString
+            | State::ApcEscape => true,
+            State::OscString => {
+                !self.osc_overflow
+                    && OSCS_NO_REPAINT_RESTORES
+                        .iter()
+                        .any(|start| start.starts_with(&self.osc) || self.osc.starts_with(start))
+            }
+            _ => false,
+        }
     }
 
     /// Feed one byte, emitting any resulting actions through `sink`.
@@ -787,6 +799,7 @@ impl Parser {
 
     fn finish_dcs<F: FnMut(Action)>(&mut self, sink: &mut F) {
         if !self.dcs_overflow {
+            self.strings_no_repaint_restores += 1;
             let data = std::mem::take(&mut self.dcs);
             sink(Action::DcsDispatch(DcsPayload { data }));
         } else {
@@ -798,6 +811,7 @@ impl Parser {
 
     fn finish_apc<F: FnMut(Action)>(&mut self, sink: &mut F) {
         if !self.apc_overflow {
+            self.strings_no_repaint_restores += 1;
             let data = std::mem::take(&mut self.apc);
             sink(Action::ApcDispatch { data });
         } else {
@@ -819,6 +833,12 @@ impl Parser {
             };
             if !self.osc_overflow {
                 let data = std::mem::take(&mut self.osc);
+                if OSCS_NO_REPAINT_RESTORES
+                    .iter()
+                    .any(|start| data.starts_with(start))
+                {
+                    self.strings_no_repaint_restores += 1;
+                }
                 sink(Action::OscDispatch(data, terminator));
             } else {
                 self.osc.clear();

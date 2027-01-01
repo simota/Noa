@@ -991,6 +991,60 @@ fn an_over_limit_kitty_apc_never_reaches_the_handler() {
     assert!(kitty_commands(&bytes).is_empty());
 }
 
+fn strings_no_repaint_restores(bytes: &[u8]) -> (u64, bool) {
+    let mut parser = Parser::new();
+    for &b in bytes {
+        parser.advance(b, &mut |_| {});
+    }
+    (
+        parser.strings_no_repaint_restores(),
+        parser.may_be_inside_a_string_no_repaint_restores(),
+    )
+}
+
+#[test]
+fn a_string_no_repaint_restores_is_told_by_its_kind() {
+    for string in [
+        &b"\x1b]52;c;YWJj"[..],
+        b"\x1b]5522;type=wdata",
+        b"\x1b]1337;File=:YWJj",
+        b"\x1bPq",
+        b"\x1b_Ga=q",
+    ] {
+        for cut in 1..=string.len() {
+            let begun = &string[..cut];
+            assert_eq!(strings_no_repaint_restores(begun), (0, true), "{begun:?}");
+        }
+        let ended = [string, b"\x1b\\"].concat();
+        assert_eq!(strings_no_repaint_restores(&ended), (1, false));
+        let broken_off = [string, b"\x1b[m"].concat();
+        let is_an_osc = string[1] == b']';
+        let ended = u64::from(is_an_osc);
+        assert_eq!(strings_no_repaint_restores(&broken_off), (ended, false));
+    }
+    for string in [
+        &b"\x1b]8;;https://example.com/"[..],
+        b"\x1b]2;title",
+        b"\x1b]133;A",
+        b"\x1b]52",
+        b"\x1b]520;",
+        b"\x1bXsos",
+        b"\x1b^pm",
+    ] {
+        let ended = [string, b"\x1b\\"].concat();
+        assert_eq!(strings_no_repaint_restores(&ended), (0, false));
+    }
+    for begun in [
+        &b"\x1b]8"[..],
+        b"\x1b]2;",
+        b"\x1b]133;",
+        b"\x1b]520",
+        b"\x1bX",
+    ] {
+        assert_eq!(strings_no_repaint_restores(begun), (0, false), "{begun:?}");
+    }
+}
+
 // ── Stream ground-state text-run fast path ──────────────────────────
 
 /// What a `Stream`-driven handler received, in order: bulk runs

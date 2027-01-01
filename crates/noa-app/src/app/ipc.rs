@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use super::applescript::{ScriptSpawn, usable_cwd};
-use super::keyboard_owner::{notice_follows, withdraw_close_question};
+use super::keyboard_owner::withdraw_close_question;
 use super::state::{IpcSpawn, Orchestration};
 use super::*;
 use crate::ipc_bridge::{
@@ -537,13 +537,13 @@ impl App {
         let Some(pending) = self.ipc_pending.lock().remove(&request_id) else {
             return;
         };
-        let asked_from = self.os_focused.or(self.focused);
         let result = self.execute_ipc_action(event_loop, pending.action);
-        withdraw_close_question(&mut self.confirm_dialog, &result);
-        if result.is_ok() {
-            notice_follows(&mut self.confirm_dialog, asked_from, self.focused);
+        if let Some(question) = withdraw_close_question(&mut self.confirm_dialog, &result) {
+            self.request_window_redraw(question.window_id);
+            self.show_error_toast(
+                "The windows changed. Close again if you still want to.".to_string(),
+            );
         }
-        self.sync_notice();
         let _ = pending.reply.send(result);
     }
 

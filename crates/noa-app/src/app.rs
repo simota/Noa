@@ -349,7 +349,6 @@ pub struct App {
     /// REQ-005). Their auto-repeats and release are swallowed until the
     /// release, so they don't reach the pane that takes focus after it.
     held_pane_close_keys: HashSet<PhysicalKey>,
-    ime_off_for_notice: std::sync::Weak<Window>,
     /// The open command palette (`cmd+shift+p`), if any — see
     /// [`CommandPaletteSession`].
     command_palette: Option<CommandPaletteSession>,
@@ -999,7 +998,6 @@ impl App {
             copy_mode_suppressed_releases: HashSet::new(),
             copy_mode_suppressed_repeats: HashSet::new(),
             held_pane_close_keys: HashSet::new(),
-            ime_off_for_notice: std::sync::Weak::new(),
             command_palette: None,
             send_selection_picker: None,
             context_menu: None,

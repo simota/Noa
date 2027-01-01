@@ -4,10 +4,8 @@ use muda::{
     CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
     accelerator::{Accelerator, Code, Key as AcceleratorKey, KeyAccelerator, Modifiers},
 };
-use objc2::{class, msg_send, runtime::AnyObject};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::{dpi::PhysicalPosition, event_loop::EventLoopProxy, window::Window};
-use winit::{keyboard::PhysicalKey, platform::scancode::PhysicalKeyExtScancode};
 
 use crate::{AppCommand, FontSizeAction, SearchAction, TerminalAction, UserEvent, ViewportScroll};
 
@@ -46,22 +44,6 @@ fn close_menu_label(split: bool) -> &'static str {
         CLOSE_PANE_MENU_LABEL
     } else {
         CLOSE_TAB_MENU_LABEL
-    }
-}
-
-/// # Safety
-/// `event` is nil or a live `NSEvent`.
-unsafe fn key_press(event: *mut AnyObject) -> Option<(PhysicalKey, bool)> {
-    const KEY_DOWN: usize = 10;
-    // SAFETY: only a key's event answers `keyCode` and `isARepeat`.
-    unsafe {
-        let kind: usize = msg_send![event.as_ref()?, type];
-        if kind != KEY_DOWN {
-            return None;
-        }
-        let key_code: u16 = msg_send![event, keyCode];
-        let key = PhysicalKey::from_scancode(key_code.into());
-        Some((key, msg_send![event, isARepeat]))
     }
 }
 
@@ -553,15 +535,7 @@ impl MacosMenu {
                 log::debug!("ignoring unknown macOS menu id: {id}");
                 return;
             };
-            // SAFETY: muda runs this on the main thread, inside the menu action.
-            let key_press = unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                key_press(msg_send![app, currentEvent])
-            };
-            let event = key_press.map_or(UserEvent::AppCommand(command), |(key, repeat)| {
-                UserEvent::MenuShortcut(command, key, repeat)
-            });
-            if proxy.send_event(event).is_err() {
+            if proxy.send_event(UserEvent::AppCommand(command)).is_err() {
                 log::debug!("dropping macOS menu command after event loop closed: {id}");
             }
         }));
@@ -952,26 +926,6 @@ mod tests {
     fn close_menu_label_names_what_command_w_closes() {
         assert_eq!(close_menu_label(true), "Close Pane");
         assert_eq!(close_menu_label(false), "Close Tab");
-    }
-
-    #[test]
-    fn a_menu_command_tells_a_key_press_from_a_click() {
-        let key_event = |kind: usize, is_repeat: bool| -> *mut AnyObject {
-            let text = objc2_foundation::NSString::from_str("v");
-            unsafe {
-                msg_send![class!(NSEvent), keyEventWithType: kind,
-                    location: objc2_foundation::NSPoint::new(0.0, 0.0), modifierFlags: 0usize,
-                    timestamp: 0.0f64, windowNumber: 0isize, context: std::ptr::null::<AnyObject>(),
-                    characters: &*text, charactersIgnoringModifiers: &*text,
-                    isARepeat: is_repeat, keyCode: 9u16]
-            }
-        };
-        let v = PhysicalKey::Code(winit::keyboard::KeyCode::KeyV);
-        let read = |event| unsafe { key_press(event) };
-        assert_eq!(read(key_event(10, false)), Some((v, false)));
-        assert_eq!(read(key_event(10, true)), Some((v, true)));
-        assert_eq!(read(key_event(11, false)), None);
-        assert_eq!(read(std::ptr::null_mut()), None);
     }
 
     #[test]

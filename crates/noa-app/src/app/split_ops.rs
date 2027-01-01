@@ -57,7 +57,6 @@ fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bo
         | ConfirmAction::CloseTab { .. }
         | ConfirmAction::CloseWindow { .. }
         | ConfirmAction::Quit
-        | ConfirmAction::CloseWithdrawn { .. }
         | ConfirmAction::ReviewWindows { .. }
         | ConfirmAction::ReviewTab { .. } => false,
     }

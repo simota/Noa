@@ -3,7 +3,6 @@ use std::{iter::repeat, mem::discriminant};
 use noa_grid::kitty_clipboard::KittyClipboardRequest;
 use noa_ipc::WireId;
 use noa_ipc::layout::LayoutApplied;
-use winit::keyboard::KeyCode;
 
 use super::*;
 use crate::split_tree::extract_pane;
@@ -362,9 +361,6 @@ fn what_names_a_pane_of_another_tab_refuses_a_move_there_too() {
     }
 }
 
-const NOTICE: ConfirmAction = ConfirmAction::CloseWithdrawn { goes_to: None };
-const CHANGED: &str = "The windows changed. Close again if you still want to.";
-
 fn close_questions() -> Vec<(&'static str, ConfirmAction)> {
     questions_about_tab_1()
         .into_iter()
@@ -384,30 +380,26 @@ fn asked(action: ConfirmAction) -> Option<ConfirmDialogSession> {
     })
 }
 
-fn carried_out_changes() -> [Result<IpcActionReply, IpcError>; 3] {
+fn carried_out_changes() -> [Result<IpcActionReply, IpcError>; 2] {
     let revision = 8;
-    let changed = |pane_id| IpcActionReply::LayoutApplied(LayoutApplied { pane_id, revision });
-    let new_pane = IpcActionReply::NewPane(5);
-    [new_pane, changed(None), changed(Some(WireId(5)))].map(Ok)
-}
-
-fn typed(text: &str) -> Key {
-    Key::Character(text.into())
+    [None, Some(WireId(5))].map(|pane_id| {
+        Ok(IpcActionReply::LayoutApplied(LayoutApplied {
+            pane_id,
+            revision,
+        }))
+    })
 }
 
 #[test]
-fn a_carried_out_change_leaves_a_notice_in_place_of_each_close_question() {
+fn a_carried_out_layout_change_takes_each_close_question_away() {
     assert_eq!(close_questions().len(), 8);
     for change in carried_out_changes() {
         for (name, action) in close_questions() {
             let mut dialog = asked(action);
-            for _ in 0..2 {
-                withdraw_close_question(&mut dialog, &change);
-                assert!(notice(&mut dialog).is_some(), "{name}");
-                let shown = dialog.as_ref().unwrap();
-                let told = (shown.window_id, shown.message.as_str(), shown.hint.as_str());
-                assert_eq!(told, (tab(1), CHANGED, "Press any key"), "{name}");
-            }
+            let withdrawn = withdraw_close_question(&mut dialog, &change);
+            assert!(dialog.is_none(), "{name}");
+            assert_eq!(withdrawn.unwrap().window_id, tab(1), "{name}");
+            assert!(withdraw_close_question(&mut dialog, &change).is_none());
         }
     }
 }
@@ -419,6 +411,7 @@ fn a_question_stays_unless_it_would_close_what_was_changed_from_afar() {
         Err(IpcError::StaleRevision { current: 7 }),
         Err(IpcError::Internal("failed to spawn tab".to_string())),
         Ok(IpcActionReply::Ok),
+        Ok(IpcActionReply::NewPane(5)),
     ];
     let mut others = questions_about_tab_1();
     others.retain(|(name, _)| !name.starts_with("close"));
@@ -431,93 +424,10 @@ fn a_question_stays_unless_it_would_close_what_was_changed_from_afar() {
         let asked_about = discriminant(&action);
         let mut dialog = asked(action);
         for reply in replies {
-            withdraw_close_question(&mut dialog, reply);
+            assert!(withdraw_close_question(&mut dialog, reply).is_none());
         }
         let session = dialog.unwrap();
         assert_eq!(discriminant(&session.action), asked_about, "{name}");
         assert_eq!(session.message, "Close it?", "{name}");
-    }
-}
-
-#[test]
-fn a_close_question_nobody_withdrew_takes_the_keys_it_always_took() {
-    let answers = [
-        (Key::Named(NamedKey::Enter), Some((true, false))),
-        (typed("y"), Some((true, false))),
-        (Key::Named(NamedKey::Escape), Some((false, false))),
-        (typed("N"), Some((false, false))),
-        (typed("a"), None),
-        (typed("x"), None),
-        (Key::Named(NamedKey::Shift), None),
-    ];
-    for (name, action) in close_questions() {
-        assert!(action.ignores_key_repeat(), "{name}");
-        for (key, answer) in &answers {
-            assert_eq!(action.answer_to(key), *answer, "{name}: {key:?}");
-        }
-    }
-}
-
-#[test]
-fn the_notice_goes_with_the_next_key_and_confirms_nothing() {
-    let named = [NamedKey::Enter, NamedKey::Escape, NamedKey::ArrowUp].map(Key::Named);
-    for key in named.into_iter().chain(["y", "t", "x"].map(typed)) {
-        assert_eq!(NOTICE.answer_to(&key), Some((false, false)), "{key:?}");
-    }
-    for modifier in [NamedKey::Shift, NamedKey::Control, NamedKey::Super] {
-        assert_eq!(NOTICE.answer_to(&Key::Named(modifier)), None);
-    }
-}
-
-#[test]
-fn a_menu_shortcut_only_ends_the_notice_and_the_rest_of_its_key_reaches_no_shell() {
-    assert!(NOTICE.ignores_key_repeat());
-    let v = PhysicalKey::Code(KeyCode::KeyV);
-    let (mut dialog, mut held) = (asked(NOTICE), HashSet::new());
-    for (typed_in, repeat, is_taken, is_over) in [
-        (2, false, false, false),
-        (1, true, true, false),
-        (1, false, true, true),
-        (1, true, true, true),
-    ] {
-        let typed_in = Some(tab(typed_in));
-        let taken = notice_takes_shortcut(&mut dialog, typed_in, &mut held, v, repeat);
-        assert_eq!((taken, dialog.is_none()), (is_taken, is_over));
-    }
-    for (pressed, repeat, is_swallowed) in [(true, true, true), (false, false, true)] {
-        let swallowed = swallow_held_pane_close_key(&mut held, v, pressed, repeat);
-        assert_eq!(swallowed, is_swallowed);
-    }
-    let pressed_anew = notice_takes_shortcut(&mut dialog, Some(tab(1)), &mut held, v, false);
-    assert!(!pressed_anew);
-}
-
-#[test]
-fn the_notice_goes_to_a_tab_added_in_front_once_that_tab_has_the_keyboard() {
-    let (host, added, last) = (Some(tab(1)), Some(tab(2)), Some(tab(3)));
-    let mut dialog = asked(NOTICE);
-    notice_follows(&mut dialog, last, added);
-    notice_arrives(&mut dialog, added);
-    assert_eq!(dialog.as_ref().unwrap().window_id, tab(1));
-    notice_follows(&mut dialog, host, added);
-    notice_follows(&mut dialog, added, last);
-    for (keyboard_is_in, shown_in) in [(host, 1), (None, 1), (added, 1), (last, 3), (host, 3)] {
-        notice_arrives(&mut dialog, keyboard_is_in);
-        assert_eq!(dialog.as_ref().unwrap().window_id, tab(shown_in));
-    }
-}
-
-#[test]
-fn no_input_method_takes_a_key_from_the_notice() {
-    let (event_loop, ipc) = (include_str!("../event_loop.rs"), include_str!("../ipc.rs"));
-    let owner = include_str!("../keyboard_owner.rs");
-    for (source, path, call) in [
-        (event_loop, "fn window_event(", "self.sync_notice()"),
-        (event_loop, "fn about_to_wait(", "self.sync_notice()"),
-        (ipc, "fn handle_ipc_action(", "self.sync_notice()"),
-        (owner, "fn sync_notice(", "window.set_ime_allowed(false)"),
-    ] {
-        let body = &source[source.find(path).unwrap()..];
-        assert!(body[..body.find("\n    }\n").unwrap()].contains(call));
     }
 }

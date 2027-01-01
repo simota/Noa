@@ -1,4 +1,3 @@
-use super::super::applescript::is_modifier_key;
 use super::super::*;
 
 impl App {
@@ -549,6 +548,10 @@ impl App {
         window_id: WindowId,
         event: &KeyEvent,
     ) {
+        let remembers = self
+            .confirm_dialog
+            .as_ref()
+            .is_some_and(|session| confirm_action_can_remember(&session.action));
         // Prompts that end sessions: a held key's repeat must not answer the
         // next prompt the previous press just opened ("Review Windows" opens
         // one prompt from another, and falls back to the plain quit or
@@ -557,7 +560,7 @@ impl App {
             && self
                 .confirm_dialog
                 .as_ref()
-                .is_some_and(|session| session.action.ignores_key_repeat())
+                .is_some_and(|session| needs_a_new_key_press(&session.action))
         {
             return;
         }
@@ -579,12 +582,13 @@ impl App {
             self.request_window_redraw(window_id);
             return;
         }
-        let Some((confirm, remember)) = self
-            .confirm_dialog
-            .as_ref()
-            .and_then(|session| session.action.answer_to(&event.logical_key))
-        else {
-            return;
+        let (confirm, remember) = match &event.logical_key {
+            Key::Named(NamedKey::Enter) => (true, false),
+            Key::Named(NamedKey::Escape) => (false, false),
+            Key::Character(s) if s.eq_ignore_ascii_case("y") => (true, false),
+            Key::Character(s) if s.eq_ignore_ascii_case("n") => (false, false),
+            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => (true, true),
+            _ => return, // swallow anything else while modal
         };
         if confirm
             && let Some(session) = &self.confirm_dialog
@@ -595,9 +599,6 @@ impl App {
         let Some(session) = self.confirm_dialog.take() else {
             return;
         };
-        if matches!(session.action, ConfirmAction::CloseWithdrawn { .. }) {
-            self.held_pane_close_keys.insert(event.physical_key);
-        }
         if remember {
             self.confirm_kitty_clipboard(session.action, true);
         } else if confirm {
@@ -650,7 +651,6 @@ impl App {
             }
             ConfirmAction::CloseWindow { group } => self.close_group(event_loop, group),
             ConfirmAction::Quit => event_loop.exit(),
-            ConfirmAction::CloseWithdrawn { .. } => {}
             ConfirmAction::ReviewWindows { review, tabs } => {
                 self.start_review(event_loop, review, tabs)
             }
@@ -664,22 +664,8 @@ impl App {
     }
 }
 
-impl ConfirmAction {
-    pub(in crate::app) fn answer_to(&self, key: &Key) -> Option<(bool, bool)> {
-        if matches!(self, Self::CloseWithdrawn { .. }) {
-            let is_modifier = matches!(key, Key::Named(named) if is_modifier_key(*named));
-            return (!is_modifier).then_some((false, false));
-        }
-        let remembers = confirm_action_can_remember(self);
-        match key {
-            Key::Named(NamedKey::Enter) => Some((true, false)),
-            Key::Named(NamedKey::Escape) => Some((false, false)),
-            Key::Character(s) if s.eq_ignore_ascii_case("y") => Some((true, false)),
-            Key::Character(s) if s.eq_ignore_ascii_case("n") => Some((false, false)),
-            Key::Character(s) if remembers && s.eq_ignore_ascii_case("a") => Some((true, true)),
-            _ => None,
-        }
-    }
+fn needs_a_new_key_press(action: &ConfirmAction) -> bool {
+    action.asks_to_close() || matches!(action, ConfirmAction::TakeOverRemote { .. })
 }
 
 /// Whether the dialog offers "allow and remember": an OSC 5522 request that
@@ -739,14 +725,17 @@ mod confirm_tests {
     fn a_held_key_never_answers_the_question_it_opened() {
         let window_id = WindowId::from(1);
         let pane_id = PaneId::new(1);
-        assert!(ConfirmAction::TakeOverRemote { window_id, pane_id }.ignores_key_repeat());
-        assert!(ConfirmAction::ClosePane { window_id, pane_id }.ignores_key_repeat());
-        assert!(
-            !ConfirmAction::ClipboardWrite {
-                text: String::new(),
-            }
-            .ignores_key_repeat()
-        );
+        assert!(needs_a_new_key_press(&ConfirmAction::TakeOverRemote {
+            window_id,
+            pane_id,
+        }));
+        assert!(needs_a_new_key_press(&ConfirmAction::ClosePane {
+            window_id,
+            pane_id,
+        }));
+        assert!(!needs_a_new_key_press(&ConfirmAction::ClipboardWrite {
+            text: String::new(),
+        }));
     }
 
     #[test]

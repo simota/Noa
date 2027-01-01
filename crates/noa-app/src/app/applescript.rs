@@ -128,7 +128,7 @@ pub(super) fn ime_event_types_text(event: &Ime) -> bool {
     }
 }
 
-pub(super) fn is_modifier_key(key: NamedKey) -> bool {
+fn is_modifier_key(key: NamedKey) -> bool {
     matches!(
         key,
         NamedKey::Shift

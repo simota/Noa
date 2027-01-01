@@ -802,6 +802,24 @@ fn a_link_of_the_host_is_opened_on_the_port_it_is_forwarded_to() {
 }
 
 #[test]
+fn the_access_to_a_device_is_had_while_its_link_is_up_and_used() {
+    let mut world = World::with_home_approved(NEVER);
+    let home = name("home");
+    let refusal = |viewer: &RemoteViewer| viewer.access(&home).err();
+    let not_connected = Some(Reason::NotConnected.to_string());
+    assert_eq!(refusal(&world.viewer), not_connected);
+    let lease = world.viewer.lease(&home).unwrap();
+    until("the connection", || {
+        refusal(&world.viewer) == Some(Reason::Connecting.to_string())
+    });
+    world.does(&[start(), connect("home")]);
+    world.links("home", LinkNow::Up(access("/up.sock")));
+    until("the link", || world.viewer.access(&home).is_ok());
+    drop(lease);
+    assert_eq!(refusal(&world.viewer), not_connected);
+}
+
+#[test]
 fn a_link_that_cannot_be_forwarded_is_not_opened_and_the_reason_is_told() {
     let mut world = World::with_home_approved(NEVER);
     let failed = |why: &str| {

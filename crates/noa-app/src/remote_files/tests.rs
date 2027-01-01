@@ -152,12 +152,43 @@ fn a_path_is_resolved_as_a_click_at_the_host_resolves_it() {
     assert_eq!(stat("src/gone.rs"), None);
     assert_eq!(stat("src/main.rs/below"), None);
 
+    for uri in ["file://", "file://localhost"] {
+        assert_eq!(
+            stat(&format!("{uri}{}", relative.path)),
+            Some(relative.clone())
+        );
+    }
+    let of_another_host = format!("file://evil-remote-host{}", relative.path);
+    assert_eq!(stat(&of_another_host), None);
+
     pane.terminal.lock().cwd = None;
     assert_eq!(files.stat(pane.id, "src/main.rs").unwrap(), None);
     assert!(matches!(
         files.stat(pane.id + 1, "src/main.rs"),
         Err(IpcError::UnknownPane)
     ));
+}
+
+#[test]
+fn a_file_has_one_path_however_it_is_written() {
+    let place = Place::new();
+    let pane = place.pane();
+    fs::create_dir_all(place.work("src/deep")).unwrap();
+    fs::write(place.work("src/f"), "in src").unwrap();
+    fs::write(place.work("f"), "in work, longer").unwrap();
+    symlink(place.work("src/deep"), place.work("link")).unwrap();
+    let mut files = place.files_of(&pane);
+    let mut stat = |path: &str| files.stat(pane.id, path).unwrap().unwrap();
+    let plain = stat("src/f");
+    for path in ["./src/f", "src/./f", "src//f", "src/../src/f"] {
+        assert_eq!(stat(path), plain, "{path}");
+    }
+    let behind_the_link = stat("link/../f");
+    assert_eq!(behind_the_link.size, 6);
+    assert_eq!(
+        behind_the_link.path,
+        place.work("link/../f").to_str().unwrap()
+    );
 }
 
 #[test]

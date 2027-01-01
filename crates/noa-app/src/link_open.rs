@@ -5,6 +5,7 @@
 
 use std::num::NonZeroU16;
 
+use noa_ipc::HostFile;
 use noa_remote::device::DeviceName;
 
 /// The Cmd+click open target the hover-link machinery resolved: an OSC 8 /
@@ -21,12 +22,33 @@ pub enum LinkTarget {
         column: Option<u32>,
     },
     OnDevice(DeviceName, LoopbackUrl),
+    HostFile(HostFileLink),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostFileLink {
+    pub path: String,
+    pub confirmed: Option<HostFile>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
 }
 
 pub(crate) fn uri_target(uri: &str, mirrored_from: Option<DeviceName>) -> LinkTarget {
-    match (mirrored_from, LoopbackUrl::parse(uri)) {
-        (Some(device), Some(url)) => LinkTarget::OnDevice(device, url),
-        _ => LinkTarget::Uri(uri.to_owned()),
+    let Some(device) = mirrored_from else {
+        return LinkTarget::Uri(uri.to_owned());
+    };
+    if uri.starts_with("file://") {
+        let path = noa_grid::file_uri_path_on(uri, &device.to_string());
+        return LinkTarget::HostFile(HostFileLink {
+            path: path.unwrap_or_else(|| uri.to_owned()),
+            confirmed: None,
+            line: None,
+            column: None,
+        });
+    }
+    match LoopbackUrl::parse(uri) {
+        Some(url) => LinkTarget::OnDevice(device, url),
+        None => LinkTarget::Uri(uri.to_owned()),
     }
 }
 
@@ -163,7 +185,11 @@ pub fn open_path(
     editor: noa_config::FileLinkEditor,
 ) {
     let path = path.to_owned();
-    std::thread::spawn(move || open_path_blocking(&path, line, column, editor));
+    std::thread::spawn(move || {
+        if let Err(reason) = open_path_blocking(&path, line, column, editor) {
+            log::warn!("not opening path {}: {reason}", path.display());
+        }
+    });
 }
 
 /// Open the local path of an OSC 8 `file://` hyperlink (Ghostty opens these
@@ -172,9 +198,12 @@ pub fn open_path(
 /// executable, a `.command` script, an app bundle — is refused. The check
 /// stats the path, so it runs on the opener thread like [`open_path`]'s.
 pub fn open_file_uri(path: std::path::PathBuf, editor: noa_config::FileLinkEditor) {
-    std::thread::spawn(move || match openable_file_link(&path) {
-        Ok(resolved) => open_path_blocking(&resolved, None, None, editor),
-        Err(reason) => log::warn!("not opening file link {}: {reason}", path.display()),
+    std::thread::spawn(move || {
+        let opened = openable_file_link(&path)
+            .and_then(|resolved| open_path_blocking(&resolved, None, None, editor));
+        if let Err(reason) = opened {
+            log::warn!("not opening file link {}: {reason}", path.display());
+        }
     });
 }
 
@@ -283,20 +312,29 @@ fn launches_when_opened(path: &std::path::Path, metadata: &std::fs::Metadata) ->
     launchable_extension || (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn open_path_blocking(
+pub(crate) fn open_path_blocking(
     path: &std::path::Path,
     line: Option<u32>,
     column: Option<u32>,
     editor: noa_config::FileLinkEditor,
-) {
+) -> Result<(), String> {
+    open_path_with(path, line, column, editor, |command| command.status())
+}
+
+fn open_path_with(
+    path: &std::path::Path,
+    line: Option<u32>,
+    column: Option<u32>,
+    editor: noa_config::FileLinkEditor,
+    run: impl Fn(&mut std::process::Command) -> std::io::Result<std::process::ExitStatus>,
+) -> Result<(), String> {
     if editor != noa_config::FileLinkEditor::Default && path.is_file() {
         // Each editor's config keyword is also its command name.
         let program = noa_config::ConfigKeyword::keyword(editor);
-        let result = std::process::Command::new(program)
-            .args(editor_arguments(path, line, column, editor))
-            .status();
-        match result {
-            Ok(status) if status.success() => return,
+        let mut command = std::process::Command::new(program);
+        command.args(editor_arguments(path, line, column, editor));
+        match run(&mut command) {
+            Ok(status) if status.success() => return Ok(()),
             Ok(status) => log::warn!(
                 "file-link editor {} exited with {status}; using default application",
                 program
@@ -307,25 +345,11 @@ fn open_path_blocking(
             ),
         }
     }
-    let path = match openable_file_link(path) {
-        Ok(resolved) => resolved,
-        Err(reason) => {
-            log::warn!("not opening path {}: {reason}", path.display());
-            return;
-        }
-    };
-    match std::process::Command::new(SYSTEM_OPEN_COMMAND)
-        .arg(&path)
-        .status()
-    {
-        Ok(status) if !status.success() => {
-            log::warn!(
-                "`{SYSTEM_OPEN_COMMAND}` failed for path {} ({status})",
-                path.display()
-            );
-        }
-        Ok(_) => {}
-        Err(err) => log::warn!("failed to open path {}: {err}", path.display()),
+    let path = openable_file_link(path)?;
+    match run(std::process::Command::new(SYSTEM_OPEN_COMMAND).arg(&path)) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("`{SYSTEM_OPEN_COMMAND}` failed ({status})")),
+        Err(err) => Err(format!("`{SYSTEM_OPEN_COMMAND}` did not start: {err}")),
     }
 }
 
@@ -447,6 +471,50 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_path_is_not_opened_only_when_the_default_application_fails_too() {
+        use noa_config::FileLinkEditor;
+        use std::os::unix::process::ExitStatusExt;
+        let name = format!("noa-link-open-{:032x}", rand::random::<u128>());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let programs_run = |editor, working: &[&str]| {
+            let programs = std::cell::RefCell::new(Vec::new());
+            let opened = open_path_with(&path, None, None, editor, |command| {
+                let program = command.get_program().to_str().unwrap().to_owned();
+                let code = if working.contains(&&program[..]) {
+                    0
+                } else {
+                    1
+                };
+                programs.borrow_mut().push(program);
+                Ok(std::process::ExitStatus::from_raw(code << 8))
+            });
+            (opened.is_ok(), programs.into_inner())
+        };
+        let both = ["code", SYSTEM_OPEN_COMMAND].map(str::to_owned).to_vec();
+        for (editor, working, expected) in [
+            (
+                FileLinkEditor::Code,
+                &["code"][..],
+                (true, both[..1].to_vec()),
+            ),
+            (
+                FileLinkEditor::Code,
+                &[SYSTEM_OPEN_COMMAND],
+                (true, both.clone()),
+            ),
+            (FileLinkEditor::Code, &[], (false, both.clone())),
+            (FileLinkEditor::Default, &[], (false, both[1..].to_vec())),
+        ] {
+            assert_eq!(programs_run(editor, working), expected);
+        }
+        let absent = |_: &mut std::process::Command| Err(std::io::ErrorKind::NotFound.into());
+        let opened = open_path_with(&path, None, None, FileLinkEditor::Code, absent);
+        assert!(opened.unwrap_err().contains("did not start"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn through(uri: &str, local_port: u16) -> Option<(u16, String)> {
         let url = LoopbackUrl::parse(uri)?;
         Some((url.port().get(), url.through(local_port)))
@@ -543,6 +611,30 @@ mod tests {
                 server_instance: None,
             };
             assert_eq!(uri_target(uri, identity.device()), expected, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn only_a_pane_of_a_device_opens_a_file_uri_on_its_host() {
+        let uri = "file://localhost/work/a%20b.txt";
+        assert_eq!(uri_target(uri, None), LinkTarget::Uri(uri.to_owned()));
+        let home: DeviceName = "home".parse().unwrap();
+        for (uri, path) in [
+            (uri, "/work/a b.txt"),
+            ("file:///work/a", "/work/a"),
+            ("file://home/work/a", "/work/a"),
+            ("file://mac-mini.local/a", "file://mac-mini.local/a"),
+        ] {
+            let link = HostFileLink {
+                path: path.to_owned(),
+                confirmed: None,
+                line: None,
+                column: None,
+            };
+            assert_eq!(
+                uri_target(uri, Some(home.clone())),
+                LinkTarget::HostFile(link)
+            );
         }
     }
 

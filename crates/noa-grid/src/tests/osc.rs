@@ -1309,6 +1309,18 @@ fn osc22_sets_and_resets_the_pointer_shape() {
 }
 
 #[test]
+fn file_uri_path_on_accepts_only_the_named_host() {
+    for host in ["", "localhost", "home-mini", "Home-Mini.local"] {
+        let uri = format!("file://{host}/tmp/a%20b.txt#L10");
+        let path = crate::file_uri_path_on(&uri, "home-mini");
+        assert_eq!(path.as_deref(), Some("/tmp/a b.txt"), "{host}");
+    }
+    for uri in ["file://home/tmp/a", "file://relative", "https://home-mini/"] {
+        assert_eq!(crate::file_uri_path_on(uri, "home-mini"), None, "{uri}");
+    }
+}
+
+#[test]
 fn local_file_uri_path_accepts_only_this_host() {
     assert_eq!(
         crate::local_file_uri_path("file:///tmp/a%20b.txt").as_deref(),

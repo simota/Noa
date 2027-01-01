@@ -195,6 +195,21 @@ Remote Devices….
 
 > Unbound ⌘-combination keys are swallowed and never leak to the pty.
 
+## Windows of Another Device
+
+While a window mirrored from a remote device has the focus, the same keys act
+on the machine the command belongs to:
+
+| Runs on | Actions |
+|---|---|
+| That device | New Tab, New Window, Add Pane, Resize Split, Equalize Splits, Move Tab, Move Tab to New Window, Set Tab Title, Rename Session, Toggle Auto Approve, new float and float collapse / maximize / anchor |
+| This machine | everything that only looks or moves here: copy, search, scrolling, copy mode, font size, zoom, focus, tab selection, palette, settings, Clear Scrollback (of the copy kept here), Quick Terminal, Scratch Terminal (opens in this machine's home) |
+| The pane there, from here | Paste, Compose Prompt |
+| Not available here | widget programs, `spawn:` commands, Clear, Discard Restored History, Checkpoint Scrollback |
+
+A change that the device refuses, or that is made while it is away, changes
+nothing and says so.
+
 ## Global System Hotkeys
 
 System-wide hotkeys via Carbon `RegisterEventHotKey`. These fire even

@@ -34,7 +34,7 @@ impl App {
         source: PaneId,
         target: PaneId,
     ) -> bool {
-        if self.refuse_in_mirror(window_id) {
+        if self.move_pane_on_host((window_id, source), (window_id, target), Direction::Right) {
             return false;
         }
         let window = {
@@ -88,7 +88,7 @@ impl App {
         direction: Direction,
         focus: HostFocus,
     ) -> bool {
-        if self.refuse_in_mirror(window_id) {
+        if self.move_pane_on_host((window_id, source), (window_id, target), direction) {
             return false;
         }
         let window = {

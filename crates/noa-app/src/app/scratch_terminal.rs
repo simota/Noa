@@ -212,6 +212,10 @@ pub(super) fn scratch_terminal_spawn_cwd(focused_pane_cwd: Option<String>) -> Op
     focused_pane_cwd
 }
 
+fn scratch_terminal_cwd_over_a_mirror(viewer_home: Option<std::path::PathBuf>) -> Option<String> {
+    viewer_home?.into_os_string().into_string().ok()
+}
+
 /// Fraction of the focused window's inner size the popup may occupy at most
 /// (R2/AC-10).
 const SCRATCH_TERMINAL_MAX_FRACTION: f32 = 0.9;
@@ -267,7 +271,11 @@ impl App {
         let anchor_inner_size = anchor_window.inner_size();
         let scale_factor = anchor_window.scale_factor();
 
-        let cwd = scratch_terminal_spawn_cwd(self.inheritable_focused_cwd());
+        let cwd = if self.mirror_device(anchor_window_id).is_some() {
+            scratch_terminal_cwd_over_a_mirror(dirs::home_dir())
+        } else {
+            scratch_terminal_spawn_cwd(self.inheritable_focused_cwd())
+        };
 
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -649,6 +657,67 @@ mod tests {
             scratch_terminal_spawn_cwd(Some("/tmp".to_string())),
             Some("/tmp".to_string())
         );
+    }
+
+    fn new_directory_below(parent: &std::path::Path) -> std::path::PathBuf {
+        let process = std::process::id();
+        (0..)
+            .map(|number| parent.join(format!("noa-scratch-terminal-{process}-{number}")))
+            .find(|directory| match std::fs::create_dir(directory) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => panic!("{}: {error}", directory.display()),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_directory_left_by_an_earlier_run_is_neither_used_nor_emptied() {
+        let parent = new_directory_below(&std::env::temp_dir());
+        let left_over = new_directory_below(&parent);
+        let file = left_over.join("kept");
+        std::fs::write(&file, "kept").unwrap();
+
+        let directory = new_directory_below(&parent);
+        assert_ne!(directory, left_over);
+        std::fs::remove_dir(&directory).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&left_over).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+    }
+
+    #[test]
+    fn over_a_mirror_it_starts_in_the_viewers_home_and_not_in_the_configured_directory() {
+        let home = std::path::Path::new("/home/viewer");
+        let directory = new_directory_below(&std::env::temp_dir());
+        let configured = directory.to_str().unwrap().to_owned();
+        let launch = noa_config::LaunchConfig {
+            working_directory: noa_config::WorkingDirectory::Path(configured.clone()),
+            ..Default::default()
+        };
+        let starts_in = |cwd| {
+            let request = crate::launch::PaneLaunchRequest {
+                cwd,
+                ..Default::default()
+            };
+            let size = noa_core::GridSize::new(80, 24);
+            crate::launch::pane_pty_config(&launch, size, request, Some(home)).cwd
+        };
+
+        let over_a_mirror = scratch_terminal_cwd_over_a_mirror(Some(home.to_path_buf()));
+        assert_eq!(starts_in(over_a_mirror).as_deref(), home.to_str());
+        let over_a_local_window = scratch_terminal_spawn_cwd(None);
+        assert_eq!(starts_in(over_a_local_window), Some(configured));
+        std::fs::remove_dir(&directory).unwrap();
+
+        let source = include_str!("scratch_terminal.rs");
+        let spawn = &source[source.find("fn spawn_scratch_terminal(").unwrap()..];
+        assert!(spawn[..spawn.find("\n    }\n").unwrap()].contains(
+            "if self.mirror_device(anchor_window_id).is_some() {\n            \
+             scratch_terminal_cwd_over_a_mirror(dirs::home_dir())"
+        ));
     }
 
     // Kaizen item 5: the spawn-time window title includes the resolved cwd

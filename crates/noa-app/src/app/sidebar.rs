@@ -563,7 +563,8 @@ mod tabs;
 
 pub(super) use interaction::{PressTaker, press_owes_release};
 pub(super) use palette::{
-    ScrollThumb, draw_bell_flash, draw_scrollbar_thumbs, draw_tab_bar, tab_bar_geometry,
+    ScrollThumb, draw_bell_flash, draw_moving_divider, draw_scrollbar_thumbs, draw_tab_bar,
+    tab_bar_geometry,
 };
 pub(super) use tabs::TabHosting;
 // The wgpu modal cards are the non-macOS fallback; macOS composites native

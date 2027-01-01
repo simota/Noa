@@ -101,6 +101,39 @@ impl Drop for Errand {
     }
 }
 
+#[derive(Clone, Default)]
+struct Transfers(Arc<Mutex<HashMap<String, Option<Instant>>>>);
+
+impl Transfers {
+    fn begin(&self, path: &str, clicked: Instant) -> Option<Transfer> {
+        let mut ends = self.0.lock();
+        let ran_at_the_click = ends
+            .get(path)
+            .is_some_and(|end| end.is_none_or(|end| end > clicked));
+        if ran_at_the_click {
+            return None;
+        }
+        ends.insert(path.to_owned(), None);
+        Some(Transfer {
+            of: self.clone(),
+            path: path.to_owned(),
+        })
+    }
+}
+
+struct Transfer {
+    of: Transfers,
+    path: String,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if let Some(end) = self.of.0.lock().get_mut(&self.path) {
+            *end = Some(Instant::now());
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Pointed {
     Uri(String),
@@ -123,6 +156,7 @@ pub(super) struct HostLinks {
     waiting: Option<WrittenPath>,
     pointed: Option<(HoverLink, Pointed)>,
     fetches: HashMap<String, Errand>,
+    transfers: Transfers,
 }
 
 impl HostLinks {
@@ -359,6 +393,7 @@ impl HostFileOpener {
         }
         let wire = Wire::default();
         links.fetches.insert(path.clone(), Errand(wire.clone()));
+        let (transfers, clicked) = (links.transfers.clone(), Instant::now());
 
         let (running, ended) = mpsc::channel::<Infallible>();
         let slow = UserEvent::HostFile(HostFileEvent::FetchIsSlow {
@@ -375,7 +410,7 @@ impl HostFileOpener {
 
         let opener = self.clone();
         std::thread::spawn(move || {
-            let fetched = opener.fetch(&host, &link, &wire);
+            let fetched = opener.fetch(&host, &link, &wire, &transfers, clicked);
             drop(running);
             let is_wanted = !wire.has_ended();
             let (name, device) = (short_name(&path), &host.device);
@@ -386,7 +421,7 @@ impl HostFileOpener {
                 path,
                 problem,
             }));
-            let Ok(local) = fetched else {
+            let Ok(Some(local)) = fetched else {
                 return;
             };
             if is_wanted && let Err(why) = (opener.open)(&local, link.line, link.column, editor) {
@@ -399,7 +434,14 @@ impl HostFileOpener {
         });
     }
 
-    fn fetch(&self, host: &HostPane, link: &HostFileLink, wire: &Wire) -> Result<PathBuf, String> {
+    fn fetch(
+        &self,
+        host: &HostPane,
+        link: &HostFileLink,
+        wire: &Wire,
+        transfers: &Transfers,
+        clicked: Instant,
+    ) -> Result<Option<PathBuf>, String> {
         let mut client = wire.connect(host)?;
         let file = client
             .stat_file(host.pane_id, &link.path)
@@ -409,6 +451,9 @@ impl HostFileOpener {
         if confirmed.is_some_and(|it| it.path != file.path) {
             return Err("its path now leads to another file, click it again".to_owned());
         }
+        let Some(_transfer) = transfers.begin(&file.path, clicked) else {
+            return Ok(None);
+        };
         if let Some(refusal) = refusal(&file) {
             return Err(refusal.to_owned());
         }
@@ -421,7 +466,7 @@ impl HostFileOpener {
             .map_err(transfer_problem)?;
         let local = keep(&self.temporary, &name, &content)
             .map_err(|error| format!("it could not be stored on this Mac: {error}"))?;
-        openable_file_link(&local)
+        openable_file_link(&local).map(Some)
     }
 }
 

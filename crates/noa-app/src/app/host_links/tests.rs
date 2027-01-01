@@ -691,7 +691,10 @@ fn a_fetch_that_arrives_after_the_mirror_ended_opens_nothing() {
     let mut world = World::new(&["a/f"]);
     let wire = Wire::default();
     drop(Errand(wire.clone()));
-    let fetched = world.opener.fetch(&world.host, &link("/work/a/f"), &wire);
+    let (link, transfers) = (link("/work/a/f"), Transfers::default());
+    let fetched = world
+        .opener
+        .fetch(&world.host, &link, &wire, &transfers, world.now);
     assert_eq!(fetched, Err("the mirror has ended".to_owned()));
     world.surface.shutdown();
     world.opens_nothing_and_keeps_nothing();
@@ -840,6 +843,51 @@ fn a_fetch_is_told_by_its_pane_and_the_path_that_the_host_gives() {
     let asked_stats = asked.iter().filter(|it| matches!(it, Asked::Stat(..)));
     assert!(asked_stats.eq(&stats), "{asked:?}");
     assert_eq!(fs::read_dir(&world.temporary.0).unwrap().count(), 2);
+}
+
+#[test]
+fn a_path_is_fetched_once_at_a_time_however_it_was_clicked() {
+    let mut world = World::new(&["a/f"]);
+    let read = Asked::Read("/work/a/f".to_owned());
+    let (plain, detour, relative) = ("/work/a/f", "/work/./a/f", "a/f");
+    let mut copies = 0;
+    for (first, second) in [
+        (plain, detour),
+        (detour, plain),
+        (plain, relative),
+        (relative, plain),
+    ] {
+        world.disk.set_holds_reads(true);
+        world.opens(link(first));
+        world.disk.until_asked(&read);
+        world.opens(link(second));
+        assert_eq!(world.hears(), Heard::Nothing);
+        assert!(!world.surface.host_links.fetches.contains_key(second));
+        assert!(world.surface.host_links.fetches.contains_key(first));
+        let asked = world.disk.take_asked();
+        assert_eq!(asked, [stat(first), read.clone(), stat(second)]);
+
+        copies += 1;
+        world.disk.set_holds_reads(false);
+        world.next_opened();
+        assert_eq!(world.disk.take_asked(), [read.clone()]);
+        let kept = fs::read_dir(&world.temporary.0).unwrap();
+        assert_eq!(kept.count(), copies);
+        assert!(world.events.try_recv().is_err());
+        assert!(world.opened.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_click_during_a_transfer_starts_none_even_when_it_is_resolved_after_the_end() {
+    let transfers = Transfers::default();
+    let clicked = Instant::now();
+    let running = transfers.begin("/work/f", clicked).unwrap();
+    assert!(transfers.begin("/work/f", clicked).is_none());
+    assert!(transfers.begin("/work/other", clicked).is_some());
+    drop(running);
+    assert!(transfers.begin("/work/f", clicked).is_none());
+    assert!(transfers.begin("/work/f", Instant::now()).is_some());
 }
 
 #[test]

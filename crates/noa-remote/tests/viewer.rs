@@ -939,6 +939,37 @@ fn a_server_on_either_loopback_address_of_the_host_is_reached_by_both_here() {
 }
 
 #[test]
+fn a_port_that_was_forwarded_is_not_told_once_its_connection_has_ended() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let _host = world.host("home", Conduct::Serves);
+    let server = WebServer::start(V4, "of the host");
+    let viewing = world.view();
+    viewing.connect("home").unwrap();
+    let first = viewing.is_up("home");
+    let port = NonZeroU16::new(server.port).unwrap();
+    let answered_but_not_read = || {
+        let forwarding = viewing.handle.forward(&name("home"), port);
+        (forwarding, viewing.forward("home", server.port).unwrap())
+    };
+
+    let (before_the_loss, local) = answered_but_not_read();
+    world.kill_the_master_of("noa-home");
+    viewing.is_up_anew("home", &first);
+    assert_eq!(before_the_loss.wait(), Err(Reason::Lost));
+
+    let (before_the_end, same_local) = answered_but_not_read();
+    assert_eq!(same_local, local);
+    viewing.handle.disconnect(&name("home"));
+    let _programs = [V4, V6].map(|address| {
+        until("the port for a program here", || {
+            TcpListener::bind((address, local)).ok()
+        })
+    });
+    assert_eq!(before_the_end.wait(), Err(Reason::Lost));
+}
+
+#[test]
 fn a_forward_has_the_port_of_the_host_unless_a_program_here_has_it() {
     let world = World::new(&["home"]);
     world.approve_all();

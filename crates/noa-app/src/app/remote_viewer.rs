@@ -23,7 +23,7 @@ use super::remote_host::Quitting;
 use super::{App, AppConfig};
 use crate::events::{RemoteViewerEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
-use crate::link_open::LoopbackUrl;
+use crate::link_open::{LoopbackUrl, open_uri_blocking};
 use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, PanesHere, RemoteToken};
 use held::HeldLinks;
 pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
@@ -75,20 +75,14 @@ fn first_line(text: &str) -> String {
 }
 
 type Forwarding = Box<dyn FnOnce() -> Result<u16, Reason> + Send>;
+type OpenUri = Arc<dyn Fn(&str) + Send + Sync>;
 
-fn link_event(
-    device: &DeviceName,
-    url: &LoopbackUrl,
-    local_port: Result<u16, Reason>,
-) -> UserEvent {
-    UserEvent::RemoteViewer(match local_port {
-        Ok(local_port) => RemoteViewerEvent::LinkReady(url.through(local_port)),
-        Err(reason) => RemoteViewerEvent::LinkFailed(format!(
-            "Port {} of {device} could not be opened: {}",
-            url.port(),
-            sentence(&reason)
-        )),
-    })
+fn link_failed(device: &DeviceName, url: &LoopbackUrl, reason: &Reason) -> UserEvent {
+    UserEvent::RemoteViewer(RemoteViewerEvent::LinkFailed(format!(
+        "Port {} of {device} could not be opened: {}",
+        url.port(),
+        sentence(reason)
+    )))
 }
 
 trait Viewing: Send {
@@ -267,6 +261,7 @@ enum Order {
 struct Worker {
     launch: Launch,
     events: EventSink,
+    open_uri: OpenUri,
     orders: Sender<Order>,
     list: Arc<Mutex<DeviceList>>,
     keep_unused: Duration,
@@ -373,10 +368,16 @@ impl Worker {
         match &self.viewing {
             Ok(viewing) => {
                 let forwarding = viewing.forward(&name, url.port());
-                std::thread::spawn(move || events(link_event(&name, &url, forwarding())));
+                let open_uri = Arc::clone(&self.open_uri);
+                std::thread::spawn(move || match forwarding() {
+                    Ok(local_port) => open_uri(&url.through(local_port)),
+                    Err(reason) => {
+                        events(link_failed(&name, &url, &reason));
+                    }
+                });
             }
             Err(reason) => {
-                events(link_event(&name, &url, Err(reason.clone())));
+                events(link_failed(&name, &url, reason));
             }
         }
     }
@@ -441,6 +442,7 @@ struct Running {
 pub(super) struct RemoteViewer {
     launch: Option<Launch>,
     events: EventSink,
+    open_uri: OpenUri,
     keep_unused: Duration,
     hub: Option<RemoteHub>,
     running: Option<Running>,
@@ -468,6 +470,7 @@ impl RemoteViewer {
         Self {
             launch: Some(launch),
             events,
+            open_uri: Arc::new(open_uri_blocking),
             keep_unused,
             hub: None,
             running: None,
@@ -512,6 +515,7 @@ impl RemoteViewer {
         let worker = Worker {
             launch,
             events: self.events.clone(),
+            open_uri: Arc::clone(&self.open_uri),
             orders: orders.clone(),
             list: Arc::clone(&self.list),
             keep_unused: self.keep_unused,
@@ -576,7 +580,7 @@ impl RemoteViewer {
         if self.running.is_some() {
             self.order(Order::OpenLink(device, url));
         } else {
-            (self.events)(link_event(&device, &url, Err(Reason::NotConnected)));
+            (self.events)(link_failed(&device, &url, &Reason::NotConnected));
         }
     }
 

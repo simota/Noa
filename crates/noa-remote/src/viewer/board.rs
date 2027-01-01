@@ -6,7 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{
-    ConnectError, Connected, Device, Link, MAX_CONNECTED, Notice, Reason, Settings, Trust,
+    ConnectError, Connected, Device, Forwarded, Link, MAX_CONNECTED, Notice, Reason, Settings,
+    Trust,
 };
 use crate::device::{DeviceName, PublicKey, UserName};
 use crate::ssh::HubLink;
@@ -57,7 +58,7 @@ struct Slot {
 
 pub(super) struct AskedForward {
     pub(super) port: NonZeroU16,
-    pub(super) answer: Sender<Result<u16, Reason>>,
+    pub(super) answer: Sender<Result<Forwarded, Reason>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,7 +314,7 @@ impl Board {
         &self,
         name: &DeviceName,
         port: NonZeroU16,
-    ) -> Receiver<Result<u16, Reason>> {
+    ) -> Receiver<Result<Forwarded, Reason>> {
         let (answer, answered) = mpsc::channel();
         if let Some(slot) = self.state().links.get_mut(name) {
             match &slot.link {
@@ -553,12 +554,14 @@ impl Board {
 #[cfg(test)]
 pub(super) mod tests {
     use std::path::Path;
+    use std::process::Command;
     use std::thread;
 
+    use super::super::master::Master;
     use super::super::{Forwarding, Token};
     use super::*;
     use crate::ssh::testing::TempDir;
-    use crate::ssh::{Client, DeviceKey, PrivateDir};
+    use crate::ssh::{Client, DeviceKey, PrivateDir, Process};
 
     const LONG: Duration = Duration::from_secs(120);
 
@@ -858,11 +861,19 @@ pub(super) mod tests {
             token: Token("t".to_owned()),
         };
         fixture.board.is_up(&home, ticket, &target, connected);
-        let (answered, left) = (ask(), ask());
-        let asked = next().unwrap();
-        assert_eq!(asked.port, port);
-        asked.answer.send(Ok(3001)).unwrap();
+        let sleep = Process::spawn(Command::new("/bin/sleep").arg("600")).unwrap();
+        let master = Master::new(sleep);
+        let (answered, answered_too_early, left) = (ask(), ask(), ask());
+        for _ in 0..2 {
+            let asked = next().unwrap();
+            assert_eq!(asked.port, port);
+            let by = master.watch().clone();
+            let local_port = 3001;
+            asked.answer.send(Ok(Forwarded { local_port, by })).unwrap();
+        }
         assert_eq!(answered.wait(), Ok(3001));
+        drop(master);
+        assert_eq!(answered_too_early.wait(), Err(Reason::Lost));
         fixture.board.is_down(&home, ticket, &target, Reason::Lost);
         assert_eq!(left.wait(), Err(Reason::Lost));
         assert!(next().is_none());

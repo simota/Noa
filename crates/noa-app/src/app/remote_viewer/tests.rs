@@ -176,6 +176,7 @@ struct World {
     fake: FakeViewer,
     did: Receiver<Did>,
     events: Receiver<RemoteViewerEvent>,
+    opened: Receiver<String>,
     _directory: TempDir,
 }
 
@@ -209,12 +210,16 @@ impl World {
             other => panic!("{other:?}"),
         });
         let mut viewer = RemoteViewer::with(launch, keep_unused, events_sink);
+        let (opens, opened) = mpsc::channel();
+        let opens = Mutex::new(opens);
+        viewer.open_uri = Arc::new(move |uri| opens.lock().send(uri.to_owned()).unwrap());
         viewer.follow(&config(Some("noa@hub.example"), Some("office")));
         Self {
             viewer,
             fake,
             did,
             events,
+            opened,
             _directory: directory,
         }
     }
@@ -789,10 +794,10 @@ fn a_link_of_the_host_is_opened_on_the_port_it_is_forwarded_to() {
     world.does(&[Did::Wake]);
 
     quick.send(Ok(50_001)).unwrap();
-    let ready = |uri: &str| [RemoteViewerEvent::LinkReady(uri.to_owned())];
-    assert_eq!(world.link_events(1), ready("https://localhost:50001/d"));
+    let opened = || world.opened.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(opened(), "https://localhost:50001/d");
     slow.send(Ok(3000)).unwrap();
-    assert_eq!(world.link_events(1), ready("http://localhost:3000/a?b#c"));
+    assert_eq!(opened(), "http://localhost:3000/a?b#c");
     world.ends(&[Did::End]);
 }
 
@@ -825,4 +830,5 @@ fn a_link_that_cannot_be_forwarded_is_not_opened_and_the_reason_is_told() {
             .all(|event| *event == RemoteViewerEvent::Changed),
         "{left:?}"
     );
+    assert_eq!(world.opened.try_iter().count(), 0);
 }

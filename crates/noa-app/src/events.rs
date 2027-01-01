@@ -195,7 +195,6 @@ pub enum UserEvent {
 pub enum RemoteViewerEvent {
     Changed,
     ApprovalFailed(String),
-    LinkReady(String),
     LinkFailed(String),
 }
 

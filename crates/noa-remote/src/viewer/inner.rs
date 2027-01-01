@@ -7,9 +7,9 @@ use serde::Deserialize;
 use super::board::{Board, Paused, Target, Ticket};
 use super::directory::SessionDir;
 use super::forwards::Forwards;
-use super::master::{CONTROL, NotUp, wait_until_up};
+use super::master::{CONTROL, Master, NotUp, wait_until_up};
 use super::stream::{Complaints, Lines};
-use super::{Connected, Reason, Token};
+use super::{Connected, Forwarded, Reason, Token};
 use crate::device::DeviceName;
 use crate::reconnect::Backoff;
 use crate::ssh::{DeviceLink, Process, SshError};
@@ -73,7 +73,7 @@ struct Attempt<'a> {
 struct Connection {
     hello: Process,
     lines: Lines,
-    master: Process,
+    master: Master,
     complaints: Complaints,
     link: DeviceLink,
     _directory: SessionDir,
@@ -82,7 +82,7 @@ struct Connection {
 impl Connection {
     fn end(&mut self) -> Option<Reason> {
         self.complaints.read();
-        if self.master.has_ended().unwrap_or(true) {
+        if self.master.watch().has_ended() {
             return Some(Reason::Lost);
         }
         let hello_ended = self.hello.has_ended().unwrap_or(true);
@@ -148,7 +148,7 @@ impl Attempt<'_> {
         let mut connection = Connection {
             hello,
             lines,
-            master,
+            master: Master::new(master),
             complaints,
             link,
             _directory: directory,
@@ -204,7 +204,10 @@ impl Attempt<'_> {
             while let Some(asked) = self.board.next_asked_forward(self.name, self.ticket) {
                 let local = forwards.local_port(asked.port, &connection.link);
                 let is_lost = local == Err(Reason::Lost);
-                let _ = asked.answer.send(local);
+                let _ = asked.answer.send(local.map(|local_port| Forwarded {
+                    local_port,
+                    by: connection.master.watch().clone(),
+                }));
                 if is_lost {
                     break;
                 }
@@ -326,7 +329,7 @@ mod tests {
             let mut connection = Connection {
                 hello,
                 lines: Lines::new(ours, LONGEST_HELLO).unwrap(),
-                master: sleep(),
+                master: Master::new(sleep()),
                 complaints: Complaints::new().unwrap().0,
                 link,
                 _directory: directory,

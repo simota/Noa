@@ -18,6 +18,7 @@ use crate::device::DeviceName;
 use crate::ssh::HubAddress;
 use crate::trust::{Fingerprint, TrustError};
 use board::Board;
+use master::MasterWatch;
 
 pub const MAX_CONNECTED: usize = 16;
 
@@ -124,12 +125,21 @@ pub enum ConnectError {
     Trust(#[from] TrustError),
 }
 
-pub struct Forwarding(Receiver<Result<u16, Reason>>);
+pub struct Forwarding(Receiver<Result<Forwarded, Reason>>);
 
 impl Forwarding {
     pub fn wait(self) -> Result<u16, Reason> {
-        self.0.recv().unwrap_or(Err(Reason::NotConnected))
+        let forwarded = self.0.recv().unwrap_or(Err(Reason::NotConnected))?;
+        if forwarded.by.has_ended() {
+            return Err(Reason::Lost);
+        }
+        Ok(forwarded.local_port)
     }
+}
+
+struct Forwarded {
+    local_port: u16,
+    by: MasterWatch,
 }
 
 pub struct Viewer;

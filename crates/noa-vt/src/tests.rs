@@ -1046,6 +1046,54 @@ fn a_string_no_repaint_restores_is_told_by_its_kind() {
 }
 
 #[test]
+fn a_string_no_repaint_restores_ends_once_however_it_ends() {
+    let ends_of = |bytes: &[u8]| {
+        let mut parser = Parser::new();
+        for &b in bytes {
+            parser.advance(b, &mut |_| {});
+        }
+        parser.ends_of_strings_no_repaint_restores()
+    };
+    for string in [
+        &b"\x1b]52;c;YWJj"[..],
+        b"\x1b]5522;type=wdata",
+        b"\x1b]1337;File=:YWJj",
+        b"\x1bPq",
+        b"\x1b_Ga=q",
+    ] {
+        assert_eq!(ends_of(string), 0, "{string:?}");
+        for end in [
+            &b"\x1b\\"[..],
+            b"\x9c",
+            b"\x18",
+            b"\x1a",
+            b"\x1b[m",
+            b"\x1b\x18",
+            b"\x1b\x1b\\",
+        ] {
+            let ended = [string, end].concat();
+            assert_eq!(ends_of(&ended), 1, "{ended:?}");
+        }
+    }
+    assert_eq!(ends_of(b"\x1b_Ga=q\x9bm"), 1);
+    let over_the_limit = "x".repeat(crate::parser::MAX_DCS_BYTES + 1);
+    assert_eq!(
+        ends_of(format!("\x1bPq{over_the_limit}\x1b\\").as_bytes()),
+        1
+    );
+    for other in [
+        &b"\x18"[..],
+        b"\x1b\x18",
+        b"\x1b[1\x18",
+        b"\x1b]2;title\x18",
+        b"\x1b]8;;https://example.com/\x1a",
+        b"\x1bXsos\x18",
+    ] {
+        assert_eq!(ends_of(other), 0, "{other:?}");
+    }
+}
+
+#[test]
 fn a_string_no_repaint_restores_ends_with_the_last_byte_of_its_st() {
     let may_be_inside_the_st = |bytes: &[u8]| {
         let mut parser = Parser::new();

@@ -26,11 +26,11 @@ impl SharedParser {
             .pending_bytes()
     }
 
-    pub fn strings_no_repaint_restores(&self) -> u64 {
+    pub fn ends_of_strings_no_repaint_restores(&self) -> u64 {
         self.0
             .lock()
             .expect("shared VT parser mutex poisoned")
-            .strings_no_repaint_restores()
+            .ends_of_strings_no_repaint_restores()
     }
 
     pub fn may_be_inside_a_string_no_repaint_restores(&self) -> bool {

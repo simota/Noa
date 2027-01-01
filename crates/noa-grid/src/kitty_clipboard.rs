@@ -601,6 +601,7 @@ struct WriteState {
     max_size: Option<usize>,
     current: Option<usize>,
     decoder: StreamingBase64,
+    is_refused: bool,
 }
 
 enum WriteError {
@@ -621,6 +622,14 @@ impl WriteState {
             max_size,
             current: None,
             decoder: StreamingBase64::default(),
+            is_refused: false,
+        }
+    }
+
+    fn refused(meta: &Metadata) -> Self {
+        Self {
+            is_refused: true,
+            ..Self::new(meta, Some(0))
         }
     }
 
@@ -788,6 +797,7 @@ pub(crate) struct KittyClipboardState {
 
 /// What the terminal's policy allows when a packet arrives.
 pub(crate) struct WritePolicy {
+    pub(crate) is_served_elsewhere: bool,
     pub(crate) deny: bool,
     pub(crate) max_size: Option<usize>,
 }
@@ -795,6 +805,10 @@ pub(crate) struct WritePolicy {
 impl KittyClipboardState {
     pub(crate) fn abandon_write(&mut self) {
         self.write = None;
+    }
+
+    pub(crate) fn abandon_refused_write(&mut self) {
+        self.write.take_if(|write| write.is_refused);
     }
 
     pub(crate) fn is_writing(&self) -> bool {
@@ -833,7 +847,9 @@ impl KittyClipboardState {
             Operation::Read => self.read(&meta, payload, terminator, requests),
             Operation::Write => {
                 self.write = None;
-                if policy.deny {
+                if policy.deny && policy.is_served_elsewhere {
+                    self.write = Some(WriteState::refused(&meta));
+                } else if policy.deny {
                     replies.extend(write_status(
                         KittyClipboardStatus::Eperm,
                         &meta.id,
@@ -853,6 +869,9 @@ impl KittyClipboardState {
                 }
                 match state.data(&meta.mime, payload) {
                     Ok(()) => {}
+                    Err(WriteError::TooLarge) if policy.is_served_elsewhere => {
+                        state.is_refused = true
+                    }
                     Err(WriteError::TooLarge) => {
                         self.finish_write(KittyClipboardStatus::Efbig, terminator, replies)
                     }

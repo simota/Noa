@@ -1128,6 +1128,9 @@ impl Terminal {
 
     pub fn set_serves_clipboard(&mut self, serves: bool) {
         self.serves_clipboard = serves;
+        if serves {
+            self.kitty_clipboard.abandon_refused_write();
+        }
     }
 
     /// Grant OSC 5522 password `pw` reads and/or writes for this session

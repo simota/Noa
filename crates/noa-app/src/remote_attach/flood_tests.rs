@@ -979,6 +979,51 @@ fn output_between_the_packets_of_a_kitty_copy_is_kept_until_the_copy_ends() {
 }
 
 #[test]
+fn a_kitty_copy_that_only_the_host_refuses_arrives_once() {
+    let data = kitty_copied(&COPIED.repeat(COPIED_TIMES));
+    let copied = "abc".repeat(COPIED_TIMES);
+    let text: &[u8] = b"still copying\r\n";
+    let pieces = pieces_of(&data);
+    let copy = [KITTY_COPY_BEGINS, text]
+        .into_iter()
+        .chain(pieces.iter().map(Vec::as_slice))
+        .chain([text, text, KITTY_COPY_ENDS]);
+    for (allows_writes, most_bytes) in [(false, None), (false, Some(1000)), (true, Some(1000))] {
+        let mut pane = PaneWithoutSockets::start();
+        let mut host = pane.host.lock();
+        host.osc52_policy.allow_write = allows_writes;
+        host.kitty_clipboard_write_limit = most_bytes;
+        drop(host);
+        let host = format!("writes: {allows_writes}, at most {most_bytes:?}");
+        pane.assert_one_copy_arrives(copy.clone(), &copied, &host);
+    }
+}
+
+#[test]
+fn a_string_that_is_broken_off_arrives_up_to_the_byte_that_breaks_it_off() {
+    let text: &[u8] = b"$ ";
+    for begun in [
+        "\x1b]52;c;",
+        "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;",
+        "\x1bPq",
+        "\x1b_Ga=q;",
+    ] {
+        let string = format!("{begun}{}", COPIED.repeat(COPIED_TIMES)).into_bytes();
+        let pieces = pieces_of(&string);
+        for end in ["YWJj\x18", "YWJj\x1a", "YWJj\x1b[m"] {
+            let until_its_end = pieces.iter().map(Vec::as_slice).chain([end.as_bytes()]);
+            let wanted: usize = until_its_end.clone().map(<[u8]>::len).sum();
+            let mut pane = PaneWithoutSockets::start();
+            let arrived = pane.bytes_that_arrive_of(until_its_end.chain([text]));
+            assert_eq!(arrived, wanted, "{begun:?} {end:?}");
+            let is_a_copy = begun.starts_with("\x1b]52;") && end.contains('\x1b');
+            let writes = pane.asked.clipboard_writes.lock().len();
+            assert_eq!(writes, usize::from(is_a_copy), "{begun:?} {end:?}");
+        }
+    }
+}
+
+#[test]
 fn a_flood_of_linked_lines_is_dropped_like_plain_lines() {
     const LINE_BYTES: usize = 128;
     const CHUNKS: usize = 16;

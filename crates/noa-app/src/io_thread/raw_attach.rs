@@ -87,7 +87,7 @@ struct RawAttachState {
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
     bytes_of_an_unfinished_picture: Option<usize>,
-    strings_no_repaint_restores: u64,
+    ends_of_strings_no_repaint_restores: u64,
     may_be_inside_the_st_of_a_string_no_repaint_restores: bool,
     read_ahead: Option<ReadAhead>,
 }
@@ -217,8 +217,8 @@ impl RawAttachTap {
     /// only after that lock is released.
     pub(super) fn sink(&self, terminal: &Terminal, bytes: &[u8]) -> Option<RawAttachSink> {
         let mut state = self.state.lock();
-        let ended = self.parser.strings_no_repaint_restores();
-        let ended_before = std::mem::replace(&mut state.strings_no_repaint_restores, ended);
+        let ended = self.parser.ends_of_strings_no_repaint_restores();
+        let ended_before = std::mem::replace(&mut state.ends_of_strings_no_repaint_restores, ended);
         let inside_an_st = self
             .parser
             .may_be_inside_the_st_of_a_string_no_repaint_restores();

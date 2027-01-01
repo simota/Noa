@@ -522,13 +522,13 @@ impl Conversation {
         for (number, control) in self.places.into_iter().enumerate() {
             let is_shown = number == shown;
             tree.set_hidden(control, !is_shown);
-            tree.set_enabled(control, browses && state.far_host.is_none());
+            tree.set_enabled(control, browses && state.host_without_its_noa().is_none());
             if is_shown {
                 let place = PLACES[number].iter().position(|place| *place == still);
                 select_segment(tree, control, place.unwrap_or_default());
             }
         }
-        let evidence = match (&state.far_host, browses) {
+        let evidence = match (state.host_without_its_noa(), browses) {
             (Some(host), _) => {
                 let told = format!("撮影した画面は {host} にあり、ここではまだ表示できません");
                 [told, evidence_of(annotation)].join("\n").trim_end().into()

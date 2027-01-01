@@ -1,8 +1,11 @@
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use noa_gpui_core::{Event, Message, PointerButton, UiTree, WidgetId};
 use noa_gpui_text::TextStore;
 use web_preview::error::Result;
+use web_preview::host_noa::HostNoa;
 use web_preview::model::{
     Annotation, Appearance, Connection, ConsoleEntry, ElementInfo, Feedback, FrameMeta,
     FrozenFrame, NetworkEntry, PromptDraft, ResponseBody, SessionView, Target,
@@ -34,8 +37,33 @@ pub(crate) struct BodyOnShow {
     pub read: Option<Result<ResponseBody>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FarHost {
+    pub name: String,
+    pub noa: Option<HostNoa>,
+}
+
+impl FarHost {
+    pub fn reached_by(name: String, noa: Option<PathBuf>) -> Self {
+        let noa = noa.map(|file| HostNoa::new(name.clone(), file));
+        Self { name, noa }
+    }
+}
+
+impl From<&str> for FarHost {
+    fn from(name: &str) -> Self {
+        Self::reached_by(name.into(), None)
+    }
+}
+
+impl fmt::Display for FarHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 pub(crate) struct UiState {
-    pub far_host: Option<String>,
+    pub far_host: Option<FarHost>,
     pub view: Option<SessionView>,
     pub lost: Option<String>,
     pub mode: Mode,
@@ -67,6 +95,14 @@ pub(crate) struct UiState {
 }
 
 impl UiState {
+    pub fn noa_of_the_host(&self) -> Option<&HostNoa> {
+        self.far_host.as_ref()?.noa.as_ref()
+    }
+
+    pub fn host_without_its_noa(&self) -> Option<&FarHost> {
+        self.far_host.as_ref().filter(|host| host.noa.is_none())
+    }
+
     pub fn chosen(&self) -> Option<&Annotation> {
         let id = self.selected?;
         self.feedback.annotations.iter().find(|a| a.id == id)
@@ -111,7 +147,7 @@ impl UiState {
 
     pub fn forget_a_still_that_is_gone(&mut self) {
         let is_there = |(id, side): &(u64, Side)| {
-            self.far_host.is_none()
+            self.host_without_its_noa().is_none()
                 && self.mode == Mode::Browse
                 && self.selected == Some(*id)
                 && self.frame_of(*side).is_some()

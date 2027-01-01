@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use noa_gpui_core::PointerButton;
-use noa_gpui_core::widgets::{Button, Label};
+use noa_gpui_core::widgets::{Button, Label, Pressable};
 use noa_gpui_scene::{Point, Rect};
 use tempfile::TempDir;
 use web_preview::bridge;
@@ -19,13 +19,19 @@ use web_preview::paths;
 use web_preview::review::{Review, Said};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
+use web_preview::steps::{Deed, Step, StepOutcome, StepsGlance};
 use web_preview::wire::InputEvent;
 
 use super::tests::plain_view;
 use super::*;
 
+mod fake_host;
+
+use fake_host::{FakeHost, panel};
+
 const HOST: &str = "studio";
 const WINDOW: Size = Size::new(1280.0, 860.0);
+const PROMPT: &str = "/shots/3.png を見て直してください";
 const LONG: Duration = Duration::from_secs(60);
 const SHOT: (u32, u32) = (1280, 800);
 
@@ -34,6 +40,7 @@ struct FarState {
     requests: Vec<Request>,
     watchers: Vec<Arc<Outbox>>,
     feedback: Feedback,
+    steps: Steps,
 }
 
 #[derive(Clone)]
@@ -87,6 +94,13 @@ impl Session for FarSession {
         let reply = match &request {
             Request::Attach => Reply::Session(Box::new(state.view.clone())),
             Request::FeedbackList => Reply::Feedback(state.feedback.clone()),
+            Request::FeedbackPrompt => Reply::Prompt(PromptDraft {
+                revision: state.feedback.revision,
+                text: PROMPT.into(),
+                screenshots: Vec::new(),
+                shortened: false,
+            }),
+            Request::Steps => Reply::Steps(Box::new(state.steps.clone())),
             _ => Reply::Done,
         };
         state.requests.push(request);
@@ -139,6 +153,13 @@ fn joined_to(service: &Path, identity: &Path, stream: UnixStream) {
     });
 }
 
+fn is_told_in(tree: &UiTree, row: WidgetId, words: &str) -> bool {
+    tree.children(row).iter().any(|child| {
+        let label = tree.get::<Label>(*child);
+        label.is_some_and(|label| label.text().contains(words))
+    })
+}
+
 fn waker(wake: Sender<()>) -> Arc<dyn Fn() + Send + Sync> {
     Arc::new(move || {
         let _ = wake.send(());
@@ -147,6 +168,17 @@ fn waker(wake: Sender<()>) -> Arc<dyn Fn() + Send + Sync> {
 
 impl Far {
     fn open(identity: &Path, feedback: Feedback) -> Self {
+        Self::of(HOST.into(), identity, feedback)
+    }
+
+    fn reaching(host: &FakeHost, feedback: Feedback) -> Self {
+        let reached = FarHost::reached_by(HOST.into(), Some(host.file.clone()));
+        let mut window = Self::of(reached, Path::new("/repo"), feedback);
+        window.shows(10);
+        window
+    }
+
+    fn of(host: FarHost, identity: &Path, feedback: Feedback) -> Self {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let run = directory.path().canonicalize().unwrap().join("run");
         paths::private_dir(&run).unwrap();
@@ -160,6 +192,7 @@ impl Far {
             requests: Vec::new(),
             watchers: Vec::new(),
             feedback,
+            steps: Steps::default(),
         })));
         let server = Server::start(Arc::new(session.clone()), &service).unwrap();
         let listener = UnixListener::bind(&far).unwrap();
@@ -180,7 +213,7 @@ impl Far {
             session,
             lines,
             _server: server,
-            screen: WebPreview::far(HOST.into(), link, true, wake),
+            screen: WebPreview::far(host, link, true, wake),
             text: TextStore::new(Default::default()),
             woken,
         };
@@ -265,6 +298,95 @@ impl Far {
             label.is_some_and(|label| label.text().contains(words))
         };
         self.shown(says).is_some()
+    }
+
+    fn middle_of_the_page(&self) -> Point {
+        let page = self.page();
+        Point::new(page.x + page.width / 2.0, page.y + page.height / 2.0)
+    }
+
+    fn drop_on_the_page(&mut self, files: Vec<PathBuf>) {
+        let pos = self.middle_of_the_page();
+        let data = DragData::Files(files);
+        self.send(Event::DragOver {
+            pos,
+            data: data.clone(),
+        });
+        self.send(Event::Drop { pos, data });
+    }
+
+    fn point_beside_the_middle(&mut self, right: f32) {
+        let middle = self.middle_of_the_page();
+        let pos = Point::new(middle.x + right, middle.y);
+        self.send(Event::PointerMove { pos });
+        self.screen.tree.animate(1.0, &mut self.text);
+        self.screen.prepare(WINDOW, &mut self.text);
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let file = self.directory.path().join(name);
+        std::fs::write(&file, name).unwrap();
+        file
+    }
+
+    fn given(&self) -> Vec<Request> {
+        let state = self.session.state();
+        let given = state.requests.iter().filter(|request| {
+            matches!(
+                request.inside(),
+                Request::Upload { .. }
+                    | Request::DismissChooser { .. }
+                    | Request::Restart { .. }
+                    | Request::Input {
+                        event: InputEvent::Drop { .. },
+                        ..
+                    }
+            )
+        });
+        given.cloned().collect()
+    }
+
+    fn dropped(&self) -> Vec<PathBuf> {
+        let inputs = self.session.inputs().into_iter();
+        let dropped = inputs.filter_map(|input| match input {
+            InputEvent::Drop { files, .. } => Some(files),
+            _ => None,
+        });
+        dropped.flatten().collect()
+    }
+
+    fn press_from_the_keyboard(&mut self, label: &str) {
+        let button = self.shown(|tree, id| {
+            let button = tree.get::<Button>(id);
+            button.is_some_and(|button| button.label() == label)
+        });
+        self.press_space_on(button.unwrap());
+    }
+
+    fn press_space_on(&mut self, control: WidgetId) {
+        self.screen.tree.set_focus(Some(control));
+        self.send(Event::KeyDown {
+            key: Key::Space,
+            modifiers: Modifiers::default(),
+        });
+    }
+
+    fn row_of(&self, title: &str) -> Option<WidgetId> {
+        self.shown(|tree, id| tree.get::<Pressable>(id).is_some() && is_told_in(tree, id, title))
+    }
+
+    fn row_says(&self, title: &str, words: &str) -> bool {
+        is_told_in(&self.screen.tree, self.row_of(title).unwrap(), words)
+    }
+
+    fn looks_at(&mut self, side: Option<StillSide>) {
+        self.screen.perform(Action::Show(side));
+        self.screen.sync(&mut self.text);
+    }
+
+    fn shows_the_shade(&self, shade: u8) -> bool {
+        let picture = self.screen.picture();
+        picture.is_some_and(|picture| picture.pixels[picture.pixels.len() - 4] == shade)
     }
 
     fn header(&self) -> &str {
@@ -421,4 +543,380 @@ fn a_browser_of_the_other_mac_is_searched_for_without_a_path() {
         tree.get::<TextField>(id).is_some() && tree.ancestors(id).any(|above| above == page)
     });
     assert_eq!(field, None);
+}
+
+const AWAY: &str = "studio の Noa とつながっていません";
+
+fn reported(before: &Path, after: &str) -> Feedback {
+    let mut feedback = told_by_the_agent(before.into());
+    let frame = FrozenFrame {
+        id: 4,
+        path: after.into(),
+        ..feedback.frames[0].clone()
+    };
+    feedback.annotations[0].review.after = Some(web_preview::review::After {
+        frame,
+        errors: 0,
+        failed_requests: 0,
+        comparison: None,
+    });
+    feedback
+}
+
+#[test]
+fn pictures_come_from_the_host_once_and_again_after_it_was_away() {
+    let here = tempfile::tempdir().unwrap();
+    let before = here.path().join("before.png");
+    std::fs::write(&before, picture(99)).unwrap();
+    let mut host = FakeHost::connected();
+    for (path, shade) in [(before.to_str().unwrap(), 30), ("/shots/after.png", 40)] {
+        let mut files = host.desk.files.lock().unwrap();
+        files.insert(path.into(), picture(shade));
+    }
+    let mut window = Far::reaching(&host, reported(&before, "/shots/after.png"));
+    window.session.change(|view| view.agent_waits = Some(false));
+    window.until(|window| !window.screen.state.feedback.annotations.is_empty());
+    window.screen.show_tab(FEEDBACK_TAB);
+    window.screen.perform(Action::Select(Some(1)));
+    window.looks_at(Some(StillSide::Before));
+    window.until(|window| window.shows_the_shade(30));
+    assert!(!window.says("まだ表示できません"));
+
+    host.goes_away();
+    window.looks_at(Some(StillSide::After));
+    window.until(|window| window.says(AWAY));
+    window.looks_at(Some(StillSide::Before));
+    window.until(|window| window.shows_the_shade(30));
+    host.connects_anew();
+    window.looks_at(Some(StillSide::After));
+    window.until(|window| window.shows_the_shade(40));
+    let reads = host.desk.reads.lock().unwrap().clone();
+    assert_eq!(reads, [before.to_str().unwrap(), "/shots/after.png"]);
+}
+
+#[test]
+fn a_picture_over_64_mib_is_not_fetched() {
+    let host = FakeHost::connected();
+    let mut files = host.desk.files.lock().unwrap();
+    files.insert("/shots/large.png".into(), picture(30));
+    drop(files);
+    *host.desk.claimed_size.lock().unwrap() = Some(64 * 1024 * 1024 + 1);
+    let feedback = told_by_the_agent("/shots/large.png".into());
+    let mut window = Far::reaching(&host, feedback);
+    window.until(|window| !window.screen.state.feedback.annotations.is_empty());
+    window.screen.perform(Action::Select(Some(1)));
+    window.looks_at(Some(StillSide::Before));
+    window.until(|window| window.says("large.png は 64 MiB を超えています"));
+}
+
+#[test]
+fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
+    let mut host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let (a, b) = (window.file("a.png"), window.file("b.png"));
+    host.desk.hold();
+    window.drop_on_the_page(vec![a.clone(), b]);
+    window.until(|window| window.says("studio へファイルを送っています（2 件）"));
+    assert!(window.given().is_empty());
+    host.desk.let_go();
+    window.until(|window| !window.dropped().is_empty());
+    let there = ["/stored/1/a.png", "/stored/2/b.png"].map(PathBuf::from);
+    assert_eq!(window.dropped(), there);
+    assert!(!window.says("送っています"));
+    let named = |name: &str| (name.to_owned(), name.as_bytes().to_vec());
+    let stored = host.desk.stored.lock().unwrap().clone();
+    assert_eq!(stored, [named("a.png"), named("b.png")]);
+
+    let folder = window.directory.path().to_owned();
+    window.drop_on_the_page(vec![a.clone(), folder]);
+    window.until(|window| window.says("はファイルではありません"));
+    host.goes_away();
+    window.drop_on_the_page(vec![a.clone()]);
+    window.until(|window| window.says(AWAY));
+    assert_eq!(window.given().len(), 1);
+    assert_eq!(host.desk.stored.lock().unwrap().len(), 2);
+
+    host.connects_anew();
+    window.drop_on_the_page(vec![a]);
+    window.until(|window| window.given().len() == 2);
+    assert_eq!(window.dropped()[2], Path::new("/stored/3/a.png"));
+}
+
+const GIVEN_UP: &str = "ページが操作されたため、ファイルは渡していません";
+
+#[test]
+fn a_file_is_not_given_to_what_took_the_place_where_it_was_dropped() {
+    let scroll = |window: &mut Far| {
+        window.send(Event::Wheel {
+            pos: window.middle_of_the_page(),
+            delta: Point::new(0.0, 40.0),
+            glide: false,
+        });
+        window.screen.tree.animate(1.0, &mut window.text);
+        let is_turn = |event: &InputEvent| matches!(event, InputEvent::Wheel { .. });
+        window.until(|window| window.session.inputs().iter().any(is_turn));
+    };
+    let click = |window: &mut Far| window.press_the_page();
+    let resize = |window: &mut Far| {
+        let (width, height) = (Some(390), None);
+        let request = Request::Resize { width, height };
+        window.screen.carry_out(vec![Action::Request(request)]);
+        window.screen.sync(&mut window.text);
+    };
+    let let_an_agent_write = |window: &mut Far| {
+        window.session.state().steps.steps = vec![Step {
+            seq: 1,
+            by: Speaker::Agent,
+            deed: Deed::Enter,
+            element: None,
+            url: String::new(),
+            viewport: web_preview::model::Viewport::DESKTOP,
+            outcome: StepOutcome::default(),
+            obstacle: None,
+        }];
+        window.session.change(|view| {
+            let (revision, replaying) = (1, None);
+            view.steps = Some(StepsGlance {
+                revision,
+                replaying,
+            });
+        });
+    };
+    let replay = |window: &mut Far| {
+        window.session.change(|view| {
+            let replaying = Some(Replayed { done: 1, of: 3 });
+            view.steps = Some(StepsGlance {
+                revision: 0,
+                replaying,
+            });
+        });
+    };
+    let ways: [&dyn Fn(&mut Far); 5] = [&scroll, &click, &resize, &let_an_agent_write, &replay];
+    for moves_the_page in ways {
+        let host = FakeHost::connected();
+        let mut window = Far::reaching(&host, Feedback::default());
+        let file = window.file("a.png");
+        host.desk.hold();
+        window.drop_on_the_page(vec![file.clone()]);
+        window.until(|window| window.says("送っています"));
+        moves_the_page(&mut window);
+        window.until(|window| window.says(GIVEN_UP));
+        window.screen.say(String::new());
+        host.desk.let_go();
+        window.until(|window| window.says(GIVEN_UP));
+        assert!(window.given().is_empty());
+
+        window.drop_on_the_page(vec![file]);
+        window.until(|window| !window.dropped().is_empty());
+        assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
+    }
+}
+
+#[test]
+fn the_page_hears_of_the_pointer_after_the_file_that_was_dropped_before_it_moved() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says("送っています"));
+    window.point_beside_the_middle(20.0);
+    window.point_beside_the_middle(40.0);
+    host.desk.let_go();
+    window.until(|window| window.session.inputs().len() >= 2);
+    let inputs = window.session.inputs();
+    let [
+        InputEvent::Drop { x: dropped, .. },
+        InputEvent::Move { x: last, .. },
+    ] = inputs[..]
+    else {
+        panic!("{inputs:?}");
+    };
+    assert!(last > dropped);
+    window.point_beside_the_middle(20.0);
+    window.until(|window| window.session.inputs().len() == 3);
+}
+
+#[test]
+fn the_page_hears_of_the_pointer_when_the_file_that_was_dropped_is_not_given() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let (file, folder) = (window.file("a.png"), window.directory.path().to_owned());
+    window.drop_on_the_page(vec![folder]);
+    window.point_beside_the_middle(20.0);
+    window.until(|window| window.says("はファイルではありません"));
+    window.until(|window| !window.session.inputs().is_empty());
+
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.point_beside_the_middle(40.0);
+    window.press_the_page();
+    window.until(|window| window.says(GIVEN_UP) && window.session.inputs().len() >= 4);
+    let inputs = window.session.inputs();
+    let [
+        InputEvent::Move { x: first, .. },
+        InputEvent::Move { x: second, .. },
+        InputEvent::Press { .. },
+        InputEvent::Release { .. },
+    ] = inputs[..]
+    else {
+        panic!("{inputs:?}");
+    };
+    assert!(second > first);
+}
+
+#[test]
+fn a_file_dropped_again_before_the_first_is_stored_reaches_the_page_once() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file.clone()]);
+    window.until(|window| window.says("送っています"));
+    window.press_the_page();
+    window.until(|window| window.says(GIVEN_UP));
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says("送っています"));
+    assert!(!window.says(GIVEN_UP));
+    host.desk.let_go();
+    window.until(|window| !window.dropped().is_empty());
+    window.until(|window| window.screen.pending.replies.is_empty());
+    assert!(!window.says(GIVEN_UP));
+    assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
+}
+
+#[test]
+fn a_drop_that_waits_behind_another_is_given_up_when_the_page_takes_the_first() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let (a, b) = (window.file("a.png"), window.file("b.png"));
+    host.desk.hold();
+    window.drop_on_the_page(vec![a]);
+    window.drop_on_the_page(vec![b]);
+    host.desk.let_go();
+    window.until(|window| window.screen.pending.carried.is_empty());
+    assert!(window.screen.notice.contains(GIVEN_UP));
+    window.until(|window| !window.dropped().is_empty());
+    assert_eq!(window.dropped(), [Path::new("/stored/1/a.png")]);
+}
+
+#[test]
+fn a_file_stored_across_a_cut_is_not_given_to_the_next_session() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| window.says("送っています"));
+    let attached = window.session.state().watchers.len();
+    window.cut();
+    window.until(|window| {
+        window.session.state().watchers.len() > attached && window.screen.state.view.is_some()
+    });
+    host.desk.let_go();
+    window.until(|window| window.screen.notice.contains("何も渡していません"));
+    assert!(window.given().is_empty());
+}
+
+#[test]
+fn chosen_files_go_to_the_chooser_by_the_paths_of_the_host() {
+    let mut host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    let choose = |window: &mut Far, id: u64| {
+        window.session.change(|view| {
+            view.file_chooser = Some(FileChooser {
+                id,
+                multiple: false,
+                is_for_the_window: true,
+            });
+        });
+        window.until(|window| window.screen.chooser_to_show.is_some());
+        assert_eq!(window.screen.take_file_dialogs().len(), 1);
+        let chosen = FileDialogResult::Opened(vec![file.clone()]);
+        window.screen.file_dialog_finished(chosen, &mut window.text);
+    };
+    choose(&mut window, 7);
+    window.until(|window| !window.given().is_empty());
+    let upload = Request::Upload {
+        to: UploadTo::Chooser(7),
+        files: vec!["/stored/1/a.png".into()],
+    };
+    assert_eq!(window.given(), [upload.clone()]);
+
+    host.goes_away();
+    choose(&mut window, 8);
+    window.until(|window| window.given().len() == 2);
+    let dismissal = Request::DismissChooser { id: 8 };
+    assert_eq!(window.given(), [upload, dismissal]);
+    assert!(window.screen.notice.contains(AWAY));
+}
+
+#[test]
+fn a_prompt_goes_to_a_pane_of_the_host_that_works_in_the_same_directory() {
+    let mut feedback = told_by_the_agent("/shots/3.png".into());
+    feedback.annotations[0].review = Review::default();
+    let mut host = FakeHost::connected();
+    let cwds = ["/repository", "/repo/src", "/repo"];
+    let panels = (1..).zip(cwds).map(|(id, cwd)| panel(id, cwd));
+    *host.desk.panels.lock().unwrap() = panels.collect();
+    let mut window = Far::reaching(&host, feedback);
+    window.screen.show_tab(FEEDBACK_TAB);
+    window.until(|window| window.screen.state.prompt.is_some());
+    assert!(window.says("コピーしたプロンプトにある画像のパスは、studio のものです"));
+
+    window.press_from_the_keyboard("ペインを選ぶ");
+    window.until(|window| window.says("claude #1"));
+    for title in ["claude #2", "claude #3"] {
+        assert!(window.row_says(title, "この worktree"), "{title}");
+    }
+    assert!(window.row_says("claude #1", "/repository"));
+    let row = window.row_of("claude #2").unwrap();
+    window.press_space_on(row);
+
+    host.goes_away();
+    window.press_from_the_keyboard("送信");
+    window.until(|window| window.says(AWAY));
+    assert!(host.desk.typed.lock().unwrap().is_empty());
+    host.connects_anew();
+    window.press_from_the_keyboard("送信");
+    window.until(|window| window.says("送信しました"));
+    let typed = host.desk.typed.lock().unwrap().clone();
+    assert_eq!(typed, [(2, PROMPT.to_owned()), (2, "\r".to_owned())]);
+}
+
+#[test]
+fn a_browser_is_named_by_a_path_that_the_host_has() {
+    let mut host = FakeHost::connected();
+    *host.desk.panels.lock().unwrap() = vec![panel(1, "/repo")];
+    let mut files = host.desk.files.lock().unwrap();
+    files.insert("/Applications/Chrome".into(), Vec::new());
+    drop(files);
+    let mut window = Far::reaching(&host, Feedback::default());
+    window.session.change(|view| {
+        view.phase = Phase::NoBrowser {
+            searched: vec!["/Applications".into()],
+        };
+    });
+    window.until(|window| window.says("場所は studio のパスで入力します"));
+    let page = window.screen.page_pane;
+    let field = window.shown(|tree, id| {
+        tree.get::<TextField>(id).is_some() && tree.ancestors(id).any(|above| above == page)
+    });
+    window.screen.tree.set_focus(field);
+    window.send(Event::Text("/Applications/Chro".into()));
+    window.press_from_the_keyboard("再試行");
+    window.until(|window| window.says("studio に見つかりません: /Applications/Chro"));
+    window.screen.tree.set_focus(field);
+    window.send(Event::Text("me".into()));
+    host.goes_away();
+    window.press_from_the_keyboard("再試行");
+    window.until(|window| window.says(AWAY));
+    assert!(window.given().is_empty());
+
+    host.connects_anew();
+    window.press_from_the_keyboard("再試行");
+    window.until(|window| !window.given().is_empty());
+    let browser = Some("/Applications/Chrome".into());
+    assert_eq!(window.given(), [Request::Restart { browser }.at(1)]);
 }

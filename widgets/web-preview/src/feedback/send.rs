@@ -127,8 +127,8 @@ trait Noa {
         options: SendTextOptions,
     ) -> std::result::Result<(), ClientError>;
     fn pause(&mut self, time: Duration);
-    fn is_in(&self, cwd: &Path, identity: &Path) -> bool {
-        is_of_the_worktree(cwd, identity)
+    fn is_in(&mut self, panel: &Panel, identity: &Path) -> std::result::Result<bool, ClientError> {
+        Ok(is_of_the_worktree(Path::new(&panel.cwd), identity))
     }
 }
 
@@ -140,28 +140,33 @@ fn agent_panes(noa: &mut impl Noa, identity: &Path) -> Result<Vec<AgentPane>> {
     let instance = noa.instance().to_owned();
     let panels = noa.panes().map_err(unreadable_panes)?;
     let mut worktrees: HashMap<String, bool> = HashMap::new();
-    let mut panes: Vec<AgentPane> = panels
-        .iter()
-        .filter_map(|panel| {
-            let agent = panel.agent.as_ref()?;
-            let here = *worktrees
-                .entry(panel.cwd.clone())
-                .or_insert_with(|| noa.is_in(Path::new(&panel.cwd), identity));
-            Some(AgentPane {
-                id: panel.pane_id.0,
-                instance: instance.clone(),
-                kind: agent.kind.clone().unwrap_or_default(),
-                name: panel.label.clone().unwrap_or_else(|| panel.name.clone()),
-                cwd: panel.cwd.clone(),
-                here,
-                refusal: supported_agent(panel)
-                    .and_then(|_| ready(panel))
-                    .err()
-                    .map(|error| error.message),
-            })
-        })
-        .collect();
-    panes.sort_by_key(|pane| !pane.here);
+    let mut panes = Vec::new();
+    for panel in panels.iter() {
+        let Some(agent) = &panel.agent else {
+            continue;
+        };
+        let here = match worktrees.get(&panel.cwd) {
+            Some(here) => *here,
+            None => {
+                let here = noa.is_in(panel, identity).map_err(unreadable_panes)?;
+                worktrees.insert(panel.cwd.clone(), here);
+                here
+            }
+        };
+        panes.push(AgentPane {
+            id: panel.pane_id.0,
+            instance: instance.clone(),
+            kind: agent.kind.clone().unwrap_or_default(),
+            name: panel.label.clone().unwrap_or_else(|| panel.name.clone()),
+            cwd: panel.cwd.clone(),
+            here,
+            refusal: supported_agent(panel)
+                .and_then(|_| ready(panel))
+                .err()
+                .map(|error| error.message),
+        });
+    }
+    panes.sort_by_key(|pane: &AgentPane| !pane.here);
     Ok(panes)
 }
 
@@ -728,12 +733,48 @@ impl Noa for RunningNoa {
         thread::sleep(time);
     }
 
-    fn is_in(&self, cwd: &Path, identity: &Path) -> bool {
+    fn is_in(&mut self, panel: &Panel, identity: &Path) -> std::result::Result<bool, ClientError> {
+        let cwd = Path::new(&panel.cwd);
         match &self.place {
-            Place::Here { .. } => is_of_the_worktree(cwd, identity),
-            Place::AtTheHost(_) => cwd.starts_with(identity),
+            Place::Here { .. } => Ok(is_of_the_worktree(cwd, identity)),
+            Place::AtTheHost(_) => is_of_the_worktree_there(&mut self.client, panel, identity),
         }
     }
+}
+
+fn is_of_the_worktree_there(
+    host: &mut Client,
+    panel: &Panel,
+    identity: &Path,
+) -> std::result::Result<bool, ClientError> {
+    match worktree_top_within(identity, host, panel) {
+        Ok(top) => Ok(top.is_some_and(|top| top == identity)),
+        Err(ClientError::Rpc { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn worktree_top_within(
+    identity: &Path,
+    host: &mut Client,
+    panel: &Panel,
+) -> std::result::Result<Option<PathBuf>, ClientError> {
+    let pane = panel.pane_id.0;
+    let directory = host.stat_file(pane, &panel.cwd)?;
+    let Some(real) = directory.and_then(|directory| directory.real_path) else {
+        return Ok(None);
+    };
+    for above in Path::new(&real)
+        .ancestors()
+        .take_while(|above| above.starts_with(identity))
+    {
+        let marks_a_worktree = above.join(".git");
+        let found = host.stat_file(pane, &marks_a_worktree.to_string_lossy())?;
+        if found.is_some() {
+            return Ok(Some(above.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]

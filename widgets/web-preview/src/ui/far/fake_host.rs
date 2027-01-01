@@ -27,12 +27,19 @@ pub struct Desk {
     pub panels: Mutex<Vec<Panel>>,
     pub typed: Mutex<Vec<(u64, String)>>,
     pub parts: Mutex<usize>,
+    pub links: Mutex<HashMap<String, String>>,
+    pub tells_no_real_path: Mutex<bool>,
     pub connections: Mutex<usize>,
     is_held: Mutex<bool>,
     let_go: Condvar,
 }
 
 impl Desk {
+    pub fn has_worktrees(&self, tops: impl IntoIterator<Item = &'static str>) {
+        let marks = tops.into_iter().map(|top| (format!("{top}/.git"), vec![]));
+        self.files.lock().unwrap().extend(marks);
+    }
+
     pub fn hold(&self) {
         *self.is_held.lock().unwrap() = true;
     }
@@ -172,11 +179,19 @@ impl HostFiles for Files {
             return Err(IpcError::UnknownPane);
         }
         let files = self.desk.files.lock().unwrap();
-        Ok(files.get(path).map(|content| HostFile {
-            kind: HostFileKind::File,
+        let (kind, size) = match files.get(path) {
+            Some(content) => (HostFileKind::File, content.len() as u64),
+            None if panels.iter().any(|panel| panel.cwd == path) => (HostFileKind::Directory, 0),
+            None => return Ok(None),
+        };
+        let links = self.desk.links.lock().unwrap();
+        let real_path = links.get(path).cloned().unwrap_or_else(|| path.into());
+        Ok(Some(HostFile {
+            kind,
             open_refused: false,
             path: path.into(),
-            size: content.len() as u64,
+            real_path: (!*self.desk.tells_no_real_path.lock().unwrap()).then_some(real_path),
+            size,
         }))
     }
 
@@ -243,7 +258,7 @@ impl FakeHost {
         host
     }
 
-    fn write(&self, socket: Option<PathBuf>, token: &str) {
+    fn write(&self, socket: Option<PathBuf>, token: Option<&str>) {
         let written = serde_json::json!({"version": 1, "socket": socket, "token": token});
         let next = self.directory.path().join("next.json");
         std::fs::write(&next, written.to_string()).unwrap();
@@ -251,7 +266,7 @@ impl FakeHost {
     }
 
     pub fn goes_away(&mut self) {
-        self.write(None, "");
+        self.write(None, None);
         self.server = None;
     }
 
@@ -280,7 +295,7 @@ impl FakeHost {
             }
         });
         self.server = Some(server);
-        self.write(Some(socket), &token);
+        self.write(Some(socket), Some(&token));
     }
 }
 

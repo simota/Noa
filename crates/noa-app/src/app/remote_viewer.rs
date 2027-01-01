@@ -579,9 +579,11 @@ impl RemoteViewer {
         settings: impl Fn() -> Settings + Send + 'static,
         events: EventSink,
     ) -> Self {
+        let runtime_directory = settings().runtime_directory;
         let launch = move |_: &RemoteHub, notices| Ok(start_viewer(settings(), notices));
         let mut viewer = Self::with(Box::new(launch), KEEP_UNUSED_LINK, events);
         viewer.hub = Some(hub);
+        viewer.runtime_directory = runtime_directory;
         viewer
     }
 

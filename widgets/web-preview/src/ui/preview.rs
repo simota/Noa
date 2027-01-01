@@ -405,6 +405,7 @@ impl Pointer {
             map: self.map,
             is_covered: self.is_covered,
             is_hidden: self.is_hidden,
+            has_ended_a_composition: self.has_ended_a_composition,
             down,
             told: std::mem::take(&mut self.told),
             ..Self::default()
@@ -2232,6 +2233,11 @@ impl Preview {
 
     pub(super) fn end_the_session_of_the_input_method(&self) {
         self.surface.end_the_session_of_the_input_method();
+    }
+
+    #[cfg(test)]
+    pub(super) fn sessions_of_the_input_method_ended(&self) -> usize {
+        self.surface.sessions_ended()
     }
 }
 

@@ -29,7 +29,7 @@ struct Written {
     #[serde(default)]
     socket: Option<PathBuf>,
     #[serde(default)]
-    token: String,
+    token: Option<String>,
 }
 
 pub(crate) struct Access {
@@ -78,10 +78,8 @@ impl HostNoa {
         if written.version != VERSION {
             return Err(unreadable("対応していない版です"));
         }
-        Ok(Access {
-            socket: written.socket.ok_or_else(away)?,
-            token: written.token,
-        })
+        let (socket, token) = written.socket.zip(written.token).ok_or_else(away)?;
+        Ok(Access { socket, token })
     }
 
     pub(crate) fn connect<const SCOPES: usize>(&self, scopes: [&str; SCOPES]) -> Result<Client> {
@@ -302,8 +300,11 @@ mod tests {
             assert_eq!(access.socket, Path::new(socket));
             assert_eq!(access.token, token);
         }
-        fs::write(&file, r#"{"version":1,"socket":null,"token":"x"}"#).unwrap();
-        assert_eq!(refusal(&noa), away);
+        for token in [r#""x""#, "null"] {
+            let written = format!(r#"{{"version":1,"socket":null,"token":{token}}}"#);
+            fs::write(&file, written).unwrap();
+            assert_eq!(refusal(&noa), away);
+        }
     }
 
     #[test]

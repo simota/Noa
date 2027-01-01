@@ -79,6 +79,9 @@ impl HostFiles for RemoteFiles {
         Ok(Some(HostFile {
             kind: kind_of(&metadata),
             open_refused: openable_file_link(&path).is_err(),
+            real_path: fs::canonicalize(&path)
+                .ok()
+                .and_then(|real| real.into_os_string().into_string().ok()),
             path: path_text(path)?,
             size: metadata.len(),
         }))

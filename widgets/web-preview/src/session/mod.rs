@@ -33,6 +33,7 @@ pub trait Session: Send + Sync {
     fn submit(&self, request: Request, origin: Origin) -> mpsc::Receiver<Result<Answer>>;
     fn attach(&self, outbox: Arc<Outbox>) -> u64;
     fn detach(&self, watcher: u64);
+    fn expect_a_window_to_come_back(&self);
     fn ended(&self) -> Option<String>;
 }
 

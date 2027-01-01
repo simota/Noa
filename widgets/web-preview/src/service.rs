@@ -554,6 +554,7 @@ impl Peer {
 
     fn read(&self, due: Sender<Due>) {
         let mut attached: Option<(u64, Arc<Outbox>)> = None;
+        let mut comes_back = false;
         let mut input = ReadBefore {
             stream: &self.stream,
             deadline: Some(Instant::now() + FIRST_MESSAGE_LIMIT),
@@ -568,8 +569,14 @@ impl Peer {
                     }
                     continue;
                 }
-                Ok(ClientMessage::Request { id, request, .. }) => {
+                Ok(ClientMessage::Request {
+                    id,
+                    request,
+                    comes_back_after_a_cut,
+                    ..
+                }) => {
                     if request == Request::Attach && attached.is_none() {
+                        comes_back = comes_back_after_a_cut;
                         let outbox = Outbox::new();
                         attached = Some((self.session.attach(outbox.clone()), outbox.clone()));
                         let _ = due.send(Due::Events(outbox));
@@ -592,6 +599,9 @@ impl Peer {
             }
         }
         if let Some((watcher, _)) = attached {
+            if comes_back {
+                self.session.expect_a_window_to_come_back();
+            }
             self.session.detach(watcher);
         }
     }
@@ -785,6 +795,7 @@ mod tests {
                 id,
                 protocol_version: PROTOCOL_VERSION,
                 request,
+                comes_back_after_a_cut: false,
             });
         }
 
@@ -896,6 +907,8 @@ mod tests {
         fn detach(&self, _watcher: u64) {
             self.0.lock().unwrap().has_been_left = true;
         }
+
+        fn expect_a_window_to_come_back(&self) {}
 
         fn ended(&self) -> Option<String> {
             self.0.lock().unwrap().ended.clone()
@@ -1054,6 +1067,7 @@ mod tests {
                     id: 1,
                     protocol_version: PROTOCOL_VERSION,
                     request: Request::Status,
+                    comes_back_after_a_cut: false,
                 },
                 &[],
             );
@@ -1286,6 +1300,8 @@ mod tests {
         fn detach(&self, watcher: u64) {
             self.held.detach(watcher);
         }
+
+        fn expect_a_window_to_come_back(&self) {}
 
         fn ended(&self) -> Option<String> {
             self.held.ended()

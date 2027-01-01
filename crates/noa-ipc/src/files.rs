@@ -30,6 +30,8 @@ pub struct HostFile {
     pub kind: HostFileKind,
     pub open_refused: bool,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_path: Option<String>,
     pub size: u64,
 }
 

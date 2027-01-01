@@ -41,7 +41,9 @@ impl Place {
         let mut command = Command::new(program);
         command
             .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("HOME", home);
+            .env("HOME", home)
+            .env("NOA_WEB_PREVIEW_BROWSER", "/no/browser")
+            .env("NOA_WEB_PREVIEW_RUNTIME_DIR", self.directory.path());
         command
     }
 
@@ -51,7 +53,6 @@ impl Place {
         self.isolated(CONTROL)
             .arg("bridge")
             .arg(argument)
-            .env("NOA_WEB_PREVIEW_RUNTIME_DIR", self.directory.path())
             .env("NOA_WEB_PREVIEW_STATE_DIR", state)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -89,6 +90,31 @@ impl Place {
         assert_eq!(printed.as_object().unwrap().len(), 2);
         printed["error"].as_str().unwrap().to_owned()
     }
+}
+
+struct Process {
+    pid: u32,
+    parent: u32,
+    command: String,
+}
+
+fn processes() -> Vec<Process> {
+    let mut ps = Command::new("ps");
+    let listed = ps
+        .args(["-A", "-ww", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let process = |line: &str| {
+        let (pid, rest) = line.trim_start().split_once(' ')?;
+        let (parent, command) = rest.trim_start().split_once(' ')?;
+        Some(Process {
+            pid: pid.parse().ok()?,
+            parent: parent.parse().ok()?,
+            command: command.to_owned(),
+        })
+    };
+    listed.lines().filter_map(process).collect()
 }
 
 fn ended(mut bridge: Child) -> ExitStatus {
@@ -269,4 +295,30 @@ fn a_service_that_cannot_start_is_an_error_line() {
     std::fs::write(&no_directory, "").unwrap();
     let told = place.refusal(&place.repo, &no_directory);
     assert!(told.contains("開始できませんでした"), "{told}");
+}
+
+#[test]
+fn a_service_is_no_descendant_of_the_connection_that_started_it() {
+    let place = Place::new();
+    let mut bridge = place.bridge(&place.repo, &place.directory.path().join("state"));
+    let mut line = String::new();
+    let mut output = BufReader::new(bridge.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    let greeting: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(greeting, json!({"version": 1, "identity": place.repo}));
+
+    let all = processes();
+    let mut close = place.isolated(CONTROL);
+    close.arg("close").arg("--repo").arg(&place.repo);
+    assert!(close.status().unwrap().success());
+    let started_by = bridge.id();
+    assert!(ended(bridge).success());
+
+    let served = format!("serve --repo={}", place.repo.display());
+    let service = all.iter().find(|it| it.command.ends_with(&served)).unwrap();
+    let mut above = Some(service);
+    while let Some(process) = above {
+        assert_ne!(process.parent, started_by, "{}", process.command);
+        above = all.iter().find(|it| it.pid == process.parent);
+    }
 }

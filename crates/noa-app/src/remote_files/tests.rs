@@ -201,6 +201,22 @@ fn a_file_has_one_path_however_it_is_written() {
 }
 
 #[test]
+fn a_stat_tells_where_the_links_on_the_way_lead() {
+    let place = Place::new();
+    let pane = place.pane();
+    fs::create_dir_all(place.work("app")).unwrap();
+    fs::create_dir_all(place.work("lib/src")).unwrap();
+    symlink(place.work("lib/src"), place.work("app/shared")).unwrap();
+    let mut files = place.files_of(&pane);
+    let link = place.work("app/shared");
+    let found = files.stat(pane.id, link.to_str().unwrap());
+    let found = found.unwrap().unwrap();
+    assert_eq!(found.path, link.to_str().unwrap());
+    let real = place.0.canonicalize().unwrap().join("work/lib/src");
+    assert_eq!(found.real_path.as_deref(), real.to_str());
+}
+
+#[test]
 fn a_stat_says_what_a_click_at_the_host_would_refuse_to_open() {
     let place = Place::new();
     let pane = place.pane();

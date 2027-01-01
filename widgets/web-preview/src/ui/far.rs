@@ -173,6 +173,8 @@ impl Session for FarSession {
 
     fn detach(&self, _watcher: u64) {}
 
+    fn expect_a_window_to_come_back(&self) {}
+
     fn ended(&self) -> Option<String> {
         None
     }
@@ -716,6 +718,42 @@ fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
     assert_eq!(window.dropped()[2], Path::new("/stored/3/a.png"));
 }
 
+#[test]
+fn a_file_dropped_during_a_composition_enters_its_text_and_ends_it_once() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    window.press_the_page();
+    window.send(Event::Composition {
+        text: "にほ".into(),
+        cursor: None,
+    });
+    let ended_before = window
+        .screen
+        .panels
+        .preview
+        .sessions_of_the_input_method_ended();
+    window.drop_on_the_page(vec![file]);
+    window.until(|window| !window.dropped().is_empty());
+    window.send(Event::Text("。".into()));
+    let entered = |window: &Far| -> Vec<String> {
+        let inputs = window.session.inputs().into_iter();
+        let entered = inputs.filter_map(|input| match input {
+            InputEvent::Insert { text } => Some(text),
+            _ => None,
+        });
+        entered.collect()
+    };
+    window.until(|window| entered(window).len() >= 2);
+    assert_eq!(entered(&window), ["にほ", "。"]);
+    let ended = window
+        .screen
+        .panels
+        .preview
+        .sessions_of_the_input_method_ended();
+    assert_eq!(ended, ended_before + 1);
+}
+
 fn key(key: Key) -> Event {
     let modifiers = Modifiers::on_apple();
     Event::KeyDown { key, modifiers }
@@ -1153,6 +1191,7 @@ fn a_prompt_goes_to_a_pane_of_the_host_that_works_in_the_same_directory() {
     let cwds = ["/repository", "/repo/src", "/repo"];
     let panels = (1..).zip(cwds).map(|(id, cwd)| panel(id, cwd));
     *host.desk.panels.lock().unwrap() = panels.collect();
+    host.desk.has_worktrees(["/repo"]);
     let mut window = Far::reaching(&host, feedback);
     window.screen.show_tab(FEEDBACK_TAB);
     window.until(|window| window.screen.state.prompt.is_some());
@@ -1179,6 +1218,60 @@ fn a_prompt_goes_to_a_pane_of_the_host_that_works_in_the_same_directory() {
     window.until(|window| window.says("送信しました"));
     let typed = host.desk.typed.lock().unwrap().clone();
     assert_eq!(typed, [(2, PROMPT.to_owned()), (2, "\r".to_owned())]);
+}
+
+fn panes_of_this_worktree<const N: usize>(host: &FakeHost, cwds: [&str; N]) -> [bool; N] {
+    let panels = (1..).zip(cwds).map(|(id, cwd)| panel(id, cwd));
+    *host.desk.panels.lock().unwrap() = panels.collect();
+    let mut feedback = told_by_the_agent("/shots/3.png".into());
+    feedback.annotations[0].review = Review::default();
+    let mut window = Far::reaching(host, feedback);
+    window.screen.show_tab(FEEDBACK_TAB);
+    window.until(|window| window.screen.state.prompt.is_some());
+    window.press_from_the_keyboard("ペインを選ぶ");
+    window.until(|window| window.says("claude #1"));
+    let mut id = 0;
+    cwds.map(|cwd| {
+        id += 1;
+        let title = format!("claude #{id}");
+        let is_here = window.row_says(&title, "この worktree");
+        assert_ne!(is_here, window.row_says(&title, cwd), "{cwd}");
+        is_here
+    })
+}
+
+#[test]
+fn a_pane_in_a_worktree_inside_this_one_is_of_another() {
+    let host = FakeHost::connected();
+    let cwds = ["/repo/vendor/lib", "/repo/vendor/lib/src", "/repo/src"];
+    assert_eq!(panes_of_this_worktree(&host, cwds), [false, false, false]);
+    host.desk.has_worktrees(["/repo", "/repo/vendor/lib"]);
+    assert_eq!(panes_of_this_worktree(&host, cwds), [false, false, true]);
+}
+
+#[test]
+fn a_pane_behind_a_link_is_of_the_worktree_that_the_link_leads_to() {
+    let host = FakeHost::connected();
+    host.desk.has_worktrees(["/repo", "/repo/sub", "/lib"]);
+    let links = [("/repo/shared", "/lib/src"), ("/link", "/repo/src")];
+    let links = links.map(|(link, real)| (link.to_owned(), real.to_owned()));
+    host.desk.links.lock().unwrap().extend(links);
+    let cwds = ["/repo/src", "/repo/sub/src", "/repo/shared", "/link"];
+    assert_eq!(
+        panes_of_this_worktree(&host, cwds),
+        [true, false, false, true]
+    );
+}
+
+#[test]
+fn no_pane_of_a_host_that_tells_no_real_path_is_of_this_worktree() {
+    let host = FakeHost::connected();
+    host.desk.has_worktrees(["/repo"]);
+    *host.desk.tells_no_real_path.lock().unwrap() = true;
+    assert_eq!(
+        panes_of_this_worktree(&host, ["/repo", "/repo/src"]),
+        [false, false]
+    );
 }
 
 #[test]

@@ -1264,3 +1264,61 @@ fn input_of_a_new_attach_of_the_operating_device_waits_until_the_host_has_heard_
     assert_eq!(host.panes[0].next_input(), b"b");
     assert_eq!(host.who_serves(0), ServedBy::Host);
 }
+
+const ASK_BACKGROUND: &[u8] = b"\x1b]11;?\x07";
+
+impl Host {
+    fn clipboard_asks(&self, pane: usize) -> usize {
+        let mut terminal = self.panes[pane].terminal.lock();
+        terminal.osc52_policy.allow_read = true;
+        noa_vt::Stream::new().feed(ASKS, &mut *terminal);
+        terminal.take_pending_clipboard_writes().len()
+            + terminal.take_pending_clipboard_reads().len()
+            + terminal.take_pending_kitty_clipboard().len()
+    }
+}
+
+#[test]
+fn a_silent_ui_thread_leaves_no_asks_of_a_former_attach_to_its_successor() {
+    for (by_address, takes_over) in [(true, true), (false, true), (true, false)] {
+        let host = Host::with_panes(1);
+        let office = Device::named("office");
+        let (_server, mut former) = host.serve(&office);
+        let id = host.panes[0].ipc_id;
+        let of_the_host = host.answers_to(0, ASK_BACKGROUND);
+        let mut raw = former.attach(id).unwrap();
+        former.take_asks(id, &told(5)).unwrap();
+        raw.send_raw(b"a").unwrap();
+        host.panes[0].next_input();
+        assert_ne!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        let (_second_server, mut successor) = if by_address {
+            host.serve_by_address()
+        } else {
+            host.serve(&office)
+        };
+
+        let mut stalled = host.tab.lock();
+        let reservation = if takes_over {
+            successor.reserve_attach_takeover(id).unwrap()
+        } else {
+            former.detach(id).unwrap();
+            successor.reserve_attach(id).unwrap()
+        };
+        if takes_over {
+            assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        }
+        let mut raw = successor.open_reserved_attach(id, &reservation).unwrap();
+        let input: &[u8] = if by_address { b"b" } else { b"\x1b[I" };
+        raw.send_raw(input).unwrap();
+        assert_eq!(host.panes[0].next_input(), input);
+        assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        assert_eq!(host.clipboard_asks(0), 3);
+
+        assert!(stalled.side.take_back());
+        stalled.lay_out();
+        assert!(stalled.side.hand_to(&office.viewer.name, [].into_iter()));
+        stalled.lay_out();
+        assert_eq!(host.answers_to(0, ASK_BACKGROUND), of_the_host);
+        assert_eq!(host.clipboard_asks(0), 3);
+    }
+}

@@ -30,7 +30,7 @@ use noa_remote::device::DeviceName;
 
 use crate::app::{OpenSessions, ViewerAct, ViewerDevice};
 use crate::events::UserEvent;
-use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
+use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap, TakenAsks};
 use crate::remote_files::RemoteFiles;
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
 
@@ -232,10 +232,13 @@ impl IpcAttachPane {
         // This is the seed/live ordering boundary: the io thread also takes
         // this Terminal lock before parsing bytes and cloning the raw sink.
         // No socket or backpressured channel send occurs in this section.
-        let terminal = self.terminal.lock();
-        self.raw_output
+        let mut terminal = self.terminal.lock();
+        let seed = self
+            .raw_output
             .register_and_seed(generation, output, &terminal)
-            .map_err(|()| IpcError::PaneClosed)
+            .map_err(|()| IpcError::PaneClosed)?;
+        self.raw_output.end_asks_before(generation, &mut terminal);
+        Ok(seed)
     }
 
     fn write(&self, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
@@ -270,6 +273,8 @@ impl IpcAttachPane {
 
     fn hand_over(&self, successor: u64) -> Result<(), IpcError> {
         self.raw_output.hand_over(successor);
+        self.raw_output
+            .end_asks_before(successor, &mut self.terminal.lock());
         self.validate()
     }
 
@@ -700,12 +705,14 @@ impl IpcBackend for AppIpcBackend {
         let Some(viewer) = &self.viewer else {
             return Err(IpcError::Unsupported("take_asks"));
         };
-        self.resolve_attach_pane(pane)?.validate()?;
+        let attach = self.resolve_attach_pane(pane)?;
+        attach.validate()?;
+        let asks = TakenAsks::new(attach.raw_output, generation, answer_colors(colors));
         self.submit(IpcActionKind::ViewerAct {
             pane,
             generation,
             viewer: viewer.clone(),
-            act: ViewerAct::TakesAsks(Arc::new(answer_colors(colors))),
+            act: ViewerAct::TakesAsks(Arc::new(asks)),
         })
         .map(|_| ())
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use noa_grid::Terminal;
+use noa_grid::{AnswerColors, Terminal};
 use noa_ipc::AttachOutputSender;
 use noa_pty::WriteGate;
 use noa_vt::SharedParser;
@@ -43,6 +43,7 @@ struct RawAttachState {
     closed: bool,
     newest_ended_generation: u64,
     heard_generation: Option<u64>,
+    asks_taken_by: Option<u64>,
     active: Option<ActiveAttach>,
 }
 
@@ -199,6 +200,14 @@ impl RawAttachTap {
         self.state.lock().is_active(generation)
     }
 
+    pub(crate) fn end_asks_before(&self, generation: u64, terminal: &mut Terminal) {
+        let taken = &mut self.state.lock().asks_taken_by;
+        if taken.take_if(|taker| *taker < generation).is_some() {
+            terminal.set_serves_clipboard(true);
+            terminal.set_answer_colors(None);
+        }
+    }
+
     pub(crate) fn note_heard(&self, generation: u64) {
         self.state.lock().heard_generation = Some(generation);
     }
@@ -243,6 +252,48 @@ impl RawAttachTap {
         self.register_output_and_seed(generation, output, terminal)
     }
 }
+
+pub(crate) struct TakenAsks {
+    tap: RawAttachTap,
+    generation: u64,
+    colors: Arc<AnswerColors>,
+}
+
+impl TakenAsks {
+    pub(crate) fn new(tap: RawAttachTap, generation: u64, colors: AnswerColors) -> Self {
+        Self {
+            tap,
+            generation,
+            colors: Arc::new(colors),
+        }
+    }
+
+    pub(crate) fn hand_over(&self, terminal: &mut Terminal) {
+        let mut state = self.tap.state.lock();
+        if state.admits(self.generation) {
+            state.asks_taken_by = Some(self.generation);
+            terminal.set_serves_clipboard(false);
+            terminal.set_answer_colors(Some(Arc::clone(&self.colors)));
+        }
+    }
+}
+
+impl std::fmt::Debug for TakenAsks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakenAsks")
+            .field("generation", &self.generation)
+            .field("colors", &self.colors)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for TakenAsks {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for TakenAsks {}
 
 pub(super) struct RawAttachSink {
     generation: u64,

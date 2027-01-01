@@ -1454,7 +1454,7 @@ pub(super) struct Surface {
     /// allocations and skip clean-row copies when the viewport is unchanged.
     pub(super) snapshot_recycle: noa_render::FrameSnapshotRecycle,
     drawn_dimmed: bool,
-    asks_handed_over: Option<Arc<noa_grid::AnswerColors>>,
+    asks_handed_over: Option<Arc<crate::io_thread::TakenAsks>>,
     /// Mirrors `Terminal::has_kitty_animation` without needing the terminal
     /// lock to read it: cloned once from `Terminal::kitty_animation_flag` at
     /// surface creation, kept in sync by `noa-grid` on every Kitty graphics
@@ -1871,7 +1871,7 @@ impl Surface {
         }
     }
 
-    pub(super) fn hand_over_asks(&mut self, to: Option<&Arc<noa_grid::AnswerColors>>) {
+    pub(super) fn hand_over_asks(&mut self, to: Option<&Arc<crate::io_thread::TakenAsks>>) {
         let is_unchanged = match (&self.asks_handed_over, to) {
             (Some(before), Some(now)) => Arc::ptr_eq(before, now),
             (before, now) => before.is_none() && now.is_none(),
@@ -1881,8 +1881,12 @@ impl Surface {
         }
         self.asks_handed_over = to.cloned();
         let mut terminal = self.terminal.lock();
-        terminal.set_serves_clipboard(to.is_none());
-        terminal.set_answer_colors(to.cloned());
+        if let Some(asks) = to {
+            asks.hand_over(&mut terminal);
+        } else {
+            terminal.set_serves_clipboard(true);
+            terminal.set_answer_colors(None);
+        }
     }
 
     pub(super) fn posts_notices(&self) -> bool {

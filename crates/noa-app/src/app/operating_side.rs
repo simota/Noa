@@ -6,11 +6,11 @@ pub(super) mod tests;
 
 use std::sync::Weak;
 
-use noa_grid::AnswerColors;
 use noa_ipc::IpcError;
 use noa_remote::device::DeviceName;
 
 use super::*;
+use crate::io_thread::TakenAsks;
 use crate::ipc_bridge::IpcAttachPane;
 
 #[derive(Clone, Debug)]
@@ -38,14 +38,14 @@ pub(crate) enum ViewerAct {
     Typed,
     TookOver,
     Wants(GridSize),
-    TakesAsks(Arc<AnswerColors>),
+    TakesAsks(Arc<TakenAsks>),
 }
 
 pub(super) struct Hold {
     viewer: ViewerDevice,
     generation: u64,
     wants: Option<GridSize>,
-    takes_asks: Option<Arc<AnswerColors>>,
+    takes_asks: Option<Arc<TakenAsks>>,
 }
 
 struct Operator {
@@ -64,7 +64,7 @@ impl OperatingSide {
         self.operator.as_ref().map(|operator| &operator.device)
     }
 
-    pub(super) fn asks_taken_on(&self, pane: PaneId) -> Option<&Arc<AnswerColors>> {
+    pub(super) fn asks_taken_on(&self, pane: PaneId) -> Option<&Arc<TakenAsks>> {
         let hold = self.holds.get(&pane)?;
         let operates = self.operator() == Some(&hold.viewer.name);
         hold.takes_asks.as_ref().filter(|_| operates)
@@ -122,8 +122,8 @@ impl OperatingSide {
                 hold.wants = Some(*size);
                 false
             }
-            ViewerAct::TakesAsks(colors) => {
-                hold.takes_asks = Some(Arc::clone(colors));
+            ViewerAct::TakesAsks(asks) => {
+                hold.takes_asks = Some(Arc::clone(asks));
                 false
             }
         };

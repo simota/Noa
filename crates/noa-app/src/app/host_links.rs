@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -27,12 +27,14 @@ use parking_lot::Mutex;
 use winit::window::WindowId;
 
 use super::App;
-use super::input_ops::{PATH_PROBE_CACHE_CAP, PATH_PROBE_TTL, PathUnderPointer};
+use super::input_ops::{PATH_PROBE_CACHE_CAP, PATH_PROBE_TTL, hover_range, path_hover_range};
 use super::remote_viewer::first_line;
 use super::state::{Surface, SurfaceTransport, ToastKind};
 use crate::events::{HostFileEvent, UserEvent, WrittenPath};
 use crate::ipc_bridge::EventSink;
-use crate::link_open::{HostFileLink, open_path_blocking, openable_file_link};
+use crate::link_open::{
+    HostFileLink, LinkTarget, open_path_blocking, openable_file_link, uri_target,
+};
 use crate::remote_attach::{LinkAccess, is_another_instance};
 use crate::remote_files::log_failure;
 use crate::split_tree::PaneId;
@@ -101,9 +103,49 @@ impl Drop for Errand {
     }
 }
 
+type FileOnDevice = (DeviceName, String);
+
+#[derive(Default)]
+struct Claim {
+    all: Arc<Mutex<HashSet<FileOnDevice>>>,
+    files: Vec<FileOnDevice>,
+}
+
+impl Claim {
+    fn takes(&mut self, file: &FileOnDevice) -> bool {
+        if self.files.contains(file) {
+            return true;
+        }
+        let is_free = self.all.lock().insert(file.clone());
+        if is_free {
+            self.files.push(file.clone());
+        }
+        is_free
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut all = self.all.lock();
+        for file in &self.files {
+            all.remove(file);
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Pointed {
+    Uri(String),
+    Path {
+        written: WrittenPath,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+}
+
 struct Answer {
     file: Option<HostFile>,
-    at: Instant,
+    good_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -111,17 +153,19 @@ pub(super) struct HostLinks {
     answers: HashMap<WrittenPath, Answer>,
     asking: Option<(WrittenPath, Errand)>,
     waiting: Option<WrittenPath>,
-    underlined: Option<WrittenPath>,
+    pointed: Option<(HoverLink, Pointed)>,
     fetches: HashMap<String, Errand>,
 }
 
 impl HostLinks {
     fn is_file(&mut self, written: &WrittenPath, now: Instant) -> bool {
         let answer = self.answers.get(written);
-        let is_fresh = answer.is_some_and(|answer| now.duration_since(answer.at) < PATH_PROBE_TTL);
+        let good_until = answer.and_then(|answer| answer.good_until);
+        let is_fresh = good_until.is_some_and(|until| now < until);
         let is_asked = self.asking.as_ref().is_some_and(|(it, _)| it == written);
         self.waiting = (!is_fresh && !is_asked).then(|| written.clone());
-        answer.is_some_and(|answer| answer.file.is_some())
+        let file = answer.and_then(|answer| answer.file.as_ref());
+        file.is_some_and(|file| file.kind == HostFileKind::File)
     }
 
     fn ask_next(&mut self, pane: PaneId, host: &HostPane, events: &EventSink) {
@@ -144,8 +188,7 @@ impl HostLinks {
                 .unwrap_or_else(|problem| {
                     log::debug!("{}: {}: {problem}", host.device, written.path);
                     None
-                })
-                .filter(|file| file.kind == HostFileKind::File);
+                });
             events(UserEvent::HostFile(HostFileEvent::Answered {
                 pane,
                 written,
@@ -159,7 +202,16 @@ impl HostLinks {
         if self.answers.len() >= PATH_PROBE_CACHE_CAP {
             self.answers.clear();
         }
-        self.answers.insert(written, Answer { file, at });
+        let good_until = Some(at + PATH_PROBE_TTL);
+        self.answers.insert(written, Answer { file, good_until });
+    }
+
+    fn doubt(&mut self, path: &str) {
+        for answer in self.answers.values_mut() {
+            if answer.file.as_ref().is_some_and(|file| file.path == path) {
+                answer.good_until = None;
+            }
+        }
     }
 }
 
@@ -171,39 +223,82 @@ enum Heard {
     Problem(String),
 }
 
-fn written(under: &PathUnderPointer) -> WrittenPath {
-    WrittenPath {
-        cwd: under.cwd.clone(),
-        path: under.found.path.clone(),
-    }
-}
-
 impl Surface {
-    fn host_path_under_pointer(&mut self, now: Instant) -> Option<HoverLink> {
-        self.host_links.underlined = None;
-        let under = self.path_under_pointer()?;
-        let written = written(&under);
-        if !self.host_links.is_file(&written, now) {
-            return None;
+    fn pointed_link(&self, with_osc8: bool) -> Option<(HoverLink, Pointed)> {
+        let cell = self.last_mouse_cell?;
+        let terminal = self.terminal.lock();
+        let line = terminal.active().visible_logical_line(cell.y)?;
+        let hyperlink = line
+            .row()
+            .cells
+            .get(usize::from(cell.x))
+            .and_then(|cell| cell.hyperlink);
+        if let Some(id) = hyperlink.filter(|_| with_osc8) {
+            let uri = terminal.hyperlinks.get(id.get())?.uri.clone();
+            return Some((HoverLink::Registry(id.get()), Pointed::Uri(uri)));
         }
-        self.host_links.underlined = Some(written);
-        Some(under.range)
+        if let Some(url) = line.url_at(cell.x) {
+            let (start, end) = ((url.start_row, url.start_x), (url.end_row, url.end_x));
+            return Some((hover_range(&line, start, end), Pointed::Uri(url.uri)));
+        }
+        let found = line.path_at(cell.x)?;
+        let range = path_hover_range(&line, &found);
+        let written = WrittenPath {
+            cwd: terminal.cwd.clone(),
+            path: found.path,
+        };
+        let (line, column) = (found.line, found.column);
+        Some((
+            range,
+            Pointed::Path {
+                written,
+                line,
+                column,
+            },
+        ))
     }
 
-    pub(super) fn underlined_host_file(&self) -> Option<HostFileLink> {
-        let under = self.path_under_pointer()?;
-        let written = written(&under);
-        if self.hover_link != Some(under.range)
-            || self.host_links.underlined.as_ref() != Some(&written)
-        {
-            return None;
+    fn hover_mirrored_link(&mut self, with_osc8: bool, now: Instant) -> Option<HoverLink> {
+        let pointed = self.pointed_link(with_osc8);
+        self.host_links.pointed.clone_from(&pointed);
+        let (drawn, pointed) = pointed?;
+        match pointed {
+            Pointed::Uri(_) => Some(drawn),
+            Pointed::Path { written, .. } => {
+                self.host_links.is_file(&written, now).then_some(drawn)
+            }
         }
-        let file = self.host_links.answers.get(&written)?.file.as_ref()?;
-        Some(HostFileLink {
-            path: file.path.clone(),
-            line: under.found.line,
-            column: under.found.column,
-        })
+    }
+
+    pub(super) fn clicked_mirrored_link(&self, with_osc8: bool) -> Option<LinkTarget> {
+        let here = self.pointed_link(with_osc8)?;
+        let is_what_was_hovered = self.host_links.pointed.as_ref() == Some(&here);
+        let (drawn, pointed) = here;
+        let is_underlined = self.hover_link == Some(drawn);
+        match pointed {
+            Pointed::Uri(uri) => {
+                self.hover_link?;
+                let target = uri_target(&uri, self.mirrored_from());
+                let is_of_host = matches!(target, LinkTarget::HostFile(_));
+                (!is_of_host || is_underlined && is_what_was_hovered).then_some(target)
+            }
+            Pointed::Path {
+                written,
+                line,
+                column,
+            } => {
+                let file = self.host_links.answers.get(&written)?.file.as_ref()?;
+                let is_shown = is_underlined || file.kind != HostFileKind::File;
+                (is_shown && is_what_was_hovered).then(|| {
+                    LinkTarget::HostFile(HostFileLink {
+                        path: written.path,
+                        confirmed: Some(file.path.clone()),
+                        line,
+                        column,
+                    })
+                })
+            }
+        }
     }
 
     fn hear_of_host_file(
@@ -236,15 +331,21 @@ impl Surface {
             HostFileEvent::FetchEnded { path, problem, .. } => {
                 let was_wanted = links.fetches.remove(&path).is_some();
                 match problem.filter(|_| was_wanted) {
-                    Some(problem) => Heard::Problem(problem),
+                    Some(problem) => {
+                        links.doubt(&path);
+                        Heard::Problem(problem)
+                    }
                     None => Heard::Nothing,
                 }
             }
+            HostFileEvent::NotOpened { problem, .. } => Heard::Problem(problem),
         }
     }
 }
 
-type OpenFile = Arc<dyn Fn(&Path, Option<u32>, Option<u32>, FileLinkEditor) + Send + Sync>;
+type OpenFile = Arc<
+    dyn Fn(&Path, Option<u32>, Option<u32>, FileLinkEditor) -> Result<(), String> + Send + Sync,
+>;
 
 struct Fetched {
     version: FileVersion,
@@ -257,7 +358,8 @@ pub(super) struct HostFileOpener {
     temporary: PathBuf,
     notice_after: Duration,
     open: OpenFile,
-    fetched: Arc<Mutex<HashMap<(DeviceName, String), Fetched>>>,
+    fetched: Arc<Mutex<HashMap<FileOnDevice, Fetched>>>,
+    under_way: Arc<Mutex<HashSet<FileOnDevice>>>,
 }
 
 impl HostFileOpener {
@@ -268,6 +370,7 @@ impl HostFileOpener {
             notice_after: NOTICE_AFTER,
             open: Arc::new(open_path_blocking),
             fetched: Arc::default(),
+            under_way: Arc::default(),
         }
     }
 
@@ -279,11 +382,15 @@ impl HostFileOpener {
         link: HostFileLink,
         editor: FileLinkEditor,
     ) {
-        if links.fetches.contains_key(&link.path) {
+        let path = link.confirmed.as_ref().unwrap_or(&link.path).clone();
+        let mut claim = Claim {
+            all: self.under_way.clone(),
+            files: Vec::new(),
+        };
+        if links.fetches.contains_key(&path) || !claim.takes(&(host.device.clone(), path.clone())) {
             return;
         }
         let wire = Wire::default();
-        let HostFileLink { path, line, column } = link;
         links.fetches.insert(path.clone(), Errand(wire.clone()));
 
         let (running, ended) = mpsc::channel::<Infallible>();
@@ -301,30 +408,45 @@ impl HostFileOpener {
 
         let opener = self.clone();
         std::thread::spawn(move || {
-            let fetched = opener.fetch(&host, &path, &wire);
-            drop(running);
+            let fetched = opener.fetch(&host, &link, &wire, &mut claim);
+            drop((running, claim));
             let is_wanted = !wire.has_ended();
-            let problem = fetched.as_ref().err().map(|why| {
-                let (name, device) = (short_name(&path), &host.device);
-                format!("{name} of {device} could not be opened: {why}")
-            });
+            let (name, device) = (short_name(&path), &host.device);
+            let notice = |why: &String| format!("{name} of {device} could not be opened: {why}");
+            let problem = fetched.as_ref().err().map(notice);
             (opener.events)(UserEvent::HostFile(HostFileEvent::FetchEnded {
                 pane,
                 path,
                 problem,
             }));
-            if let (true, Ok(local)) = (is_wanted, fetched) {
-                (opener.open)(&local, line, column, editor);
+            let Ok(Some(local)) = fetched else {
+                return;
+            };
+            if is_wanted && let Err(why) = (opener.open)(&local, link.line, link.column, editor) {
+                let problem = notice(&why);
+                (opener.events)(UserEvent::HostFile(HostFileEvent::NotOpened {
+                    pane,
+                    problem,
+                }));
             }
         });
     }
 
-    fn fetch(&self, host: &HostPane, path: &str, wire: &Wire) -> Result<PathBuf, String> {
+    fn fetch(
+        &self,
+        host: &HostPane,
+        link: &HostFileLink,
+        wire: &Wire,
+        claim: &mut Claim,
+    ) -> Result<Option<PathBuf>, String> {
         let mut client = wire.connect(host)?;
         let file = client
-            .stat_file(host.pane_id, path)
+            .stat_file(host.pane_id, &link.path)
             .map_err(client_problem)?
             .ok_or("it is not there")?;
+        if link.confirmed.as_ref().is_some_and(|it| *it != file.path) {
+            return Err("its path now leads to another file, click it again".to_owned());
+        }
         if let Some(refusal) = refusal(&file) {
             return Err(refusal.to_owned());
         }
@@ -332,8 +454,11 @@ impl HostFileOpener {
             .file_name()
             .and_then(|name| FileName::new(name.to_str()?))
             .ok_or("its name is not one of a file")?;
-        let version = client.file_version(&file.path).map_err(client_problem)?;
         let key = (host.device.clone(), file.path);
+        if !claim.takes(&key) {
+            return Ok(None);
+        }
+        let version = client.file_version(&key.1).map_err(client_problem)?;
         let kept = self
             .fetched
             .lock()
@@ -342,8 +467,8 @@ impl HostFileOpener {
         let local = match kept.filter(|kept| is_whole(kept, version.size)) {
             Some(kept) => kept,
             None => {
-                let content = client
-                    .read_whole_file(&key.1, LARGEST_FILE)
+                let (version, content) = client
+                    .read_versioned_file(&key.1, LARGEST_FILE)
                     .map_err(transfer_problem)?;
                 let path = keep(&self.temporary, &name, &content)
                     .map_err(|error| format!("it could not be stored on this Mac: {error}"))?;
@@ -355,7 +480,7 @@ impl HostFileOpener {
                 path
             }
         };
-        openable_file_link(&local)
+        openable_file_link(&local).map(Some)
     }
 }
 
@@ -430,15 +555,16 @@ impl App {
         self.windows.get_mut(&window_id)?.surfaces.get_mut(&pane_id)
     }
 
-    pub(super) fn hover_host_path(
+    pub(super) fn hover_mirrored_link(
         &mut self,
         window_id: WindowId,
         pane_id: PaneId,
     ) -> Option<(PaneId, HoverLink)> {
         let host = self.host_of_pane(window_id, pane_id)?;
         let events = self.events.clone();
+        let with_osc8 = self.config.link_osc8;
         let surface = self.surface_mut(window_id, pane_id)?;
-        let link = surface.host_path_under_pointer(Instant::now());
+        let link = surface.hover_mirrored_link(with_osc8, Instant::now());
         surface.host_links.ask_next(pane_id, &host, &events);
         link.map(|link| (pane_id, link))
     }
@@ -464,7 +590,8 @@ impl App {
     pub(super) fn on_host_file_event(&mut self, event: HostFileEvent) {
         let (HostFileEvent::Answered { pane, .. }
         | HostFileEvent::FetchIsSlow { pane, .. }
-        | HostFileEvent::FetchEnded { pane, .. }) = event;
+        | HostFileEvent::FetchEnded { pane, .. }
+        | HostFileEvent::NotOpened { pane, .. }) = event;
         let window_id = self
             .windows
             .iter()
@@ -480,16 +607,21 @@ impl App {
         };
         match surface.hear_of_host_file(event, host.as_ref(), &events, Instant::now()) {
             Heard::Nothing => {}
-            Heard::Answer => {
-                let hovers_elsewhere = self
-                    .hovered_link
-                    .is_some_and(|(hovered, _)| hovered != window_id);
-                if !hovers_elsewhere {
-                    self.sync_hover_link(window_id);
-                }
-            }
+            Heard::Answer => self.hover_again(window_id),
             Heard::Notice(text) => self.show_toast(text, ToastKind::Notice),
-            Heard::Problem(text) => self.show_error_toast(text),
+            Heard::Problem(text) => {
+                self.show_error_toast(text);
+                self.hover_again(window_id);
+            }
+        }
+    }
+
+    fn hover_again(&mut self, window_id: WindowId) {
+        let hovers_elsewhere = self
+            .hovered_link
+            .is_some_and(|(hovered, _)| hovered != window_id);
+        if !hovers_elsewhere {
+            self.sync_hover_link(window_id);
         }
     }
 }

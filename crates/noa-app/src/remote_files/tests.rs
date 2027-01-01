@@ -170,6 +170,28 @@ fn a_path_is_resolved_as_a_click_at_the_host_resolves_it() {
 }
 
 #[test]
+fn a_file_has_one_path_however_it_is_written() {
+    let place = Place::new();
+    let pane = place.pane();
+    fs::create_dir_all(place.work("src/deep")).unwrap();
+    fs::write(place.work("src/f"), "in src").unwrap();
+    fs::write(place.work("f"), "in work, longer").unwrap();
+    symlink(place.work("src/deep"), place.work("link")).unwrap();
+    let mut files = place.files_of(&pane);
+    let mut stat = |path: &str| files.stat(pane.id, path).unwrap().unwrap();
+    let plain = stat("src/f");
+    for path in ["./src/f", "src/./f", "src//f", "src/../src/f"] {
+        assert_eq!(stat(path), plain, "{path}");
+    }
+    let behind_the_link = stat("link/../f");
+    assert_eq!(behind_the_link.size, 6);
+    assert_eq!(
+        behind_the_link.path,
+        place.work("link/../f").to_str().unwrap()
+    );
+}
+
+#[test]
 fn a_stat_says_what_a_click_at_the_host_would_refuse_to_open() {
     let place = Place::new();
     let pane = place.pane();

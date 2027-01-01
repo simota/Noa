@@ -217,6 +217,10 @@ pub enum HostFileEvent {
         path: String,
         problem: Option<String>,
     },
+    NotOpened {
+        pane: PaneId,
+        problem: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

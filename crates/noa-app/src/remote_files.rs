@@ -7,7 +7,7 @@ use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use noa_ipc::files::{FileName, FilePart, MAX_STORED_FILE_BYTES, PartOf, Stored, StoredPart};
@@ -62,6 +62,7 @@ impl HostFiles for RemoteFiles {
         let Ok(metadata) = fs::metadata(&path) else {
             return Ok(None);
         };
+        let path = plainest_path(path, &metadata);
         Ok(Some(HostFile {
             kind: kind_of(&metadata),
             open_refused: openable_file_link(&path).is_err(),
@@ -115,6 +116,26 @@ impl HostFiles for RemoteFiles {
         self.unfinished.insert(id, file);
         Ok(Stored::Unfinished(id))
     }
+}
+
+fn plainest_path(path: PathBuf, metadata: &Metadata) -> PathBuf {
+    let plain = without_detours(&path);
+    let is_the_same = fs::metadata(&plain)
+        .is_ok_and(|found| (found.dev(), found.ino()) == (metadata.dev(), metadata.ino()));
+    if is_the_same { plain } else { path }
+}
+
+pub(crate) fn without_detours(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            component => plain.push(component),
+        }
+    }
+    plain
 }
 
 fn kind_of(metadata: &Metadata) -> HostFileKind {

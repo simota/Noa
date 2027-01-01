@@ -371,6 +371,9 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return self.hover_mirrored_link(window_id, pane_id);
+        }
         let cell = surface.last_mouse_cell?;
 
         let terminal = surface.terminal.lock();
@@ -396,8 +399,7 @@ impl App {
         // detect (let alone open) them as local files, even when a same-named
         // local file happens to exist.
         if surface.is_remote() {
-            drop(terminal);
-            return self.hover_host_path(window_id, pane_id);
+            return None;
         }
         // Path detection needs no more of the terminal than the line already
         // borrowed and `cwd` for relative-path resolution; drop the lock
@@ -605,6 +607,11 @@ impl App {
         let state = self.windows.get(&window_id)?;
         let pane_id = state.last_mouse_pane?;
         let surface = state.surfaces.get(&pane_id)?;
+        if surface.mirrored_from().is_some() {
+            return link_modifier_held(self.modifiers)
+                .then(|| surface.clicked_mirrored_link(self.config.link_osc8))
+                .flatten();
+        }
         let hover_link = surface.hover_link?;
         let cell = surface.last_mouse_cell?;
 
@@ -633,8 +640,7 @@ impl App {
         // Same remote gate as `hover_link_target` — a remote pane's paths
         // are another host's files.
         if surface.is_remote() {
-            drop(terminal);
-            return surface.underlined_host_file().map(LinkTarget::HostFile);
+            return None;
         }
         let path_match = line
             .path_at(cell.x)
@@ -660,29 +666,9 @@ impl App {
     }
 }
 
-pub(in crate::app) struct PathUnderPointer {
-    pub(in crate::app) range: HoverLink,
-    pub(in crate::app) found: noa_grid::PathMatch,
-    pub(in crate::app) cwd: Option<String>,
-}
-
-impl Surface {
-    pub(in crate::app) fn path_under_pointer(&self) -> Option<PathUnderPointer> {
-        let cell = self.last_mouse_cell?;
-        let terminal = self.terminal.lock();
-        let line = terminal.active().visible_logical_line(cell.y)?;
-        let found = line.path_at(cell.x)?;
-        Some(PathUnderPointer {
-            range: path_hover_range(&line, &found),
-            found,
-            cwd: terminal.cwd.clone(),
-        })
-    }
-}
-
 /// The viewport underline range for a match spanning `start..=end`
 /// (`(row index in line.rows, x)` corners).
-fn hover_range(
+pub(in crate::app) fn hover_range(
     line: &noa_grid::LogicalLine<'_>,
     start: (usize, u16),
     end: (usize, u16),
@@ -696,7 +682,10 @@ fn hover_range(
     }
 }
 
-fn path_hover_range(line: &noa_grid::LogicalLine<'_>, m: &noa_grid::PathMatch) -> HoverLink {
+pub(in crate::app) fn path_hover_range(
+    line: &noa_grid::LogicalLine<'_>,
+    m: &noa_grid::PathMatch,
+) -> HoverLink {
     hover_range(line, (m.start_row, m.start_x), (m.end_row, m.end_x))
 }
 

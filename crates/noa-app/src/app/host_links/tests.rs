@@ -14,9 +14,9 @@ use parking_lot::Condvar;
 use super::*;
 use crate::app::PaneRectApp;
 use crate::app::state::RemoteSurfaceTransport;
-use crate::link_open::{LinkTarget, uri_target};
 use crate::remote_attach::device_tests::ForwardedServer;
 use crate::remote_attach::{RemotePaneIdentity, RemotePlace, RemoteToken};
+use crate::remote_files::without_detours;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const NEVER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -55,7 +55,10 @@ impl OnHost {
 struct DiskState {
     files: HashMap<String, OnHost>,
     asked: Vec<Asked>,
+    directory: PathBuf,
+    written_while_read: Option<OnHost>,
     is_stuck: bool,
+    holds_reads: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +77,11 @@ impl Disk {
         self.changed.notify_all();
     }
 
+    fn set_holds_reads(&self, holds_reads: bool) {
+        self.state.lock().holds_reads = holds_reads;
+        self.changed.notify_all();
+    }
+
     fn take_asked(&self) -> Vec<Asked> {
         std::mem::take(&mut self.state.lock().asked)
     }
@@ -88,9 +96,10 @@ impl Disk {
 
     fn take_question(&self, asked: Asked) -> parking_lot::MutexGuard<'_, DiskState> {
         let mut state = self.state.lock();
+        let is_read = matches!(asked, Asked::Read(_));
         state.asked.push(asked);
         self.changed.notify_all();
-        while state.is_stuck {
+        while state.is_stuck || is_read && state.holds_reads {
             let wait = self.changed.wait_for(&mut state, DEADLINE);
             assert!(!wait.timed_out(), "the host stays stuck");
         }
@@ -111,7 +120,8 @@ struct Files(Arc<Disk>);
 impl HostFiles for Files {
     fn stat(&mut self, pane: PaneRef, path: &str) -> Result<Option<HostFile>, IpcError> {
         let state = self.0.take_question(Asked::Stat(pane, path.to_owned()));
-        let path = in_work(path);
+        let path = without_detours(&state.directory.join(path));
+        let path = path.into_os_string().into_string().unwrap();
         Ok(state.files.get(&path).map(|file| HostFile {
             kind: file.kind,
             open_refused: file.open_refused,
@@ -122,11 +132,16 @@ impl HostFiles for Files {
 
     fn read(&mut self, path: &str, offset: u64, max_bytes: usize) -> Result<FilePart, IpcError> {
         let asked = Asked::Read(path.to_owned());
-        let state = if max_bytes == 0 {
+        let mut state = if max_bytes == 0 {
             self.0.state.lock()
         } else {
             self.0.take_question(asked)
         };
+        if offset > 0
+            && let Some(written) = state.written_while_read.take()
+        {
+            state.files.insert(path.to_owned(), written);
+        }
         let file = &state.files[path];
         if file.unreadable {
             let why = format!("cannot read {path}: Permission denied");
@@ -224,6 +239,7 @@ impl World {
     fn new(files: &[&str]) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let disk = Arc::<Disk>::default();
+        disk.state.lock().directory = "/work".into();
         for path in files {
             disk.put(&in_work(path), OnHost::of(path.as_bytes()));
         }
@@ -280,6 +296,7 @@ impl World {
                     column,
                     editor,
                 });
+                Ok(())
             }),
             ..HostFileOpener::new(sink)
         };
@@ -305,7 +322,7 @@ impl World {
 
     fn hovers(&mut self) -> bool {
         self.surface.last_mouse_cell = Some(Point { x: 1, y: 0 });
-        let link = self.surface.host_path_under_pointer(self.now);
+        let link = self.surface.hover_mirrored_link(true, self.now);
         let links = &mut self.surface.host_links;
         links.ask_next(self.pane, &self.host, &self.opener.events);
         self.surface.hover_link = link;
@@ -337,8 +354,16 @@ impl World {
             .open(links, self.pane, host, link, FileLinkEditor::Code);
     }
 
+    fn link_to_click(&self) -> Option<HostFileLink> {
+        match self.surface.clicked_mirrored_link(true) {
+            Some(LinkTarget::HostFile(link)) => Some(link),
+            None => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn clicks(&mut self) {
-        let link = self.surface.underlined_host_file().unwrap();
+        let link = self.link_to_click().unwrap();
         self.opens(link);
     }
 
@@ -369,7 +394,12 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         self.disk.set_stuck(false);
+        self.disk.set_holds_reads(false);
     }
+}
+
+fn hyperlink(uri: &str) -> String {
+    format!("\x1b]8;;{uri}\x07a/link\x1b]8;;\x07")
 }
 
 fn stat(path: &str) -> Asked {
@@ -379,6 +409,7 @@ fn stat(path: &str) -> Asked {
 fn link(path: &str) -> HostFileLink {
     HostFileLink {
         path: path.to_owned(),
+        confirmed: None,
         line: None,
         column: None,
     }
@@ -444,7 +475,7 @@ fn the_answer_for_one_directory_is_none_for_another() {
     assert!(world.underlines("a/b"));
     world.surface.terminal.lock().cwd = Some("/elsewhere".to_owned());
     assert!(!world.hovers());
-    assert!(world.surface.underlined_host_file().is_none());
+    assert!(world.link_to_click().is_none());
 }
 
 #[test]
@@ -464,10 +495,10 @@ fn a_path_that_changed_on_screen_since_the_hover_opens_nothing() {
     let mut world = World::new(&["a/old", "a/new"]);
     assert!(world.underlines("a/new"));
     assert!(world.underlines("a/old"));
-    assert!(world.surface.underlined_host_file().is_some());
+    assert!(world.link_to_click().is_some());
     for now in ["a/new", "a/older", "a/", "text"] {
         world.shows(now);
-        assert_eq!(world.surface.underlined_host_file(), None, "{now}");
+        assert_eq!(world.link_to_click(), None, "{now}");
     }
 }
 
@@ -680,7 +711,12 @@ fn a_fetch_that_arrives_after_the_mirror_ended_opens_nothing() {
     let mut world = World::new(&["a/f"]);
     let wire = Wire::default();
     drop(Errand(wire.clone()));
-    let fetched = world.opener.fetch(&world.host, "/work/a/f", &wire);
+    let fetched = world.opener.fetch(
+        &world.host,
+        &link("/work/a/f"),
+        &wire,
+        &mut Claim::default(),
+    );
     assert_eq!(fetched, Err("the mirror has ended".to_owned()));
     world.surface.shutdown();
     world.opens_nothing_and_keeps_nothing();
@@ -700,4 +736,161 @@ fn a_file_uri_of_a_mirrored_pane_opens_the_file_of_the_host() {
     assert!(matches!(world.hears(), Heard::Problem(_)));
     let asked = stat("file://mac-mini.local/work/a%20b.txt");
     assert_eq!(world.disk.take_asked(), [asked]);
+}
+
+#[test]
+fn a_path_that_leads_elsewhere_since_the_hover_opens_only_after_another_look() {
+    let mut world = World::new(&["src/main.rs"]);
+    world.disk.put("/other/src/main.rs", OnHost::of(b"other"));
+    assert!(world.underlines("src/main.rs"));
+
+    world.disk.state.lock().directory = "/other".into();
+    world.shows("\x1b]7;file://another-host.invalid/other\x07src/main.rs");
+    assert_eq!(world.surface.terminal.lock().cwd, None);
+    world.clicks();
+    let why = "its path now leads to another file, click it again";
+    let notice = format!("main.rs of home could not be opened: {why}");
+    assert_eq!(world.hears(), Heard::Problem(notice));
+    assert_eq!(world.reads(), 0);
+    world.opens_nothing_and_keeps_nothing();
+
+    assert!(world.hovers());
+    assert_eq!(world.hears(), Heard::Answer);
+    assert!(world.hovers());
+    world.clicks();
+    assert_eq!(fs::read(world.next_opened().path).unwrap(), b"other");
+}
+
+#[test]
+fn a_file_uri_that_changed_on_screen_since_the_hover_opens_nothing() {
+    let mut world = World::new(&["a/link"]);
+    let (first, second) = (
+        hyperlink("file:///work/a.txt"),
+        hyperlink("file:///work/b.txt"),
+    );
+    assert!(world.hovers_over(&first));
+    assert_eq!(world.link_to_click(), Some(link("/work/a.txt")));
+    world.shows(&second);
+    assert_eq!(world.link_to_click(), None);
+    world.shows("a/link");
+    assert_eq!(world.link_to_click(), None);
+
+    assert!(world.hovers_over(&second));
+    assert_eq!(world.link_to_click(), Some(link("/work/b.txt")));
+
+    world.shows(&format!("\x1bc{first}"));
+    assert!(world.hovers());
+    let drawn = world.surface.hover_link;
+    world.shows(&format!("\x1bc{second}"));
+    assert_eq!(world.link_to_click(), None);
+    assert!(world.hovers());
+    assert_eq!(world.surface.hover_link, drawn);
+
+    assert!(world.underlines("a/link"));
+    world.shows(&second);
+    assert_eq!(world.link_to_click(), None);
+}
+
+#[test]
+fn a_link_that_is_not_hovered_is_not_clicked() {
+    let mut world = World::new(&["a/f"]);
+    assert!(world.underlines("a/f"));
+    for text in [
+        "a/f".to_owned(),
+        hyperlink("file:///work/a/f"),
+        hyperlink("https://example.com"),
+    ] {
+        assert!(world.hovers_over(&text));
+        world.surface.hover_link = None;
+        assert_eq!(world.surface.clicked_mirrored_link(true), None, "{text:?}");
+    }
+}
+
+#[test]
+fn one_file_is_fetched_once_for_two_panes_and_two_spellings() {
+    let mut world = World::new(&["a/f"]);
+    world.disk.set_holds_reads(true);
+    assert!(world.underlines("a/f"));
+    world.clicks();
+    world.disk.until_asked(&Asked::Read("/work/a/f".to_owned()));
+
+    let other_pane = PaneId::alloc();
+    let mut other_links = HostLinks::default();
+    let click = world.link_to_click().unwrap();
+    for link in [click, link("/work/a/f"), link("./a/../a/f")] {
+        let (host, editor) = (world.host.clone(), FileLinkEditor::Code);
+        let opener = &world.opener;
+        opener.open(&mut other_links, other_pane, host, link, editor);
+    }
+    let end_of_the_other = HostFileEvent::FetchEnded {
+        pane: other_pane,
+        path: "./a/../a/f".to_owned(),
+        problem: None,
+    };
+    assert_eq!(
+        world.events.recv_timeout(DEADLINE).unwrap(),
+        end_of_the_other
+    );
+
+    world.disk.set_holds_reads(false);
+    let first = world.next_opened().path;
+    assert_eq!(world.reads(), 2);
+    world.opens(link("./a/f"));
+    assert_eq!(world.next_opened().path, first);
+    assert_eq!(world.reads(), 0);
+    assert!(world.opened.try_recv().is_err());
+    assert_eq!(fs::read_dir(&world.temporary.0).unwrap().count(), 1);
+}
+
+#[test]
+fn a_file_written_while_it_is_fetched_is_kept_as_what_was_read_last() {
+    let mut world = World::new(&[]);
+    let old = OnHost::of(&vec![1; MAX_FILE_PART_BYTES + 1]);
+    let new = vec![2; MAX_FILE_PART_BYTES + 2];
+    world.disk.put("/work/log", old);
+    world.disk.state.lock().written_while_read = Some(OnHost {
+        modified: "2".to_owned(),
+        ..OnHost::of(&new)
+    });
+    world.opens(link("/work/log"));
+    let first = world.next_opened().path;
+    assert!(fs::read(&first).unwrap() == new);
+    assert!(world.reads() > 0);
+    world.opens(link("/work/log"));
+    assert_eq!(world.next_opened().path, first);
+    assert_eq!(world.reads(), 0);
+}
+
+#[test]
+fn a_click_on_a_folder_says_why_it_does_not_open() {
+    let mut world = World::new(&[]);
+    let folder = OnHost {
+        kind: HostFileKind::Directory,
+        ..OnHost::of(b"")
+    };
+    world.disk.put("/work/src/app", folder);
+    assert!(!world.hovers_over("src/app"));
+    assert_eq!(world.link_to_click(), None);
+    assert_eq!(world.hears(), Heard::Answer);
+    assert!(!world.hovers());
+    world.clicks();
+    let notice = "app of home could not be opened: it is a folder".to_owned();
+    assert_eq!(world.hears(), Heard::Problem(notice));
+    assert_eq!(world.reads(), 0);
+    world.opens_nothing_and_keeps_nothing();
+
+    world.shows("src/ape");
+    assert_eq!(world.link_to_click(), None);
+    assert!(!world.underlines("src/gone"));
+    assert_eq!(world.link_to_click(), None);
+}
+
+#[test]
+fn a_file_that_no_application_opens_says_why() {
+    let mut world = World::new(&["a/f"]);
+    world.opener.open = Arc::new(|_, _, _, _| Err("`open` failed".to_owned()));
+    world.opens(link("/work/a/f"));
+    assert_eq!(world.hears(), Heard::Nothing);
+    let notice = "f of home could not be opened: `open` failed".to_owned();
+    assert_eq!(world.hears(), Heard::Problem(notice));
 }

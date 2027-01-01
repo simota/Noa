@@ -9,7 +9,7 @@
 
 画面の画像は送らない。**端末のバイト列とウィンドウ構成を送り、手元の Noa がそのまま描画する。** 経路は OpenSSH を二重に張る。
 
-1. **ミラーは既存 Client Mode の拡張で作る。** ペイン単位の raw VT attach は実装済み（`crates/noa-app/src/remote_attach.rs`、`crates/noa-ipc/src/attach.rs`）。足りないのは、ウィンドウ単位の同期、コマンドの振り分け、操作感の差分。
+1. **ミラーは既存 Client Mode の拡張で作る。** ペイン単位の raw VT attach は実装済み（`crates/noa-app/src/remote_attach.rs`、`crates/noa-ipc/src/attach.rs`）。そこへウィンドウ単位の同期、コマンドの振り分け、操作感の差分を足す。
 2. **サーバーは小さな中継プログラム `noa-hub` にする。** Noa 本体とは別で、GUI を持たない。通常の sshd の下で動き、独自の待受ポートも常駐デーモンも持たない。
 3. **中身は自宅 Mac と会社 Mac の間でもう一度 SSH 暗号化する。** hub に見えるのは、どの端末がオンラインかと通信量だけになる。
 
@@ -73,52 +73,58 @@ macOS 26.6.2 / OpenSSH 10.3p1、1 台の中で外側と内側の SSH を実際�
 hub の専用ユーザー `noa` の `authorized_keys` に、端末ごとに 1 行を置く。
 
 ```
-restrict,command="noa-hub session --device home-mini" ssh-ed25519 AAAA…
+restrict,command="/usr/local/bin/noa-hub session --device home-mini --key AAAA… --user me" ssh-ed25519 AAAA…
 ```
 
-端末名は鍵で決まり、相手の申告は使わない。受け付ける命令は 4 つ。
+この行は `noa-hub enroll --name NAME --key KEY --user USER` が書く。パスは実行した `noa-hub` のもの、`--key` は行末の鍵と同じもの、`--user` はその端末のログイン名で、内側 SSH のログインに使う。`noa-hub devices` が一覧を出し、`noa-hub revoke NAME` が行を外して接続を切る。
+
+端末名は鍵で決まり、相手の申告は使わない。端末の鍵で受け付ける命令は 4 つで、`noa-hub register` のように書く。
 
 | 命令 | 使う側 | 動き |
 |---|---|---|
 | `register` | ホスト | 張りっぱなしの制御チャネル。着信を JSON 行で受け取る。同じ端末の古い `register` は置き換える |
 | `accept <id>` | ホスト | 着信 1 件分のバイト列チャネル |
-| `list` | ビューア | オンラインのホスト一覧を送り、変化を流し続ける |
+| `list` | 両方 | 登録済みの端末の一覧（名前、鍵、ログイン名、オンラインか）を送り、変わるたびに送り直す。ホストは `register` の前に、自分の鍵の名前をこれで確かめる |
 | `dial <device>` | ビューア | 相手とのバイト列チャネル |
 
-`register` のプロセス自身が端末名の Unix ソケットで待ち受け、`dial` と `accept` をつなぐ。常駐デーモンも状態ファイルもない。`accept` / `dial` は ControlMaster 上の追加チャネルなので、端末あたりの TCP 接続は 1 本で済む。sshd の `MaxSessions` は既定 10 なので、`Match User noa` で 64 にする。
+`register` のプロセス自身が `~/.noa-hub/run/<端末名>.sock` で待ち受け、`dial` と `accept` をつなぐ。常駐デーモンはなく、ほかに置くのはロック用のファイルだけ。`accept` / `dial` は ControlMaster 上の追加チャネルなので、端末あたりの TCP 接続は 1 本で済む。sshd の `MaxSessions` は既定 10 なので、`Match User noa` で 64 にする。
 
 ### 4.2 ホスト
 
-1. Noa が `ssh … hub register` を維持する。
-2. 着信すると `ssh -S <ctl> hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。
-3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port> localhost:*`、`ForceCommand Noa +remote session`。`localhost` の全ポートは、ミラーしたペインの `localhost` の URL を開くため（§6.2）。許可した端末はもともとホストのペインで任意のコマンドを実行できるので、ループバックのポートに届いても新しくできることは増えない。ほかのホストへの転送は拒否する。
+1. Noa が hub への SSH を 1 本張り、その上で `register` を維持する。
+2. 許可済みの鍵の着信なら `ssh -S <ctl> hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。許可していない鍵なら承認待ちに加え、通知を出す。
+3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port> localhost:*`、`ForceCommand Noa +remote session <ファイル>`。ファイルには remote 専用サーバーのポートとトークンを書く。`localhost` の全ポートは、ミラーしたペインの `localhost` の URL を開くため（§6.2）。許可した端末はもともとホストのペインで任意のコマンドを実行できるので、ループバックのポートに届いても新しくできることは増えない。ほかのホストへの転送は拒否する。
 4. `+remote session` は内側 SSH の命令を 2 つだけ受け付け、ほかは拒否する。命令の文字列はシェルに渡さない。1 接続のセッションは `MaxSessions 64` まで。
 
    | 命令 | 動き |
    |---|---|
-   | `hello` | ポートとその接続限りのトークンを返す |
+   | `hello` | ポートとその接続限りのトークンを JSON 1 行で返し、接続の間は終わらない |
    | `web-preview <ディレクトリの base64url>` | そのディレクトリの `web-preview-control bridge` に標準入出力を渡す（§7） |
 
-ループバックに **remote 専用のリスナー**を足す。理由は接続枠。今の Client Mode は 1 ペインにつき常時 2、接続直後は 3 接続を使い（`server.rs:64`）、全体の上限は 32（`server.rs:23`）なので、16 ペインで尽きる。ビューア側で制御接続をホストごとに 1 本へまとめ、「ペイン数 + 1」にする。
+接続ごとに、ループバックで待つ **remote 専用のサーバー**を立てる（`Server::start_for_client`）。ポートは空いているもの、接続の上限は 256。理由は接続枠。ビューアは 1 ペインに 2 接続、履歴を取る間は 3 接続を使い（`PEAK_CONNECTIONS_PER_REMOTE_PANE`）、ほかに構成の同期に 1 接続を使うので、設定で公開するサーバーの上限 32（`DEFAULT_MAX_CONNECTIONS`）では 16 ペインで尽きる。
+
+SSH のソケットと接続ごとのファイルは、ホストもビューアも `/tmp/noa-remote-<uid>/` の下に接続ごとに作る 0700 のディレクトリへ置き、接続が終わると消す。
 
 ### 4.3 ビューア
 
-内側 SSH を `ProxyCommand="ssh -S <ctl> hub dial home-mini"` で張り、`-L <0700 のディレクトリ>/home-mini.sock:127.0.0.1:<port>` で既存プロトコルをそのまま通す。`noa_ipc::Client` は接続型が `TcpStream` 固定（`client.rs:29`）なので、`UnixStream` も受け取れるようにする。
+内側 SSH を `ProxyCommand="ssh -S <ctl> hub noa-hub dial home-mini"` で張る。相手のホスト鍵は、許可した鍵だけを書いた `known_hosts` と照合する。`hello` の答えを受けたら `ssh -O forward -L <接続のディレクトリ>/s:127.0.0.1:<port>` で転送し、`noa_ipc::Client::connect_unix` が既存プロトコルをそのまま通す。
+
+ホストの `localhost` のポートを開くときは、手元の `127.0.0.1` と `[::1]` から `localhost:<port>` へ転送する。手元でも同じ番号を使い、ふさがっていれば空いている番号にする。
 
 ### 4.4 端末の登録と許可
 
 ```
-Noa +remote join noa-admin@hub.example --name home-mini   # 各端末で 1 回
+Noa +remote join noa@hub.example --name home-mini   # 各端末で 1 回
 ```
 
-端末専用の鍵を作り、利用者がすでに持つ hub への SSH 権限で登録する。hub への登録だけでは他端末を操作できない。**操作の許可はホスト側の画面で、端末名と鍵の指紋を見て与える。** ビューア側も初回にホストの指紋を照合する。hub が鍵をすり替えても、ここで食い違いが出る。
+端末専用の鍵を作り、利用者がすでに持つ hub の `noa` への SSH 権限で `noa-hub enroll` を実行して登録する。hub への登録だけでは他端末を操作できない。**操作の許可はホスト側の画面か `Noa +remote approve viewer <端末名>` で、端末名と鍵の指紋を見て与える。** ビューア側も初回にホストの指紋を照合する（`approve host <端末名>`）。hub が鍵をすり替えても、ここで食い違いが出る。
 
-取り消しは `Noa +remote revoke <device>`。鍵を外し、つながっている接続もその場で切る。
+取り消しは `Noa +remote revoke viewer <端末名>`（操作する先は `host`）。許可を外し、つながっている接続もその場で切る。hub の登録は `noa-hub revoke <端末名>` で外す。
 
 ### 4.5 維持と再接続
 
 - `ServerAliveInterval=5`、`ServerAliveCountMax=3`。スリープ復帰とネットワーク変更時は待たずに張り直す。
-- 再試行は 1 秒から 30 秒までの間隔で**無期限**。今は 10 回で止まる（`remote_attach.rs:25`）。
+- 再試行は 1 秒から 30 秒までの間隔で**無期限**。ホストの許可を待つ間は 30 秒ごと。`client-remote` で開いたペインは 10 回で止まる（`MAX_RECONNECT_ATTEMPTS`）。
 - 切断中は最後の画面を薄く表示し、入力は受け付けない。溜めた入力を後から流すことはしない。
 - 再接続後はペインごとに画面を取り直す。
 - ホストの Noa が再起動していたら（`server_instance_id` が変わる）、古いペイン ID では再接続せず、ウィンドウ構成から取り直す。
@@ -148,28 +154,29 @@ Noa +remote join noa-admin@hub.example --name home-mini   # 各端末で 1 回
 プロトコルへは追加だけを行う（capability `remoteWindowsV1`）。
 
 - `noa.windows.list`: ウィンドウ → タブ → 分割木（向き、比率、ペイン ID）→ フロートと、改訂番号
-- イベント `layout`: 変わったウィンドウの全体と改訂番号
-- `noa.layout.apply`: 比率変更、均等化、ペインやタブの移動、改名。`expectedRevision` が古ければ拒否する
+- イベント `layout`: 変わったウィンドウの全体と改訂番号、なくなったウィンドウの ID
+- `noa.layout.apply`: 比率変更、均等化、ペインやタブの移動と入れ替え、タブ・ウィンドウ・分割・フロートの作成、ペインとタブを閉じる操作、改名、自動承認。`expectedRevision` が古ければ拒否する
 
 ビューアは受け取った木でミラーウィンドウの `SplitTree` を作り直し、ペイン ID が同じ `Surface` は使い続ける。構成変更は手元で先に描かず、ホストの応答を待って反映する（往復 1 回）。
 
 ### 5.2 大きさの取り合い
 
-ウィンドウごとに「操作中の側」を持つ。**最後に入力した側**が操作中になる。
+タブごとに「操作中の側」を持つ。**最後に入力した側**が操作中になる。
 
-- ビューアが操作中の間、ホストの `relayout_and_resize_window`（`input_ops/layout.rs:105`）は pty の大きさを変えない。ホストの画面には「office-mbp が操作中」と出し、クリックか打鍵で取り戻せる。
-- 別のビューアが同じウィンドウを開いたら、確認のうえで引き継ぐ。今は `-32007` で拒否されるため、会社で開いたままだと自宅の別端末から入れない。
+- ビューアが操作中の間、ホストのペインはビューアが求めた大きさに従い、ホストの `relayout_and_resize_window` はそれを変えない。ホストの画面には「office-mbp is operating this tab」と出し、クリックか打鍵で取り戻せる。
+- 別のビューアが使っているペインは、そう表示する。キーを押すと確認を出し、応じると引き継ぐ（`noa.attach` の `takeover`）。応じるまで相手の接続は変わらない。
 
 ### 5.3 コマンドの振り分け
 
-ミラーウィンドウにフォーカスがあるとき、`AppCommand` を次のどれかに分類する。分類関数は**ワイルドカードなしの `match`** で書き、新しいコマンドは分類しない限りコンパイルできないようにする。
+ミラーウィンドウにフォーカスがあるとき、`AppCommand` を次のどれかに分類する。分類関数（`mirror_route`）は**ワイルドカードなしの `match`** で書き、新しいコマンドは分類しない限りコンパイルできないようにする。
 
 | 分類 | 主なコマンド | 実行場所 |
 |---|---|---|
-| 表示 | Copy、Search、CopyMode、ScrollViewport、FontSize、SelectTab、FocusDirection、ToggleSplitZoom、CloseWindow、ToggleFullscreen、コマンドパレット、設定 | ビューア |
-| 構成 | NewTab、NewWindow、NewSplit*、ResizeSplit、EqualizeSplits、CloseTab（⌘W）、MoveTab、SetTabTitle、Float、ToggleAutoApprove | ホスト |
-| 入力 | Paste、Terminal、ComposePrompt | ビューアで組み立て、ホストへ送る |
-| プログラム | Open*（ウィジェット）、Spawn | ホスト（表示は §7）。`web-preview.open` は画面だけをビューアで動かす |
+| 表示 | Copy、Search、CopyMode、ScrollViewport、FontSize、SelectTab、FocusDirection、ToggleSplitZoom、CloseWindow、ToggleFullscreen、ClearScrollback、フロートのフォーカス移動、コマンドパレット、設定 | ビューア |
+| 構成 | NewTab、NewWindow、NewSplit*、ResizeSplit、EqualizeSplits、CloseTab（⌘W、§5.4）、MoveTab、MoveTabToNewWindow、SetTabTitle、Float、ToggleAutoApprove | ホスト |
+| 入力 | Paste、ComposePrompt | ビューアで組み立て、ホストへ送る |
+| プログラム | `web-preview.open` | 画面はビューア、ブラウザはホスト（§7） |
+| 使えない | そのほかの Open*（ウィジェット）、Spawn、Clear、DiscardRestoredHistory、CheckpointScrollback | ホストの Mac でだけ動く。メニューとパレットで無効にする |
 | アプリ | Quit、ReloadConfig、ToggleQuickTerminal | ビューア自身 |
 
 - ミラーウィンドウの ⌘T、⌘N、⌘D は自宅側に作られる。作業ディレクトリの引き継ぎも自宅側で決まる。
@@ -195,35 +202,35 @@ Noa +remote join noa-admin@hub.example --name home-mini   # 各端末で 1 回
 
 S0 の実測で打鍵エコーの p95 が 50 ms を超える場合に限り、S3 に手元での先行表示を加える。50 ms 以下なら作らない。
 
-### 6.2 今の Client Mode との差
+### 6.2 ローカルのペインとの差
 
-| 項目 | 今の動き | 設計 |
-|---|---|---|
-| コピー（OSC 52、Kitty clipboard） | ビューアでは捨てられ（`remote_attach.rs:1876`、`:1922`）、自宅側に入る | 操作中のビューアのクリップボードを読み書きする |
-| ⌘V の画像、ファイルのドロップ | 会社側のパスが貼られ、自宅では開けない | ファイルをホストの一時領域へ送り、そのパスを貼る |
-| ⌃V の画像貼り付け（Claude Code など） | 自宅のクリップボードが読まれる | ⌃V の時点で手元に画像があれば、先にホストへ送る |
-| 通知（OSC 9 / 777）、エージェントの状態 | 出ない。サイドバーは `PROCESS N/A` | `Panel` の情報と通知をビューアで出す |
-| ⌘クリックのパス | 無効（`pointer.rs:387`、`:623`） | ホストで存在を確かめ、内容を取り寄せて表示する |
-| ⌘クリックの `localhost` の URL | 会社側の localhost を開く | 内側 SSH でポートを転送して開く |
-| 接続前の履歴 | 文字だけで色がない（`RemoteScrollbackSnapshot`） | VT 形式で取り寄せ、色と折り返しを保つ |
-| 画像、OSC 8 リンク | 接続時に再現されない（`seed.rs:47`） | 接続時の画面データに含める |
-| 背景色の問い合わせ（OSC 10/11 など） | 自宅のテーマで答える | 操作中のビューアの配色で答える |
-| 待機時の負荷 | ペインごとに 1 ms 間隔で起きる（`remote_attach.rs:33`） | 入力と受信のどちらでも起きる待ち方に変える |
+| 項目 | ミラーしたペインの動き |
+|---|---|
+| コピー（OSC 52、Kitty clipboard） | 操作中のビューアのクリップボードを読み書きする。操作していないビューアのものには触れない |
+| ⌘V の画像、ファイルのドロップ | ファイルをホストの一時領域へ送り、そのパスを貼る。1 ファイル 64 MiB まで、フォルダーは送れない |
+| ⌃V の画像貼り付け（Claude Code など） | 手元のクリップボードが画像だけなら、それでホストのクリップボードを置き換えてから ⌃V を送る |
+| 通知（OSC 9 / 777）、エージェントの状態 | 操作中のビューアが通知を出す。サイドバーにはホストの `Panel` のプロセス、エージェントの状態、ディレクトリを出す |
+| ⌘クリックのパス | ホストで存在を確かめ、クリックのたびに内容を取り寄せて、読み取り専用の写しを手元で開く。64 MiB まで。フォルダーと、開くと起動するファイルは開かない |
+| ⌘クリックの `localhost` の URL | 内側 SSH でポートを転送して手元で開く（§4.3） |
+| OSC 8 リンク | 接続時の画面データに含める |
+| 画像 | 接続時の画面データに含まず、接続前の画像は再現しない |
+| 接続前の履歴 | 文字だけで色がない（`RemoteScrollbackSnapshot`）。`crates/noa-grid` には、セッションの復元と同じ形式の履歴を行番号で取り出し（`history_page`）、色、折り返し、リンクを保って差し込む（`insert_history_before`）処理がある。両者を接続でつなぐのは作業中のユニット history-wire |
+| 背景色の問い合わせ（OSC 10/11 など） | 操作中のビューアの配色で答える |
+| 待機時の負荷 | 入力と受信のどちらでも起きる待ち方をし、静かな間に起きるのはビューアの生存確認だけ |
 
-**大量出力。** 今は送信待ちが 1 MiB に達すると、自宅のプログラムが回線速度まで遅くなり、2 秒詰まると切断される（`attach.rs:25`、`:30`）。ビューアが受領バイト数を返し、未受領が 256 KiB を超えたらホストは溜めずに捨て、追いついた時点で最新画面を送り直す。飛ばした行は履歴として取り寄せる。これで ⌃C が効くまでの待ちが出力量に左右されなくなる。
+**大量出力。** まだ対策していない。送信待ちが 1 MiB に達すると、自宅のプログラムが回線速度まで遅くなり、2 秒詰まると切断される（`ATTACH_OUTPUT_CAPACITY_BYTES`、`ATTACH_BACKPRESSURE_TIMEOUT`）。設計: ビューアが受領バイト数を返し、未受領が 256 KiB を超えたらホストは溜めずに捨て、追いついた時点で最新画面を送り直す。飛ばした行は履歴として取り寄せる。これで ⌃C が効くまでの待ちが出力量に左右されなくなる。
 
 **なお残る差。**
 
 - 打鍵エコーの往復時間
 - 自宅の最後のペインは ⌘W で閉じない（§5.4、意図した差）
 - ⌘クリックで開いたファイルは閲覧のみ（編集はペイン内のエディタで行う）
-- Finder に表示するなど、相手の Mac の画面が要る操作は無効
 
 ## 7. ウィジェットのミラー
 
 どのウィジェットもホストのファイル、git、ブラウザを直接使うため、処理は必ずホストで動かす。違いは表示の運び方。
 
-**Web Preview（S4）。** 画面（`web-preview`）と、ブラウザを操作するサービス（`web-preview-control`）は既に別プロセスで、Unix ソケットの型付きプロトコルで話している（`widgets/web-preview/src/wire.rs`、`link.rs`）。画面を会社側で動かし、ソケットを内側 SSH のコマンド経由で橋渡しする。操作は手元のアプリそのものになり、ページは自宅の Chrome が開くので `localhost` もそのまま見える。フレームには受領確認（`FrameTaken`）があり、遅い回線でも溜まらない。変えるのは、接続先の指定、ホスト側のパスを手元で解決しないこと、アップロードするファイルの転送。
+**Web Preview（S4）。** 画面（`web-preview`）と、ブラウザを操作するサービス（`web-preview-control`）は既に別プロセスで、Unix ソケットの型付きプロトコルで話している（`widgets/web-preview/src/wire.rs`、`link.rs`）。画面を会社側で動かし、ソケットを内側 SSH のコマンド経由で橋渡しする。操作は手元のアプリそのものになり、ページは自宅の Chrome が開くので `localhost` もそのまま見える。フレームには受領確認（`FrameTaken`）があり、遅い回線でも溜まらない。ローカルとの違いは、接続先の指定と、ホスト側のパスを手元で解決しないこと。
 
 ```
 ビューア                                                  ホスト
@@ -234,9 +241,10 @@ web-preview --far=SOCKET --host=端末名
 - `SOCKET` は手元の Noa がプログラムごとに作る 0700 のディレクトリに置き、プログラムが終わると消す。プログラムが動いている間は端末との接続を保つ。
 - `PATH` はフォーカスしたペインのディレクトリ。ホストの一覧にないペイン（ワーカー以外のフロート）は、開くときに `noa.statFile` でホストに聞く。
 - ブリッジの最初の行は `{"version":1,"identity":"…"}` か `{"version":1,"error":"…"}`。端末とつながっていないとき、ホストに Web Preview がないときも `error` の行で理由を返す。再接続後の新しい接続は通る。
-- 環境変数 `NOA_WEB_PREVIEW_HOST_NOA` は、ホストの Noa への接続を書いた 0600 のファイルのパス。中身は `{"version":1,"socket":"…","token":"…"}` で、再接続のたびに置き換え、切断中は `socket` も `token` も `null`。トークンを引数・環境変数・ログに出さない。
+- 環境変数 `NOA_WEB_PREVIEW_HOST_NOA` は、ホストの Noa への接続を書いた 0600 のファイルのパス。中身は `{"version":1,"socket":"…","token":"…"}` で、再接続のたびに置き換え、切断中は `socket` も `token` も `null`。トークンを引数・環境変数・ログに出さない。`web-preview` はまだこれを読まない。
+- まだできないこと: 手元のファイルをページへ渡す（ドロップ、ファイル選択）、撮影した画面を見る、フィードバックをホストのエージェントのペインへ送る（プロンプトのコピーはできる）、ホストのブラウザの場所を指定する。
 
-**それ以外（Mobile Preview、Repo Browser、Tasks、Review など、S5）。** すべて `noa-gpui` の `App` で動くので、`noa-gpui-platform` に遠隔表示を 1 つ作れば全部に効く。ホストではウィンドウを出さずに**ビューアの解像度で**描き、変わった領域を可逆圧縮の画像で送り、入力を返す。描画命令（`DisplayList`）を送る案は、文字の配置データ、フォント、画像テクスチャも運ぶ必要があるため採らない。Mobile Preview の端末映像は `DisplayList` の外の `CALayer` に描かれる（`ui/surface.rs`）ので、合成への取り込みが別に要る。
+**それ以外（Mobile Preview、Repo Browser、Tasks、Review など、S5）。** まだミラーウィンドウから開けない。すべて `noa-gpui` の `App` で動くので、`noa-gpui-platform` に遠隔表示を 1 つ作れば全部に効く。ホストではウィンドウを出さずに**ビューアの解像度で**描き、変わった領域を可逆圧縮の画像で送り、入力を返す。描画命令（`DisplayList`）を送る案は、文字の配置データ、フォント、画像テクスチャも運ぶ必要があるため採らない。Mobile Preview の端末映像は `DisplayList` の外の `CALayer` に描かれる（`ui/surface.rs`）ので、合成への取り込みが別に要る。
 
 ミラーウィンドウから開いたウィジェットはビューアに出る。ホストで既に開いているウィジェットの引き継ぎは行わない。
 
@@ -245,11 +253,11 @@ web-preview --far=SOCKET --host=端末名
 | 場所 | 内容 |
 |---|---|
 | `crates/noa-remote`（新規、layer 2、GUI 非依存） | hub の命令、SSH の引数と設定の生成、接続の監視。バイナリ `noa-hub` を含む |
-| `crates/noa-ipc` | `UnixStream` 対応、`remoteWindowsV1`、受領確認、remote 専用リスナー |
-| `crates/noa-grid` | 画面データへの画像とリンクの追加、履歴の VT 出力 |
+| `crates/noa-ipc` | `UnixStream` 対応、`remoteWindowsV1`、`paneAsksV1`、`hostFilesV1`、`clipboardImageV1`、remote 専用サーバー。受領確認はまだない |
+| `crates/noa-grid` | 画面データへのリンクの追加、履歴の取り出しと差し込み。画像はまだない |
 | `crates/noa-app` | ミラーウィンドウ、コマンド分類、操作中の側の管理、`+remote`、許可画面 |
-| `widgets/web-preview` | 接続先の指定 |
-| `noa-gpui`（別リポジトリ） | 遠隔表示 |
+| `widgets/web-preview` | 接続先の指定、`web-preview-control bridge` |
+| `noa-gpui`（別リポジトリ） | 遠隔表示（S5） |
 | `scripts/check-boundaries.py`、`Cargo.lock` | 新しいクレートの登録。外部クレートの追加はなし |
 
 既定はすべて無効。設定キーは `remote-hub`、`remote-name`、`remote-host`（操作を受け付けるか）の 3 つ。既存の `client-remote` と `server-*` は変えない。

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use noa_grid::{AgentBlock, AgentState, AgentStatus};
 use noa_ipc::layout::SplitChild;
 use noa_ipc::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ClosingPane, ErrorCode,
-    EventKind, LayoutApplied, LayoutChange, Notification, Panel, PanelAgent, PanelField, Scope,
-    ScopeSet, Waker, Wakes, WindowLayout, WireId, wake_pair,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, CONTROL_REQUEST_TIMEOUT, Client, ClientError,
+    ClosingPane, ErrorCode, EventKind, LayoutApplied, LayoutChange, Notification, Panel,
+    PanelAgent, PanelField, Scope, ScopeSet, Waker, Wakes, WindowLayout, WireId, wake_pair,
 };
 use parking_lot::Mutex;
 
@@ -29,7 +29,10 @@ use crate::sidebar::format_cwd;
 mod tests;
 
 const LISTING_INTERVAL: Duration = Duration::from_secs(1);
-const OPEN_TIMEOUT: Duration = Duration::from_secs(1);
+const TIMEOUTS: Timeouts = Timeouts {
+    open: Duration::from_secs(1),
+    answer: CONTROL_REQUEST_TIMEOUT,
+};
 const MAX_SKIPPED_BEFORE_A_LISTING: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,12 +149,26 @@ pub enum ApplyError {
 
 pub type Reply = Box<dyn FnOnce(Result<LayoutApplied, ApplyError>) + Send>;
 
+#[derive(Clone, Copy)]
+struct Timeouts {
+    open: Duration,
+    answer: Duration,
+}
+
 pub struct MirrorSync {
     shared: Arc<Shared>,
 }
 
 impl MirrorSync {
     pub fn start(
+        link: Arc<dyn DeviceLink>,
+        sink: impl FnMut(MirrorEvent) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_within(TIMEOUTS, link, sink)
+    }
+
+    fn start_within(
+        timeouts: Timeouts,
         link: Arc<dyn DeviceLink>,
         sink: impl FnMut(MirrorEvent) + Send + 'static,
     ) -> io::Result<Self> {
@@ -176,6 +193,7 @@ impl MirrorSync {
         };
         let worker = Worker {
             shared,
+            timeouts,
             wakes,
             sink,
             told_away: None,
@@ -373,6 +391,7 @@ impl Shared {
 
 struct Worker<S> {
     shared: Arc<Shared>,
+    timeouts: Timeouts,
     wakes: Wakes,
     sink: S,
     told_away: Option<AwayReason>,
@@ -407,13 +426,14 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
     }
 
     fn follow(&mut self, access: &LinkAccess) -> Result<Infallible, ClientError> {
-        let socket = Client::open_unix(&access.socket, OPEN_TIMEOUT)?;
+        let socket = Client::open_unix(&access.socket, self.timeouts.open)?;
         self.shared.state.lock().connection = Some(Connection {
             access: access.clone(),
             socket: socket.try_clone().map_err(lost)?,
         });
         self.check_wanted(access)?;
-        let mut client = access.connect_over(socket.try_clone().map_err(lost)?, scopes())?;
+        let stream = socket.try_clone().map_err(lost)?;
+        let mut client = access.connect_over_within(stream, scopes(), self.timeouts.answer)?;
         if !client.has_capability(CAPABILITY_REMOTE_WINDOWS_V1) {
             self.failures = 0;
             self.tell(MirrorEvent::Unsupported);

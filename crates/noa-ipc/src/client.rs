@@ -51,7 +51,7 @@ type Socket = WebSocket<PacedStream>;
 pub const DEFAULT_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(10);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_SEED_TIMEOUT: Duration = Duration::from_secs(10);
 const SHORTEST_READ_TIMEOUT: Duration = Duration::from_millis(1);
 const MAX_WS_MESSAGE_SIZE: usize = 1024 * 1024;
@@ -298,6 +298,7 @@ pub struct Client {
     layouts_dropped: bool,
     newest_attach_tokens: HashMap<u64, String>,
     unreadable_message: bool,
+    request_timeout: Duration,
 }
 
 impl Client {
@@ -324,7 +325,8 @@ impl Client {
         require_token(token)?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let stream = open_unix_by(path, deadline)?;
-        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+        let timeout = CONTROL_REQUEST_TIMEOUT;
+        Self::hello_over_unix(stream, path, token, requested_scopes, deadline, timeout)
     }
 
     #[cfg(unix)]
@@ -338,10 +340,14 @@ impl Client {
         path: &Path,
         token: &str,
         requested_scopes: ScopeSet,
+        timeout: Duration,
     ) -> Result<Self, ClientError> {
         require_token(token)?;
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        Self::hello_over_unix(stream, path, token, requested_scopes, deadline)
+        let deadline = Instant::now() + timeout;
+        let mut client =
+            Self::hello_over_unix(stream, path, token, requested_scopes, deadline, timeout)?;
+        client.request_timeout = timeout;
+        Ok(client)
     }
 
     #[cfg(unix)]
@@ -351,13 +357,14 @@ impl Client {
         token: &str,
         requested_scopes: ScopeSet,
         deadline: Instant,
+        request_timeout: Duration,
     ) -> Result<Self, ClientError> {
         Self::hello(
             unix_websocket(stream, "/", deadline)?,
             Endpoint::Unix(path.to_path_buf()),
             token,
             requested_scopes,
-            CONTROL_REQUEST_TIMEOUT,
+            request_timeout,
         )
     }
 
@@ -402,6 +409,7 @@ impl Client {
             layouts_dropped: false,
             newest_attach_tokens: HashMap::new(),
             unreadable_message: false,
+            request_timeout: CONTROL_REQUEST_TIMEOUT,
         };
         let result: HelloResult = client.request_with_timeout(
             "noa.hello",
@@ -1006,7 +1014,7 @@ impl Client {
         method: &str,
         params: impl Serialize,
     ) -> Result<T, ClientError> {
-        self.request_with_timeout(method, params, CONTROL_REQUEST_TIMEOUT)
+        self.request_with_timeout(method, params, self.request_timeout)
     }
 
     pub(crate) fn request_with_timeout<T: DeserializeOwned>(
@@ -3234,9 +3242,9 @@ mod tests {
             written_tx.send(()).unwrap();
             far
         });
+        let (path, patience) = (Path::new("/noa.sock"), Duration::from_secs(30));
         let client =
-            Client::connect_unix_over(near, Path::new("/noa.sock"), "token", ScopeSet::empty())
-                .unwrap();
+            Client::connect_unix_over(near, path, "token", ScopeSet::empty(), patience).unwrap();
         written_rx.recv().unwrap();
         (client, server.join().unwrap())
     }

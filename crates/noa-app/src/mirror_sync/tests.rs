@@ -15,6 +15,10 @@ use crate::remote_attach::device_tests::{
 use crate::remote_attach::{LinkWake, PanesHere};
 
 const OTHER_INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+const PATIENT: Timeouts = Timeouts {
+    open: PATIENCE,
+    answer: PATIENCE,
+};
 const END_AFTER_DROP: Duration = Duration::from_secs(2);
 const BEFORE_A_REQUEST_TIMES_OUT: Duration = Duration::from_secs(4);
 const DROPPED: &str =
@@ -292,7 +296,7 @@ fn away(reason: AwayReason) -> MirrorEvent {
 
 fn follow(link: &Arc<impl DeviceLink>) -> (MirrorSync, Receiver<MirrorEvent>) {
     let (told, events) = crossbeam_channel::unbounded();
-    let sync = MirrorSync::start(link.clone(), move |event| {
+    let sync = MirrorSync::start_within(PATIENT, link.clone(), move |event| {
         let _ = told.send(event);
     })
     .unwrap();
@@ -1174,7 +1178,7 @@ fn the_sink_and_a_reply_may_send_the_next_change() {
     let sync = Arc::new(OnceLock::<MirrorSync>::new());
     let (answer, answers) = crossbeam_channel::unbounded();
     let from_sink = Arc::downgrade(&sync);
-    let started = MirrorSync::start(link.clone(), move |event| {
+    let started = MirrorSync::start_within(PATIENT, link.clone(), move |event| {
         if matches!(event, MirrorEvent::Replaced { .. }) {
             let from_reply = from_sink.clone();
             let answer = answer.clone();

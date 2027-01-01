@@ -43,8 +43,8 @@ pub use backend::{
     AttachSeed, GridResult, IpcBackend, PaneRef, Reseed, SpawnTarget, TextResult, WindowRef,
 };
 pub use client::{
-    AttachClient, AttachOutput, Client, ClientError, DEFAULT_ATTACH_POLL_TIMEOUT,
-    MAX_SEND_TEXT_BYTES, Notification, SendTextOptions,
+    AttachClient, AttachOutput, CONTROL_REQUEST_TIMEOUT, Client, ClientError,
+    DEFAULT_ATTACH_POLL_TIMEOUT, MAX_SEND_TEXT_BYTES, Notification, SendTextOptions,
 };
 pub use error::{ErrorCode, IpcError};
 pub use file_client::FileTransferError;

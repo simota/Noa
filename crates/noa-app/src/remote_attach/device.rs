@@ -74,7 +74,17 @@ impl LinkAccess {
         stream: UnixStream,
         scopes: noa_ipc::ScopeSet,
     ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
-        noa_ipc::Client::connect_unix_over(stream, &self.socket, self.token.expose(), scopes)
+        self.connect_over_within(stream, scopes, noa_ipc::CONTROL_REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn connect_over_within(
+        &self,
+        stream: UnixStream,
+        scopes: noa_ipc::ScopeSet,
+        timeout: Duration,
+    ) -> Result<noa_ipc::Client, noa_ipc::ClientError> {
+        let token = self.token.expose();
+        noa_ipc::Client::connect_unix_over(stream, &self.socket, token, scopes, timeout)
     }
 }
 

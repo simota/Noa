@@ -962,7 +962,12 @@ impl Handler for Terminal {
             }
             return;
         }
-        if handle_color_osc(data, &mut self.colors, &mut self.pending_writes) {
+        if handle_color_osc(
+            data,
+            &mut self.colors,
+            self.answer_colors.as_deref(),
+            &mut self.pending_writes,
+        ) {
             return;
         }
         if let Some(body) = data.strip_prefix(crate::kitty_clipboard::OSC_NUMBER) {
@@ -970,13 +975,22 @@ impl Handler for Terminal {
                 deny: !self.osc52_policy.allow_write,
                 max_size: self.kitty_clipboard_write_limit,
             };
-            self.kitty_clipboard.handle(
-                body,
-                terminator,
-                &policy,
-                &mut self.pending_writes,
-                &mut self.pending_kitty_clipboard,
-            );
+            let (mut replies, mut requests) = (Vec::new(), Vec::new());
+            self.kitty_clipboard
+                .handle(body, terminator, &policy, &mut replies, &mut requests);
+            if self.serves_clipboard {
+                if self.reply_writes_enabled {
+                    self.pending_writes.append(&mut replies);
+                } else if !replies.is_empty() {
+                    requests.push(crate::kitty_clipboard::KittyClipboardRequest::Reply(
+                        replies,
+                    ));
+                }
+                self.pending_kitty_clipboard.append(&mut requests);
+            }
+            return;
+        }
+        if !self.serves_clipboard && data.starts_with(b"52;") {
             return;
         }
         if handle_clipboard_osc(

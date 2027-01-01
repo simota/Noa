@@ -135,6 +135,7 @@ pub struct Terminal {
     pub shell_marks: VecDeque<ShellIntegrationMark>,
     /// Dynamic colors set through safe OSC 4/10/11/12 sequences.
     pub colors: TerminalColors,
+    answer_colors: Option<Arc<crate::AnswerColors>>,
     /// Policy for OSC 52 clipboard writes/queries.
     pub osc52_policy: Osc52Policy,
     /// Whether DECRQCRA may report screen checksums, and XTCHECKSUM change
@@ -181,6 +182,7 @@ pub struct Terminal {
     pending_kitty_clipboard: Vec<crate::kitty_clipboard::KittyClipboardRequest>,
     /// OSC 5522 grants and the open write transaction.
     kitty_clipboard: crate::kitty_clipboard::KittyClipboardState,
+    serves_clipboard: bool,
     /// `clipboard-write-limit-bytes` for OSC 5522 writes (`None`: unlimited).
     /// A write takes the value in effect when it begins.
     pub kitty_clipboard_write_limit: Option<usize>,
@@ -301,6 +303,7 @@ impl Terminal {
             hyperlink_hasher: RandomState::new(),
             shell_marks: VecDeque::new(),
             colors: TerminalColors::default(),
+            answer_colors: None,
             osc52_policy: Osc52Policy::default(),
             title_report: false,
             word_boundaries: crate::WordBoundaries::default(),
@@ -319,6 +322,7 @@ impl Terminal {
             pending_clipboard_reads: Vec::new(),
             pending_kitty_clipboard: Vec::new(),
             kitty_clipboard: Default::default(),
+            serves_clipboard: true,
             kitty_clipboard_write_limit: Some(64 * 1024 * 1024),
             pending_notifications: VecDeque::new(),
             pending_agent_status: None,
@@ -379,6 +383,9 @@ impl Terminal {
     /// program output (`false`, the default); see [`Self::synthetic_seed`].
     pub fn set_seed_input(&mut self, seed: bool) {
         self.seed_input = seed;
+        if seed {
+            self.kitty_clipboard.abandon_write();
+        }
     }
 
     /// Map a printed character through the active character set and
@@ -1115,6 +1122,10 @@ impl Terminal {
         std::mem::take(&mut self.pending_kitty_clipboard)
     }
 
+    pub fn set_serves_clipboard(&mut self, serves: bool) {
+        self.serves_clipboard = serves;
+    }
+
     /// Grant OSC 5522 password `pw` reads and/or writes for this session
     /// (a prompt's "remember", or a paste event's one-time password).
     pub fn grant_kitty_clipboard(&mut self, pw: &str, read: bool, write: bool, one_time: bool) {
@@ -1261,6 +1272,10 @@ impl Terminal {
     ) {
         self.colors
             .set_base_colors(default_fg, default_bg, cursor, palette);
+    }
+
+    pub fn set_answer_colors(&mut self, colors: Option<Arc<crate::AnswerColors>>) {
+        self.answer_colors = colors;
     }
 
     fn apply_sgr(&mut self, attrs: &[SgrAttr]) {

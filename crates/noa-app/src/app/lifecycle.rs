@@ -1682,7 +1682,7 @@ impl App {
     /// on its initial detached placeholder.
     pub(super) fn refresh_remote_session_card(&mut self, window_id: WindowId, pane_id: PaneId) {
         let preview_lines = self.config.sidebar_preview_lines;
-        let Some((identity, remote_state, terminal, seq)) = (|| {
+        let Some((identity, remote_state, terminal, seq, panel)) = (|| {
             let window = self.windows.get_mut(&window_id)?;
             let surface = window.surfaces.get_mut(&pane_id)?;
             let SurfaceTransport::Remote(remote) = &mut surface.transport else {
@@ -1694,6 +1694,7 @@ impl App {
                 remote.shown_state(),
                 Arc::clone(&surface.terminal),
                 remote.card_seq,
+                remote.panel.clone(),
             ))
         })() else {
             return;
@@ -1701,6 +1702,10 @@ impl App {
 
         let (busy, preview) =
             remote_pane_card_content(&identity, remote_state, &terminal.lock(), preview_lines);
+        let (cwd, busy) = match panel {
+            Some(panel) => (panel.cwd, busy && panel.busy),
+            None => (format!("REMOTE {}", identity.endpoint), busy),
+        };
         let name = identity
             .cached_title
             .filter(|title| !title.trim().is_empty())
@@ -1709,7 +1714,7 @@ impl App {
             id: Self::session_card_id(window_id, pane_id),
             seq,
             name,
-            cwd: format!("REMOTE {}", identity.endpoint),
+            cwd,
             busy,
             updated_at: crate::localtime::wall_clock_now(),
             preview: Some(preview),

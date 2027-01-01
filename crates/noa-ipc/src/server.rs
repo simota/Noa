@@ -1806,6 +1806,10 @@ fn dispatch(
                 require_scope(session, Scope::Attach)?;
                 handle_resize_pane(backend, attach_registry, session, req.params)
             }
+            "noa.takeAsks" => {
+                require_scope(session, Scope::Attach)?;
+                handle_take_asks(backend, attach_registry, session, req.params)
+            }
             "noa.subscribe" => {
                 require_scope(session, Scope::Read)?;
                 handle_subscribe(broadcaster, conn_id, req.params)
@@ -1921,6 +1925,9 @@ fn handle_hello(
             .chain(backend.capabilities())
             .map(str::to_owned)
             .collect(),
+        home_dir: backend
+            .home_dir()
+            .filter(|_| session.granted_scopes.contains(Scope::Read)),
     };
     success_response(&id, &serde_json::to_value(result).unwrap())
 }
@@ -2280,17 +2287,38 @@ fn handle_resize_pane(
     {
         return Err(RpcFail::invalid_params());
     }
-    let lease = session.attach_leases.get(&p.pane_id.0).ok_or_else(|| {
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.resize_pane(p.pane_id.0, generation, p.cols, p.rows)
+    })
+}
+
+fn handle_take_asks(
+    backend: &Arc<dyn IpcBackend>,
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    params: Value,
+) -> Result<Value, RpcFail> {
+    let p: TakeAsksParams = parse_named_params(params)?;
+    with_own_lease(attach_registry, session, p.pane_id.0, |generation| {
+        backend.take_asks(p.pane_id.0, generation, p.colors)
+    })
+}
+
+fn with_own_lease(
+    attach_registry: &AttachRegistry,
+    session: &Session,
+    pane: PaneRef,
+    operation: impl FnOnce(u64) -> Result<(), IpcError>,
+) -> Result<Value, RpcFail> {
+    let lease = session.attach_leases.get(&pane).ok_or_else(|| {
         RpcFail::new(
             ErrorCode::AttachConflict,
             "control session does not own the attach lease",
         )
     })?;
     let identity = lease.identity;
-    let resize = attach_registry.with_current_lease(identity, || {
-        backend.resize_pane(p.pane_id.0, identity.generation, p.cols, p.rows)
-    });
-    let Some(resize) = resize else {
+    let done = attach_registry.with_current_lease(identity, || operation(identity.generation));
+    let Some(done) = done else {
         if lease.was_taken_over() {
             return Err(RpcFail {
                 code: ErrorCode::AttachConflict,
@@ -2303,7 +2331,7 @@ fn handle_resize_pane(
             "control session does not own the current attach lease",
         ));
     };
-    resize?;
+    done?;
     Ok(serde_json::to_value(OkResult::ok()).unwrap())
 }
 

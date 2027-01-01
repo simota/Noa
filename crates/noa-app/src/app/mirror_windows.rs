@@ -2,12 +2,14 @@
 //! (`docs/specs/remote-control.md` §4.5, §5.1, §5.4).
 
 mod changes;
+mod panels;
 #[cfg(test)]
 mod tests;
 pub(super) mod windowless;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use noa_core::Rgb;
 use noa_ipc::layout::{FloatState as HostFloatState, LayoutNode};
 use noa_ipc::{ApplyLayoutParams, ClosingPane, LayoutApplied, LayoutChange, WindowLayout};
 use noa_remote::device::DeviceName;
@@ -26,7 +28,7 @@ use crate::mirror::{
     Changes, ClosePlace, CloseTarget, DeviceMirror, HostPaneId, HostTabId, HostWindowId,
     MirrorFloat, RefusedWindow, Step, TabPanes,
 };
-use crate::mirror_sync::{ApplyError, MirrorEvent, MirrorSync};
+use crate::mirror_sync::{ApplyError, HostPanel, MirrorEvent, MirrorSync};
 use crate::remote_attach::{
     DeviceLink, Holder, ListedPane, MirroredPane, RemoteAttachState, RemotePaneIdentity,
     RemotePlace, RemoteTarget, ShownState,
@@ -66,6 +68,12 @@ pub(super) struct MirrorTab {
 impl MirrorTab {
     pub(super) fn title_on_the_host(&self) -> &str {
         &self.title
+    }
+
+    fn tell_operator(&self, surfaces: &HashMap<PaneId, Surface>) {
+        for pane in surfaces.values().filter_map(Surface::mirrored_pane) {
+            pane.set_operated_here(self.operator == Operator::ThisDevice);
+        }
     }
 
     pub(super) fn name(&self) -> String {
@@ -153,6 +161,7 @@ trait Desk {
     fn close_tab(&mut self, tab: WindowId);
     fn bring_to_front(&mut self, first_tabs: &[WindowId]);
     fn follow_auto_approve(&mut self, tab: WindowId, on: bool);
+    fn describe_pane(&mut self, tab: WindowId, pane: PaneId, now: &HostPanel);
     fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId);
     fn focus_after_float(&mut self, tab: WindowId, float: PaneId, action: FloatAction);
     fn stop_divider_drag(&mut self, tab: WindowId);
@@ -249,6 +258,7 @@ pub(super) struct MirroredDevice {
     tabs: BTreeMap<HostTabId, TabHere>,
     tab_of_pane: HashMap<PaneId, WindowId>,
     closing: BTreeSet<CloseTarget>,
+    panels: HashMap<HostPaneId, HostPanel>,
     on_the_way: OnTheWay,
     dividers: Dividers,
 }
@@ -281,6 +291,7 @@ impl MirroredDevice {
             tabs: BTreeMap::new(),
             tab_of_pane: HashMap::new(),
             closing: BTreeSet::new(),
+            panels: HashMap::new(),
             on_the_way: OnTheWay::default(),
             dividers: Dividers::default(),
         }
@@ -298,6 +309,7 @@ impl MirroredDevice {
                     self.chosen = Chosen::All;
                     self.instance.clone_from(&instance);
                     self.closing.clear();
+                    self.panels.clear();
                     self.forget_orders();
                 }
                 self.not_chosen.clear();
@@ -325,6 +337,20 @@ impl MirroredDevice {
                 self.forget_what_closed();
                 self.show(changes, desk);
                 self.focus_the_ordered_pane(desk);
+                None
+            }
+            MirrorEvent::Panels {
+                panels,
+                removed,
+                are_all,
+            } => {
+                if are_all {
+                    self.panels.clear();
+                }
+                self.panels.retain(|pane, _| !removed.contains(pane));
+                self.panels
+                    .extend(panels.into_iter().map(|panel| (panel.pane, panel)));
+                self.describe_panes(desk);
                 None
             }
             MirrorEvent::Away { .. } if self.has_listing => None,
@@ -560,6 +586,17 @@ impl MirroredDevice {
         sizes
     }
 
+    fn describe_panes(&self, desk: &mut impl Desk) {
+        for panel in self.panels.values() {
+            let local = self.mirror.local_pane(panel.pane);
+            if let Some(local) = local
+                && let Some(tab) = self.tab_of_pane.get(&local)
+            {
+                desk.describe_pane(*tab, local, panel);
+            }
+        }
+    }
+
     fn apply(&mut self, steps: Vec<Step>, desk: &mut impl Desk) {
         let arranges = !steps.is_empty();
         let mut batch = Batch::default();
@@ -600,6 +637,7 @@ impl MirroredDevice {
             }
         }
         desk.settle(&batch.changed);
+        self.describe_panes(desk);
         for (pane, local) in batch.attaching {
             if let Some(tab) = self.tab_of_pane.get(&local) {
                 let target = RemoteTarget::Device {
@@ -956,6 +994,10 @@ impl Desk for AppDesk<'_> {
         let grid = GridSize::new(self.app.config.cols, self.app.config.rows);
         let rect = PaneRectApp::new(0, 0, 0, 0);
         let mut surface = self.app.detached_remote_surface(grid, rect, identity);
+        lifecycle::apply_clipboard_policy(&mut surface.terminal.lock(), &self.app.config);
+        if let Some(colors) = self.app.pane_colors() {
+            mirrored.set_colors(colors);
+        }
         surface.follow_a_host_pane(mirrored);
         surface
     }
@@ -974,6 +1016,7 @@ impl Desk for AppDesk<'_> {
 
     fn describe_tab(&mut self, tab: WindowId, now: MirrorTab) {
         if let Some(state) = self.app.windows.get_mut(&tab) {
+            now.tell_operator(&state.surfaces);
             state.mirror = Some(now);
         }
         self.app.refresh_window_title(tab);
@@ -1127,6 +1170,10 @@ impl Desk for AppDesk<'_> {
         }
     }
 
+    fn describe_pane(&mut self, tab: WindowId, pane: PaneId, now: &HostPanel) {
+        self.app.show_host_panel(tab, pane, now);
+    }
+
     fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId) {
         let Some(device) = self.app.mirror_device(tab) else {
             return;
@@ -1180,6 +1227,32 @@ impl App {
             .values()
             .filter(|state| state.group == group)
             .find_map(|state| state.mirror.as_ref().map(|mirror| &mirror.device))
+    }
+
+    fn pane_colors(&self) -> Option<Arc<noa_ipc::PaneColors>> {
+        let theme = &self.gpu.as_ref()?.theme;
+        let wire = |color: Rgb| (color.r, color.g, color.b);
+        Some(Arc::new(noa_ipc::PaneColors {
+            background: wire(theme.default_bg),
+            cursor: wire(theme.cursor),
+            foreground: wire(theme.default_fg),
+            palette: Box::new(
+                apply_palette_overrides(theme.palette, &self.config.palette).map(wire),
+            ),
+        }))
+    }
+
+    pub(super) fn tell_hosts_the_colors(&self) {
+        let Some(colors) = self.pane_colors() else {
+            return;
+        };
+        let surfaces = self
+            .windows
+            .values()
+            .flat_map(|state| state.surfaces.values());
+        for pane in surfaces.filter_map(Surface::mirrored_pane) {
+            pane.set_colors(Arc::clone(&colors));
+        }
     }
 
     pub(super) fn refuse_in_mirror(&mut self, window_id: WindowId) -> bool {

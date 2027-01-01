@@ -166,13 +166,17 @@ impl App {
         // A cwd change, a finished command or agent turn triggers a branch +
         // icon poll on the dedicated worker (FR-8/FR-9), never on the io read
         // loop (NFR-2/AC-18). Compared before `apply` moves the delta.
-        let spawn_cwd = self
+        let surface = self
             .windows
             .get(&window_id)
-            .and_then(|state| state.surfaces.get(&delta.id().pane_id))
+            .and_then(|state| state.surfaces.get(&delta.id().pane_id));
+        let spawn_cwd = surface
             .and_then(|surface| surface.orchestration.as_ref())
             .and_then(|orchestration| orchestration.cwd.as_deref());
-        if let Some(cwd) = branch_poll_cwd(&delta, self.session_store.get(&delta.id()), spawn_cwd) {
+        if !surface.is_some_and(Surface::is_remote)
+            && let Some(cwd) =
+                branch_poll_cwd(&delta, self.session_store.get(&delta.id()), spawn_cwd)
+        {
             self.request_branch_poll(delta.id(), cwd);
         }
         // Bell/attention/progress also surface in the searchable Overview
@@ -255,6 +259,7 @@ impl App {
         }
         if let Some(id) = agent_notification {
             if !self.session_card_is_focused(id)
+                && self.posts_notices_of(id)
                 && let Some(card) = self.session_store.get(&id)
                 && let Some(status) = &card.agent_status
             {
@@ -317,7 +322,7 @@ impl App {
         // Bounce the Dock only on the transition into attention for an unfocused
         // window, so a burst of bells doesn't bounce repeatedly.
         let window_id = WindowId::from(id.window_id.0);
-        if !card.attention && self.os_focused != Some(window_id) {
+        if !card.attention && self.os_focused != Some(window_id) && self.posts_notices_of(id) {
             self.request_window_attention(window_id);
         }
         SessionDelta::Attention { id }

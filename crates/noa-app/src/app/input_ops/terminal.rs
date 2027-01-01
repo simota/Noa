@@ -323,6 +323,42 @@ impl App {
         log_pty_input_result(result, len);
     }
 
+    fn remote_connection(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Option<&crate::remote_attach::RemoteConnectionHandle> {
+        let state = self.windows.get(&window_id)?;
+        match &state.surfaces.get(&pane_id)?.transport {
+            SurfaceTransport::Local(_) => None,
+            SurfaceTransport::Remote(remote) => remote.connection.as_ref(),
+        }
+    }
+
+    pub(in crate::app) fn pane_takes_answer(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        len: usize,
+    ) -> bool {
+        self.remote_connection(window_id, pane_id)
+            .is_none_or(|connection| connection.takes_answer(len))
+    }
+
+    pub(in crate::app) fn write_pane_answer(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        answer: Vec<u8>,
+    ) {
+        let len = answer.len();
+        if !self.pane_takes_answer(window_id, pane_id, len) {
+            log::warn!("dropping a clipboard answer of {len} bytes: the connection is behind");
+            return;
+        }
+        self.write_pane_pty_bytes(window_id, pane_id, answer);
+    }
+
     pub(in crate::app) fn queue_pane_pty_bytes(
         &self,
         window_id: WindowId,

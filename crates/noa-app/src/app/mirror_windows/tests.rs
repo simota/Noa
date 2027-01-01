@@ -103,6 +103,7 @@ struct FakeDesk {
     stopped_drags: Vec<WindowId>,
     auto_approves: HashMap<WindowId, bool>,
     person_is_in: Option<WindowId>,
+    described: HashMap<(WindowId, PaneId), HostPanel>,
 }
 
 fn placeholder() -> Surface {
@@ -137,6 +138,12 @@ fn remote_of(surface: &Surface) -> &RemoteSurfaceTransport {
 impl Desk for FakeDesk {
     fn new_pane(&mut self, identity: RemotePaneIdentity, mirrored: MirroredPane) -> Surface {
         let mut surface = surface_of(identity);
+        mirrored.set_colors(Arc::new(noa_ipc::PaneColors {
+            background: (0, 0, 0),
+            cursor: (0, 0, 0),
+            foreground: (0, 0, 0),
+            palette: Box::new([(0, 0, 0); noa_ipc::PALETTE_COLORS]),
+        }));
         surface.follow_a_host_pane(mirrored);
         surface
     }
@@ -180,6 +187,7 @@ impl Desk for FakeDesk {
         let tab = self.tabs.get_mut(&tab).unwrap();
         let shown = remote_of(&tab.surfaces[&tab.focused]).shown_state();
         tab.title = now.window_title(None, &shown);
+        now.tell_operator(&tab.surfaces);
         tab.mirror = now;
     }
 
@@ -275,6 +283,11 @@ impl Desk for FakeDesk {
 
     fn follow_auto_approve(&mut self, tab: WindowId, on: bool) {
         self.auto_approves.insert(tab, on);
+    }
+
+    fn describe_pane(&mut self, tab: WindowId, pane: PaneId, now: &HostPanel) {
+        assert!(self.tabs[&tab].surfaces.contains_key(&pane));
+        self.described.insert((tab, pane), now.clone());
     }
 
     fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId) {
@@ -394,7 +407,14 @@ type OnApply = Box<dyn Fn(LayoutChange) -> Result<LayoutApplied, IpcError> + Sen
 
 impl IpcBackend for Machine {
     fn capabilities(&self) -> Vec<&'static str> {
-        vec![CAPABILITY_REMOTE_WINDOWS_V1]
+        vec![
+            CAPABILITY_REMOTE_WINDOWS_V1,
+            noa_ipc::CAPABILITY_PANE_ASKS_V1,
+        ]
+    }
+
+    fn take_asks(&self, _: PaneRef, _: u64, _: noa_ipc::PaneColors) -> Result<(), IpcError> {
+        Ok(())
     }
 
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
@@ -1217,6 +1237,122 @@ fn a_pane_has_the_grid_of_the_host_until_this_device_operates_the_tab() {
     );
     device.hear(operated(None), &mut desk);
     assert_eq!((shown(&desk), grid_when_laid_out(&mut desk)), (host, host));
+}
+
+#[test]
+fn a_mirror_serves_its_programs_exactly_while_this_device_operates_the_tab() {
+    let operated = |revision, by: Option<&str>| {
+        let mut tab = tab(10, pane(1));
+        tab.operated_by = by.map(str::to_owned);
+        vec![window(1, revision, vec![tab])]
+    };
+    let machine = Arc::new(Machine {
+        windows: Mutex::new(operated(1, None)),
+        ..Machine::default()
+    });
+    let broadcaster = Broadcaster::new();
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        machine,
+        broadcaster.clone(),
+        "mw-asks",
+        "token-a",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let mut session = Session::start(link);
+    session.follow_until("the pane is attached", |desk| {
+        !desk.tabs.is_empty() && is_connected(desk, 1)
+    });
+    assert!(!session.desk.surface(1).posts_notices());
+
+    for (revision, by) in [(2, "office-mbp"), (3, "studio"), (4, "office-mbp")] {
+        broadcaster.broadcast_layout(operated(revision, Some(by)), Vec::new());
+        session.follow_until("the side that serves", |desk| {
+            desk.surface(1).posts_notices() == (by == "office-mbp")
+        });
+    }
+    let single = surface_of(RemotePaneIdentity {
+        endpoint: "device:home-mini".to_owned(),
+        pane_id: 1,
+        cached_title: None,
+        server_instance: None,
+    });
+    assert!(single.posts_notices());
+}
+
+#[test]
+fn a_viewer_applies_its_own_clipboard_settings_to_a_mirrored_pane() {
+    use noa_config::ClipboardAccess::{Allow, Ask, Deny};
+    use noa_grid::kitty_clipboard::KittyClipboardRequest;
+    const TEXT: &str = "dGV4dC9wbGFpbg==";
+    let startup = noa_config::StartupConfig::default();
+    let mut config = AppConfig::from_startup(startup, false, Default::default());
+    for (read, write, limit, reads, writes, kitty) in [
+        (Allow, Allow, None, 1, 1, "write"),
+        (Ask, Ask, None, 1, 1, "write"),
+        (Deny, Allow, Some(1), 0, 1, "EFBIG"),
+        (Ask, Deny, None, 1, 0, "EPERM"),
+    ] {
+        config.clipboard_read = read;
+        config.clipboard_write = write;
+        config.clipboard_write_limit_bytes = limit;
+        let mut terminal = Terminal::new(GridSize::new(80, 24));
+        terminal.set_reply_writes_enabled(false);
+        lifecycle::apply_clipboard_policy(&mut terminal, &config);
+        let asks = format!(
+            "\x1b]52;c;aGk=\x07\x1b]52;c;?\x07\x1b]5522;type=write\x07\
+             \x1b]5522;type=wdata:mime={TEXT};aGk=\x07\x1b]5522;type=wdata\x07"
+        );
+        noa_vt::Stream::new().feed(asks.as_bytes(), &mut terminal);
+
+        assert_eq!(terminal.take_pending_clipboard_reads().len(), reads);
+        assert_eq!(terminal.take_pending_clipboard_writes().len(), writes);
+        let answered = match terminal.take_pending_kitty_clipboard().as_slice() {
+            [KittyClipboardRequest::Write(_)] => "write".to_owned(),
+            [KittyClipboardRequest::Reply(reply)] => String::from_utf8_lossy(reply).into_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert!(answered.contains(kitty), "{answered:?} is not {kitty}");
+    }
+}
+
+#[test]
+fn a_pane_is_described_by_what_the_host_lists_whichever_arrives_first() {
+    let (mut device, mut desk) = all_windows();
+    let listed = |pane, process: &str| HostPanel {
+        pane,
+        process: Some(process.to_owned()),
+        agent: None,
+        attention: false,
+        busy: false,
+        cwd: "~/src".to_owned(),
+    };
+    let panels = |panels: Vec<HostPanel>, removed: Vec<u64>, are_all| MirrorEvent::Panels {
+        panels,
+        removed,
+        are_all,
+    };
+    device.hear(
+        replaced(FIRST, vec![window(1, 1, vec![tab(10, pane(1))])]),
+        &mut desk,
+    );
+    let all = vec![listed(1, "zsh"), listed(2, "vim")];
+    device.hear(panels(all, vec![], true), &mut desk);
+    assert_eq!(desk.described, [(desk.find(1), listed(1, "zsh"))].into());
+
+    let both = vec![tab(10, split(pane(1), pane(2)))];
+    device.hear(changed(vec![window(1, 2, both)]), &mut desk);
+    assert_eq!(desk.described[&desk.find(2)], listed(2, "vim"));
+    device.hear(panels(vec![listed(2, "cargo")], vec![], false), &mut desk);
+    assert_eq!(desk.described[&desk.find(2)], listed(2, "cargo"));
+    assert_eq!(desk.described[&desk.find(1)], listed(1, "zsh"));
+
+    desk.described.clear();
+    device.hear(
+        replaced(SECOND, vec![window(1, 1, vec![tab(10, pane(1))])]),
+        &mut desk,
+    );
+    assert!(desk.described.is_empty());
 }
 
 #[test]

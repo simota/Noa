@@ -9,7 +9,7 @@ use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::client::{Client, ClientError};
 use noa_ipc::error::IpcError;
-use noa_ipc::protocol::{Panel, SplitDirection, TextSource, WireId};
+use noa_ipc::protocol::{PaneColors, Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
     ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, AttachClient,
     AttachOutputSender, Broadcaster, PROTOCOL_VERSION, ScopeSet, Server, ServerConfig,
@@ -51,6 +51,7 @@ struct TestBackend {
     write_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     resize_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     closes_before_hand_over: AtomicBool,
+    asks: Mutex<Vec<(PaneRef, PaneColors)>>,
 }
 
 impl TestBackend {
@@ -81,6 +82,7 @@ impl TestBackend {
             write_gate: Mutex::new(None),
             resize_gate: Mutex::new(None),
             closes_before_hand_over: AtomicBool::new(false),
+            asks: Mutex::new(Vec::new()),
         }
     }
 
@@ -295,6 +297,15 @@ impl IpcBackend for TestBackend {
         self.resizes.lock().unwrap().push((pane, cols, rows));
         let _ = self.resize_event.send(());
         Ok(())
+    }
+
+    fn take_asks(&self, pane: PaneRef, _: u64, colors: PaneColors) -> Result<(), IpcError> {
+        self.asks.lock().unwrap().push((pane, colors));
+        Ok(())
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        Some("/home/test".to_string())
     }
 }
 
@@ -1350,6 +1361,75 @@ fn a_takeover_moves_the_pane_between_two_servers_with_one_registry() {
     backend.input_rx.recv_timeout(PATIENCE).unwrap();
     owner.resize_pane(1, 120, 40).unwrap();
     assert_eq!(*backend.resizes.lock().unwrap(), [(1, 120, 40)]);
+}
+
+fn some_colors() -> PaneColors {
+    let mut palette = Box::new([(0, 0, 0); noa_ipc::PALETTE_COLORS]);
+    palette[255] = (7, 8, 255);
+    PaneColors {
+        background: (1, 2, 3),
+        cursor: (4, 5, 6),
+        foreground: (250, 251, 252),
+        palette,
+    }
+}
+
+#[test]
+fn only_the_owner_of_a_pane_takes_what_its_programs_ask_for() {
+    let (backend, [office, home]) = two_servers_with_one_registry();
+    let colors = some_colors();
+    let mut former = attach_client(&office);
+    let refused = former.take_asks(1, &colors);
+    assert!(
+        matches!(refused, Err(ClientError::AttachHeld { .. })),
+        "{refused:?}"
+    );
+
+    let _raw = former.attach(1).unwrap();
+    former.take_asks(1, &colors).unwrap();
+    assert_eq!(*backend.asks.lock().unwrap(), [(1, colors.clone())]);
+
+    attach_client(&home).reserve_attach_takeover(1).unwrap();
+    let refused = former.take_asks(1, &colors);
+    assert!(
+        matches!(refused, Err(ClientError::AttachTakenOver)),
+        "{refused:?}"
+    );
+    assert_eq!(backend.asks.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn colors_of_another_shape_are_refused() {
+    let whole = serde_json::to_value(some_colors()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PaneColors>(whole.clone()).unwrap(),
+        some_colors()
+    );
+    let mut short = whole.clone();
+    short["palette"].as_array_mut().unwrap().pop();
+    let mut long = whole.clone();
+    long["palette"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("#000000"));
+    let mut named = whole;
+    named["cursor"] = json!("red");
+    for wrong in [short, long, named] {
+        assert!(serde_json::from_value::<PaneColors>(wrong).is_err());
+    }
+}
+
+#[test]
+fn the_home_directory_is_told_to_a_client_that_may_read() {
+    let (_backend, handle) = start(ScopeSet::from_strings(["read", "attach"]));
+    let home_for = |scopes: &[&str]| {
+        let url = format!("ws://127.0.0.1:{}/", handle.port());
+        let scopes = ScopeSet::from_strings(scopes.iter().copied());
+        let client = Client::connect(&url, "control-token", scopes).unwrap();
+        client.home_dir().map(str::to_owned)
+    };
+    assert_eq!(home_for(&["read"]).as_deref(), Some("/home/test"));
+    assert_eq!(home_for(&["attach"]), None);
 }
 
 #[test]

@@ -28,8 +28,9 @@ use crate::layout::{
 };
 use crate::protocol::{
     AttachConflictData, AttachParams, AttachResult, EventKind, GetTextResult, HelloResult,
-    LeaseLostData, ListPanelsResult, PaneIdResult, Panel, PanelField, SpawnConfig, SpawnParams,
-    SplitDirection, SplitPlacement, TextSource, UpdateSubscriptionParams, WireId,
+    LeaseLostData, ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig,
+    SpawnParams, SplitDirection, SplitPlacement, TakeAsksParams, TextSource,
+    UpdateSubscriptionParams, WireId,
 };
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
@@ -239,6 +240,7 @@ pub struct Client {
     server_version: String,
     /// `noa.hello`'s `capabilities` (empty from a server predating them).
     capabilities: Vec<String>,
+    home_dir: Option<String>,
     endpoint: Endpoint,
     /// Notifications that arrived while a request waited for its response.
     notifications: VecDeque<Notification>,
@@ -343,6 +345,7 @@ impl Client {
             server_instance_id: String::new(),
             server_version: String::new(),
             capabilities: Vec::new(),
+            home_dir: None,
             endpoint,
             notifications: VecDeque::new(),
             notifications_dropped: false,
@@ -368,6 +371,7 @@ impl Client {
         client.server_instance_id = result.server_instance_id;
         client.server_version = result.server_version;
         client.capabilities = result.capabilities;
+        client.home_dir = result.home_dir;
         Ok(client)
     }
 
@@ -387,6 +391,10 @@ impl Client {
     /// on the server that will take it.
     pub fn server_version(&self) -> &str {
         &self.server_version
+    }
+
+    pub fn home_dir(&self) -> Option<&str> {
+        self.home_dir.as_deref()
     }
 
     pub fn list_panels(&mut self) -> Result<Vec<Panel>, ClientError> {
@@ -893,6 +901,16 @@ impl Client {
                 "cols": cols,
                 "rows": rows,
             }),
+        )
+    }
+
+    pub fn take_asks(&mut self, pane: u64, colors: &PaneColors) -> Result<(), ClientError> {
+        self.request_ok(
+            "noa.takeAsks",
+            TakeAsksParams {
+                pane_id: WireId(pane),
+                colors: colors.clone(),
+            },
         )
     }
 

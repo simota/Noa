@@ -1413,6 +1413,7 @@ mod tests {
                 connection: None,
                 card_seq: 1,
                 mirrored: None,
+                panel: None,
             }),
             grid_size,
             rect,

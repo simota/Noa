@@ -993,6 +993,53 @@ fn osc_11_and_color_queries_report_active_base_colors() {
 }
 
 #[test]
+fn color_queries_take_the_answer_colors_until_the_program_sets_its_own() {
+    const ASK_ALL: &[u8] = b"\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07";
+    let answers = |colors: [&str; 4]| {
+        let [palette, fg, bg, cursor] = colors;
+        format!(
+            "\x1b]4;1;rgb:{palette}\x1b\\\x1b]10;rgb:{fg}\x1b\\\
+             \x1b]11;rgb:{bg}\x1b\\\x1b]12;rgb:{cursor}\x1b\\"
+        )
+        .into_bytes()
+    };
+    let mut palette = xterm_palette();
+    palette[1] = Rgb::new(4, 4, 4);
+    let elsewhere = crate::AnswerColors {
+        foreground: Rgb::new(1, 1, 1),
+        background: Rgb::new(2, 2, 2),
+        cursor: Rgb::new(3, 3, 3),
+        palette: Box::new(palette),
+    };
+    let mut t = Terminal::new(GridSize::new(80, 24));
+    Stream::new().feed(ASK_ALL, &mut t);
+    let own = t.take_pending_writes();
+    let shown = t.colors.clone();
+
+    t.set_answer_colors(Some(std::sync::Arc::new(elsewhere)));
+    assert_eq!(t.colors, shown);
+    Stream::new().feed(ASK_ALL, &mut t);
+    let told = ["0404/0404/0404", "0101/0101/0101", "0202/0202/0202"];
+    let [palette, fg, bg] = told;
+    assert_eq!(
+        t.take_pending_writes(),
+        answers([palette, fg, bg, "0303/0303/0303"])
+    );
+
+    Stream::new().feed(b"\x1b]11;#090909\x07\x1b]4;1;#080808\x07", &mut t);
+    Stream::new().feed(ASK_ALL, &mut t);
+    assert_eq!(
+        t.take_pending_writes(),
+        answers(["0808/0808/0808", fg, "0909/0909/0909", "0303/0303/0303"])
+    );
+
+    Stream::new().feed(b"\x1b]111\x07\x1b]104\x07", &mut t);
+    t.set_answer_colors(None);
+    Stream::new().feed(ASK_ALL, &mut t);
+    assert_eq!(t.take_pending_writes(), own);
+}
+
+#[test]
 fn osc_resets_restore_active_base_colors() {
     let mut palette = xterm_palette();
     palette[1] = Rgb::new(0x12, 0x34, 0x56);

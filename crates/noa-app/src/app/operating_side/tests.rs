@@ -509,6 +509,7 @@ impl HostTab {
                     ViewerAct::Typed => Some("typed"),
                     ViewerAct::TookOver => Some("took over"),
                     ViewerAct::Wants(_) => Some("wants"),
+                    ViewerAct::TakesAsks(_) => Some("takes asks"),
                 });
                 let attach = shared.lock().resolve_attach_pane(pane)?;
                 hear_viewer(
@@ -972,4 +973,168 @@ fn a_pane_split_off_an_operated_one_starts_at_the_size_of_its_own_place() {
         (operated.grid(), operated.pty_sizes()),
         (OFFICE, Vec::new())
     );
+}
+
+const ASKS: &[u8] = b"\x1b]52;c;aGk=\x07\x1b]52;c;?\x07\x1b]5522;type=read;Lg==\x07";
+
+fn told(shade: u8) -> noa_ipc::PaneColors {
+    noa_ipc::PaneColors {
+        background: (shade, 0, 0),
+        cursor: (0, shade, 0),
+        foreground: (0, 0, shade),
+        palette: Box::new([(shade, shade, shade); noa_ipc::PALETTE_COLORS]),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ServedBy {
+    Host,
+    Device { shade: u8 },
+}
+
+impl Host {
+    fn answers_to(&self, pane: usize, questions: &[u8]) -> String {
+        let mut terminal = self.panes[pane].terminal.lock();
+        noa_vt::Stream::new().feed(questions, &mut *terminal);
+        String::from_utf8(terminal.take_pending_writes()).unwrap()
+    }
+
+    fn who_serves(&self, index: usize) -> ServedBy {
+        let all_colors = self.answers_to(
+            index,
+            b"\x1b]4;7;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07",
+        );
+        let clipboard = {
+            let mut terminal = self.panes[index].terminal.lock();
+            terminal.osc52_policy.allow_read = true;
+            noa_vt::Stream::new().feed(ASKS, &mut *terminal);
+            terminal.take_pending_clipboard_writes().len()
+                + terminal.take_pending_clipboard_reads().len()
+                + terminal.take_pending_kitty_clipboard().len()
+        };
+        let id = pane(index as u64 + 1);
+        let posts_notices = self.tab.lock().surfaces[&id].posts_notices();
+        let own_colors = {
+            let mut own = Terminal::new(PLACE);
+            let questions = b"\x1b]4;7;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07";
+            noa_vt::Stream::new().feed(questions, &mut own);
+            String::from_utf8(own.take_pending_writes()).unwrap()
+        };
+        if all_colors == own_colors {
+            assert_eq!((clipboard, posts_notices), (3, true));
+            return ServedBy::Host;
+        }
+        assert_eq!((clipboard, posts_notices), (0, false));
+        let shade = (1..=u8::MAX).find(|shade| {
+            let hex = format!("{shade:02x}{shade:02x}");
+            all_colors
+                == format!(
+                    "\x1b]4;7;rgb:{hex}/{hex}/{hex}\x1b\\\x1b]10;rgb:0000/0000/{hex}\x1b\\\
+                     \x1b]11;rgb:{hex}/0000/0000\x1b\\\x1b]12;rgb:0000/{hex}/0000\x1b\\"
+                )
+        });
+        ServedBy::Device {
+            shade: shade.expect("the colors of one device"),
+        }
+    }
+}
+
+#[test]
+fn a_program_is_served_by_the_side_that_operates_its_tab() {
+    let host = Host::with_panes(2);
+    let office = Device::named("office");
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+
+    let (_server, mut client) = host.serve(&office);
+    let operated = host.panes[0].ipc_id;
+    let mut raw = client.attach(operated).unwrap();
+    assert!(client.has_capability(noa_ipc::CAPABILITY_PANE_ASKS_V1));
+    client.take_asks(operated, &told(5)).unwrap();
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+    assert_eq!(host.who_serves(0), ServedBy::Device { shade: 5 });
+    assert_eq!(host.who_serves(1), ServedBy::Host);
+
+    client.take_asks(operated, &told(9)).unwrap();
+    assert_eq!(host.who_serves(0), ServedBy::Device { shade: 9 });
+    let of_the_program = host.answers_to(0, b"\x1b]11;#010101\x07\x1b]11;?\x07\x1b]111\x07");
+    assert_eq!(of_the_program, "\x1b]11;rgb:0101/0101/0101\x1b\\");
+
+    {
+        let mut tab = host.tab.lock();
+        assert!(tab.side.take_back());
+        tab.lay_out();
+    }
+    host.backends.shared.lock().operators.clear();
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+
+    raw.send_raw(b"b").unwrap();
+    host.panes[0].next_input();
+    assert_eq!(host.who_serves(0), ServedBy::Device { shade: 9 });
+
+    client.detach(operated).unwrap();
+    host.until("the return of the pane", |tab| {
+        tab.side.operator().is_none() && tab.surfaces[&pane(1)].posts_notices()
+    });
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+}
+
+#[test]
+fn a_device_that_does_not_take_the_asks_of_its_attach_leaves_them_to_the_host() {
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let id = host.panes[0].ipc_id;
+    let mut raw = client.attach(id).unwrap();
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+
+    client.take_asks(id, &told(5)).unwrap();
+    assert_eq!(host.who_serves(0), ServedBy::Device { shade: 5 });
+
+    let (_second_server, mut single) = host.serve(&office);
+    let reservation = single.reserve_attach_takeover(id).unwrap();
+    let mut raw = single.open_reserved_attach(id, &reservation).unwrap();
+    raw.send_raw(b"b").unwrap();
+    host.panes[0].next_input();
+    assert!(host.tab.lock().side.operator().is_some());
+    assert_eq!(host.who_serves(0), ServedBy::Host);
+}
+
+#[test]
+fn a_clipboard_answer_reaches_the_pane_and_takes_nothing() {
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+
+    for answer in [
+        Terminal::osc52_read_reply("c", "hi"),
+        b"\x1b]5522;type=write:status=DONE\x07".to_vec(),
+    ] {
+        raw.send_raw(&answer).unwrap();
+        assert_eq!(host.panes[0].next_input(), answer);
+    }
+    assert!(host.tab.lock().acts.is_empty());
+}
+
+#[test]
+fn a_client_that_came_by_address_takes_no_asks() {
+    use noa_ipc::IpcBackend;
+    let host = Host::with_panes(1);
+    let by_address = host.backends.backend();
+    assert!(
+        !by_address
+            .capabilities()
+            .contains(&noa_ipc::CAPABILITY_PANE_ASKS_V1)
+    );
+    let refused = by_address.take_asks(host.panes[0].ipc_id, 1, told(5));
+    assert!(
+        matches!(refused, Err(IpcError::Unsupported(_))),
+        "{refused:?}"
+    );
+    assert_eq!(by_address.home_dir(), None);
 }

@@ -616,7 +616,7 @@ impl IpcBackend for AppIpcBackend {
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
         let attach = self.resolve_attach_pane(pane)?;
-        if let Some(viewer) = self.viewer.as_ref().filter(|_| !is_focus_report(bytes)) {
+        if let Some(viewer) = self.viewer.as_ref().filter(|_| !acts_by_itself(bytes)) {
             self.become_operator(pane, &attach, generation, viewer)?;
         }
         attach.write(generation, bytes)
@@ -677,6 +677,30 @@ impl IpcBackend for AppIpcBackend {
         .map(|_| ())
     }
 
+    fn take_asks(
+        &self,
+        pane: PaneRef,
+        generation: u64,
+        colors: noa_ipc::PaneColors,
+    ) -> Result<(), IpcError> {
+        let Some(viewer) = &self.viewer else {
+            return Err(IpcError::Unsupported("take_asks"));
+        };
+        self.resolve_attach_pane(pane)?.validate()?;
+        self.submit(IpcActionKind::ViewerAct {
+            pane,
+            generation,
+            viewer: viewer.clone(),
+            act: ViewerAct::TakesAsks(Arc::new(answer_colors(colors))),
+        })
+        .map(|_| ())
+    }
+
+    fn home_dir(&self) -> Option<String> {
+        self.viewer.as_ref()?;
+        dirs::home_dir().map(|home| home.to_string_lossy().into_owned())
+    }
+
     fn open_session(&self) -> Box<dyn Send> {
         Box::new(self.clients.join())
     }
@@ -724,6 +748,9 @@ impl IpcBackend for AppIpcBackend {
 
     fn capabilities(&self) -> Vec<&'static str> {
         let mut capabilities = vec![noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1];
+        if self.viewer.is_some() {
+            capabilities.push(noa_ipc::CAPABILITY_PANE_ASKS_V1);
+        }
         if self.open_timeline().is_some() {
             capabilities.push(noa_ipc::CAPABILITY_BOARD_TIMELINE_V1);
         }
@@ -739,8 +766,20 @@ impl IpcBackend for AppIpcBackend {
     }
 }
 
-fn is_focus_report(bytes: &[u8]) -> bool {
-    matches!(bytes, b"\x1b[I" | b"\x1b[O")
+fn acts_by_itself(bytes: &[u8]) -> bool {
+    let is_focus_report = matches!(bytes, b"\x1b[I" | b"\x1b[O");
+    let is_clipboard_answer = bytes.starts_with(b"\x1b]52;") || bytes.starts_with(b"\x1b]5522;");
+    is_focus_report || is_clipboard_answer
+}
+
+fn answer_colors(told: noa_ipc::PaneColors) -> noa_grid::AnswerColors {
+    let rgb = |(r, g, b)| noa_core::Rgb::new(r, g, b);
+    noa_grid::AnswerColors {
+        foreground: rgb(told.foreground),
+        background: rgb(told.background),
+        cursor: rgb(told.cursor),
+        palette: Box::new(told.palette.map(rgb)),
+    }
 }
 
 /// Join screen rows into plain text for `noa.getText(source: "screen")` (live

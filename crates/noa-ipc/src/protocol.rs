@@ -656,6 +656,8 @@ pub struct HelloResult {
     /// ([`SERVER_CAPABILITIES`]); empty from a server predating the field.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir: Option<String>,
 }
 
 // ---- noa.listPanels ----
@@ -826,6 +828,57 @@ pub struct ResizePaneParams {
     pub pane_id: WireId,
     pub cols: u16,
     pub rows: u16,
+}
+
+pub const CAPABILITY_PANE_ASKS_V1: &str = "paneAsksV1";
+
+pub const PALETTE_COLORS: usize = 256;
+
+pub type WirePalette = [(u8, u8, u8); PALETTE_COLORS];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TakeAsksParams {
+    pub pane_id: WireId,
+    pub colors: PaneColors,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneColors {
+    #[serde(with = "hex_color")]
+    pub background: (u8, u8, u8),
+    #[serde(with = "hex_color")]
+    pub cursor: (u8, u8, u8),
+    #[serde(with = "hex_color")]
+    pub foreground: (u8, u8, u8),
+    #[serde(with = "hex_palette")]
+    pub palette: Box<WirePalette>,
+}
+
+mod hex_palette {
+    use super::{WirePalette, hex_color};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    struct HexColor(#[serde(with = "hex_color")] (u8, u8, u8));
+
+    pub fn serialize<S: Serializer>(
+        palette: &WirePalette,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(palette.iter().copied().map(HexColor))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<WirePalette>, D::Error> {
+        let colors = Vec::<HexColor>::deserialize(deserializer)?;
+        let colors: Box<[_]> = colors.into_iter().map(|HexColor(color)| color).collect();
+        colors
+            .try_into()
+            .map_err(|_| D::Error::custom("a palette has 256 colors"))
+    }
 }
 
 // ---- noa.newTab ----

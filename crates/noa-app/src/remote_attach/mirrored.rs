@@ -26,6 +26,9 @@ pub(crate) struct MirroredPane {
     host_size: Mutex<Option<GridSize>>,
     host_size_changed: Condvar,
     lease: Mutex<Lease>,
+    colors: Mutex<Option<Arc<noa_ipc::PaneColors>>>,
+    is_operated_here: AtomicBool,
+    host_hands_asks_over: AtomicBool,
 }
 
 #[derive(Default)]
@@ -63,6 +66,20 @@ impl MirroredPane {
             this_device,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn set_colors(&self, colors: Arc<noa_ipc::PaneColors>) {
+        *self.colors.lock() = Some(colors);
+    }
+
+    pub(crate) fn set_operated_here(&self, is_operated_here: bool) {
+        self.is_operated_here
+            .store(is_operated_here, Ordering::Release);
+    }
+
+    pub(crate) fn serves_asks(&self) -> bool {
+        self.is_operated_here.load(Ordering::Acquire)
+            && self.host_hands_asks_over.load(Ordering::Acquire)
     }
 
     pub(crate) fn host_size(&self) -> Option<GridSize> {
@@ -182,6 +199,7 @@ impl<F> AsMirrored<F> {
             pane: self.pane.clone(),
             link: self.link.clone(),
             pane_use: Arc::default(),
+            told_colors: None,
         }
     }
 }
@@ -191,6 +209,7 @@ pub(super) struct MirroredControl<C> {
     pane: Option<Arc<MirroredPane>>,
     link: Option<Arc<dyn DeviceLink>>,
     pane_use: Arc<PaneUse>,
+    told_colors: Option<Arc<noa_ipc::PaneColors>>,
 }
 
 impl<C: ControlTransport> MirroredControl<C> {
@@ -268,6 +287,9 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
         if let Some(link) = &self.link {
             self.pane_use = link.panes_here().begin(pane_id);
         }
+        if let Some(pane) = &self.pane {
+            pane.host_hands_asks_over.store(false, Ordering::Release);
+        }
         let reservation = match self.pane.clone() {
             Some(pane) => self.reserve_for_mirror(&pane, pane_id),
             None => self.control.reserve_attach(pane_id),
@@ -294,6 +316,32 @@ impl<C: ControlTransport> ControlTransport for MirroredControl<C> {
             pane.wait_for_the_host_to_say(size);
         }
         Ok(())
+    }
+
+    fn tell_colors(&mut self, pane_id: u64) -> Result<(), AttachFailure> {
+        let Some(pane) = &self.pane else {
+            return Ok(());
+        };
+        let colors = pane.colors.lock().clone();
+        let news = colors.filter(|now| {
+            let told = self.told_colors.as_ref();
+            told.is_none_or(|told| !Arc::ptr_eq(told, now))
+        });
+        if let Some(colors) = news {
+            let is_handed_over = self.control.take_asks(pane_id, &colors)?;
+            pane.host_hands_asks_over
+                .store(is_handed_over, Ordering::Release);
+            self.told_colors = Some(colors);
+        }
+        Ok(())
+    }
+
+    fn is_mirrored(&self) -> bool {
+        self.pane.is_some()
+    }
+
+    fn serves_asks(&self) -> bool {
+        self.pane.as_ref().is_some_and(|pane| pane.serves_asks())
     }
 
     fn size_after_resize(&self, sent: GridSize) -> GridSize {

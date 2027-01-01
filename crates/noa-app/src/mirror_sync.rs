@@ -11,15 +11,18 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use noa_grid::{AgentBlock, AgentState, AgentStatus};
 use noa_ipc::layout::SplitChild;
 use noa_ipc::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ClosingPane, ErrorCode,
-    EventKind, LayoutApplied, LayoutChange, Notification, Scope, ScopeSet, WindowLayout, WireId,
+    EventKind, LayoutApplied, LayoutChange, Notification, Panel, PanelAgent, PanelField, Scope,
+    ScopeSet, WindowLayout, WireId,
 };
 use parking_lot::Mutex;
 
 use crate::mirror::tab_panes;
 use crate::remote_attach::{DeviceLink, LinkAccess, reconnect_delay};
+use crate::sidebar::format_cwd;
 
 #[cfg(test)]
 mod tests;
@@ -38,10 +41,67 @@ pub enum MirrorEvent {
         windows: Vec<WindowLayout>,
         removed: Vec<u64>,
     },
+    Panels {
+        panels: Vec<HostPanel>,
+        removed: Vec<u64>,
+        are_all: bool,
+    },
     Away {
         reason: AwayReason,
     },
     Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostPanel {
+    pub pane: u64,
+    pub process: Option<String>,
+    pub agent: Option<AgentStatus>,
+    pub attention: bool,
+    pub busy: bool,
+    pub cwd: String,
+}
+
+const SHOWN_FIELDS: [PanelField; 5] = [
+    PanelField::Agent,
+    PanelField::Attention,
+    PanelField::Busy,
+    PanelField::Cwd,
+    PanelField::Process,
+];
+
+impl HostPanel {
+    fn of(panel: Panel, home_there: Option<&str>) -> Self {
+        Self {
+            pane: panel.pane_id.0,
+            process: panel.process,
+            agent: panel.agent.and_then(agent_status),
+            attention: panel.attention,
+            busy: panel.busy,
+            cwd: format_cwd(&panel.cwd, home_there, usize::MAX),
+        }
+    }
+}
+
+fn agent_status(told: PanelAgent) -> Option<AgentStatus> {
+    let state = match told.state?.as_str() {
+        "running" => AgentState::Running,
+        "permission" => AgentState::Permission,
+        "input" => AgentState::Input,
+        "finished" => AgentState::Finished,
+        "error" => AgentState::Error,
+        _ => return None,
+    };
+    Some(AgentStatus {
+        state,
+        detail: told.detail.unwrap_or_default(),
+        blocked: told.blocked.and_then(|blocked| {
+            [AgentBlock::Permission, AgentBlock::Question]
+                .into_iter()
+                .find(|block| block.wire_name() == blocked)
+        }),
+        app: told.kind,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,7 +410,11 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
             }
         }
 
-        client.subscribe(&[EventKind::Layout], None)?;
+        client.subscribe_with(
+            &[EventKind::Layout, EventKind::StateChanged],
+            None,
+            Some(&SHOWN_FIELDS),
+        )?;
         let mut must_list = true;
         let mut last_listing_was_unreadable = false;
         loop {
@@ -368,6 +432,7 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                         state.homes.change(&windows, &[]);
                         drop(state);
                         self.tell(MirrorEvent::Replaced { instance, windows });
+                        self.list_panels(&mut client)?;
                     }
                     Err(ClientError::Protocol(_)) if !last_listing_was_unreadable => {
                         last_listing_was_unreadable = true;
@@ -393,6 +458,11 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                     drop(state);
                     self.tell(MirrorEvent::Changed { windows, removed });
                 }
+                Ok(Some(Notification::StateChanged {
+                    panels,
+                    removed_pane_ids: removed,
+                    dropped: false,
+                })) => self.tell_panels(&client, panels, removed, false),
                 Ok(Some(notification)) => must_list = notification.dropped(),
                 Ok(None) if sent => {}
                 Ok(None) => {
@@ -429,6 +499,38 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
         self.next_listing = Some(Instant::now() + LISTING_INTERVAL);
         client.discard_received_notifications();
         listed
+    }
+
+    fn list_panels(&mut self, client: &mut Client) -> Result<(), ClientError> {
+        match client.list_panels() {
+            Ok(panels) => self.tell_panels(client, panels, Vec::new(), true),
+            Err(error @ (ClientError::Rpc { .. } | ClientError::Protocol(_))) => {
+                log::warn!("the panes of a device could not be described: {error}");
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn tell_panels(
+        &mut self,
+        client: &Client,
+        panels: Vec<Panel>,
+        removed: Vec<u64>,
+        are_all: bool,
+    ) {
+        if panels.is_empty() && removed.is_empty() {
+            return;
+        }
+        let home_there = client.home_dir();
+        let panels = panels.into_iter();
+        self.tell(MirrorEvent::Panels {
+            panels: panels
+                .map(|panel| HostPanel::of(panel, home_there))
+                .collect(),
+            removed,
+            are_all,
+        });
     }
 
     fn give_up_connection(&self) {

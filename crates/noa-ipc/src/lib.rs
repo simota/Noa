@@ -45,10 +45,10 @@ pub use layout::{
 };
 pub use protocol::{
     AttachParams, AttachResult, Attr, CAPABILITY_BOARD_TAB, CAPABILITY_BOARD_TIMELINE_V1,
-    DetachParams, EventKind, FieldMask, GetTextResult, ListPanelsResult, PROTOCOL_VERSION,
-    PaneIdResult, Panel, PanelAgent, PanelExit, PanelField, PanelSpawn, ResizePaneParams, Row,
-    Span, SpanColor, SpawnConfig, SpawnParams, SplitDirection, SplitPlacement, TextSource,
-    UpdateSubscriptionParams, WireId, is_plain_shell,
+    CAPABILITY_PANE_ASKS_V1, DetachParams, EventKind, FieldMask, GetTextResult, ListPanelsResult,
+    PALETTE_COLORS, PROTOCOL_VERSION, PaneColors, PaneIdResult, Panel, PanelAgent, PanelExit,
+    PanelField, PanelSpawn, ResizePaneParams, Row, Span, SpanColor, SpawnConfig, SpawnParams,
+    SplitDirection, SplitPlacement, TextSource, UpdateSubscriptionParams, WireId, is_plain_shell,
 };
 pub use push::{Broadcaster, ChangedPanel, EventMask, PushQueue};
 pub use server::{

@@ -386,6 +386,19 @@ fn a_file_that_changes_while_it_is_read_is_read_again_once() {
 }
 
 #[test]
+fn a_file_read_again_comes_with_the_version_that_was_read() {
+    let disk = Disk::holding([pattern(100_000), vec![1; 100_001]]);
+    let host = Host::start(Some(&disk));
+    let mut client = host.client(&["input"]);
+    let before = client.file_version("/f").unwrap();
+    let (version, read) = client.read_versioned_file("/f", 1 << 20).unwrap();
+    assert!(read == vec![1; 100_001]);
+    assert_eq!(version.size, 100_001);
+    assert_ne!(version, before);
+    assert_eq!(client.file_version("/f").unwrap(), version);
+}
+
+#[test]
 fn a_file_that_changes_after_its_only_part_is_read_again() {
     let disk = Disk::holding([b"old".to_vec(), b"new".to_vec()]);
     let host = Host::start(Some(&disk));

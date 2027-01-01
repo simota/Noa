@@ -242,7 +242,7 @@ params: `{}` / result: `{"windows":[WindowLayout]}`
 ```
 
 - `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
-- `unlistedSplits` is `true` when the tab also has split panes that the listing leaves out, and absent otherwise.
+- `unlistedSplits` is `true` when the tab also has split panes that the host's own listing leaves out, and absent otherwise. It is settled before a subscription's `paneIds` are applied: panes that only this filter removes do not set it.
 - `operatedBy` names the device that types into the tab. Absent means the host itself.
 - A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
 - `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills, and a collapsed one the size it opens to. The rectangle is the one the host stores: the host draws a float no smaller than its minimum size, which these numbers do not include.

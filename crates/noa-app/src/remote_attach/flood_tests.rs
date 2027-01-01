@@ -662,28 +662,30 @@ fn no_output_is_dropped_while_a_pane_holds_a_picture_wherever_it_is() {
 }
 
 #[test]
-fn a_picture_shown_after_dropped_output_stays_when_the_window_changes_its_size() {
+fn a_window_that_grows_beside_a_picture_after_dropped_output_shows_the_text_of_the_host() {
     let (mut host, viewer) = a_host_and_a_viewer_with_pictures();
     host.host.history_is_withheld.store(true, Ordering::Release);
-    repaint_with(&mut host, &viewer, "$ ");
-    let repaints = host.host.repaints.load(Ordering::Acquire);
-    host.program.write(b"\x1b[2J\x1b[H");
+    let missed: String = (0..500).map(|n| format!("missed {n}\r\n")).collect();
+    repaint_with(&mut host, &viewer, &missed);
+    host.program.write(b"\x1b[2;1H");
     host.program.write(&[PICTURE_SENT, PICTURE_SHOWN].concat());
-    host.program.write(b"with a picture ");
+    host.program.write(b"\x1b[24;1Hprogress 50%");
     host.wait_until_seen_by(&viewer);
-
-    let size = GridSize::new(60, 20);
-    viewer.resize_as_the_window_does(size);
-    wait_until("the resize reaches the host", || {
-        host.terminal.lock().size == size
-    });
-    assert!(viewer.handle.send_input(b"typed after the resize".to_vec()));
-    host.typed.recv_timeout(PATIENCE).unwrap();
-    host.program.write(b"and another size");
-    host.wait_until_seen_by(&viewer);
-    assert_eq!(host.host.repaints.load(Ordering::Acquire), repaints);
-    assert_eq!(pictures_of(&viewer.terminal).len(), 1);
+    assert_eq!(pictures_of(&host.terminal).len(), 1);
     assert_eq!(pictures_of(&viewer.terminal), pictures_of(&host.terminal));
+
+    let taller = GridSize::new(80, 30);
+    viewer.resize_as_the_window_does(taller);
+    wait_until("the resize reaches the host", || {
+        host.terminal.lock().size == taller
+    });
+    assert_eq!(row_text(&host.terminal.lock(), 29), "progress 50%");
+    host.wait_until_seen_by(&viewer);
+    host.program.write(b"\r\x1b[2Kdone\x1b[24;1H\x1b[2Kstatus");
+    host.wait_until_seen_by(&viewer);
+    let screen = viewer.screen();
+    assert_eq!((&screen[23][..], &screen[29][..]), ("status", "done"));
+    assert_eq!(screen, screen_of(&host.terminal));
     viewer.leave();
 }
 
@@ -1252,6 +1254,14 @@ impl RunningProgram {
     }
 }
 
+fn print_the_load_at_the_start() {
+    let mut of_the_last_minute = 0.0;
+    // SAFETY: the pointer is to one `f64`, and one sample is asked for.
+    let samples = unsafe { libc::getloadavg(&mut of_the_last_minute, 1) };
+    assert_eq!(samples, 1);
+    println!("1-minute load at the start: {of_the_last_minute:.2}");
+}
+
 const LINES_OF_ONE_LETTER: &str = "yes";
 const LONG_LINES: &str =
     "yes \"a line of a program that never stops to write what it does to the screen .\"";
@@ -1268,6 +1278,7 @@ fn an_interrupt_stops_a_flood_of_one_letter_lines_that_is_seen_over_a_slow_line(
 
 fn interrupt_over_a_slow_line(flood: &str) {
     const TIMES: usize = 10;
+    print_the_load_at_the_start();
     let script = format!(
         "trap : INT; n=0; echo ready; while read line; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; done"
     );
@@ -1320,6 +1331,7 @@ fn interrupt_a_flood_that_ran_before(flood: &str) {
     const PANES: usize = 10;
     const MOST_THAT_IS_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
     const END: &str = "stopped\n";
+    print_the_load_at_the_start();
     let flooding = || {
         let script = format!("trap : INT; {flood}; echo; echo stopped; read line");
         let program = RunningProgram::of_shell(script, MOST_THAT_IS_READ_AHEAD_BYTES);

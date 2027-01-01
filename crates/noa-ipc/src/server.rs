@@ -1402,7 +1402,7 @@ fn run_acknowledged_loop(
                     );
                 };
                 if acknowledgement.asks_for_a_repaint {
-                    receiver.leave_behind(acknowledgement.unless_beside_a_picture);
+                    receiver.leave_behind();
                 }
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {}

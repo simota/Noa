@@ -816,12 +816,6 @@ pub struct AttachAcknowledgement {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub asks_for_a_repaint: bool,
-    #[serde(
-        rename = "unlessPicture",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub unless_beside_a_picture: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

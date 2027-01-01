@@ -424,7 +424,6 @@ struct Acknowledged {
     given_bytes: u64,
     applied_bytes: u64,
     is_behind: bool,
-    is_beside_a_picture: bool,
     repaints: u64,
     last_seed_at: Instant,
 }
@@ -435,7 +434,6 @@ impl Acknowledged {
             given_bytes: 0,
             applied_bytes: 0,
             is_behind: false,
-            is_beside_a_picture: false,
             repaints: 0,
             last_seed_at: now,
         }
@@ -629,7 +627,6 @@ impl AttachOutputSender {
                 let is_in_the_last_seed =
                     taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints);
                 may_wait = beyond_the_limit == BeyondTheLimit::HoldsTheProgram;
-                acknowledged.is_beside_a_picture = may_wait;
                 let is_dropped = if may_wait {
                     acknowledged.is_behind
                 } else {
@@ -742,10 +739,8 @@ impl AttachOutputReceiver {
         true
     }
 
-    pub fn leave_behind(&self, unless_beside_a_picture: bool) {
-        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged
-            && !(unless_beside_a_picture && acknowledged.is_beside_a_picture)
-        {
+    pub fn leave_behind(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
             acknowledged.is_behind = true;
         }
     }
@@ -1161,23 +1156,15 @@ mod tests {
     }
 
     #[test]
-    fn a_repaint_that_may_be_left_out_is_not_sent_beside_a_picture() {
+    fn a_repaint_beside_a_picture_is_due_only_when_the_viewer_asks_for_it() {
         let (sender, receiver) = acknowledged_output_channel();
         let is_due = || receiver.repaint_due_in(Instant::now()).is_some();
         sender
             .send_beside_a_picture_unless_repainted_since(0, vec![1])
             .unwrap();
         assert_eq!(receiver.try_recv(), Ok(vec![1]));
-        receiver.leave_behind(true);
         assert!(!is_due());
-        receiver.leave_behind(false);
-        assert!(is_due());
-
-        sender.resume_after_seed(10).unwrap();
-        sender.send_unless_repainted_since(1, vec![2]).unwrap();
-        assert_eq!(receiver.try_recv(), Ok(vec![2]));
-        assert!(!is_due());
-        receiver.leave_behind(true);
+        receiver.leave_behind();
         assert!(is_due());
     }
 

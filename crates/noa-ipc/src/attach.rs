@@ -52,15 +52,21 @@ pub(crate) struct LeaseIdentity {
     pub generation: u64,
 }
 
+#[derive(Debug, Default)]
+struct LeaseEnd {
+    taken_over: AtomicBool,
+    expired: AtomicBool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AttachLease {
     pub identity: LeaseIdentity,
-    taken_over: Arc<AtomicBool>,
+    end: Arc<LeaseEnd>,
 }
 
 impl AttachLease {
     pub fn was_taken_over(&self) -> bool {
-        self.taken_over.load(Ordering::Acquire)
+        self.end.taken_over.load(Ordering::Acquire)
     }
 }
 
@@ -96,7 +102,7 @@ struct LeaseEntry {
     issuer: Arc<Issuer>,
     generation: u64,
     phase: LeasePhase,
-    taken_over: Arc<AtomicBool>,
+    end: Arc<LeaseEnd>,
 }
 
 #[derive(Default)]
@@ -185,7 +191,7 @@ impl AttachRegistry {
                 break candidate;
             }
         };
-        let taken_over = Arc::<AtomicBool>::default();
+        let end = Arc::<LeaseEnd>::default();
         state.tokens.insert(token.clone(), pane);
         state.panes.insert(
             pane,
@@ -196,7 +202,7 @@ impl AttachRegistry {
                     token: token.clone(),
                     expires_at: now + ATTACH_TOKEN_TTL,
                 },
-                taken_over: taken_over.clone(),
+                end: end.clone(),
             },
         );
 
@@ -204,7 +210,7 @@ impl AttachRegistry {
             token,
             lease: AttachLease {
                 identity: LeaseIdentity { pane, generation },
-                taken_over,
+                end,
             },
         })
     }
@@ -251,11 +257,11 @@ impl AttachRegistry {
                 pane,
                 generation: entry.generation,
             },
-            taken_over: entry.taken_over.clone(),
+            end: entry.end.clone(),
         };
 
         if now >= expires_at {
-            remove_pane(&mut state, pane);
+            expire_pane(&mut state, pane);
             return Err(AuthenticateError::Expired);
         }
 
@@ -286,6 +292,11 @@ impl AttachRegistry {
             remove_pane(&mut state, identity.pane);
         }
         matches
+    }
+
+    /// Whether the backend has yet to hear that `lease` ended.
+    pub fn release(&self, lease: &AttachLease) -> bool {
+        self.release_generation(lease.identity) || lease.end.expired.load(Ordering::Acquire)
     }
 
     pub fn is_active(&self, identity: LeaseIdentity) -> bool {
@@ -350,13 +361,20 @@ fn cleanup_expired(state: &mut RegistryState, now: Instant) {
         })
         .collect();
     for pane in expired {
-        remove_pane(state, pane);
+        expire_pane(state, pane);
     }
+}
+
+fn expire_pane(state: &mut RegistryState, pane: PaneRef) {
+    if let Some(entry) = state.panes.get(&pane) {
+        entry.end.expired.store(true, Ordering::Release);
+    }
+    remove_pane(state, pane);
 }
 
 fn end_lease_for_takeover(state: &mut RegistryState, pane: PaneRef) {
     if let Some(entry) = state.panes.get(&pane) {
-        entry.taken_over.store(true, Ordering::Release);
+        entry.end.taken_over.store(true, Ordering::Release);
     }
     remove_pane(state, pane);
 }
@@ -749,6 +767,20 @@ mod tests {
         );
         let second = registry.reserve_at(7, now + ATTACH_TOKEN_TTL).unwrap();
         assert_ne!(first.token, second.token);
+    }
+
+    #[test]
+    fn an_expired_reservation_is_still_released_to_the_backend() {
+        let registry = AttachRegistry::default();
+        let now = Instant::now();
+        let expired = registry.reserve_at(7, now).unwrap().lease;
+        let released = registry.reserve_at(8, now).unwrap().lease;
+        assert!(registry.release(&released));
+        assert!(!registry.release(&released));
+
+        registry.reserve_at(9, now + ATTACH_TOKEN_TTL).unwrap();
+
+        assert!(registry.release(&expired));
     }
 
     #[test]

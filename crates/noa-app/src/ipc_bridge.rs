@@ -481,7 +481,8 @@ impl AppIpcBackend {
         generation: u64,
         viewer: &ViewerDevice,
     ) -> Result<(), IpcError> {
-        if self.shared.lock().is_operated_by(pane, &viewer.name) {
+        let is_operated = self.shared.lock().is_operated_by(pane, &viewer.name);
+        if is_operated || self.is_claimed(pane, generation) {
             return Ok(());
         }
         let claim = IpcActionKind::ViewerAct {
@@ -490,16 +491,31 @@ impl AppIpcBackend {
             viewer: viewer.clone(),
             act: ViewerAct::Typed,
         };
-        match self.submit(claim) {
-            Err(IpcError::OutcomeUnknown(reason)) => {
+        let (_, answer) = self.post(claim)?;
+        answer
+            .recv_timeout(REQUEST_TIMEOUT)
+            .unwrap_or_else(|reason| {
                 log::warn!(
-                    "remote host: input of {} goes on at the old size: {reason}",
+                    "remote host: input of {} goes ahead of its size: {reason}",
                     viewer.name
                 );
-                Ok(())
-            }
-            answered => answered.map(|_| ()),
-        }
+                Ok(IpcActionReply::Ok)
+            })?;
+        Ok(())
+    }
+
+    fn is_claimed(&self, pane: PaneRef, generation: u64) -> bool {
+        self.pending.lock().values().any(|asked| {
+            matches!(
+                asked.action,
+                IpcActionKind::ViewerAct {
+                    pane: claimed,
+                    generation: claimant,
+                    act: ViewerAct::Typed,
+                    ..
+                } if (claimed, claimant) == (pane, generation)
+            )
+        })
     }
 
     /// Submit a mutation to the main thread and block for its reply
@@ -602,7 +618,16 @@ impl IpcBackend for AppIpcBackend {
         generation: u64,
         output: noa_ipc::AttachOutputSender,
     ) -> Result<Vec<u8>, IpcError> {
-        self.resolve_attach_pane(pane)?.open(generation, output)
+        let seed = self.resolve_attach_pane(pane)?.open(generation, output)?;
+        if let Some(viewer) = &self.viewer {
+            self.post(IpcActionKind::ViewerAct {
+                pane,
+                generation,
+                viewer: viewer.clone(),
+                act: ViewerAct::Opened,
+            })?;
+        }
+        Ok(seed)
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {

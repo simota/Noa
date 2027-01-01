@@ -110,7 +110,7 @@ pub(crate) fn apply_pane_layout_live(
 /// from the *same* `targets`, so they can never diverge, and intermediate
 /// (skipped) sizes reach neither — no SIGWINCH storm into a grid we didn't
 /// reflow. A pane that closed mid-drag is simply absent from `surfaces` and
-/// skipped; a dropped `resize_tx` is ignored (no panic).
+/// skipped; a pty whose child is gone keeps its size (no panic).
 pub(crate) fn apply_pane_grid_resize(
     side: &mut operating_side::OperatingSide,
     surfaces: &mut HashMap<PaneId, Surface>,
@@ -175,7 +175,9 @@ pub(crate) fn apply_pane_grid_resize(
         if let Some(surface) = surfaces.get(&pane_id) {
             match &surface.transport {
                 SurfaceTransport::Local(local) => {
-                    let _ = local.resize_tx.send(grid_size);
+                    if let Err(err) = (local.resize_pty)(grid_size) {
+                        log::debug!("pane {pane_id:?} keeps its pty size: {err}");
+                    }
                 }
                 SurfaceTransport::Remote(remote) => {
                     if remote.mirrored.is_none()

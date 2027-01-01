@@ -717,28 +717,19 @@ impl App {
                     .get_mut(&window_id)
                     .and_then(|state| state.surfaces.get_mut(&pane_id))
                     .ok_or(noa_ipc::IpcError::PaneClosed)?;
-                let resize_tx = match &surface.transport {
-                    SurfaceTransport::Local(local) => local.resize_tx.clone(),
-                    SurfaceTransport::Remote(_) => {
-                        return Err(noa_ipc::IpcError::Unsupported(
-                            "resize server-side remote pane",
-                        ));
-                    }
+                let SurfaceTransport::Local(local) = &surface.transport else {
+                    return Err(noa_ipc::IpcError::Unsupported(
+                        "resize server-side remote pane",
+                    ));
                 };
                 apply_attach_grid_first_resize(
                     &attach,
                     generation,
                     &mut surface.grid_size,
                     GridSize::new(cols, rows),
-                    |size| {
-                        resize_tx
-                            .send(size)
-                            .map_err(|_| noa_ipc::IpcError::PaneClosed)
-                    },
+                    |size| (local.resize_pty)(size).map_err(|_| noa_ipc::IpcError::PaneClosed),
                 )?;
-                if let SurfaceTransport::Local(local) = &surface.transport
-                    && let Some(io_thread) = local.io_thread.as_ref()
-                {
+                if let Some(io_thread) = local.io_thread.as_ref() {
                     io_thread.request_ipc_output_refresh();
                 }
                 Ok(IpcActionReply::Ok)

@@ -1536,6 +1536,8 @@ pub(super) enum SurfaceTransport {
     Remote(RemoteSurfaceTransport),
 }
 
+pub(super) type PtyResize = Box<dyn Fn(GridSize) -> noa_pty::Result<()> + Send>;
+
 pub(super) struct LocalSurfaceTransport {
     pub(super) pty_input_tx: crate::io_thread::PtyInputQueue,
     /// Main-thread handle to the PTY writer thread. Keyboard/paste/IME input
@@ -1555,7 +1557,7 @@ pub(super) struct LocalSurfaceTransport {
     /// `io_thread::spawn`'s `input_echo_served`.
     pub(super) input_echo_seq: Arc<AtomicU64>,
     pub(super) auto_approve_feedback_tx: Sender<crate::io_thread::AutoApproveFeedback>,
-    pub(super) resize_tx: Sender<GridSize>,
+    pub(super) resize_pty: PtyResize,
     pub(super) io_thread: Option<crate::io_thread::IoThreadHandle>,
     /// The shared cell backing this pane's io thread's `Redraw`/`PtyExit`/
     /// `Clipboard{Write,Read}`/`Notify`/`AutoApprove` event targets and its

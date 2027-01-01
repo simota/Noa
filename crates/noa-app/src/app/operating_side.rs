@@ -33,6 +33,7 @@ impl ViewerDevice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewerAct {
+    Opened,
     Typed,
     TookOver,
     Wants(GridSize),
@@ -98,7 +99,9 @@ impl OperatingSide {
         };
         let wants = match act {
             ViewerAct::Wants(size) => Some(size),
-            ViewerAct::Typed | ViewerAct::TookOver => own.and_then(|hold| hold.wants),
+            ViewerAct::Opened | ViewerAct::Typed | ViewerAct::TookOver => {
+                own.and_then(|hold| hold.wants)
+            }
         };
         let hold = Hold {
             viewer: viewer.clone(),
@@ -109,7 +112,7 @@ impl OperatingSide {
         let begins = match act {
             ViewerAct::Typed => true,
             ViewerAct::TookOver => others.is_some(),
-            ViewerAct::Wants(_) => false,
+            ViewerAct::Opened | ViewerAct::Wants(_) => false,
         };
         let let_go = others.is_some_and(|hold| self.let_go(pane, &hold));
         let begun = begins && self.hand_to(&viewer.name, panes);

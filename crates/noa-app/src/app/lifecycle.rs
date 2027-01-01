@@ -1420,7 +1420,6 @@ impl App {
         }
         let kitty_animation_flag = terminal.kitty_animation_flag();
         let terminal = Arc::new(Mutex::new(terminal));
-        let (resize_tx, resize_rx) = crossbeam_channel::unbounded();
         let (pty_input_tx, pty_input_rx) =
             crate::io_thread::input_channel_with_budget(pty.writer().budget());
         let (auto_approve_feedback_tx, auto_approve_feedback_rx) = crossbeam_channel::unbounded();
@@ -1464,6 +1463,7 @@ impl App {
         // Main-thread writer clone taken before `pty` moves into the io thread,
         // so keyboard/paste input writes straight to the writer thread.
         let pty_writer = pty.writer();
+        let pty_resizer = pty.resizer();
         let input_echo_seq = Arc::new(AtomicU64::new(0));
         // Pane-dnd L2(e): the io thread's event-target window id lives behind
         // this shared cell rather than baked into its closure, so a later
@@ -1478,7 +1478,6 @@ impl App {
                 window_id: io_window_id.clone(),
                 pane_id,
             },
-            resize_rx,
             pty_input_rx,
             auto_approve_feedback_rx,
             input_echo_seq.clone(),
@@ -1497,7 +1496,7 @@ impl App {
                 pty_writer,
                 input_echo_seq,
                 auto_approve_feedback_tx,
-                resize_tx,
+                resize_pty: Box::new(move |size| pty_resizer.resize(size)),
                 io_thread: Some(io_thread),
                 io_window_id,
                 auto_approve_flag,

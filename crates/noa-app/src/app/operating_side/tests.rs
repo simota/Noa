@@ -116,6 +116,7 @@ impl Tab {
 }
 
 enum Step {
+    Opened(u64),
     Named(u64, GridSize),
     Typed(u64),
     TookOver(u64),
@@ -265,6 +266,27 @@ fn a_pane_gets_the_size_of_the_side_that_typed_last() {
             &[(1, LAPTOP)],
         ),
         (
+            "opening a pane is no input",
+            &[Opened(1), Opened(2)],
+            None,
+            &[(1, PLACE), (2, PLACE)],
+            &[],
+        ),
+        (
+            "a takeover from a device that only opened the pane takes the tab",
+            &[Opened(1), OtherTookOver(1), OtherNamed(1, LAPTOP)],
+            Some("laptop"),
+            &[(1, LAPTOP), (2, PLACE)],
+            &[(1, LAPTOP)],
+        ),
+        (
+            "a device operates the tab while it still has any pane open",
+            &[Opened(1), Opened(2), Named(1, OFFICE), Typed(1), Left(1)],
+            office,
+            &[(1, PLACE), (2, PLACE)],
+            &[(1, OFFICE), (1, PLACE)],
+        ),
+        (
             "taking over its own stale lease is no input",
             &[Named(1, OFFICE), TookOver(1)],
             None,
@@ -292,6 +314,7 @@ fn a_pane_gets_the_size_of_the_side_that_typed_last() {
         let mut tab = Tab::with_panes(&[1, 2]);
         for (generation, step) in (1..).zip(*steps) {
             match *step {
+                Opened(pane) => tab.act(&office, pane, generation, ViewerAct::Opened),
                 Named(pane, size) => tab.act(&office, pane, generation, ViewerAct::Wants(size)),
                 Typed(pane) => tab.act(&office, pane, generation, ViewerAct::Typed),
                 TookOver(pane) => tab.act(&office, pane, generation, ViewerAct::TookOver),
@@ -379,7 +402,7 @@ struct LivePane {
     terminal: Arc<Mutex<Terminal>>,
     resizes: crossbeam_channel::Receiver<GridSize>,
     typed: crossbeam_channel::Receiver<noa_pty::BudgetedWrite<Box<[u8]>>>,
-    _pty: Pty,
+    pty: Pty,
 }
 
 impl LivePane {
@@ -390,6 +413,19 @@ impl LivePane {
 
     fn grid(&self) -> GridSize {
         self.terminal.lock().size
+    }
+
+    fn expect_output(&self, expected: &str) {
+        let deadline = Instant::now() + DEADLINE;
+        let mut output = String::new();
+        while !output.contains(expected) {
+            match self.pty.event_rx().recv_deadline(deadline) {
+                Ok(noa_pty::PtyEvent::Data(bytes)) => {
+                    output.push_str(&String::from_utf8_lossy(bytes.as_ref()));
+                }
+                other => panic!("{other:?} after {output:?}, not {expected:?}"),
+            }
+        }
     }
 
     fn pty_sizes(&self) -> Vec<GridSize> {
@@ -426,10 +462,11 @@ impl HostTab {
                 viewer,
                 act,
             } => {
-                self.acts.push(match act {
-                    ViewerAct::Typed => "typed",
-                    ViewerAct::TookOver => "took over",
-                    ViewerAct::Wants(_) => "wants",
+                self.acts.extend(match act {
+                    ViewerAct::Opened => None,
+                    ViewerAct::Typed => Some("typed"),
+                    ViewerAct::TookOver => Some("took over"),
+                    ViewerAct::Wants(_) => Some("wants"),
                 });
                 let attach = shared.lock().resolve_attach_pane(pane)?;
                 hear_viewer(
@@ -481,7 +518,7 @@ impl Host {
         };
         let tab = Arc::new(Mutex::new(HostTab::default()));
         let panes = (1..=count)
-            .map(|id| open_pane(pane(id), &mut tab.lock(), &backends.shared))
+            .map(|id| open_pane(pane(id), PLACE, &mut tab.lock(), &backends.shared))
             .collect();
         let host = Self {
             tab: Arc::clone(&tab),
@@ -493,10 +530,11 @@ impl Host {
             for event in heard {
                 match event {
                     UserEvent::IpcAction { request_id } => {
+                        let mut tab = tab.lock();
                         let Some(asked) = backends.pending.lock().remove(&request_id) else {
                             continue;
                         };
-                        let result = tab.lock().carry_out(asked.action, &backends.shared);
+                        let result = tab.carry_out(asked.action, &backends.shared);
                         let _ = asked.reply.send(result);
                     }
                     _ => backends.clients.snapshots.publish(|| {}),
@@ -539,14 +577,25 @@ impl Host {
     }
 }
 
-fn open_pane(id: PaneId, tab: &mut HostTab, shared: &Mutex<IpcShared>) -> LivePane {
-    let pty = Pty::spawn(PtyConfig {
-        command: Some(vec!["/bin/cat".to_string()]),
+fn open_pane(id: PaneId, size: GridSize, tab: &mut HostTab, shared: &Mutex<IpcShared>) -> LivePane {
+    const SAYS_ITS_SIZE: &str = "while read -r _; do stty size; done";
+    let config = PtyConfig {
+        size,
+        command: Some(["/bin/sh", "-c", SAYS_ITS_SIZE].map(str::to_string).into()),
         ..PtyConfig::default()
-    })
-    .unwrap();
-    let terminal = Arc::new(Mutex::new(Terminal::new(PLACE)));
-    let (resize_tx, resizes) = crossbeam_channel::unbounded();
+    };
+    let deadline = Instant::now() + DEADLINE;
+    let pty = loop {
+        match Pty::spawn(config.clone()) {
+            Err(noa_pty::PtyError::OpenPty(_)) if Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            opened => break opened.unwrap(),
+        }
+    };
+    let terminal = Arc::new(Mutex::new(Terminal::new(size)));
+    let (resized, resizes) = crossbeam_channel::unbounded();
+    let resizer = pty.resizer();
     let (pty_input_tx, typed) = crate::io_thread::input_channel();
     let attach = IpcAttachPane::new(
         Arc::clone(&terminal),
@@ -563,7 +612,14 @@ fn open_pane(id: PaneId, tab: &mut HostTab, shared: &Mutex<IpcShared>) -> LivePa
         pty_writer: pty.writer(),
         input_echo_seq: Arc::default(),
         auto_approve_feedback_tx: crossbeam_channel::unbounded().0,
-        resize_tx,
+        resize_pty: Box::new(move |size| {
+            let is_watched = resized.send(size).is_ok();
+            if is_watched {
+                resizer.resize(size)
+            } else {
+                Ok(())
+            }
+        }),
         io_thread: None,
         io_window_id: Arc::default(),
         auto_approve_flag: Arc::default(),
@@ -574,20 +630,20 @@ fn open_pane(id: PaneId, tab: &mut HostTab, shared: &Mutex<IpcShared>) -> LivePa
     let surface = Surface::new(
         Arc::clone(&terminal),
         transport,
-        PLACE,
+        size,
         PaneRectApp::new(0, 0, 0, 0),
         Arc::default(),
         Arc::default(),
         Arc::default(),
     );
     tab.surfaces.insert(id, surface);
-    tab.places.push((id, PLACE));
+    tab.places.push((id, size));
     LivePane {
         ipc_id,
         terminal,
         resizes,
         typed,
-        _pty: pty,
+        pty,
     }
 }
 
@@ -752,4 +808,124 @@ fn input_that_the_ui_thread_does_not_answer_is_not_lost() {
     raw.send_raw(b"ls\r").unwrap();
 
     assert_eq!(host.panes[0].next_input(), b"ls\r");
+}
+
+#[test]
+fn a_device_whose_input_went_ahead_takes_the_tab_once_the_ui_thread_is_back() {
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    wants(&mut client, &host.panes[0], OFFICE);
+
+    let stalled = host.tab.lock();
+    for input in [b"ls\r", b"id\r"] {
+        raw.send_raw(input).unwrap();
+        assert_eq!(host.panes[0].next_input(), input);
+    }
+    assert_eq!(host.panes[0].grid(), PLACE);
+    assert_eq!(host.backends.pending.lock().len(), 1);
+    drop(stalled);
+
+    host.until("the takeover of the tab", |tab| {
+        tab.side.operator().is_some()
+    });
+    assert_eq!(host.panes[0].grid(), OFFICE);
+    assert_eq!(host.panes[0].pty_sizes(), [OFFICE]);
+}
+
+#[test]
+fn a_program_reads_each_side_s_input_at_the_size_of_that_side() {
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    wants(&mut client, &host.panes[0], OFFICE);
+    raw.send_raw(b"\n").unwrap();
+    let from_device = host.panes[0].next_input();
+    host.panes[0].pty.writer().write(&from_device).unwrap();
+    host.panes[0].expect_output("40 120");
+
+    let mut tab = host.tab.lock();
+    assert!(tab.side.take_back());
+    tab.lay_out();
+    let SurfaceTransport::Local(local) = &tab.surfaces[&pane(1)].transport else {
+        panic!("the pane is local");
+    };
+    local.pty_writer.write(b"\n").unwrap();
+    host.panes[0].expect_output("24 80");
+}
+
+#[test]
+fn a_takeover_from_a_device_that_named_no_size_hands_the_tab_over() {
+    let host = Host::with_panes(1);
+    let (office, laptop) = (Device::named("office"), Device::named("laptop"));
+    let (_office_server, mut former) = host.serve(&office);
+    let _raw = former.attach(host.panes[0].ipc_id).unwrap();
+
+    let (_laptop_server, mut client) = host.serve(&laptop);
+    client
+        .reserve_attach_takeover(host.panes[0].ipc_id)
+        .unwrap();
+    wants(&mut client, &host.panes[0], LAPTOP);
+
+    assert_eq!(host.panes[0].pty_sizes(), [LAPTOP]);
+    let operator = host.tab.lock().side.operator().cloned();
+    assert_eq!(operator, Some(laptop.viewer.name.clone()));
+}
+
+#[test]
+fn an_attached_pane_without_input_or_size_keeps_the_tab_with_its_device() {
+    let host = Host::with_panes(2);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    let _watched = client.attach(host.panes[1].ipc_id).unwrap();
+    wants(&mut client, &host.panes[0], OFFICE);
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+
+    client.detach(host.panes[0].ipc_id).unwrap();
+    host.until("the size of the closed pane", |tab| {
+        tab.surfaces[&pane(1)].grid_size == PLACE
+    });
+
+    let operator = host.tab.lock().side.operator().cloned();
+    assert_eq!(operator, Some(office.viewer.name.clone()));
+}
+
+#[test]
+fn a_pane_split_off_an_operated_one_starts_at_the_size_of_its_own_place() {
+    const WIDE: PaneRectApp = PaneRectApp::new(0, 0, 1601, 480);
+    let cells = |rect: PaneRectApp| GridSize::new((rect.w / 10) as u16, (rect.h / 20) as u16);
+    let host = Host::with_panes(1);
+    let office = Device::named("office");
+    let (_server, mut client) = host.serve(&office);
+    let mut raw = client.attach(host.panes[0].ipc_id).unwrap();
+    wants(&mut client, &host.panes[0], OFFICE);
+    raw.send_raw(b"a").unwrap();
+    host.panes[0].next_input();
+    assert_eq!(host.panes[0].pty_sizes(), [OFFICE]);
+
+    let whole = SplitTree::leaf(pane(1));
+    let split = (pane(1), Direction::Right);
+    let (tree, place) = split_ops::split_with_place(&whole, split, pane(2), WIDE).unwrap();
+    assert_eq!(cells(place), GridSize::new(80, 24));
+
+    let mut tab = host.tab.lock();
+    let new = open_pane(pane(2), cells(place), &mut tab, &host.backends.shared);
+    new.pty.writer().write(b"\n").unwrap();
+    new.expect_output("24 80");
+    tab.places = split_tree::zoom_resize_targets(&tree, None, WIDE)
+        .into_iter()
+        .map(|(pane, rect)| (pane, cells(rect)))
+        .collect();
+    tab.lay_out();
+
+    assert_eq!((new.grid(), new.pty_sizes()), (cells(place), Vec::new()));
+    let operated = &host.panes[0];
+    assert_eq!(
+        (operated.grid(), operated.pty_sizes()),
+        (OFFICE, Vec::new())
+    );
 }

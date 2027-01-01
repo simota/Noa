@@ -639,6 +639,45 @@ fn kitty_virtual_terminal() -> Terminal {
 }
 
 #[test]
+fn a_picture_is_stored_from_its_transfer_until_it_is_deleted_wherever_it_is() {
+    let sent = kitty_apc("a=t,f=32,s=1,v=1,i=1,q=2", &[0; 4]);
+    let shown = kitty_apc("a=T,f=32,s=1,v=1,i=1,q=2", &[0; 4]);
+    let pushed_into_the_history = [&shown[..], &b"\r\n".repeat(60)].concat();
+    let under_the_other_screen = [&shown[..], b"\x1b[?1049h"].concat();
+    let on_the_hidden_screen = [b"\x1b[?47h", &shown[..], b"\x1b[?47l"].concat();
+    for (output, back_to_its_screen) in [
+        (&sent, &b""[..]),
+        (&shown, b""),
+        (&pushed_into_the_history, b""),
+        (&under_the_other_screen, b"\x1b[?1049l"),
+        (&on_the_hidden_screen, b"\x1b[?47h"),
+    ] {
+        let deleted = [back_to_its_screen, b"\x1b_Ga=d,d=I,i=1\x1b\\"].concat();
+        for end in [&b"\x1bc"[..], &deleted] {
+            let mut t = kitty_terminal();
+            assert!(!t.stores_a_picture());
+            feed(&mut t, output);
+            assert!(t.stores_a_picture());
+            feed(&mut t, end);
+            assert!(!t.stores_a_picture());
+        }
+    }
+}
+
+#[test]
+fn an_unfinished_picture_grows_with_each_of_its_chunks() {
+    let mut t = kitty_terminal();
+    assert_eq!(t.bytes_of_an_unfinished_picture(), None);
+    feed(&mut t, &kitty_apc("a=t,f=32,s=1,v=3,i=1,m=1", &[0; 4]));
+    assert_eq!(t.bytes_of_an_unfinished_picture(), Some(4));
+    feed(&mut t, &kitty_apc("m=1", &[0; 4]));
+    assert_eq!(t.bytes_of_an_unfinished_picture(), Some(8));
+    feed(&mut t, &kitty_apc("m=0", &[0; 4]));
+    assert_eq!(t.bytes_of_an_unfinished_picture(), None);
+    assert!(t.stores_a_picture());
+}
+
+#[test]
 fn placeholder_run_resolves_source_tile() {
     let mut t = kitty_virtual_terminal();
     // Row 0 of the image across all three columns: first cell fully specified,

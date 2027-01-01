@@ -286,8 +286,29 @@ impl<A: AttachTransport> AttachTransport for AttachOverRoute<'_, A> {
         self.attach_if_route_holds()?.poll_raw()
     }
 
-    fn received_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
-        self.attach_if_route_holds()?.received_raw()
+    fn poll_output(&mut self) -> Result<Option<noa_ipc::AttachOutput>, AttachFailure> {
+        self.attach_if_route_holds()?.poll_output()
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.applied(bytes)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?.acknowledge()
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        self.attach.bytes_until_acknowledgement()
+    }
+
+    fn ask_for_a_repaint(&mut self, unapplied_bytes: usize) -> Result<(), TransportFailure> {
+        self.attach_if_route_holds()?
+            .ask_for_a_repaint(unapplied_bytes)
+    }
+
+    fn received_output(&mut self) -> Result<Option<noa_ipc::AttachOutput>, AttachFailure> {
+        self.attach_if_route_holds()?.received_output()
     }
 
     fn rest(&self, until: Option<Instant>) {

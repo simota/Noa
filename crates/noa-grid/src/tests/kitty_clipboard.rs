@@ -390,6 +390,17 @@ fn a_terminal_whose_clipboard_is_served_elsewhere_neither_asks_nor_answers() {
 }
 
 #[test]
+fn a_write_survives_a_change_of_the_side_that_serves_the_clipboard() {
+    let mut t = kc_terminal();
+    t.set_serves_clipboard(false);
+    kc_feed(&mut t, "type=write");
+    kc_feed(&mut t, &format!("type=wdata:mime={};YWJj", kc_b64("a/b")));
+    t.set_serves_clipboard(true);
+    kc_feed(&mut t, "type=wdata");
+    assert_eq!(&*kc_write(&mut t).contents[0].1, b"abc");
+}
+
+#[test]
 fn a_replica_that_serves_the_clipboard_hands_its_own_answers_to_the_app() {
     let mut t = kc_terminal();
     t.set_reply_writes_enabled(false);

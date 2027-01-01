@@ -24,6 +24,7 @@ pub(crate) const MAX_ALLOCATING_OSC_BYTES: usize = 8 * (1 << 20);
 /// (5522) and program status (7501); and program resume (7577), whose
 /// 64-argument reports outgrow 2 KiB.
 const ALLOCATING_OSCS: [&[u8]; 7] = [b"52", b"66", b"72", b"99", b"5522", b"7501", b"7577"];
+const OSCS_NO_REPAINT_RESTORES: [&[u8]; 3] = [b"52;", b"1337;", b"5522;"];
 /// DCS now carries SIXEL image data in addition to small query protocols.
 /// Overflow still drops the unterminated payload, but the cap must be large
 /// enough for ordinary CLI-generated images.
@@ -75,6 +76,8 @@ pub struct Parser {
     /// Without this, a Japanese OSC title terminates mid-scalar and its tail
     /// prints into the grid at the cursor.
     string_utf8_rem: u8,
+    strings_no_repaint_restores: u64,
+    escape_ended_a_string_no_repaint_restores: bool,
 }
 
 impl Default for Parser {
@@ -105,6 +108,8 @@ impl Parser {
             utf8_rem: 0,
             utf8_min: 0,
             string_utf8_rem: 0,
+            strings_no_repaint_restores: 0,
+            escape_ended_a_string_no_repaint_restores: false,
         }
     }
 
@@ -207,6 +212,40 @@ impl Parser {
             }
         }
         Some(bytes)
+    }
+
+    pub(crate) fn strings_no_repaint_restores(&self) -> u64 {
+        self.strings_no_repaint_restores
+    }
+
+    pub(crate) fn is_inside_a_string_no_repaint_restores(&self) -> bool {
+        match self.state {
+            State::DcsPassthrough | State::DcsEscape | State::ApcString | State::ApcEscape => true,
+            State::OscString => !self.osc_overflow && is_an_osc_no_repaint_restores(&self.osc),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn may_be_inside_a_string_no_repaint_restores(&self) -> bool {
+        let may_become_one = match self.state {
+            State::Escape => true,
+            State::OscString => {
+                !self.osc_overflow
+                    && OSCS_NO_REPAINT_RESTORES
+                        .iter()
+                        .any(|start| start.starts_with(&self.osc))
+            }
+            _ => false,
+        };
+        may_become_one || self.is_inside_a_string_no_repaint_restores()
+    }
+
+    pub(crate) fn may_be_inside_the_st_of_a_string_no_repaint_restores(&self) -> bool {
+        match self.state {
+            State::Escape => self.escape_ended_a_string_no_repaint_restores,
+            State::DcsEscape | State::ApcEscape => true,
+            _ => false,
+        }
     }
 
     /// Feed one byte, emitting any resulting actions through `sink`.
@@ -775,6 +814,7 @@ impl Parser {
 
     fn finish_dcs<F: FnMut(Action)>(&mut self, sink: &mut F) {
         if !self.dcs_overflow {
+            self.strings_no_repaint_restores += 1;
             let data = std::mem::take(&mut self.dcs);
             sink(Action::DcsDispatch(DcsPayload { data }));
         } else {
@@ -786,6 +826,7 @@ impl Parser {
 
     fn finish_apc<F: FnMut(Action)>(&mut self, sink: &mut F) {
         if !self.apc_overflow {
+            self.strings_no_repaint_restores += 1;
             let data = std::mem::take(&mut self.apc);
             sink(Action::ApcDispatch { data });
         } else {
@@ -799,6 +840,7 @@ impl Parser {
     /// Transition to `new`, running the source state's exit action and the
     /// target state's entry action (OSC end/start, `clear` on escape/CSI entry).
     fn goto<F: FnMut(Action)>(&mut self, new: State, sink: &mut F) {
+        let strings_before = self.strings_no_repaint_restores;
         if self.state == State::OscString {
             let terminator = if std::mem::take(&mut self.osc_bel) {
                 OscTerminator::Bel
@@ -807,6 +849,9 @@ impl Parser {
             };
             if !self.osc_overflow {
                 let data = std::mem::take(&mut self.osc);
+                if is_an_osc_no_repaint_restores(&data) {
+                    self.strings_no_repaint_restores += 1;
+                }
                 sink(Action::OscDispatch(data, terminator));
             } else {
                 self.osc.clear();
@@ -817,7 +862,12 @@ impl Parser {
         // Payload UTF-8 tracking never survives a state change.
         self.string_utf8_rem = 0;
         match new {
-            State::Escape | State::CsiEntry => self.clear(),
+            State::Escape => {
+                self.clear();
+                self.escape_ended_a_string_no_repaint_restores =
+                    self.strings_no_repaint_restores != strings_before;
+            }
+            State::CsiEntry => self.clear(),
             // The buffer always arrives here at capacity 0 (drained by
             // `mem::take` in `finish_dcs`/`finish_apc`, or freed on
             // overflow), so `Vec::with_capacity` — not `clear()` — is what
@@ -842,6 +892,12 @@ impl Parser {
             _ => {}
         }
     }
+}
+
+fn is_an_osc_no_repaint_restores(data: &[u8]) -> bool {
+    OSCS_NO_REPAINT_RESTORES
+        .iter()
+        .any(|start| data.starts_with(start))
 }
 
 fn append_pending_utf8(bytes: &mut Vec<u8>, accumulator: u32, remaining: u8, minimum: u32) {

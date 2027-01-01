@@ -34,13 +34,14 @@ pub mod widget;
 
 pub use attach::{
     ATTACH_BACKPRESSURE_TIMEOUT, ATTACH_BINARY_CHUNK_BYTES, ATTACH_OUTPUT_CAPACITY_BYTES,
-    ATTACH_TOKEN_TTL, AttachOutputError, AttachOutputSender,
+    ATTACH_TOKEN_TTL, ATTACH_UNACKNOWLEDGED_LIMIT_BYTES, AttachOutputError, AttachOutputReceiver,
+    AttachOutputSender, acknowledged_output_channel,
 };
 pub use auth::{Scope, ScopeSet, constant_time_eq, load_or_create_token};
-pub use backend::{GridResult, IpcBackend, PaneRef, SpawnTarget, TextResult, WindowRef};
+pub use backend::{GridResult, IpcBackend, PaneRef, Reseed, SpawnTarget, TextResult, WindowRef};
 pub use client::{
-    AttachClient, Client, ClientError, DEFAULT_ATTACH_POLL_TIMEOUT, MAX_SEND_TEXT_BYTES,
-    Notification, SendTextOptions,
+    AttachClient, AttachOutput, Client, ClientError, DEFAULT_ATTACH_POLL_TIMEOUT,
+    MAX_SEND_TEXT_BYTES, Notification, SendTextOptions,
 };
 pub use error::{ErrorCode, IpcError};
 pub use file_client::FileTransferError;
@@ -52,18 +53,20 @@ pub use layout::{
     LayoutChange, LayoutNode, TabLayout, WindowLayout,
 };
 pub use protocol::{
-    AttachParams, AttachResult, Attr, CAPABILITY_BOARD_TAB, CAPABILITY_BOARD_TIMELINE_V1,
-    CAPABILITY_PANE_ASKS_V1, DetachParams, EventKind, FieldMask, GetTextResult, ListPanelsResult,
-    PALETTE_COLORS, PROTOCOL_VERSION, PaneColors, PaneIdResult, Panel, PanelAgent, PanelExit,
-    PanelField, PanelSpawn, ResizePaneParams, Row, Span, SpanColor, SpawnConfig, SpawnParams,
-    SplitDirection, SplitPlacement, TextSource, UpdateSubscriptionParams, WireId, is_plain_shell,
+    AttachParams, AttachRepaint, AttachResult, Attr, CAPABILITY_ATTACH_ACKNOWLEDGE,
+    CAPABILITY_BOARD_TAB, CAPABILITY_BOARD_TIMELINE_V1, CAPABILITY_PANE_ASKS_V1, DetachParams,
+    EventKind, FieldMask, GetTextResult, ListPanelsResult, PALETTE_COLORS, PROTOCOL_VERSION,
+    PaneColors, PaneIdResult, Panel, PanelAgent, PanelExit, PanelField, PanelSpawn,
+    ResizePaneParams, Row, Span, SpanColor, SpawnConfig, SpawnParams, SplitDirection,
+    SplitPlacement, TextSource, UpdateSubscriptionParams, WireId, is_plain_shell,
 };
 pub use push::{Broadcaster, ChangedPanel, EventMask, PushQueue};
 #[cfg(unix)]
 pub use rest::{Waker, Wakes, wake_pair};
 pub use server::{
-    ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON, MESSAGE_TOO_BIG_REASON, Server,
-    ServerConfig, ServerHandle, TOO_MANY_CONNECTIONS_REASON,
+    ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON, ATTACH_HANDSHAKE_CLOSE_REASON,
+    ATTACH_TAKEN_OVER_CLOSE_REASON, MESSAGE_TOO_BIG_REASON, Server, ServerConfig, ServerHandle,
+    TOO_MANY_CONNECTIONS_REASON,
 };
 pub use timeline::{Seq, TimelineCall, TimelineError, TimelineErrorKind};
 pub use widget::{CAPABILITY_REPO_WIDGETS_V1, WidgetCall, WidgetError, WidgetErrorKind};

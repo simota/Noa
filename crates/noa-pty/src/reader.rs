@@ -19,11 +19,16 @@ pub(crate) struct ReaderHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     done: crossbeam_channel::Receiver<()>,
     stop: Arc<AtomicBool>,
+    gate: Arc<FlowGate>,
     #[cfg(unix)]
     wake: std::os::unix::net::UnixStream,
 }
 
 impl ReaderHandle {
+    pub(crate) fn gate(&self) -> Arc<FlowGate> {
+        self.gate.clone()
+    }
+
     fn finish(&mut self, timeout: Duration) {
         if matches!(
             self.done.recv_timeout(timeout),
@@ -92,7 +97,7 @@ const READ_BUFFER_POOL_CAPACITY: usize = 16;
 /// is absorbed instead of blocking the child on a few MiB of channel slack,
 /// while a runaway flood can never grow past this. Transient: buffers past
 /// the pool's small cap are freed as soon as the consumer drops them.
-const IN_FLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+pub(crate) const IN_FLIGHT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 
 /// In-flight level above which the consumer is definitively behind (it drains
 /// up to 1 MiB per parse batch) and the reader switches to coalescing reads:
@@ -186,6 +191,8 @@ pub(crate) fn spawn_reader(
     let (done_tx, done) = crossbeam_channel::bounded(1);
     let stop = Arc::new(AtomicBool::new(false));
     let reader_stop = stop.clone();
+    let gate = Arc::new(FlowGate::new());
+    let reader_gate = gate.clone();
     #[cfg(unix)]
     let (cancel, wake) = std::os::unix::net::UnixStream::pair()?;
     let thread = std::thread::Builder::new()
@@ -212,7 +219,6 @@ pub(crate) fn spawn_reader(
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
             }
             let pool = Arc::new(ReadBufferPool::new(READ_CHUNK, READ_BUFFER_POOL_CAPACITY));
-            let gate = Arc::new(FlowGate::new());
             // Chunk-size/congestion debug tap; checked once, not per chunk.
             let trace = std::env::var_os("NOA_PTY_READER_TRACE").is_some();
             #[cfg(unix)]
@@ -250,6 +256,7 @@ pub(crate) fn spawn_reader(
         thread: Some(thread),
         done,
         stop,
+        gate: reader_gate,
         #[cfg(unix)]
         wake,
     })
@@ -364,7 +371,7 @@ fn drain_nonblocking(
             return;
         }
         // Byte-budget backpressure (see `IN_FLIGHT_BYTE_BUDGET`).
-        gate.wait_below(IN_FLIGHT_BYTE_BUDGET);
+        gate.wait_for_room();
     }
 }
 
@@ -454,7 +461,7 @@ fn drain_blocking(
             return;
         }
         // Byte-budget backpressure (see `IN_FLIGHT_BYTE_BUDGET`).
-        gate.wait_below(IN_FLIGHT_BYTE_BUDGET);
+        gate.wait_for_room();
     }
 }
 
@@ -482,6 +489,8 @@ pub(crate) fn spawn_waiter(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::*;
 
     #[derive(Debug)]
@@ -642,6 +651,48 @@ mod tests {
         step_tx.send(ReadStep::Eof).unwrap();
         handle.join().unwrap();
         assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reader_reads_no_further_ahead_than_it_is_allowed() {
+        let (step_tx, step_rx) = crossbeam_channel::unbounded();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+        let handle = spawn_reader(
+            Box::new(SignalingReader {
+                inner: ScriptedReader { steps: step_rx },
+                entered: entered_tx,
+            }),
+            None,
+            false,
+            event_tx,
+        )
+        .expect("spawn reader");
+        let gate = handle.gate();
+        gate.limit_read_ahead(NonZeroUsize::new(4));
+        for step in [b"ab".as_slice(), b"cd", b"ef"] {
+            step_tx.send(ReadStep::Data(step)).unwrap();
+        }
+        let patience = Duration::from_secs(10);
+        let first = event_rx.recv_timeout(patience).unwrap();
+        let second = event_rx.recv_timeout(patience).unwrap();
+        for _ in 0..2 {
+            entered_rx.recv_timeout(patience).unwrap();
+        }
+        assert!(entered_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        drop(first);
+        entered_rx.recv_timeout(patience).unwrap();
+        let third = event_rx.recv_timeout(patience).unwrap();
+        gate.limit_read_ahead(None);
+        drop(second);
+        entered_rx.recv_timeout(patience).unwrap();
+        step_tx.send(ReadStep::Data(b"gh")).unwrap();
+        step_tx.send(ReadStep::Data(b"ij")).unwrap();
+        step_tx.send(ReadStep::Eof).unwrap();
+        handle.join().unwrap();
+        assert_eq!(event_rx.len(), 2);
+        drop(third);
     }
 
     #[test]

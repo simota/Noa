@@ -938,8 +938,7 @@ fn a_move_refused_for_something_open_at_the_host_has_its_own_error() {
 }
 
 fn ending_panes() -> Vec<ClosingPane> {
-    let pane = |kind, id, program: Option<&str>, running: bool| ClosingPane {
-        command: running.then_some(id + 100),
+    let pane = |kind, id, program: Option<&str>, running| ClosingPane {
         kind,
         pane_id: WireId(id),
         program: program.map(str::to_string),
@@ -954,8 +953,8 @@ fn ending_panes() -> Vec<ClosingPane> {
 
 fn ending_panes_on_the_wire() -> Value {
     json!([
-        { "command": 111, "kind": "split", "paneId": "11", "program": "cargo", "running": true },
-        { "command": 114, "kind": "float", "paneId": "14", "running": true },
+        { "kind": "split", "paneId": "11", "program": "cargo", "running": true },
+        { "kind": "float", "paneId": "14", "running": true },
         { "kind": "worker", "paneId": "15", "running": false },
     ])
 }

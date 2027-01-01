@@ -1446,7 +1446,12 @@ fn a_running_program_is_asked_about_here_and_closed_when_the_person_agrees() {
         text,
         "home-mini: Stops claude. Close tab \u{201C}tab 20\u{201D}?"
     );
-    host.run(104, "vim");
+    let split = LayoutChange::Split {
+        from_pane_id: WireId(104),
+        side: PaneSide::Down,
+    };
+    let created = host.backend().apply_layout(2, None, split).unwrap();
+    host.run(created.pane_id.unwrap().0, "vim");
     session.device.close_as_agreed(question);
     let AfterAClose::Ask(text, question) = session.next_said() else {
         panic!("the person is asked about both");

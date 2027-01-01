@@ -423,22 +423,6 @@ fn osc133_latest_command_start_marks_running_program() {
 }
 
 #[test]
-fn osc133_each_command_is_told_from_the_one_before_also_after_a_reset() {
-    let mut t = Terminal::new(GridSize::new(20, 3));
-    let mut s = Stream::new();
-    assert_eq!(t.running_command(), None);
-    s.feed(b"\x1b]133;C\x07", &mut t);
-    let first = t.running_command();
-    assert!(first.is_some());
-    s.feed(b"output\r\n", &mut t);
-    assert_eq!(t.running_command(), first);
-    s.feed(b"\x1b]133;D;0\x07", &mut t);
-    assert_eq!(t.running_command(), None);
-    s.feed(b"\x1bc\x1b]133;C\x07", &mut t);
-    assert!(t.running_command() > first);
-}
-
-#[test]
 fn scroll_to_prompt_jumps_between_prompt_marks() {
     // A 3-row screen with three prompts (OSC 133;A) separated by output, so
     // history scrolls and the prompts land at known absolute rows:

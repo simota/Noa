@@ -630,7 +630,9 @@ fn close_from_afar<H: ClosingHost>(
     }
     let panes = host.panes_ending_with(closes);
     let is_agreed = match confirmed {
-        Some(named) => panes.iter().all(|pane| is_named(pane, named)),
+        Some(named) => panes
+            .iter()
+            .all(|pane| named.iter().any(|known| known.pane_id == pane.pane_id)),
         None => !panes.iter().any(|pane| pane.running),
     };
     if !is_agreed {
@@ -638,14 +640,6 @@ fn close_from_afar<H: ClosingHost>(
     }
     carry_out(host);
     Ok(())
-}
-
-fn is_named(pane: &ClosingPane, named: &[ClosingPane]) -> bool {
-    let Some(known) = named.iter().find(|known| known.pane_id == pane.pane_id) else {
-        return false;
-    };
-    !pane.running
-        || (known.running && (&known.command, &known.program) == (&pane.command, &pane.program))
 }
 
 fn direction_of(side: PaneSide) -> Direction {
@@ -1078,19 +1072,16 @@ impl ClosingHost for App {
                     .orchestration
                     .as_ref()
                     .is_some_and(|orchestration| orchestration.parent.is_some());
-                let command = surface_has_running_program(surface)
-                    .then(|| surface.terminal.lock().running_command())
-                    .flatten();
+                let running = surface_has_running_program(surface);
                 Some(ClosingPane {
-                    command,
                     kind: match (state.is_float(pane), works_for_another) {
                         (false, _) => ClosingPaneKind::Split,
                         (true, false) => ClosingPaneKind::Float,
                         (true, true) => ClosingPaneKind::Worker,
                     },
                     pane_id: self.mint_ipc_pane(window, pane).into(),
-                    program: command.and_then(|_| self.pane_foreground_process(window, pane)),
-                    running: command.is_some(),
+                    program: running.then(|| self.program_name(window, pane)).flatten(),
+                    running,
                 })
             })
             .collect()

@@ -117,7 +117,6 @@ pub struct Terminal {
     /// O(1) rather than a whole-buffer shift on every mark recorded once a
     /// long-lived shell session has filled it.
     pub shell_marks: VecDeque<ShellIntegrationMark>,
-    pub(crate) commands_started: u64,
     /// Dynamic colors set through safe OSC 4/10/11/12 sequences.
     pub colors: TerminalColors,
     /// Policy for OSC 52 clipboard writes/queries.
@@ -285,7 +284,6 @@ impl Terminal {
             hyperlink_index: HashMap::new(),
             hyperlink_hasher: RandomState::new(),
             shell_marks: VecDeque::new(),
-            commands_started: 0,
             colors: TerminalColors::default(),
             osc52_policy: Osc52Policy::default(),
             title_report: false,
@@ -1149,10 +1147,6 @@ impl Terminal {
             .is_some_and(|mark| mark.kind == ShellIntegrationMarkKind::CommandStart)
     }
 
-    pub fn running_command(&self) -> Option<u64> {
-        self.has_running_program().then_some(self.commands_started)
-    }
-
     /// Update the pixel-metric fields backing `XTWINOPS` reports
     /// (`CSI 14/16 t`). The sole caller is `noa-app`'s pane-resize path —
     /// the only place outside this crate that reaches into `Terminal`'s
@@ -1270,9 +1264,6 @@ impl Terminal {
             if self.shell_marks.len() >= SHELL_MARK_CAP {
                 self.shell_marks.pop_front();
             }
-        }
-        if kind == ShellIntegrationMarkKind::CommandStart {
-            self.commands_started += 1;
         }
         self.shell_marks.push_back(ShellIntegrationMark {
             kind,

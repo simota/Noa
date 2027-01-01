@@ -926,7 +926,7 @@ struct HostState {
     tabs: Vec<FakeTab>,
     newest_id: u64,
     question: Option<ConfirmDialogSession>,
-    programs: HashMap<PaneId, (u64, Option<String>)>,
+    programs: HashMap<PaneId, String>,
     parents: Vec<(PaneId, PaneId)>,
     asked: Vec<LayoutChange>,
 }
@@ -957,7 +957,6 @@ impl ClosingHost for HostState {
         panes
             .into_iter()
             .map(|pane| ClosingPane {
-                command: self.programs.get(&pane).map(|(command, _)| *command),
                 kind: if self.parents.iter().any(|(worker, _)| *worker == pane) {
                     ClosingPaneKind::Worker
                 } else if split_tree::contains_pane(&tab.root, pane) {
@@ -966,7 +965,7 @@ impl ClosingHost for HostState {
                     ClosingPaneKind::Float
                 },
                 pane_id: ipc_id(window, pane).into(),
-                program: (self.programs.get(&pane)).and_then(|(_, name)| name.clone()),
+                program: self.programs.get(&pane).cloned(),
                 running: self.programs.contains_key(&pane),
             })
             .collect()
@@ -1151,6 +1150,14 @@ impl ServedHost {
         Self::start(tabs, None)
     }
 
+    fn with_two_windows_whose_first_holds_two_panes() -> Self {
+        let tabs = vec![
+            FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2))),
+            FakeTab::new(SECOND, 20, leaf(3)),
+        ];
+        Self::start(tabs, None)
+    }
+
     pub(in crate::app) fn with_panes_left_out_of_the_listing() -> Self {
         let beside_a_remote_pane =
             FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2))).with_remote_pane(2);
@@ -1163,16 +1170,8 @@ impl ServedHost {
 
     pub(in crate::app) fn run(&self, ipc_id: u64, program: &str) {
         let pane = listed_pane(ipc_id);
-        let mut state = self.state.lock();
-        let command = state.next_id();
-        let program = (command, Some(program.to_string()));
-        state.programs.insert(pane, program);
-    }
-
-    fn goes_on_with(&self, ipc_id: u64, program: Option<&str>) {
-        let mut state = self.state.lock();
-        let running = state.programs.get_mut(&listed_pane(ipc_id));
-        running.expect("a command runs").1 = program.map(str::to_string);
+        let program = program.to_string();
+        self.state.lock().programs.insert(pane, program);
     }
 
     pub(in crate::app) fn asked(&self) -> Vec<LayoutChange> {
@@ -1507,85 +1506,67 @@ fn a_close_names_the_floats_and_workers_that_go_with_a_pane() {
 
 #[test]
 fn a_confirmation_closes_no_more_than_the_question_named() {
-    let tabs = vec![
-        FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2))),
-        FakeTab::new(SECOND, 20, leaf(3)),
-    ];
-    let host = ServedHost::start(tabs, None);
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
     host.run(101, "cargo");
     let first = ending(host.close_tab(10, None));
     assert_eq!(first.len(), 2);
 
-    host.run(102, "claude");
-    let second = ending(host.close_tab(10, Some(&first)));
     let split = LayoutChange::Split {
         from_pane_id: WireId(102),
         side: PaneSide::Down,
     };
     let created = host.backend().apply_layout(1, None, split).unwrap();
-    let third = ending(host.close_tab(10, Some(&second)));
-    assert_eq!(third.len(), 3);
+    let second = ending(host.close_tab(10, Some(&first)));
+    assert_eq!(second.len(), 3);
     assert!(
-        third
+        second
             .iter()
             .any(|pane| Some(pane.pane_id) == created.pane_id)
     );
     assert_eq!(host.open_panes().len(), 4);
 
-    host.run(101, "vim");
-    let fourth = ending(host.close_tab(10, Some(&third)));
-    host.state.lock().programs.remove(&pane(102));
-    host.close_tab(10, Some(&fourth)).unwrap();
+    host.close_tab(10, Some(&second)).unwrap();
     assert_eq!(host.open_panes(), [103]);
 }
 
 #[test]
-fn only_the_program_that_was_named_ends_with_a_confirmation() {
-    let pane = |command: Option<u64>, program: Option<&str>| ClosingPane {
-        command,
-        kind: ClosingPaneKind::Split,
-        pane_id: WireId(101),
-        program: program.map(str::to_string),
-        running: command.is_some(),
-    };
-    let cargo = pane(Some(1), Some("cargo"));
-    let named = std::slice::from_ref(&cargo);
-    assert!(is_named(&cargo, named));
-    assert!(is_named(&pane(None, None), named));
-    assert!(!is_named(&pane(Some(1), Some("vim")), named));
-    assert!(!is_named(&pane(Some(2), Some("cargo")), named));
-    assert!(!is_named(&pane(Some(1), None), named));
-    let nameless = pane(Some(1), None);
-    assert!(is_named(&nameless, std::slice::from_ref(&nameless)));
-    assert!(!is_named(&cargo, std::slice::from_ref(&nameless)));
-    assert!(!is_named(&pane(Some(2), None), &[nameless]));
-    assert!(!is_named(&cargo, &[pane(None, None)]));
-    assert!(!is_named(&pane(None, None), &[]));
-}
+fn a_worker_that_came_since_the_question_is_asked_about() {
+    let tab = FakeTab::new(FIRST, 10, beside(0.5, leaf(1), leaf(2)))
+        .with_float(3, FloatAnchor::Pane(pane(1)), |_| {})
+        .with_float(4, FloatAnchor::Pane(pane(2)), |_| {});
+    let host = ServedHost::start(vec![tab], None);
+    host.run(101, "cargo");
+    let first = ending(host.close_pane(101, None));
+    assert_eq!(first.len(), 2);
 
-#[test]
-fn a_program_that_took_the_place_of_the_named_one_is_asked_about_again() {
-    let host = ServedHost::with_one_pane_in_each_of_two_windows();
-    host.run(101, "sleep");
-    let sleep = ending(host.close_pane(101, None));
-    host.goes_on_with(101, Some("vim"));
-    let vim = ending(host.close_pane(101, Some(&sleep)));
-    assert_eq!(vim[0].program.as_deref(), Some("vim"));
-    host.run(101, "vim");
-    let second_vim = ending(host.close_pane(101, Some(&vim)));
-    host.goes_on_with(101, None);
-    let nameless = ending(host.close_pane(101, Some(&second_vim)));
-    assert_eq!(host.open_panes(), [101, 102]);
-    host.close_pane(101, Some(&nameless)).unwrap();
+    host.state.lock().parents = vec![(pane(4), pane(3))];
+    let second = ending(host.close_pane(101, Some(&first)));
+    assert_eq!(second.len(), 3);
+    assert_eq!(host.open_panes(), [101, 102, 103, 104]);
+    host.close_pane(101, Some(&second)).unwrap();
     assert_eq!(host.open_panes(), [102]);
 }
 
 #[test]
-fn a_question_and_its_confirmation_name_the_program_that_runs_at_that_moment() {
-    let source = include_str!("../remote_layout.rs");
-    let body = &source[source.rfind("fn panes_ending_with(").unwrap()..];
-    assert!(body.contains("self.pane_foreground_process(window, pane)"));
-    assert!(!body.contains("session_store") && !body.contains("program_name"));
+fn fewer_panes_than_the_question_named_close_without_another_one() {
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
+    host.run(101, "cargo");
+    let asked = ending(host.close_tab(10, None));
+    assert_eq!(asked.len(), 2);
+    host.close_pane(102, None).unwrap();
+    host.close_tab(10, Some(&asked)).unwrap();
+    assert_eq!(host.open_panes(), [103]);
+}
+
+#[test]
+fn an_agreement_is_about_the_panes_and_not_about_what_runs_in_them() {
+    let host = ServedHost::with_two_windows_whose_first_holds_two_panes();
+    host.run(101, "cargo");
+    let asked = ending(host.close_tab(10, None));
+    host.run(101, "vim");
+    host.run(102, "claude");
+    host.close_tab(10, Some(&asked)).unwrap();
+    assert_eq!(host.open_panes(), [103]);
 }
 
 #[test]

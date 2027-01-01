@@ -671,7 +671,6 @@ fn a_change_is_answered_with_what_the_host_said() {
 #[test]
 fn a_refused_close_is_answered_with_its_reason() {
     let ending = vec![ClosingPane {
-        command: Some(7),
         kind: noa_ipc::ClosingPaneKind::Split,
         pane_id: WireId(10),
         program: Some("cargo".to_owned()),

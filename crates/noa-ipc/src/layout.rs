@@ -262,8 +262,6 @@ pub enum LayoutChange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosingPane {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<u64>,
     #[serde(deserialize_with = "variant_name")]
     pub kind: ClosingPaneKind,
     pub pane_id: WireId,

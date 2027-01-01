@@ -275,17 +275,17 @@ A question about closing a pane, a tab, a window or the app that is open at the 
 
 1. When no other tab would stay open at the host, it returns `-32023`, also with `confirmed`. The Quick Terminal and the Scratch Terminal do not count as open.
 2. With `"confirmed":false`, when a program still runs in a pane that would end, it returns `-32024`. `data.panes` lists every pane that would end: the panes themselves, the floats that close with them and the workers that end with those.
-3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. Every running pane must still have the `command` and `program` of `named`. When a pane would end that `named` does not list, or another program than it names, it returns `-32024` again with the new list.
+3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. Only the `paneId`s count. When a pane would end that `named` does not list, it returns `-32024` again with the new list; fewer panes, or another program in a pane that `named` lists, close.
 
 ```json
 {"panes":[
-  {"kind":"split","paneId":"11","running":true,"program":"cargo","command":4},
+  {"kind":"split","paneId":"11","running":true,"program":"cargo"},
   {"kind":"float","paneId":"14","running":false},
-  {"kind":"worker","paneId":"15","running":true,"command":1}
+  {"kind":"worker","paneId":"15","running":true}
 ]}
 ```
 
-`kind` is `split`, `float` or `worker`. `program` is the foreground process at the moment of the answer; it is absent while nothing runs or the name cannot be read. `command` tells one command of the pane's shell from the next and is present while one runs.
+`kind` is `split`, `float` or `worker`. `program` is absent while nothing runs or the name is not known yet.
 
 `moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
 

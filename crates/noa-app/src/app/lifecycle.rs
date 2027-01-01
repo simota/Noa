@@ -1986,7 +1986,7 @@ impl App {
         close_tab_confirm_message(&state.title, &programs)
     }
 
-    fn program_name(&self, window_id: WindowId, pane_id: PaneId) -> Option<String> {
+    pub(super) fn program_name(&self, window_id: WindowId, pane_id: PaneId) -> Option<String> {
         let card = Self::session_card_id(window_id, pane_id);
         self.session_store.get(&card)?.process.clone()
     }

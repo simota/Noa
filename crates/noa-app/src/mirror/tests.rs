@@ -718,8 +718,83 @@ fn a_hidden_window_stays_hidden_until_it_closes_or_the_host_starts_again() {
     assert!(bench.local.windows.contains_key(&1));
 
     bench.hide(1);
+    let local = bench.mirror.local_pane(3);
+    assert!(local.is_some());
     bench.replace(vec![grown.clone(), second.clone()], "second start");
     bench.assert_shows(&[grown, second], &[]);
+    assert_ne!(bench.mirror.local_pane(3), local);
+}
+
+#[test]
+fn revealing_a_window_leaves_the_hidden_panes_of_another() {
+    let host = [
+        window(1, 1, vec![tab(10, pane(1))]),
+        window(2, 1, vec![tab(20, split(0.5, pane(2), pane(3)))]),
+    ];
+    let mut bench = Bench::showing(host.to_vec());
+    bench.hide(1);
+    bench.hide(2);
+    bench.reveal(1);
+    bench.assert_shows(&host, &[2]);
+}
+
+#[test]
+fn revealing_a_window_that_hides_nothing_does_nothing() {
+    let host = [
+        window(1, 1, vec![tab_with_float(10, pane(1), 3)]),
+        window(2, 1, vec![tab_with_float(20, pane(2), 4)]),
+    ];
+    let mut bench = Bench::showing(host.to_vec());
+    bench.hide(1);
+    for shown_or_unknown in [2, 9] {
+        assert_eq!(bench.reveal(shown_or_unknown), []);
+        bench.assert_shows(&host, &[1]);
+    }
+}
+
+#[test]
+fn a_float_goes_and_comes_back_with_the_splits_below_it() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab_with_float(10, pane(1), 3)])]);
+    bench.hide(1);
+    assert_eq!(bench.local.picture(), Picture::new());
+
+    let grown = [window(
+        1,
+        2,
+        vec![tab_with_float(10, split(0.5, pane(1), pane(2)), 3)],
+    )];
+    assert_eq!(bench.receive(grown.to_vec(), &[]), []);
+    assert_eq!(bench.hide(1), []);
+    bench.reveal(1);
+    bench.assert_shows(&grown, &[]);
+}
+
+#[test]
+fn a_shown_float_outlasts_the_splits_that_the_host_opens_and_closes() {
+    let only_the_float = |revision| {
+        let listed = TabLayout {
+            root: None,
+            ..tab_with_float(10, pane(1), 3)
+        };
+        window(1, revision, vec![listed])
+    };
+    let over_splits = |revision, root| window(1, revision, vec![tab_with_float(10, root, 3)]);
+    let mut bench = Bench::showing(vec![only_the_float(1)]);
+    let local = bench.mirror.local_pane(3);
+    assert!(local.is_some());
+
+    for listed in [
+        over_splits(2, pane(1)),
+        over_splits(3, split(0.5, pane(1), pane(2))),
+        only_the_float(4),
+        over_splits(5, split(0.5, pane(4), pane(5))),
+        only_the_float(6),
+    ] {
+        bench.receive(vec![listed.clone()], &[]);
+        bench.assert_shows(&[listed], &[]);
+        assert_eq!(bench.mirror.local_pane(3), local);
+    }
+    assert_eq!(bench.local.trees()[&10], leaf(3));
 }
 
 #[test]

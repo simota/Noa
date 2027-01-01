@@ -328,6 +328,11 @@ fn trimmed_cells(row: &Row) -> &[Cell] {
     &row.cells[..end]
 }
 
+pub(crate) fn free_trailing_blanks(row: &mut Row) {
+    row.cells.truncate(trimmed_cells(row).len());
+    row.cells.shrink_to_fit();
+}
+
 /// Text a persisted record shows where an image used to be.
 const IMAGE_MARKER: &str = "[image]";
 
@@ -460,6 +465,12 @@ pub fn encode_tail(
     }
 }
 
+pub const MAX_HISTORY_PAGE_ROWS: usize = 2048;
+
+pub const MAX_HISTORY_PAGE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_LONE_ROW_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug)]
 pub enum HistoryPage {
     Rows(HistoryRows),
@@ -485,10 +496,16 @@ pub struct EncodedHistoryRows {
 impl HistoryRows {
     pub fn encode(&self) -> Option<EncodedHistoryRows> {
         let rows = &self.rows[self.rows_over_the_budget()..];
-        let body = encode_body(rows, &self.hyperlinks);
+        let bytes = match rows {
+            [lone] => encode_lone_row(lone, self.cols, &self.hyperlinks)?,
+            rows => {
+                let body = encode_body(rows, &self.hyperlinks);
+                frame(&body, self.cols, 0, rows.len() as u32)?
+            }
+        };
         Some(EncodedHistoryRows {
             first: self.end - rows.len(),
-            bytes: frame(&body, self.cols, 0, rows.len() as u32)?,
+            bytes,
         })
     }
 
@@ -511,6 +528,38 @@ impl HistoryRows {
         }
         start
     }
+}
+
+fn encode_lone_row(row: &Row, cols: u16, registry: &[Hyperlink]) -> Option<Vec<u8>> {
+    let without_links = |cell: &Cell| Cell {
+        hyperlink: None,
+        ..*cell
+    };
+    let layout = CellAttrs::WIDE | CellAttrs::WIDE_SPACER | CellAttrs::WIDE_PAD;
+    let text_only = |cell: &Cell| Cell {
+        ch: cell.ch,
+        grapheme: cell.grapheme,
+        attrs: cell.attrs & layout,
+        ..Cell::default()
+    };
+    let text_without_marks = |cell: &Cell| Cell {
+        grapheme: None,
+        ..text_only(cell)
+    };
+    let simpler_and_simpler: [&dyn Fn(&Cell) -> Cell; 4] = [
+        &|cell| *cell,
+        &without_links,
+        &text_only,
+        &text_without_marks,
+    ];
+    simpler_and_simpler.into_iter().find_map(|simplify| {
+        let cells = row.cells.iter().map(simplify).collect();
+        let body = encode_body(&[Row::from_cells(cells, row.wrapped, false)], registry);
+        (body.len() <= MAX_HISTORY_PAGE_BODY_BYTES)
+            .then(|| frame(&body, cols, 0, 1))
+            .flatten()
+            .filter(|bytes| bytes.len() <= MAX_LONE_ROW_BYTES)
+    })
 }
 
 // ---------------------------------------------------------------------------

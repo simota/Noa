@@ -9,6 +9,8 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::history::HistoryPosition;
+
 /// Current protocol major version. Version 3 requires cell-exact seed replay
 /// (`CSI > Ph;Pl;Pw $ v` and `CSI > Ph;Pl $ x`) on attach clients.
 pub const PROTOCOL_VERSION: u64 = 3;
@@ -792,6 +794,8 @@ pub struct AttachParams {
     pub takeover: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
 }
 
 /// Connection information for one reserved raw attach channel. Deliberately
@@ -804,6 +808,13 @@ pub struct AttachResult {
     pub attach_url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttachSeedHistory {
+    pub history: HistoryPosition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -824,6 +835,8 @@ pub struct AttachRepaint {
     pub seed_bytes: u64,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryPosition>,
 }
 
 pub(crate) fn parse_attach_frame<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {

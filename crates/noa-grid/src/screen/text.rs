@@ -128,14 +128,16 @@ impl Screen {
         let end = end.min(self.live_area_abs_top());
         let mut rows = Vec::new();
         let mut spent = 0;
-        for y in (0..end.saturating_sub(self.rows_evicted)).rev() {
-            let Some(row) = self.scrollback.row(y) else {
+        let retained = (0..end.saturating_sub(self.rows_evicted)).rev();
+        for y in retained.take(crate::snapshot::MAX_HISTORY_PAGE_ROWS) {
+            let Some(mut row) = self.scrollback.row(y) else {
                 break;
             };
             spent += crate::snapshot::encoded_row_size(&row);
             if spent > max_bytes && !rows.is_empty() {
                 break;
             }
+            crate::snapshot::free_trailing_blanks(&mut row);
             rows.push(row);
         }
         rows.reverse();

@@ -20,6 +20,8 @@ use crate::io_thread::{
 };
 use crate::ipc_bridge::{AppIpcBackend, IpcAttachPane, IpcShared};
 
+mod styled;
+
 const MORE_THAN_A_VIEWER_MAY_OWE: usize = 2 * noa_ipc::ATTACH_UNACKNOWLEDGED_LIMIT_BYTES as usize;
 const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
 
@@ -31,15 +33,35 @@ struct Host {
     history_is_withheld: AtomicBool,
     histories_given: AtomicUsize,
     each_history_waits_for: Mutex<Option<Receiver<()>>>,
+    names_styled_history: AtomicBool,
+    pages_asked_for: AtomicUsize,
+    each_page_waits_for: Mutex<Option<Receiver<()>>>,
     repaints: AtomicUsize,
 }
 
 impl IpcBackend for Host {
     fn capabilities(&self) -> Vec<&'static str> {
-        vec![
+        let mut capabilities = vec![
             CAPABILITY_ATTACH_ACKNOWLEDGE,
             noa_ipc::CAPABILITY_PANE_ASKS_V1,
-        ]
+        ];
+        if self.names_styled_history.load(Ordering::Acquire) {
+            capabilities.push(noa_ipc::CAPABILITY_STYLED_HISTORY_V1);
+        }
+        capabilities
+    }
+
+    fn get_history(
+        &self,
+        pane: PaneRef,
+        before: noa_ipc::HistoryPosition,
+    ) -> Result<noa_ipc::HistoryAnswer, IpcError> {
+        self.pages_asked_for.fetch_add(1, Ordering::AcqRel);
+        let go_ahead = self.each_page_waits_for.lock().clone();
+        if let Some(go_ahead) = go_ahead {
+            let _ = go_ahead.recv();
+        }
+        self.app.get_history(pane, before)
     }
 
     fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
@@ -109,7 +131,7 @@ impl IpcBackend for Host {
         pane: PaneRef,
         generation: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<noa_ipc::AttachSeed, IpcError> {
         self.app.open_attach(pane, generation, output)
     }
 
@@ -201,6 +223,9 @@ impl HostPane {
             history_is_withheld: AtomicBool::default(),
             histories_given: AtomicUsize::default(),
             each_history_waits_for: Mutex::default(),
+            names_styled_history: AtomicBool::new(true),
+            pages_asked_for: AtomicUsize::default(),
+            each_page_waits_for: Mutex::default(),
             repaints: AtomicUsize::default(),
         });
         let config = ServerConfig {
@@ -270,7 +295,11 @@ struct Viewer {
 
 impl Viewer {
     fn of(pane: impl Into<ListedPane>) -> Self {
-        let terminal = Arc::new(Mutex::new(terminal_of_a_viewer()));
+        Self::with_terminal(pane, terminal_of_a_viewer())
+    }
+
+    fn with_terminal(pane: impl Into<ListedPane>, terminal: Terminal) -> Self {
+        let terminal = Arc::new(Mutex::new(terminal));
         let notifier = Recorder::default();
         let handle = spawn_connection_manager(
             pane,
@@ -1356,6 +1385,7 @@ fn applied_output_is_reported_every_32_kib_however_it_arrives() {
         &Arc::new(Mutex::new(None)),
         &AtomicU64::new(DISCONNECTED_GENERATION),
         &AtomicU64::new(0),
+        &StyledHistory::unused(),
         &crossbeam_channel::bounded(1).0,
         &Mutex::new(SIZE),
         SIZE,
@@ -1404,6 +1434,7 @@ fn a_history_on_its_way_when_a_repaint_is_announced_is_not_applied() {
                 guard,
                 requested,
                 announced,
+                StyledHistory::unused(),
                 stopping,
                 woken,
                 fetched,
@@ -1438,6 +1469,7 @@ fn a_history_on_its_way_when_a_repaint_is_announced_is_not_applied() {
         &fetched,
         &requested,
         &announced,
+        &StyledHistory::unused(),
         &wake,
         &Mutex::new(SIZE),
         SIZE,

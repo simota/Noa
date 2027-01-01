@@ -100,6 +100,22 @@ result: `{"paneId":"1","cols":80,"startRow":0,"coordinateGeneration":4,"oldestRo
 
 The response is rounded to fit within 256 KiB serialized. `hasMore:true` means only that the requested range was truncated by the 2048-row or 256 KiB response cap; it does not mean that newer or older history exists. Continue the same range from one past the last returned `Row.row`. If a single row exceeds the limit by itself, `-32005` is returned.
 
+### noa.getHistory (requires read; capability `styledHistoryV1`)
+
+| params | type | required | description |
+|--------|----|------|------|
+| `paneId` | string | ✓ | |
+| `space` | string | ✓ | the numbering of rows that `end` belongs to, as told with a seed ([§6](#position-of-a-seed-capability-styledhistoryv1)) |
+| `end` | number | ✓ | the row that follows the last one asked for |
+
+Answers the newest rows before `end` that fit in one page, with colors, links, wraps and wide characters. They come from the history of the primary screen, also while the pane shows the alternate screen; rows that are still on the screen are not part of it. One of:
+
+- `{"kind":"page","first":4120,"rows":"<base64>"}`: the rows `first` to `end - 1`, oldest first. The page before it ends at `first`. `rows` is at most 64 KiB before base64 and holds 1 to 2048 rows in the deflated record format of `crates/noa-grid/src/snapshot.rs`, at most 4 MiB inflated. Links longer than 4096 bytes are left out. A single row that is too large for a page comes without its links, or else without its colors, or else without its combining marks.
+- `{"kind":"nothingOlder"}`: the pane keeps no row before `end`.
+- `{"kind":"anotherSpace"}`: the rows were numbered anew since (a resize that moves rows, a clear of the scrollback, a reset), so `end` means nothing any more. The client asks for a repaint and counts from there.
+
+Output and the eviction of old rows keep the numbers. A client puts the rows of all pages before those that its terminal had when it had applied the seed.
+
 ### noa.sendText (requires input)
 
 params: `{"paneId":"1","text":"ls\n","paste":true}` / result: `{"ok":true}`
@@ -166,6 +182,7 @@ A pane that this Noa mirrors from another device is refused (`-32603`) and nothi
 | `paneId` | string | ✓ | the pane |
 | `takeover` | boolean | — | default `false`. `true` ends the pane's present lease and grants the caller a new one, in one step |
 | `acknowledge` | boolean | — | default `false`. `true` asks for a raw channel on which the client acknowledges output ([§6](#acknowledged-output-capability-attachacknowledge)). A server without the capability `attachAcknowledge` ignores it |
+| `history` | boolean | — | default `false`. `true`, together with `acknowledge`, asks for the position of every seed ([§6](#position-of-a-seed-capability-styledhistoryv1)). A server without the capability `styledHistoryV1` ignores it |
 
 result:
 
@@ -173,7 +190,7 @@ result:
 {"attachToken":"<opaque-one-time-token>","attachUrl":"ws://127.0.0.1:61771/attach"}
 ```
 
-`"acknowledge":true` is added when the request asked for it and the server honours it; without it the channel follows the rules for clients that do not acknowledge.
+`"acknowledge":true` is added when the request asked for it and the server honours it; without it the channel follows the rules for clients that do not acknowledge. `"history":true` is added in the same way.
 
 Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`, with `"holder":"office-mbp"` added when the owner is attached through a server that Noa started for one remote device. A server that sends no `data` cannot hand the pane over. The token is not embedded in the URL and must not be logged.
 
@@ -472,6 +489,13 @@ Output goes out without waiting while no more than 96 KiB are queued or sent wit
 A repaint stands for the whole terminal, like the seed of a new channel: its RIS empties the history of the client, which fetches the scrollback again once output is quiet. Until then a change of the pane's size can move other rows into view at the server than at the client, so the client asks for a repaint after `noa.resizePane`.
 
 An `applied` frame that is malformed, goes back, or claims more than was sent (a message counts once the server has written all of it) closes the WebSocket with code `1002` and the reason `invalid attach acknowledgement`. A client may take any time to acknowledge. Input is delivered in every one of these states. A client refuses a repaint whose size `noa.resizePane` would not accept.
+
+### Position of a seed (capability `styledHistoryV1`)
+
+On a channel reserved with `acknowledge` and `history`, the server tells with each seed which row of the pane comes right after its history, taken at the same moment as the seed: `{"space":"12","end":5230}`, where `space` names a numbering of rows and `end` is the number of the top row of the primary screen. [`noa.getHistory`](#noagethistory-requires-read-capability-styledhistoryv1) takes both.
+
+- First seed: one text frame `{"history":{"space":"12","end":5230}}` before the binary messages of the seed.
+- Repaint: the member `"history"` in the frame that announces it.
 
 ### Limits
 

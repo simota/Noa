@@ -27,15 +27,16 @@ use crate::attach::{
 };
 use crate::auth::ScopeSet;
 use crate::error::ErrorCode;
+use crate::history::{CAPABILITY_STYLED_HISTORY_V1, HistoryPosition};
 use crate::layout::{
     ApplyLayoutParams, ClosingPane, LayoutApplied, LayoutParams, WindowLayout, WindowsListResult,
 };
 use crate::protocol::{
     AttachAcknowledgement, AttachConflictData, AttachParams, AttachRepaint, AttachResult,
-    CAPABILITY_ATTACH_ACKNOWLEDGE, EventKind, GetTextResult, HelloResult, LeaseLostData,
-    ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig, SpawnParams,
-    SplitDirection, SplitPlacement, TakeAsksParams, TextSource, UpdateSubscriptionParams, WireId,
-    is_grid_size, parse_attach_frame,
+    AttachSeedHistory, CAPABILITY_ATTACH_ACKNOWLEDGE, EventKind, GetTextResult, HelloResult,
+    LeaseLostData, ListPanelsResult, PaneColors, PaneIdResult, Panel, PanelField, SpawnConfig,
+    SpawnParams, SplitDirection, SplitPlacement, TakeAsksParams, TextSource,
+    UpdateSubscriptionParams, WireId, is_grid_size, parse_attach_frame,
 };
 #[cfg(unix)]
 use crate::rest::has_something_to_read;
@@ -870,14 +871,14 @@ impl Client {
     }
 
     pub fn reserve_attach(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.reserve(pane, false, false)
+        self.reserve(attach_params(pane, false))
     }
 
     /// [`Self::reserve_attach`] for a pane that may have an owner, whose raw
     /// channel then ends with [`ClientError::AttachTakenOver`]. A server that
     /// predates takeover answers [`ClientError::AttachHeld`].
     pub fn reserve_attach_takeover(&mut self, pane: u64) -> Result<AttachResult, ClientError> {
-        self.reserve(pane, true, false)
+        self.reserve(attach_params(pane, true))
     }
 
     pub fn reserve_attach_acknowledged_if_supported(
@@ -885,21 +886,26 @@ impl Client {
         pane: u64,
         takeover: bool,
     ) -> Result<AttachResult, ClientError> {
-        let acknowledge = self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE);
-        self.reserve(pane, takeover, acknowledge)
+        self.reserve(AttachParams {
+            acknowledge: self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE),
+            ..attach_params(pane, takeover)
+        })
     }
 
-    fn reserve(
+    pub fn reserve_attach_with_history_if_supported(
         &mut self,
         pane: u64,
         takeover: bool,
-        acknowledge: bool,
     ) -> Result<AttachResult, ClientError> {
-        let params = AttachParams {
-            pane_id: WireId(pane),
-            takeover,
-            acknowledge,
-        };
+        self.reserve(AttachParams {
+            acknowledge: self.has_capability(CAPABILITY_ATTACH_ACKNOWLEDGE),
+            history: self.has_capability(CAPABILITY_STYLED_HISTORY_V1),
+            ..attach_params(pane, takeover)
+        })
+    }
+
+    fn reserve(&mut self, params: AttachParams) -> Result<AttachResult, ClientError> {
+        let pane = params.pane_id.0;
         let reservation: AttachResult =
             self.request("noa.attach", params)
                 .map_err(|error| match error {
@@ -1088,6 +1094,7 @@ pub struct AttachClient {
     pane: u64,
     socket: Socket,
     seed: Vec<u8>,
+    seed_history: Option<HistoryPosition>,
     /// Set when `poll_raw` silently drains a `Pong` frame. `take_pong`
     /// exposes it as a one-shot liveness signal for a caller-driven
     /// heartbeat; ordinary raw output never touches this flag.
@@ -1102,7 +1109,12 @@ pub struct AttachClient {
 pub enum AttachOutput {
     Live(Vec<u8>),
     RepaintAnnounced,
-    Repaint { seed: Vec<u8>, cols: u16, rows: u16 },
+    Repaint {
+        seed: Vec<u8>,
+        cols: u16,
+        rows: u16,
+        history: Option<HistoryPosition>,
+    },
 }
 
 impl AttachClient {
@@ -1134,13 +1146,15 @@ impl AttachClient {
                 reservation.attach_token.as_bytes().to_vec(),
             ))
             .map_err(ClientError::transport)?;
-        let seed = read_raw_frame_until(&mut socket, seed_deadline)?;
+        let (seed, seed_history) =
+            read_first_seed_until(&mut socket, reservation.history, seed_deadline)?;
         set_socket_read_timeout(&mut socket, DEFAULT_ATTACH_POLL_TIMEOUT)?;
         set_socket_write_timeout(&mut socket, CONTROL_REQUEST_TIMEOUT)?;
         Ok(AttachClient {
             pane,
             socket,
             seed,
+            seed_history,
             pong_received: false,
             acknowledges: reservation.acknowledge,
             applied_bytes: 0,
@@ -1155,6 +1169,10 @@ impl AttachClient {
 
     pub fn seed(&self) -> &[u8] {
         &self.seed
+    }
+
+    pub fn seed_history(&self) -> Option<HistoryPosition> {
+        self.seed_history
     }
 
     pub fn take_seed(&mut self) -> Vec<u8> {
@@ -1230,13 +1248,19 @@ impl AttachClient {
             seed_bytes,
             cols,
             rows,
+            history,
         } = *announced;
         match (seed.len() as u64).cmp(&seed_bytes) {
             std::cmp::Ordering::Less => Ok(None),
             std::cmp::Ordering::Equal => {
                 let seed = std::mem::take(seed);
                 self.arriving_repaint = None;
-                Ok(Some(AttachOutput::Repaint { seed, cols, rows }))
+                Ok(Some(AttachOutput::Repaint {
+                    seed,
+                    cols,
+                    rows,
+                    history,
+                }))
             }
             std::cmp::Ordering::Greater => Err(ClientError::Protocol(
                 "attach seed is longer than announced".to_string(),
@@ -1355,12 +1379,19 @@ enum RawPollEvent {
     Idle,
 }
 
-fn read_raw_frame_until(socket: &mut Socket, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+fn read_first_seed_until(
+    socket: &mut Socket,
+    is_told_history: bool,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Option<HistoryPosition>), ClientError> {
     let mut seed = Vec::new();
+    let mut told = None;
     loop {
         set_socket_read_timeout(socket, remaining_until(deadline)?)?;
         match socket.read() {
-            Ok(Message::Binary(bytes)) if bytes.is_empty() => return Ok(seed),
+            Ok(Message::Binary(bytes)) if bytes.is_empty() => {
+                return Ok((seed, told));
+            }
             Ok(Message::Binary(bytes)) => {
                 let Some(next_len) = seed.len().checked_add(bytes.len()) else {
                     return Err(ClientError::Protocol(
@@ -1380,6 +1411,12 @@ fn read_raw_frame_until(socket: &mut Socket, deadline: Instant) -> Result<Vec<u8
                 .map_err(ClientError::transport)?,
             Ok(Message::Pong(_)) => {}
             Ok(Message::Close(frame)) => return Err(ClientError::closed(frame)),
+            Ok(Message::Text(text)) if is_told_history && seed.is_empty() && told.is_none() => {
+                let AttachSeedHistory { history } = parse_attach_frame(&text).ok_or_else(|| {
+                    ClientError::Protocol("the history of a seed is unreadable".to_string())
+                })?;
+                told = Some(history);
+            }
             Ok(_) => {
                 return Err(ClientError::Protocol(
                     "attach channel received a non-binary data frame".to_string(),
@@ -1421,6 +1458,15 @@ fn poll_raw_frame(socket: &mut Socket) -> Result<RawPollEvent, ClientError> {
             }
             Err(error) => return Err(ClientError::transport(error)),
         }
+    }
+}
+
+fn attach_params(pane: u64, takeover: bool) -> AttachParams {
+    AttachParams {
+        pane_id: WireId(pane),
+        takeover,
+        acknowledge: false,
+        history: false,
     }
 }
 
@@ -2987,6 +3033,7 @@ mod tests {
             attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
             attach_token: "one-time-token".to_string(),
             acknowledge: false,
+            history: false,
         };
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -3042,6 +3089,7 @@ mod tests {
             pane: 1,
             socket: tungstenite::WebSocket::from_raw_socket(stream, role, None),
             seed: Vec::new(),
+            seed_history: None,
             pong_received: false,
             acknowledges: false,
             applied_bytes: 0,
@@ -3065,6 +3113,7 @@ mod tests {
             attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
             attach_token: "one-time-token".to_string(),
             acknowledge: false,
+            history: false,
         };
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -3094,6 +3143,7 @@ mod tests {
             attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
             attach_token: "token".to_string(),
             acknowledge: true,
+            history: false,
         };
         let announced = Message::Text(announced.to_string());
         let server = thread::spawn(move || {

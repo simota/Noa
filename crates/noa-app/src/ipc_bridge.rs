@@ -19,12 +19,13 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use parking_lot::Mutex;
 
 use noa_core::{CellAttrs, Color, GridSize};
-use noa_grid::{Cell, Row as GridRow, Terminal};
+use noa_grid::{Cell, EncodedHistoryRows, HistoryPage, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
-    Attr, GridResult, HostFiles, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
-    PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
-    TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
+    AttachSeed, Attr, GridResult, HistoryAnswer, HistoryPosition, HostFiles, IpcBackend, IpcError,
+    LayoutApplied, LayoutChange, PaneRef, Panel, PanelAgent, PanelExit, Row as WireRow,
+    SpawnParams, SpawnTarget, SplitDirection, StyledRows, TextResult, TextSource, TimelineCall,
+    TimelineError, WindowLayout, WindowRef, WireId,
 };
 use noa_remote::device::DeviceName;
 
@@ -228,7 +229,7 @@ impl IpcAttachPane {
         &self,
         generation: u64,
         output: noa_ipc::AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         // This is the seed/live ordering boundary: the io thread also takes
         // this Terminal lock before parsing bytes and cloning the raw sink.
         // No socket or backpressured channel send occurs in this section.
@@ -383,6 +384,10 @@ const ATTACH_END_POLL: Duration = Duration::from_millis(50);
 /// typical row count so `hasMore` paging — not this clamp — is normally
 /// what limits a response.
 const MAX_GRID_ROWS_PER_REQUEST: u64 = 2048;
+
+const ROOM_FOR_THE_FRAME_OF_A_PAGE_BYTES: usize = 1024;
+const HISTORY_PAGE_BUDGET_BYTES: usize =
+    noa_ipc::MAX_HISTORY_PAGE_BYTES - ROOM_FOR_THE_FRAME_OF_A_PAGE_BYTES;
 
 fn terminal_text_result(
     terminal: &mut Terminal,
@@ -590,6 +595,30 @@ impl IpcBackend for AppIpcBackend {
         Ok(terminal_grid_result(&terminal, start_row, row_count))
     }
 
+    fn get_history(
+        &self,
+        pane: PaneRef,
+        before: HistoryPosition,
+    ) -> Result<HistoryAnswer, IpcError> {
+        let end = usize::try_from(before.end).unwrap_or(usize::MAX);
+        let terminal = self.resolve_terminal(pane)?;
+        let page = terminal
+            .lock()
+            .history_page(before.space.0, end, HISTORY_PAGE_BUDGET_BYTES);
+        let rows = match page {
+            HistoryPage::Rows(rows) => rows,
+            HistoryPage::NothingOlder => return Ok(HistoryAnswer::NothingOlder),
+            HistoryPage::OtherSpace => return Ok(HistoryAnswer::AnotherSpace),
+        };
+        let encoded = rows.encode();
+        let EncodedHistoryRows { first, bytes } =
+            encoded.ok_or_else(|| IpcError::Internal("a history page did not encode".into()))?;
+        Ok(HistoryAnswer::Page(StyledRows {
+            first: first as u64,
+            encoded: bytes,
+        }))
+    }
+
     fn send_text(
         &self,
         pane: PaneRef,
@@ -646,7 +675,7 @@ impl IpcBackend for AppIpcBackend {
         pane: PaneRef,
         generation: u64,
         output: noa_ipc::AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         let attach = self.resolve_attach_pane(pane)?;
         self.give_side_to(pane, generation, ViewerAct::Opened)?;
         attach.open(generation, output)
@@ -794,6 +823,7 @@ impl IpcBackend for AppIpcBackend {
         let mut capabilities = vec![
             noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1,
             noa_ipc::CAPABILITY_ATTACH_ACKNOWLEDGE,
+            noa_ipc::CAPABILITY_STYLED_HISTORY_V1,
         ];
         if self.viewer.is_some() {
             capabilities.push(noa_ipc::CAPABILITY_PANE_ASKS_V1);

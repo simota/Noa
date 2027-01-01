@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
+use noa_ipc::backend::{AttachSeed, GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::error::IpcError;
 use noa_ipc::protocol::{EventKind, Panel, SplitDirection, TextSource, WireId};
 use noa_ipc::{
@@ -126,9 +126,9 @@ impl IpcBackend for EchoBackend {
         _pane: PaneRef,
         _generation: u64,
         output: AttachOutputSender,
-    ) -> Result<Vec<u8>, IpcError> {
+    ) -> Result<AttachSeed, IpcError> {
         *self.output.lock().unwrap() = Some(output);
-        Ok(self.seed.clone())
+        Ok(self.seed.clone().into())
     }
 
     fn write_attach(&self, _pane: PaneRef, _generation: u64, bytes: &[u8]) -> Result<(), IpcError> {

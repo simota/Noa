@@ -45,6 +45,7 @@ impl Screen {
         }
 
         let evicted = self.scrollback.prepend_rows(&rows);
+        self.start_new_history_space();
         self.rows_evicted = self.rows_evicted.saturating_add(evicted);
         for placement in &mut self.kitty_placements {
             placement.anchor_abs_row = placement.anchor_abs_row.saturating_add(inserted);
@@ -65,27 +66,31 @@ impl Screen {
     ///
     /// Rows are rewrapped to this screen's width first, so a snapshot taken in
     /// a narrower window does not restore with its old soft-wraps frozen in.
-    /// Returns the number of rows actually inserted.
-    pub(crate) fn prepend_row_history(&mut self, rows: Vec<Row>) -> usize {
+    pub(crate) fn prepend_row_history(&mut self, rows: Vec<Row>) -> Option<AddedHistory> {
         if rows.is_empty() || !self.scrollback_enabled || self.cols == 0 {
-            return 0;
+            return None;
         }
         let rows = crate::snapshot::rewrap(rows, self.cols);
-        let inserted = rows.len();
-        if inserted == 0 {
-            return 0;
-        }
 
+        let old_live_top = self.live_area_abs_top();
         let evicted = self.scrollback.prepend_rows(&rows);
         self.rows_evicted = self.rows_evicted.saturating_add(evicted);
+        let row_number_shift = self.live_area_abs_top() - old_live_top;
+        if row_number_shift == 0 {
+            return None;
+        }
+        self.start_new_history_space();
         for placement in &mut self.kitty_placements {
-            placement.anchor_abs_row = placement.anchor_abs_row.saturating_add(inserted);
+            placement.anchor_abs_row += row_number_shift;
         }
         self.selection = None;
         self.search.clear();
         self.scroll_shift = 0;
         self.clamp_viewport();
-        inserted.saturating_sub(evicted)
+        Some(AddedHistory {
+            rows_retained: rows.len().saturating_sub(evicted),
+            row_number_shift,
+        })
     }
 
     /// Drop the oldest `count` scrollback rows, keeping everything after them.
@@ -140,34 +145,38 @@ impl Screen {
         &mut self,
         end: usize,
         rows: Vec<Row>,
-    ) -> Option<ReplacedHistory> {
+    ) -> Option<AddedHistory> {
         let replaced = end.checked_sub(self.rows_evicted)?;
         let inserted = rows.len();
         if replaced == 0 && inserted == 0 {
             return None;
         }
 
-        let moved_row = |y: usize| {
-            let moved = (y + inserted).checked_sub(replaced)?;
-            let is_still_there = y >= replaced
-                || self
-                    .scrollback
-                    .row(y)
-                    .is_some_and(|old| Self::has_same_text(&old, &rows[moved]));
-            is_still_there.then_some(moved)
-        };
-        let moved_point =
-            |point: SelectionPoint| moved_row(point.y).map(|y| SelectionPoint::new(point.x, y));
-        let selection = self.selection.and_then(|selection| {
+        let moved_selection = |selection: Selection| {
             let (first, last) = selection.normalized();
+            let moved = |y: usize| (y + inserted).checked_sub(replaced);
+            let selected_in = |y: usize, row: &Row| {
+                let mut text = String::new();
+                let mut wrapped = false;
+                append_selection_row(first, last, y, row, &mut wrapped, &mut text);
+                (text, wrapped && y < last.y)
+            };
             (first.y..replaced.min(last.y + 1))
-                .all(|y| moved_row(y).is_some())
+                .all(|y| {
+                    moved(y).is_some_and(|moved| {
+                        self.scrollback
+                            .row(y)
+                            .is_some_and(|old| selected_in(y, &old) == selected_in(y, &rows[moved]))
+                    })
+                })
                 .then_some(())?;
             Some(Selection::new(
-                moved_point(selection.anchor)?,
-                moved_point(selection.focus)?,
+                SelectionPoint::new(selection.anchor.x, moved(selection.anchor.y)?),
+                SelectionPoint::new(selection.focus.x, moved(selection.focus.y)?),
             ))
-        });
+        };
+        let moved_point = |point| Some(moved_selection(Selection::new(point, point))?.anchor);
+        let selection = self.selection.and_then(moved_selection);
         let copy_mode_cursor = self.copy_mode_cursor.and_then(moved_point);
         let copy_mode_anchor = self.copy_mode_anchor.and_then(moved_point);
         let keeps_copy_mode_points = copy_mode_cursor.is_some() == self.copy_mode_cursor.is_some()
@@ -182,6 +191,8 @@ impl Screen {
         self.scrollback.prepend_rows(&history);
         let evicted = history.len() - self.scrollback.len();
 
+        self.cut_placements_before(end);
+        self.start_new_history_space();
         let numbers_in_use = history_len + self.grid.len();
         let row_number_shift = numbers_in_use + inserted - replaced;
         self.rows_evicted += numbers_in_use;
@@ -213,18 +224,10 @@ impl Screen {
             self.search.set_query(query, matches, anchor);
         }
 
-        Some(ReplacedHistory {
+        Some(AddedHistory {
             rows_retained: inserted.saturating_sub(evicted),
             row_number_shift,
         })
-    }
-
-    fn has_same_text(a: &Row, b: &Row) -> bool {
-        a.cells.len() == b.cells.len()
-            && a.cells
-                .iter()
-                .zip(&b.cells)
-                .all(|(a, b)| a.ch == b.ch && a.combining() == b.combining())
     }
 
     fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {
@@ -661,14 +664,7 @@ impl Screen {
             .min(self.scrollback_len() + self.grid.len());
         (start.y..stop).any(|y| {
             if let Some(row) = self.storage_row(y) {
-                crate::selection::append_selection_row(
-                    start,
-                    end,
-                    y,
-                    &row,
-                    &mut wrapped,
-                    &mut text,
-                );
+                append_selection_row(start, end, y, &row, &mut wrapped, &mut text);
             }
             !text.is_empty()
         })

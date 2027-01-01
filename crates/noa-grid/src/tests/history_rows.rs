@@ -1,7 +1,8 @@
 use crate::cell::{Cell, Hyperlink, Row};
 use crate::snapshot::{HistoryPage, ScrollbackSnapshot};
 use crate::terminal::HistoryPosition;
-use crate::{CopyDirection, CopyModeState, SelectionPoint};
+use crate::{CopyDirection, CopyModeState, Screen, SelectionPoint};
+use noa_vt::EraseDisplay;
 
 struct Pane {
     terminal: Terminal,
@@ -330,8 +331,14 @@ fn a_host_without_older_rows_says_so() {
 }
 
 fn one_line_page(cols: u16) -> ScrollbackSnapshot {
-    let text = b"\x1b]8;;https://example.com/page\x1b\\older\x1b]8;;\x1b\\\r\n";
-    let bytes = run_size(cols, 1, text)
+    page_of(
+        cols,
+        b"\x1b]8;;https://example.com/page\x1b\\older\x1b]8;;\x1b\\\r\n",
+    )
+}
+
+fn page_of(cols: u16, output: &[u8]) -> ScrollbackSnapshot {
+    let bytes = run_size(cols, 1, output)
         .scrollback_snapshot_bytes(1 << 20, 0, None)
         .unwrap();
     crate::snapshot::decode(&bytes).unwrap()
@@ -339,7 +346,7 @@ fn one_line_page(cols: u16) -> ScrollbackSnapshot {
 
 type Change = (&'static str, fn(&mut Pane));
 
-const SPACE_CHANGES: [Change; 9] = [
+const SPACE_CHANGES: [Change; 13] = [
     ("RIS", |pane| pane.feed(b"\x1bc")),
     ("ED 3", |pane| pane.feed(b"\x1b[3J")),
     ("wider", |pane| pane.resize(30, 4)),
@@ -355,9 +362,27 @@ const SPACE_CHANGES: [Change; 9] = [
     ("restored record", |pane| {
         pane.terminal.restore_scrollback_snapshot(one_line_page(20));
     }),
+    ("restored record over the limit", |pane| {
+        pane.terminal.set_scrollback_limit_lines(2);
+        pane.feed(b"\x1b[4H\n\n\n");
+        let retained = pane.terminal.restore_scrollback_snapshot(one_line_page(20));
+        assert_eq!(retained, 0);
+    }),
+    ("history erased on the screen itself", |pane| {
+        pane.terminal
+            .primary
+            .erase_display(EraseDisplay::Scrollback);
+    }),
+    ("screen itself made taller", |pane| {
+        pane.feed(b"\x1b[4H");
+        pane.terminal.primary.resize(20, 7, true);
+    }),
+    ("another screen", |pane| {
+        pane.terminal.primary = Screen::new(20, 4);
+    }),
 ];
 
-const SPACE_KEEPERS: [Change; 8] = [
+const SPACE_KEEPERS: [Change; 9] = [
     ("output and eviction", |pane| {
         pane.terminal.set_scrollback_limit_lines(20);
         let evicted = pane.terminal.primary.rows_evicted();
@@ -367,6 +392,11 @@ const SPACE_KEEPERS: [Change; 8] = [
     ("no history kept", |pane| {
         pane.terminal.set_scrollback_limit_bytes(0);
         pane.feed(&styled_lines(0..20));
+    }),
+    ("record restored without a history to hold it", |pane| {
+        pane.terminal.set_scrollback_limit_bytes(0);
+        let retained = pane.terminal.restore_scrollback_snapshot(one_line_page(20));
+        assert_eq!(retained, 0);
     }),
     ("fewer rows", |pane| pane.resize(20, 2)),
     ("taller above the last row", |pane| {
@@ -559,6 +589,125 @@ fn a_selection_in_replaced_rows_goes_with_its_text() {
 
     assert_eq!(viewer.pane.history_texts(), ["older", "older"]);
     assert_eq!(viewer.pane.terminal.selected_text(), None);
+}
+
+struct Replacement {
+    pane: Pane,
+    position: HistoryPosition,
+}
+
+impl Replacement {
+    fn of(cols: u16, history: &[u8]) -> Self {
+        let mut pane = Pane::new(cols, 1);
+        pane.terminal
+            .set_pixel_metrics(10, 20, u32::from(cols) * 10, 20);
+        pane.feed(history);
+        Replacement {
+            position: pane.terminal.history_position(),
+            pane,
+        }
+    }
+
+    fn by(&mut self, output: &[u8]) {
+        let page = page_of(self.pane.terminal.size.cols, output);
+        let rows = page.rows.len();
+        assert_eq!(
+            self.pane
+                .terminal
+                .insert_history_before(self.position, vec![page]),
+            Some(rows)
+        );
+    }
+}
+
+#[test]
+fn a_selection_depends_only_on_the_text_it_covers() {
+    type Case = (&'static str, &'static str, (u16, usize), (u16, usize), bool);
+    let cases: [Case; 7] = [
+        ("abc old\r\n", "abc new\r\n", (0, 0), (2, 0), true),
+        ("old abc\r\n", "new abc\r\n", (4, 0), (7, 0), true),
+        ("abc old\r\n", "abc new\r\n", (0, 0), (4, 0), false),
+        (
+            "old a\r\nb old\r\n",
+            "new a\r\nb new\r\n",
+            (4, 0),
+            (0, 1),
+            true,
+        ),
+        ("samesame\r\n!\r\n", "samesame!\r\n", (0, 0), (0, 1), false),
+        ("samesame!\r\n", "samesame\r\n!\r\n", (0, 0), (0, 1), false),
+        ("samesame!\r\n", "samesame\r\n!\r\n", (0, 0), (6, 0), true),
+    ];
+    for (old, new, anchor, focus, stays) in cases {
+        let mut replacement = Replacement::of(8, old.as_bytes());
+        replacement.pane.terminal.set_selection(
+            SelectionPoint::new(anchor.0, anchor.1),
+            SelectionPoint::new(focus.0, focus.1),
+        );
+        let selected = replacement.pane.terminal.selected_text();
+        assert!(selected.is_some());
+
+        replacement.by(new.as_bytes());
+
+        let expected = selected.filter(|_| stays);
+        assert_eq!(
+            replacement.pane.terminal.selected_text(),
+            expected,
+            "{old:?} replaced by {new:?}, {anchor:?} to {focus:?}"
+        );
+    }
+}
+
+#[test]
+fn prompt_marks_and_images_go_with_the_rows_that_are_replaced() {
+    let mut replacement = Replacement::of(
+        20,
+        b"\x1b]133;A\x1b\\\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2,C=1;AAAA\x1b\\mine\r\n",
+    );
+    assert_eq!(replacement.pane.history_texts(), ["mine"]);
+    assert_eq!(replacement.pane.terminal.primary.kitty_placements.len(), 1);
+
+    replacement.by(b"other\r\n");
+
+    let terminal = &mut replacement.pane.terminal;
+    assert!(!terminal.scroll_to_prompt(PromptJump::Prev));
+    terminal.scroll_viewport_to_top();
+    assert!(terminal.primary.visible_kitty_placements().is_empty());
+}
+
+#[test]
+fn an_image_keeps_the_part_on_rows_that_stay() {
+    let mut pane = Pane::new(20, 4);
+    pane.terminal.set_pixel_metrics(10, 20, 200, 80);
+    let pixels = "AAAA".repeat(60);
+    pane.feed(format!("\x1b_Ga=T,f=24,s=1,v=60,i=1,q=2,C=1;{pixels}\x1b\\").as_bytes());
+    pane.feed(b"\x1b[4H\n");
+    let position = pane.terminal.history_position();
+    assert_eq!(position.live_top(), 1);
+    let before = pane.terminal.primary.visible_kitty_placements();
+    assert_eq!((before[0].grid_y, before[0].rows), (-1, 3));
+
+    let pages = vec![page_of(20, b"other\r\nrows\r\n")];
+    assert_eq!(
+        pane.terminal.insert_history_before(position, pages),
+        Some(2)
+    );
+
+    let after = pane.terminal.primary.visible_kitty_placements();
+    assert_eq!((after[0].grid_y, after[0].rows), (0, 2));
+    assert_eq!(after[0].src, Some([0, 20, 1, 40]));
+}
+
+#[test]
+fn prompt_marks_stay_on_their_rows_when_a_restored_record_is_dropped() {
+    let mut pane = Pane::with_output(20, 1, b"\x1b]133;A\x1b\\prompt\r\nA\r\nB\r\n");
+    pane.terminal.set_scrollback_limit_lines(3);
+
+    let retained = pane.terminal.restore_scrollback_snapshot(one_line_page(20));
+
+    assert_eq!(retained, 0);
+    assert!(pane.terminal.scroll_to_prompt(PromptJump::Prev));
+    assert_eq!(top_visible_text(&pane), "prompt");
 }
 
 #[test]

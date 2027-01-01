@@ -365,9 +365,6 @@ impl Handler for Terminal {
         if matches!(mode, EraseDisplay::Scrollback) && self.active().scrollback_len() > 0 {
             self.invalidate_grid_coordinate_space();
         }
-        if mode == EraseDisplay::Scrollback && !self.active_is_alt {
-            self.start_new_history_space();
-        }
         self.active_mut().erase_display(mode);
         if mode == EraseDisplay::Complete {
             // Ghostty 1.4.0: ED 2 also reclaims every image left without a
@@ -610,7 +607,6 @@ impl Handler for Terminal {
     fn full_reset(&mut self) {
         self.set_progress(None);
         self.rep_source = None;
-        self.start_new_history_space();
         self.invalidate_grid_coordinate_space();
         let scrollback_limit = self.primary.scrollback_limit_bytes();
         let scrollback_limit_lines = self.primary.scrollback_limit_lines();

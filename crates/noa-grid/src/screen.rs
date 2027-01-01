@@ -7,12 +7,13 @@ use crate::cursor::{Cursor, HorizontalMargins, SavedCursor, ScrollRegion};
 use crate::logical_line::LogicalLine;
 use crate::scrollback::PagedScrollback;
 use crate::search::{RowSearch, SearchAnchor, SearchMatch, SearchState};
-use crate::selection::{Selection, SelectionPoint};
+use crate::selection::{Selection, SelectionPoint, append_selection_row};
 use crate::tabstops::Tabstops;
 use noa_core::{CellAttrs, Point};
 use noa_vt::{EraseDisplay, EraseLine};
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_width::UnicodeWidthChar;
 
 /// Default `scrollback-limit-bytes`: total bytes of *scrollback* storage kept
@@ -281,6 +282,7 @@ pub struct Screen {
     /// `rows_evicted + history_index` stays valid, and a coordinate below the
     /// current `rows_evicted` denotes content that has scrolled off for good.
     rows_evicted: usize,
+    history_space: u64,
     /// Rows scrolled off the top by scrollback-recording full-viewport
     /// scrolls since the last snapshot (`take_scroll_shift`). Lets the
     /// renderer treat such a scroll as a translation of its cached row
@@ -297,9 +299,14 @@ pub(crate) struct TrackedCopyModePoints {
     pub(crate) anchor_was_evicted: bool,
 }
 
-pub(crate) struct ReplacedHistory {
+pub(crate) struct AddedHistory {
     pub(crate) rows_retained: usize,
     pub(crate) row_number_shift: usize,
+}
+
+fn unused_history_space() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 mod edit;
@@ -353,6 +360,7 @@ impl Screen {
             coordinate_generation: 0,
             scroll_shift: 0,
             rows_evicted: 0,
+            history_space: unused_history_space(),
             last_printed: None,
         }
     }
@@ -423,6 +431,14 @@ impl Screen {
             shift(&mut selection.anchor);
             shift(&mut selection.focus);
         }
+    }
+
+    pub(crate) const fn history_space(&self) -> u64 {
+        self.history_space
+    }
+
+    fn start_new_history_space(&mut self) {
+        self.history_space = unused_history_space();
     }
 
     pub(super) fn invalidate_coordinate_space(&mut self) {

@@ -87,7 +87,6 @@ pub struct Terminal {
     /// row numbers. Operations that rebuild or collapse the coordinate space
     /// advance it so remote clients can discard every cached row atomically.
     grid_coordinate_generation: u64,
-    history_space: u64,
     pub modes: ModeState,
     /// G0/G1 designation + active (GL) slot for `SCS`/`SO`/`SI`.
     charset: CharsetState,
@@ -289,7 +288,6 @@ impl Terminal {
             active_is_alt: false,
             screen_generation: 0,
             grid_coordinate_generation: 0,
-            history_space: 0,
             modes: ModeState::defaults(),
             charset: CharsetState::default(),
             rep_source: None,
@@ -366,10 +364,6 @@ impl Terminal {
 
     fn invalidate_grid_coordinate_space(&mut self) {
         self.grid_coordinate_generation = self.grid_coordinate_generation.wrapping_add(1);
-    }
-
-    fn start_new_history_space(&mut self) {
-        self.history_space += 1;
     }
 
     /// Set the cursor style DECSCUSR 0 resets to, and apply it immediately as
@@ -581,7 +575,6 @@ impl Terminal {
             .primary
             .prepend_plain_text_history(text, trailing_wrapped);
         if inserted > 0 {
-            self.start_new_history_space();
             self.invalidate_grid_coordinate_space();
             for mark in &mut self.shell_marks {
                 mark.point.y = mark.point.y.saturating_add(inserted);
@@ -694,15 +687,14 @@ impl Terminal {
         }
 
         let rows = self.rows_with_registered_links(snapshot);
-        let inserted = self.primary.prepend_row_history(rows);
-        if inserted > 0 {
-            self.start_new_history_space();
-            self.invalidate_grid_coordinate_space();
-            for mark in &mut self.shell_marks {
-                mark.point.y = mark.point.y.saturating_add(inserted);
-            }
+        let Some(added) = self.primary.prepend_row_history(rows) else {
+            return 0;
+        };
+        self.invalidate_grid_coordinate_space();
+        for mark in &mut self.shell_marks {
+            mark.point.y += added.row_number_shift;
         }
-        inserted
+        added.rows_retained
     }
 
     fn rows_with_registered_links(&mut self, snapshot: ScrollbackSnapshot) -> Vec<Row> {
@@ -730,13 +722,13 @@ impl Terminal {
 
     pub fn history_position(&self) -> HistoryPosition {
         HistoryPosition {
-            space: self.history_space,
+            space: self.primary.history_space(),
             live_top: self.primary.live_area_abs_top(),
         }
     }
 
     pub fn history_page(&self, space: u64, end: usize, max_bytes: usize) -> HistoryPage {
-        if space != self.history_space {
+        if space != self.primary.history_space() {
             return HistoryPage::OtherSpace;
         }
         let rows = self.primary.history_rows_before(end, max_bytes);
@@ -761,7 +753,7 @@ impl Terminal {
         let has_other_width = |page: &ScrollbackSnapshot| {
             usize::from(page.cols) != cols || page.rows.iter().any(|row| row.cells.len() > cols)
         };
-        if position.space != self.history_space
+        if position.space != self.primary.history_space()
             || position.live_top > self.primary.live_area_abs_top()
             || oldest_page_first.iter().any(has_other_width)
         {
@@ -781,8 +773,9 @@ impl Terminal {
         let Some(replaced) = self.primary.replace_history_before(position.live_top, rows) else {
             return Some(0);
         };
-        self.start_new_history_space();
         self.invalidate_grid_coordinate_space();
+        self.shell_marks
+            .retain(|mark| mark.point.y >= position.live_top);
         for mark in &mut self.shell_marks {
             mark.point.y += replaced.row_number_shift;
         }
@@ -919,7 +912,6 @@ impl Terminal {
             return false;
         }
 
-        self.start_new_history_space();
         self.invalidate_grid_coordinate_space();
 
         let at_prompt = self.cursor_is_at_prompt();
@@ -977,7 +969,6 @@ impl Terminal {
     }
 
     pub fn clear_scrollback(&mut self) {
-        self.start_new_history_space();
         if self.primary.scrollback_len() > 0 {
             self.invalidate_grid_coordinate_space();
         }
@@ -1038,11 +1029,6 @@ impl Terminal {
     pub fn resize(&mut self, size: GridSize) {
         let columns_changed = size.cols != self.size.cols;
         let active_next_before = self.active_next_row();
-        let takes_history_back =
-            size.rows > self.primary.rows && self.primary.cursor.y + 1 == self.primary.rows;
-        if columns_changed || takes_history_back {
-            self.start_new_history_space();
-        }
         if columns_changed {
             self.invalidate_grid_coordinate_space();
         }

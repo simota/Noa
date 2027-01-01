@@ -24,6 +24,7 @@ impl Screen {
     fn collapse_scrollback(&mut self) -> usize {
         let old_len = self.scrollback.len();
         let old_live_top = self.live_area_abs_top();
+        self.start_new_history_space();
         if old_len > 0 {
             self.invalidate_coordinate_space();
         }
@@ -145,6 +146,16 @@ impl Screen {
     pub fn prune_evicted_placements(&mut self) {
         let floor = self.rows_evicted;
         self.retain_kitty_placements(|p| p.anchor_abs_row + p.rows as usize > floor);
+    }
+
+    pub(super) fn cut_placements_before(&mut self, end: usize) {
+        self.retain_kitty_placements(|p| {
+            let cut = end.saturating_sub(p.anchor_abs_row);
+            p.anchor_abs_row += cut;
+            cut == 0
+                || p.is_virtual
+                || (cut < usize::from(p.rows) && clip_placement_rows(p, cut as i64, 0))
+        });
     }
 
     /// `retain_mut` over the placements whose position is their own anchor,

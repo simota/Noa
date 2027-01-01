@@ -212,10 +212,14 @@ impl Screen {
             rows_dropped: 0,
         };
 
+        let grows_from_the_last_row = rows > self.rows && self.cursor.y + 1 == self.rows;
+        if cols != self.cols || grows_from_the_last_row {
+            self.start_new_history_space();
+        }
         if cols != self.cols {
             moved = self.resize_with_reflow(cols, rows, reflow);
             self.tabstops = Tabstops::new(cols);
-        } else if rows > self.rows && self.cursor.y + 1 == self.rows && self.scrollback.len() > 0 {
+        } else if grows_from_the_last_row && self.scrollback.len() > 0 {
             // Growing with the cursor on the last row brings history back
             // into view (Ghostty v1.3.1). Only the history/live boundary moves:
             // rebuilding every logical line here would scan and repack the

@@ -19,7 +19,8 @@ use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
 use web_preview::host_noa::{
-    Cargo, Porter, PorterNews, dismissal_of_the_chooser, name_the_paths_of_the_host,
+    Cargo, Porter, PorterNews, can_move_what_the_page_shows, dismissal_of_the_chooser,
+    name_the_paths_of_the_host,
 };
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
@@ -30,7 +31,7 @@ use web_preview::model::{
 use web_preview::proposal::Trial;
 use web_preview::review::{Progress, Speaker};
 use web_preview::steps::{Progress as Replayed, Steps};
-use web_preview::wire::{Reply, Request, UploadTo, replaced_by_another_open};
+use web_preview::wire::{InputEvent, Reply, Request, UploadTo, replaced_by_another_open};
 
 use crate::chrome::controls::control_size;
 use crate::chrome::header::{self, Header};
@@ -85,6 +86,8 @@ const SIDE_TABS: [&str; 3] = ["デバッグ", FEEDBACK, "操作"];
 const FEEDBACK_TAB: usize = 1;
 const STEPS_TAB: usize = 2;
 const NO_FILES_TO_ANOTHER_MAC: &str = "この Mac のファイルは、別の Mac のページにはまだ渡せません";
+const DROP_GIVEN_UP: &str =
+    "送っている間にページが操作されたため、ファイルは渡していません。もう一度ドロップしてください";
 const SENT_NOTHING_IN_A_DEMO: &str = "デモ表示では操作を送信できません";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +227,24 @@ impl Waiting {
     }
 }
 
+struct Carried {
+    request: Request,
+    is_given_up: bool,
+}
+
+impl Carried {
+    fn is_a_waiting_drop(&self) -> bool {
+        let is_dropped = matches!(
+            self.request.inside(),
+            Request::Input {
+                event: InputEvent::Drop { .. },
+                ..
+            }
+        );
+        is_dropped && !self.is_given_up
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     replies: HashMap<u64, Waiting>,
@@ -231,7 +252,7 @@ struct Pending {
     last_stored_change: u64,
     last_answered_prompt: u64,
     has_an_outdated_prompt_behind_changes: bool,
-    carried: HashMap<u64, Request>,
+    carried: HashMap<u64, Carried>,
     slow: Option<u64>,
 }
 
@@ -966,12 +987,29 @@ impl WebPreview {
         let Some(link) = &self.link else {
             return false;
         };
+        let moves_the_page = can_move_what_the_page_shows(&request);
         let id = link.request(request);
         self.pending.replies.insert(id, waiting);
         if let Some(asked) = waiting.asked_in(&mut self.state) {
             *asked = Asked::Open(id);
         }
+        if moves_the_page {
+            self.give_the_waiting_drops_up();
+        }
         true
+    }
+
+    fn give_the_waiting_drops_up(&mut self) {
+        let mut gave_up = false;
+        for carried in self.pending.carried.values_mut() {
+            if carried.is_a_waiting_drop() {
+                carried.is_given_up = true;
+                gave_up = true;
+            }
+        }
+        if gave_up {
+            self.say(DROP_GIVEN_UP.into());
+        }
     }
 
     fn ask_what_is_new(&mut self) {
@@ -1230,7 +1268,12 @@ impl WebPreview {
                 self.unfreeze((frozen.tab, frozen.target), false)
             }
             (Waiting::FreezeGivenUp, _) => {}
-            (Waiting::Steps, Ok(Reply::Steps(steps))) => self.state.steps = *steps,
+            (Waiting::Steps, Ok(Reply::Steps(steps))) => {
+                let last = std::mem::replace(&mut self.state.steps, *steps);
+                if newest_act_of_an_agent(&self.state.steps) > newest_act_of_an_agent(&last) {
+                    self.give_the_waiting_drops_up();
+                }
+            }
             (Waiting::Body { seq, is_finished }, result) => {
                 let is_it = |body: &&mut BodyOnShow| {
                     (body.seq, body.is_finished) == (seq, is_finished) && body.read.is_none()
@@ -1404,16 +1447,23 @@ impl WebPreview {
             && let Some(cargo) = Cargo::of(request)
         {
             let id = porter.carry(cargo);
-            self.pending.carried.insert(id, request.clone());
+            let carried = Carried {
+                request: request.clone(),
+                is_given_up: false,
+            };
+            self.pending.carried.insert(id, carried);
             return;
         }
         self.perform_at_once(action);
     }
 
     fn told_of_what_is_carried(&self) -> Option<String> {
-        let request = self.pending.carried.get(&self.pending.slow?)?;
+        let carried = self.pending.carried.get(&self.pending.slow?)?;
+        if carried.is_given_up {
+            return None;
+        }
         let host = self.state.far_host.as_ref()?;
-        Some(match Cargo::of(request)? {
+        Some(match Cargo::of(&carried.request)? {
             Cargo::Files(files) => {
                 format!("{host} へファイルを送っています（{} 件）", files.len())
             }
@@ -1432,9 +1482,13 @@ impl WebPreview {
     }
 
     fn on_carried(&mut self, id: u64, paths: Result<Vec<PathBuf>>) {
-        let Some(mut request) = self.pending.carried.remove(&id) else {
+        let Some(carried) = self.pending.carried.remove(&id) else {
             return self.say("接続が切れたため、ページには何も渡していません".into());
         };
+        if carried.is_given_up {
+            return self.say(DROP_GIVEN_UP.into());
+        }
+        let mut request = carried.request;
         match paths {
             Ok(paths) => {
                 name_the_paths_of_the_host(&mut request, paths);
@@ -2001,6 +2055,12 @@ fn told_of_a_trial(state: &UiState) -> Option<String> {
         ),
     };
     Some(told)
+}
+
+fn newest_act_of_an_agent(steps: &Steps) -> Option<u64> {
+    let mut newest_first = steps.steps.iter().rev();
+    let act = newest_first.find(|step| step.by == Speaker::Agent)?;
+    Some(act.seq)
 }
 
 fn what_the_page_does(state: &UiState) -> String {

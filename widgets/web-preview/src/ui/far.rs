@@ -19,6 +19,7 @@ use web_preview::paths;
 use web_preview::review::{Review, Said};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
+use web_preview::steps::{Deed, Step, StepOutcome, StepsGlance};
 use web_preview::wire::InputEvent;
 
 use super::tests::plain_view;
@@ -39,6 +40,7 @@ struct FarState {
     requests: Vec<Request>,
     watchers: Vec<Arc<Outbox>>,
     feedback: Feedback,
+    steps: Steps,
 }
 
 #[derive(Clone)]
@@ -98,6 +100,7 @@ impl Session for FarSession {
                 screenshots: Vec::new(),
                 shortened: false,
             }),
+            Request::Steps => Reply::Steps(Box::new(state.steps.clone())),
             _ => Reply::Done,
         };
         state.requests.push(request);
@@ -189,6 +192,7 @@ impl Far {
             requests: Vec::new(),
             watchers: Vec::new(),
             feedback,
+            steps: Steps::default(),
         })));
         let server = Server::start(Arc::new(session.clone()), &service).unwrap();
         let listener = UnixListener::bind(&far).unwrap();
@@ -296,9 +300,13 @@ impl Far {
         self.shown(says).is_some()
     }
 
-    fn drop_on_the_page(&mut self, files: Vec<PathBuf>) {
+    fn middle_of_the_page(&self) -> Point {
         let page = self.page();
-        let pos = Point::new(page.x + page.width / 2.0, page.y + page.height / 2.0);
+        Point::new(page.x + page.width / 2.0, page.y + page.height / 2.0)
+    }
+
+    fn drop_on_the_page(&mut self, files: Vec<PathBuf>) {
+        let pos = self.middle_of_the_page();
         let data = DragData::Files(files);
         self.send(Event::DragOver {
             pos,
@@ -624,6 +632,82 @@ fn a_dropped_file_is_stored_on_the_host_before_the_page_gets_its_path() {
     window.drop_on_the_page(vec![a]);
     window.until(|window| window.given().len() == 2);
     assert_eq!(window.dropped()[2], Path::new("/stored/3/a.png"));
+}
+
+const GIVEN_UP: &str = "ページが操作されたため、ファイルは渡していません";
+
+#[test]
+fn a_file_is_not_given_to_what_took_the_place_where_it_was_dropped() {
+    let scroll = |window: &mut Far| {
+        window.send(Event::Wheel {
+            pos: window.middle_of_the_page(),
+            delta: Point::new(0.0, 40.0),
+            glide: false,
+        });
+        window.screen.tree.animate(1.0, &mut window.text);
+        let is_turn = |event: &InputEvent| matches!(event, InputEvent::Wheel { .. });
+        window.until(|window| window.session.inputs().iter().any(is_turn));
+    };
+    let click = |window: &mut Far| window.press_the_page();
+    let resize = |window: &mut Far| {
+        let (width, height) = (Some(390), None);
+        let request = Request::Resize { width, height };
+        window.screen.carry_out(vec![Action::Request(request)]);
+        window.screen.sync(&mut window.text);
+    };
+    let let_an_agent_write = |window: &mut Far| {
+        window.session.state().steps.steps = vec![Step {
+            seq: 1,
+            by: Speaker::Agent,
+            deed: Deed::Enter,
+            element: None,
+            url: String::new(),
+            viewport: web_preview::model::Viewport::DESKTOP,
+            outcome: StepOutcome::default(),
+            obstacle: None,
+        }];
+        window.session.change(|view| {
+            let (revision, replaying) = (1, None);
+            view.steps = Some(StepsGlance {
+                revision,
+                replaying,
+            });
+        });
+    };
+    let ways: [&dyn Fn(&mut Far); 4] = [&scroll, &click, &resize, &let_an_agent_write];
+    for moves_the_page in ways {
+        let host = FakeHost::connected();
+        let mut window = Far::reaching(&host, Feedback::default());
+        let file = window.file("a.png");
+        host.desk.hold();
+        window.drop_on_the_page(vec![file.clone()]);
+        window.until(|window| window.says("送っています"));
+        moves_the_page(&mut window);
+        window.until(|window| window.says(GIVEN_UP));
+        window.screen.say(String::new());
+        host.desk.let_go();
+        window.until(|window| window.says(GIVEN_UP));
+        assert!(window.given().is_empty());
+
+        window.drop_on_the_page(vec![file]);
+        window.until(|window| !window.dropped().is_empty());
+        assert_eq!(window.dropped(), [Path::new("/stored/2/a.png")]);
+    }
+}
+
+#[test]
+fn a_drop_that_waits_behind_another_is_given_up_when_the_page_takes_the_first() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let (a, b) = (window.file("a.png"), window.file("b.png"));
+    host.desk.hold();
+    window.drop_on_the_page(vec![a]);
+    window.drop_on_the_page(vec![b]);
+    host.desk.let_go();
+    window.until(|window| window.screen.pending.carried.is_empty());
+    assert!(window.screen.notice.contains(GIVEN_UP));
+    window.until(|window| !window.dropped().is_empty());
+    assert_eq!(window.dropped(), [Path::new("/stored/1/a.png")]);
 }
 
 #[test]

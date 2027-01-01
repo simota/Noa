@@ -249,6 +249,18 @@ pub fn name_the_paths_of_the_host(request: &mut Request, paths: Vec<PathBuf>) {
     }
 }
 
+pub fn can_move_what_the_page_shows(request: &Request) -> bool {
+    let rules = request.rules();
+    let only_points = matches!(
+        request.inside(),
+        Request::Input {
+            event: InputEvent::Move { .. },
+            ..
+        }
+    );
+    rules.may_change_the_session() && !rules.is_answered_while_held() && !only_points
+}
+
 pub fn dismissal_of_the_chooser(request: &Request) -> Option<Request> {
     match request {
         Request::InTab { tab, request } => {

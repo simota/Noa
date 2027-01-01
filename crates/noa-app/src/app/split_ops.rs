@@ -334,10 +334,14 @@ impl App {
         placement: DestPlacement,
         focus: HostFocus,
     ) -> bool {
-        if source_window == dest_window
-            || self.refuse_in_mirror(source_window)
-            || self.refuse_in_mirror(dest_window)
-        {
+        if source_window == dest_window {
+            return false;
+        }
+        let (target, edge) = match placement {
+            DestPlacement::Insert(target, edge) => (target, edge),
+            DestPlacement::Replace(target) => (target, Direction::Right),
+        };
+        if self.move_pane_on_host((source_window, pane), (dest_window, target), edge) {
             return false;
         }
         if !self

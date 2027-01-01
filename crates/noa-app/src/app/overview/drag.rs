@@ -68,6 +68,9 @@ impl App {
             });
         };
         let index = page_view.slice.iter().position(|id| *id == tab)?;
+        if self.overview_drag_leaves_its_machine(tab) {
+            return Some(DropOver::Nothing);
+        }
         let tile = *layout.tiles.get(index)?;
         let state = self.windows.get(&tab)?;
         let content = crate::session_overview::tab_tile_content_rect(tile, metrics.title_bar_h);
@@ -77,6 +80,31 @@ impl App {
             .find(|(_, rect)| rect.contains(point))
             .copied()?;
         Some(DropOver::Pane(tab, pane, classify_pane_zone(rect, point)))
+    }
+
+    fn overview_drag_leaves_its_machine(&self, over: WindowId) -> bool {
+        self.overview_window
+            .as_ref()
+            .and_then(|overview| overview.pane_drag)
+            .is_some_and(|drag| {
+                self.mirror_device(drag.source.window_id) != self.mirror_device(over)
+            })
+    }
+
+    fn sync_overview_drag_cursor(&self) {
+        let refused = self
+            .overview_pane_target_at_last_cursor()
+            .is_some_and(|over| self.overview_drag_leaves_its_machine(over.window_id));
+        if let Some(host) = self
+            .overview_host()
+            .and_then(|host| self.windows.get(&host))
+        {
+            host.window.set_cursor(if refused {
+                CursorIcon::NotAllowed
+            } else {
+                CursorIcon::Default
+            });
+        }
     }
 
     /// The source side of an Overview drop: its tab's pane count, its group's
@@ -147,6 +175,7 @@ impl App {
             drag.phase == PaneDragPhase::Active
         };
         if active {
+            self.sync_overview_drag_cursor();
             self.request_overview_redraw();
         }
     }
@@ -170,6 +199,7 @@ impl App {
         else {
             return;
         };
+        self.sync_overview_drag_cursor();
         match drag.phase {
             PaneDragPhase::Pending => self.focus_overview_tile_at_last_cursor(),
             PaneDragPhase::Active => {
@@ -248,6 +278,7 @@ impl App {
             .as_mut()
             .is_some_and(|overview| overview.pane_drag.take().is_some());
         if had_drag {
+            self.sync_overview_drag_cursor();
             self.request_overview_redraw();
         }
     }

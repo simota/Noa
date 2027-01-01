@@ -10,6 +10,9 @@ impl App {
         window_id: WindowId,
         command: AppCommand,
     ) -> bool {
+        if !command.works_in_a_mirror() && self.mirror_device(window_id).is_some() {
+            return false;
+        }
         match command {
             AppCommand::NewSplitLeft => self.can_create_split_in_window(window_id, Direction::Left),
             AppCommand::NewSplitRight => {
@@ -105,10 +108,8 @@ impl App {
         {
             return;
         }
-        if mirror_windows::only_the_host_does(command)
-            && let Some(window_id) = self.focused
-            && self.refuse_in_mirror(window_id)
-        {
+        if self.route_in_mirror(command) {
+            self.reconcile_copy_mode_after_app_command();
             return;
         }
         match command {

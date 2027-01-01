@@ -269,6 +269,7 @@ pub fn spawn(
     let (ipc_output_refresh_tx, ipc_output_refresh_rx) = crossbeam_channel::bounded(1);
     let (reply_flush_tx, reply_flush_rx) = crossbeam_channel::bounded::<()>(1);
     let (auto_approve_rescan_tx, auto_approve_rescan_rx) = crossbeam_channel::bounded::<()>(1);
+    raw_attach.control_read_ahead_of(&pty);
     let join = std::thread::spawn(move || {
         let writer = pty.writer();
         let mut stream = noa_vt::Stream::with_shared_parser(raw_attach.parser());
@@ -495,7 +496,6 @@ pub fn spawn(
                     // echo, when one is pending) is now parsed into the
                     // shared Terminal — the next snapshot contains it.
                     crate::latency_trace::on_pty_feed();
-                    raw_attach.limit_read_ahead(&pty);
                     auto_approve_rescan_at =
                         auto_approve_rescan_deadline(&auto_approve_state, Instant::now());
                     publish_pending_at = output.overview_publish_pending;

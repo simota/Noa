@@ -29,6 +29,7 @@ struct Host {
     sizes_from_the_viewer: Mutex<Vec<GridSize>>,
     history_is_withheld: AtomicBool,
     histories_given: AtomicUsize,
+    each_history_waits_for: Mutex<Option<Receiver<()>>>,
     repaints: AtomicUsize,
 }
 
@@ -50,8 +51,13 @@ impl IpcBackend for Host {
         if self.history_is_withheld.load(Ordering::Acquire) {
             return Err(IpcError::NotReady("withheld".to_string()));
         }
+        let history = self.app.get_text(pane, source, max_bytes);
         self.histories_given.fetch_add(1, Ordering::AcqRel);
-        self.app.get_text(pane, source, max_bytes)
+        let go_ahead = self.each_history_waits_for.lock().clone();
+        if let Some(go_ahead) = go_ahead {
+            let _ = go_ahead.recv();
+        }
+        history
     }
 
     fn get_grid(&self, pane: PaneRef, start: u64, count: u64) -> Result<GridResult, IpcError> {
@@ -180,6 +186,7 @@ impl HostPane {
             sizes_from_the_viewer: Mutex::default(),
             history_is_withheld: AtomicBool::default(),
             histories_given: AtomicUsize::default(),
+            each_history_waits_for: Mutex::default(),
             repaints: AtomicUsize::default(),
         });
         let config = ServerConfig {
@@ -201,34 +208,12 @@ impl HostPane {
         }
     }
 
-    fn view_through(&self, port: u16) -> Viewer {
-        let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
-        let notifier = BellCounter::default();
-        let handle = spawn_connection_manager(
-            RemoteConnectionCredentials::new(
-                RemoteEndpoint::parse(&format!("127.0.0.1:{port}")).unwrap(),
-                RemoteToken::new("token".to_string()).unwrap(),
-                self.pane,
-            ),
-            terminal.clone(),
-            Arc::new(Mutex::new(RemoteAttachState::Detached)),
-            IpcConnectionFactory,
-            SystemClock,
-            notifier.clone(),
-        )
-        .unwrap();
-        wait_until("the attach", || {
-            handle.state() == RemoteAttachState::Connected
-        });
-        Viewer {
-            handle,
-            terminal,
-            bells: notifier.0,
-        }
+    fn credentials(&self) -> RemoteConnectionCredentials {
+        credentials_of(self.pane, self.server.port())
     }
 
     fn view(&self) -> Viewer {
-        self.view_through(self.server.port())
+        Viewer::of(self.credentials())
     }
 
     fn wait_until_seen_by(&self, viewer: &Viewer) {
@@ -247,6 +232,14 @@ impl HostPane {
     }
 }
 
+fn credentials_of(pane: PaneRef, port: u16) -> RemoteConnectionCredentials {
+    RemoteConnectionCredentials::new(
+        RemoteEndpoint::parse(&format!("127.0.0.1:{port}")).unwrap(),
+        RemoteToken::new("token".to_string()).unwrap(),
+        pane,
+    )
+}
+
 struct Viewer {
     handle: RemoteConnectionHandle,
     terminal: Arc<Mutex<Terminal>>,
@@ -254,10 +247,30 @@ struct Viewer {
 }
 
 impl Viewer {
+    fn of(credentials: RemoteConnectionCredentials) -> Self {
+        let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
+        let notifier = BellCounter::default();
+        let handle = spawn_connection_manager(
+            credentials,
+            terminal.clone(),
+            Arc::new(Mutex::new(RemoteAttachState::Detached)),
+            IpcConnectionFactory,
+            SystemClock,
+            notifier.clone(),
+        )
+        .unwrap();
+        wait_until("the attach", || {
+            handle.state() == RemoteAttachState::Connected
+        });
+        Self {
+            handle,
+            terminal,
+            bells: notifier.0,
+        }
+    }
+
     fn screen(&self) -> Vec<String> {
-        let terminal = self.terminal.lock();
-        let rows = 0..terminal.size.rows;
-        rows.map(|y| row_text(&terminal, y)).collect()
+        screen_of(&self.terminal)
     }
 
     fn history_rows(&self) -> usize {
@@ -293,6 +306,12 @@ fn state_of(terminal: &Terminal) -> (GridSize, String, String) {
     let seed = with_both_screens.synthetic_seed();
     let seed = seed.escape_ascii().to_string();
     (terminal.size, terminal.title.clone(), seed)
+}
+
+fn screen_of(terminal: &Mutex<Terminal>) -> Vec<String> {
+    let terminal = terminal.lock();
+    let rows = 0..terminal.size.rows;
+    rows.map(|y| row_text(&terminal, y)).collect()
 }
 
 fn row_text(terminal: &Terminal, y: u16) -> String {
@@ -667,6 +686,7 @@ fn a_repaint_that_cannot_get_the_size_of_the_view_is_asked_for_once() {
 
 #[derive(Default)]
 struct AppliedOutput {
+    announces_a_repaint: bool,
     frames: VecDeque<usize>,
     unreported: usize,
     reports: Vec<usize>,
@@ -684,6 +704,13 @@ impl AttachTransport for AppliedOutput {
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         let frame = self.frames.pop_front().ok_or(AttachFailure::Transport)?;
         Ok((frame > 0).then(|| vec![b'x'; frame]))
+    }
+
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        if std::mem::take(&mut self.announces_a_repaint) {
+            return Ok(Some(AttachOutput::RepaintAnnounced));
+        }
+        Ok(self.poll_raw()?.map(AttachOutput::Live))
     }
 
     fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
@@ -755,6 +782,95 @@ fn applied_output_is_reported_every_32_kib_however_it_arrives() {
         SIZE,
     );
     assert_eq!(attach.reports, [32 * KIB, 32 * KIB, 31 * KIB]);
+}
+
+#[test]
+fn a_history_on_its_way_when_a_repaint_is_announced_is_not_applied() {
+    let mut host = HostPane::start();
+    for line in 0..200 {
+        host.program.write(format!("old {line}\r\n").as_bytes());
+    }
+    let (let_one_go, go_ahead) = crossbeam_channel::bounded(0);
+    *host.host.each_history_waits_for.lock() = Some(go_ahead);
+    let histories_asked_for = |count| {
+        wait_until("the history is asked for", || {
+            host.host.histories_given.load(Ordering::Acquire) == count
+        });
+    };
+
+    let shown = Arc::new(Mutex::new(Terminal::new(SIZE)));
+    let screen = host.terminal.lock().compact_seed();
+    shown.lock().set_seed_input(true);
+    noa_vt::Stream::new().feed(&screen, &mut *shown.lock());
+    shown.lock().set_seed_input(false);
+    assert_eq!(screen_of(&shown), screen_of(&host.terminal));
+
+    let active = Arc::new(AtomicU64::new(1));
+    let guard = Arc::<Mutex<()>>::default();
+    let requested = Arc::new(AtomicU64::new(1));
+    let announced = Arc::<AtomicU64>::default();
+    let stopping = Arc::<AtomicBool>::default();
+    let fetched = Arc::<Mutex<Option<CachedRemoteScrollback>>>::default();
+    let (wake, woken) = crossbeam_channel::bounded(1);
+    let worker = std::thread::spawn({
+        let credentials = Arc::new(Mutex::new(host.credentials()));
+        let (active, guard, requested) = (active.clone(), guard.clone(), requested.clone());
+        let (announced, stopping) = (announced.clone(), stopping.clone());
+        let (fetched, shown) = (fetched.clone(), shown.clone());
+        move || {
+            run_scrollback_worker(
+                credentials,
+                IpcConnectionFactory,
+                active,
+                guard,
+                requested,
+                announced,
+                stopping,
+                woken,
+                fetched,
+                shown,
+                BellCounter::default(),
+            );
+        }
+    });
+    histories_asked_for(1);
+
+    let mut control = noa_ipc::Client::connect(
+        &format!("ws://127.0.0.1:{}", host.server.port()),
+        "token",
+        requested_scopes(),
+    )
+    .unwrap();
+    run_connected(
+        host.pane,
+        1,
+        &mut control,
+        &mut AppliedOutput {
+            announces_a_repaint: true,
+            ..AppliedOutput::default()
+        },
+        &shown,
+        &mut noa_vt::Stream::new(),
+        &BellCounter::default(),
+        &crossbeam_channel::bounded(1).1,
+        &active,
+        &guard,
+        &stopping,
+        &fetched,
+        &requested,
+        &announced,
+        &wake,
+        &Mutex::new(SIZE),
+        SIZE,
+    );
+    let_one_go.send_timeout((), PATIENCE).unwrap();
+    schedule_scrollback_backfill(1, &requested, &wake);
+    histories_asked_for(2);
+    assert_eq!(shown.lock().primary.scrollback_len(), 0);
+
+    stopping.store(true, Ordering::Release);
+    drop((let_one_go, wake));
+    worker.join().unwrap();
 }
 
 struct Line {
@@ -835,9 +951,13 @@ fn sleep_until(then: Instant) {
     std::thread::sleep(then.saturating_duration_since(Instant::now()));
 }
 
-fn last_change_of_the_screen(viewer: &Viewer, shows_the_end: impl Fn(&str) -> bool) -> Instant {
+fn last_change_of_the_screen(
+    terminal: &Mutex<Terminal>,
+    looked_at_every: Duration,
+    shows_the_end: impl Fn(&str) -> bool,
+) -> Instant {
     const STILL: Duration = Duration::from_millis(250);
-    let screen = || viewer.screen().join("\n") + "\n";
+    let screen = || screen_of(terminal).join("\n") + "\n";
     let deadline = Instant::now() + PATIENCE;
     let mut shown = screen();
     let mut changed_at = Instant::now();
@@ -854,103 +974,207 @@ fn last_change_of_the_screen(viewer: &Viewer, shows_the_end: impl Fn(&str) -> bo
             Instant::now() < deadline,
             "the flood never stopped: {shown}"
         );
-        std::thread::sleep(Duration::from_micros(200));
+        std::thread::sleep(looked_at_every);
     }
 }
 
+struct RunningProgram {
+    pty: noa_pty::Pty,
+    host: Arc<Host>,
+    server: ServerHandle,
+    terminal: Arc<Mutex<Terminal>>,
+    pane: PaneRef,
+    is_as_far_behind: Receiver<()>,
+    stop: Sender<()>,
+    running: std::thread::JoinHandle<()>,
+    typing: std::thread::JoinHandle<()>,
+}
+
+impl RunningProgram {
+    fn of_shell(script: String, behind_by_bytes: usize) -> Self {
+        let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
+            size: SIZE,
+            command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
+            ..noa_pty::PtyConfig::default()
+        })
+        .unwrap();
+        let host = HostPane::start_with_input(input_channel_with_budget(pty.writer().budget()));
+        host.program.control_read_ahead_of(&pty);
+        let HostPane {
+            host,
+            terminal,
+            mut program,
+            typed,
+            server,
+            pane,
+        } = host;
+        let writer = pty.writer();
+        let typing = std::thread::spawn(move || {
+            for bytes in typed {
+                let stamped = EchoStampedInput::new(bytes, Arc::default());
+                writer.write_reserved(stamped).unwrap();
+            }
+        });
+        let output = pty.event_rx().clone();
+        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let (behind, is_as_far_behind) = crossbeam_channel::bounded(1);
+        let running = std::thread::spawn(move || {
+            let mut waiting = VecDeque::new();
+            let mut waiting_bytes = 0;
+            while waiting_bytes < behind_by_bytes
+                && let Ok(noa_pty::PtyEvent::Data(bytes)) = output.recv()
+            {
+                waiting_bytes += bytes.len();
+                waiting.push_back(bytes);
+            }
+            behind.send(()).unwrap();
+            while let Some(bytes) = waiting.pop_front() {
+                let chunks = waiting.len().min(1024 * 1024 / bytes.len() - 1);
+                program.write_batch(bytes, waiting.drain(..chunks));
+            }
+            loop {
+                let next = crossbeam_channel::select! {
+                    recv(output) -> event => match event {
+                        Ok(noa_pty::PtyEvent::Data(bytes)) => {
+                            let mut size = bytes.len();
+                            let mut rest = Vec::new();
+                            while size < 1024 * 1024
+                                && let Ok(noa_pty::PtyEvent::Data(bytes)) = output.try_recv()
+                            {
+                                size += bytes.len();
+                                rest.push(bytes);
+                            }
+                            program.write_batch(bytes, rest);
+                            ControlFlow::Continue(())
+                        }
+                        _ => ControlFlow::Break(()),
+                    },
+                    recv(stopped) -> _ => ControlFlow::Break(()),
+                };
+                if next.is_break() {
+                    return;
+                }
+            }
+        });
+        Self {
+            pty,
+            host,
+            server,
+            terminal,
+            pane,
+            is_as_far_behind,
+            stop,
+            running,
+            typing,
+        }
+    }
+
+    fn view_over(&self, line: &Line) -> Viewer {
+        Viewer::of(credentials_of(self.pane, line.port))
+    }
+
+    fn end(self) {
+        drop(self.stop);
+        self.running.join().unwrap();
+        drop(self.pty);
+        drop((self.server, self.host));
+        self.typing.join().unwrap();
+    }
+}
+
+const LINES_OF_ONE_LETTER: &str = "yes";
+const LONG_LINES: &str =
+    "yes \"a line of a program that never stops to write what it does to the screen .\"";
+
 #[test]
 fn an_interrupt_stops_a_flood_that_is_seen_over_a_slow_line() {
-    interrupt_over_a_slow_line(
-        "yes \"a line of a program that never stops to write what it does to the screen .\"",
-    );
+    interrupt_over_a_slow_line(LONG_LINES);
 }
 
 #[test]
 fn an_interrupt_stops_a_flood_of_one_letter_lines_that_is_seen_over_a_slow_line() {
-    interrupt_over_a_slow_line("yes");
+    interrupt_over_a_slow_line(LINES_OF_ONE_LETTER);
 }
 
 fn interrupt_over_a_slow_line(flood: &str) {
     const TIMES: usize = 10;
-    let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
-        size: SIZE,
-        command: Some(vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "trap : INT; n=0; echo ready; while read line; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; done"
-            ),
-        ]),
-        ..noa_pty::PtyConfig::default()
-    })
-    .unwrap();
-    let host = HostPane::start_with_input(input_channel_with_budget(pty.writer().budget()));
-    let line = Line::to(host.server.port());
-    let viewer = host.view_through(line.port);
-    host.program.limit_read_ahead(&pty);
-    let HostPane {
-        mut program,
-        typed,
-        host,
-        server,
-        ..
-    } = host;
-    let writer = pty.writer();
-    let typing = std::thread::spawn(move || {
-        for bytes in typed {
-            let stamped = EchoStampedInput::new(bytes, Arc::default());
-            writer.write_reserved(stamped).unwrap();
-        }
-    });
-    let output = pty.event_rx().clone();
-    let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
-    let running = std::thread::spawn(move || {
-        loop {
-            let next = crossbeam_channel::select! {
-                recv(output) -> event => match event {
-                    Ok(noa_pty::PtyEvent::Data(bytes)) => {
-                        let mut size = bytes.len();
-                        let mut rest = Vec::new();
-                        while size < 1024 * 1024
-                            && let Ok(noa_pty::PtyEvent::Data(bytes)) = output.try_recv()
-                        {
-                            size += bytes.len();
-                            rest.push(bytes);
-                        }
-                        program.write_batch(bytes, rest);
-                        ControlFlow::Continue(())
-                    }
-                    _ => ControlFlow::Break(()),
-                },
-                recv(stopped) -> _ => ControlFlow::Break(()),
-            };
-            if next.is_break() {
-                return;
-            }
-        }
-    });
-
+    let script = format!(
+        "trap : INT; n=0; echo ready; while read line; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; done"
+    );
+    let program = RunningProgram::of_shell(script, 0);
+    let line = Line::to(program.server.port());
+    let viewer = program.view_over(&line);
     wait_until_the_history_is_merged(&viewer);
     let mut took = Vec::new();
     for time in 1..=TIMES {
-        let repaints = host.repaints.load(Ordering::Acquire);
+        let repaints = program.host.repaints.load(Ordering::Acquire);
         assert!(viewer.handle.send_input(b"\r".to_vec()));
         wait_until("the line is full of the output of this round", || {
-            host.repaints.load(Ordering::Acquire) > repaints + 2
+            program.host.repaints.load(Ordering::Acquire) > repaints + 2
                 && !viewer.screen().iter().any(|row| row.starts_with("stopped"))
         });
-        let pressed = Instant::now();
-        assert!(viewer.handle.send_input(vec![3]));
-        let end = format!("stopped {time}\n");
-        let changed = last_change_of_the_screen(&viewer, |screen| screen.contains(&end));
-        took.push(changed.saturating_duration_since(pressed));
+        took.push(interrupt_seen_by(&viewer, &format!("stopped {time}\n")));
     }
     println!("from the interrupt to the last change of the screen: {took:?}");
 
     viewer.leave();
-    drop(stop);
-    running.join().unwrap();
-    drop(pty);
-    drop((server, host));
-    typing.join().unwrap();
+    program.end();
+}
+
+fn interrupt_seen_by(viewer: &Viewer, end: &str) -> Duration {
+    let pressed = Instant::now();
+    assert!(viewer.handle.send_input(vec![3]));
+    let changed =
+        last_change_of_the_screen(&viewer.terminal, Duration::from_micros(200), |screen| {
+            screen.contains(end)
+        });
+    changed.saturating_duration_since(pressed)
+}
+
+#[test]
+fn an_interrupt_stops_a_flood_that_ran_before_the_viewer_came() {
+    interrupt_a_flood_that_ran_before(LONG_LINES);
+}
+
+#[test]
+fn an_interrupt_stops_a_flood_of_one_letter_lines_that_ran_before_the_viewer_came() {
+    interrupt_a_flood_that_ran_before(LINES_OF_ONE_LETTER);
+}
+
+fn interrupt_a_flood_that_ran_before(flood: &str) {
+    const PANES: usize = 10;
+    const MOST_THAT_IS_READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+    const END: &str = "stopped\n";
+    let flooding = || {
+        let script = format!("trap : INT; {flood}; echo; echo stopped; read line");
+        let program = RunningProgram::of_shell(script, MOST_THAT_IS_READ_AHEAD_BYTES);
+        let is_behind = program.is_as_far_behind.recv_timeout(PATIENCE);
+        is_behind.expect("the flood never got as far ahead as it may");
+        program
+    };
+    let mut at_the_host = Vec::new();
+    let mut at_the_viewer = Vec::new();
+    for _ in 0..PANES {
+        let program = flooding();
+        let pressed = Instant::now();
+        program.pty.writer().write(&[3]).unwrap();
+        let changed =
+            last_change_of_the_screen(&program.terminal, Duration::from_millis(2), |screen| {
+                screen.contains(END)
+            });
+        at_the_host.push(changed.saturating_duration_since(pressed));
+        program.end();
+
+        let program = flooding();
+        let line = Line::to(program.server.port());
+        let viewer = program.view_over(&line);
+        wait_until("the output is seen", || {
+            viewer.screen().iter().filter(|row| !row.is_empty()).count() > SIZE.rows as usize / 2
+        });
+        at_the_viewer.push(interrupt_seen_by(&viewer, END));
+        viewer.leave();
+        program.end();
+    }
+    println!("from the interrupt to the last change of the screen of the host: {at_the_host:?}");
+    println!("from the interrupt to the last change of the screen: {at_the_viewer:?}");
 }

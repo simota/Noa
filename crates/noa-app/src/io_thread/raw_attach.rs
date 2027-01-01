@@ -12,12 +12,13 @@ use parking_lot::Mutex;
 
 use noa_grid::Terminal;
 use noa_ipc::{AttachOutputSender, Reseed};
-use noa_pty::WriteGate;
+use noa_pty::{ReadAhead, WriteGate};
 use noa_vt::SharedParser;
 
 use super::input_queue::{PtyInputQueue, QueueInputResult};
 
-const READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES: NonZeroUsize = NonZeroUsize::new(512 * 1024).unwrap();
+pub(super) const READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES: NonZeroUsize =
+    NonZeroUsize::new(512 * 1024).unwrap();
 
 pub(super) trait RawAttachOutput: Send + Sync {
     fn repaints(&self) -> u64 {
@@ -68,6 +69,7 @@ struct RawAttachState {
     closed: bool,
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
+    read_ahead: Option<ReadAhead>,
 }
 
 impl RawAttachState {
@@ -86,6 +88,15 @@ impl RawAttachState {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.generation == generation)
+    }
+
+    fn limit_read_ahead(&self) {
+        let Some(read_ahead) = &self.read_ahead else {
+            return;
+        };
+        let active = self.active.as_ref();
+        let is_acknowledged = active.is_some_and(|active| active.output.is_acknowledged());
+        read_ahead.limit(is_acknowledged.then_some(READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES));
     }
 }
 
@@ -127,7 +138,9 @@ impl RawAttachTap {
             if !state.admits(generation) {
                 return Err(());
             }
-            state.active.replace(ActiveAttach { generation, output })
+            let replaced = state.active.replace(ActiveAttach { generation, output });
+            state.limit_read_ahead();
+            replaced
         };
         if let Some(replaced) = replaced {
             replaced.output.close();
@@ -169,10 +182,10 @@ impl RawAttachTap {
         })
     }
 
-    pub(crate) fn limit_read_ahead(&self, pty: &noa_pty::Pty) {
-        let active = self.state.lock().active.clone();
-        let is_acknowledged = active.is_some_and(|active| active.output.is_acknowledged());
-        pty.limit_read_ahead(is_acknowledged.then_some(READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES));
+    pub(crate) fn control_read_ahead_of(&self, pty: &noa_pty::Pty) {
+        let mut state = self.state.lock();
+        state.read_ahead = Some(pty.read_ahead());
+        state.limit_read_ahead();
     }
 
     pub(super) fn parser(&self) -> SharedParser {
@@ -235,9 +248,11 @@ impl RawAttachTap {
         let detached = {
             let mut state = self.state.lock();
             state.newest_ended_generation = state.newest_ended_generation.max(generation);
-            state
+            let detached = state
                 .active
-                .take_if(|active| active.generation <= generation)
+                .take_if(|active| active.generation <= generation);
+            state.limit_read_ahead();
+            detached
         };
         if let Some(detached) = detached {
             detached.output.close();

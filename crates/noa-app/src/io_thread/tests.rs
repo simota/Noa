@@ -64,8 +64,8 @@ impl ProgramOutput {
         }
     }
 
-    pub(crate) fn limit_read_ahead(&self, pty: &noa_pty::Pty) {
-        self.raw_attach.limit_read_ahead(pty);
+    pub(crate) fn control_read_ahead_of(&self, pty: &noa_pty::Pty) {
+        self.raw_attach.control_read_ahead_of(pty);
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) {
@@ -340,6 +340,59 @@ fn raw_attach_pane_shutdown_rejects_every_later_generation() {
     );
     assert_eq!(raw_attach.queue_input(1, &input, b"closed"), Err(()));
     assert_eq!(raw_attach.queue_input(2, &input, b"closed"), Err(()));
+}
+
+struct AcknowledgedRawOutput;
+
+impl RawAttachOutput for AcknowledgedRawOutput {
+    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
+        true
+    }
+
+    fn is_acknowledged(&self) -> bool {
+        true
+    }
+
+    fn close(&self) {}
+}
+
+#[test]
+fn a_viewer_limits_the_read_ahead_from_its_attach_until_it_leaves() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    const LONG_ENOUGH_TO_READ_ON: Duration = Duration::from_millis(200);
+    const WRITTEN_BYTES: usize = 4 * 1024 * 1024;
+    let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
+        command: Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("read line; head -c {WRITTEN_BYTES} /dev/zero; read line"),
+        ]),
+        ..noa_pty::PtyConfig::default()
+    })
+    .unwrap();
+    let raw_attach = RawAttachTap::default();
+    raw_attach.control_read_ahead_of(&pty);
+    raw_attach
+        .register_test(1, Arc::new(AcknowledgedRawOutput))
+        .unwrap();
+    pty.writer().write(b"\r").unwrap();
+
+    let mut held = Vec::new();
+    let mut read_ahead_until = |bytes: usize, patience: Duration| {
+        let size = |held: &[noa_pty::PtyData]| held.iter().map(|data| data.len()).sum::<usize>();
+        while size(&held) < bytes
+            && let Ok(noa_pty::PtyEvent::Data(data)) = pty.event_rx().recv_timeout(patience)
+        {
+            held.push(data);
+        }
+        size(&held)
+    };
+    read_ahead_until(READ_AHEAD_WHILE_ACKNOWLEDGED_BYTES.get(), PATIENCE);
+    let limited = read_ahead_until(WRITTEN_BYTES, LONG_ENOUGH_TO_READ_ON);
+    assert!((512 * 1024..1024 * 1024).contains(&limited), "{limited}");
+
+    raw_attach.detach(1);
+    assert!(read_ahead_until(WRITTEN_BYTES, PATIENCE) >= WRITTEN_BYTES);
 }
 
 struct FailedRawOutput;

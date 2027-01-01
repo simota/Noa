@@ -175,6 +175,15 @@ impl FlowGate {
     }
 }
 
+#[derive(Clone)]
+pub struct ReadAhead(pub(crate) Arc<FlowGate>);
+
+impl ReadAhead {
+    pub fn limit(&self, bytes: Option<NonZeroUsize>) {
+        self.0.limit_read_ahead(bytes);
+    }
+}
+
 pub(crate) struct ReadBufferPool {
     chunk_size: usize,
     max_buffers: usize,

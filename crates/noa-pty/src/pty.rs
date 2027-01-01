@@ -1,7 +1,6 @@
 //! [`Pty`] — owns the PTY master, spawns the child, and wires up the
 //! reader/waiter threads.
 
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -9,7 +8,7 @@ use noa_core::GridSize;
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::data::FlowGate;
+use crate::data::ReadAhead;
 use crate::reader::{spawn_reader, spawn_waiter};
 use crate::shell_integration;
 use crate::writer::PtyWriter;
@@ -86,7 +85,7 @@ pub struct Pty {
     master: Arc<Master>,
     writer: PtyWriter,
     event_rx: Receiver<PtyEvent>,
-    gate: std::sync::Arc<FlowGate>,
+    read_ahead: ReadAhead,
     killer: Box<dyn ChildKiller + Send + Sync>,
     child_pid: Option<u32>,
     started_at: std::time::Instant,
@@ -185,7 +184,7 @@ impl Pty {
         let (tx, event_rx) = pty_event_channel();
         let reader = spawn_reader(reader, poll_fd, nonblocking, tx.clone())
             .map_err(|e| PtyError::SpawnThread(e.to_string()))?;
-        let gate = reader.gate();
+        let read_ahead = ReadAhead(reader.gate());
         let exited_at = std::sync::Arc::default();
         spawn_waiter(child, tx, reader, std::sync::Arc::clone(&exited_at))
             .map_err(|e| PtyError::SpawnThread(e.to_string()))?;
@@ -197,7 +196,7 @@ impl Pty {
             master: Arc::new(Mutex::new(master)),
             writer,
             event_rx,
-            gate,
+            read_ahead,
             killer,
             child_pid,
             started_at,
@@ -239,8 +238,8 @@ impl Pty {
         &self.event_rx
     }
 
-    pub fn limit_read_ahead(&self, bytes: Option<NonZeroUsize>) {
-        self.gate.limit_read_ahead(bytes);
+    pub fn read_ahead(&self) -> ReadAhead {
+        self.read_ahead.clone()
     }
 
     /// A cloneable, sendable handle for writing input to the PTY.

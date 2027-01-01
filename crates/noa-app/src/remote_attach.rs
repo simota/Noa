@@ -2414,8 +2414,12 @@ where
         }
         lacks_dropped_rows = lacks_dropped_rows && !has_merged_history(scrollback, generation);
         if size.has_changed_to(here) && lacks_dropped_rows && matches!(view, View::Follows) {
-            styled_history.follow(None);
-            if attach.ask_for_a_repaint(0).is_err() {
+            if is_history_styled {
+                let now = Instant::now();
+                styled_history.follow(None);
+                repaint_for_history.want(now);
+                repaint_for_history.output_at(now);
+            } else if attach.ask_for_a_repaint(0).is_err() {
                 return outcome_of_refused_request(attach, shutdown);
             }
         }
@@ -2526,9 +2530,7 @@ where
                         notifier.asks(outcome.asks);
                     }
                     if outcome.left_alternate_screen && is_history_styled {
-                        if lacks_dropped_rows {
-                            repaint_for_history.want(now);
-                        }
+                        repaint_for_history.want(now);
                     } else if outcome.left_alternate_screen {
                         schedule_scrollback_backfill(
                             generation,

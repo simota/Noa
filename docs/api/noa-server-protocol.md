@@ -110,7 +110,7 @@ The response is rounded to fit within 256 KiB serialized. `hasMore:true` means o
 
 Answers the newest rows before `end` that fit in one page, with colors, links, wraps and wide characters. They come from the history of the primary screen, also while the pane shows the alternate screen; rows that are still on the screen are not part of it. One of:
 
-- `{"kind":"page","first":4120,"rows":"<base64>"}`: the rows `first` to `end - 1`, oldest first. The page before it ends at `first`. `rows` is at most 64 KiB before base64 and holds 1 to 2048 rows in the record format of `crates/noa-grid/src/snapshot.rs`. Links longer than 4096 bytes are left out. A single row that is too large for a page comes without its links, or else as characters only.
+- `{"kind":"page","first":4120,"rows":"<base64>"}`: the rows `first` to `end - 1`, oldest first. The page before it ends at `first`. `rows` is at most 64 KiB before base64 and holds 1 to 2048 rows in the deflated record format of `crates/noa-grid/src/snapshot.rs`, at most 4 MiB inflated. Links longer than 4096 bytes are left out. A single row that is too large for a page comes without its links, or else without its colors, or else without its combining marks.
 - `{"kind":"nothingOlder"}`: the pane keeps no row before `end`.
 - `{"kind":"anotherSpace"}`: the rows were numbered anew since (a resize that moves rows, a clear of the scrollback, a reset), so `end` means nothing any more. The client asks for a repaint and counts from there.
 

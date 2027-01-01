@@ -281,6 +281,73 @@ fn a_resize_in_the_middle_of_the_fetch_starts_it_again() {
 }
 
 #[test]
+fn a_resize_while_the_reader_has_scrolled_up_asks_for_nothing_until_the_return() {
+    let mut pane = DevicePane::start("reading-resize");
+    pane.write(&styled_lines(0..3000));
+    let let_one_go = pane.hold_each_page();
+    let mut terminal = terminal_of_a_viewer();
+    terminal.set_keeps_view_on_resize(true);
+    let viewer = Viewer::with_terminal(pane.target(), terminal);
+    pane.wait_until_page_is_asked_for(1);
+    pane.write(&styled_lines(3000..3100));
+    pane.host.wait_until_seen_by(&viewer);
+    viewer.terminal.lock().scroll_viewport_up(20);
+    let size = GridSize::new(61, 24);
+    viewer.resize_as_the_window_does(size);
+    wait_until("the resize reaches the host", || {
+        pane.host.terminal.lock().size == size
+    });
+    let read = viewer.screen();
+    pane.write(b"\x07");
+    wait_until("a bell in live output", || {
+        viewer.bells.load(Ordering::Acquire) == 1
+    });
+    assert_the_screen_stays(&viewer, &read);
+    assert_eq!(pane.repaints(), 0);
+
+    viewer.terminal.lock().scroll_viewport_to_bottom();
+    wait_until("a repaint for the history", || pane.repaints() == 1);
+    pane.let_pages_go();
+    drop(let_one_go);
+    pane.wait_for_the_history(&viewer);
+    assert_eq!(pane.repaints(), 1);
+    pane.leave(viewer);
+}
+
+#[test]
+fn eight_bit_controls_that_were_printed_arrive_as_the_characters_they_are() {
+    let mut pane = DevicePane::start("eight-bit");
+    pane.write(&styled_lines(0..50));
+    pane.write("a\u{85}b \u{9b}2J \u{9d}52;c;aGk=\u{9c}\r\n".as_bytes());
+    pane.write("\x1b]8;;https://example.com/\u{85}\x1b\\link\x1b]8;;\x1b\\\r\n".as_bytes());
+    pane.write(&styled_lines(50..100));
+    let viewer = pane.view();
+    pane.wait_for_the_history(&viewer);
+    let text = viewer.terminal.lock().scrollback_text().unwrap();
+    let printed = "a\u{85}b \u{9b}2J \u{9d}52;c;aGk=\u{9c}\n";
+    assert!(text.contains(printed), "{text:?}");
+    assert_eq!(viewer.bells.load(Ordering::Acquire), 0);
+    assert!(viewer.clipboard_writes.lock().is_empty());
+    assert_eq!(pane.repaints(), 0);
+    pane.leave(viewer);
+}
+
+#[test]
+fn a_row_of_many_long_links_keeps_them() {
+    let mut pane = DevicePane::start("long-links");
+    pane.write(&styled_lines(0..50));
+    let uri = "x".repeat(2000);
+    let link = |n: usize| format!("\x1b]8;;https://example.com/{n}/{uri}\x1b\\a");
+    let row: String = (0..80).map(link).collect();
+    pane.write(format!("{row}\x1b]8;;\x1b\\\r\n").as_bytes());
+    pane.write(&styled_lines(50..100));
+    let viewer = pane.view();
+    pane.wait_for_the_history(&viewer);
+    assert_eq!(pane.repaints(), 0);
+    pane.leave(viewer);
+}
+
+#[test]
 fn a_clear_in_the_middle_of_the_fetch_starts_it_again() {
     let mut pane = DevicePane::start("clear");
     pane.write(&styled_lines(0..3000));
@@ -299,18 +366,35 @@ fn a_clear_in_the_middle_of_the_fetch_starts_it_again() {
 }
 
 #[test]
-fn the_history_arrives_behind_the_alternate_screen_and_stays_after_it() {
+fn the_history_arrives_behind_the_alternate_screen_and_again_after_it() {
     let mut pane = DevicePane::start("alternate");
     pane.write(&styled_lines(0..3000));
     pane.write(b"\x1b[?1049h\x1b[Han editor");
     let viewer = pane.view();
     pane.wait_for_the_history(&viewer);
     assert!(viewer.screen()[0].starts_with("an editor"));
+    assert_eq!(pane.repaints(), 0);
 
     pane.write(b"\x1b[?1049l");
     pane.write(&styled_lines(3000..3100));
+    wait_until("a repaint for the history", || pane.repaints() == 1);
     pane.wait_for_the_history(&viewer);
-    assert_eq!(pane.repaints(), 0);
+    assert_eq!(pane.repaints(), 1);
+    pane.leave(viewer);
+}
+
+#[test]
+fn a_link_that_only_the_saved_cursor_knew_is_in_the_history_after_the_alternate_screen() {
+    let mut pane = DevicePane::start("saved");
+    pane.write(&styled_lines(0..60));
+    pane.write(b"\x1b]8;;https://example.com/saved\x1b\\\x1b[?1049h\x1b]8;;\x1b\\");
+    let viewer = pane.view();
+    pane.wait_for_the_history(&viewer);
+
+    pane.write(b"\x1b[?1049lX\x1b]8;;\x1b\\");
+    pane.write("\r\n".repeat(30).as_bytes());
+    wait_until("a repaint for the history", || pane.repaints() == 1);
+    pane.wait_for_the_history(&viewer);
     pane.leave(viewer);
 }
 
@@ -600,6 +684,7 @@ fn a_page_with_control_characters_is_not_taken() {
     };
     let uri = "https://example.com";
     assert!(decode(&encoded('a', uri), 1).is_some());
+    assert!(decode(&encoded('\u{85}', "https://example.com/\u{85}"), 1).is_some());
     assert!(decode(&encoded('\n', uri), 1).is_none());
     assert!(decode(&encoded('\x1b', uri), 1).is_none());
     assert!(decode(&encoded('a', "https://example.com\x1b\\"), 1).is_none());

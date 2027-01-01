@@ -4,8 +4,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use noa_grid::snapshot::MAX_HISTORY_PAGE_BODY_BYTES;
 use noa_grid::{MAX_HISTORY_PAGE_ROWS, ScrollbackSnapshot, Terminal};
-use noa_ipc::{HistoryAnswer, MAX_HISTORY_PAGE_BYTES, StyledRows, Waker};
+use noa_ipc::{HistoryAnswer, StyledRows, Waker};
 use parking_lot::Mutex;
 
 use super::{
@@ -140,18 +141,20 @@ fn rows_with_room(terminal: &Terminal, here: noa_grid::HistoryPosition) -> Optio
 }
 
 pub(super) fn decode(rows: &StyledRows, end: u64) -> Option<ScrollbackSnapshot> {
-    let page = noa_grid::snapshot::decode_within(&rows.encoded, MAX_HISTORY_PAGE_BYTES as u64)?;
+    let max_body = MAX_HISTORY_PAGE_BODY_BYTES as u64;
+    let page = noa_grid::snapshot::decode_within(&rows.encoded, max_body)?;
     let holds_the_rows_asked_for = (1..=MAX_HISTORY_PAGE_ROWS).contains(&page.rows.len())
         && rows.first.checked_add(page.rows.len() as u64) == Some(end);
     let cells = page.rows.iter().flat_map(|row| &row.cells);
-    let holds_a_control = cells
+    let is_never_printed = |ch: char| ch.is_ascii_control();
+    let holds_what_is_never_printed = cells
         .flat_map(|cell| cell.text_chars())
-        .any(char::is_control)
+        .any(is_never_printed)
         || page.hyperlinks.iter().any(|link| {
             let id = link.id.as_deref().unwrap_or_default();
-            link.uri.chars().chain(id.chars()).any(char::is_control)
+            link.uri.chars().chain(id.chars()).any(is_never_printed)
         });
-    (holds_the_rows_asked_for && !holds_a_control).then_some(page)
+    (holds_the_rows_asked_for && !holds_what_is_never_printed).then_some(page)
 }
 
 #[derive(Clone, Copy, Debug)]

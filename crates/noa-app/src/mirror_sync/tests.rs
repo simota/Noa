@@ -976,7 +976,7 @@ fn panel(pane: u64, process: &str, cwd: &str) -> Panel {
     .unwrap()
 }
 
-fn host_panel(pane: u64, process: &str, cwd: &str) -> HostPanel {
+fn host_panel(pane: u64, process: &str, cwd: &str, directory: &str) -> HostPanel {
     HostPanel {
         pane,
         process: Some(process.to_owned()),
@@ -985,6 +985,7 @@ fn host_panel(pane: u64, process: &str, cwd: &str) -> HostPanel {
         attention: false,
         busy: true,
         cwd: cwd.to_owned(),
+        directory: directory.to_owned(),
     }
 }
 
@@ -1002,8 +1003,8 @@ fn the_panels_follow_every_listing_and_then_each_change() {
     let (_sync, events) = follow(&link);
     let listed = MirrorEvent::Panels {
         panels: vec![
-            host_panel(10, "zsh", "~/src"),
-            host_panel(11, "vim", "/Users/homely"),
+            host_panel(10, "zsh", "~/src", "/Users/home/src"),
+            host_panel(11, "vim", "/Users/homely", "/Users/homely"),
         ],
         removed: vec![],
         are_all: true,
@@ -1040,7 +1041,7 @@ fn the_panels_follow_every_listing_and_then_each_change() {
                     blocked: Some(AgentBlock::Question),
                     app: Some("claude".to_owned()),
                 }),
-                ..host_panel(10, "claude", "~")
+                ..host_panel(10, "claude", "~", "/Users/home")
             }],
             removed: vec![11],
             are_all: false,
@@ -1052,6 +1053,17 @@ fn the_panels_follow_every_listing_and_then_each_change() {
     host.sends(&[lost]);
     assert_eq!(next(&events), replaced(vec![window(1, 1)]));
     assert_eq!(next(&events), listed);
+}
+
+#[test]
+fn the_directory_of_a_pane_is_known_once_the_host_tells_a_whole_one() {
+    let known = |cwd| host_panel(1, "zsh", "~", cwd).known_directory();
+    for directory in ["/", "/Users/home/src", "/repo with spaces/日本語"] {
+        assert_eq!(known(directory), Some(directory.into()));
+    }
+    for unknown in ["", "~", "src"] {
+        assert_eq!(known(unknown), None);
+    }
 }
 
 #[test]

@@ -98,6 +98,7 @@ mod tests {
             attention: false,
             busy: false,
             cwd: "~".to_owned(),
+            directory: String::new(),
         };
         let asking = HostPanel {
             process: Some("claude".to_owned()),
@@ -119,6 +120,7 @@ mod tests {
         store.clear_bell_for_card(id);
         let moved = HostPanel {
             cwd: "~/src".to_owned(),
+            directory: String::new(),
             ..asking.clone()
         };
         assert!(news_of(id, Some(&asking), &moved, at).is_empty());
@@ -146,6 +148,7 @@ mod tests {
             attention: false,
             busy: false,
             cwd: "/".to_owned(),
+            directory: String::new(),
         };
         let gone = HostPanel {
             agent_without_report: None,
@@ -167,6 +170,7 @@ mod tests {
             attention: false,
             busy: true,
             cwd: "~/src".to_owned(),
+            directory: String::new(),
         };
         let title = "home-mini · Build";
         assert_eq!(panel.beside(title), "home-mini · Build · cargo · ~/src");

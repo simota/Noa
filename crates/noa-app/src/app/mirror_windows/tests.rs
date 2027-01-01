@@ -1371,6 +1371,7 @@ fn what_the_host_lists_as_read_is_read_only_while_the_host_operates() {
         attention,
         busy: false,
         cwd: String::new(),
+        directory: String::new(),
     };
     let identity = RemotePaneIdentity {
         endpoint: "device:home-mini".to_owned(),
@@ -1436,6 +1437,7 @@ fn a_pane_is_described_by_what_the_host_lists_whichever_arrives_first() {
         attention: false,
         busy: false,
         cwd: "~/src".to_owned(),
+        directory: String::new(),
     };
     let panels = |panels: Vec<HostPanel>, removed: Vec<u64>, are_all| MirrorEvent::Panels {
         panels,

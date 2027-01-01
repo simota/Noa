@@ -8,6 +8,7 @@ use std::net::Shutdown;
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,7 @@ pub struct HostPanel {
     pub attention: bool,
     pub busy: bool,
     pub cwd: String,
+    pub directory: String,
 }
 
 const SHOWN_FIELDS: [PanelField; 5] = [
@@ -83,7 +85,13 @@ impl HostPanel {
             attention: panel.attention,
             busy: panel.busy,
             cwd: format_cwd(&panel.cwd, home_there, usize::MAX),
+            directory: panel.cwd,
         }
+    }
+
+    pub(crate) fn known_directory(&self) -> Option<PathBuf> {
+        let directory = PathBuf::from(&self.directory);
+        directory.is_absolute().then_some(directory)
     }
 
     pub(crate) fn beside(&self, title: &str) -> String {

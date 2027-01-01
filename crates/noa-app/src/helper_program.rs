@@ -12,10 +12,13 @@
 //! it. Repository-oriented helpers receive the focused pane's
 //! directory, including the workflow editor and the declarative widget host.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+
+use noa_remote::device::DeviceName;
 
 /// A widget program Noa can start.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +58,8 @@ pub(crate) const MOBILE_PREVIEW: HelperProgram = HelperProgram {
     crate_name: "web-preview",
 };
 const MOBILE_FLAG: &str = "--mobile";
+const WEB_PREVIEW_CONTROL: &str = "web-preview-control";
+const HOST_NOA_VARIABLE: &str = "NOA_WEB_PREVIEW_HOST_NOA";
 
 pub(crate) const DISCUSSION: HelperProgram = HelperProgram {
     title: "Discussion",
@@ -175,6 +180,50 @@ pub(crate) fn program_path(helper: HelperProgram) -> Result<PathBuf, String> {
         })
 }
 
+pub(crate) fn web_preview_control() -> Result<PathBuf, String> {
+    web_preview_control_beside(&program_path(WEB_PREVIEW)?)
+}
+
+fn web_preview_control_beside(web_preview: &Path) -> Result<PathBuf, String> {
+    let control = web_preview.with_file_name(WEB_PREVIEW_CONTROL);
+    if !control.is_file() {
+        return Err(format!("{} is not installed", control.display()));
+    }
+    Ok(control)
+}
+
+pub(crate) fn bridge_command(control: &Path, directory: &Path) -> Command {
+    let mut flag = OsString::from("--dir=");
+    flag.push(directory);
+    let mut command = Command::new(control);
+    command.arg("bridge").arg(flag);
+    command
+}
+
+pub(crate) fn bridge_refusal(problem: &str) -> Vec<u8> {
+    format!(
+        "{}\n",
+        serde_json::json!({ "version": 1, "error": problem })
+    )
+    .into_bytes()
+}
+
+pub(crate) fn far_web_preview_command(
+    web_preview: &Path,
+    socket: &Path,
+    host: &DeviceName,
+    host_noa: &Path,
+) -> Command {
+    let mut flag = OsString::from("--far=");
+    flag.push(socket);
+    let mut command = Command::new(web_preview);
+    command
+        .arg(flag)
+        .arg(format!("--host={host}"))
+        .env(HOST_NOA_VARIABLE, host_noa);
+    command
+}
+
 /// Start `helper` as found by [`locate`]. `Err` says why it could not be
 /// started; `on_failure` is called (on another thread) with why it exited, if
 /// it ends unsuccessfully.
@@ -183,14 +232,26 @@ pub(crate) fn open(
     args: &[String],
     on_failure: impl FnOnce(String) + Send + 'static,
 ) -> Result<(), String> {
+    let mut command = Command::new(program_path(helper)?);
+    configure_ember_owner(helper, &mut command);
+    command.args(args);
+    start(helper, command, |failure| {
+        if let Some(message) = failure {
+            on_failure(message);
+        }
+    })
+}
+
+pub(crate) fn start(
+    helper: HelperProgram,
+    mut command: Command,
+    on_end: impl FnOnce(Option<String>) + Send + 'static,
+) -> Result<(), String> {
     let HelperProgram {
         title, crate_name, ..
     } = helper;
-    let program = program_path(helper)?;
-    let mut command = Command::new(&program);
-    configure_ember_owner(helper, &mut command);
+    let program = PathBuf::from(command.get_program());
     command
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -212,11 +273,12 @@ pub(crate) fn open(
         .name(format!("{crate_name}-reaper"))
         .spawn(move || {
             let tail = stderr.map(read_tail).unwrap_or_default();
-            let Ok(status) = child.wait() else { return };
-            if let Some(message) = exit_message(title, status, &tail) {
+            let status = child.wait();
+            let failure = status.ok().and_then(|it| exit_message(title, it, &tail));
+            if let Some(message) = &failure {
                 log::error!("{crate_name}: {message}");
-                on_failure(message);
             }
+            on_end(failure);
         })
         .map_err(|err| format!("Could not watch {title}: {err}"))?;
     Ok(())
@@ -765,6 +827,35 @@ mod tests {
         for dir in [exe_dir, dev] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn the_control_program_is_the_one_beside_the_web_preview() {
+        let dir = scratch_dir("web-preview-control");
+        let web_preview = dir.join("Noa Web Preview");
+        let control = dir.join("web-preview-control");
+        assert_eq!(
+            web_preview_control_beside(&web_preview),
+            Err(format!("{} is not installed", control.display()))
+        );
+        std::fs::write(&control, "").unwrap();
+        assert_eq!(web_preview_control_beside(&web_preview), Ok(control));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_far_web_preview_gets_its_socket_its_host_and_the_file_of_the_hosts_noa() {
+        let command = far_web_preview_command(
+            Path::new("/web preview"),
+            Path::new("/private/p"),
+            &"home-mini".parse().unwrap(),
+            Path::new("/private/noa.json"),
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--far=/private/p", "--host=home-mini"]);
+        let environment: Vec<_> = command.get_envs().collect();
+        let file = Some("/private/noa.json".as_ref());
+        assert_eq!(environment, [("NOA_WEB_PREVIEW_HOST_NOA".as_ref(), file)]);
     }
 
     #[test]

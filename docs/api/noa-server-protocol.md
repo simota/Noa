@@ -56,7 +56,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 | `input` | sendText / statFile / readFile / storeFile / setClipboardImage; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
 | `attach` | attach / detach / resizePane / takeAsks |
 
-`grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
+`grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. `server-scopes` applies to the server of `server-enable` only: a server that Noa started for one approved remote device grants every scope that the device asks for. Methods on an ungranted scope return `-32003`.
 
 ## 5. Method reference
 

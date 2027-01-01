@@ -295,7 +295,7 @@ With `remote-hub` and `remote-name` set, **Attach Remote** lists the devices of 
    cargo build --release --locked -p noa-remote --bin noa-hub
    ```
 
-2. Install it where an SSH command finds it; otherwise write its path in the `ssh` commands below and give it to `join` with `--noa-hub`. Add an ordinary user `noa` without a password, and put into its `~/.ssh/authorized_keys` only the public key that each of your Macs logs in with, a separate one for each Mac: whoever holds one of them can list, register and revoke devices. In the configuration of `sshd`, set `MaxSessions` to 64 for this user and reload it: each connected device takes a session, and OpenSSH allows 10 per connection by default.
+2. Install it where an SSH command finds it; otherwise write its path in the `ssh` commands below and give it to `join` with `--noa-hub`. Add an ordinary user `noa` without a password, and put into its `~/.ssh/authorized_keys` only the public key that each of your Macs logs in with, a separate one for each Mac: whoever holds one of them can list, register and revoke devices. Both `.ssh` and `authorized_keys` must belong to `noa`, with write permission for nobody else; otherwise `noa-hub` refuses them and `join` fails. In the configuration of `sshd`, set `MaxSessions` to 64 for this user and reload it: each connected device takes a session, and OpenSSH allows 10 per connection by default.
 
 3. On each Mac, log in once to accept the hub's host key, and register the Mac under a name of its own. `join` runs `noa-hub enroll` on the hub through your SSH login.
 

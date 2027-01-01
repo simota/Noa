@@ -20,6 +20,7 @@ use crate::remote_attach::{
 
 const TOKEN: &str = "token-of-transfers";
 const PANE: PaneRef = 7;
+const OTHER_PANE: PaneRef = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Arrived {
@@ -50,6 +51,7 @@ struct Host {
     refusal: Mutex<Option<String>>,
     has_no_clipboard_for_images: Mutex<bool>,
     may_change_the_clipboard: Mutex<()>,
+    may_read_input: Mutex<()>,
     refuses_images: Mutex<bool>,
     length_on_the_clipboard: Mutex<Option<usize>>,
     lengths_seen_by_ctrl_v: Mutex<Vec<Option<usize>>>,
@@ -200,7 +202,8 @@ impl IpcBackend for Served {
         Ok(Vec::new())
     }
 
-    fn write_attach(&self, _: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {
+    fn write_attach(&self, pane: PaneRef, _: u64, bytes: &[u8]) -> Result<(), IpcError> {
+        let _may = (pane == PANE).then(|| self.0.may_read_input.lock());
         self.0.type_in(bytes);
         Ok(())
     }
@@ -235,6 +238,32 @@ struct Pane {
     notices: Vec<String>,
 }
 
+impl Pane {
+    fn attach(link: &Arc<FakeLink>, pane_id: PaneRef) -> Self {
+        let target = RemoteTarget::Device {
+            device: device(),
+            link: link.clone(),
+            pane_id,
+        };
+        let connection = attach_over_ipc(
+            target.into(),
+            Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24)))),
+            Arc::new(Mutex::new(RemoteAttachState::Detached)),
+        );
+        wait_until("the pane is attached", || {
+            connection.attached_as().is_some()
+        });
+        Self {
+            connection,
+            copied: Vec::new(),
+            copies_read: 0,
+            is_bracketed: false,
+            questions: Vec::new(),
+            notices: Vec::new(),
+        }
+    }
+}
+
 impl PaneThere for Pane {
     fn attached_as(&self) -> Option<u64> {
         self.connection.attached_as()
@@ -244,8 +273,9 @@ impl PaneThere for Pane {
         self.connection.has_room_for(length)
     }
 
-    fn write(&mut self, bytes: Vec<u8>) {
-        self.connection.send_input(bytes);
+    fn write(&mut self, bytes: Vec<u8>, until_read: Option<Turn>) {
+        let held = until_read.map(|turn| Box::new(turn) as _);
+        self.connection.send_input_holding(bytes, held);
     }
 
     fn asks_before_pasting(&mut self, text: &str) -> bool {
@@ -273,6 +303,10 @@ impl PaneThere for Pane {
 impl HostClipboards {
     fn holds(&self, device: &noa_remote::device::DeviceName, change: i64) -> bool {
         self.of(device).turn_if_it_shows(change).is_some()
+    }
+
+    fn may_change(&self, device: &noa_remote::device::DeviceName) -> bool {
+        self.of(device).there.lock().turns == 0
     }
 }
 
@@ -308,30 +342,11 @@ impl Viewer {
         };
         let (pane_server, pane_link) = serve("p");
         let (files_server, files_link) = serve("f");
-        let target = RemoteTarget::Device {
-            device: device(),
-            link: pane_link.clone(),
-            pane_id: PANE,
-        };
-        let connection = attach_over_ipc(
-            target.into(),
-            Arc::new(Mutex::new(Terminal::new(GridSize::new(80, 24)))),
-            Arc::new(Mutex::new(RemoteAttachState::Detached)),
-        );
-        wait_until("the pane is attached", || {
-            connection.attached_as().is_some()
-        });
+        let pane = Pane::attach(&pane_link, PANE);
         let (tell, ended): (Sender<Ended>, _) = unbounded();
         Self {
             host,
-            pane: Pane {
-                connection,
-                copied: Vec::new(),
-                copies_read: 0,
-                is_bracketed: false,
-                questions: Vec::new(),
-                notices: Vec::new(),
-            },
+            pane,
             outbox: Outbox::default(),
             clipboards: HostClipboards::default(),
             pane_link,
@@ -744,7 +759,7 @@ fn no_other_pane_changes_the_clipboard_there_before_the_key_is_sent() {
     outbox.go_on(&mut pane);
     outbox.send(viewer.ctrl_v(5), &mut pane);
     let (id, outcome) = viewer.ended.recv_timeout(PATIENCE).unwrap();
-    let is_free = || viewer.clipboards.holds(&device(), 5);
+    let is_free = || viewer.clipboards.may_change(&device());
     assert!(!is_free());
     outbox.hear(id, outcome, &mut pane);
     assert_eq!(pane.written, "abcde");
@@ -753,6 +768,51 @@ fn no_other_pane_changes_the_clipboard_there_before_the_key_is_sent() {
     outbox.go_on(&mut pane);
     assert_eq!(pane.written, "abcde\x16");
     assert!(is_free());
+}
+
+#[test]
+fn no_other_pane_changes_the_clipboard_there_before_the_key_is_read() {
+    for typed_before in [1, 5 << 20] {
+        let mut viewer = Viewer::of_a_host("slow-input");
+        let mut other_pane = Pane::attach(&viewer.pane_link, OTHER_PANE);
+        let host = Arc::clone(&viewer.host);
+        let reads_no_input = host.may_read_input.lock();
+        viewer.type_text(&"a".repeat(typed_before));
+        viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+        viewer.finish();
+
+        let (tell, ended) = unbounded();
+        let mut newer = viewer.ctrl_v_with(6, Some(vec![0; 6]));
+        newer.report = Arc::new(move |id, outcome| tell.send((id, outcome)).unwrap());
+        let mut other_outbox = Outbox::default();
+        other_outbox.send(newer, &mut other_pane);
+        wait_until("both images are stored", || {
+            viewer.stored_lengths() == [5, 6]
+        });
+        if typed_before == 1 {
+            wait_until("the key has left", || viewer.pane.has_room_for(8 << 20));
+        }
+        assert!(!viewer.clipboards.may_change(&device()));
+
+        drop(reads_no_input);
+        let (id, outcome) = ended.recv_timeout(PATIENCE).unwrap();
+        other_outbox.hear(id, outcome, &mut other_pane);
+        viewer.wait_for_ctrl_v_to_see(&[5, 6]);
+    }
+}
+
+#[test]
+fn a_key_that_is_never_read_lets_other_panes_go_on_once_its_connection_ends() {
+    let mut viewer = Viewer::of_a_host("unread-key");
+    let host = Arc::clone(&viewer.host);
+    let _reads_no_input = host.may_read_input.lock();
+    viewer.press_ctrl_v_in_app(5, vec![0; 5]);
+    viewer.finish();
+    assert!(!viewer.clipboards.may_change(&device()));
+    viewer.pane_link.go_down();
+    wait_until("the clipboard is given back", || {
+        viewer.clipboards.may_change(&device())
+    });
 }
 
 #[test]
@@ -847,7 +907,7 @@ fn what_is_typed_and_pasted_meanwhile_follows_in_order() {
     viewer.press_ctrl_v(1);
     viewer.type_text("\r");
     viewer.wait_for_the_host_to_be_asked(1);
-    viewer.pane.write(b"\x1b[<0;1;1M".to_vec());
+    viewer.pane.write(b"\x1b[<0;1;1M".to_vec(), None);
     viewer.wait_for(&[input("\x1b[<0;1;1M")]);
 
     viewer.host.arrived.lock().clear();
@@ -1112,7 +1172,7 @@ impl PaneThere for NarrowPane {
         length <= self.room
     }
 
-    fn write(&mut self, bytes: Vec<u8>) {
+    fn write(&mut self, bytes: Vec<u8>, _: Option<Turn>) {
         self.room -= bytes.len();
         self.written.push_str(std::str::from_utf8(&bytes).unwrap());
     }
@@ -1140,7 +1200,7 @@ fn outbox_that_waits_for_room(then: Option<Errand>) -> (Outbox, NarrowPane) {
         ..Outbox::default()
     };
     for input in ["abc", "de"] {
-        outbox.waiting.push_back(Waiting::Input(input.into()));
+        outbox.waiting.push_back(Waiting::Input(input.into(), None));
     }
     outbox.waiting.extend(then.map(Waiting::Errand));
     let pane = NarrowPane {

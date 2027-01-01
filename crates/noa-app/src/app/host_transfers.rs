@@ -27,7 +27,7 @@ type Report = Arc<dyn Fn(u64, Result<Vec<String>, String>) + Send + Sync>;
 trait PaneThere {
     fn attached_as(&self) -> Option<u64>;
     fn has_room_for(&self, length: usize) -> bool;
-    fn write(&mut self, bytes: Vec<u8>);
+    fn write(&mut self, bytes: Vec<u8>, until_read: Option<Turn>);
     fn asks_before_pasting(&mut self, text: &str) -> bool;
     fn begin_paste(&mut self, text: &str) -> Option<Vec<u8>>;
     fn copied_image(&mut self) -> Option<Vec<u8>>;
@@ -79,8 +79,7 @@ impl Errand {
 }
 
 enum Waiting {
-    Input(Vec<u8>),
-    Press(Vec<u8>, Option<Turn>),
+    Input(Vec<u8>, Option<Turn>),
     Errand(Errand),
 }
 
@@ -161,9 +160,9 @@ impl Outbox {
 
     fn type_in(&mut self, bytes: Vec<u8>, pane: &mut dyn PaneThere) {
         if !self.holds_for(pane) {
-            pane.write(bytes);
+            pane.write(bytes, None);
         } else {
-            self.waiting.push_back(Waiting::Input(bytes));
+            self.waiting.push_back(Waiting::Input(bytes, None));
         }
     }
 
@@ -188,9 +187,9 @@ impl Outbox {
         pane: &mut dyn PaneThere,
     ) {
         if !self.holds_for(pane)
-            && let Some(_turn) = route.clipboard.turn_if_it_shows(change)
+            && let Some(turn) = route.clipboard.turn_if_it_shows(change)
         {
-            return pane.write(key);
+            return pane.write(key, Some(turn));
         }
         let waiting = self.waiting_copy_of(change);
         let png = waiting.or_else(|| pane.copied_image().map(Arc::new));
@@ -247,7 +246,7 @@ impl Outbox {
             }
             (Ok(_), Then::Press(key, turn)) => {
                 let turn = turn.lock().take();
-                self.waiting.push_front(Waiting::Press(key, turn));
+                self.waiting.push_front(Waiting::Input(key, turn));
             }
             (Err(reason), _) => pane.tell(nothing_pasted(&reason)),
         }
@@ -270,20 +269,19 @@ impl Outbox {
 
     fn put_first(&mut self, input: Option<Vec<u8>>) {
         if let Some(bytes) = input {
-            self.waiting.push_front(Waiting::Input(bytes));
+            self.waiting.push_front(Waiting::Input(bytes, None));
         }
     }
 
     fn go_on(&mut self, pane: &mut dyn PaneThere) {
         while self.waits_for_room() && self.holds_for(pane) {
-            if let Some(Waiting::Input(bytes) | Waiting::Press(bytes, _)) = self.waiting.front()
+            if let Some(Waiting::Input(bytes, _)) = self.waiting.front()
                 && !pane.has_room_for(bytes.len())
             {
                 return;
             }
             match self.waiting.pop_front() {
-                Some(Waiting::Input(bytes)) => pane.write(bytes),
-                Some(Waiting::Press(key, _turn)) => pane.write(key),
+                Some(Waiting::Input(bytes, until_read)) => pane.write(bytes, until_read),
                 Some(Waiting::Errand(errand)) => self.start(errand),
                 None => return,
             }
@@ -350,9 +348,15 @@ impl PaneThere for PaneOfApp<'_> {
         connection.is_none_or(|connection| connection.has_room_for(length))
     }
 
-    fn write(&mut self, bytes: Vec<u8>) {
-        self.app
-            .write_pane_pty_bytes(self.window_id, self.pane_id, bytes);
+    fn write(&mut self, bytes: Vec<u8>, until_read: Option<Turn>) {
+        if ime_trace_enabled() {
+            eprintln!("[ime-trace] pty write: {}", ime_trace_text(&bytes));
+        }
+        let connection = self.app.remote_connection(self.window_id, self.pane_id);
+        let held = until_read.map(|turn| Box::new(turn) as _);
+        if !connection.is_some_and(|connection| connection.send_input_holding(bytes, held)) {
+            log::warn!("dropping input: the pane is not attached");
+        }
     }
 
     fn asks_before_pasting(&mut self, text: &str) -> bool {

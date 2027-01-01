@@ -55,70 +55,53 @@ pub(super) struct CopiedImage {
     pub(super) png: Option<Arc<Vec<u8>>>,
 }
 
-struct Shown {
-    change: i64,
-    stays_until: Instant,
-}
-
 #[derive(Default)]
-struct ClipboardThere {
-    is_taken: bool,
-    shown: Option<Shown>,
+pub(super) struct ClipboardThere {
+    pub(super) turns: usize,
+    shown: Option<i64>,
+    stays_until: Option<Instant>,
 }
 
 #[derive(Default)]
 pub(in crate::app) struct HostClipboard {
-    there: Mutex<ClipboardThere>,
+    pub(super) there: Mutex<ClipboardThere>,
     is_free: Condvar,
 }
 
 impl HostClipboard {
     pub(super) fn turn_if_it_shows(self: &Arc<Self>, change: i64) -> Option<Turn> {
         let there = &mut *self.there.lock();
-        let shown = there.shown.as_ref().filter(|_| !there.is_taken)?;
-        (shown.change == change).then(|| self.take(there))
+        (there.shown == Some(change)).then(|| self.take(there))
     }
 
-    fn turn(self: &Arc<Self>) -> Turn {
+    fn turn_to_change_it(self: &Arc<Self>) -> Turn {
         let mut there = self.there.lock();
-        self.is_free.wait_while(&mut there, |there| there.is_taken);
+        loop {
+            let now = Instant::now();
+            match there.stays_until.filter(|until| *until > now) {
+                _ if there.turns > 0 => self.is_free.wait(&mut there),
+                Some(until) => drop(self.is_free.wait_until(&mut there, until)),
+                None => break,
+            }
+        }
+        there.shown = None;
         self.take(&mut there)
     }
 
     fn take(self: &Arc<Self>, there: &mut ClipboardThere) -> Turn {
-        there.is_taken = true;
+        there.turns += 1;
         Turn(Arc::clone(self))
     }
 }
 
 pub(super) struct Turn(Arc<HostClipboard>);
 
-impl Turn {
-    fn let_the_last_image_be_read(&self) {
-        let shown_until = self.0.there.lock().shown.as_ref().map(|it| it.stays_until);
-        let rest = shown_until.map(|until| until.saturating_duration_since(Instant::now()));
-        std::thread::sleep(rest.unwrap_or_default());
-    }
-
-    fn show<E>(&self, change: i64, set: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
-        self.0.there.lock().shown = None;
-        set()?;
-        self.0.there.lock().shown = Some(Shown {
-            change,
-            stays_until: Instant::now() + TIME_TO_READ_AN_IMAGE,
-        });
-        Ok(())
-    }
-}
-
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut there = self.0.there.lock();
-        there.is_taken = false;
-        if let Some(shown) = &mut there.shown {
-            shown.stays_until = Instant::now() + TIME_TO_READ_AN_IMAGE;
-        }
-        self.0.is_free.notify_one();
+        there.turns -= 1;
+        there.stays_until = there.shown.map(|_| Instant::now() + TIME_TO_READ_AN_IMAGE);
+        self.0.is_free.notify_all();
     }
 }
 
@@ -212,13 +195,14 @@ impl HostRoute {
         }
         let path = self.store_as(IMAGE_NAME, &mut client, &png[..])?;
         drop(png);
-        let turn = self.clipboard.turn();
-        turn.let_the_last_image_be_read();
+        let turn = self.clipboard.turn_to_change_it();
         if stop.is_stopped() {
             return Err(self.connection_lost());
         }
-        turn.show(image.change, || client.set_clipboard_image(&path))
+        client
+            .set_clipboard_image(&path)
             .map_err(|error| self.refusal(IMAGE_NAME, error))?;
+        turn.0.there.lock().shown = Some(image.change);
         Ok(turn)
     }
 

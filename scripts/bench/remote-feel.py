@@ -13,10 +13,14 @@ import math
 import os
 import queue
 import re
+import pty
 import secrets
+import select
 import signal
+import socket
 import subprocess
 import sys
+import termios
 import threading
 import time
 from pathlib import Path
@@ -31,6 +35,8 @@ TAKES_AT_MOST = 240
 CORES = os.cpu_count()
 KEYS = 500
 KEYS_IN_A_ROW = 50
+REST_BETWEEN_KEYS = 0.02
+SLOW_KEYS = (3.0, 10.0)
 ECHO_ADDS_AT_MOST = 3.0
 ROUND_TRIP = 0.030
 LINES_OF_A_ROUND_TRIP = 4
@@ -195,6 +201,71 @@ class Pane:
         return self.ask("cells", "cells")
 
 
+class BareWay:
+    """A terminal that echoes at the far end of the same two SSH connections, without Noa."""
+
+    def __init__(self, viewer):
+        mirror = smoke.the_only((viewer.home / "r").rglob("s"), f"the way of {viewer.name} to a host")
+        self.entrance = mirror.with_name("bare")
+        self.far = self.start("far-echo", stdout=subprocess.PIPE)
+        port = self.far.stdout.readline().strip()
+        smoke.check(port, "the far end of the bare way did not start")
+        subprocess.run(
+            [smoke.SSH, "-F", "none", "-S", mirror.with_name("c"), "-O", "forward",
+             "-L", f"{self.entrance}:localhost:{port}", "host"],
+            check=True, capture_output=True, timeout=smoke.READY,
+        )
+        self.near = self.start("near-keys", self.entrance, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    @staticmethod
+    def start(*arguments, **streams):
+        return subprocess.Popen([sys.executable, "-I", "-B", __file__, *arguments], text=True, **streams)
+
+    def ask(self, _, verb, keys):
+        smoke.check(verb == "echo", f"the bare way knows no {verb}")
+        self.near.stdin.write(f"{keys}\n")
+        self.near.stdin.flush()
+        answer = self.near.stdout.readline()
+        smoke.check(answer, "the bare way broke off")
+        return json.loads(answer)
+
+
+def far_echo():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        print(server.getsockname()[1], flush=True)
+        line, _ = server.accept()
+    line.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    child, terminal = pty.fork()
+    if child == 0:
+        os.execv("/bin/sh", ["sh", "-c", "exec cat > /dev/null"])
+    modes = termios.tcgetattr(terminal)
+    modes[3] &= ~termios.ICANON
+    termios.tcsetattr(terminal, termios.TCSANOW, modes)
+    with line:
+        while True:
+            ready, _, _ = select.select([line, terminal], [], [])
+            if line in ready:
+                if not (keys := line.recv(4096)):
+                    return
+                os.write(terminal, keys)
+            if terminal in ready:
+                line.sendall(os.read(terminal, 4096))
+
+
+def near_keys(entrance):
+    def echo_time(line):
+        time.sleep(REST_BETWEEN_KEYS)
+        pressed = time.monotonic()
+        line.sendall(b"k")
+        smoke.check(line.recv(4096) == b"k", "the bare way does not echo the key")
+        return (time.monotonic() - pressed) * 1000
+
+    with socket.socket(socket.AF_UNIX) as line:
+        line.connect(entrance)
+        for keys in sys.stdin:
+            print(json.dumps({"milliseconds": [echo_time(line) for _ in range(int(keys))]}), flush=True)
+
+
 class Usage(NamedTuple):
     milliseconds: float
     switches: int
@@ -317,15 +388,18 @@ class Feel(smoke.Smoke):
             shown.types("until [ \"$(stty size)\" = '{1} {0}' ]; do sleep 0.05; done; echo resi\"\"zed".format(*SCREEN))
             shown.shows("resized")
 
+    def bare_way(self):
+        return BareWay(self.office)
+
     def echo(self):
-        both = {"local": self.local, "mirrored": self.mirrored}
+        ways = {"local": self.local, "mirrored": self.mirrored, "bare": self.bare_way()}
         ready = secrets.token_hex(4)
-        for pane in both.values():
+        for pane in (self.local, self.mirrored):
             pane.types(f"stty -icanon; echo {smoke.typed_apart(ready)}; cat > /dev/null")
             pane.shows(ready)
-        self.runs |= {name: [] for name in both}
+        self.runs |= {name: [] for name in ways}
         for _ in range(KEYS // KEYS_IN_A_ROW):
-            for name, pane in both.items():
+            for name, pane in ways.items():
                 self.runs[name] += pane.ask("echoed", "echo", KEYS_IN_A_ROW)["milliseconds"]
 
     @staticmethod
@@ -337,6 +411,8 @@ class Feel(smoke.Smoke):
                     f"  {name}: p50 {percentile(values, 50):.2f}, p95 {percentile(values, 95):.2f}, "
                     f"max {max(values):.2f} ms of {len(values)} keys"
                 )
+                over = ", ".join(f"{sum(value > limit for value in values)} over {limit:g} ms" for limit in SLOW_KEYS)
+                print(f"    p99 {percentile(values, 99):.2f} ms, {over}")
         if not adds:
             return []
         rows = [percentile(adds[at:at + KEYS_IN_A_ROW], 95) for at in range(0, len(adds), KEYS_IN_A_ROW)]
@@ -562,4 +638,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["far-echo"]:
+        sys.exit(far_echo())
+    if sys.argv[1:2] == ["near-keys"]:
+        sys.exit(near_keys(*sys.argv[2:]))
     sys.exit(main())

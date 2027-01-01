@@ -12,8 +12,8 @@ use noa_gpui_core::widgets::{
     Truncation,
 };
 use noa_gpui_core::{
-    Cursor, DragData, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role, Style,
-    UiTree, Widget, WidgetId, accesskit,
+    Cursor, DragData, Event, EventCx, Key, Message, Modifiers, PaintCx, PointerButton, Role,
+    Shortcut, Style, UiTree, Widget, WidgetId, accesskit,
 };
 use noa_gpui_scene::{Border, Color, ImageId, Point, Rect, Size};
 use noa_gpui_text::TextStore;
@@ -1272,6 +1272,7 @@ enum WayOn {
     Reopen,
     Back,
     Reconnect,
+    EndTheSending,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1297,6 +1298,7 @@ impl Way {
             WayOn::Reopen => Action::Request(reopen(view?)?),
             WayOn::Back => Action::Request(Request::History { step }),
             WayOn::Reconnect => Action::Reconnect,
+            WayOn::EndTheSending => Action::EndTheSending,
         };
         Some(Self {
             on,
@@ -1334,7 +1336,8 @@ impl Card {
     fn of(state: &UiState, has_picture: bool) -> Option<Card> {
         if let Some(told) = state.told_of_the_files_under_way() {
             let cause = format!("{told}。送り終わるまで、ページは操作できません。");
-            return Some(Card::stopped("ファイルを送っています", cause, [None, None]));
+            let ways = [None, Some(("送信をやめる", WayOn::EndTheSending))];
+            return Some(Card::stopped("ファイルを送っています", cause, ways));
         }
         if let Some(reason) = &state.lost {
             let ways = [Some(("再接続", WayOn::Reconnect)), None];
@@ -1413,7 +1416,6 @@ struct CardWidgets {
     cause: WidgetId,
     browser: WidgetId,
     ways: [WidgetId; 2],
-    end_the_sending: WidgetId,
 }
 
 impl CardWidgets {
@@ -1561,12 +1563,7 @@ impl Preview {
     pub(super) fn rest(&mut self, tree: &UiTree) -> Vec<Action> {
         let has_the_focus = tree.focused() == Some(self.area);
         self.focused_before_the_rest = has_the_focus.then_some(self.display.live);
-        let composes = !self.display.pointer.borrow().composition.is_empty();
-        let told = self.display.pointer.borrow_mut().rest();
-        if composes {
-            self.end_the_session_of_the_input_method();
-        }
-        for_the_page(told)
+        for_the_page(self.display.pointer.borrow_mut().rest())
     }
 
     fn receive(&mut self, decoded: Result<(FrameMeta, Rgba)>) -> Option<u64> {
@@ -2048,7 +2045,6 @@ impl Preview {
             .filter(|_| rests || !self.still.is_wanted());
         tree.set_hidden(self.stage, card.is_some());
         tree.set_hidden(self.card_widgets.panel, card.is_none());
-        tree.set_hidden(self.card_widgets.end_the_sending, !rests);
         if !rests
             && self.focused_before_the_rest.take() == Some(self.display.live)
             && tree.focused().is_none()
@@ -2069,10 +2065,8 @@ impl Preview {
             say(tree, widgets.cause, &card.cause);
             tree.set_hidden(widgets.cause, card.cause.is_empty());
             let searches = card.ways[0].is_some_and(|(_, way)| way == WayOn::Search);
-            tree.set_hidden(
-                widgets.browser,
-                !searches || state.host_without_its_noa().is_some(),
-            );
+            let takes_a_path = searches && state.host_without_its_noa().is_none();
+            tree.set_hidden(widgets.browser, !takes_a_path);
             for (button, way) in widgets.ways.into_iter().zip(card.ways) {
                 tree.set_hidden(button, way.is_none());
                 if let Some((label, _)) = way {
@@ -2219,10 +2213,7 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
     let row = tree.insert(Some(content), Container::row().gap(gap));
     let ways = [Emphasis::Primary, Emphasis::Normal]
         .map(|strength| tree.insert(Some(row), emphasis::button("", strength)));
-    let end_the_sending = tree.insert(
-        Some(row),
-        emphasis::button("送信をやめる", Emphasis::Normal).cancel_button(true),
-    );
+    tree.add_shortcut(Shortcut::key(Key::Escape), panel);
     tree.set_hidden(panel, true);
     CardWidgets {
         panel,
@@ -2230,7 +2221,6 @@ fn build_card(tree: &mut UiTree, parent: WidgetId) -> CardWidgets {
         cause,
         browser,
         ways,
-        end_the_sending,
     }
 }
 
@@ -2384,6 +2374,9 @@ impl Panel for Preview {
             self.go_on_with_another_comment();
             return self.ask_again_about_the_pick(state);
         }
+        if source == widgets.panel && state.told_of_the_files_under_way().is_some() {
+            return vec![Action::EndTheSending];
+        }
         if message.downcast_ref::<ButtonClicked>().is_none() {
             return Vec::new();
         }
@@ -2395,9 +2388,6 @@ impl Panel for Preview {
             self.clear_comment(tree);
             self.end_the_mark(tree);
             return Vec::new();
-        }
-        if source == widgets.end_the_sending {
-            return vec![Action::EndTheSending];
         }
         let place = widgets.ways.iter().position(|way| *way == source);
         let action = place.and_then(|place| self.take_way(place));

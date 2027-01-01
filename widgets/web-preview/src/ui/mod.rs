@@ -226,8 +226,8 @@ impl Waiting {
 
 fn leaves_the_page(request: &Request, state: &UiState) -> bool {
     match request {
-        Request::Open { .. } | Request::Restart { .. } => true,
-        Request::TabNew { .. } | Request::TabSelect { .. } => true,
+        Request::Open { .. } | Request::Restart { .. } | Request::TabNew { .. } => true,
+        Request::TabSelect { tab } => state.view.as_ref().is_none_or(|view| view.tab != *tab),
         Request::TabClose { tab } => state.view.as_ref().is_some_and(|view| view.tab == *tab),
         Request::History { step } => *step != HistoryStep::Stop,
         _ => false,
@@ -762,7 +762,7 @@ impl WebPreview {
 
     fn sync(&mut self, text: &mut TextStore) {
         let carried = self.state.carried.as_ref();
-        if carried.is_some_and(|carried| carried.from != self.state.document()) {
+        if carried.is_some_and(|carried| !carried.is_still_for(self.state.page())) {
             self.end_what_is_carried(match self.state.view {
                 Some(_) => "ページが変わりました",
                 None => "接続が切れました",
@@ -1444,7 +1444,7 @@ impl WebPreview {
         self.state.carried = Some(Carried {
             request,
             errand: Errand::start(noa, cargo, self.state.wake.clone()),
-            from: self.state.document(),
+            from: self.state.page().cloned(),
         });
     }
 
@@ -1468,12 +1468,12 @@ impl WebPreview {
     }
 
     fn give_what_was_carried(&mut self) {
-        let mut paths = None;
-        let arrived = self.state.carried.take_if(|carried| {
-            paths = carried.errand.poll();
-            paths.is_some()
-        });
-        let (Some(Carried { mut request, .. }), Some(paths)) = (arrived, paths) else {
+        let changes = [Waiting::Resize, Waiting::Appearance, Waiting::Trial];
+        let is_changing = changes.iter().any(|change| self.pending.has(*change));
+        let carried = self.state.carried.as_ref().filter(|_| !is_changing);
+        let paths = carried.and_then(|carried| carried.errand.poll());
+        let carried = self.state.carried.take_if(|_| paths.is_some());
+        let (Some(Carried { mut request, .. }), Some(paths)) = (carried, paths) else {
             return;
         };
         match paths {

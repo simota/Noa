@@ -13,12 +13,15 @@ use tempfile::TempDir;
 use web_preview::bridge;
 use web_preview::client::Link;
 use web_preview::frame::encode_png;
-use web_preview::model::{CssRect, FrameMeta, FrozenFrame, ImageFormat, Mark};
+use web_preview::model::{
+    Colors, CssRect, FrameMeta, FrozenFrame, ImageFormat, Mark, TabView, Viewport,
+};
 use web_preview::outbox::Outbox;
 use web_preview::paths;
 use web_preview::review::{Review, Said};
 use web_preview::service::Server;
 use web_preview::session::{Answer, Origin, Session};
+use web_preview::steps::StepsGlance;
 use web_preview::wire::{HistoryStep, InputEvent};
 
 use super::tests::plain_view;
@@ -39,6 +42,52 @@ struct FarState {
     requests: Vec<Request>,
     watchers: Vec<Arc<Outbox>>,
     feedback: Feedback,
+    keeps_resizes_waiting: bool,
+    waiting_resizes: Vec<(Viewport, Sender<Result<Answer>>)>,
+}
+
+impl FarState {
+    fn change(&mut self, change: impl FnOnce(&mut SessionView)) {
+        change(&mut self.view);
+        self.view.revision += 1;
+        if let Some(outbox) = self.watchers.last() {
+            outbox.put_session(self.view.clone());
+        }
+    }
+
+    fn resize(&mut self, viewport: Viewport) -> Reply {
+        self.change(|view| view.viewport = viewport);
+        Reply::Session(Box::new(self.view.clone()))
+    }
+
+    fn reply(&mut self, request: &Request) -> Result<Reply> {
+        Ok(match request.inside() {
+            Request::Attach => Reply::Session(Box::new(self.view.clone())),
+            Request::FeedbackList => Reply::Feedback(self.feedback.clone()),
+            Request::FeedbackPrompt => Reply::Prompt(PromptDraft {
+                revision: self.feedback.revision,
+                text: PROMPT.into(),
+                screenshots: Vec::new(),
+                shortened: false,
+            }),
+            Request::SetViewport { viewport } => self.resize(*viewport),
+            Request::Resize { width, height } => {
+                let last = self.view.viewport;
+                let (width, height) = (width.unwrap_or(last.width), height.unwrap_or(last.height));
+                self.resize(Viewport::custom(width, height)?)
+            }
+            Request::History {
+                step: HistoryStep::Stop,
+            } => {
+                self.change(|view| (view.live, view.load) = (view.live + 1, Load::Loaded));
+                Reply::Done
+            }
+            Request::Input { live, .. } if *live != self.view.live => {
+                return Err(Error::new(ErrorCode::Conflict, "画面が変わりました"));
+            }
+            _ => Reply::Done,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -50,24 +99,32 @@ impl FarSession {
     }
 
     fn change(&self, change: impl FnOnce(&mut SessionView)) {
+        self.state().change(change);
+    }
+
+    fn answer_the_resize(&self, is_done: bool) {
         let mut state = self.state();
-        change(&mut state.view);
-        state.view.revision += 1;
-        if let Some(outbox) = state.watchers.last() {
-            outbox.put_session(state.view.clone());
-        }
+        let (viewport, answer) = state.waiting_resizes.pop().unwrap();
+        let reply = match is_done {
+            true => Ok(state.resize(viewport)),
+            false => Err(Error::new(ErrorCode::Unavailable, "変更できませんでした")),
+        };
+        let blob = Vec::new();
+        answer
+            .send(reply.map(|reply| Answer { reply, blob }))
+            .unwrap();
     }
 
     fn show(&self, seq: u64) {
+        let state = self.state();
         let meta = FrameMeta {
             seq,
             format: ImageFormat::Png,
             css_width: SHOT.0.into(),
             css_height: SHOT.1.into(),
             frozen: None,
-            live: 1,
+            live: state.view.live,
         };
-        let state = self.state();
         let outbox = state.watchers.last().unwrap();
         outbox.put_frame(meta, Arc::new(picture(seq as u8)));
     }
@@ -92,21 +149,19 @@ impl FarSession {
 impl Session for FarSession {
     fn submit(&self, request: Request, _origin: Origin) -> Receiver<Result<Answer>> {
         let mut state = self.state();
-        let reply = match &request {
-            Request::Attach => Reply::Session(Box::new(state.view.clone())),
-            Request::FeedbackList => Reply::Feedback(state.feedback.clone()),
-            Request::FeedbackPrompt => Reply::Prompt(PromptDraft {
-                revision: state.feedback.revision,
-                text: PROMPT.into(),
-                screenshots: Vec::new(),
-                shortened: false,
-            }),
-            _ => Reply::Done,
-        };
-        state.requests.push(request);
         let (answer, answered) = mpsc::channel();
+        state.requests.push(request.clone());
+        if let Request::SetViewport { viewport } = request
+            && state.keeps_resizes_waiting
+        {
+            state.waiting_resizes.push((viewport, answer));
+            return answered;
+        }
         let blob = Vec::new();
-        answer.send(Ok(Answer { reply, blob })).unwrap();
+        let reply = state.reply(&request);
+        answer
+            .send(reply.map(|reply| Answer { reply, blob }))
+            .unwrap();
         answered
     }
 
@@ -138,6 +193,7 @@ struct Far {
     session: FarSession,
     lines: Arc<Mutex<Vec<UnixStream>>>,
     _server: Server,
+    size: Size,
     screen: WebPreview,
     text: TextStore,
     woken: Receiver<()>,
@@ -192,6 +248,8 @@ impl Far {
             requests: Vec::new(),
             watchers: Vec::new(),
             feedback,
+            keeps_resizes_waiting: false,
+            waiting_resizes: Vec::new(),
         })));
         let server = Server::start(Arc::new(session.clone()), &service).unwrap();
         let listener = UnixListener::bind(&far).unwrap();
@@ -212,6 +270,7 @@ impl Far {
             session,
             lines,
             _server: server,
+            size: WINDOW,
             screen: WebPreview::far(host, link, true, wake),
             text: TextStore::new(Default::default()),
             woken,
@@ -224,7 +283,7 @@ impl Far {
         let deadline = Instant::now() + LONG;
         loop {
             self.screen.woken(&mut self.text);
-            self.screen.prepare(WINDOW, &mut self.text);
+            self.screen.prepare(self.size, &mut self.text);
             if holds(self) {
                 return;
             }
@@ -243,18 +302,22 @@ impl Far {
 
     fn send(&mut self, event: Event) {
         self.screen.dispatch(event, &mut self.text);
-        self.screen.prepare(WINDOW, &mut self.text);
+        self.screen.prepare(self.size, &mut self.text);
     }
 
     fn press_the_page(&mut self) {
         self.press_in(self.page());
     }
 
-    fn press(&mut self, label: &str) {
-        let button = self.shown(|tree, id| {
+    fn button(&self, label: &str) -> Option<WidgetId> {
+        self.shown(|tree, id| {
             let button = tree.get::<Button>(id);
             button.is_some_and(|button| button.label() == label)
-        });
+        })
+    }
+
+    fn press(&mut self, label: &str) {
+        let button = self.button(label);
         self.press_in(self.screen.tree.window_rect(button.unwrap()).unwrap());
     }
 
@@ -319,7 +382,7 @@ impl Far {
         let pos = Point::new(middle.x + right, middle.y);
         self.send(Event::PointerMove { pos });
         self.screen.tree.animate(1.0, &mut self.text);
-        self.screen.prepare(WINDOW, &mut self.text);
+        self.screen.prepare(self.size, &mut self.text);
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -355,19 +418,31 @@ impl Far {
     }
 
     fn press_from_the_keyboard(&mut self, label: &str) {
-        let button = self.shown(|tree, id| {
-            let button = tree.get::<Button>(id);
-            button.is_some_and(|button| button.label() == label)
-        });
-        self.press_space_on(button.unwrap());
+        self.press_space_on(self.button(label).unwrap());
     }
 
     fn press_space_on(&mut self, control: WidgetId) {
+        self.press_on(control, Key::Space);
+    }
+
+    fn press_on(&mut self, control: WidgetId, key: Key) {
         self.screen.tree.set_focus(Some(control));
-        self.send(Event::KeyDown {
-            key: Key::Space,
-            modifiers: Modifiers::default(),
+        let modifiers = Modifiers::default();
+        self.send(Event::KeyDown { key, modifiers });
+    }
+
+    fn choose_for_the_page(&mut self, id: u64, file: PathBuf) {
+        self.session.change(|view| {
+            view.file_chooser = Some(FileChooser {
+                id,
+                multiple: false,
+                is_for_the_window: true,
+            });
         });
+        self.until(|window| window.screen.chooser_to_show.is_some());
+        assert_eq!(self.screen.take_file_dialogs().len(), 1);
+        let chosen = FileDialogResult::Opened(vec![file]);
+        self.screen.file_dialog_finished(chosen, &mut self.text);
     }
 
     fn row_of(&self, title: &str) -> Option<WidgetId> {
@@ -761,6 +836,19 @@ fn the_button_and_escape_end_a_sending() {
         },
         why,
     );
+    ends_the_sending(
+        |window| {
+            window.size = Size::new(800.0, 860.0);
+            window.until(|window| window.screen.layout == Some(Layout::Only(Pane::Page)));
+            window.press_on(window.screen.pane_switch, Key::ArrowRight);
+            assert!(window.screen.tree.is_hidden(window.screen.page_pane));
+            assert!(window.says("large.bin ほか 1 件を studio へ送っています"));
+            window.send(key(Key::Escape));
+            assert!(window.screen.state.carried.is_none());
+            window.size = WINDOW;
+        },
+        why,
+    );
 }
 
 #[test]
@@ -843,26 +931,147 @@ fn a_lost_connection_ends_a_sending() {
 }
 
 #[test]
+fn a_change_of_what_lies_under_a_dropped_file_ends_its_sending() {
+    let why = "ページが変わりました";
+    let viewport = Viewport::MOBILE;
+    ends_the_sending(
+        |window| asks(window, Request::SetViewport { viewport }),
+        why,
+    );
+    let (width, height) = (Some(390), None);
+    ends_the_sending(
+        |window| asks(window, Request::Resize { width, height }),
+        why,
+    );
+    ends_the_sending(
+        |window| {
+            window.session.change(|view| view.load = Load::Loading);
+            window.until(|window| window.button("中止").is_some());
+            window.press("中止");
+        },
+        why,
+    );
+    let changes: [fn(&mut SessionView); 3] = [
+        |view| view.appearance.colors = Colors::Dark,
+        |view| {
+            view.trial = Some(Trial {
+                annotation: 1,
+                option: 1,
+                values: Vec::new(),
+            });
+        },
+        |view| {
+            view.steps = Some(StepsGlance {
+                revision: 0,
+                replaying: Some(Replayed { done: 1, of: 2 }),
+            });
+        },
+    ];
+    for change in changes {
+        ends_the_sending(|window| window.session.change(change), why);
+    }
+}
+
+#[test]
+fn a_stored_file_waits_for_the_answer_to_a_resize() {
+    for is_done in [true, false] {
+        let host = FakeHost::connected();
+        let mut window = Far::reaching(&host, Feedback::default());
+        let file = window.file("a.png");
+        host.desk.hold();
+        window.drop_on_the_page(vec![file]);
+        window.session.state().keeps_resizes_waiting = true;
+        let viewport = Viewport::MOBILE;
+        asks(&mut window, Request::SetViewport { viewport });
+        window.until(|window| !window.session.state().waiting_resizes.is_empty());
+        host.desk.let_go();
+        window.until(|_| {
+            let is_stored = host.desk.stored.lock().unwrap().len() == 1;
+            is_stored && *host.desk.connections.lock().unwrap() == 0
+        });
+        window.screen.woken(&mut window.text);
+        assert!(window.says("a.png を studio へ送っています"));
+        assert!(window.dropped().is_empty());
+        window.session.answer_the_resize(is_done);
+        window.until(|window| window.screen.state.carried.is_none());
+        if is_done {
+            assert!(window.says("ページが変わりました。a.png はページに渡していません"));
+            window.shows(40);
+            window.press_the_page();
+            window.until(|window| window.session.inputs().len() >= 2);
+            assert!(window.dropped().is_empty());
+        } else {
+            window.until(|window| !window.dropped().is_empty());
+        }
+    }
+}
+
+#[test]
 fn the_rest_of_the_window_works_while_a_file_is_on_its_way() {
     let host = FakeHost::connected();
     let mut window = Far::reaching(&host, Feedback::default());
+    let tab = |id: u64| TabView {
+        id,
+        opener: None,
+        is_active: id == 0,
+        is_frozen: false,
+        is_down: false,
+        url: String::new(),
+        title: String::new(),
+        load: Load::Loaded,
+        viewport: Viewport::DESKTOP,
+        connection: Default::default(),
+        appearance: Default::default(),
+    };
+    window
+        .session
+        .change(|view| view.tabs = vec![tab(0), tab(9)]);
+    window.until(|window| window.screen.state.view.as_ref().unwrap().tabs.len() == 2);
     let file = window.file("a.png");
     host.desk.hold();
     window.drop_on_the_page(vec![file]);
     window.screen.show_tab(FEEDBACK_TAB);
-    let step = HistoryStep::Stop;
-    let (width, height) = (Some(390), None);
+    window.send(with_command('1'));
+    let is_chosen_again = |request: &Request| *request == Request::TabSelect { tab: 0 };
+    window.until(|window| window.session.was_asked(is_chosen_again));
+    let viewport = Viewport::DESKTOP;
+    let (width, height) = (None, None);
     for request in [
+        Request::SetViewport { viewport },
         Request::Resize { width, height },
-        Request::History { step },
         Request::TabClose { tab: 9 },
     ] {
         asks(&mut window, request.clone());
         window.until(|window| window.session.was_asked(|asked| *asked == request));
     }
+    window.until(|window| !window.screen.pending.has(Waiting::Resize));
     assert!(window.says("a.png を studio へ送っています"));
     host.desk.let_go();
     window.until(|window| !window.dropped().is_empty());
+}
+
+#[test]
+fn a_chosen_file_outlives_a_resize_and_a_stop() {
+    let host = FakeHost::connected();
+    let mut window = Far::reaching(&host, Feedback::default());
+    let file = window.file("a.png");
+    host.desk.hold();
+    window.choose_for_the_page(7, file);
+    let step = HistoryStep::Stop;
+    let (width, height) = (Some(390), None);
+    for request in [Request::Resize { width, height }, Request::History { step }] {
+        asks(&mut window, request.clone());
+        window.until(|window| window.session.was_asked(|asked| *asked == request));
+    }
+    window.until(|window| window.screen.state.view.as_ref().unwrap().live == 2);
+    assert!(window.says("a.png を studio へ送っています"));
+    host.desk.let_go();
+    window.until(|window| !window.given().is_empty());
+    let upload = Request::Upload {
+        to: UploadTo::Chooser(7),
+        files: vec!["/stored/1/a.png".into()],
+    };
+    assert_eq!(window.given(), [upload]);
 }
 
 #[test]
@@ -920,20 +1129,7 @@ fn chosen_files_go_to_the_chooser_by_the_paths_of_the_host() {
     let mut host = FakeHost::connected();
     let mut window = Far::reaching(&host, Feedback::default());
     let file = window.file("a.png");
-    let choose = |window: &mut Far, id: u64| {
-        window.session.change(|view| {
-            view.file_chooser = Some(FileChooser {
-                id,
-                multiple: false,
-                is_for_the_window: true,
-            });
-        });
-        window.until(|window| window.screen.chooser_to_show.is_some());
-        assert_eq!(window.screen.take_file_dialogs().len(), 1);
-        let chosen = FileDialogResult::Opened(vec![file.clone()]);
-        window.screen.file_dialog_finished(chosen, &mut window.text);
-    };
-    choose(&mut window, 7);
+    window.choose_for_the_page(7, file.clone());
     window.until(|window| !window.given().is_empty());
     let upload = Request::Upload {
         to: UploadTo::Chooser(7),
@@ -942,7 +1138,7 @@ fn chosen_files_go_to_the_chooser_by_the_paths_of_the_host() {
     assert_eq!(window.given(), [upload.clone()]);
 
     host.goes_away();
-    choose(&mut window, 8);
+    window.choose_for_the_page(8, file);
     window.until(|window| window.given().len() == 2);
     let dismissal = Request::DismissChooser { id: 8 };
     assert_eq!(window.given(), [upload, dismissal]);

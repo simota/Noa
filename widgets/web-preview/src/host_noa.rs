@@ -140,9 +140,8 @@ impl HostNoa {
             let name = name_of(file);
             let content = File::open(file).map_err(|error| unreadable_here(&name, &error))?;
             let stored = client.store_file_while(&name, content, &is_wanted);
-            stored
-                .map(PathBuf::from)
-                .map_err(|error| self.not_carried(&name, error))
+            let stored = stored.map_err(|error| self.not_carried(&name, error))?;
+            Ok(stored.into())
         });
         stored.collect()
     }

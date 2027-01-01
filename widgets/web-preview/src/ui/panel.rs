@@ -61,10 +61,23 @@ impl fmt::Display for FarHost {
 pub(crate) struct Carried {
     pub request: Request,
     pub errand: Errand,
-    pub from: Option<(u64, Option<u64>)>,
+    pub from: Option<SessionView>,
 }
 
 impl Carried {
+    pub fn is_still_for(&self, page: Option<&SessionView>) -> bool {
+        let has_a_place = matches!(self.request.inside(), Request::Input { .. });
+        let taker = |view: &SessionView| {
+            let mut size = view.viewport;
+            size.custom = false;
+            let looks = (size, view.appearance, view.trial.clone());
+            let replaying = view.steps.and_then(|steps| steps.replaying);
+            let drawn = has_a_place.then_some((view.live, looks, replaying));
+            (view.tab, view.now.map(|now| now.documents), drawn)
+        };
+        self.from.as_ref().map(taker) == page.map(taker)
+    }
+
     pub fn files(&self) -> Option<String> {
         let Cargo::Files(files) = Cargo::of(&self.request)? else {
             return None;
@@ -119,9 +132,8 @@ impl UiState {
         self.far_host.as_ref().filter(|host| host.noa.is_none())
     }
 
-    pub fn document(&self) -> Option<(u64, Option<u64>)> {
-        let view = self.view.as_ref().filter(|_| has_a_page(self))?;
-        Some((view.tab, view.now.map(|now| now.documents)))
+    pub fn page(&self) -> Option<&SessionView> {
+        self.view.as_ref().filter(|_| has_a_page(self))
     }
 
     pub fn told_of_the_files_under_way(&self) -> Option<String> {

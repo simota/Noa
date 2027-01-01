@@ -33,6 +33,11 @@ pub struct Desk {
 }
 
 impl Desk {
+    pub fn has_worktrees(&self, tops: impl IntoIterator<Item = &'static str>) {
+        let marks = tops.into_iter().map(|top| (format!("{top}/.git"), vec![]));
+        self.files.lock().unwrap().extend(marks);
+    }
+
     pub fn hold(&self) {
         *self.is_held.lock().unwrap() = true;
     }

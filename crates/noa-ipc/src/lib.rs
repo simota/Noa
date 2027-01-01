@@ -20,6 +20,8 @@ pub mod auth;
 pub mod backend;
 pub mod client;
 pub mod error;
+mod file_client;
+pub mod files;
 pub mod layout;
 pub mod protocol;
 pub mod push;
@@ -39,6 +41,8 @@ pub use client::{
     Notification, SendTextOptions,
 };
 pub use error::{ErrorCode, IpcError};
+pub use file_client::FileTransferError;
+pub use files::{CAPABILITY_HOST_FILES_V1, HostFile, HostFileKind, HostFiles};
 pub use layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, ClosingPane, ClosingPaneKind, LayoutApplied,
     LayoutChange, LayoutNode, TabLayout, WindowLayout,

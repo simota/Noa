@@ -921,7 +921,7 @@ impl Client {
         self.request_with_timeout(method, params, CONTROL_REQUEST_TIMEOUT)
     }
 
-    fn request_with_timeout<T: DeserializeOwned>(
+    pub(crate) fn request_with_timeout<T: DeserializeOwned>(
         &mut self,
         method: &str,
         params: impl Serialize,

@@ -124,6 +124,7 @@ use crate::attach::{
 use crate::auth::{Scope, ScopeSet, constant_time_eq};
 use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
+use crate::files::{CAPABILITY_HOST_FILES_V1, HostFiles};
 use crate::layout::{
     ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
 };
@@ -603,6 +604,7 @@ struct Session {
     attach_authority: String,
     attach_leases: HashMap<PaneRef, AttachLease>,
     backend_session: Option<Box<dyn Send>>,
+    files: Option<Box<dyn HostFiles>>,
 }
 
 enum ConnectionRoute {
@@ -933,6 +935,7 @@ fn handle_connection(
                 attach_authority: authority,
                 attach_leases: HashMap::new(),
                 backend_session: None,
+                files: None,
             };
             let result = run_connection_loop(
                 &mut ws,
@@ -1829,6 +1832,15 @@ fn dispatch(
                 require_remote_windows(backend)?;
                 handle_apply_layout(backend, session, req.params)
             }
+            "noa.statFile" | "noa.readFile" | "noa.storeFile" => {
+                let permitted = require_scope(session, Scope::Input);
+                let files = session
+                    .files
+                    .as_deref_mut()
+                    .ok_or_else(|| RpcFail::unknown_method(&req.method))?;
+                permitted?;
+                crate::files::answer(files, &req.method, req.params).map_err(Into::into)
+            }
             // Scope first, as for every other method: an unauthorized caller
             // gets -32003, not param validation details.
             method if method.starts_with("noa.widget.") => {
@@ -1908,6 +1920,7 @@ fn handle_hello(
     session.granted_scopes = requested.intersection(allowed_scopes);
     if session.backend_session.is_none() {
         session.backend_session = Some(backend.open_session());
+        session.files = backend.open_files();
     }
 
     let result = HelloResult {
@@ -1919,6 +1932,7 @@ fn handle_hello(
             .iter()
             .copied()
             .chain(backend.capabilities())
+            .chain(session.files.as_ref().map(|_| CAPABILITY_HOST_FILES_V1))
             .map(str::to_owned)
             .collect(),
     };
@@ -2700,6 +2714,7 @@ mod tests {
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
             backend_session: None,
+            files: None,
         }
     }
 
@@ -3082,6 +3097,7 @@ mod tests {
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
             backend_session: None,
+            files: None,
         }
     }
 

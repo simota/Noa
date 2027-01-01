@@ -19,7 +19,7 @@ pub(crate) struct ViewerDevice {
 }
 
 impl ViewerDevice {
-    pub(super) fn new(name: DeviceName, session: &Arc<()>) -> Self {
+    pub(crate) fn new(name: DeviceName, session: &Arc<()>) -> Self {
         Self {
             name,
             session: Arc::downgrade(session),

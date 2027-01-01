@@ -213,7 +213,7 @@ const LAUNCHABLE_EXTENSIONS: [&str; 26] = [
 /// The resolved target of a `file://` link, or why it must not be opened.
 /// Judges (and returns, for opening) the resolved path: a symlink without an
 /// extension can point at an `.app`, and `open` follows it.
-fn openable_file_link(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn openable_file_link(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let resolved = std::fs::canonicalize(path).map_err(|err| err.to_string())?;
     let metadata = std::fs::metadata(&resolved).map_err(|err| err.to_string())?;
     if launches_when_opened(path, &metadata) || launches_when_opened(&resolved, &metadata) {

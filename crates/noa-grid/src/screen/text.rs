@@ -35,7 +35,7 @@ impl Screen {
         if text.is_empty() || !self.scrollback_enabled || self.cols == 0 {
             return 0;
         }
-        let mut rows = Self::plain_text_rows(text, self.cols);
+        let (mut rows, _) = Self::plain_text_rows(text, self.cols);
         if trailing_wrapped && let Some(last) = rows.last_mut() {
             last.wrapped = true;
         }
@@ -118,7 +118,7 @@ impl Screen {
         dropped
     }
 
-    fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {
+    pub(super) fn plain_text_rows(text: &str, cols: u16) -> (Vec<Row>, usize) {
         let mut staging = Screen::with_scrollback(cols, 1, true);
         staging.set_scrollback_limit_bytes(usize::MAX);
         for character in text.chars() {
@@ -139,7 +139,11 @@ impl Screen {
         if !text.ends_with('\n') {
             rows.push(staging.grid[0].clone());
         }
-        rows
+        let cursor = staging.cursor;
+        (
+            rows,
+            usize::from(cursor.x) + usize::from(cursor.pending_wrap),
+        )
     }
 
     pub fn viewport_offset(&self) -> usize {
@@ -565,7 +569,7 @@ impl Screen {
         })
     }
 
-    fn text_snapshot(&self, selection: Selection) -> crate::SelectionSnapshot {
+    pub(super) fn text_snapshot(&self, selection: Selection) -> crate::SelectionSnapshot {
         let (start, end) = selection.normalized();
         let history_len = self.scrollback_len();
         let stop = end.y.saturating_add(1);

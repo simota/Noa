@@ -1318,11 +1318,17 @@ fn run_acknowledged_loop(
         let repaint_due_in = receiver.repaint_due_in(now);
         if repaint_due_in == Some(Duration::ZERO) {
             match backend.reseed_attach(identity.pane, identity.generation) {
-                Ok(Reseed::Seed { bytes, cols, rows }) => outgoing.push_repaint(
+                Ok(Reseed::Seed {
+                    bytes,
+                    cols,
+                    rows,
+                    clears_history,
+                }) => outgoing.push_repaint(
                     AttachRepaint {
                         seed_bytes: bytes.len() as u64,
                         cols,
                         rows,
+                        clears_history,
                     },
                     &bytes,
                 ),

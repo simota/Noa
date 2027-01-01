@@ -281,7 +281,8 @@ pub struct Screen {
     /// `rows_evicted + history_index` stays valid, and a coordinate below the
     /// current `rows_evicted` denotes content that has scrolled off for good.
     rows_evicted: usize,
-    history_gap_ends_at: Option<usize>,
+    history_gaps: Vec<history_gap::HistoryGap>,
+    history_clears: u64,
     /// Rows scrolled off the top by scrollback-recording full-viewport
     /// scrolls since the last snapshot (`take_scroll_shift`). Lets the
     /// renderer treat such a scroll as a translation of its cached row
@@ -299,6 +300,8 @@ pub(crate) struct TrackedCopyModePoints {
 }
 mod edit;
 mod history_gap;
+pub(crate) use history_gap::FetchedHistory;
+pub use history_gap::{HistoryAtRepaint, HistoryExtent, suffix_prefix_overlap};
 mod line_batch;
 mod print;
 mod reflow;
@@ -349,7 +352,8 @@ impl Screen {
             coordinate_generation: 0,
             scroll_shift: 0,
             rows_evicted: 0,
-            history_gap_ends_at: None,
+            history_gaps: Vec::new(),
+            history_clears: 0,
             last_printed: None,
         }
     }

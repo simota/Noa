@@ -155,6 +155,7 @@ impl IpcBackend for TestBackend {
             bytes,
             cols: 80,
             rows: 24,
+            clears_history: false,
         })
     }
 
@@ -2163,7 +2164,9 @@ impl RecordViewer {
                 self.shown_records += 1;
                 self.raw.applied(record.len()).unwrap();
             }
-            Some(AttachOutput::Repaint { seed, cols, rows }) => {
+            Some(AttachOutput::Repaint {
+                seed, cols, rows, ..
+            }) => {
                 assert_eq!((cols, rows), (80, 24));
                 let seeded = usize::from_le_bytes(seed[..].try_into().unwrap());
                 assert!(seeded > self.shown_records, "the seed shows nothing new");

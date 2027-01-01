@@ -1037,7 +1037,12 @@ pub struct AttachClient {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AttachOutput {
     Live(Vec<u8>),
-    Repaint { seed: Vec<u8>, cols: u16, rows: u16 },
+    Repaint {
+        seed: Vec<u8>,
+        cols: u16,
+        rows: u16,
+        clears_history: bool,
+    },
 }
 
 impl AttachClient {
@@ -1162,13 +1167,19 @@ impl AttachClient {
             seed_bytes,
             cols,
             rows,
+            clears_history,
         } = *announced;
         match (seed.len() as u64).cmp(&seed_bytes) {
             std::cmp::Ordering::Less => Ok(None),
             std::cmp::Ordering::Equal => {
                 let seed = std::mem::take(seed);
                 self.arriving_repaint = None;
-                Ok(Some(AttachOutput::Repaint { seed, cols, rows }))
+                Ok(Some(AttachOutput::Repaint {
+                    seed,
+                    cols,
+                    rows,
+                    clears_history,
+                }))
             }
             std::cmp::Ordering::Greater => Err(ClientError::Protocol(
                 "attach seed is longer than announced".to_string(),

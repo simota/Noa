@@ -23,7 +23,7 @@ use crate::osc::{
     Notification, Osc52Policy, ProgressCue, ProgressUpdate, PromptClickEvents, TerminalColors,
     TerminalProgress,
 };
-use crate::screen::Screen;
+use crate::screen::{FetchedHistory, HistoryAtRepaint, HistoryExtent, Screen};
 use crate::search::SearchMatch;
 use crate::selection::SelectionPoint;
 use crate::snapshot::{ScrollbackSnapshot, ScrollbackSnapshotInput};
@@ -367,14 +367,29 @@ impl Terminal {
         self.seed_input = seed;
     }
 
-    pub fn repaint_and_keep_history(&mut self, stream: &mut noa_vt::Stream, seed: &[u8]) {
-        let history = self.primary.take_history();
-        self.resets_keep_links = true;
+    pub fn repaint(
+        &mut self,
+        stream: &mut noa_vt::Stream,
+        seed: &[u8],
+        seed_size: GridSize,
+        history: HistoryAtRepaint,
+    ) {
+        let kept = (history == HistoryAtRepaint::Kept).then(|| self.primary.take_history());
+        let size = self.size;
+        if size != seed_size {
+            self.resize(seed_size);
+        }
+        self.resets_keep_links = kept.is_some();
         self.set_seed_input(true);
         stream.feed(seed, self);
         self.set_seed_input(false);
         self.resets_keep_links = false;
-        self.primary.put_history_back_above_a_gap(history);
+        if size != seed_size {
+            self.resize(size);
+        }
+        if let Some(kept) = kept {
+            self.primary.put_history_back_above_a_gap(kept);
+        }
     }
 
     /// Map a printed character through the active character set and
@@ -587,12 +602,34 @@ impl Terminal {
         self.primary.text_below_the_gap()
     }
 
-    pub fn replace_history_above_the_gap(&mut self, text: &str, trailing_wrapped: bool) {
-        if self.primary.has_history_gap() {
-            self.invalidate_grid_coordinate_space();
-            self.primary.discard_history_above_the_gap();
+    pub fn history_clears(&self) -> u64 {
+        self.primary.history_clears()
+    }
+
+    pub fn leave_history_gaps_open(&mut self) {
+        self.primary.forget_history_gaps();
+    }
+
+    pub fn complete_history(
+        &mut self,
+        text: &str,
+        above_the_rows_here: usize,
+        extent: HistoryExtent,
+    ) {
+        if !self.primary.has_history_gap() {
+            let above = &text[..above_the_rows_here];
+            self.prepend_scrollback_text(above, !above.is_empty() && !above.ends_with('\n'));
+            return;
         }
-        self.prepend_scrollback_text(text, trailing_wrapped);
+        self.invalidate_grid_coordinate_space();
+        let moved = self.primary.fill_history_gaps(FetchedHistory {
+            text,
+            above_the_rows_here,
+            extent,
+        });
+        for mark in &mut self.shell_marks {
+            mark.point.y = mark.point.y.saturating_add_signed(moved);
+        }
     }
 
     /// Serialize the newest rows of the **primary** screen into a

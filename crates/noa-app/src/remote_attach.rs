@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
-use noa_grid::Terminal;
+use noa_grid::{HistoryAtRepaint, HistoryExtent, Terminal, suffix_prefix_overlap};
 use noa_ipc::AttachOutput;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
@@ -1758,7 +1758,15 @@ fn merge_scrollback_snapshot(
     if is_read_above_a_gap(&terminal) {
         return false;
     }
+    if is_blank_at_both_ends(&terminal, snapshot) {
+        terminal.complete_history("", 0, HistoryExtent::Whole);
+        return true;
+    }
     let local = remote_local_text_for_merge(&mut terminal);
+    if snapshot.truncated && local.contains(&snapshot.text) {
+        terminal.leave_history_gaps_open();
+        return true;
+    }
     let overlap = suffix_prefix_overlap(snapshot.text.as_bytes(), local.as_bytes());
     // A short matching prefix can occur by chance in ordinary terminal text.
     // Treat the boundary as synchronized only when the entire local state is
@@ -1767,17 +1775,20 @@ fn merge_scrollback_snapshot(
     if overlap == 0 || (overlap != local.len() && !local.as_bytes()[..overlap].contains(&b'\n')) {
         return false;
     }
-    let unique_end = snapshot.text.len().saturating_sub(overlap);
-    // `push_full_row_text` (the source-side text builder) only inserts `\n`
-    // between rows when the earlier row is *not* soft-wrapped, and terminal
-    // cell text never contains a literal control character (see
-    // `Screen::plain_text_rows`'s `!character.is_control()` filter). So the
-    // byte immediately before the merge boundary unambiguously tells us
-    // whether the last unique row continues into the already-local content:
-    // a `\n` means a hard break, anything else means a soft wrap.
-    let trailing_wrapped = unique_end > 0 && snapshot.text.as_bytes()[unique_end - 1] != b'\n';
-    terminal.replace_history_above_the_gap(&snapshot.text[..unique_end], trailing_wrapped);
+    let above_the_rows_here = snapshot.text.len() - overlap;
+    let extent = if snapshot.truncated {
+        HistoryExtent::NewestPart
+    } else {
+        HistoryExtent::Whole
+    };
+    terminal.complete_history(&snapshot.text, above_the_rows_here, extent);
     true
+}
+
+fn is_blank_at_both_ends(terminal: &Terminal, snapshot: &RemoteScrollbackSnapshot) -> bool {
+    snapshot.text.is_empty()
+        && !snapshot.truncated
+        && terminal.text_below_the_history_gap().is_none()
 }
 
 /// Whether a snapshot that just failed to merge can *ever* merge later, or is
@@ -1829,39 +1840,6 @@ fn retry_pending_scrollback_merge(
     {
         cached.merged = true;
     }
-}
-
-/// Length of the longest suffix of `remote` equal to a prefix of `local`.
-/// Both inputs are UTF-8 text, so a matched suffix starts and ends at valid
-/// character boundaries even though the linear-time scan operates on bytes.
-fn suffix_prefix_overlap(remote: &[u8], local: &[u8]) -> usize {
-    let pattern = &local[..local.len().min(remote.len())];
-    if pattern.is_empty() {
-        return 0;
-    }
-
-    let mut prefix = vec![0; pattern.len()];
-    for index in 1..pattern.len() {
-        let mut matched = prefix[index - 1];
-        while matched > 0 && pattern[index] != pattern[matched] {
-            matched = prefix[matched - 1];
-        }
-        if pattern[index] == pattern[matched] {
-            matched += 1;
-        }
-        prefix[index] = matched;
-    }
-
-    let mut matched = 0;
-    for &byte in remote {
-        while matched > 0 && (matched == pattern.len() || byte != pattern[matched]) {
-            matched = prefix[matched - 1];
-        }
-        if byte == pattern[matched] {
-            matched += 1;
-        }
-    }
-    matched
 }
 
 /// Why [`establish_connection`] gave up before attaching.
@@ -2002,7 +1980,7 @@ where
     let mut last_redraw: Option<Instant> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
     let mut history_due: Option<Instant> = None;
-    let mut size = SizeWithoutHistory::of(terminal.lock().size);
+    let mut size = SizeShown::of(terminal.lock().size);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -2053,14 +2031,14 @@ where
             }
             applied_size = latest_size;
         }
+        let (here, is_read) = {
+            let terminal = terminal.lock();
+            (terminal.size, is_read_above_a_gap(&terminal))
+        };
+        if size.has_changed_to(here) && attach.ask_for_a_repaint().is_err() {
+            return outcome_of_refused_request(attach, shutdown);
+        }
         if !has_merged_history(scrollback, generation) {
-            let (here, is_read) = {
-                let terminal = terminal.lock();
-                (terminal.size, is_read_above_a_gap(&terminal))
-            };
-            if size.has_changed_to(here) && attach.ask_for_a_repaint().is_err() {
-                return outcome_of_refused_request(attach, shutdown);
-            }
             let now = Instant::now();
             if is_read {
                 history_due = history_due.or(Some(now));
@@ -2074,7 +2052,12 @@ where
             }
         }
         match attach.poll_output() {
-            Ok(Some(AttachOutput::Repaint { seed, cols, rows })) => {
+            Ok(Some(AttachOutput::Repaint {
+                seed,
+                cols,
+                rows,
+                clears_history,
+            })) => {
                 let now = Instant::now();
                 heartbeat.record_activity(now);
                 {
@@ -2086,8 +2069,13 @@ where
                     *stream = noa_vt::Stream::new();
                     let seed_size = GridSize::new(cols, rows);
                     size.repainted(seed_size, terminal.lock().size);
-                    feed_seed(terminal, seed_size, notifier, |terminal| {
-                        terminal.repaint_and_keep_history(stream, &seed);
+                    let history = if clears_history {
+                        HistoryAtRepaint::Cleared
+                    } else {
+                        HistoryAtRepaint::Kept
+                    };
+                    feed_seed(terminal, notifier, |terminal| {
+                        terminal.repaint(stream, &seed, seed_size, history);
                     });
                 }
                 history_due = Some(now + CALM_BEFORE_HISTORY);
@@ -2157,12 +2145,12 @@ where
     }
 }
 
-struct SizeWithoutHistory {
+struct SizeShown {
     here: GridSize,
     of_a_repaint_that_was_replaced: Option<(GridSize, GridSize)>,
 }
 
-impl SizeWithoutHistory {
+impl SizeShown {
     fn of(here: GridSize) -> Self {
         Self {
             here,
@@ -2340,28 +2328,18 @@ fn feed_remote_seed<N: ConnectionNotifier>(
     seed_size: GridSize,
     notifier: &N,
 ) {
-    feed_seed(terminal, seed_size, notifier, |terminal| {
-        terminal.set_seed_input(true);
-        stream.feed(seed, terminal);
-        terminal.set_seed_input(false);
+    feed_seed(terminal, notifier, |terminal| {
+        terminal.repaint(stream, seed, seed_size, HistoryAtRepaint::Cleared);
     });
 }
 
 fn feed_seed<N: ConnectionNotifier>(
     terminal: &Arc<Mutex<Terminal>>,
-    seed_size: GridSize,
     notifier: &N,
     feed: impl FnOnce(&mut Terminal),
 ) {
     let mut terminal = terminal.lock();
-    let latest_size = terminal.size;
-    if latest_size != seed_size {
-        terminal.resize(seed_size);
-    }
     feed(&mut terminal);
-    if latest_size != seed_size {
-        terminal.resize(latest_size);
-    }
     let _ = terminal.take_pending_writes();
     let _ = terminal.take_pending_clipboard_reads();
     let _ = terminal.take_pending_clipboard_writes();

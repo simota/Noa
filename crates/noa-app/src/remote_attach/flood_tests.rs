@@ -551,10 +551,161 @@ fn a_window_that_grows_before_the_history_is_back_shows_what_the_host_shows() {
     viewer.leave();
 }
 
+fn colours_of_the_history(terminal: &Mutex<Terminal>) -> Vec<(String, noa_core::Color)> {
+    let terminal = terminal.lock();
+    (0..terminal.primary.scrollback_len())
+        .filter_map(|y| terminal.primary.absolute_row(y))
+        .map(|row| {
+            let text: String = row.cells.iter().map(|cell| cell.ch).collect();
+            (text, row.cells[0].fg)
+        })
+        .collect()
+}
+
+fn wait_until_no_gap_is_left(viewer: &Viewer) {
+    wait_until("the gap in the history is filled", || {
+        !viewer.terminal.lock().has_history_gap()
+    });
+}
+
+#[test]
+fn a_history_longer_than_one_fetch_keeps_its_rows_and_their_colours() {
+    let mut host = HostPane::start();
+    let viewer = host.view();
+    let words = "words ".repeat(10);
+    for part in 0..50 {
+        let lines = (0..100).map(|n| {
+            let n = part * 100 + n;
+            format!("\x1b[3{}m{n:>6} {words}\r\n", n % 8)
+        });
+        host.program.write(lines.collect::<String>().as_bytes());
+        host.wait_until_seen_by(&viewer);
+    }
+    let text = host.terminal.lock().scrollback_text().unwrap();
+    assert!(text.len() > noa_ipc::protocol::DEFAULT_TEXT_MAX_BYTES);
+
+    repaint_with(&mut host, &viewer, "");
+    wait_until_no_gap_is_left(&viewer);
+    assert_eq!(
+        colours_of_the_history(&viewer.terminal)[..4900],
+        colours_of_the_history(&host.terminal)[..4900]
+    );
+    assert_eq!(
+        viewer.terminal.lock().scrollback_text(),
+        host.terminal.lock().scrollback_text()
+    );
+
+    for rows in [30, 45] {
+        viewer.resize_as_the_window_does(GridSize::new(80, rows));
+        host.wait_until_seen_by(&viewer);
+    }
+    wait_until_no_gap_is_left(&viewer);
+    assert_eq!(
+        viewer.terminal.lock().scrollback_text(),
+        host.terminal.lock().scrollback_text()
+    );
+    viewer.leave();
+}
+
+#[test]
+fn a_window_that_grows_while_the_end_of_the_history_is_read_keeps_the_line_that_is_read() {
+    let mut host = HostPane::start();
+    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+    viewer.terminal.lock().set_keeps_view_on_resize(true);
+    viewer.terminal.lock().scroll_viewport_up(2);
+    let top = || row_text(&viewer.terminal.lock(), 0);
+    let read = top();
+    assert_eq!(read, "old 175");
+
+    let missed: String = (0..40).map(|n| format!("missed {n}\r\n")).collect();
+    repaint_with(&mut host, &viewer, &missed);
+    assert_eq!(top(), read);
+    for (cols, rows) in [(80, 30), (100, 36)] {
+        viewer.resize_as_the_window_does(GridSize::new(cols, rows));
+        assert_eq!(top(), read);
+        host.wait_until_seen_by(&viewer);
+        assert_eq!(top(), read);
+    }
+
+    viewer.terminal.lock().scroll_viewport_to_bottom();
+    wait_until_no_gap_is_left(&viewer);
+    assert_eq!(
+        viewer.terminal.lock().scrollback_text(),
+        host.terminal.lock().scrollback_text()
+    );
+    viewer.leave();
+}
+
+#[test]
+fn a_history_that_the_host_cleared_in_dropped_output_goes_here_too() {
+    for (cleared, after) in [
+        ("\x1bc", ""),
+        ("\x1bc", "\r\nbuilt\r\n"),
+        ("\x1b[H\x1b[2J\x1b[3J", "\r\nbuilt\r\n"),
+    ] {
+        let mut host = HostPane::start();
+        let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+        repaint_with(&mut host, &viewer, &format!("{cleared}{after}"));
+        assert_eq!(viewer.history_rows(), 0);
+
+        let after = after.repeat(20);
+        host.program.write(after.as_bytes());
+        host.wait_until_seen_by(&viewer);
+        assert_eq!(
+            viewer.terminal.lock().scrollback_text(),
+            host.terminal.lock().scrollback_text()
+        );
+        viewer.leave();
+    }
+}
+
+#[test]
+fn a_clear_that_the_viewer_has_seen_costs_it_nothing_at_the_next_repaint() {
+    let mut host = HostPane::start();
+    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+    host.program.write(b"\x1b[3J");
+    for n in 0..100 {
+        host.program
+            .write(format!("\x1b[32mseen {n}\r\n").as_bytes());
+    }
+    host.wait_until_seen_by(&viewer);
+    let seen = colours_of_the_history(&viewer.terminal);
+    repaint_with(&mut host, &viewer, "");
+    assert_eq!(colours_of_the_history(&viewer.terminal), seen);
+    viewer.leave();
+}
+
+#[test]
+fn an_empty_history_of_an_empty_host_needs_no_second_fetch() {
+    let nothing = RemoteScrollbackSnapshot {
+        text: String::new(),
+        truncated: false,
+    };
+    let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
+    assert!(merge_scrollback_snapshot(&terminal, &nothing));
+    noa_vt::Stream::new().feed(b"$ ", &mut *terminal.lock());
+    assert!(!merge_scrollback_snapshot(&terminal, &nothing));
+}
+
+#[test]
+fn a_fetch_that_begins_below_the_gap_ends_the_wait_for_it() {
+    let lines: String = (0..100).map(|n| format!("line {n}\r\n")).collect();
+    let mut terminal = Terminal::new(SIZE);
+    noa_vt::Stream::new().feed(lines.as_bytes(), &mut terminal);
+    let newest_part = RemoteScrollbackSnapshot {
+        text: terminal.scrollback_text().unwrap()[300..].to_string(),
+        truncated: true,
+    };
+    let before = terminal.scrollback_text();
+    let terminal = Arc::new(Mutex::new(terminal));
+    assert!(merge_scrollback_snapshot(&terminal, &newest_part));
+    assert_eq!(terminal.lock().scrollback_text(), before);
+}
+
 #[test]
 fn a_repaint_that_cannot_get_the_size_of_the_view_is_asked_for_once() {
     let [host, here] = [(80, 24), (80, 30)].map(|(cols, rows)| GridSize::new(cols, rows));
-    let mut size = SizeWithoutHistory::of(host);
+    let mut size = SizeShown::of(host);
     assert!(!size.has_changed_to(host));
     assert!(size.has_changed_to(here));
     size.repainted(host, here);
@@ -764,14 +915,26 @@ fn last_change_of_the_screen(viewer: &Viewer, shows_the_end: impl Fn(&str) -> bo
 
 #[test]
 fn an_interrupt_stops_a_flood_that_is_seen_over_a_slow_line() {
+    interrupt_over_a_slow_line(
+        "yes \"a line of a program that never stops to write what it does to the screen .\"",
+    );
+}
+
+#[test]
+fn an_interrupt_stops_a_flood_of_one_letter_lines_that_is_seen_over_a_slow_line() {
+    interrupt_over_a_slow_line("yes");
+}
+
+fn interrupt_over_a_slow_line(flood: &str) {
     const TIMES: u32 = 10;
     let pty = noa_pty::Pty::spawn(noa_pty::PtyConfig {
         size: SIZE,
         command: Some(vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "trap : INT; n=0; while :; do yes \"a line of a program that never stops to write what it does to the screen .\"; n=$((n+1)); echo; echo \"stopped $n\"; read line; done"
-                .to_string(),
+            format!(
+                "trap : INT; n=0; while :; do {flood}; n=$((n+1)); echo; echo \"stopped $n\"; read line; done"
+            ),
         ]),
         ..noa_pty::PtyConfig::default()
     })
@@ -779,6 +942,7 @@ fn an_interrupt_stops_a_flood_that_is_seen_over_a_slow_line() {
     let host = HostPane::start_with_input(input_channel_with_budget(pty.writer().budget()));
     let line = Line::to(host.server.port());
     let viewer = host.view_through(line.port);
+    host.program.limit_read_ahead(&pty);
     let HostPane {
         mut program,
         typed,

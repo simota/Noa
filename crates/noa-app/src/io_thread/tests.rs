@@ -1,3 +1,5 @@
+use noa_ipc::{AttachDelivery, AttachOutputError};
+
 use super::*;
 
 fn test_overview_publish() -> OverviewPublish {
@@ -64,6 +66,10 @@ impl ProgramOutput {
         }
     }
 
+    pub(crate) fn limit_read_ahead(&self, pty: &noa_pty::Pty) {
+        self.raw_attach.limit_read_ahead(pty);
+    }
+
     pub(crate) fn write(&mut self, bytes: &[u8]) {
         self.write_batch(bytes, std::iter::empty());
     }
@@ -104,12 +110,16 @@ struct RecordingRawOutput {
 }
 
 impl RawAttachOutput for RecordingRawOutput {
-    fn send_unless_repainted_since(&self, _repaints: u64, bytes: Vec<u8>) -> bool {
+    fn send_unless_repainted_since(
+        &self,
+        _repaints: u64,
+        bytes: Vec<u8>,
+    ) -> Result<AttachDelivery, AttachOutputError> {
         if self.closed.load(Ordering::SeqCst) {
-            return false;
+            return Err(AttachOutputError::Closed);
         }
         self.chunks.lock().push(bytes);
-        true
+        Ok(AttachDelivery::Queued)
     }
 
     fn close(&self) {
@@ -204,10 +214,14 @@ struct BlockingRawOutput {
 }
 
 impl RawAttachOutput for BlockingRawOutput {
-    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
+    fn send_unless_repainted_since(
+        &self,
+        _repaints: u64,
+        _bytes: Vec<u8>,
+    ) -> Result<AttachDelivery, AttachOutputError> {
         self.entered.wait();
         self.release.wait();
-        true
+        Ok(AttachDelivery::Queued)
     }
 
     fn close(&self) {}
@@ -291,7 +305,11 @@ fn raw_attach_late_registration_cannot_replace_a_newer_generation() {
     );
 
     assert!(!newer.closed.load(Ordering::SeqCst));
-    raw_attach.sink().unwrap().send(&raw_attach, b"live");
+    let terminal = Terminal::new(GridSize::new(8, 2));
+    raw_attach
+        .sink(&terminal)
+        .unwrap()
+        .send(&raw_attach, b"live");
     assert_eq!(newer.chunks.lock().as_slice(), &[b"live".to_vec()]);
 }
 
@@ -341,8 +359,12 @@ fn raw_attach_pane_shutdown_rejects_every_later_generation() {
 struct FailedRawOutput;
 
 impl RawAttachOutput for FailedRawOutput {
-    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
-        false
+    fn send_unless_repainted_since(
+        &self,
+        _repaints: u64,
+        _bytes: Vec<u8>,
+    ) -> Result<AttachDelivery, AttachOutputError> {
+        Err(AttachOutputError::Closed)
     }
 
     fn close(&self) {}
@@ -363,7 +385,7 @@ fn raw_attach_backpressure_failure_detaches_the_generation() {
         &raw_attach,
     );
 
-    assert!(raw_attach.sink().is_none());
+    assert!(raw_attach.sink(&terminal.lock()).is_none());
     let (input, _rx) = input_channel();
     assert_eq!(raw_attach.queue_input(9, &input, b"stale"), Err(()));
 }

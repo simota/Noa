@@ -610,7 +610,9 @@ impl Handler for Terminal {
         self.invalidate_grid_coordinate_space();
         let scrollback_limit = self.primary.scrollback_limit_bytes();
         let scrollback_limit_lines = self.primary.scrollback_limit_lines();
+        let history_clears = self.primary.history_clears();
         self.primary = crate::screen::Screen::new(self.size.cols, self.size.rows);
+        self.primary.set_history_clears(history_clears + 1);
         self.primary.set_scrollback_limit_bytes(scrollback_limit);
         self.primary
             .set_scrollback_limit_lines(scrollback_limit_lines);

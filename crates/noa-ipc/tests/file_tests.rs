@@ -131,6 +131,7 @@ impl Drop for Files {
 
 fn host_file(path: &str) -> HostFile {
     HostFile {
+        id: None,
         kind: HostFileKind::File,
         open_refused: path.ends_with(".sh"),
         path: format!("/work/{path}"),
@@ -307,6 +308,19 @@ fn a_stat_answers_what_the_host_found_or_nothing() {
         reply["result"],
         json!({ "file": { "kind": "file", "openRefused": true, "path": "/work/run.sh", "size": 12 } })
     );
+}
+
+#[test]
+fn the_identity_of_a_file_is_told_by_a_host_that_knows_it() {
+    let told = HostFile {
+        id: Some("1.2".to_owned()),
+        ..host_file("run.sh")
+    };
+    let wire = json!({
+        "id": "1.2", "kind": "file", "openRefused": true, "path": "/work/run.sh", "size": 12
+    });
+    assert_eq!(serde_json::to_value(&told).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<HostFile>(wire).unwrap(), told);
 }
 
 #[test]

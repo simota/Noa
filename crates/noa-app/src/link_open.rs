@@ -5,6 +5,7 @@
 
 use std::num::NonZeroU16;
 
+use noa_ipc::HostFile;
 use noa_remote::device::DeviceName;
 
 /// The Cmd+click open target the hover-link machinery resolved: an OSC 8 /
@@ -27,7 +28,7 @@ pub enum LinkTarget {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HostFileLink {
     pub path: String,
-    pub confirmed: Option<String>,
+    pub confirmed: Option<HostFile>,
     pub line: Option<u32>,
     pub column: Option<u32>,
 }

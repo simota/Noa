@@ -272,15 +272,26 @@ impl Surface {
 
     pub(super) fn clicked_mirrored_link(&self, with_osc8: bool) -> Option<LinkTarget> {
         let here = self.pointed_link(with_osc8)?;
-        let is_what_was_hovered = self.host_links.pointed.as_ref() == Some(&here);
+        let hovered = self.host_links.pointed.as_ref();
+        let is_of_host = |(_, pointed): &(HoverLink, Pointed)| match pointed {
+            Pointed::Uri(uri) => {
+                matches!(
+                    uri_target(uri, self.mirrored_from()),
+                    LinkTarget::HostFile(_)
+                )
+            }
+            Pointed::Path { .. } => true,
+        };
+        let has_to_match = is_of_host(&here) || hovered.is_some_and(is_of_host);
+        if has_to_match && hovered != Some(&here) {
+            return None;
+        }
         let (drawn, pointed) = here;
         let is_underlined = self.hover_link == Some(drawn);
         match pointed {
             Pointed::Uri(uri) => {
                 self.hover_link?;
-                let target = uri_target(&uri, self.mirrored_from());
-                let is_of_host = matches!(target, LinkTarget::HostFile(_));
-                (!is_of_host || is_underlined && is_what_was_hovered).then_some(target)
+                (is_underlined || !has_to_match).then(|| uri_target(&uri, self.mirrored_from()))
             }
             Pointed::Path {
                 written,
@@ -289,10 +300,10 @@ impl Surface {
             } => {
                 let file = self.host_links.answers.get(&written)?.file.as_ref()?;
                 let is_shown = is_underlined || file.kind != HostFileKind::File;
-                (is_shown && is_what_was_hovered).then(|| {
+                is_shown.then(|| {
                     LinkTarget::HostFile(HostFileLink {
                         path: written.path,
-                        confirmed: Some(file.path.clone()),
+                        confirmed: Some(file.clone()),
                         line,
                         column,
                     })
@@ -382,12 +393,17 @@ impl HostFileOpener {
         link: HostFileLink,
         editor: FileLinkEditor,
     ) {
-        let path = link.confirmed.as_ref().unwrap_or(&link.path).clone();
+        let confirmed = link.confirmed.as_ref();
+        let path = confirmed.map_or(&link.path, |file| &file.path).clone();
+        let names = [&path[..], confirmed.map_or(&path[..], identity)];
         let mut claim = Claim {
             all: self.under_way.clone(),
             files: Vec::new(),
         };
-        if links.fetches.contains_key(&path) || !claim.takes(&(host.device.clone(), path.clone())) {
+        let is_free = names
+            .iter()
+            .all(|name| claim.takes(&(host.device.clone(), (*name).to_owned())));
+        if links.fetches.contains_key(&path) || !is_free {
             return;
         }
         let wire = Wire::default();
@@ -444,7 +460,9 @@ impl HostFileOpener {
             .stat_file(host.pane_id, &link.path)
             .map_err(client_problem)?
             .ok_or("it is not there")?;
-        if link.confirmed.as_ref().is_some_and(|it| *it != file.path) {
+        let leads_elsewhere =
+            |it: &HostFile| it.path != file.path && identity(it) != identity(&file);
+        if link.confirmed.as_ref().is_some_and(leads_elsewhere) {
             return Err("its path now leads to another file, click it again".to_owned());
         }
         if let Some(refusal) = refusal(&file) {
@@ -454,23 +472,36 @@ impl HostFileOpener {
             .file_name()
             .and_then(|name| FileName::new(name.to_str()?))
             .ok_or("its name is not one of a file")?;
-        let key = (host.device.clone(), file.path);
+        let key = (host.device.clone(), identity(&file).to_owned());
         if !claim.takes(&key) {
             return Ok(None);
         }
-        let version = client.file_version(&key.1).map_err(client_problem)?;
+        let version = client.file_version(&file.path).map_err(client_problem)?;
         let kept = self
             .fetched
             .lock()
             .get(&key)
-            .and_then(|fetched| (fetched.version == version).then(|| fetched.path.clone()));
-        let local = match kept.filter(|kept| is_whole(kept, version.size)) {
-            Some(kept) => kept,
-            None => {
-                let (version, content) = client
-                    .read_versioned_file(&key.1, LARGEST_FILE)
-                    .map_err(transfer_problem)?;
-                let path = keep(&self.temporary, &name, &content)
+            .and_then(|fetched| (fetched.version == version).then(|| fetched.path.clone()))
+            .filter(|kept| is_whole(kept, version.size));
+        let local = match kept {
+            Some(kept) if kept.ends_with(name.as_str()) => kept,
+            kept => {
+                let (version, stored) = match kept {
+                    Some(kept) => (
+                        version,
+                        keep(&self.temporary, &name, |path| {
+                            fs::copy(&kept, path).map(drop)
+                        }),
+                    ),
+                    None => {
+                        let (version, content) = client
+                            .read_versioned_file(&file.path, LARGEST_FILE)
+                            .map_err(transfer_problem)?;
+                        let stored = keep(&self.temporary, &name, |path| write_new(path, &content));
+                        (version, stored)
+                    }
+                };
+                let path = stored
                     .map_err(|error| format!("it could not be stored on this Mac: {error}"))?;
                 let fetched = Fetched {
                     version,
@@ -482,6 +513,10 @@ impl HostFileOpener {
         };
         openable_file_link(&local).map(Some)
     }
+}
+
+fn identity(file: &HostFile) -> &str {
+    file.id.as_deref().unwrap_or(&file.path)
 }
 
 fn refusal(file: &HostFile) -> Option<&'static str> {
@@ -500,21 +535,28 @@ fn is_whole(path: &Path, size: u64) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() == size)
 }
 
-fn keep(temporary: &Path, name: &FileName, content: &[u8]) -> io::Result<PathBuf> {
-    let directory = format!("{DIRECTORY_PREFIX}{:032x}", rand::random::<u128>());
-    let directory = std::path::absolute(temporary)?.join(directory);
-    DirBuilder::new().mode(DIRECTORY_MODE).create(&directory)?;
-    let path = directory.join(name.as_str());
+fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(FILE_MODE)
-        .open(&path)
-        .and_then(|mut file| file.write_all(content))
-        .inspect_err(|_| {
-            log_failure(&path, fs::remove_file(&path));
-            log_failure(&directory, fs::remove_dir(&directory));
-        })?;
+        .open(path)?
+        .write_all(content)
+}
+
+fn keep(
+    temporary: &Path,
+    name: &FileName,
+    fill: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let directory = format!("{DIRECTORY_PREFIX}{:032x}", rand::random::<u128>());
+    let directory = std::path::absolute(temporary)?.join(directory);
+    DirBuilder::new().mode(DIRECTORY_MODE).create(&directory)?;
+    let path = directory.join(name.as_str());
+    fill(&path).inspect_err(|_| {
+        log_failure(&path, fs::remove_file(&path));
+        log_failure(&directory, fs::remove_dir(&directory));
+    })?;
     Ok(path)
 }
 

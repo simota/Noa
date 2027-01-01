@@ -7,6 +7,7 @@ use noa_remote::device::PublicKey;
 use noa_render::{CommandPaletteSnapshot, PaletteRow};
 
 use super::*;
+use crate::link_open::{LinkTarget, uri_target};
 use crate::split_tree::PaneId;
 
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -67,6 +68,7 @@ enum Did {
     Start(String),
     Connect(String),
     Disconnect(String),
+    Forward(String, u16),
     Wake,
     End,
 }
@@ -74,6 +76,7 @@ enum Did {
 struct Hub {
     listed: Vec<(DeviceName, char, bool)>,
     links: HashMap<DeviceName, LinkNow>,
+    forwards: HashMap<u16, Receiver<Result<u16, Reason>>>,
     slots: usize,
     notices: Option<Notices>,
 }
@@ -145,6 +148,13 @@ impl Viewing for Started {
         link.unwrap_or(LinkNow::Down(Reason::NotConnected))
     }
 
+    fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
+        let did = Did::Forward(name.to_string(), port.get());
+        self.0.did.send(did).unwrap();
+        let answer = self.0.hub.lock().forwards.remove(&port.get()).unwrap();
+        Box::new(move || answer.recv().unwrap())
+    }
+
     fn wake(&self) {
         self.0.did.send(Did::Wake).unwrap();
     }
@@ -166,6 +176,7 @@ struct World {
     fake: FakeViewer,
     did: Receiver<Did>,
     events: Receiver<RemoteViewerEvent>,
+    opened: Receiver<String>,
     _directory: TempDir,
 }
 
@@ -177,6 +188,7 @@ impl World {
             hub: Arc::new(Mutex::new(Hub {
                 listed: Vec::new(),
                 links: HashMap::new(),
+                forwards: HashMap::new(),
                 slots: noa_remote::viewer::MAX_CONNECTED,
                 notices: None,
             })),
@@ -198,12 +210,16 @@ impl World {
             other => panic!("{other:?}"),
         });
         let mut viewer = RemoteViewer::with(launch, keep_unused, events_sink);
+        let (opens, opened) = mpsc::channel();
+        let opens = Mutex::new(opens);
+        viewer.open_uri = Arc::new(move |uri| opens.lock().send(uri.to_owned()).unwrap());
         viewer.follow(&config(Some("noa@hub.example"), Some("office")));
         Self {
             viewer,
             fake,
             did,
             events,
+            opened,
             _directory: directory,
         }
     }
@@ -267,6 +283,29 @@ impl World {
                 return error;
             }
         }
+    }
+
+    fn forwards(&self, port: u16) -> Sender<Result<u16, Reason>> {
+        let (answer, answered) = mpsc::channel();
+        self.fake.hub.lock().forwards.insert(port, answered);
+        answer
+    }
+
+    fn clicks(&self, uri: &str) {
+        match uri_target(uri, Some(name("home"))) {
+            LinkTarget::OnDevice(device, url) => self.viewer.open_link(device, url),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn link_events(&self, count: usize) -> Vec<RemoteViewerEvent> {
+        let next = || loop {
+            match self.events.recv_timeout(DEADLINE).unwrap() {
+                RemoteViewerEvent::Changed => {}
+                event => return event,
+            }
+        };
+        std::iter::repeat_with(next).take(count).collect()
     }
 
     fn ends(mut self, expected: &[Did]) {
@@ -737,4 +776,59 @@ fn a_viewer_that_cannot_start_says_why_in_one_line() {
         rows(&menu.snapshot()) == [("no home[31m directory", "", false)]
     });
     viewer.quit().wait();
+}
+
+#[test]
+fn a_link_of_the_host_is_opened_on_the_port_it_is_forwarded_to() {
+    let mut world = World::with_home_approved(NEVER);
+    let _lease = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    let (slow, quick) = (world.forwards(3000), world.forwards(443));
+    world.clicks("http://0.0.0.0:3000/a?b#c");
+    world.clicks("https://localhost/d");
+    world.does(&[
+        Did::Forward("home".to_owned(), 3000),
+        Did::Forward("home".to_owned(), 443),
+    ]);
+    world.viewer.wake();
+    world.does(&[Did::Wake]);
+
+    quick.send(Ok(50_001)).unwrap();
+    let opened = || world.opened.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(opened(), "https://localhost:50001/d");
+    slow.send(Ok(3000)).unwrap();
+    assert_eq!(opened(), "http://localhost:3000/a?b#c");
+    world.ends(&[Did::End]);
+}
+
+#[test]
+fn a_link_that_cannot_be_forwarded_is_not_opened_and_the_reason_is_told() {
+    let mut world = World::with_home_approved(NEVER);
+    let failed = |why: &str| {
+        let text = format!("Port 3000 of home could not be opened: {why}");
+        [RemoteViewerEvent::LinkFailed(text)]
+    };
+    world.clicks("http://localhost:3000/");
+    assert_eq!(world.link_events(1), failed("not connected"));
+
+    let _lease = world.viewer.lease(&name("home")).unwrap();
+    world.does(&[start(), connect("home")]);
+    world
+        .forwards(3000)
+        .send(Err(Reason::ThisDevice("no port\nmore".to_owned())))
+        .unwrap();
+    world.clicks("http://localhost:3000/");
+    assert_eq!(world.link_events(1), failed("no port"));
+
+    world.viewer.follow(&config(None, Some("office")));
+    world.clicks("http://localhost:3000/");
+    assert_eq!(world.link_events(1), failed("not connected"));
+    world.viewer.quit().wait();
+    let left: Vec<_> = world.events.try_iter().collect();
+    assert!(
+        left.iter()
+            .all(|event| *event == RemoteViewerEvent::Changed),
+        "{left:?}"
+    );
+    assert_eq!(world.opened.try_iter().count(), 0);
 }

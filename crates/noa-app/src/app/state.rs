@@ -1926,6 +1926,13 @@ impl Surface {
     pub(super) fn is_remote(&self) -> bool {
         matches!(self.transport, SurfaceTransport::Remote(_))
     }
+
+    pub(super) fn mirrored_from(&self) -> Option<noa_remote::device::DeviceName> {
+        match &self.transport {
+            SurfaceTransport::Remote(remote) => remote.identity.device(),
+            SurfaceTransport::Local(_) => None,
+        }
+    }
 }
 
 /// DECSCUSR `Blinking*` cursor styles toggle visibility on this interval while

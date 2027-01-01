@@ -622,12 +622,12 @@ impl App {
             return Some(
                 match noa_grid::local_file_uri_path(uri).filter(|_| !surface.is_remote()) {
                     Some(path) => LinkTarget::FileUri(path.into()),
-                    None => LinkTarget::Uri(uri.clone()),
+                    None => link_open::uri_target(uri, surface.mirrored_from()),
                 },
             );
         }
         if let Some(url) = line.url_at(cell.x) {
-            return Some(LinkTarget::Uri(url.uri));
+            return Some(link_open::uri_target(&url.uri, surface.mirrored_from()));
         }
         // Same remote gate as `hover_link_target` — a remote pane's paths
         // are another host's files.

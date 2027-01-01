@@ -135,7 +135,7 @@ PermitTTY no
 AllowAgentForwarding no
 AllowStreamLocalForwarding no
 AllowTcpForwarding local
-PermitOpen 127.0.0.1:{port}
+PermitOpen 127.0.0.1:{port} localhost:*
 PermitListen none
 PermitTunnel no
 X11Forwarding no
@@ -302,7 +302,7 @@ mod tests {
             "allowagentforwarding no".to_owned(),
             "allowstreamlocalforwarding no".to_owned(),
             "allowtcpforwarding local".to_owned(),
-            "permitopen 127.0.0.1:61771".to_owned(),
+            "permitopen 127.0.0.1:61771 localhost:*".to_owned(),
             "permitlisten none".to_owned(),
             "permittunnel no".to_owned(),
             "x11forwarding no".to_owned(),

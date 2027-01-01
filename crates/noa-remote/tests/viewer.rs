@@ -1,6 +1,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -523,6 +524,67 @@ impl Viewing {
     fn connect(&self, host: &str) -> Result<(), ConnectError> {
         self.handle.connect(&name(host))
     }
+
+    fn forward(&self, host: &str, port: u16) -> Result<u16, Reason> {
+        let port = NonZeroU16::new(port).unwrap();
+        self.handle.forward(&name(host), port).wait()
+    }
+}
+
+const V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+fn listen_on_one_address(address: IpAddr) -> TcpListener {
+    let other = if address == V4 { V6 } else { V4 };
+    until("a port that is free on both addresses", || {
+        let listener = TcpListener::bind((address, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let is_free = TcpListener::bind((other, port)).is_ok();
+        listener.set_nonblocking(true).unwrap();
+        is_free.then_some(listener)
+    })
+}
+
+fn port_of(listener: &TcpListener) -> u16 {
+    listener.local_addr().unwrap().port()
+}
+
+struct WebServer {
+    port: u16,
+    _serving: Loop,
+}
+
+impl WebServer {
+    fn start(address: IpAddr, page: &'static str) -> Self {
+        let listener = listen_on_one_address(address);
+        let port = port_of(&listener);
+        let serving = Loop::start(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(page.as_bytes());
+            }
+        });
+        Self {
+            port,
+            _serving: serving,
+        }
+    }
+}
+
+fn page(address: IpAddr, port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect((address, port)).ok()?;
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    let mut page = String::new();
+    stream.read_to_string(&mut page).ok()?;
+    Some(page)
+}
+
+fn is_taken(address: IpAddr, port: u16) -> bool {
+    match TcpListener::bind((address, port)) {
+        Ok(_) => false,
+        Err(error) if error.kind() == ErrorKind::AddrInUse => true,
+        Err(error) => panic!("{address}:{port}: {error}"),
+    }
 }
 
 fn greeting(connected: &Connected) -> String {
@@ -832,4 +894,106 @@ fn a_viewer_that_starts_without_its_hub_connects_when_the_hub_is_there() {
     let _host = world.host("home", Conduct::Serves);
     viewing.handle.wake();
     assert_eq!(greeting(&viewing.is_up("home")), "home");
+}
+
+#[test]
+fn a_server_on_either_loopback_address_of_the_host_is_reached_by_both_here() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let _host = world.host("home", Conduct::Serves);
+    let servers = [
+        (WebServer::start(V4, "on 127.0.0.1"), "on 127.0.0.1"),
+        (WebServer::start(V6, "on ::1"), "on ::1"),
+    ];
+    let viewing = world.view();
+    viewing.connect("home").unwrap();
+    let first = viewing.is_up("home");
+    let forward = |server: &WebServer| viewing.forward("home", server.port).unwrap();
+    let locals = servers.each_ref().map(|(server, _)| forward(server));
+    let shows_both = || {
+        for ((server, text), local) in servers.iter().zip(locals) {
+            assert_ne!(local, server.port);
+            for address in [V4, V6] {
+                until("the page of the host", || {
+                    (page(address, local)? == *text).then_some(())
+                });
+            }
+            assert_eq!(forward(server), local);
+        }
+    };
+    shows_both();
+
+    world.kill_the_master_of("noa-home");
+    viewing.is_up_anew("home", &first);
+    shows_both();
+
+    viewing.handle.disconnect(&name("home"));
+    until("the end of every forward", || {
+        let mut ends = locals.iter().flat_map(|&local| [(V4, local), (V6, local)]);
+        (!ends.any(|(address, local)| is_taken(address, local))).then_some(())
+    });
+    assert_eq!(
+        viewing.forward("home", servers[0].0.port),
+        Err(Reason::NotConnected)
+    );
+}
+
+#[test]
+fn a_port_that_was_forwarded_is_not_told_once_its_connection_has_ended() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let _host = world.host("home", Conduct::Serves);
+    let server = WebServer::start(V4, "of the host");
+    let viewing = world.view();
+    viewing.connect("home").unwrap();
+    let first = viewing.is_up("home");
+    let port = NonZeroU16::new(server.port).unwrap();
+    let answered_but_not_read = || {
+        let forwarding = viewing.handle.forward(&name("home"), port);
+        (forwarding, viewing.forward("home", server.port).unwrap())
+    };
+
+    let (before_the_loss, local) = answered_but_not_read();
+    world.kill_the_master_of("noa-home");
+    viewing.is_up_anew("home", &first);
+    assert_eq!(before_the_loss.wait(), Err(Reason::Lost));
+
+    let (before_the_end, same_local) = answered_but_not_read();
+    assert_eq!(same_local, local);
+    viewing.handle.disconnect(&name("home"));
+    let _programs = [V4, V6].map(|address| {
+        until("the port for a program here", || {
+            TcpListener::bind((address, local)).ok()
+        })
+    });
+    assert_eq!(before_the_end.wait(), Err(Reason::Lost));
+}
+
+#[test]
+fn a_forward_has_the_port_of_the_host_unless_a_program_here_has_it() {
+    let world = World::new(&["home"]);
+    world.approve_all();
+    let _host = world.host("home", Conduct::Serves);
+    let viewing = world.view();
+    viewing.connect("home").unwrap();
+    viewing.is_up("home");
+
+    let port = until("a forward on the port of the host", || {
+        let port = port_of(&listen_on_one_address(V4));
+        (viewing.forward("home", port).unwrap() == port).then_some(port)
+    });
+    assert!(is_taken(V4, port) && is_taken(V6, port));
+
+    for address in [V4, V6] {
+        let program = listen_on_one_address(address);
+        let port = port_of(&program);
+        let local = viewing.forward("home", port).unwrap();
+        assert_ne!(local, port);
+        assert!(is_taken(V4, local) && is_taken(V6, local));
+        let other = if address == V4 { V6 } else { V4 };
+        until("the free address of the program's port", || {
+            (!is_taken(other, port)).then_some(())
+        });
+        assert_eq!(program.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
 }

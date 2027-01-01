@@ -851,6 +851,10 @@ impl App {
     }
 
     pub(in crate::app) fn on_remote_viewer_event(&mut self, event: RemoteViewerEvent) {
+        let event = match event {
+            RemoteViewerEvent::LinkFailed(why) => return self.show_error_toast(why),
+            event => event,
+        };
         let Some(window_id) = self.remote_ui.as_ref().map(|session| session.window_id) else {
             return;
         };

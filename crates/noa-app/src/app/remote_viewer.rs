@@ -5,6 +5,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::num::NonZeroU16;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use super::remote_host::Quitting;
 use super::{App, AppConfig};
 use crate::events::{RemoteViewerEvent, UserEvent};
 use crate::ipc_bridge::EventSink;
+use crate::link_open::{LoopbackUrl, open_uri_blocking};
 use crate::remote_attach::{DeviceLink, LinkAccess, LinkWake, PanesHere, RemoteToken};
 use held::HeldLinks;
 pub(super) use menu::{Approval, DeviceChoice, DeviceMenu, UnconnectedPane};
@@ -72,11 +74,23 @@ fn first_line(text: &str) -> String {
     line.chars().filter(|char| !char.is_control()).collect()
 }
 
+type Forwarding = Box<dyn FnOnce() -> Result<u16, Reason> + Send>;
+type OpenUri = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn link_failed(device: &DeviceName, url: &LoopbackUrl, reason: &Reason) -> UserEvent {
+    UserEvent::RemoteViewer(RemoteViewerEvent::LinkFailed(format!(
+        "Port {} of {device} could not be opened: {}",
+        url.port(),
+        sentence(reason)
+    )))
+}
+
 trait Viewing: Send {
     fn devices(&self) -> Result<Vec<Device>, String>;
     fn connect(&self, name: &DeviceName) -> Result<(), Reason>;
     fn disconnect(&self, name: &DeviceName);
     fn link(&self, name: &DeviceName) -> LinkNow;
+    fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding;
     fn wake(&self);
     fn trust_store(&self) -> &TrustStore;
 }
@@ -101,6 +115,11 @@ impl Viewing for HubViewer {
 
     fn link(&self, name: &DeviceName) -> LinkNow {
         self.handle.link(name).into()
+    }
+
+    fn forward(&self, name: &DeviceName, port: NonZeroU16) -> Forwarding {
+        let forwarding = self.handle.forward(name, port);
+        Box::new(move || forwarding.wait())
     }
 
     fn wake(&self) {
@@ -235,12 +254,14 @@ enum Order {
     Approve(DeviceName, Fingerprint),
     Hold(DeviceName, Arc<SharedLink>),
     Release(DeviceName),
+    OpenLink(DeviceName, LoopbackUrl),
     Quit,
 }
 
 struct Worker {
     launch: Launch,
     events: EventSink,
+    open_uri: OpenUri,
     orders: Sender<Order>,
     list: Arc<Mutex<DeviceList>>,
     keep_unused: Duration,
@@ -312,6 +333,7 @@ impl Worker {
                 let end = Instant::now() + self.keep_unused;
                 self.held.release(&name, end);
             }
+            Order::OpenLink(name, url) => self.open_link(name, url),
             Order::Quit => {}
         }
     }
@@ -338,6 +360,25 @@ impl Worker {
                 viewing.disconnect(name);
             }
             self.connect_held();
+        }
+    }
+
+    fn open_link(&self, name: DeviceName, url: LoopbackUrl) {
+        let events = self.events.clone();
+        match &self.viewing {
+            Ok(viewing) => {
+                let forwarding = viewing.forward(&name, url.port());
+                let open_uri = Arc::clone(&self.open_uri);
+                std::thread::spawn(move || match forwarding() {
+                    Ok(local_port) => open_uri(&url.through(local_port)),
+                    Err(reason) => {
+                        events(link_failed(&name, &url, &reason));
+                    }
+                });
+            }
+            Err(reason) => {
+                events(link_failed(&name, &url, reason));
+            }
         }
     }
 
@@ -401,6 +442,7 @@ struct Running {
 pub(super) struct RemoteViewer {
     launch: Option<Launch>,
     events: EventSink,
+    open_uri: OpenUri,
     keep_unused: Duration,
     hub: Option<RemoteHub>,
     running: Option<Running>,
@@ -428,6 +470,7 @@ impl RemoteViewer {
         Self {
             launch: Some(launch),
             events,
+            open_uri: Arc::new(open_uri_blocking),
             keep_unused,
             hub: None,
             running: None,
@@ -472,6 +515,7 @@ impl RemoteViewer {
         let worker = Worker {
             launch,
             events: self.events.clone(),
+            open_uri: Arc::clone(&self.open_uri),
             orders: orders.clone(),
             list: Arc::clone(&self.list),
             keep_unused: self.keep_unused,
@@ -530,6 +574,14 @@ impl RemoteViewer {
 
     pub(super) fn approve(&self, name: DeviceName, fingerprint: Fingerprint) {
         self.order(Order::Approve(name, fingerprint));
+    }
+
+    pub(super) fn open_link(&self, device: DeviceName, url: LoopbackUrl) {
+        if self.running.is_some() {
+            self.order(Order::OpenLink(device, url));
+        } else {
+            (self.events)(link_failed(&device, &url, &Reason::NotConnected));
+        }
     }
 
     pub(super) fn wake(&self) {

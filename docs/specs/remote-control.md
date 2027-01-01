@@ -91,7 +91,7 @@ restrict,command="noa-hub session --device home-mini" ssh-ed25519 AAAA…
 
 1. Noa が `ssh … hub register` を維持する。
 2. 着信すると `ssh -S <ctl> hub accept <id>` を開き、TCP ソケット対を介して `sshd -i` に渡す。
-3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port>`、`ForceCommand Noa +remote session`。
+3. `sshd` の設定は Noa が生成する: 専用ホスト鍵、許可済み端末の公開鍵のみ、`PermitTTY no`、`PermitOpen 127.0.0.1:<remote port> localhost:*`、`ForceCommand Noa +remote session`。`localhost` の全ポートは、ミラーしたペインの `localhost` の URL を開くため（§6.2）。許可した端末はもともとホストのペインで任意のコマンドを実行できるので、ループバックのポートに届いても新しくできることは増えない。ほかのホストへの転送は拒否する。
 4. `+remote session hello` が、ポートとその接続限りのトークンを返す。
 
 ループバックに **remote 専用のリスナー**を足す。理由は接続枠。今の Client Mode は 1 ペインにつき常時 2、接続直後は 3 接続を使い（`server.rs:64`）、全体の上限は 32（`server.rs:23`）なので、16 ペインで尽きる。ビューア側で制御接続をホストごとに 1 本へまとめ、「ペイン数 + 1」にする。

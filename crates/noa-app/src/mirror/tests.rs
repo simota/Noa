@@ -799,8 +799,9 @@ fn a_shown_float_outlasts_the_splits_that_the_host_opens_and_closes() {
 
 #[test]
 fn panes_that_the_host_stops_listing_leave_their_space_until_it_lists_them_again() {
-    let listing = |revision, root, floats: &[HostPaneId]| {
+    let listing = |revision, root: Option<LayoutNode>, floats: &[HostPaneId]| {
         let boards = TabLayout {
+            unlisted_splits: root.is_none(),
             root,
             floats: floats.iter().copied().map(float).collect(),
             ..tab(10, pane(1))

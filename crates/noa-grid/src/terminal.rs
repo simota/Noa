@@ -1122,6 +1122,10 @@ impl Terminal {
         std::mem::take(&mut self.pending_kitty_clipboard)
     }
 
+    pub fn is_inside_a_kitty_clipboard_write(&self) -> bool {
+        self.kitty_clipboard.is_writing()
+    }
+
     pub fn set_serves_clipboard(&mut self, serves: bool) {
         self.serves_clipboard = serves;
     }

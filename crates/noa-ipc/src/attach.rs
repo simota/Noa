@@ -693,12 +693,12 @@ pub enum AttachOutputError {
     TimedOut,
 }
 
-pub(crate) struct AttachOutputReceiver {
+pub struct AttachOutputReceiver {
     inner: Arc<OutputInner>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AttachTryRecvError {
+pub enum AttachTryRecvError {
     Empty,
     Closed,
 }
@@ -841,7 +841,7 @@ pub(crate) fn output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
     open_output_channel(None)
 }
 
-pub(crate) fn acknowledged_output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
+pub fn acknowledged_output_channel() -> (AttachOutputSender, AttachOutputReceiver) {
     open_output_channel(Some(Acknowledged::new(Instant::now())))
 }
 

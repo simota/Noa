@@ -1045,6 +1045,46 @@ fn a_string_no_repaint_restores_is_told_by_its_kind() {
     }
 }
 
+#[test]
+fn a_string_no_repaint_restores_ends_with_the_last_byte_of_its_st() {
+    let may_be_inside_the_st = |bytes: &[u8]| {
+        let mut parser = Parser::new();
+        for &b in bytes {
+            parser.advance(b, &mut |_| {});
+        }
+        parser.may_be_inside_the_st_of_a_string_no_repaint_restores()
+    };
+    for string in [
+        &b"\x1b]52;c;YWJj"[..],
+        b"\x1b]5522;type=wdata",
+        b"\x1b]1337;File=:YWJj",
+        b"\x1bPq",
+        b"\x1b_Ga=q",
+    ] {
+        for (end, expected) in [
+            (&b""[..], false),
+            (b"\x1b", true),
+            (b"\x1b\\", false),
+            (b"\x1b[", false),
+            (b"\x1b\x1b", false),
+            (b"\x1b\x18", false),
+            (b"\x1b\\\x1b", false),
+            (b"\x9c\x1b", false),
+        ] {
+            let bytes = [string, end].concat();
+            assert_eq!(may_be_inside_the_st(&bytes), expected, "{bytes:?}");
+        }
+    }
+    for begun in [
+        &b"\x1b"[..],
+        b"\x1b[m\x1b",
+        b"\x1b]2;title\x1b",
+        b"\x1b]52;c;YWJj\x07\x1b",
+    ] {
+        assert!(!may_be_inside_the_st(begun), "{begun:?}");
+    }
+}
+
 // ── Stream ground-state text-run fast path ──────────────────────────
 
 /// What a `Stream`-driven handler received, in order: bulk runs

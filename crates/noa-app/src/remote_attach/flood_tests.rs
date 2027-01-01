@@ -7,8 +7,8 @@ use noa_grid::kitty_clipboard::KittyClipboardRequest;
 use noa_grid::{SelectionPoint, VisibleKittyPlacement};
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::{
-    AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, IpcError, Reseed, Server,
-    ServerConfig, ServerHandle,
+    AttachOutputReceiver, AttachOutputSender, Broadcaster, CAPABILITY_ATTACH_ACKNOWLEDGE, IpcError,
+    Reseed, Server, ServerConfig, ServerHandle, acknowledged_output_channel,
 };
 
 use super::device_tests::{PATIENCE, wait_until};
@@ -822,6 +822,160 @@ fn assert_copies_arrive_once(pieces: &[Vec<u8>], wanted: &[String]) {
     assert!(at_the_host.take_pending_kitty_clipboard().is_empty());
     drop(at_the_host);
     viewer.leave();
+}
+
+struct PaneWithoutSockets {
+    host: Arc<Mutex<Terminal>>,
+    program: ProgramOutput,
+    sent: AttachOutputReceiver,
+    viewer: Arc<Mutex<Terminal>>,
+    viewer_stream: noa_vt::Stream,
+    asked: Recorder,
+    applied_bytes: u64,
+}
+
+impl PaneWithoutSockets {
+    fn start() -> Self {
+        let host = Arc::new(Mutex::new(Terminal::new(SIZE)));
+        host.lock().set_serves_clipboard(false);
+        let tap = RawAttachTap::default();
+        let (output, sent) = acknowledged_output_channel();
+        tap.register_and_seed(1, output, &host.lock()).unwrap();
+        Self {
+            program: ProgramOutput::of(host.clone(), tap),
+            host,
+            sent,
+            viewer: Arc::new(Mutex::new(Terminal::new(SIZE))),
+            viewer_stream: noa_vt::Stream::new(),
+            asked: Recorder::default(),
+            applied_bytes: 0,
+        }
+    }
+
+    fn bytes_that_arrive_of<'a>(&mut self, pieces: impl IntoIterator<Item = &'a [u8]>) -> usize {
+        for piece in pieces {
+            self.program.write(piece);
+        }
+        let mut arrived = 0;
+        while let Ok(bytes) = self.sent.try_recv() {
+            let fed = feed_remote_bytes(&mut self.viewer_stream, &self.viewer, &bytes, &self.asked);
+            self.asked.asks(fed.asks);
+            arrived += bytes.len();
+        }
+        self.applied_bytes += arrived as u64;
+        assert!(self.sent.acknowledge(self.applied_bytes));
+        arrived
+    }
+
+    fn assert_one_copy_arrives<'a>(
+        &mut self,
+        pieces: impl Iterator<Item = &'a [u8]> + Clone,
+        copied: &str,
+        cut: &str,
+    ) {
+        let wanted: usize = pieces.clone().map(<[u8]>::len).sum();
+        let arrived = self.bytes_that_arrive_of(pieces);
+        let writes = std::mem::take(&mut *self.asked.clipboard_writes.lock());
+        let lengths: Vec<usize> = writes.iter().map(String::len).collect();
+        assert!(writes == [copied], "{cut}: {lengths:?}");
+        assert_eq!(arrived, wanted, "{cut}");
+        let mut host = self.host.lock();
+        assert!(host.take_pending_clipboard_writes().is_empty(), "{cut}");
+        assert!(host.take_pending_kitty_clipboard().is_empty(), "{cut}");
+    }
+}
+
+fn assert_a_copy_arrives_once_wherever_it_is_cut(packets: &[Vec<u8>], copied: &str) {
+    const LAST_BYTES_OF_A_PACKET: usize = 64;
+    const CUTS_ELSEWHERE: usize = 200;
+    let copy = packets.concat();
+    let mut near_an_end = std::collections::BTreeSet::new();
+    let mut end = copy.len();
+    for packet in packets.iter().rev().take(3) {
+        near_an_end.extend(end.saturating_sub(LAST_BYTES_OF_A_PACKET).max(1)..end);
+        end -= packet.len();
+    }
+    let mut pane = PaneWithoutSockets::start();
+    for &cut in &near_an_end {
+        let (before, after) = copy.split_at(cut);
+        let in_two = before.chunks(64 * 1024).chain(after.chunks(64 * 1024));
+        pane.assert_one_copy_arrives(in_two, copied, &format!("cut at {cut}"));
+        let (one_byte, after) = after.split_at(1);
+        let around_a_byte = before
+            .chunks(64 * 1024)
+            .chain([one_byte])
+            .chain(after.chunks(64 * 1024));
+        pane.assert_one_copy_arrives(around_a_byte, copied, &format!("only byte {cut}"));
+    }
+    let mut dice = Dice(0x5522);
+    let mut elsewhere = std::collections::BTreeSet::new();
+    while elsewhere.len() < CUTS_ELSEWHERE {
+        let cut = 1 + dice.below(copy.len() - 1);
+        if !near_an_end.contains(&cut) {
+            elsewhere.insert(cut);
+        }
+    }
+    for cut in elsewhere {
+        let (before, after) = copy.split_at(cut);
+        let in_two = before.chunks(64 * 1024).chain(after.chunks(64 * 1024));
+        pane.assert_one_copy_arrives(in_two, copied, &format!("cut at {cut}"));
+    }
+}
+
+#[test]
+fn a_kitty_copy_of_32_packets_arrives_once_wherever_it_is_cut() {
+    const WORDS: usize = 32_426;
+    let data = COPIED.repeat(WORDS);
+    let mut packets = vec![KITTY_COPY_BEGINS.to_vec()];
+    for part in data.as_bytes().chunks(4096) {
+        packets.push(kitty_copied(std::str::from_utf8(part).unwrap()));
+    }
+    assert_eq!(packets.len(), 1 + 32);
+    assert_eq!(packets.concat().len(), 2 * 64 * 1024 + 1);
+    packets.push(KITTY_COPY_ENDS.to_vec());
+    assert_a_copy_arrives_once_wherever_it_is_cut(&packets, &"abc".repeat(WORDS));
+}
+
+#[test]
+fn a_kitty_copy_of_one_packet_arrives_once_wherever_it_is_cut() {
+    let packets = [
+        KITTY_COPY_BEGINS.to_vec(),
+        kitty_copied(&COPIED.repeat(COPIED_TIMES)),
+        KITTY_COPY_ENDS.to_vec(),
+    ];
+    assert_a_copy_arrives_once_wherever_it_is_cut(&packets, &"abc".repeat(COPIED_TIMES));
+}
+
+#[test]
+fn an_osc_52_copy_arrives_once_wherever_it_is_cut_and_however_it_ends() {
+    let data = COPIED.repeat(COPIED_TIMES);
+    let copied = "abc".repeat(COPIED_TIMES);
+    std::thread::scope(|scope| {
+        for end in ["\x07", "\x1b\\"] {
+            let packet = format!("\x1b]52;c;{data}{end}").into_bytes();
+            let copied = &copied;
+            scope.spawn(move || assert_a_copy_arrives_once_wherever_it_is_cut(&[packet], copied));
+        }
+    });
+}
+
+#[test]
+fn output_between_the_packets_of_a_kitty_copy_is_kept_until_the_copy_ends() {
+    let data = kitty_copied(&COPIED.repeat(COPIED_TIMES));
+    let text: &[u8] = b"still copying\r\n";
+    let an_error = kitty_copied("no base64!");
+    for (end, writes) in [(KITTY_COPY_ENDS, 1), (&an_error[..], 0)] {
+        let mut pane = PaneWithoutSockets::start();
+        let pieces = pieces_of(&data);
+        let until_its_end = [KITTY_COPY_BEGINS, text]
+            .into_iter()
+            .chain(pieces.iter().map(Vec::as_slice))
+            .chain([text, text, end]);
+        let wanted: usize = until_its_end.clone().map(<[u8]>::len).sum();
+        let arrived = pane.bytes_that_arrive_of(until_its_end.chain([text]));
+        assert_eq!(arrived, wanted);
+        assert_eq!(pane.asked.clipboard_writes.lock().len(), writes);
+    }
 }
 
 #[test]

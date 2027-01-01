@@ -77,6 +77,7 @@ pub struct Parser {
     /// prints into the grid at the cursor.
     string_utf8_rem: u8,
     strings_no_repaint_restores: u64,
+    escape_ended_a_string_no_repaint_restores: bool,
 }
 
 impl Default for Parser {
@@ -108,6 +109,7 @@ impl Parser {
             utf8_min: 0,
             string_utf8_rem: 0,
             strings_no_repaint_restores: 0,
+            escape_ended_a_string_no_repaint_restores: false,
         }
     }
 
@@ -229,6 +231,14 @@ impl Parser {
                         .iter()
                         .any(|start| start.starts_with(&self.osc) || self.osc.starts_with(start))
             }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn may_be_inside_the_st_of_a_string_no_repaint_restores(&self) -> bool {
+        match self.state {
+            State::Escape => self.escape_ended_a_string_no_repaint_restores,
+            State::DcsEscape | State::ApcEscape => true,
             _ => false,
         }
     }
@@ -825,6 +835,7 @@ impl Parser {
     /// Transition to `new`, running the source state's exit action and the
     /// target state's entry action (OSC end/start, `clear` on escape/CSI entry).
     fn goto<F: FnMut(Action)>(&mut self, new: State, sink: &mut F) {
+        let strings_before = self.strings_no_repaint_restores;
         if self.state == State::OscString {
             let terminator = if std::mem::take(&mut self.osc_bel) {
                 OscTerminator::Bel
@@ -849,7 +860,12 @@ impl Parser {
         // Payload UTF-8 tracking never survives a state change.
         self.string_utf8_rem = 0;
         match new {
-            State::Escape | State::CsiEntry => self.clear(),
+            State::Escape => {
+                self.clear();
+                self.escape_ended_a_string_no_repaint_restores =
+                    self.strings_no_repaint_restores != strings_before;
+            }
+            State::CsiEntry => self.clear(),
             // The buffer always arrives here at capacity 0 (drained by
             // `mem::take` in `finish_dcs`/`finish_apc`, or freed on
             // overflow), so `Vec::with_capacity` — not `clear()` — is what

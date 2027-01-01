@@ -88,6 +88,7 @@ struct RawAttachState {
     active: Option<ActiveAttach>,
     bytes_of_an_unfinished_picture: Option<usize>,
     strings_no_repaint_restores: u64,
+    may_be_inside_the_st_of_a_string_no_repaint_restores: bool,
     read_ahead: Option<ReadAhead>,
 }
 
@@ -214,16 +215,25 @@ impl RawAttachTap {
     /// Clone the currently active generation's sink. Called while the same
     /// Terminal lock that parsed the bytes is still held; sending happens
     /// only after that lock is released.
-    pub(super) fn sink(&self, terminal: &Terminal) -> Option<RawAttachSink> {
+    pub(super) fn sink(&self, terminal: &Terminal, bytes: &[u8]) -> Option<RawAttachSink> {
         let mut state = self.state.lock();
         let ended = self.parser.strings_no_repaint_restores();
         let ended_before = std::mem::replace(&mut state.strings_no_repaint_restores, ended);
+        let inside_an_st = self
+            .parser
+            .may_be_inside_the_st_of_a_string_no_repaint_restores();
+        let inside_an_st_before = std::mem::replace(
+            &mut state.may_be_inside_the_st_of_a_string_no_repaint_restores,
+            inside_an_st,
+        );
         let active = state.active.clone()?;
         let unfinished = terminal.bytes_of_an_unfinished_picture();
         let unfinished_before =
             std::mem::replace(&mut state.bytes_of_an_unfinished_picture, unfinished);
         let holds_the_program = ended != ended_before
+            || inside_an_st_before && bytes.first() == Some(&b'\\')
             || self.parser.may_be_inside_a_string_no_repaint_restores()
+            || terminal.is_inside_a_kitty_clipboard_write()
             || terminal.stores_a_picture()
             || unfinished.is_some() && unfinished != unfinished_before;
         Some(RawAttachSink {

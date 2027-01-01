@@ -39,6 +39,13 @@ impl SharedParser {
             .expect("shared VT parser mutex poisoned")
             .may_be_inside_a_string_no_repaint_restores()
     }
+
+    pub fn may_be_inside_the_st_of_a_string_no_repaint_restores(&self) -> bool {
+        self.0
+            .lock()
+            .expect("shared VT parser mutex poisoned")
+            .may_be_inside_the_st_of_a_string_no_repaint_restores()
+    }
 }
 
 enum ParserStorage {

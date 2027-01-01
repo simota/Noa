@@ -296,7 +296,7 @@ fn raw_attach_late_registration_cannot_replace_a_newer_generation() {
 
     assert!(!newer.closed.load(Ordering::SeqCst));
     let terminal = Terminal::new(GridSize::new(8, 2));
-    let sink = raw_attach.sink(&terminal).unwrap();
+    let sink = raw_attach.sink(&terminal, b"live").unwrap();
     sink.send(&raw_attach, b"live");
     assert_eq!(newer.chunks.lock().as_slice(), &[b"live".to_vec()]);
 }
@@ -422,7 +422,7 @@ fn raw_attach_backpressure_failure_detaches_the_generation() {
         &raw_attach,
     );
 
-    assert!(raw_attach.sink(&terminal.lock()).is_none());
+    assert!(raw_attach.sink(&terminal.lock(), b"stale").is_none());
     let (input, _rx) = input_channel();
     assert_eq!(raw_attach.queue_input(9, &input, b"stale"), Err(()));
 }

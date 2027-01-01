@@ -797,6 +797,10 @@ impl KittyClipboardState {
         self.write = None;
     }
 
+    pub(crate) fn is_writing(&self) -> bool {
+        self.write.is_some()
+    }
+
     /// Handle the OSC body after `5522;`. Immediate replies go to `replies`;
     /// requests for the app to `requests`.
     pub(crate) fn handle(

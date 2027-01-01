@@ -316,12 +316,12 @@ impl TabPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyboardOwner {
+pub(super) enum HeldBy {
     Pane(PaneId),
     Overlay,
 }
 
-impl KeyboardOwner {
+impl HeldBy {
     pub(super) fn is_now_in(
         self,
         was_in: WindowId,
@@ -336,7 +336,7 @@ impl KeyboardOwner {
 
 pub(super) struct HeldFocus {
     pane: PaneId,
-    pub(super) owner: KeyboardOwner,
+    by: HeldBy,
     place: TabPlace,
     #[cfg(target_os = "macos")]
     window: Arc<Window>,
@@ -348,10 +348,10 @@ impl App {
         let state = self.windows.get(&tab)?;
         Some(HeldFocus {
             pane: state.focused_pane,
-            owner: if self.overlay_has_the_keyboard(tab) {
-                KeyboardOwner::Overlay
+            by: if self.overlay_has_the_keyboard(tab) {
+                HeldBy::Overlay
             } else {
-                KeyboardOwner::Pane(state.focused_pane)
+                HeldBy::Pane(state.focused_pane)
             },
             place: TabPlace {
                 tab,
@@ -362,20 +362,35 @@ impl App {
         })
     }
 
+    pub(super) fn end_composition_of_leaving_pane(
+        &mut self,
+        tab: WindowId,
+        pane: PaneId,
+        held: Option<&HeldFocus>,
+    ) {
+        let an_overlay_composes = held.is_some_and(|held| held.by == HeldBy::Overlay);
+        let Some(state) = self.windows.get_mut(&tab) else {
+            return;
+        };
+        if state.focused_pane == pane {
+            let losing_preedit = state.end_pane_preedit(pane);
+            if !(an_overlay_composes || state.background_tab) {
+                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
+            }
+        }
+    }
+
     pub(super) fn keep_held_focus(&mut self, held: HeldFocus) {
         let tab_of = |pane| {
             let mut tabs = self.windows.iter();
             let (tab, _) = tabs.find(|(_, state)| state.surfaces.contains_key(&pane))?;
             Some(*tab)
         };
-        let follows_to = held
-            .owner
-            .is_now_in(held.place.tab, tab_of)
-            .and_then(|tab| {
-                let group = self.windows.get(&tab)?.group;
-                held.place
-                    .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
-            });
+        let follows_to = held.by.is_now_in(held.place.tab, tab_of).and_then(|tab| {
+            let group = self.windows.get(&tab)?.group;
+            held.place
+                .keyboard_follows_pane(TabPlace { tab, group }, cfg!(target_os = "macos"))
+        });
         let Some(tab) = follows_to else {
             return;
         };
@@ -1310,6 +1325,8 @@ pub(super) enum ConfirmAction {
         /// Tabs this review already accepted (kept open while quitting).
         accepted: Vec<WindowId>,
     },
+    /// Tell that a close question was withdrawn, until the next key is in.
+    CloseWithdrawn { goes_to: Option<WindowId> },
 }
 
 /// What a "Review Windows" pass is for.

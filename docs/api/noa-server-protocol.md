@@ -53,7 +53,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 |---------|-------------|
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
-| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply |
+| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to |
 | `attach` | attach / detach / resizePane |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -130,7 +130,7 @@ result: `{"paneId":"8"}`; the created pane's id.
 
 `auto` lets the server choose: with no pane yet spawned with `parentPaneId` equal to `paneId`, it splits `paneId` side-by-side; otherwise it splits the largest such pane along its longer side. When no candidate has room left, the new pane opens in a new tab of the same window instead. Also accepts the spawn extensions below.
 
-`float` opens a floating pane over `paneId` instead of splitting: collapsed to its title strip with `focus:false`, open and focused otherwise. It needs `parentPaneId` (invalid params without it), since `noa.listPanels` lists a float only as an orchestrator's worker; other floats stay out of every listing. A pane holds at most 8 floats; past that the request fails with an internal error. A server older than `float` rejects the value as invalid params.
+`float` opens a floating pane over `paneId` instead of splitting: collapsed to its title strip with `focus:false`, open and focused otherwise. It needs `parentPaneId` (invalid params without it), since `noa.listPanels` lists a float only as an orchestrator's worker; `noa.windows.list` lists every float. A pane holds at most 8 floats; past that the request fails with an internal error. A server older than `float` rejects the value as invalid params.
 
 ### Spawn extensions (newTab / split)
 
@@ -240,7 +240,8 @@ params: `{}` / result: `{"windows":[WindowLayout]}`
 - `tabs` is in tab-bar order. `revision` is an unsigned JSON integer that grows with every change of the window's structure; a change of grid size, title or `operatedBy` keeps it.
 - `operatedBy` names the device that types into the tab. Absent means the host itself.
 - A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
-- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`.
+- `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills, and a collapsed one the size it opens to. The rectangle is the one the host stores: the host draws a float no smaller than its minimum size, which these numbers do not include.
+- `floats` holds every float, also those `noa.listPanels` leaves out. Every pane listed here can be read and attached to; a pane that cannot be attached (one that mirrors another server) is left out, and a split with one side left is replaced by that side. A tab whose splits hold no such pane is listed with its `floats` and no `root`. `split` and `movePane` refuse a floating pane (`-32602`).
 
 #### noa.layout.apply (requires control)
 
@@ -250,14 +251,24 @@ params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","
 |---|---|
 | `setRatio` | `windowId`, `path` (from the root, at most 32 of `"first"` \| `"second"`), `ratio` (0 to 1) |
 | `equalize` | `windowId` |
-| `moveTab` | `windowId`, `by` (signed integer) |
-| `moveTabToNewWindow` | `windowId` |
-| `movePane` | `paneId`, `targetPaneId`, `edge` (`left` \| `right` \| `up` \| `down`) |
+| `moveTab` (also needs `input`) | `windowId`, `by` (signed integer) |
+| `moveTabToNewWindow` (also needs `input`) | `windowId` |
+| `movePane` (also needs `input`) | `paneId`, `targetPaneId`, `edge` (`left` \| `right` \| `up` \| `down`) |
 | `setTitle` | `windowId`, `title` (at most 1024 bytes, or `null` to clear it; required) |
 | `setAutoApprove` | `windowId`, `on` (`true` also needs `input`) |
-| `float` | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
+| `float` (also needs `input`) | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
 | `newTab` / `newWindow` | `fromPaneId` |
 | `split` | `fromPaneId`, `side` (`left` \| `right` \| `up` \| `down`) |
+
+A change is carried out whatever the host has focused. One that does not touch the focused pane leaves the focus, the selected tab, the zoom and the key window of the host alone, so `float.focus-next` and `float.focus-previous` change nothing, and `float.toggle-focus` only collapses a float that covers its board. When the focused pane itself moves, the host's keyboard stays on it: its new tab is selected where its window needs that. When the change hides it, as collapsing a float does, the focus goes where the same local command sends it. No window is raised or activated, and a new or detached window opens behind the others; where the platform cannot focus a window without raising it (all but macOS), a focused pane that leaves its window leaves the keyboard there, on the pane the local command would choose.
+
+`movePane` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
+
+A question about closing a pane, a tab, a window or the app that is open at the host is withdrawn when `noa.layout.apply` carries out any change or `noa.newTab` or `noa.split` adds a pane: nothing closes, and a notice takes its place until the next key, which does nothing else. When the added tab takes the keyboard from the tab that asked, the notice is shown in the added tab. A refused change leaves the question open.
+
+`moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
+
+`revision` in the result is that of `windowGroupId`; when the change left no listed pane in that window, it is that of the window the pane or tab moved to.
 
 `expectedRevision` is required for `setRatio` and optional elsewhere. One that is not the window's current revision returns `-32021` with `"data":{"revision":<current>}`, and nothing changes. A value outside the limits above returns `-32602`; a number JSON cannot hold, such as `1e999`, is a parse error (`-32700`).
 
@@ -387,7 +398,7 @@ Delivers panel-output updates as **only the visible rows that changed, coalesced
 {"jsonrpc":"2.0","method":"noa.layout","params":{"windows":[WindowLayout],"removedWindowGroupIds":["3"],"dropped":false}}
 ```
 
-Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. A newer layout of a window replaces one still queued for the connection. When panes moved between the windows of the queued notification, its other windows are sent together with the newer layout.
+Delivers the whole of each window that changed and the ids of windows that are gone. All three keys are always present. The windows that a pane or tab leaves and comes to arrive in one notification. A newer layout of a window replaces one still queued for the connection. When panes moved between the windows of the queued notification, its other windows are sent together with the newer layout.
 
 With `paneIds` on the subscription, only those panes appear: a split with one visible side is replaced by that side, and a tab whose split panes are all hidden is left out together with its floats. A window the connection knows from `noa.windows.list` or an earlier `noa.layout` is listed in `removedWindowGroupIds` once: when the last of those panes leaves its splits, when the last of them leaves its floats and none is in its splits, or when it closes with one of them. No other window that is gone is listed. The `path` of a `setRatio` counts from the unfiltered tree, which `noa.windows.list` returns.
 
@@ -462,12 +473,13 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32007` | attach conflict (the pane already has a reserved or active attach); from `noa.attach`, `data.takeover` is `true` when the request can be repeated with `takeover`, and `data.holder` is the owner's device name if known; from `noa.resizePane`, `data.takenOver` is `true` when a takeover ended the caller's lease |
 | `-32008` | attach handshake failure |
 | `-32009` | outcome unknown: a UI request got no result within 2 seconds, a widget service request within 4 seconds, or a widget state was published but directory sync failed; the operation may have taken effect |
-| `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written |
-| `-32011` | limit reached: a spawn over its `maxChildren` |
+| `-32010` | not ready: `noa.sendText` with `requirePasteMode` to a pane that has not enabled bracketed paste, or with `refuseShell` to a pane whose foreground process is a plain shell; nothing was written. `noa.windows.list` on a connection the app has not listed its windows for yet: try again |
+| `-32011` | limit reached: a spawn over its `maxChildren`, or a layout change that needs room for one more pane or float |
 | `-32018` | unsupported: the server does not have the capability this method needs |
 | `-32019` | widget conflict: stale revision, changed request payload, another consumer, or incompatible lifecycle |
 | `-32020` | widget instance or owner pane not found |
 | `-32021` | stale layout revision; `data.revision` is the window's current one |
+| `-32022` | busy: something is open at the host in a tab that `movePane` or `moveTabToNewWindow` concerns; nothing changed |
 
 WebSocket close codes: `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 

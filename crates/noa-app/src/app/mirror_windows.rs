@@ -355,7 +355,9 @@ impl MirroredDevice {
         for tab in self.mirror.windows().flat_map(|window| &window.tabs) {
             let operator = Operator::of(tab.operated_by.as_deref(), self.this_device.as_ref());
             let mut panes = Vec::new();
-            split_pane_sizes(&tab.root, &mut panes);
+            if let Some(root) = &tab.root {
+                split_pane_sizes(root, &mut panes);
+            }
             panes.extend(
                 tab.floats
                     .iter()
@@ -744,17 +746,9 @@ impl Desk for AppDesk<'_> {
 
     fn take_pane(&mut self, tab: WindowId, pane: PaneId) -> Option<Surface> {
         self.app.let_go_of_leaving_pane(tab, pane);
-        let an_overlay_composes = self
-            .held
-            .as_ref()
-            .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
+        self.app
+            .end_composition_of_leaving_pane(tab, pane, self.held.as_ref());
         let state = self.app.windows.get_mut(&tab)?;
-        if state.focused_pane == pane {
-            let losing_preedit = state.end_pane_preedit(pane);
-            if !an_overlay_composes {
-                split_ops::reset_ime_for_focus_switch(&state.window, losing_preedit);
-            }
-        }
         if state.mouse_capture_pane == Some(pane) {
             state.mouse_capture_pane = None;
         }

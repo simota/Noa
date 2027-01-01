@@ -39,7 +39,7 @@ fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
         auto_approve: false,
         floats: Vec::new(),
         operated_by: None,
-        root,
+        root: Some(root),
         title: format!("tab {id}"),
         window_id: id.into(),
     }

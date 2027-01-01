@@ -125,7 +125,7 @@ use crate::auth::{Scope, ScopeSet, constant_time_eq};
 use crate::backend::{IpcBackend, PaneRef, SpawnTarget};
 use crate::error::{ErrorCode, IpcError};
 use crate::layout::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutChange, LayoutParams, WindowsListResult,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, LayoutParams, WindowsListResult,
 };
 use crate::protocol::*;
 use crate::push::{
@@ -602,6 +602,7 @@ struct Session {
     granted_scopes: ScopeSet,
     attach_authority: String,
     attach_leases: HashMap<PaneRef, AttachLease>,
+    backend_session: Option<Box<dyn Send>>,
 }
 
 enum ConnectionRoute {
@@ -931,6 +932,7 @@ fn handle_connection(
                 granted_scopes: ScopeSet::empty(),
                 attach_authority: authority,
                 attach_leases: HashMap::new(),
+                backend_session: None,
             };
             let result = run_connection_loop(
                 &mut ws,
@@ -1902,6 +1904,9 @@ fn handle_hello(
     session.hello_done = true;
     let requested = ScopeSet::from_strings(&hello.scopes);
     session.granted_scopes = requested.intersection(allowed_scopes);
+    if session.backend_session.is_none() {
+        session.backend_session = Some(backend.open_session());
+    }
 
     let result = HelloResult {
         protocol_version: PROTOCOL_VERSION,
@@ -2185,7 +2190,7 @@ fn handle_apply_layout(
         return Err(RpcFail::invalid_params());
     }
     let p: ApplyLayoutParams = parse_named_params(params)?;
-    if matches!(p.change, LayoutChange::SetAutoApprove { on: true, .. }) {
+    if p.change.can_turn_auto_approve_on() {
         require_scope(session, Scope::Input)?;
     }
     p.validate()
@@ -2691,6 +2696,7 @@ mod tests {
             granted_scopes: ScopeSet::from_strings(["read", "control", "input"]),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
         }
     }
 
@@ -3072,6 +3078,7 @@ mod tests {
             granted_scopes: ScopeSet::empty(),
             attach_authority: String::new(),
             attach_leases: HashMap::new(),
+            backend_session: None,
         }
     }
 

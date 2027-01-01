@@ -59,7 +59,7 @@ fn tab(id: HostTabId, root: LayoutNode) -> TabLayout {
         auto_approve: false,
         floats: Vec::new(),
         operated_by: None,
-        root,
+        root: Some(root),
         title: format!("tab {id}"),
         window_id: id.into(),
     }
@@ -80,6 +80,10 @@ fn window(id: HostWindowId, revision: u64, tabs: Vec<TabLayout>) -> WindowLayout
     }
 }
 
+fn root(tab: &TabLayout) -> &LayoutNode {
+    tab.root.as_ref().expect("the tab shows a split")
+}
+
 fn node_panes(node: &LayoutNode) -> Vec<HostPaneId> {
     match node {
         LayoutNode::Pane { pane_id, .. } => vec![pane_id.0],
@@ -88,7 +92,7 @@ fn node_panes(node: &LayoutNode) -> Vec<HostPaneId> {
 }
 
 fn all_panes(tab: &TabLayout) -> Vec<HostPaneId> {
-    let mut panes = node_panes(&tab.root);
+    let mut panes = node_panes(root(tab));
     panes.extend(tab.floats.iter().map(|float| float.pane_id.0));
     panes
 }
@@ -315,7 +319,7 @@ fn whole_tree(node: &LayoutNode) -> SplitTree {
 }
 
 fn has_visible_split(tab: &TabLayout, hidden: &BTreeSet<HostPaneId>) -> bool {
-    node_panes(&tab.root)
+    node_panes(root(tab))
         .iter()
         .any(|pane| !hidden.contains(pane))
 }
@@ -339,10 +343,10 @@ fn picture_without(windows: &[WindowLayout], hidden: &BTreeSet<HostPaneId>) -> P
                         )
                     })
                     .collect();
-                let mut tree = whole_tree(&tab.root);
+                let mut tree = whole_tree(root(tab));
                 let mut float_filling_the_tab = None;
                 if has_visible_split(tab, hidden) {
-                    for pane in node_panes(&tab.root) {
+                    for pane in node_panes(root(tab)) {
                         if hidden.contains(&pane) {
                             close_pane(&mut tree, PaneId::new(pane));
                         }
@@ -648,7 +652,7 @@ fn an_older_revision_is_ignored_and_the_same_one_changes_no_structure() {
             },
         ]
     );
-    renamed.root = split(0.5, resized(1), resized(2));
+    renamed.root = Some(split(0.5, resized(1), resized(2)));
     let expected = window(1, 5, vec![renamed.clone()]);
     assert_eq!(bench.mirror.windows().collect::<Vec<_>>(), [&expected]);
 
@@ -660,6 +664,24 @@ fn an_older_revision_is_ignored_and_the_same_one_changes_no_structure() {
             device: None,
         }]
     );
+}
+
+#[test]
+fn auto_approval_is_taken_over_under_the_same_revision() {
+    let mut bench = Bench::showing(vec![window(1, 5, vec![tab(10, pane(1))])]);
+    for on in [true, false] {
+        let update = |on| {
+            let switched = TabLayout {
+                auto_approve: on,
+                ..tab(10, pane(1))
+            };
+            window(1, 5, vec![switched])
+        };
+        assert_eq!(bench.receive(vec![update(on)], &[]), []);
+        assert_eq!(bench.mirror.windows().collect::<Vec<_>>(), [&update(on)]);
+        assert_eq!(bench.replace(vec![update(!on)], INSTANCE), []);
+        assert_eq!(bench.mirror.windows().collect::<Vec<_>>(), [&update(!on)]);
+    }
 }
 
 #[test]
@@ -852,7 +874,7 @@ fn a_float_that_is_revealed_alone_fills_its_tab_and_leaves_the_splits_hidden() {
 
     let mut resized = host[0].clone();
     resized.revision = 2;
-    resized.tabs[0].root = split(0.7, pane(1), pane(2));
+    resized.tabs[0].root = Some(split(0.7, pane(1), pane(2)));
     bench.receive(vec![resized.clone()], &[]);
     assert_eq!(bench.replace(vec![resized.clone()], INSTANCE), []);
     assert_eq!(bench.hidden_panes(), [1, 2, 5]);
@@ -971,6 +993,38 @@ fn revealing_a_window_that_hides_nothing_does_nothing() {
         assert_eq!(bench.mirror.reveal_window(shown_or_unknown), []);
         assert_eq!(bench.hidden_panes(), [1, 3]);
     }
+}
+
+#[test]
+fn a_tab_listed_without_a_split_shows_its_oldest_float() {
+    let mut mirror = mirror();
+    let mut only_floats = tab_with_float(10, pane(1), 2);
+    only_floats.root = None;
+    only_floats.floats.push(float(3));
+
+    let opened = mirror.receive(vec![window(1, 1, vec![only_floats.clone()])], &[]);
+
+    assert_eq!(opened.refused, []);
+    let panes = opened.steps.iter().find_map(|step| match step {
+        Step::OpenTab { panes, .. } => Some(panes),
+        _ => None,
+    });
+    let panes = panes.expect("the tab opens");
+    let local = |pane| mirror.local_pane(pane).unwrap();
+    assert_eq!(panes.tree, SplitTree::leaf(local(2)));
+    assert_eq!(panes.float_filling_the_tab, Some(FloatState::Normal));
+    let over: Vec<_> = panes.floats.iter().map(|float| float.pane).collect();
+    assert_eq!(over, [local(3)]);
+    assert_eq!(mirror.divider_change(10, &[], 0.5), None);
+
+    only_floats.title = "build".into();
+    let renamed = mirror.receive(vec![window(1, 1, vec![only_floats])], &[]);
+    let title = "build".to_string();
+    assert_eq!(renamed.steps, [Step::SetTitle { tab: 10, title }]);
+
+    mirror.hide(2);
+    let closed = mirror.hide(3);
+    assert!(closed.contains(&Step::CloseTab { tab: 10 }));
 }
 
 #[test]
@@ -1343,13 +1397,13 @@ impl Host {
 
     fn take_split_pane(&mut self, dice: &mut Dice) -> Option<HostPaneId> {
         let (window, index) = self.random_tab(dice)?;
-        let mut panes = node_panes(&self.windows[window].tabs[index].root);
+        let mut panes = node_panes(root(&self.windows[window].tabs[index]));
         let taken = panes.remove(dice.below(panes.len()));
         if panes.is_empty() {
             self.windows[window].tabs.remove(index);
             self.windows.retain(|window| !window.tabs.is_empty());
         } else {
-            self.windows[window].tabs[index].root = dice.tree(&panes);
+            self.windows[window].tabs[index].root = Some(dice.tree(&panes));
         }
         Some(taken)
     }
@@ -1357,15 +1411,15 @@ impl Host {
     fn put_split_pane(&mut self, pane: HostPaneId, dice: &mut Dice) {
         let room = self
             .random_tab(dice)
-            .filter(|(window, tab)| node_panes(&self.windows[*window].tabs[*tab].root).len() < 9);
+            .filter(|(window, tab)| node_panes(root(&self.windows[*window].tabs[*tab])).len() < 9);
         let Some((window, index)) = room else {
             let id = self.id();
             self.put_tab(tab(id, dice.tree(&[pane])), dice);
             return;
         };
-        let mut panes = node_panes(&self.windows[window].tabs[index].root);
+        let mut panes = node_panes(root(&self.windows[window].tabs[index]));
         panes.insert(dice.below(panes.len() + 1), pane);
-        self.windows[window].tabs[index].root = dice.tree(&panes);
+        self.windows[window].tabs[index].root = Some(dice.tree(&panes));
     }
 
     fn put_tab(&mut self, tab: TabLayout, dice: &mut Dice) {
@@ -1409,10 +1463,10 @@ impl Host {
                 let (Some(a), Some(b)) = (self.random_tab(dice), self.random_tab(dice)) else {
                     return;
                 };
-                let first = node_panes(&self.windows[a.0].tabs[a.1].root);
-                let second = node_panes(&self.windows[b.0].tabs[b.1].root);
-                self.windows[a.0].tabs[a.1].root = dice.tree(&second);
-                self.windows[b.0].tabs[b.1].root = dice.tree(&first);
+                let first = node_panes(root(&self.windows[a.0].tabs[a.1]));
+                let second = node_panes(root(&self.windows[b.0].tabs[b.1]));
+                self.windows[a.0].tabs[a.1].root = Some(dice.tree(&second));
+                self.windows[b.0].tabs[b.1].root = Some(dice.tree(&first));
             }
             7 => {
                 let Some((window, index)) = self.random_tab(dice) else {
@@ -1451,7 +1505,9 @@ impl Host {
                 let tab = &mut self.windows[window].tabs[index];
                 tab.title = format!("title {}", dice.below(100));
                 tab.operated_by = dice.one_in(2).then(|| "office-mbp".to_string());
-                change_sizes(&mut tab.root, dice);
+                tab.root
+                    .iter_mut()
+                    .for_each(|root| change_sizes(root, dice));
             }
         }
     }
@@ -1490,7 +1546,7 @@ fn structure(window: &WindowLayout) -> Vec<(HostTabId, SplitTree, Vec<FloatLayou
     window
         .tabs
         .iter()
-        .map(|tab| (tab.window_id.0, whole_tree(&tab.root), tab.floats.clone()))
+        .map(|tab| (tab.window_id.0, whole_tree(root(tab)), tab.floats.clone()))
         .collect()
 }
 
@@ -1525,7 +1581,7 @@ fn assert_dividers_translate(
         first: host_first,
         second: host_second,
         ..
-    } = host_node(&host_tab.root, &path)
+    } = host_node(root(host_tab), &path)
     else {
         panic!("{path:?} is not a split of the host");
     };
@@ -1567,7 +1623,7 @@ impl Viewer {
         let was_hidden = self.hidden().contains(&pane);
         self.closed.remove(&pane);
         self.went_with_the_last_split.remove(&pane);
-        if was_hidden && node_panes(&tab.root).contains(&pane) {
+        if was_hidden && node_panes(root(tab)).contains(&pane) {
             for float in &tab.floats {
                 self.went_with_the_last_split.remove(&float.pane_id.0);
             }
@@ -1634,7 +1690,7 @@ fn random_layouts_hides_and_reveals_leave_the_local_windows_equal_to_the_host() 
                     host.tabs().filter(|tab| !tab.floats.is_empty()).collect();
                 if !with_floats.is_empty() {
                     let tab = with_floats[dice.below(with_floats.len())];
-                    for pane in node_panes(&tab.root) {
+                    for pane in node_panes(root(tab)) {
                         viewer.hide(pane, tab);
                         bench.hide(pane);
                     }

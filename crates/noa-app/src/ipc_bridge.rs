@@ -22,11 +22,12 @@ use noa_core::{CellAttrs, Color};
 use noa_grid::{Cell, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
-    Attr, GridResult, IpcBackend, IpcError, PaneRef, Panel, PanelAgent, PanelExit, Row as WireRow,
-    SpawnParams, SpawnTarget, SplitDirection, TextResult, TextSource, TimelineCall, TimelineError,
-    WindowRef, WireId,
+    Attr, GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
+    PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
+    TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
 };
 
+use crate::app::OpenSessions;
 use crate::events::UserEvent;
 use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
@@ -111,6 +112,7 @@ pub(crate) struct IpcShared {
     /// a `Terminal` lock. Shared, so a listing holds this lock only to take a
     /// reference, not to copy every panel.
     pub(crate) panels: Arc<Vec<Panel>>,
+    pub(crate) windows: Option<Arc<Vec<WindowLayout>>>,
     /// `(window_id, pane_id) -> Arc<Mutex<Terminal>>` for the off-main-thread
     /// `getText`/`getGrid` reads (short-held lock, per spec "制約").
     pub(crate) terminals: HashMap<(u64, u64), Arc<Mutex<Terminal>>>,
@@ -304,11 +306,17 @@ pub(crate) enum IpcActionKind {
         target: SpawnTarget,
         params: SpawnParams,
     },
+    ApplyLayout {
+        window_group: WindowRef,
+        expected_revision: Option<u64>,
+        change: LayoutChange,
+    },
 }
 
 pub(crate) enum IpcActionReply {
     Ok,
     NewPane(PaneRef),
+    LayoutApplied(LayoutApplied),
 }
 
 /// The shared pending-request table `UserEvent::IpcAction` resolves against.
@@ -407,6 +415,7 @@ pub(crate) struct AppIpcBackend {
     /// while its store did not open.
     pub(crate) timeline: Option<Arc<crate::timeline::TimelineHandle>>,
     pub(crate) widgets: Option<Arc<crate::widget::WidgetHandle>>,
+    pub(crate) clients: OpenSessions,
 }
 
 impl AppIpcBackend {
@@ -491,16 +500,14 @@ impl IpcBackend for AppIpcBackend {
         require_paste_mode: bool,
         refuse_shell: bool,
     ) -> Result<(), IpcError> {
-        match self.submit(IpcActionKind::SendText {
+        self.submit(IpcActionKind::SendText {
             pane,
             text: text.to_string(),
             paste,
             require_paste_mode,
             refuse_shell,
-        })? {
-            IpcActionReply::Ok => Ok(()),
-            IpcActionReply::NewPane(_) => Ok(()),
-        }
+        })
+        .map(|_| ())
     }
 
     fn focus_pane(&self, pane: PaneRef) -> Result<(), IpcError> {
@@ -510,21 +517,21 @@ impl IpcBackend for AppIpcBackend {
     fn new_tab(&self, window: Option<WindowRef>) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::NewTab { window })? {
             IpcActionReply::NewPane(pane) => Ok(pane),
-            IpcActionReply::Ok => Err(IpcError::Internal("new_tab returned no pane".to_string())),
+            _ => Err(IpcError::Internal("new_tab returned no pane".to_string())),
         }
     }
 
     fn split(&self, pane: PaneRef, direction: SplitDirection) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::Split { pane, direction })? {
             IpcActionReply::NewPane(pane) => Ok(pane),
-            IpcActionReply::Ok => Err(IpcError::Internal("split returned no pane".to_string())),
+            _ => Err(IpcError::Internal("split returned no pane".to_string())),
         }
     }
 
     fn spawn(&self, target: SpawnTarget, params: SpawnParams) -> Result<PaneRef, IpcError> {
         match self.submit(IpcActionKind::Spawn { target, params })? {
             IpcActionReply::NewPane(id) => Ok(id),
-            IpcActionReply::Ok => Err(IpcError::Internal("unexpected reply".to_string())),
+            _ => Err(IpcError::Internal("unexpected reply".to_string())),
         }
     }
 
@@ -580,6 +587,33 @@ impl IpcBackend for AppIpcBackend {
         .map(|_| ())
     }
 
+    fn open_session(&self) -> Box<dyn Send> {
+        Box::new(self.clients.join())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
+        let windows = self.shared.lock().windows.clone();
+        windows
+            .map(|windows| windows.as_ref().clone())
+            .ok_or_else(|| IpcError::NotReady("the windows are not listed yet".to_string()))
+    }
+
+    fn apply_layout(
+        &self,
+        window_group: WindowRef,
+        expected_revision: Option<u64>,
+        change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        match self.submit(IpcActionKind::ApplyLayout {
+            window_group,
+            expected_revision,
+            change,
+        })? {
+            IpcActionReply::LayoutApplied(applied) => Ok(applied),
+            _ => Err(IpcError::Internal("unexpected reply".to_string())),
+        }
+    }
+
     /// Answered by the timeline service thread, never the main thread: the
     /// panels snapshot `IpcShared` already publishes (as `listPanels`
     /// reads it) goes with the call, for its live bindings.
@@ -599,7 +633,7 @@ impl IpcBackend for AppIpcBackend {
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut capabilities = Vec::new();
+        let mut capabilities = vec![noa_ipc::CAPABILITY_REMOTE_WINDOWS_V1];
         if self.open_timeline().is_some() {
             capabilities.push(noa_ipc::CAPABILITY_BOARD_TIMELINE_V1);
         }
@@ -1611,6 +1645,7 @@ mod tests {
             next_request: Arc::default(),
             timeline: None,
             widgets: None,
+            clients: OpenSessions::new(Arc::new(|_| true)),
         };
         backend.hand_over_attach(pane, 2).unwrap();
         attach.shutdown();
@@ -1696,6 +1731,7 @@ mod tests {
                 next_request: Arc::default(),
                 timeline: None,
                 widgets: None,
+                clients: OpenSessions::new(Arc::new(|_| true)),
             }),
             noa_ipc::Broadcaster::new(),
         )

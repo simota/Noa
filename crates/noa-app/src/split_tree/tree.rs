@@ -28,7 +28,8 @@ pub use ops::{
 };
 pub use reposition::{MoveError, RemoveOutcome, extract_pane, move_pane, swap_pane};
 pub use resize::{
-    SplitResizeDrag, resize_split, resize_split_to_drag_point, split_resize_drag_target_at_point,
+    ChildSide, SplitResizeDrag, resize_split, resize_split_to_drag_point, set_split_ratio,
+    split_resize_drag_target_at_point,
 };
 pub use types::{
     DIVIDER_HIT_ZONE_PX, DIVIDER_WIDTH_PX, Direction, MAX_PANES_PER_AXIS, MAX_PANES_PER_TAB,

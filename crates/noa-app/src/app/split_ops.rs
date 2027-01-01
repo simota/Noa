@@ -57,6 +57,7 @@ fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bo
         | ConfirmAction::CloseTab { .. }
         | ConfirmAction::CloseWindow { .. }
         | ConfirmAction::Quit
+        | ConfirmAction::CloseWithdrawn { .. }
         | ConfirmAction::ReviewWindows { .. }
         | ConfirmAction::ReviewTab { .. } => false,
     }
@@ -420,9 +421,6 @@ impl App {
         };
 
         let held = self.held_focus().filter(|_| focus == HostFocus::Stays);
-        let an_overlay_composes = held
-            .as_ref()
-            .is_some_and(|held| held.owner == KeyboardOwner::Overlay);
 
         self.let_go_of_leaving_pane(source_window, pane);
 
@@ -453,11 +451,6 @@ impl App {
             }
         }
 
-        // Commit: trees, zoom, Surface, focus, then the io-thread window-id
-        // cell and the session-store re-key (L2(e)/FR-12).
-        let Some(source_state) = self.windows.get_mut(&source_window) else {
-            return false;
-        };
         // P1 (pane-dnd review round 7): if the moved pane held the source
         // tab's focus with a live IME composition, end it here — *before*
         // the Surface detaches below. Left alone, the moved Surface carries
@@ -469,12 +462,13 @@ impl App {
         // that sibling instead of the (correctly) discarded moved pane.
         // Mirrors `focus_pane`'s identical local-clear + OS toggle, which
         // exists for the same reason on an ordinary in-window focus switch.
-        if source_state.focused_pane == pane {
-            let losing_preedit = source_state.end_pane_preedit(pane);
-            if !an_overlay_composes {
-                reset_ime_for_focus_switch(&source_state.window, losing_preedit);
-            }
-        }
+        self.end_composition_of_leaving_pane(source_window, pane, held.as_ref());
+
+        // Commit: trees, zoom, Surface, focus, then the io-thread window-id
+        // cell and the session-store re-key (L2(e)/FR-12).
+        let Some(source_state) = self.windows.get_mut(&source_window) else {
+            return false;
+        };
         // Atomicity (mirrors `move_pane`'s own clone-then-commit contract,
         // L2(e)): verify/remove the Surface *before* committing the
         // transformed tree, so a (currently unreachable, since `pane`'s

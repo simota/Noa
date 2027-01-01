@@ -2296,11 +2296,11 @@ mod tests {
                 })
                 .collect(),
             operated_by: None,
-            root: LayoutNode::Pane {
+            root: Some(LayoutNode::Pane {
                 cols: 80,
                 pane_id: panes[0].into(),
                 rows: 24,
-            },
+            }),
             title: (*title).to_owned(),
             window_id: panes[0].into(),
         };

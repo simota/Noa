@@ -4,6 +4,7 @@
 use super::applescript::{
     closes_held_pane_exempt, ime_event_types_text, swallow_held_pane_close_key,
 };
+use super::keyboard_owner::notice_takes_shortcut;
 use super::*;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
@@ -235,6 +236,12 @@ impl ApplicationHandler<UserEvent> for App {
                 // input event for the idle clock to see.
                 self.note_user_activity();
                 self.handle_app_command(event_loop, command, CommandOrigin::App)
+            }
+            UserEvent::MenuShortcut(command, key, repeat) => {
+                let (dialog, held) = (&mut self.confirm_dialog, &mut self.held_pane_close_keys);
+                if !notice_takes_shortcut(dialog, self.os_focused, held, key, repeat) {
+                    self.user_event(event_loop, UserEvent::AppCommand(command));
+                }
             }
             UserEvent::ToggleQuickTerminal => self.toggle_quick_terminal(event_loop),
             UserEvent::SessionDelta(delta) => {
@@ -635,6 +642,7 @@ impl ApplicationHandler<UserEvent> for App {
         // closed must not inherit a held lead surrogate.
         #[cfg(target_os = "macos")]
         self.sync_ime_input_target(self.tab_hosts.get(&window_id).copied().unwrap_or(window_id));
+        self.sync_notice();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -651,6 +659,7 @@ impl ApplicationHandler<UserEvent> for App {
         for window_id in self.windows.keys().copied().collect::<Vec<_>>() {
             self.sync_ime_input_target(window_id);
         }
+        self.sync_notice();
         // Keep each tab's accessibility elements on its pane layout (a
         // lock-free no-op unless a split, close, focus or resize moved it).
         self.sync_accessibility();
@@ -696,6 +705,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(target_os = "macos"))]
         let permission_panel_deadline: Option<Instant> = None;
         let held_remote_request_deadline = self.tick_held_remote_requests();
+        let remote_layout_deadline = self.sync_remote_layout();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -716,6 +726,7 @@ impl ApplicationHandler<UserEvent> for App {
             split_zoom_deadline,
             permission_panel_deadline,
             held_remote_request_deadline,
+            remote_layout_deadline,
         ]
         .into_iter()
         .flatten()

@@ -305,8 +305,9 @@ pub(super) fn chrome_press_flag(event: ChromePressEvent) -> bool {
     event == ChromePressEvent::PressConsumed
 }
 
-/// Whether a pane is reachable over IPC: listed, pushed to output
-/// subscribers and attachable.
+/// Whether `noa.listPanels` and `noa.output` show a pane. Every local pane
+/// can be read and attached to, as `noa.windows.list` names them all
+/// (`docs/specs/remote-control.md` §5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IpcExposure {
     Listed,

@@ -11,6 +11,8 @@ use winit::window::WindowId;
 pub enum UserEvent {
     /// A native app menu item or app-level shortcut was activated.
     AppCommand(AppCommand),
+    /// A menu item was activated by this key, pressed or repeating.
+    MenuShortcut(AppCommand, winit::keyboard::PhysicalKey, bool),
     TextPanelInput {
         window_id: WindowId,
         pane_id: PaneId,

@@ -2464,6 +2464,36 @@ fn stopping_the_server_closes_an_idle_subscribed_connection() {
     );
 }
 
+#[test]
+fn a_subscription_made_after_a_rest_delivers_each_time() {
+    let broadcaster = Broadcaster::new();
+    let handle = start_test_server_with_broadcaster(
+        Arc::new(MockBackend::default()),
+        "tok",
+        ScopeSet::default_read_only(),
+        broadcaster.clone(),
+    );
+    let mut sock = connect_plain(handle.port());
+    hello(&mut sock, 1, PROTOCOL_VERSION, Some("tok"), &["read"]);
+
+    for pane in [7, 8] {
+        let id = subscribe(&mut sock, 2, json!({ "events": ["output"] }));
+        for _ in 0..2 {
+            broadcaster.broadcast_output(pane, 0, vec![]);
+            let notification = recv_notification(&mut sock);
+            assert_eq!(notification["method"], "noa.output");
+            assert_eq!(notification["params"]["paneId"], pane.to_string());
+        }
+        send_rpc(
+            &mut sock,
+            3,
+            "noa.unsubscribe",
+            json!({ "subscriptionId": id }),
+        );
+        assert_eq!(recv_json(&mut sock)["id"], 3);
+    }
+}
+
 // ---- F-3: bounded WS message size ----
 
 #[test]

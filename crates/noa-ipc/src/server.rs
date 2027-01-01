@@ -84,6 +84,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
+const CONTROL_READ_POLL: Duration = Duration::from_millis(50);
+
 /// Stable close reason for attach authentication/protocol failures. The raw
 /// channel never carries JSON-RPC frames, so the noa error code is surfaced in
 /// a policy-violation close frame instead.
@@ -180,7 +182,7 @@ pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     broadcaster: Broadcaster,
     connection_count: Arc<AtomicUsize>,
-    control_connection_count: Arc<AtomicUsize>,
+    control_connections: Arc<ControlConnections>,
     accept_thread: Option<JoinHandle<()>>,
     /// Shared with the accept thread. The handle keeps its own reference so
     /// the listener fd is guaranteed still open whenever
@@ -213,7 +215,12 @@ impl ServerHandle {
     }
 
     pub fn control_connection_count(&self) -> usize {
-        self.control_connection_count.load(Ordering::SeqCst)
+        self.control_connections.0.lock().unwrap().len()
+    }
+
+    fn end_control_connections(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.control_connections.stop_reading();
     }
 
     /// Stop the accept loop: set the shutdown flag, unblock the blocking
@@ -223,7 +230,7 @@ impl ServerHandle {
     /// `Drop` so tests can drive the wake-failure path with an unreachable
     /// `wake_addr`.
     fn stop_accept_thread(&mut self, wake_addr: std::net::SocketAddr) -> bool {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.end_control_connections();
         let Some(handle) = self.accept_thread.take() else {
             return true;
         };
@@ -390,8 +397,8 @@ impl Server {
         let max_connections = config.max_connections;
         let connection_count = Arc::new(AtomicUsize::new(0));
         let connection_count_handle = connection_count.clone();
-        let control_connection_count = Arc::new(AtomicUsize::new(0));
-        let control_connection_count_handle = control_connection_count.clone();
+        let control_connections = Arc::<ControlConnections>::default();
+        let control_connections_handle = control_connections.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
         let attach_registry = broadcaster.attach_registry().for_server(client_name);
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
@@ -460,7 +467,7 @@ impl Server {
                         let broadcaster = broadcaster_loop.clone();
                         let shutdown_conn = shutdown_loop.clone();
                         let connection_count = connection_count.clone();
-                        let control_connection_count = control_connection_count.clone();
+                        let control_connections = control_connections.clone();
                         let per_ip_counts = per_ip_counts.clone();
                         let attach_registry = attach_registry.clone();
                         thread::spawn(move || {
@@ -482,7 +489,7 @@ impl Server {
                                 broadcaster,
                                 shutdown_conn,
                                 connection_count,
-                                control_connection_count,
+                                control_connections,
                                 per_ip_counts,
                                 ip_slot,
                                 attach_registry,
@@ -518,7 +525,7 @@ impl Server {
             shutdown,
             broadcaster,
             connection_count: connection_count_handle,
-            control_connection_count: control_connection_count_handle,
+            control_connections: control_connections_handle,
             accept_thread: Some(accept_thread),
             listener,
         })
@@ -647,12 +654,14 @@ enum StreamMode {
 /// before delegating.
 ///
 /// After a successful handshake, [`DeadlineStream::mark_connected`] switches
-/// this to a plain pass-through with the connection's normal fixed
-/// read-poll (50ms) and write (`WRITE_TIMEOUT`, R-4) timeouts, set once
-/// rather than recomputed per call.
+/// this to a plain pass-through with the connection's read-poll
+/// (`CONTROL_READ_POLL`, none once hello is done and nothing is subscribed)
+/// and write (`WRITE_TIMEOUT`, R-4) timeouts, not recomputed per call.
 struct DeadlineStream {
     inner: Arc<TcpStream>,
     mode: StreamMode,
+    #[cfg(test)]
+    returned_reads: Arc<AtomicUsize>,
 }
 
 impl DeadlineStream {
@@ -662,6 +671,8 @@ impl DeadlineStream {
             mode: StreamMode::Handshake {
                 deadline: Instant::now() + timeout,
             },
+            #[cfg(test)]
+            returned_reads: Arc::default(),
         }
     }
 
@@ -687,19 +698,17 @@ impl DeadlineStream {
         self.mode = StreamMode::AwaitingHello {
             deadline: hello_deadline,
         };
-        self.inner
-            .set_read_timeout(Some(Duration::from_millis(50)))?;
+        self.inner.set_read_timeout(Some(CONTROL_READ_POLL))?;
         // R-4: a bounded write timeout for the connection's whole life, not
         // just the handshake — see `WRITE_TIMEOUT`'s doc comment.
         self.inner.set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok(())
     }
 
-    /// Lifts the hello deadline once the session is authenticated.
-    fn mark_hello_done(&mut self) {
-        if matches!(self.mode, StreamMode::AwaitingHello { .. }) {
-            self.mode = StreamMode::Connected;
-        }
+    fn mark_hello_done(&mut self, is_subscribed: bool) -> io::Result<()> {
+        self.mode = StreamMode::Connected;
+        let poll = is_subscribed.then_some(CONTROL_READ_POLL);
+        self.inner.set_read_timeout(poll)
     }
 
     #[cfg(unix)]
@@ -735,7 +744,10 @@ impl io::Read for DeadlineStream {
             }
             StreamMode::AwaitingHello { .. } | StreamMode::Connected => {}
         }
-        (&*self.inner).read(buf)
+        let read = (&*self.inner).read(buf);
+        #[cfg(test)]
+        self.returned_reads.fetch_add(1, Ordering::SeqCst);
+        read
     }
 }
 
@@ -787,18 +799,32 @@ impl Drop for ConnectionGuard {
     }
 }
 
-struct ControlConnection(Arc<AtomicUsize>);
+#[derive(Default)]
+struct ControlConnections(Mutex<HashMap<u64, Arc<TcpStream>>>);
 
-impl ControlConnection {
-    fn begin(count: Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+impl ControlConnections {
+    fn begin(self: Arc<Self>, conn_id: u64, stream: Arc<TcpStream>) -> ControlConnection {
+        self.0.lock().unwrap().insert(conn_id, stream);
+        ControlConnection { all: self, conn_id }
     }
+
+    fn stop_reading(&self) {
+        for stream in self.0.lock().unwrap().values() {
+            if let Err(err) = stream.shutdown(Shutdown::Read) {
+                log::debug!("noa-ipc: connection already closed at shutdown: {err}");
+            }
+        }
+    }
+}
+
+struct ControlConnection {
+    all: Arc<ControlConnections>,
+    conn_id: u64,
 }
 
 impl Drop for ControlConnection {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.all.0.lock().unwrap().remove(&self.conn_id);
     }
 }
 
@@ -857,7 +883,7 @@ fn handle_connection(
     broadcaster: Broadcaster,
     shutdown: Arc<AtomicBool>,
     connection_count: Arc<AtomicUsize>,
-    control_connection_count: Arc<AtomicUsize>,
+    control_connections: Arc<ControlConnections>,
     per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip_slot: Option<IpAddr>,
     attach_registry: AttachRegistry,
@@ -929,7 +955,7 @@ fn handle_connection(
             ws.get_mut().mark_connected(connected_at + hello_deadline)?;
             let (conn_id, queue) = broadcaster.register_connection();
             guard.conn_id = Some(conn_id);
-            let _counted = ControlConnection::begin(control_connection_count);
+            let _listed = control_connections.begin(conn_id, ws.get_ref().inner.clone());
             let mut session = Session {
                 hello_done: false,
                 header_authed: header_authed.load(Ordering::SeqCst),
@@ -1041,7 +1067,8 @@ fn run_connection_loop(
                     return Ok(());
                 }
                 if session.hello_done {
-                    ws.get_mut().mark_hello_done();
+                    let is_subscribed = broadcaster.has_subscription(conn_id);
+                    ws.get_mut().mark_hello_done(is_subscribed)?;
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -1114,6 +1141,9 @@ fn close_and_drain(
         Ok(()) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {}
         Err(err) => return Err(ws_err_to_io(err)),
     }
+    ws.get_ref()
+        .inner
+        .set_read_timeout(Some(CONTROL_READ_POLL))?;
     // Read the raw socket, not through the `DeadlineStream`, whose expired
     // hello deadline would fail every read at once; its read timeout paces
     // the loop.
@@ -3155,7 +3185,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         // Once hello completes the same stream reads normally.
-        stream.mark_hello_done();
+        stream.mark_hello_done(true).unwrap();
         assert_eq!(io::Read::read(&mut stream, &mut buf).unwrap(), 1);
     }
 
@@ -3300,6 +3330,149 @@ mod tests {
         }
         fn close_pane(&self, _pane: PaneRef) -> Result<(), IpcError> {
             Err(IpcError::PaneClosed)
+        }
+    }
+
+    mod control_connections_at_rest {
+        use super::*;
+        use crate::client::Client;
+
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !is_so() {
+                assert!(Instant::now() < deadline, "{what} never came");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn connect(port: u16) -> Client {
+            let url = format!("ws://127.0.0.1:{port}/");
+            Client::connect(&url, "token", ScopeSet::parse_list("read")).unwrap()
+        }
+
+        fn client_and_returned_reads(broadcaster: &Broadcaster) -> (Client, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broadcaster = broadcaster.clone();
+            let (tell_reads, reads) = crossbeam_channel::bounded(1);
+            thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let stream = DeadlineStream::new_handshake(stream, PATIENCE);
+                tell_reads.send(stream.returned_reads.clone()).unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                let connected_at = Instant::now();
+                ws.get_mut()
+                    .mark_connected(connected_at + PATIENCE)
+                    .unwrap();
+                let backend: Arc<dyn IpcBackend> = Arc::new(NoopBackend);
+                let (conn_id, queue) = broadcaster.register_connection();
+                let _ = run_connection_loop(
+                    &mut ws,
+                    &backend,
+                    "token",
+                    ScopeSet::parse_list("read"),
+                    &broadcaster,
+                    &broadcaster.attach_registry(),
+                    conn_id,
+                    &queue,
+                    &mut hello_session(),
+                    &Arc::default(),
+                    connected_at,
+                    PATIENCE,
+                );
+            });
+            (connect(port), reads.recv().unwrap())
+        }
+
+        #[test]
+        fn one_without_a_subscription_does_not_return_from_its_read() {
+            let broadcaster = Broadcaster::new();
+            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster);
+            let (mut subscribed, returned_to_subscribed) = client_and_returned_reads(&broadcaster);
+            subscribed.subscribe(&[EventKind::Layout], None).unwrap();
+
+            for _ in 0..2 {
+                resting.list_panels().unwrap();
+                let resting_before = returned_to_resting.load(Ordering::SeqCst);
+                let subscribed_before = returned_to_subscribed.load(Ordering::SeqCst);
+                wait_until("the poll of a subscribed connection", || {
+                    returned_to_subscribed.load(Ordering::SeqCst) >= subscribed_before + 5
+                });
+                assert_eq!(returned_to_resting.load(Ordering::SeqCst), resting_before);
+            }
+        }
+
+        fn server() -> ServerHandle {
+            let config = ServerConfig {
+                port: 0,
+                bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
+                token: "token".to_string(),
+                allowed_scopes: ScopeSet::parse_list("read"),
+                hello_deadline: PATIENCE,
+                handshake_timeout: PATIENCE,
+                max_connections: 32,
+            };
+            Server::start(config, Arc::new(NoopBackend), Broadcaster::new()).unwrap()
+        }
+
+        #[test]
+        fn twenty_of_them_end_before_the_grace_of_a_shutdown_begins() {
+            let server = server();
+            let _clients: Vec<_> = (0..20).map(|_| connect(server.port())).collect();
+            assert_eq!(server.control_connection_count(), 20);
+
+            server.end_control_connections();
+            wait_until("the end of every connection thread", || {
+                server.active_connection_count() == 0
+            });
+            assert_eq!(server.control_connection_count(), 0);
+            assert!(!server.accept_thread.as_ref().unwrap().is_finished());
+        }
+
+        #[test]
+        fn twenty_of_them_end_with_the_server() {
+            let server = server();
+            let _clients: Vec<_> = (0..20).map(|_| connect(server.port())).collect();
+            let connections = server.connection_count.clone();
+            assert_eq!(connections.load(Ordering::SeqCst), 20);
+
+            drop(server);
+            wait_until("the end of every connection thread", || {
+                connections.load(Ordering::SeqCst) == 0
+            });
+        }
+
+        #[test]
+        fn one_that_announces_too_much_is_let_go_although_its_client_stays() {
+            let server = server();
+            let url = format!("ws://127.0.0.1:{}/", server.port());
+            let (mut client, _) = tungstenite::connect(url).unwrap();
+            let hello = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "noa.hello",
+                "params": {"protocolVersion": PROTOCOL_VERSION, "token": "token", "scopes": []},
+            });
+            client.send(Message::Text(hello.to_string())).unwrap();
+            assert!(
+                client
+                    .read()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("result")
+            );
+            assert_eq!(server.active_connection_count(), 1);
+
+            let mut header = vec![0x81, 0xff];
+            header.extend((MAX_WS_FRAME_SIZE as u64 + 1).to_be_bytes());
+            header.extend([0; 4]);
+            io::Write::write_all(client.get_mut(), &header).unwrap();
+            wait_until("the end of the connection", || {
+                server.active_connection_count() == 0
+            });
         }
     }
 

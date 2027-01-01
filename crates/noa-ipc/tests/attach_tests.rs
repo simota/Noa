@@ -2153,7 +2153,7 @@ impl RecordViewer {
 
     fn apply_one(&mut self) {
         match self.raw.poll_output().unwrap() {
-            None => self.raw.acknowledge().unwrap(),
+            None | Some(AttachOutput::RepaintAnnounced) => self.raw.acknowledge().unwrap(),
             Some(AttachOutput::Live(record)) => {
                 assert!(
                     record == load_chunk(self.shown_records, RECORD_BYTES),
@@ -2310,8 +2310,9 @@ fn a_viewer_that_asks_for_it_gets_a_repaint_although_it_is_not_behind() {
     let deadline = Instant::now() + PATIENCE;
     let repaint = loop {
         assert!(Instant::now() < deadline, "no repaint came");
-        if let Some(output) = viewer.raw.poll_output().unwrap() {
-            break output;
+        match viewer.raw.poll_output().unwrap() {
+            None | Some(AttachOutput::RepaintAnnounced) => {}
+            Some(output) => break output,
         }
     };
     let AttachOutput::Repaint { seed, .. } = repaint else {

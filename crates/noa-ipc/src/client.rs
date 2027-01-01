@@ -1037,6 +1037,7 @@ pub struct AttachClient {
 #[derive(Debug, PartialEq, Eq)]
 pub enum AttachOutput {
     Live(Vec<u8>),
+    RepaintAnnounced,
     Repaint { seed: Vec<u8>, cols: u16, rows: u16 },
 }
 
@@ -1117,9 +1118,12 @@ impl AttachClient {
     /// returned as `Ok(None)`; it is not a disconnect. This is the intended
     /// seam for a sync dedicated thread that must also service app commands.
     pub fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
-        Ok(self.poll_output()?.map(|output| match output {
-            AttachOutput::Live(bytes) | AttachOutput::Repaint { seed: bytes, .. } => bytes,
-        }))
+        Ok(match self.poll_output()? {
+            Some(AttachOutput::Live(bytes) | AttachOutput::Repaint { seed: bytes, .. }) => {
+                Some(bytes)
+            }
+            Some(AttachOutput::RepaintAnnounced) | None => None,
+        })
     }
 
     pub fn poll_output(&mut self) -> Result<Option<AttachOutput>, ClientError> {
@@ -1127,7 +1131,7 @@ impl AttachClient {
             RawPollEvent::Data(bytes) => self.sort(bytes),
             RawPollEvent::Text(text) => {
                 self.expect_repaint(&text)?;
-                Ok(None)
+                Ok(Some(AttachOutput::RepaintAnnounced))
             }
             RawPollEvent::Pong => {
                 self.pong_received = true;
@@ -2927,7 +2931,7 @@ mod tests {
         let mut client = AttachClient::connect(1, &reservation).unwrap();
         let answer = loop {
             match client.poll_output() {
-                Ok(None) => {}
+                Ok(None | Some(AttachOutput::RepaintAnnounced)) => {}
                 Ok(Some(_)) => break Ok(()),
                 Err(error) => break Err(error),
             }

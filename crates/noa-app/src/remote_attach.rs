@@ -1224,8 +1224,8 @@ where
     let scrollback_generation = Arc::clone(&generation);
     let scrollback_generation_guard = Arc::clone(&generation_guard);
     let worker_requested_generation = Arc::clone(&scrollback_requested_generation);
-    let repaints_received = Arc::new(AtomicU64::new(0));
-    let worker_repaints_received = Arc::clone(&repaints_received);
+    let repaints_announced = Arc::new(AtomicU64::new(0));
+    let worker_repaints_announced = Arc::clone(&repaints_announced);
     let scrollback_shutdown = Arc::clone(&shutdown);
     let worker_cache = Arc::clone(&scrollback);
     let scrollback_notifier = notifier.clone();
@@ -1240,7 +1240,7 @@ where
                 scrollback_generation,
                 scrollback_generation_guard,
                 worker_requested_generation,
-                worker_repaints_received,
+                worker_repaints_announced,
                 scrollback_shutdown,
                 scrollback_wake_rx,
                 worker_cache,
@@ -1273,7 +1273,7 @@ where
                 command_rx,
                 wake_rx,
                 manager_requested_generation,
-                repaints_received,
+                repaints_announced,
                 manager_scrollback_wake_tx,
                 thread_generation,
                 manager_generation_guard,
@@ -1325,7 +1325,7 @@ fn run_connection_manager<F, C, N>(
     command_rx: Receiver<RemoteCommand>,
     wake_rx: Receiver<()>,
     scrollback_requested_generation: Arc<AtomicU64>,
-    repaints_received: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
     scrollback_wake_tx: Sender<()>,
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
@@ -1505,7 +1505,7 @@ fn run_connection_manager<F, C, N>(
             &shutdown,
             &scrollback,
             &scrollback_requested_generation,
-            &repaints_received,
+            &repaints_announced,
             &scrollback_wake_tx,
             &desired_size,
             latest_size,
@@ -1576,7 +1576,7 @@ fn run_scrollback_worker<T, F, N>(
     generation: Arc<AtomicU64>,
     generation_guard: Arc<Mutex<()>>,
     requested_generation: Arc<AtomicU64>,
-    repaints_received: Arc<AtomicU64>,
+    repaints_announced: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     wake_rx: Receiver<()>,
     cache: Arc<Mutex<Option<CachedRemoteScrollback>>>,
@@ -1609,7 +1609,7 @@ fn run_scrollback_worker<T, F, N>(
             }
         }
 
-        let repaints_before_fetch = repaints_received.load(Ordering::Acquire);
+        let repaints_before_fetch = repaints_announced.load(Ordering::Acquire);
         let requested = requested_generation.swap(DISCONNECTED_GENERATION, Ordering::AcqRel);
         if requested == DISCONNECTED_GENERATION
             || generation.load(Ordering::Acquire) != requested
@@ -1622,7 +1622,7 @@ fn run_scrollback_worker<T, F, N>(
         let is_outdated = || {
             shutdown.load(Ordering::Acquire)
                 || generation.load(Ordering::Acquire) != requested
-                || repaints_received.load(Ordering::Acquire) != repaints_before_fetch
+                || repaints_announced.load(Ordering::Acquire) != repaints_before_fetch
         };
         let snapshot = match fetch_scrollback(&mut factory, &target) {
             Ok(snapshot) => snapshot,
@@ -1978,7 +1978,7 @@ fn run_connected<C, N>(
     shutdown: &AtomicBool,
     scrollback: &Arc<Mutex<Option<CachedRemoteScrollback>>>,
     scrollback_requested_generation: &AtomicU64,
-    repaints_received: &AtomicU64,
+    repaints_announced: &AtomicU64,
     scrollback_wake_tx: &Sender<()>,
     desired_size: &Mutex<GridSize>,
     mut applied_size: GridSize,
@@ -2084,6 +2084,17 @@ where
             );
         }
         match attach.poll_output() {
+            Ok(Some(AttachOutput::RepaintAnnounced)) => {
+                heartbeat.record_activity(Instant::now());
+                let _guard = generation_guard.lock();
+                if active_generation.load(Ordering::Acquire) != generation {
+                    return ConnectedOutcome::Disconnected;
+                }
+                scrollback_requested_generation.store(DISCONNECTED_GENERATION, Ordering::Release);
+                repaints_announced.fetch_add(1, Ordering::AcqRel);
+                *scrollback.lock() = None;
+                history_due = None;
+            }
             Ok(Some(AttachOutput::Repaint { seed, cols, rows })) => {
                 let now = Instant::now();
                 heartbeat.record_activity(now);
@@ -2091,13 +2102,9 @@ where
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
                 }
-                scrollback_requested_generation.store(DISCONNECTED_GENERATION, Ordering::Release);
-                repaints_received.fetch_add(1, Ordering::AcqRel);
-                *scrollback.lock() = None;
                 let shown = terminal.lock();
                 if shown.viewport_offset() > 0 {
                     view = view.kept_after(seed.len());
-                    history_due = None;
                     continue;
                 }
                 let seed_size = GridSize::new(cols, rows);

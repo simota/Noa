@@ -698,6 +698,117 @@ fn an_image_keeps_the_part_on_rows_that_stay() {
     assert_eq!(after[0].src, Some([0, 20, 1, 40]));
 }
 
+fn pane_with_image_in_history_and_live_area(controls: &str, height: usize) -> Pane {
+    let mut pane = Pane::new(20, 4);
+    pane.terminal.set_pixel_metrics(10, 20, 200, 80);
+    let pixels = vec![0u8; 10 * height * 3];
+    pane.feed(&kitty_apc(
+        &format!("a=T,f=24,s=10,v={height},i=1,p=1,q=2,C=1{controls}"),
+        &pixels,
+    ));
+    pane.feed(b"\x1b[4H\n");
+    assert_eq!(pane.history_len(), 1);
+    pane
+}
+
+fn replace_history(pane: &mut Pane, output: &[u8]) {
+    let position = pane.terminal.history_position();
+    let pages = vec![page_of(pane.terminal.size.cols, output)];
+    assert!(
+        pane.terminal
+            .insert_history_before(position, pages)
+            .is_some()
+    );
+}
+
+fn drawn_image(terminal: &Terminal) -> (f64, f64, f64) {
+    let image = terminal.primary.visible_kitty_placements().remove(0);
+    let [_, src_y, _, src_h] = image.src.unwrap().map(f64::from);
+    let [trim_top, trim_bottom] = image.src_trim_y.map(f64::from);
+    let top = f64::from(image.grid_y) * 20.0 + f64::from(image.cell_y_off);
+    let [_, height] = drawn_size(terminal, 1);
+    let src_bottom = src_y + src_h - trim_bottom;
+    (top, top + height, src_bottom - (src_y + trim_top))
+}
+
+#[test]
+fn an_image_cut_at_the_insertion_keeps_every_pixel_below_it() {
+    let images = [
+        ("", 30),
+        (",Y=5", 20),
+        (",Y=5", 30),
+        (",Y=19", 2),
+        (",Y=5,r=2", 30),
+        (",Y=5,c=2", 30),
+        (",Y=7,c=3,r=3", 30),
+    ];
+    for (controls, height) in images {
+        let mut pane = pane_with_image_in_history_and_live_area(controls, height);
+        let (top, bottom, src_height) = drawn_image(&pane.terminal);
+        assert!(top < 0.0 && bottom > 0.0, "{controls}");
+
+        replace_history(&mut pane, b"other\r\n");
+
+        let (cut_top, cut_bottom, cut_src_height) = drawn_image(&pane.terminal);
+        assert_eq!((cut_top, cut_bottom), (0.0, bottom), "{controls}");
+        let expected = src_height * bottom / (bottom - top);
+        assert!(
+            (cut_src_height - expected).abs() < 0.01,
+            "{controls}: {cut_src_height} of {expected} source rows"
+        );
+    }
+}
+
+#[test]
+fn images_relative_to_a_cut_image_are_judged_by_their_own_rows() {
+    let mut pane = pane_with_image_in_history_and_live_area("", 60);
+    for (placement, controls) in [
+        (2, "Q=1,H=2,V=0,h=20"),
+        (3, "Q=1,H=4,V=1,h=20"),
+        (4, "Q=1,H=6,V=2,h=20"),
+        (5, "Q=1,H=8,V=0,h=40"),
+        (6, "Q=4,H=8,V=-2,h=40"),
+    ] {
+        pane.feed(format!("\x1b_Ga=p,i=1,p={placement},P=1,{controls},q=2\x1b\\").as_bytes());
+    }
+    pane.terminal.scroll_viewport_to_top();
+    let positions = |pane: &Pane| -> Vec<(u32, i32, i32)> {
+        let images = pane.terminal.primary.visible_kitty_placements();
+        images
+            .iter()
+            .map(|image| (image.placement_id, image.grid_x, image.grid_y))
+            .collect()
+    };
+    assert_eq!(
+        positions(&pane),
+        [
+            (1, 0, 0),
+            (2, 2, 0),
+            (3, 4, 1),
+            (4, 6, 2),
+            (5, 8, 0),
+            (6, 14, 0)
+        ]
+    );
+
+    replace_history(&mut pane, b"other\r\n");
+
+    assert_eq!(
+        positions(&pane),
+        [(1, 0, 1), (3, 4, 1), (4, 6, 2), (5, 8, 1), (6, 14, 1)]
+    );
+}
+
+#[test]
+fn a_virtual_image_outlives_the_row_it_was_placed_on() {
+    let mut pane = pane_with_image_in_history_and_live_area(",U=1,c=1,r=1", 20);
+    pane.feed(b"\x1b[4H\n\n\n");
+
+    replace_history(&mut pane, b"other\r\n");
+
+    assert_eq!(pane.terminal.primary.kitty_placements.len(), 1);
+}
+
 #[test]
 fn prompt_marks_stay_on_their_rows_when_a_restored_record_is_dropped() {
     let mut pane = Pane::with_output(20, 1, b"\x1b]133;A\x1b\\prompt\r\nA\r\nB\r\n");
@@ -731,6 +842,52 @@ fn copy_mode_keeps_its_selection() {
     copy_mode.repair_eviction(terminal);
     assert!(copy_mode.has_selection());
     assert_eq!(terminal.selected_text(), selected);
+}
+
+#[test]
+fn copy_mode_selects_the_same_text_or_nothing_after_an_insertion() {
+    use CopyDirection::{Down, Right};
+    type Case<'a> = (&'a str, &'a str, u16, &'a [CopyDirection], bool);
+    let cases: [Case; 8] = [
+        ("abc\r\n", "axc\r\n", 0, &[Right, Right], false),
+        ("abc\r\n", "abc\r\n", 0, &[Right, Right], true),
+        ("abc old\r\n", "abc new\r\n", 0, &[Right, Right], true),
+        ("old abc\r\n", "new abc\r\n", 4, &[Right, Right], true),
+        (
+            "a\r\nb\r\na\r\n",
+            "a\r\nc\r\na\r\n",
+            0,
+            &[Down, Down],
+            false,
+        ),
+        ("samesame\r\n!\r\n", "samesame!\r\n", 0, &[Down], false),
+        ("samesame!\r\n", "samesame\r\n!\r\n", 0, &[Down], false),
+        ("x\r\nend\r\n", "界\r\nend\r\n", 1, &[Down], false),
+    ];
+    for (old, new, start, motions, stays) in cases {
+        let context = format!("{old:?} replaced by {new:?}");
+        let mut replacement = Replacement::of(8, old.as_bytes());
+        let terminal = &mut replacement.pane.terminal;
+        terminal.scroll_viewport_to_top();
+        let mut copy_mode = CopyModeState::enter(terminal).unwrap();
+        for _ in 0..start {
+            assert!(copy_mode.move_cursor(terminal, Right, false), "{context}");
+        }
+        for motion in motions {
+            assert!(copy_mode.move_cursor(terminal, *motion, true), "{context}");
+        }
+        let selected = terminal.selected_text();
+        assert!(selected.is_some(), "{context}");
+
+        replacement.by(new.as_bytes());
+
+        let terminal = &mut replacement.pane.terminal;
+        let expected = selected.filter(|_| stays);
+        assert_eq!(terminal.selected_text(), expected, "{context}");
+        copy_mode.repair_eviction(terminal);
+        assert_eq!(terminal.selected_text(), expected, "{context}, redrawn");
+        assert_eq!(copy_mode.has_selection(), stays, "{context}");
+    }
 }
 
 #[test]

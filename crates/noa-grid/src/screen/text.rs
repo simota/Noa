@@ -159,7 +159,12 @@ impl Screen {
                 let mut text = String::new();
                 let mut wrapped = false;
                 append_selection_row(first, last, y, row, &mut wrapped, &mut text);
-                (text, wrapped && y < last.y)
+                let starts_inside_a_glyph = y == first.y
+                    && row
+                        .cells
+                        .get(usize::from(first.x))
+                        .is_some_and(|cell| cell.attrs.contains(CellAttrs::WIDE_SPACER));
+                (text, wrapped && y < last.y, starts_inside_a_glyph)
             };
             (first.y..replaced.min(last.y + 1))
                 .all(|y| {
@@ -175,12 +180,11 @@ impl Screen {
                 SelectionPoint::new(selection.focus.x, moved(selection.focus.y)?),
             ))
         };
-        let moved_point = |point| Some(moved_selection(Selection::new(point, point))?.anchor);
         let selection = self.selection.and_then(moved_selection);
-        let copy_mode_cursor = self.copy_mode_cursor.and_then(moved_point);
-        let copy_mode_anchor = self.copy_mode_anchor.and_then(moved_point);
-        let keeps_copy_mode_points = copy_mode_cursor.is_some() == self.copy_mode_cursor.is_some()
-            && copy_mode_anchor.is_some() == self.copy_mode_anchor.is_some();
+        let copy_mode_range = self.copy_mode_cursor.and_then(|cursor| {
+            let anchor = self.copy_mode_anchor.unwrap_or(cursor);
+            moved_selection(Selection::new(anchor, cursor))
+        });
         let search_anchor = self.search_anchor();
 
         let history_len = self.scrollback.len();
@@ -201,9 +205,9 @@ impl Screen {
         }
         self.prune_evicted_placements();
         self.selection = selection;
-        if keeps_copy_mode_points {
-            self.copy_mode_cursor = copy_mode_cursor;
-            self.copy_mode_anchor = copy_mode_anchor;
+        if let Some(range) = copy_mode_range {
+            self.copy_mode_cursor = Some(range.focus);
+            self.copy_mode_anchor = self.copy_mode_anchor.and(Some(range.anchor));
         } else {
             self.invalidate_coordinate_space();
         }

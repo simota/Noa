@@ -1154,15 +1154,17 @@ fn interrupt_a_flood_that_ran_before(flood: &str) {
     };
     let mut at_the_host = Vec::new();
     let mut at_the_viewer = Vec::new();
+    let mut after_the_host = Vec::new();
+    let end_at_the_host = |program: &RunningProgram| {
+        last_change_of_the_screen(&program.terminal, Duration::from_millis(2), |screen| {
+            screen.contains(END)
+        })
+    };
     for _ in 0..PANES {
         let program = flooding();
         let pressed = Instant::now();
         program.pty.writer().write(&[3]).unwrap();
-        let changed =
-            last_change_of_the_screen(&program.terminal, Duration::from_millis(2), |screen| {
-                screen.contains(END)
-            });
-        at_the_host.push(changed.saturating_duration_since(pressed));
+        at_the_host.push(end_at_the_host(&program).saturating_duration_since(pressed));
         program.end();
 
         let program = flooding();
@@ -1171,10 +1173,20 @@ fn interrupt_a_flood_that_ran_before(flood: &str) {
         wait_until("the output is seen", || {
             viewer.screen().iter().filter(|row| !row.is_empty()).count() > SIZE.rows as usize / 2
         });
-        at_the_viewer.push(interrupt_seen_by(&viewer, END));
+        let pressed = Instant::now();
+        let (took, ended_there) = std::thread::scope(|scope| {
+            let ended_there = scope.spawn(|| end_at_the_host(&program));
+            let took = interrupt_seen_by(&viewer, END);
+            (took, ended_there.join().unwrap())
+        });
+        at_the_viewer.push(took);
+        after_the_host.push((pressed + took).saturating_duration_since(ended_there));
         viewer.leave();
         program.end();
     }
     println!("from the interrupt to the last change of the screen of the host: {at_the_host:?}");
     println!("from the interrupt to the last change of the screen: {at_the_viewer:?}");
+    println!(
+        "from the last change at the host to the last change of the screen: {after_the_host:?}"
+    );
 }

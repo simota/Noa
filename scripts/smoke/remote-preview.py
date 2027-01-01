@@ -134,6 +134,7 @@ class World(remote_control.World):
         control = app / "Helpers/web-preview-control"
         for link, name in ((noa, "Noa"), (half, "remote-control"), (control, "web-preview-control")):
             link.symlink_to(programs[name])
+        self.service = Path(programs["web-preview-control"]).resolve()
         super().__init__(path, programs | {"Noa": noa, "remote-control": half})
 
         self.orders, self.window_errors = path / "orders", path / "window.log"
@@ -146,14 +147,8 @@ class World(remote_control.World):
         self.write_program(self.host_program, f"{exports}\nexec {shlex.quote(str(noa))} \"$@\"")
         self.slow_line = SlowLine(self.hub / "slow-line", self.hub / "sshd_config", self.hub / "sshd.log")
 
-    def running(self):
-        named = {
-            (pid, process.start) for pid, process in remote_control.processes().items()
-            if str(self.path) in process.command
-        }
-        with self.looking:
-            self.started |= named
-        return super().running()
+    def is_an_orphan_of_ours(self, command):
+        return command.startswith(f"{self.service} serve --repo={self.path}/")
 
     def commands(self, *words):
         running = {pid: process.command for pid, process in self.running().items()}

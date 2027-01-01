@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -62,6 +63,12 @@ class RemoteControlSmoke(unittest.TestCase):
             self.assertTrue(is_running(reader))
         finally:
             os.kill(reader, signal.SIGKILL)
+
+    def test_a_listing_shows_no_listing_also_while_others_are_made(self):
+        with ThreadPoolExecutor(8) as threads:
+            listings = list(threads.map(lambda _: smoke.processes(), range(40)))
+        children = [process for found in listings for process in found.values() if process.parent == os.getpid()]
+        self.assertEqual(children, [])
 
     def test_no_process_that_starts_during_the_end_is_left(self):
         log = self.path / "log"

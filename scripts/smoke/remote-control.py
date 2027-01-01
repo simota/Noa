@@ -118,15 +118,20 @@ def record_noa_hub(program, hub, *arguments):
     os._exit(child.wait() % 256)
 
 
+ONE_LISTING = threading.Lock()
+
+
 def processes():
-    listed = subprocess.run(
+    with ONE_LISTING, subprocess.Popen(
         ["ps", "-A", "-ww", "-o", "pid=,ppid=,stat=,lstart=,command="],
-        capture_output=True, text=True, errors="replace", check=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-    )
+        stdout=subprocess.PIPE, text=True, errors="replace", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+    ) as listing:
+        listed = listing.stdout.read()
+    check(listing.returncode == 0, f"ps exits {listing.returncode}")
     found = {}
-    for line in listed.stdout.splitlines():
+    for line in listed.splitlines():
         pid, parent, state, *start = line.split(None, 8)
-        if not state.startswith("Z"):
+        if not state.startswith("Z") and int(pid) != listing.pid:
             found[int(pid)] = Process(int(parent), " ".join(start[:5]), "".join(start[5:]))
     return found
 
@@ -490,15 +495,19 @@ class World:
     def count(self, device, verb):
         return len(self.records(device, verb, "command"))
 
+    def is_an_orphan_of_ours(self, command):
+        return False
+
     def running(self):
         with self.looking:
             found = processes()
-            ours = {pid for pid, process in found.items() if (pid, process.start) in self.started} | {os.getpid()}
+            ours = {os.getpid()} | {
+                pid for pid, process in found.items()
+                if (pid, process.start) in self.started or self.is_an_orphan_of_ours(process.command)
+            }
             while more := {pid for pid, process in found.items() if process.parent in ours} - ours:
                 ours |= more
-            ours = {
-                pid: found[pid] for pid in ours - {os.getpid()} if not found[pid].command.startswith("ps ")
-            }
+            ours = {pid: found[pid] for pid in ours - {os.getpid()}}
             self.started |= {(pid, process.start) for pid, process in ours.items()}
             return ours
 

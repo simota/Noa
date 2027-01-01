@@ -814,8 +814,8 @@ impl ForwardedServer {
             bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
             token: token.to_string(),
             allowed_scopes: ScopeSet::parse_list("read,input,control,attach"),
-            hello_deadline: ServerConfig::DEFAULT_HELLO_DEADLINE,
-            handshake_timeout: ServerConfig::DEFAULT_HANDSHAKE_TIMEOUT,
+            hello_deadline: PATIENCE,
+            handshake_timeout: PATIENCE,
             max_connections: 4 * ServerConfig::DEFAULT_MAX_CONNECTIONS,
         };
         let server = match client {

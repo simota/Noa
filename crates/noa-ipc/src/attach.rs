@@ -791,6 +791,16 @@ impl AttachOutputReceiver {
     }
 
     #[cfg(unix)]
+    pub(crate) fn can_sleep(&self) -> bool {
+        self.inner.wake.is_some()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn lose_its_wakes(&mut self) {
+        Arc::get_mut(&mut self.inner).unwrap().wake = None;
+    }
+
+    #[cfg(unix)]
     pub fn park_until_writable(&self, socket: std::os::fd::RawFd, timeout: Duration) -> bool {
         let mut fd = libc::pollfd {
             fd: socket,

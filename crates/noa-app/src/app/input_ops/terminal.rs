@@ -376,43 +376,7 @@ impl App {
         else {
             return crate::io_thread::QueueInputResult::Disconnected;
         };
-        match &surface.transport {
-            // Reserve against the pane's shared byte budget, then write
-            // straight to the PTY writer thread — bypassing the io thread's
-            // output-batch loop so a keystroke isn't stuck behind a large
-            // pty-output batch. The reservation travels with the bytes and is
-            // released after the real write, preserving the overflow-cap
-            // accounting `PtyInputQueue::queue` would apply.
-            SurfaceTransport::Local(local) => match local.pty_input_tx.reserve(bytes) {
-                Some(reserved) => {
-                    // The echo-repaint generation advances when the writer
-                    // thread completes the real PTY write (the wrapper's
-                    // Drop), not here: output the io thread was already
-                    // parsing predates this input and must not consume the
-                    // echo debt.
-                    let stamped = crate::io_thread::EchoStampedInput::new(
-                        reserved,
-                        local.input_echo_seq.clone(),
-                    );
-                    match local.pty_writer.write_reserved(stamped) {
-                        Ok(()) => crate::io_thread::QueueInputResult::Queued,
-                        Err(_) => crate::io_thread::QueueInputResult::Disconnected,
-                    }
-                }
-                None => crate::io_thread::QueueInputResult::Dropped,
-            },
-            SurfaceTransport::Remote(remote) => {
-                if remote
-                    .connection
-                    .as_ref()
-                    .is_some_and(|connection| connection.send_input(bytes.into_vec()))
-                {
-                    crate::io_thread::QueueInputResult::Queued
-                } else {
-                    crate::io_thread::QueueInputResult::Disconnected
-                }
-            }
-        }
+        surface.queue_input(bytes)
     }
 
     pub(in crate::app) fn resolve_pane_command_target(

@@ -436,6 +436,23 @@ fn an_insertion_starts_a_new_space() {
 }
 
 #[test]
+fn discarding_a_record_keeps_the_numbers_of_the_rows_that_stay() {
+    let mut pane = Pane::new(80, 3);
+    pane.terminal.set_scrollback_limit_bytes(128 * 1024);
+    for n in 0..30_000 {
+        pane.feed(format!("{n:0>79}\r\n").as_bytes());
+    }
+    let last = pane.terminal.history_position().live_top() - 1;
+    let before = text_of(&pane.terminal.active_absolute_row(last).unwrap());
+
+    pane.terminal.discard_history_prefix(1);
+
+    assert_eq!(pane.terminal.history_position().live_top() - 1, last);
+    let after = text_of(&pane.terminal.active_absolute_row(last).unwrap());
+    assert_eq!(after, before);
+}
+
+#[test]
 fn a_page_of_another_width_is_refused() {
     let host = Pane::with_output(20, 4, b"live");
     let mut viewer = Viewer::attach(&host);

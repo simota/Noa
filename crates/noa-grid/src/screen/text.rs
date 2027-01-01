@@ -109,8 +109,8 @@ impl Screen {
             .filter_map(|y| self.scrollback.row(y))
             .collect();
         self.scrollback.clear();
-        self.scrollback.prepend_rows(&survivors);
-        self.rows_evicted = self.rows_evicted.saturating_add(dropped);
+        let evicted = self.scrollback.prepend_rows(&survivors);
+        self.rows_evicted = self.rows_evicted.saturating_add(dropped + evicted);
         self.selection = None;
         self.search.clear();
         self.scroll_shift = 0;

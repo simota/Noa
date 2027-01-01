@@ -1203,11 +1203,7 @@ fn nothing_rearranges_the_tabs_or_panes_of_a_mirror_here() {
         (
             include_str!("../pane_drag.rs"),
             &[
-                (
-                    "fn commit_pane_swap(",
-                    "self.move_pane_on_host(",
-                    "swap_pane_with_zoom(",
-                ),
+                ("fn commit_pane_swap(", REFUSED, "swap_pane_with_zoom("),
                 (
                     "fn commit_pane_move(",
                     "self.move_pane_on_host(",

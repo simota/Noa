@@ -62,15 +62,16 @@ pub(super) struct Answer {
     pub(super) result: Result<LayoutApplied, ApplyError>,
 }
 
-pub(super) type SendToHost = Box<dyn Fn(ApplyLayoutParams, Asked)>;
+pub(super) type SendToHost = Box<dyn Fn(&str, ApplyLayoutParams, Asked)>;
 
 pub(super) fn orders_over(
     sync: MirrorSync,
     tell: impl Fn(Answer) + Clone + Send + 'static,
 ) -> SendToHost {
-    Box::new(move |params, asked| {
+    Box::new(move |instance, params, asked| {
         let tell = tell.clone();
         sync.apply(
+            instance,
             params.window_group_id.0,
             params.expected_revision,
             params.change,
@@ -470,14 +471,14 @@ impl MirroredDevice {
 
     pub(super) fn send(&self, params: ApplyLayoutParams, asked: Asked) {
         if let Some(send) = &self.send_to_host {
-            send(params, asked);
+            send(&self.instance, params, asked);
         }
     }
 }
 
 fn said_of(device: &DeviceName, error: ApplyError) -> Option<String> {
     match error {
-        ApplyError::Stale { .. } => Some(format!(
+        ApplyError::Stale { .. } | ApplyError::HostStartedAgain => Some(format!(
             "The windows of {device} changed meanwhile, so nothing was done. Try again."
         )),
         ApplyError::Refused { message } => {

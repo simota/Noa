@@ -25,7 +25,7 @@ impl Bench {
         let sent = Sent::default();
         let mut device = device(FakeLink::down(), FIRST, choice);
         let orders = Arc::clone(&sent);
-        device.send_to_host = Some(Box::new(move |params, asked| {
+        device.send_to_host = Some(Box::new(move |_, params, asked| {
             orders.lock().push((params, asked));
         }));
         let mut desk = FakeDesk::default();

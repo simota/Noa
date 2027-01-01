@@ -1718,6 +1718,64 @@ fn a_device_that_is_away_closes_nothing_now_or_later() {
 }
 
 #[test]
+fn an_agreement_closes_nothing_on_a_host_that_started_again_before_its_windows_are_shown() {
+    let host = ServedHost::with_two_windows();
+    host.run(101, "cargo");
+    let (_server, link, mut session) = serve(&host, "mw-old-answer");
+    session.device.close_pane(101);
+    let AfterAClose::Ask(_, question) = session.next_said() else {
+        panic!("the person is asked");
+    };
+    let asked_before_the_restart = host.asked();
+    link.go_down();
+
+    let started_again = ServedHost::with_two_windows();
+    started_again.run(101, "vim");
+    let server = ForwardedServer::start_as(
+        "0123456789abcdef0123456789abcdef",
+        started_again.backend(),
+        started_again.broadcaster.clone(),
+        "mw-new-start",
+        "token-n",
+    );
+    link.come_up(&server.socket, "token-n");
+    let mut not_shown_yet = Vec::new();
+    while !matches!(
+        not_shown_yet.last(),
+        Some(News::Event(MirrorEvent::Replaced { .. }))
+    ) {
+        not_shown_yet.push(session.news.recv_timeout(PATIENCE).unwrap());
+    }
+
+    assert!(session.device.can_still_close(&question));
+    session.device.close_as_agreed(question);
+    let Ok(News::Answer(answer)) = session.news.recv_timeout(PATIENCE) else {
+        panic!("the agreement is answered");
+    };
+    assert_eq!(answer.result, Err(ApplyError::HostStartedAgain));
+    assert_eq!(started_again.asked(), []);
+    assert_eq!(started_again.open_panes(), [101, 102, 103, 104]);
+    assert_eq!(host.asked(), asked_before_the_restart);
+
+    let said = session.device.answered(answer, &mut session.desk);
+    assert_eq!(
+        said,
+        Some(AfterAClose::Tell(
+            "The windows of home-mini changed. Close again if you still want to.".to_owned()
+        ))
+    );
+    for news in not_shown_yet {
+        if let News::Event(event) = news {
+            session.device.hear(event, &mut session.desk);
+        }
+    }
+    session.device.close_pane(102);
+    session.follow_until("a close of the new start is carried out", |desk| {
+        desk.shown() == [[vec![101]], [vec![103, 104]]]
+    });
+}
+
+#[test]
 fn a_question_ends_with_its_pane_or_the_start_of_the_host_that_named_it() {
     let (mut device, mut desk) = all_windows();
     let listing = || vec![window(1, 1, vec![tab(10, split(pane(1), pane(2)))])];

@@ -491,7 +491,7 @@ impl MirroredDevice {
             ApplyError::Unknown => {
                 format!("{device} did not answer. What you closed may still close there.")
             }
-            ApplyError::Stale { .. } | ApplyError::Superseded => {
+            ApplyError::Stale { .. } | ApplyError::Superseded | ApplyError::HostStartedAgain => {
                 format!("The windows of {device} changed. Close again if you still want to.")
             }
             ApplyError::Refused { message } => {

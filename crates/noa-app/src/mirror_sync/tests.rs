@@ -303,8 +303,20 @@ fn apply(sync: &MirrorSync, expected: Option<u64>, change: LayoutChange) -> Answ
 }
 
 fn apply_to(group: u64, sync: &MirrorSync, expected: Option<u64>, change: LayoutChange) -> Answer {
+    let instance = noa_ipc::server::server_instance_id();
+    apply_for(instance, group, sync, expected, change)
+}
+
+fn apply_for(
+    instance: &str,
+    group: u64,
+    sync: &MirrorSync,
+    expected: Option<u64>,
+    change: LayoutChange,
+) -> Answer {
     let (answer, answers) = crossbeam_channel::bounded(1);
     sync.apply(
+        instance,
         group,
         expected,
         change,
@@ -529,7 +541,7 @@ fn a_connection_that_ends_is_made_again_to_the_same_instance() {
 fn a_host_that_was_started_again_is_listed_under_its_new_instance() {
     let host = Host::start("before");
     let link = host.link("before");
-    let (_sync, events) = follow(&link);
+    let (sync, events) = follow(&link);
     assert_eq!(next(&events), replaced(vec![window(1, 1)]));
 
     link.go_down();
@@ -549,6 +561,16 @@ fn a_host_that_was_started_again_is_listed_under_its_new_instance() {
             windows: vec![window(1, 1)],
         }
     );
+
+    let meant_for_the_first_start = apply(&sync, None, equalize());
+    assert_eq!(
+        meant_for_the_first_start.try_recv(),
+        Ok(Err(ApplyError::HostStartedAgain))
+    );
+    let last = ratio(1, &[], 0.5);
+    let meant_for_this_start = apply_for(OTHER_INSTANCE, 1, &sync, Some(1), last.clone());
+    assert_eq!(next(&meant_for_this_start), Ok(applied(2)));
+    assert_eq!(restarted.windows.applied(), [last]);
 }
 
 #[test]
@@ -1028,13 +1050,16 @@ fn the_sink_and_a_reply_may_send_the_next_change() {
         if matches!(event, MirrorEvent::Replaced { .. }) {
             let from_reply = from_sink.clone();
             let answer = answer.clone();
+            let instance = noa_ipc::server::server_instance_id();
             from_sink.upgrade().unwrap().wait().apply(
+                instance,
                 1,
                 None,
                 equalize(),
                 Box::new(move |first| {
                     answer.send(first).unwrap();
                     from_reply.upgrade().unwrap().wait().apply(
+                        instance,
                         1,
                         None,
                         equalize(),

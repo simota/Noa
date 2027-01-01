@@ -58,6 +58,7 @@ pub enum ApplyError {
     LastPane,
     ProgramsRunning { panes: Vec<ClosingPane> },
     Superseded,
+    HostStartedAgain,
     Away,
     Unknown,
 }
@@ -110,6 +111,7 @@ impl MirrorSync {
 
     pub fn apply(
         &self,
+        instance: &str,
         group: u64,
         expected_revision: Option<u64>,
         change: LayoutChange,
@@ -124,9 +126,14 @@ impl MirrorSync {
             reply,
         };
         let mut state = self.shared.state.lock();
-        if !state.takes_orders {
+        let refusal = match state.takes_orders_for.as_deref() {
+            None => Some(ApplyError::Away),
+            Some(connected) if connected != instance => Some(ApplyError::HostStartedAgain),
+            Some(_) => None,
+        };
+        if let Some(refusal) = refusal {
             drop(state);
-            return (order.reply)(Err(ApplyError::Away));
+            return (order.reply)(Err(refusal));
         }
         let State { waiting, homes, .. } = &mut *state;
         let superseded = waiting.push(order, homes);
@@ -237,7 +244,7 @@ impl Waiting {
 #[derive(Default)]
 struct State {
     stopped: bool,
-    takes_orders: bool,
+    takes_orders_for: Option<String>,
     waiting: Waiting,
     homes: Homes,
     connection: Option<Connection>,
@@ -354,15 +361,13 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
                         must_list = false;
                         last_listing_was_unreadable = false;
                         self.failures = 0;
+                        let instance = client.server_instance_id().to_owned();
                         let mut state = self.shared.state.lock();
-                        state.takes_orders = true;
+                        state.takes_orders_for = Some(instance.clone());
                         state.homes = Homes::default();
                         state.homes.change(&windows, &[]);
                         drop(state);
-                        self.tell(MirrorEvent::Replaced {
-                            instance: client.server_instance_id().to_owned(),
-                            windows,
-                        });
+                        self.tell(MirrorEvent::Replaced { instance, windows });
                     }
                     Err(ClientError::Protocol(_)) if !last_listing_was_unreadable => {
                         last_listing_was_unreadable = true;
@@ -429,7 +434,7 @@ impl<S: FnMut(MirrorEvent)> Worker<S> {
     fn give_up_connection(&self) {
         let mut state = self.shared.state.lock();
         state.connection = None;
-        state.takes_orders = false;
+        state.takes_orders_for = None;
         let waiting = std::mem::take(&mut state.waiting);
         drop(state);
         for order in waiting.0 {

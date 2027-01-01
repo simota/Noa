@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::super::ipc::{BackendSource, SharedService, add_attach_pane, end_attach_pane};
 use super::super::operating_side::{OperatingSide, hear_viewer};
 use super::super::remote_host::ViewerSessions;
+use super::super::windowless_feel;
 use super::*;
 use crate::events::RemoteHostEvent;
 use crate::io_thread::{
@@ -21,7 +22,10 @@ use crate::split_tree::{extract_pane, split_pane_in_direction};
 
 const PLACE: GridSize = GridSize::new(80, 24);
 
-pub fn serve_windows(mut tell: impl FnMut(Value) + Send + 'static) -> io::Result<impl Sessions> {
+pub fn serve_windows(
+    orders: crossbeam_channel::Receiver<String>,
+    tell: impl Fn(Value) + Clone + Send + 'static,
+) -> io::Result<impl Sessions> {
     let (sender, heard) = crossbeam_channel::unbounded();
     let events: EventSink = Arc::new(move |event| sender.send(event).is_ok());
     let source = BackendSource {
@@ -41,6 +45,7 @@ pub fn serve_windows(mut tell: impl FnMut(Value) + Send + 'static) -> io::Result
     let mut host = HostWithoutWindows {
         tabs: Vec::new(),
         newest_id: 0,
+        place: PLACE,
         layout: RemoteLayout::default(),
         source,
         broadcaster: sessions.broadcaster.clone(),
@@ -49,7 +54,7 @@ pub fn serve_windows(mut tell: impl FnMut(Value) + Send + 'static) -> io::Result
     host.open_tab(group).map_err(io::Error::other)?;
     std::thread::Builder::new()
         .name("noa-windowless-host".to_owned())
-        .spawn(move || host.run(&heard, &mut tell))?;
+        .spawn(move || host.run(&heard, orders, &tell))?;
     Ok(sessions)
 }
 
@@ -62,8 +67,8 @@ struct Tab {
 }
 
 impl Tab {
-    fn lay_out(&mut self) {
-        let places: Vec<_> = self.surfaces.keys().map(|pane| (*pane, PLACE)).collect();
+    fn lay_out(&mut self, place: GridSize) {
+        let places: Vec<_> = self.surfaces.keys().map(|pane| (*pane, place)).collect();
         apply_pane_grid_resize(&mut self.side, &mut self.surfaces, &places);
     }
 }
@@ -105,13 +110,19 @@ impl LiveTab for &Tab {
 struct HostWithoutWindows {
     tabs: Vec<Tab>,
     newest_id: u64,
+    place: GridSize,
     layout: RemoteLayout,
     source: BackendSource,
     broadcaster: noa_ipc::Broadcaster,
 }
 
 impl HostWithoutWindows {
-    fn run(mut self, heard: &crossbeam_channel::Receiver<UserEvent>, tell: &mut impl FnMut(Value)) {
+    fn run(
+        mut self,
+        heard: &crossbeam_channel::Receiver<UserEvent>,
+        mut orders: crossbeam_channel::Receiver<String>,
+        tell: &(impl Fn(Value) + Clone + Send + 'static),
+    ) {
         let mut told = Value::Null;
         loop {
             let due = self.publish();
@@ -120,16 +131,44 @@ impl HostWithoutWindows {
                 tell(now.clone());
                 told = now;
             }
-            let event = match due {
-                Some(due) => heard.recv_deadline(due),
-                None => heard.recv().map_err(Into::into),
-            };
-            match event {
-                Ok(event) => self.hear(event),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+            let due = due.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            crossbeam_channel::select! {
+                recv(heard) -> event => match event {
+                    Ok(event) => self.hear(event),
+                    Err(_) => return,
+                },
+                recv(orders) -> order => match order {
+                    Ok(order) => self.follow(&order, tell),
+                    Err(_) => orders = crossbeam_channel::never(),
+                },
+                recv(due) -> _ => {}
             }
         }
+    }
+
+    fn follow(&mut self, order: &str, tell: &(impl Fn(Value) + Clone + Send + 'static)) {
+        let mut words = order.splitn(3, ' ');
+        let mut next = || words.next().unwrap_or_default();
+        let (verb, pane, rest) = (next(), next(), next());
+        match verb {
+            "new-tab" => {
+                let group = self.tabs[0].group;
+                self.open_tab(group).expect("a shell starts");
+                return;
+            }
+            "resize" => {
+                let cols = pane.parse().expect("COLS");
+                self.place = GridSize::new(cols, rest.parse().expect("ROWS"));
+                let place = self.place;
+                return self.tabs.iter_mut().for_each(|tab| tab.lay_out(place));
+            }
+            _ => {}
+        }
+        let (window, pane) = self
+            .pane(pane.parse().expect("a pane"))
+            .expect("the pane is open");
+        let surface = &self.tab(window).expect("its tab is open").surfaces[&pane];
+        windowless_feel::follow(surface, (verb, rest), tell);
     }
 
     fn describe(&self) -> Value {
@@ -175,7 +214,7 @@ impl HostWithoutWindows {
                 for tab in &mut self.tabs {
                     let surfaces = &tab.surfaces;
                     if tab.side.keep_live(|pane| surfaces.contains_key(&pane)) {
-                        tab.lay_out();
+                        tab.lay_out(self.place);
                     }
                 }
                 self.publish_operators();
@@ -196,6 +235,7 @@ impl HostWithoutWindows {
     }
 
     fn carry_out(&mut self, action: IpcActionKind) -> Result<IpcActionReply, IpcError> {
+        let place = self.place;
         match action {
             IpcActionKind::ApplyLayout {
                 window_group,
@@ -229,7 +269,7 @@ impl HostWithoutWindows {
                     act,
                 )?;
                 if needs_places {
-                    tab.lay_out();
+                    tab.lay_out(place);
                     self.publish_operators();
                 }
                 Ok(IpcActionReply::Ok)
@@ -238,7 +278,7 @@ impl HostWithoutWindows {
                 let (window, pane) = self.pane(pane)?;
                 let tab = self.tab(window)?;
                 if tab.side.leave(pane, generation) {
-                    tab.lay_out();
+                    tab.lay_out(place);
                     self.publish_operators();
                 }
                 Ok(IpcActionReply::Ok)
@@ -302,6 +342,7 @@ impl HostWithoutWindows {
     }
 
     fn close(&mut self, closes: Closes) {
+        let place = self.place;
         match closes {
             Closes::Pane(window, pane) => {
                 let Ok(tab) = self.tab(window) else {
@@ -311,7 +352,7 @@ impl HostWithoutWindows {
                 let surface = tab.surfaces.remove(&pane);
                 let surfaces = &tab.surfaces;
                 tab.side.keep_live(|pane| surfaces.contains_key(&pane));
-                tab.lay_out();
+                tab.lay_out(place);
                 if let Some(surface) = surface {
                     self.end_shell(window, pane, surface);
                 }

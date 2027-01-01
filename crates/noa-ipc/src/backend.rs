@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::AttachOutputSender;
 use crate::error::IpcError;
+use crate::files::HostFiles;
 use crate::layout::{LayoutApplied, LayoutChange, WindowLayout};
 use crate::protocol::{PaneColors, Panel, Row, SpawnParams, SplitDirection, TextSource};
 use crate::timeline::{TimelineCall, TimelineError};
@@ -229,6 +230,10 @@ pub trait IpcBackend: Send + Sync + 'static {
     /// Repository widgets are owned by a service independent of the GUI loop.
     fn widget(&self, _call: WidgetCall) -> Result<serde_json::Value, WidgetError> {
         Err(WidgetError::unsupported())
+    }
+
+    fn open_files(&self) -> Option<Box<dyn HostFiles>> {
+        None
     }
 
     /// Capabilities this backend adds to `noa.hello` after the server's own

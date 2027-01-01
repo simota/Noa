@@ -22,7 +22,7 @@ use noa_core::{CellAttrs, Color, GridSize};
 use noa_grid::{Cell, Row as GridRow, Terminal};
 use noa_ipc::protocol::{Span, SpanColor};
 use noa_ipc::{
-    Attr, GridResult, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
+    Attr, GridResult, HostFiles, IpcBackend, IpcError, LayoutApplied, LayoutChange, PaneRef, Panel,
     PanelAgent, PanelExit, Row as WireRow, SpawnParams, SpawnTarget, SplitDirection, TextResult,
     TextSource, TimelineCall, TimelineError, WindowLayout, WindowRef, WireId,
 };
@@ -31,6 +31,7 @@ use noa_remote::device::DeviceName;
 use crate::app::{OpenSessions, ViewerAct, ViewerDevice};
 use crate::events::UserEvent;
 use crate::io_thread::{PtyInputQueue, QueueInputResult, RawAttachTap};
+use crate::remote_files::RemoteFiles;
 use crate::session_store::{AgentKind, PreviewLine, SessionCard, SessionCardId};
 
 /// Maps IPC-visible pane ids (minted, monotonic u64s — DEC-B) to/from the
@@ -266,6 +267,10 @@ impl IpcAttachPane {
     fn hand_over(&self, successor: u64) -> Result<(), IpcError> {
         self.raw_output.hand_over(successor);
         self.validate()
+    }
+
+    pub(crate) fn cwd(&self) -> Option<String> {
+        self.terminal.lock().cwd.clone()
     }
 
     pub(crate) fn shutdown(&self) {
@@ -744,6 +749,12 @@ impl IpcBackend for AppIpcBackend {
             return Err(noa_ipc::WidgetError::unsupported());
         };
         widgets.call(call)
+    }
+
+    fn open_files(&self) -> Option<Box<dyn HostFiles>> {
+        let serves_a_device = self.viewer.is_some();
+        serves_a_device
+            .then(|| -> Box<dyn HostFiles> { Box::new(RemoteFiles::new(Arc::clone(&self.shared))) })
     }
 
     fn capabilities(&self) -> Vec<&'static str> {

@@ -687,14 +687,16 @@ impl Terminal {
         }
 
         let rows = self.rows_with_registered_links(snapshot);
-        let Some(added) = self.primary.prepend_row_history(rows) else {
-            return 0;
-        };
-        self.invalidate_grid_coordinate_space();
-        for mark in &mut self.shell_marks {
-            mark.point.y += added.row_number_shift;
+        let old_live_top = self.primary.live_area_abs_top();
+        let inserted = self.primary.prepend_row_history(rows);
+        let row_number_shift = self.primary.live_area_abs_top() - old_live_top;
+        if row_number_shift > 0 {
+            self.invalidate_grid_coordinate_space();
+            for mark in &mut self.shell_marks {
+                mark.point.y += row_number_shift;
+            }
         }
-        added.rows_retained
+        inserted
     }
 
     fn rows_with_registered_links(&mut self, snapshot: ScrollbackSnapshot) -> Vec<Row> {
@@ -736,7 +738,7 @@ impl Terminal {
             return HistoryPage::NothingOlder;
         }
         HistoryPage::Rows(HistoryRows {
-            first: end.min(self.primary.live_area_abs_top()) - rows.len(),
+            end: end.min(self.primary.live_area_abs_top()),
             rows,
             cols: self.primary.cols,
             hyperlinks: self.hyperlinks.clone(),
@@ -754,7 +756,6 @@ impl Terminal {
             usize::from(page.cols) != cols || page.rows.iter().any(|row| row.cells.len() > cols)
         };
         if position.space != self.primary.history_space()
-            || position.live_top > self.primary.live_area_abs_top()
             || oldest_page_first.iter().any(has_other_width)
         {
             return None;
@@ -767,19 +768,17 @@ impl Terminal {
         for page in oldest_page_first {
             rows.extend(self.rows_with_registered_links(page));
         }
+        rows.drain(..rows.len().saturating_sub(self.primary.history_row_limit()));
         for row in &mut rows {
             row.cells.resize(cols, Cell::default());
         }
-        let Some(replaced) = self.primary.replace_history_before(position.live_top, rows) else {
-            return Some(0);
-        };
         self.invalidate_grid_coordinate_space();
         self.shell_marks
             .retain(|mark| mark.point.y >= position.live_top);
         for mark in &mut self.shell_marks {
-            mark.point.y += replaced.row_number_shift;
+            mark.point.y += rows.len();
         }
-        Some(replaced.rows_retained)
+        Some(self.primary.replace_history_before(position.live_top, rows))
     }
 
     /// Drop the oldest `count` rows of the primary screen's scrollback — the

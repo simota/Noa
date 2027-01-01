@@ -1,7 +1,7 @@
 use crate::cell::{Cell, Hyperlink, Row};
 use crate::snapshot::{HistoryPage, ScrollbackSnapshot};
 use crate::terminal::HistoryPosition;
-use crate::{CopyDirection, CopyModeState, Screen, SelectionPoint};
+use crate::{CopyDirection, CopyModeState, CopyMotion, Screen, SelectionPoint};
 use noa_vt::EraseDisplay;
 
 struct Pane {
@@ -95,7 +95,6 @@ enum Fetched {
 fn fetch_page(host: &Pane, space: u64, end: usize, max_bytes: usize) -> Fetched {
     match host.terminal.history_page(space, end, max_bytes) {
         HistoryPage::Rows(rows) => {
-            assert!(rows.first + rows.rows.len() <= host.terminal.history_position().live_top());
             let encoded = rows.encode().expect("a page encodes");
             let page = crate::snapshot::decode(&encoded.bytes).expect("a page decodes");
             assert!(!page.rows.is_empty());
@@ -289,6 +288,22 @@ fn blank_rows_are_part_of_a_page() {
 }
 
 #[test]
+fn pages_of_blank_rows_follow_each_other_without_a_gap_on_any_budget() {
+    let host = Pane::with_output(20, 1, "\r\n".repeat(7).as_bytes());
+    let position = host.terminal.history_position();
+    assert_eq!(position.live_top(), 7);
+    for max_bytes in 0..60 {
+        let mut end = position.live_top();
+        let mut rows = 0;
+        while let Fetched::Page(first, page) = fetch_page(&host, position.space(), end, max_bytes) {
+            rows += page.rows.len();
+            end = first;
+        }
+        assert_eq!((end, rows), (0, 7), "{max_bytes} bytes");
+    }
+}
+
+#[test]
 fn a_page_never_reaches_into_the_live_area() {
     let host = Pane::with_output(20, 4, b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
     let position = host.terminal.history_position();
@@ -300,8 +315,10 @@ fn a_page_never_reaches_into_the_live_area() {
         panic!("there is history");
     };
 
-    assert_eq!(rows.first, 0);
-    let texts: Vec<String> = rows.rows.iter().map(text_of).collect();
+    let encoded = rows.encode().unwrap();
+    assert_eq!(encoded.first, 0);
+    let page = crate::snapshot::decode(&encoded.bytes).unwrap();
+    let texts: Vec<String> = page.rows.iter().map(text_of).collect();
     assert_eq!(texts, ["1", "2"]);
 }
 
@@ -524,9 +541,6 @@ fn selection_scroll_position_and_search_stay_on_their_text() {
     feed_both(&mut host, &mut viewer, &numbered_lines(300..340));
     let pane = &mut viewer.pane;
     pane.terminal.set_search_query("line 31");
-    pane.terminal.search_previous();
-    let active = pane.terminal.active().search.active_match().unwrap();
-    let found = pane.terminal.active().absolute_row(active.start.y).unwrap();
     select_line(pane, "line 320");
     pane.terminal.scroll_viewport_to_bottom();
     pane.terminal.scroll_viewport_up(25);
@@ -548,265 +562,189 @@ fn selection_scroll_position_and_search_stay_on_their_text() {
         11,
         "`line 31` and `line 310` to `line 319`"
     );
-    let active = search.active_match().unwrap();
-    let still_found = terminal.active().absolute_row(active.start.y).unwrap();
-    assert_eq!(text_of(&still_found), text_of(&found));
+    for found in search.matches() {
+        let row = terminal.active().absolute_row(found.start.y).unwrap();
+        assert!(text_of(&row).starts_with("line 31"));
+    }
 }
 
-#[test]
-fn a_selection_in_replaced_rows_stays_when_the_rows_say_the_same() {
-    let output = numbered_lines(0..300);
-    let mut host = Pane::with_output(20, 4, &output);
-    let mut viewer = Viewer::attach(&host);
-    viewer.pane = Pane::with_output(20, 4, &output);
-    viewer.pane.terminal.set_scrollback_limit_lines(100);
-    viewer.position = viewer.pane.terminal.history_position();
-    viewer.pane.terminal.set_scrollback_limit_lines(usize::MAX);
-    let pages = fetch_all(&mut host, &mut viewer, &[2000], NO_OUTPUT);
-    select_line(&mut viewer.pane, "line 250");
-    viewer.pane.terminal.scroll_viewport_up(60);
-    let top = top_visible_text(&viewer.pane);
-
-    assert!(viewer.insert(pages).is_some());
-
-    assert_eq!(
-        viewer.pane.terminal.selected_text().as_deref(),
-        Some("line 250")
-    );
-    assert_eq!(top_visible_text(&viewer.pane), top);
-    assert_same_rows(&host, &viewer, "replaced rows");
+fn pane_with_rows_around_a_position() -> (Pane, HistoryPosition) {
+    pane_with_output_before_row(0, b"")
 }
 
-#[test]
-fn a_selection_in_replaced_rows_goes_with_its_text() {
-    let mut viewer = Viewer::attach(&Pane::with_output(20, 2, b"live"));
-    viewer.pane.feed(b"\r\nmine\r\nlive\r\nlive");
-    viewer.position = viewer.pane.terminal.history_position();
-    select_line(&mut viewer.pane, "mine");
-    let older = one_line_page(20);
-
-    assert_eq!(viewer.insert(vec![older.clone(), older]), Some(2));
-
-    assert_eq!(viewer.pane.history_texts(), ["older", "older"]);
-    assert_eq!(viewer.pane.terminal.selected_text(), None);
-}
-
-struct Replacement {
-    pane: Pane,
-    position: HistoryPosition,
-}
-
-impl Replacement {
-    fn of(cols: u16, history: &[u8]) -> Self {
-        let mut pane = Pane::new(cols, 1);
-        pane.terminal
-            .set_pixel_metrics(10, 20, u32::from(cols) * 10, 20);
-        pane.feed(history);
-        Replacement {
-            position: pane.terminal.history_position(),
-            pane,
+fn pane_with_output_before_row(row: usize, output: &[u8]) -> (Pane, HistoryPosition) {
+    let mut pane = Pane::new(20, 4);
+    pane.terminal.set_pixel_metrics(10, 20, 200, 80);
+    let lines = [
+        "old 0", "old 1", "kept 2", "kept 3", "kept 4", "kept 5", "kept 6", "kept 7",
+    ];
+    let mut position = pane.terminal.history_position();
+    for (y, line) in lines.iter().enumerate() {
+        if y > 0 {
+            pane.feed(b"\r\n");
+        }
+        if y == row {
+            pane.feed(output);
+        }
+        pane.feed(line.as_bytes());
+        if y == 5 {
+            position = pane.terminal.history_position();
         }
     }
+    assert_eq!(position.live_top(), 2);
+    (pane, position)
+}
 
-    fn by(&mut self, output: &[u8]) {
-        let page = page_of(self.pane.terminal.size.cols, output);
-        let rows = page.rows.len();
-        assert_eq!(
-            self.pane
-                .terminal
-                .insert_history_before(self.position, vec![page]),
-            Some(rows)
-        );
-    }
+fn replace_old_rows(pane: &mut Pane, position: HistoryPosition) {
+    let page = page_of(20, b"new a\r\nnew b\r\nnew c\r\nnew d\r\nnew e\r\n");
+    assert_eq!(
+        pane.terminal.insert_history_before(position, vec![page]),
+        Some(5)
+    );
+    assert_eq!(
+        pane.history_texts(),
+        [
+            "new a", "new b", "new c", "new d", "new e", "kept 2", "kept 3"
+        ]
+    );
 }
 
 #[test]
-fn a_selection_depends_only_on_the_text_it_covers() {
-    type Case = (&'static str, &'static str, (u16, usize), (u16, usize), bool);
-    let cases: [Case; 7] = [
-        ("abc old\r\n", "abc new\r\n", (0, 0), (2, 0), true),
-        ("old abc\r\n", "new abc\r\n", (4, 0), (7, 0), true),
-        ("abc old\r\n", "abc new\r\n", (0, 0), (4, 0), false),
-        (
-            "old a\r\nb old\r\n",
-            "new a\r\nb new\r\n",
-            (4, 0),
-            (0, 1),
-            true,
-        ),
-        ("samesame\r\n!\r\n", "samesame!\r\n", (0, 0), (0, 1), false),
-        ("samesame!\r\n", "samesame\r\n!\r\n", (0, 0), (0, 1), false),
-        ("samesame!\r\n", "samesame\r\n!\r\n", (0, 0), (6, 0), true),
+fn a_selection_stays_unless_it_touches_a_replaced_row() {
+    let cases = [
+        ((0, 2), (5, 2), Some("kept 2")),
+        ((5, 3), (0, 2), Some("kept 2\nkept 3")),
+        ((0, 3), (5, 6), Some("kept 3\nkept 4\nkept 5\nkept 6")),
+        ((0, 0), (4, 0), None),
+        ((4, 1), (0, 1), None),
+        ((19, 1), (5, 2), None),
+        ((5, 7), (0, 1), None),
     ];
-    for (old, new, anchor, focus, stays) in cases {
-        let mut replacement = Replacement::of(8, old.as_bytes());
-        replacement.pane.terminal.set_selection(
+    for (anchor, focus, expected) in cases {
+        let (mut pane, position) = pane_with_rows_around_a_position();
+        pane.terminal.set_selection(
             SelectionPoint::new(anchor.0, anchor.1),
             SelectionPoint::new(focus.0, focus.1),
         );
-        let selected = replacement.pane.terminal.selected_text();
-        assert!(selected.is_some());
+        assert!(pane.terminal.selected_text().is_some());
 
-        replacement.by(new.as_bytes());
+        replace_old_rows(&mut pane, position);
 
-        let expected = selected.filter(|_| stays);
         assert_eq!(
-            replacement.pane.terminal.selected_text(),
+            pane.terminal.selected_text().as_deref(),
             expected,
-            "{old:?} replaced by {new:?}, {anchor:?} to {focus:?}"
+            "{anchor:?} to {focus:?}"
         );
     }
 }
 
 #[test]
-fn prompt_marks_and_images_go_with_the_rows_that_are_replaced() {
-    let mut replacement = Replacement::of(
-        20,
-        b"\x1b]133;A\x1b\\\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2,C=1;AAAA\x1b\\mine\r\n",
-    );
-    assert_eq!(replacement.pane.history_texts(), ["mine"]);
-    assert_eq!(replacement.pane.terminal.primary.kitty_placements.len(), 1);
-
-    replacement.by(b"other\r\n");
-
-    let terminal = &mut replacement.pane.terminal;
-    assert!(!terminal.scroll_to_prompt(PromptJump::Prev));
-    terminal.scroll_viewport_to_top();
-    assert!(terminal.primary.visible_kitty_placements().is_empty());
-}
-
-#[test]
-fn an_image_keeps_the_part_on_rows_that_stay() {
-    let mut pane = Pane::new(20, 4);
-    pane.terminal.set_pixel_metrics(10, 20, 200, 80);
-    let pixels = "AAAA".repeat(60);
-    pane.feed(format!("\x1b_Ga=T,f=24,s=1,v=60,i=1,q=2,C=1;{pixels}\x1b\\").as_bytes());
-    pane.feed(b"\x1b[4H\n");
-    let position = pane.terminal.history_position();
-    assert_eq!(position.live_top(), 1);
-    let before = pane.terminal.primary.visible_kitty_placements();
-    assert_eq!((before[0].grid_y, before[0].rows), (-1, 3));
-
-    let pages = vec![page_of(20, b"other\r\nrows\r\n")];
-    assert_eq!(
-        pane.terminal.insert_history_before(position, pages),
-        Some(2)
-    );
-
-    let after = pane.terminal.primary.visible_kitty_placements();
-    assert_eq!((after[0].grid_y, after[0].rows), (0, 2));
-    assert_eq!(after[0].src, Some([0, 20, 1, 40]));
-}
-
-fn pane_with_image_in_history_and_live_area(controls: &str, height: usize) -> Pane {
-    let mut pane = Pane::new(20, 4);
-    pane.terminal.set_pixel_metrics(10, 20, 200, 80);
-    let pixels = vec![0u8; 10 * height * 3];
-    pane.feed(&kitty_apc(
-        &format!("a=T,f=24,s=10,v={height},i=1,p=1,q=2,C=1{controls}"),
-        &pixels,
-    ));
-    pane.feed(b"\x1b[4H\n");
-    assert_eq!(pane.history_len(), 1);
-    pane
-}
-
-fn replace_history(pane: &mut Pane, output: &[u8]) {
-    let position = pane.terminal.history_position();
-    let pages = vec![page_of(pane.terminal.size.cols, output)];
-    assert!(
-        pane.terminal
-            .insert_history_before(position, pages)
-            .is_some()
-    );
-}
-
-fn drawn_image(terminal: &Terminal) -> (f64, f64, f64) {
-    let image = terminal.primary.visible_kitty_placements().remove(0);
-    let [_, src_y, _, src_h] = image.src.unwrap().map(f64::from);
-    let [trim_top, trim_bottom] = image.src_trim_y.map(f64::from);
-    let top = f64::from(image.grid_y) * 20.0 + f64::from(image.cell_y_off);
-    let [_, height] = drawn_size(terminal, 1);
-    let src_bottom = src_y + src_h - trim_bottom;
-    (top, top + height, src_bottom - (src_y + trim_top))
-}
-
-#[test]
-fn an_image_cut_at_the_insertion_keeps_every_pixel_below_it() {
-    let images = [
-        ("", 30),
-        (",Y=5", 20),
-        (",Y=5", 30),
-        (",Y=19", 2),
-        (",Y=5,r=2", 30),
-        (",Y=5,c=2", 30),
-        (",Y=7,c=3,r=3", 30),
+fn copy_mode_stays_unless_it_touches_a_replaced_row() {
+    use CopyDirection::{Down, Up};
+    type Case = (usize, &'static [CopyDirection], Option<&'static str>);
+    let cases: [Case; 6] = [
+        (2, &[], Some("kept 2")),
+        (2, &[Down], Some("kept 2\nk")),
+        (3, &[Up], Some("kept 2\nk")),
+        (1, &[], None),
+        (1, &[Down], None),
+        (2, &[Up], None),
     ];
-    for (controls, height) in images {
-        let mut pane = pane_with_image_in_history_and_live_area(controls, height);
-        let (top, bottom, src_height) = drawn_image(&pane.terminal);
-        assert!(top < 0.0 && bottom > 0.0, "{controls}");
+    for (start, motions, expected) in cases {
+        let context = format!("from row {start} by {motions:?}");
+        let (mut pane, position) = pane_with_rows_around_a_position();
+        let terminal = &mut pane.terminal;
+        terminal.scroll_viewport_to_top();
+        let mut copy_mode = CopyModeState::enter(terminal).unwrap();
+        copy_mode.apply_motion(terminal, CopyMotion::RowStart, false);
+        while copy_mode.cursor().y > start {
+            assert!(copy_mode.move_cursor(terminal, Up, false), "{context}");
+        }
+        assert_eq!(copy_mode.cursor(), SelectionPoint::new(0, start));
+        for motion in motions {
+            assert!(copy_mode.move_cursor(terminal, *motion, true), "{context}");
+        }
+        let cursor = copy_mode.cursor();
 
-        replace_history(&mut pane, b"other\r\n");
+        replace_old_rows(&mut pane, position);
 
-        let (cut_top, cut_bottom, cut_src_height) = drawn_image(&pane.terminal);
-        assert_eq!((cut_top, cut_bottom), (0.0, bottom), "{controls}");
-        let expected = src_height * bottom / (bottom - top);
-        assert!(
-            (cut_src_height - expected).abs() < 0.01,
-            "{controls}: {cut_src_height} of {expected} source rows"
-        );
+        let terminal = &mut pane.terminal;
+        for _ in 0..2 {
+            let selected = expected.filter(|_| !motions.is_empty());
+            assert_eq!(terminal.selected_text().as_deref(), selected, "{context}");
+            copy_mode.repair_eviction(terminal);
+            assert_eq!(copy_mode.has_selection(), selected.is_some(), "{context}");
+        }
+        if expected.is_some() {
+            let moved = SelectionPoint::new(cursor.x, cursor.y + 3);
+            assert_eq!(copy_mode.cursor(), moved, "{context}");
+        }
     }
 }
 
 #[test]
-fn images_relative_to_a_cut_image_are_judged_by_their_own_rows() {
-    let mut pane = pane_with_image_in_history_and_live_area("", 60);
-    for (placement, controls) in [
-        (2, "Q=1,H=2,V=0,h=20"),
-        (3, "Q=1,H=4,V=1,h=20"),
-        (4, "Q=1,H=6,V=2,h=20"),
-        (5, "Q=1,H=8,V=0,h=40"),
-        (6, "Q=4,H=8,V=-2,h=40"),
+fn an_image_stays_unless_it_is_anchored_in_a_replaced_row() {
+    for (row, controls, stays) in [
+        (0, "r=1", false),
+        (1, "r=1", false),
+        (1, "r=3", false),
+        (2, "r=1", true),
+        (2, "r=3", true),
+        (4, "r=2", true),
+        (1, "U=1,c=1,r=1", true),
     ] {
-        pane.feed(format!("\x1b_Ga=p,i=1,p={placement},P=1,{controls},q=2\x1b\\").as_bytes());
+        let context = format!("{controls} on row {row}");
+        let image = kitty_apc(&format!("a=T,f=24,s=1,v=1,i=1,q=2,C=1,{controls}"), &[0; 3]);
+        let (mut pane, position) = pane_with_output_before_row(row, &image);
+        let drawn = |pane: &Pane| {
+            let images = pane.terminal.primary.visible_kitty_placements();
+            images
+                .iter()
+                .map(|image| (image.grid_y, image.rows, image.src))
+                .collect::<Vec<_>>()
+        };
+        pane.terminal.scroll_viewport_up(2);
+        let before = drawn(&pane);
+
+        replace_old_rows(&mut pane, position);
+
+        let images = pane.terminal.primary.kitty_placements.len();
+        assert_eq!(images, usize::from(stays), "{context}");
+        if stays {
+            assert_eq!(drawn(&pane), before, "{context}");
+        } else {
+            pane.terminal.scroll_viewport_to_top();
+            assert!(drawn(&pane).is_empty(), "{context}");
+        }
     }
-    pane.terminal.scroll_viewport_to_top();
-    let positions = |pane: &Pane| -> Vec<(u32, i32, i32)> {
-        let images = pane.terminal.primary.visible_kitty_placements();
-        images
-            .iter()
-            .map(|image| (image.placement_id, image.grid_x, image.grid_y))
-            .collect()
-    };
-    assert_eq!(
-        positions(&pane),
-        [
-            (1, 0, 0),
-            (2, 2, 0),
-            (3, 4, 1),
-            (4, 6, 2),
-            (5, 8, 0),
-            (6, 14, 0)
-        ]
-    );
-
-    replace_history(&mut pane, b"other\r\n");
-
-    assert_eq!(
-        positions(&pane),
-        [(1, 0, 1), (3, 4, 1), (4, 6, 2), (5, 8, 1), (6, 14, 1)]
-    );
 }
 
 #[test]
-fn a_virtual_image_outlives_the_row_it_was_placed_on() {
-    let mut pane = pane_with_image_in_history_and_live_area(",U=1,c=1,r=1", 20);
-    pane.feed(b"\x1b[4H\n\n\n");
+fn a_scrolled_view_of_rows_that_stay_shows_the_same_rows() {
+    for distance in 0..=2 {
+        let (mut pane, position) = pane_with_rows_around_a_position();
+        pane.terminal.scroll_viewport_up(distance);
+        let top = top_visible_text(&pane);
+        assert_eq!(top, format!("kept {}", 4 - distance));
 
-    replace_history(&mut pane, b"other\r\n");
+        replace_old_rows(&mut pane, position);
 
-    assert_eq!(pane.terminal.primary.kitty_placements.len(), 1);
+        assert_eq!(top_visible_text(&pane), top);
+    }
+}
+
+#[test]
+fn a_prompt_mark_goes_with_its_replaced_row() {
+    let mut pane = Pane::with_output(20, 1, b"\x1b]133;A\x1b\\mine\r\n");
+    let position = pane.terminal.history_position();
+
+    let inserted = pane
+        .terminal
+        .insert_history_before(position, vec![one_line_page(20)]);
+
+    assert_eq!(inserted, Some(1));
+    assert_eq!(pane.history_texts(), ["older"]);
+    assert!(!pane.terminal.scroll_to_prompt(PromptJump::Prev));
 }
 
 #[test]
@@ -842,52 +780,6 @@ fn copy_mode_keeps_its_selection() {
     copy_mode.repair_eviction(terminal);
     assert!(copy_mode.has_selection());
     assert_eq!(terminal.selected_text(), selected);
-}
-
-#[test]
-fn copy_mode_selects_the_same_text_or_nothing_after_an_insertion() {
-    use CopyDirection::{Down, Right};
-    type Case<'a> = (&'a str, &'a str, u16, &'a [CopyDirection], bool);
-    let cases: [Case; 8] = [
-        ("abc\r\n", "axc\r\n", 0, &[Right, Right], false),
-        ("abc\r\n", "abc\r\n", 0, &[Right, Right], true),
-        ("abc old\r\n", "abc new\r\n", 0, &[Right, Right], true),
-        ("old abc\r\n", "new abc\r\n", 4, &[Right, Right], true),
-        (
-            "a\r\nb\r\na\r\n",
-            "a\r\nc\r\na\r\n",
-            0,
-            &[Down, Down],
-            false,
-        ),
-        ("samesame\r\n!\r\n", "samesame!\r\n", 0, &[Down], false),
-        ("samesame!\r\n", "samesame\r\n!\r\n", 0, &[Down], false),
-        ("x\r\nend\r\n", "界\r\nend\r\n", 1, &[Down], false),
-    ];
-    for (old, new, start, motions, stays) in cases {
-        let context = format!("{old:?} replaced by {new:?}");
-        let mut replacement = Replacement::of(8, old.as_bytes());
-        let terminal = &mut replacement.pane.terminal;
-        terminal.scroll_viewport_to_top();
-        let mut copy_mode = CopyModeState::enter(terminal).unwrap();
-        for _ in 0..start {
-            assert!(copy_mode.move_cursor(terminal, Right, false), "{context}");
-        }
-        for motion in motions {
-            assert!(copy_mode.move_cursor(terminal, *motion, true), "{context}");
-        }
-        let selected = terminal.selected_text();
-        assert!(selected.is_some(), "{context}");
-
-        replacement.by(new.as_bytes());
-
-        let terminal = &mut replacement.pane.terminal;
-        let expected = selected.filter(|_| stays);
-        assert_eq!(terminal.selected_text(), expected, "{context}");
-        copy_mode.repair_eviction(terminal);
-        assert_eq!(terminal.selected_text(), expected, "{context}, redrawn");
-        assert_eq!(copy_mode.has_selection(), stays, "{context}");
-    }
 }
 
 #[test]
@@ -943,6 +835,31 @@ fn the_viewers_limit_drops_the_oldest_rows_first() {
         assert_eq!(inserted, kept);
         assert_eq!(viewer.pane.terminal.selected_text(), selected);
         assert_same_rows(&host, &viewer, "the newest rows");
+    }
+}
+
+#[test]
+fn no_more_rows_are_taken_from_the_pages_than_the_viewer_may_keep() {
+    type Limit = (fn(&mut Terminal), std::ops::RangeInclusive<usize>);
+    let limits: [Limit; 4] = [
+        (|t| t.set_scrollback_limit_lines(100), 100..=100),
+        (
+            |t| t.set_scrollback_limit_bytes(70_000),
+            300..=70_000 / (20 * 8),
+        ),
+        (|t| t.set_scrollback_limit_lines(0), 0..=0),
+        (|t| t.set_scrollback_limit_bytes(0), 0..=0),
+    ];
+    let mut host = Pane::with_output(20, 1, "\r\n".repeat(3000).as_bytes());
+    for (set_limit, expected) in limits {
+        let mut viewer = Viewer::attach(&host);
+        set_limit(&mut viewer.pane.terminal);
+        let pages = fetch_all(&mut host, &mut viewer, &[1 << 20], NO_OUTPUT);
+
+        assert!(viewer.insert(pages).is_some());
+
+        let taken = viewer.pane.terminal.history_position().live_top() - viewer.position.live_top();
+        assert!(expected.contains(&taken), "{taken} rows taken");
     }
 }
 

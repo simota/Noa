@@ -66,31 +66,28 @@ impl Screen {
     ///
     /// Rows are rewrapped to this screen's width first, so a snapshot taken in
     /// a narrower window does not restore with its old soft-wraps frozen in.
-    pub(crate) fn prepend_row_history(&mut self, rows: Vec<Row>) -> Option<AddedHistory> {
-        if rows.is_empty() || !self.scrollback_enabled || self.cols == 0 {
-            return None;
+    /// Returns the number of rows actually inserted.
+    pub(crate) fn prepend_row_history(&mut self, rows: Vec<Row>) -> usize {
+        if rows.is_empty() || self.history_row_limit() == 0 {
+            return 0;
         }
         let rows = crate::snapshot::rewrap(rows, self.cols);
-
-        let old_live_top = self.live_area_abs_top();
-        let evicted = self.scrollback.prepend_rows(&rows);
-        self.rows_evicted = self.rows_evicted.saturating_add(evicted);
-        let row_number_shift = self.live_area_abs_top() - old_live_top;
-        if row_number_shift == 0 {
-            return None;
+        let inserted = rows.len();
+        if inserted == 0 {
+            return 0;
         }
+
+        let evicted = self.scrollback.prepend_rows(&rows);
         self.start_new_history_space();
+        self.rows_evicted = self.rows_evicted.saturating_add(evicted);
         for placement in &mut self.kitty_placements {
-            placement.anchor_abs_row += row_number_shift;
+            placement.anchor_abs_row = placement.anchor_abs_row.saturating_add(inserted);
         }
         self.selection = None;
         self.search.clear();
         self.scroll_shift = 0;
         self.clamp_viewport();
-        Some(AddedHistory {
-            rows_retained: rows.len().saturating_sub(evicted),
-            row_number_shift,
-        })
+        inserted.saturating_sub(evicted)
     }
 
     /// Drop the oldest `count` scrollback rows, keeping everything after them.
@@ -123,6 +120,10 @@ impl Screen {
         dropped
     }
 
+    pub(crate) fn history_row_limit(&self) -> usize {
+        self.scrollback.row_limit(self.cols)
+    }
+
     pub(crate) fn history_rows_before(&self, end: usize, max_bytes: usize) -> Vec<Row> {
         let end = end.min(self.live_area_abs_top());
         let mut rows = Vec::new();
@@ -141,97 +142,43 @@ impl Screen {
         rows
     }
 
-    pub(crate) fn replace_history_before(
-        &mut self,
-        end: usize,
-        rows: Vec<Row>,
-    ) -> Option<AddedHistory> {
-        let replaced = end.checked_sub(self.rows_evicted)?;
+    pub(crate) fn replace_history_before(&mut self, end: usize, rows: Vec<Row>) -> usize {
+        let replaced = end - self.rows_evicted;
         let inserted = rows.len();
-        if replaced == 0 && inserted == 0 {
-            return None;
-        }
-
-        let moved_selection = |selection: Selection| {
-            let (first, last) = selection.normalized();
-            let moved = |y: usize| (y + inserted).checked_sub(replaced);
-            let selected_in = |y: usize, row: &Row| {
-                let mut text = String::new();
-                let mut wrapped = false;
-                append_selection_row(first, last, y, row, &mut wrapped, &mut text);
-                let starts_inside_a_glyph = y == first.y
-                    && row
-                        .cells
-                        .get(usize::from(first.x))
-                        .is_some_and(|cell| cell.attrs.contains(CellAttrs::WIDE_SPACER));
-                (text, wrapped && y < last.y, starts_inside_a_glyph)
-            };
-            (first.y..replaced.min(last.y + 1))
-                .all(|y| {
-                    moved(y).is_some_and(|moved| {
-                        self.scrollback
-                            .row(y)
-                            .is_some_and(|old| selected_in(y, &old) == selected_in(y, &rows[moved]))
-                    })
-                })
-                .then_some(())?;
-            Some(Selection::new(
-                SelectionPoint::new(selection.anchor.x, moved(selection.anchor.y)?),
-                SelectionPoint::new(selection.focus.x, moved(selection.focus.y)?),
-            ))
-        };
-        let selection = self.selection.and_then(moved_selection);
-        let copy_mode_range = self.copy_mode_cursor.and_then(|cursor| {
-            let anchor = self.copy_mode_anchor.unwrap_or(cursor);
-            moved_selection(Selection::new(anchor, cursor))
-        });
-        let search_anchor = self.search_anchor();
-
-        let history_len = self.scrollback.len();
         let mut history = rows;
-        self.scrollback
-            .for_each_row(replaced..history_len, |_, row| history.push(row.clone()));
+        history.extend(self.scrollback.take_tail(self.scrollback.len() - replaced));
         self.scrollback.clear();
-        self.scrollback.prepend_rows(&history);
-        let evicted = history.len() - self.scrollback.len();
+        let evicted = self.scrollback.prepend_rows(&history);
 
-        self.cut_placements_before(end);
         self.start_new_history_space();
-        let numbers_in_use = history_len + self.grid.len();
-        let row_number_shift = numbers_in_use + inserted - replaced;
-        self.rows_evicted += numbers_in_use;
-        for placement in &mut self.kitty_placements {
-            placement.anchor_abs_row += row_number_shift;
-        }
-        self.prune_evicted_placements();
-        self.selection = selection;
-        if let Some(range) = copy_mode_range {
-            self.copy_mode_cursor = Some(range.focus);
-            self.copy_mode_anchor = self.copy_mode_anchor.and(Some(range.anchor));
-        } else {
+        if [self.copy_mode_cursor, self.copy_mode_anchor]
+            .into_iter()
+            .flatten()
+            .any(|point| point.y < replaced)
+        {
             self.invalidate_coordinate_space();
         }
-        self.scroll_shift = 0;
-        self.note_scrollback_evictions(evicted);
-
-        if !self.search.query().is_empty() {
-            let moved = |point: SelectionPoint| {
-                let y = (point.y + inserted).saturating_sub(replaced + evicted);
-                SelectionPoint::new(point.x, y)
-            };
-            let anchor = match search_anchor {
-                SearchAnchor::Backward(point) => SearchAnchor::Backward(moved(point)),
-                SearchAnchor::Forward(point) => SearchAnchor::Forward(moved(point)),
-            };
-            let query = self.search.query().to_owned();
-            let matches = self.compute_search_matches(&query);
-            self.search.set_query(query, matches, anchor);
+        self.retain_kitty_placements(|p| {
+            if p.is_virtual {
+                p.anchor_abs_row = p.anchor_abs_row.max(end);
+            }
+            p.anchor_abs_row >= end
+        });
+        self.note_scrollback_evictions(replaced);
+        self.shift_tracked_points_down_from(0, inserted);
+        for placement in &mut self.kitty_placements {
+            placement.anchor_abs_row += inserted;
         }
+        self.note_scrollback_evictions(evicted);
+        self.scroll_shift = 0;
 
-        Some(AddedHistory {
-            rows_retained: inserted.saturating_sub(evicted),
-            row_number_shift,
-        })
+        let query = self.search.query().to_owned();
+        self.search.clear();
+        let matches = self.compute_search_matches(&query);
+        let anchor = self.search_anchor();
+        self.search.set_query(query, matches, anchor);
+
+        inserted.saturating_sub(evicted)
     }
 
     fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {
@@ -668,7 +615,14 @@ impl Screen {
             .min(self.scrollback_len() + self.grid.len());
         (start.y..stop).any(|y| {
             if let Some(row) = self.storage_row(y) {
-                append_selection_row(start, end, y, &row, &mut wrapped, &mut text);
+                crate::selection::append_selection_row(
+                    start,
+                    end,
+                    y,
+                    &row,
+                    &mut wrapped,
+                    &mut text,
+                );
             }
             !text.is_empty()
         })

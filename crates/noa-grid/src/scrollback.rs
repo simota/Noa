@@ -2025,6 +2025,11 @@ impl PagedScrollback {
         self.limit_bytes == 0 || self.limit_lines == 0
     }
 
+    pub(crate) fn row_limit(&self, cols: u16) -> usize {
+        let row_bytes = usize::from(cols) * PACKED_CELL_SIZE + ROW_META_SIZE;
+        self.limit_lines.min(self.limit_bytes.div_ceil(row_bytes))
+    }
+
     /// Rows a page may hold. Eviction drops whole pages, so a small line
     /// limit caps pages at a quarter of it: a page of blank lines would
     /// otherwise hold [`PAGE_ROW_CAPACITY`] rows and keep thousands of lines

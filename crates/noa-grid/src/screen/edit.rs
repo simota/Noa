@@ -148,32 +148,6 @@ impl Screen {
         self.retain_kitty_placements(|p| p.anchor_abs_row + p.rows as usize > floor);
     }
 
-    pub(super) fn cut_placements_before(&mut self, end: usize) {
-        let cuts: HashMap<(u32, u32), i64> = self
-            .kitty_placements
-            .iter()
-            .filter(|p| !p.is_virtual)
-            .filter_map(|p| {
-                let (top, _) = self.relative_placement_origin(p, &HashMap::new())?;
-                Some((p.key(), end as i64 - top))
-            })
-            .filter(|&(_, cut)| cut > 0)
-            .collect();
-        let cut_of = |key| cuts.get(&key).copied().unwrap_or(0);
-        self.kitty_placements.retain_mut(|p| {
-            let cut = cut_of(p.key());
-            match &mut p.parent {
-                Some(parent) => {
-                    let parent_cut = cut_of((parent.image_id, parent.placement_id));
-                    parent.y_off = (i64::from(parent.y_off) + cut - parent_cut) as i32;
-                }
-                None => p.anchor_abs_row = p.anchor_abs_row.max(end),
-            }
-            cut == 0 || (cut < i64::from(p.rows) && cut_placement_top(p, cut))
-        });
-        self.drop_orphaned_kitty_placements();
-    }
-
     /// `retain_mut` over the placements whose position is their own anchor,
     /// then delete the relative placements whose parent did not survive. The
     /// automatic, position-driven removals (scrolls, reflow, eviction) go
@@ -1516,19 +1490,6 @@ impl Screen {
 /// converted back to source pixels by the image's scale, kept fractional in
 /// [`KittyPlacement::src_trim_y`], so the rest of the image keeps its scale.
 fn clip_placement_rows(p: &mut KittyPlacement, top: i64, bottom: i64) -> bool {
-    let top_px = u64::from(p.cell_px[1]) * top as u64;
-    clip_placement(p, top, top_px, bottom)
-}
-
-fn cut_placement_top(p: &mut KittyPlacement, rows: i64) -> bool {
-    let cell_h = u64::from(p.cell_px[1]);
-    let offset_y = u64::from(p.cell_y_off).min(cell_h.saturating_sub(1));
-    let is_drawn = clip_placement(p, rows, cell_h * rows as u64 - offset_y, 0);
-    p.cell_y_off = 0;
-    is_drawn
-}
-
-fn clip_placement(p: &mut KittyPlacement, top: i64, top_px: u64, bottom: i64) -> bool {
     let Some([x, mut y, w, mut h]) = p.src else {
         return false;
     };
@@ -1550,7 +1511,7 @@ fn clip_placement(p: &mut KittyPlacement, top: i64, top_px: u64, bottom: i64) ->
             f64::from(w) / drawn_w.max(1) as f64
         };
         if top > 0 {
-            trim_top += top_px as f64 * source_per_drawn;
+            trim_top += (cell_h * top as u64) as f64 * source_per_drawn;
             if f64::from(h) - trim_top - trim_bottom <= 0.0 {
                 return false;
             }
@@ -1573,13 +1534,14 @@ fn clip_placement(p: &mut KittyPlacement, top: i64, top_px: u64, bottom: i64) ->
         return true;
     }
     if top > 0 {
-        if top_px >= u64::from(h) {
+        let crop = cell_h * top as u64;
+        if crop >= u64::from(h) {
             return false;
         }
         // `kitty_place` intersected the source with the image, so this stays
         // within the image's (bounded) height.
-        y += top_px as u32;
-        h -= top_px as u32;
+        y += crop as u32;
+        h -= crop as u32;
         p.rows -= top as u16;
     }
     if bottom > 0 {

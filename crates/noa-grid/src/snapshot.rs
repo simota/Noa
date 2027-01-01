@@ -469,10 +469,10 @@ pub enum HistoryPage {
 
 #[derive(Clone, Debug)]
 pub struct HistoryRows {
-    pub first: usize,
-    pub rows: Vec<Row>,
-    pub cols: u16,
-    pub hyperlinks: Vec<Hyperlink>,
+    pub(crate) end: usize,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) cols: u16,
+    pub(crate) hyperlinks: Vec<Hyperlink>,
     pub(crate) max_bytes: usize,
 }
 
@@ -484,11 +484,10 @@ pub struct EncodedHistoryRows {
 
 impl HistoryRows {
     pub fn encode(&self) -> Option<EncodedHistoryRows> {
-        let skipped = self.rows_over_the_budget();
-        let rows = &self.rows[skipped..];
+        let rows = &self.rows[self.rows_over_the_budget()..];
         let body = encode_body(rows, &self.hyperlinks);
         Some(EncodedHistoryRows {
-            first: self.first + skipped,
+            first: self.end - rows.len(),
             bytes: frame(&body, self.cols, 0, rows.len() as u32)?,
         })
     }
@@ -841,7 +840,7 @@ mod tests {
             .collect();
         for max_bytes in [0, 1, 200, 1000, 2000, 4000, 1 << 20] {
             let page = HistoryRows {
-                first: 7,
+                end: 7 + rows.len(),
                 rows: rows.clone(),
                 cols: 20,
                 hyperlinks: hyperlinks.clone(),

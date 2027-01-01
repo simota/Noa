@@ -7,7 +7,7 @@ use crate::cursor::{Cursor, HorizontalMargins, SavedCursor, ScrollRegion};
 use crate::logical_line::LogicalLine;
 use crate::scrollback::PagedScrollback;
 use crate::search::{RowSearch, SearchAnchor, SearchMatch, SearchState};
-use crate::selection::{Selection, SelectionPoint, append_selection_row};
+use crate::selection::{Selection, SelectionPoint};
 use crate::tabstops::Tabstops;
 use noa_core::{CellAttrs, Point};
 use noa_vt::{EraseDisplay, EraseLine};
@@ -297,11 +297,6 @@ pub(crate) struct TrackedCopyModePoints {
     pub(crate) anchor: Option<SelectionPoint>,
     pub(crate) cursor_was_evicted: bool,
     pub(crate) anchor_was_evicted: bool,
-}
-
-pub(crate) struct AddedHistory {
-    pub(crate) rows_retained: usize,
-    pub(crate) row_number_shift: usize,
 }
 
 fn unused_history_space() -> u64 {

@@ -84,6 +84,7 @@ pub struct Terminal {
     /// output they would bypass printing or override the user's configured
     /// cursor style.
     seed_input: bool,
+    resets_keep_links: bool,
     /// Window title from OSC 0/2 (stored; unused by the inc-1 renderer).
     pub title: String,
     /// The cwd a title set by OSC 0/2 is bound to — a staleness fingerprint.
@@ -276,6 +277,7 @@ impl Terminal {
             charset: CharsetState::default(),
             rep_source: None,
             seed_input: false,
+            resets_keep_links: false,
             title: String::new(),
             title_cwd: None,
             title_set_since_cwd_report: false,
@@ -363,6 +365,16 @@ impl Terminal {
     /// program output (`false`, the default); see [`Self::synthetic_seed`].
     pub fn set_seed_input(&mut self, seed: bool) {
         self.seed_input = seed;
+    }
+
+    pub fn repaint_and_keep_history(&mut self, stream: &mut noa_vt::Stream, seed: &[u8]) {
+        let history = self.primary.take_history();
+        self.resets_keep_links = true;
+        self.set_seed_input(true);
+        stream.feed(seed, self);
+        self.set_seed_input(false);
+        self.resets_keep_links = false;
+        self.primary.put_history_back_above_a_gap(history);
     }
 
     /// Map a printed character through the active character set and
@@ -565,6 +577,22 @@ impl Terminal {
             }
         }
         inserted
+    }
+
+    pub fn has_history_gap(&self) -> bool {
+        self.primary.has_history_gap()
+    }
+
+    pub fn text_below_the_history_gap(&self) -> Option<String> {
+        self.primary.text_below_the_gap()
+    }
+
+    pub fn replace_history_above_the_gap(&mut self, text: &str, trailing_wrapped: bool) {
+        if self.primary.has_history_gap() {
+            self.invalidate_grid_coordinate_space();
+            self.primary.discard_history_above_the_gap();
+        }
+        self.prepend_scrollback_text(text, trailing_wrapped);
     }
 
     /// Serialize the newest rows of the **primary** screen into a

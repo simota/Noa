@@ -590,12 +590,16 @@ impl Screen {
     }
 
     pub fn scrollback_text_snapshot(&self) -> Option<crate::SelectionSnapshot> {
+        self.text_snapshot_from(0)
+    }
+
+    pub(super) fn text_snapshot_from(&self, first: usize) -> Option<crate::SelectionSnapshot> {
         let len = self.scrollback_len() + self.grid.len();
         if len == 0 || self.cols == 0 || !self.has_selectable_text() {
             return None;
         }
         Some(self.text_snapshot(Selection::new(
-            SelectionPoint::new(0, 0),
+            SelectionPoint::new(0, first),
             SelectionPoint::new(u16::MAX, len - 1),
         )))
     }

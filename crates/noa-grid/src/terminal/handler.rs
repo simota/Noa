@@ -626,8 +626,10 @@ impl Handler for Terminal {
         self.title_cwd = None;
         self.title_set_since_cwd_report = false;
         self.cwd = None;
-        self.hyperlinks.clear();
-        self.hyperlink_index.clear();
+        if !self.resets_keep_links {
+            self.hyperlinks.clear();
+            self.hyperlink_index.clear();
+        }
         self.shell_marks.clear();
         self.colors.reset_dynamic_overrides();
         self.pending_clipboard_writes.clear();

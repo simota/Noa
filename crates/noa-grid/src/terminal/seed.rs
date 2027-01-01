@@ -50,8 +50,16 @@ impl Terminal {
     /// outside this seed; task progress is included because it is live session
     /// UI state.
     pub fn synthetic_seed(&self) -> Vec<u8> {
+        self.seed(CellForm::EachOnItsOwn)
+    }
+
+    pub fn compact_seed(&self) -> Vec<u8> {
+        self.seed(CellForm::Runs)
+    }
+
+    fn seed(&self, form: CellForm) -> Vec<u8> {
         let mut seed = String::new();
-        let mut links = LinkPen::new(&self.hyperlinks);
+        let mut links = LinkPen::new(&self.hyperlinks, form);
         seed.push_str("\x1bc"); // RIS: make the seed independent of replica state.
         write_dynamic_colors(&mut seed, &self.colors);
 
@@ -108,7 +116,7 @@ impl Terminal {
             if let Some(alt) = &self.alt {
                 write_screen_snapshot(
                     &mut seed,
-                    &mut LinkPen::without_links(),
+                    &mut LinkPen::without_links(form),
                     alt,
                     self.modes.autowrap(),
                 );
@@ -196,21 +204,29 @@ impl Terminal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellForm {
+    EachOnItsOwn,
+    Runs,
+}
+
 struct LinkPen<'a> {
     registry: &'a [Hyperlink],
     open: Option<HyperlinkId>,
+    form: CellForm,
 }
 
 impl<'a> LinkPen<'a> {
-    fn new(registry: &'a [Hyperlink]) -> Self {
+    fn new(registry: &'a [Hyperlink], form: CellForm) -> Self {
         LinkPen {
             registry,
             open: None,
+            form,
         }
     }
 
-    fn without_links() -> Self {
-        LinkPen::new(&[])
+    fn without_links(form: CellForm) -> Self {
+        LinkPen::new(&[], form)
     }
 
     fn select(&mut self, seed: &mut String, link: Option<HyperlinkId>) {
@@ -410,20 +426,45 @@ fn write_visible_grid(seed: &mut String, links: &mut LinkPen<'_>, screen: &Scree
 
 fn write_row_cells(seed: &mut String, links: &mut LinkPen<'_>, y: usize, row: &Row) {
     let pad_x = row.ends_with_wide_pad().then(|| row.cells.len() - 1);
+    let mut cursor_x = None;
+    let mut pen = None;
     for (x, cell) in row.cells.iter().enumerate() {
         if cell.attrs.contains(CellAttrs::WIDE_SPACER) || cell == &Cell::default() {
             continue;
         }
-        write_cup(seed, x as u16, y as u16);
-        write_pen(seed, cell.fg, cell.bg, cell.underline_color, cell.attrs);
+        let in_runs = links.form == CellForm::Runs;
+        if !in_runs || cursor_x != Some(x) {
+            write_cup(seed, x as u16, y as u16);
+        }
+        let cell_pen = (cell.fg, cell.bg, cell.underline_color, cell.attrs);
+        if !in_runs || pen != Some(cell_pen) {
+            write_pen(seed, cell.fg, cell.bg, cell.underline_color, cell.attrs);
+            pen = Some(cell_pen);
+        }
+        cursor_x = Some(x + cell_width(cell));
         if pad_x == Some(x) {
             // Erase rather than print the filler: a printed space could join a
             // cluster ending in a ZWJ before it. `write_wide_pad_wrap` flags it
             // afterwards unless it sits on the last row.
             seed.push_str("\x1b[X");
+        } else if in_runs && x > 0 && is_ascii_text(cell) && is_ascii_text(&row.cells[x - 1]) {
+            links.select(seed, cell.hyperlink);
+            seed.push(cell.ch);
         } else {
             write_cell(seed, links, cell);
         }
+    }
+}
+
+fn is_ascii_text(cell: &Cell) -> bool {
+    matches!(cell.ch, ' '..='~') && cell.combining().is_empty() && cell_width(cell) == 1
+}
+
+fn cell_width(cell: &Cell) -> usize {
+    if cell.attrs.contains(CellAttrs::WIDE) {
+        2
+    } else {
+        1
     }
 }
 
@@ -433,11 +474,7 @@ fn write_row_cells(seed: &mut String, links: &mut LinkPen<'_>, y: usize, row: &R
 fn write_cell(seed: &mut String, links: &mut LinkPen<'_>, cell: &Cell) {
     links.select(seed, cell.hyperlink);
     let cp = cell.ch as u32;
-    let width = if cell.attrs.contains(CellAttrs::WIDE) {
-        2
-    } else {
-        1
-    };
+    let width = cell_width(cell);
     write!(seed, "\x1b[>{};{};{width}$v", cp >> 16, cp & 0xffff)
         .expect("writing to String cannot fail");
     for ch in cell.combining().chars() {
@@ -838,6 +875,48 @@ mod tests {
         replica.set_seed_input(false);
 
         assert_screen_state(source.active(), replica.active());
+    }
+
+    #[test]
+    fn compact_seed_of_a_large_screen_of_text_is_small() {
+        let size = GridSize::new(200, 60);
+        let mut source = Terminal::new(size);
+        let line = "\x1b[32mINFO\x1b[0m a line of a build log, with a path/to/a/file.rs:12 ";
+        Stream::new().feed(line.repeat(200).as_bytes(), &mut source);
+        let seed = source.compact_seed();
+        assert!(seed.len() < 64 * 1024, "{}", seed.len());
+
+        let mut replica = Terminal::new(size);
+        replica.set_seed_input(true);
+        Stream::new().feed(&seed, &mut replica);
+        replica.set_seed_input(false);
+        assert_screen_state(source.active(), replica.active());
+    }
+
+    #[test]
+    fn compact_seed_joins_no_text_to_the_cluster_before_it() {
+        let size = GridSize::new(12, 4);
+        for before in [
+            "\u{1f469}\u{200d}",
+            "e\u{301}",
+            "\u{1f1ef}",
+            "\u{600}",
+            "界",
+            "#\u{fe0f}",
+        ] {
+            for clustering in ["\x1b[?2027h", "\x1b[?2027l"] {
+                let mut source = Terminal::new(size);
+                let line =
+                    format!("{clustering}ab{before}\x1b[1mcd\x1b[m e{before}{before}f 123456789");
+                Stream::new().feed(line.as_bytes(), &mut source);
+
+                let mut replica = Terminal::new(size);
+                replica.set_seed_input(true);
+                Stream::new().feed(&source.compact_seed(), &mut replica);
+                replica.set_seed_input(false);
+                assert_screen_state(source.active(), replica.active());
+            }
+        }
     }
 
     #[test]

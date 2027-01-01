@@ -258,9 +258,7 @@ impl App {
             AppCommand::OpenRepoBrowser => {
                 self.open_helper_program(crate::helper_program::REPO_BROWSER)
             }
-            AppCommand::OpenWebPreview => {
-                self.open_helper_program(crate::helper_program::WEB_PREVIEW)
-            }
+            AppCommand::OpenWebPreview => self.open_web_preview(),
             AppCommand::OpenMobilePreview => {
                 self.open_helper_program(crate::helper_program::MOBILE_PREVIEW)
             }
@@ -435,6 +433,22 @@ impl App {
         self.open_helper_program_with_args(helper, args);
     }
 
+    fn open_web_preview(&mut self) {
+        let mirror = self.focused.and_then(|window_id| {
+            let device = self.mirror_device(window_id)?.clone();
+            Some((device, self.focused_directory_on_host(window_id)))
+        });
+        let (device, directory) = match mirror {
+            None => return self.open_helper_program(crate::helper_program::WEB_PREVIEW),
+            Some(mirror) => mirror,
+        };
+        if let Err(why) = self.remote_viewer.open_web_preview(&device, directory) {
+            self.show_error_toast(format!(
+                "Web Preview of {device} could not be opened: {why}"
+            ));
+        }
+    }
+
     fn open_helper_program_with_args(
         &mut self,
         helper: crate::helper_program::HelperProgram,
@@ -539,6 +553,23 @@ mod tests {
         assert!(!should_dismiss_remote_ui(AppCommand::NewTab, true));
         assert!(should_dismiss_remote_ui(AppCommand::NewTab, false));
         assert!(!should_dismiss_remote_ui(AppCommand::AttachRemote, false));
+    }
+
+    #[test]
+    fn a_web_preview_in_a_mirror_never_opens_as_one_of_this_machine() {
+        let (source, _) = include_str!("commands.rs")
+            .split_once("#[cfg(test)]")
+            .unwrap();
+        let in_function = |name: &str| {
+            let body = &source[source.find(name).expect(name)..];
+            &body[..body.find("\n    }\n").expect(name)]
+        };
+        let dispatch = in_function("fn handle_app_command(");
+        assert!(dispatch.contains("AppCommand::OpenWebPreview => self.open_web_preview(),"));
+        let opens = in_function("fn open_web_preview(");
+        let here = "None => return self.open_helper_program(crate::helper_program::WEB_PREVIEW)";
+        assert!(opens.find("self.mirror_device(window_id)?").unwrap() < opens.find(here).unwrap());
+        assert_eq!(source.matches("helper_program::WEB_PREVIEW").count(), 1);
     }
 
     #[test]

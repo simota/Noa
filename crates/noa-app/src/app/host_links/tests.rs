@@ -947,3 +947,38 @@ fn a_file_that_no_application_opens_says_why() {
     let notice = "f of home could not be opened: `open` failed".to_owned();
     assert_eq!(world.hears(), Heard::Problem(notice));
 }
+
+#[test]
+fn the_directory_of_a_pane_that_is_not_listed_is_asked_of_its_host() {
+    let world = World::new(&[]);
+    let asked = stat(".");
+    assert_eq!(
+        world.host.directory(Some("/listed".into())),
+        Ok("/listed".into())
+    );
+    assert_eq!(world.disk.take_asked(), []);
+
+    let unknown = Err("the directory of this pane on home is not known yet".to_owned());
+    assert_eq!(world.host.directory(None), unknown);
+    world.disk.put("/work", OnHost::of(b""));
+    assert_eq!(world.host.directory(None), unknown);
+    let folder = OnHost {
+        kind: HostFileKind::Directory,
+        ..OnHost::of(b"")
+    };
+    world.disk.put("/work", folder);
+    assert_eq!(world.host.directory(None), Ok("/work".into()));
+    assert_eq!(
+        world.disk.take_asked(),
+        [asked.clone(), asked.clone(), asked]
+    );
+
+    let away = HostPane {
+        access: Err("the device is offline".to_owned()),
+        ..world.host.clone()
+    };
+    assert_eq!(
+        away.directory(None),
+        Err("the device is offline".to_owned())
+    );
+}

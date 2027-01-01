@@ -39,6 +39,7 @@ enum Asked {
         length: usize,
         last: bool,
     },
+    SetClipboardImage(String),
 }
 
 struct Gate {
@@ -120,6 +121,15 @@ impl HostFiles for Files {
         }
         self.unfinished = Some((name, content));
         Ok(Stored::Unfinished(7))
+    }
+
+    fn set_clipboard_image(&mut self, stored: &str) -> Result<(), IpcError> {
+        let asked = Asked::SetClipboardImage(stored.to_owned());
+        self.disk.asked.lock().unwrap().push(asked);
+        let is_stored = stored.starts_with("/stored/");
+        is_stored
+            .then_some(())
+            .ok_or_else(|| IpcError::InvalidParams(format!("{stored} was not stored here")))
     }
 }
 
@@ -337,6 +347,51 @@ fn a_file_of_one_mebibyte_goes_there_and_back_in_parts() {
     assert!(asked.iter().all(
         |asked| matches!(asked, Asked::Read { max_bytes, .. } if *max_bytes == MAX_FILE_PART_BYTES)
     ));
+}
+
+#[test]
+fn an_image_that_was_stored_goes_on_the_clipboard_of_the_host_by_its_path() {
+    let disk = Disk::holding([]);
+    let host = Host::start(Some(&disk));
+    let mut client = host.client(&["input"]);
+    let path = client.store_file("image.png", &b"png"[..]).unwrap();
+    disk.take_asked();
+
+    client.set_clipboard_image(&path).unwrap();
+    assert_eq!(disk.take_asked(), [Asked::SetClipboardImage(path.clone())]);
+    let reply = host
+        .raw(&["input"])
+        .call("noa.setClipboardImage", json!({ "path": path }));
+    assert_eq!(reply["result"], json!({}));
+
+    let refused = client.set_clipboard_image("/etc/hosts").unwrap_err();
+    assert!(
+        matches!(&refused, ClientError::Rpc { code: INVALID_PARAMS, message }
+            if message == "/etc/hosts was not stored here"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn the_clipboard_is_reached_where_files_are_stored_and_with_the_same_scope() {
+    let image = || json!({ "path": "/stored/image.png" });
+    let no_files = Host::start(None);
+    let unknown = no_files
+        .raw(&["input"])
+        .code("noa.setClipboardImage", image());
+    assert_eq!(unknown, Some(METHOD_NOT_FOUND));
+
+    let disk = Disk::holding([]);
+    let host = Host::start(Some(&disk));
+    let mut without = host.raw(&["read", "control", "attach"]);
+    let denied = without.code("noa.setClipboardImage", image());
+    assert_eq!(denied, Some(SCOPE_DENIED));
+    let mut with = host.raw(&["input"]);
+    for malformed in [json!([]), json!({}), json!({ "path": 1 })] {
+        let code = with.code("noa.setClipboardImage", malformed);
+        assert_eq!(code, Some(INVALID_PARAMS));
+    }
+    assert_eq!(disk.take_asked(), []);
 }
 
 #[test]

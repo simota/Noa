@@ -1042,6 +1042,11 @@ pub fn local_file_uri_path(uri: &str) -> Option<String> {
     host_is_local(host).then_some(path)
 }
 
+pub fn file_uri_path_on(uri: &str, hostname: &str) -> Option<String> {
+    let (host, path) = parse_file_uri_path(uri)?;
+    hostname_matches_local(host, hostname).then_some(path)
+}
+
 fn parse_file_uri_path(uri: &str) -> Option<(&str, String)> {
     let rest = uri.strip_prefix("file://")?;
     let path_start = rest.find('/')?;

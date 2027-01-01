@@ -1,5 +1,5 @@
 //! Files of the host (`docs/specs/remote-control.md` §6.2): `noa.statFile`,
-//! `noa.readFile` and `noa.storeFile`.
+//! `noa.readFile`, `noa.storeFile` and `noa.setClipboardImage`.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use crate::widget::{base64_decode, base64_encode};
 use crate::{IpcError, PaneRef, WireId};
 
 pub const CAPABILITY_HOST_FILES_V1: &str = "hostFilesV1";
+pub const CAPABILITY_CLIPBOARD_IMAGE_V1: &str = "clipboardImageV1";
 pub const MAX_FILE_PART_BYTES: usize = 64 * 1024;
 pub const MAX_STORED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_FILE_NAME_BYTES: usize = 255;
@@ -19,6 +20,8 @@ pub trait HostFiles: Send {
     fn read(&mut self, path: &str, offset: u64, max_bytes: usize) -> Result<FilePart, IpcError>;
 
     fn store(&mut self, part: StoredPart) -> Result<Stored, IpcError>;
+
+    fn set_clipboard_image(&mut self, stored: &str) -> Result<(), IpcError>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +134,16 @@ pub(crate) struct StoreFileResult {
     pub(crate) path: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetClipboardImageParams {
+    pub(crate) path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetClipboardImageResult {}
+
 impl StoreFileParams {
     fn into_part(self) -> Result<StoredPart, IpcError> {
         let file = match (self.name, self.file_id) {
@@ -193,6 +206,11 @@ pub(crate) fn answer(
                     path: Some(path),
                 },
             })
+        }
+        "noa.setClipboardImage" => {
+            let SetClipboardImageParams { path } = named(params)?;
+            files.set_clipboard_image(&path)?;
+            serde_json::to_value(SetClipboardImageResult {})
         }
         other => unreachable!("{other} is no method of {CAPABILITY_HOST_FILES_V1}"),
     };

@@ -1,13 +1,13 @@
 //! The files of this host for the devices that mirror it
 //! (`docs/specs/remote-control.md` §6.2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use noa_ipc::files::{FileName, FilePart, MAX_STORED_FILE_BYTES, PartOf, Stored, StoredPart};
@@ -22,6 +22,9 @@ const MAX_UNFINISHED_FILES: usize = 4;
 const DIRECTORY_PREFIX: &str = "noa-remote-file-";
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+pub(crate) type SetClipboard = Box<dyn Fn(Vec<u8>) -> Result<(), IpcError> + Send>;
 
 pub(crate) struct RemoteFiles {
     shared: Arc<Mutex<IpcShared>>,
@@ -29,20 +32,30 @@ pub(crate) struct RemoteFiles {
     temporary: PathBuf,
     unfinished: HashMap<u64, UnfinishedFile>,
     newest_id: u64,
+    stored: HashSet<String>,
+    set_clipboard: SetClipboard,
 }
 
 impl RemoteFiles {
-    pub(crate) fn new(shared: Arc<Mutex<IpcShared>>) -> Self {
-        Self::within(shared, std::env::var_os("HOME"), std::env::temp_dir())
+    pub(crate) fn new(shared: Arc<Mutex<IpcShared>>, set_clipboard: SetClipboard) -> Self {
+        let home = std::env::var_os("HOME");
+        Self::within(shared, home, std::env::temp_dir(), set_clipboard)
     }
 
-    fn within(shared: Arc<Mutex<IpcShared>>, home: Option<OsString>, temporary: PathBuf) -> Self {
+    fn within(
+        shared: Arc<Mutex<IpcShared>>,
+        home: Option<OsString>,
+        temporary: PathBuf,
+        set_clipboard: SetClipboard,
+    ) -> Self {
         Self {
             shared,
             home,
             temporary,
             unfinished: HashMap::new(),
             newest_id: 0,
+            stored: HashSet::new(),
+            set_clipboard,
         }
     }
 }
@@ -50,13 +63,19 @@ impl RemoteFiles {
 impl HostFiles for RemoteFiles {
     fn stat(&mut self, pane: PaneRef, path: &str) -> Result<Option<HostFile>, IpcError> {
         let pane = self.shared.lock().resolve_attach_pane(pane)?;
-        let Some(path) = resolve_hover_path_with(path, pane.cwd().as_deref(), self.home.as_deref())
-        else {
+        let named = match path.strip_prefix("file://") {
+            Some(_) => noa_grid::local_file_uri_path(path),
+            None => Some(path.to_owned()),
+        };
+        let Some(path) = named.and_then(|path| {
+            resolve_hover_path_with(&path, pane.cwd().as_deref(), self.home.as_deref())
+        }) else {
             return Ok(None);
         };
         let Ok(metadata) = fs::metadata(&path) else {
             return Ok(None);
         };
+        let path = plainest_path(path, &metadata);
         Ok(Some(HostFile {
             kind: kind_of(&metadata),
             open_refused: openable_file_link(&path).is_err(),
@@ -105,11 +124,50 @@ impl HostFiles for RemoteFiles {
         };
         file.append(part.offset, &part.bytes)?;
         if part.last {
-            return file.finish().map(Stored::Finished);
+            let path = file.finish()?;
+            self.stored.insert(path.clone());
+            return Ok(Stored::Finished(path));
         }
         self.unfinished.insert(id, file);
         Ok(Stored::Unfinished(id))
     }
+
+    fn set_clipboard_image(&mut self, stored: &str) -> Result<(), IpcError> {
+        let refused = |reason: &dyn Display| {
+            IpcError::InvalidParams(format!("cannot put {stored} on the clipboard: {reason}"))
+        };
+        if !self.stored.contains(stored) {
+            return Err(refused(&"this connection did not store it"));
+        }
+        let mut image = Vec::new();
+        open_regular_file(Path::new(stored))
+            .and_then(|file| file.take(MAX_STORED_FILE_BYTES).read_to_end(&mut image))
+            .map_err(|err| refused(&err))?;
+        if !image.starts_with(PNG_SIGNATURE) {
+            return Err(refused(&"it is no PNG image"));
+        }
+        (self.set_clipboard)(image)
+    }
+}
+
+fn plainest_path(path: PathBuf, metadata: &Metadata) -> PathBuf {
+    let plain = without_detours(&path);
+    let is_the_same = fs::metadata(&plain)
+        .is_ok_and(|found| (found.dev(), found.ino()) == (metadata.dev(), metadata.ino()));
+    if is_the_same { plain } else { path }
+}
+
+pub(crate) fn without_detours(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            component => plain.push(component),
+        }
+    }
+    plain
 }
 
 fn kind_of(metadata: &Metadata) -> HostFileKind {
@@ -212,7 +270,7 @@ impl Drop for UnfinishedFile {
     }
 }
 
-fn log_failure(path: &Path, removed: io::Result<()>) {
+pub(crate) fn log_failure(path: &Path, removed: io::Result<()>) {
     if let Err(err) = removed {
         log::warn!("remote files: cannot remove {}: {err}", path.display());
     }

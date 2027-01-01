@@ -340,6 +340,9 @@ pub(crate) enum IpcActionKind {
         expected_revision: Option<u64>,
         change: LayoutChange,
     },
+    SetClipboardImage {
+        png: Vec<u8>,
+    },
 }
 
 pub(crate) enum IpcActionReply {
@@ -763,9 +766,15 @@ impl IpcBackend for AppIpcBackend {
     }
 
     fn open_files(&self) -> Option<Box<dyn HostFiles>> {
-        let serves_a_device = self.viewer.is_some();
-        serves_a_device
-            .then(|| -> Box<dyn HostFiles> { Box::new(RemoteFiles::new(Arc::clone(&self.shared))) })
+        self.viewer.as_ref()?;
+        let backend = self.clone();
+        let set_clipboard = Box::new(move |png| {
+            backend
+                .submit(IpcActionKind::SetClipboardImage { png })
+                .map(|_| ())
+        });
+        let files = RemoteFiles::new(Arc::clone(&self.shared), set_clipboard);
+        Some(Box::new(files))
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
@@ -775,6 +784,9 @@ impl IpcBackend for AppIpcBackend {
         ];
         if self.viewer.is_some() {
             capabilities.push(noa_ipc::CAPABILITY_PANE_ASKS_V1);
+            if crate::clipboard::TAKES_IMAGES {
+                capabilities.push(noa_ipc::CAPABILITY_CLIPBOARD_IMAGE_V1);
+            }
         }
         if self.open_timeline().is_some() {
             capabilities.push(noa_ipc::CAPABILITY_BOARD_TIMELINE_V1);

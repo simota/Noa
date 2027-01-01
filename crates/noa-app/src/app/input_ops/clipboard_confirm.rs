@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::app::host_transfers::Content;
 
 impl App {
     pub(in crate::app) fn copy_selection_to_clipboard(&mut self) {
@@ -23,7 +24,7 @@ impl App {
             // Native menu accelerators reach this path without a winit key
             // press. Send a complete gesture, including a negotiated release.
             self.mark_pane_user_input(window_id, pane_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+            self.type_into_pane(window_id, pane_id, bytes);
         } else if let Some(snapshot) = selected_text {
             self.copy_snapshot(snapshot, noa_config::CopyOnSelect::Clipboard);
         }
@@ -266,13 +267,19 @@ impl App {
         ) {
             return;
         }
-        let contents = match self.clipboard.get_paste_contents() {
+        let mut contents = match self.clipboard.get_paste_contents() {
             Ok(contents) => contents,
             Err(err) => {
                 log::warn!("failed to read clipboard for paste: {err}");
                 return;
             }
         };
+        if self.is_pane_of_a_device(window_id, pane_id) {
+            contents = match Content::of_a_paste(contents) {
+                Ok(to_send) => return self.paste_at_host(window_id, pane_id, to_send),
+                Err(other) => other,
+            };
+        }
         let text = match contents {
             PasteContents::FileUrls(paths) => clipboard::file_urls_to_paste_string(&paths),
             PasteContents::Image(png_bytes) => match clipboard::write_temp_png(&png_bytes) {
@@ -294,6 +301,10 @@ impl App {
         pane_id: PaneId,
         paths: &[std::path::PathBuf],
     ) {
+        if self.is_pane_of_a_device(window_id, pane_id) {
+            let files = paths.iter().cloned().map(Content::File).collect();
+            return self.paste_at_host(window_id, pane_id, files);
+        }
         let text = clipboard::file_urls_to_paste_string(paths);
         self.paste_text_to_pane(window_id, pane_id, text);
     }
@@ -315,28 +326,56 @@ impl App {
         text: String,
         then_enter: bool,
     ) {
-        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
         // Paste protection: confirm before sending content that could run a
         // command on its own (a newline), or that tries to break out of
         // bracketed paste. The raw text (not the encoding) is stored on the
         // dialog: encoding is re-derived at confirm time so a mode change
         // while the dialog is open can't produce a stale encoding.
-        if self.config.clipboard_paste_protection && input::paste_is_unsafe(&text, bracketed_paste)
-        {
-            let lines = text.lines().count().max(1);
-            self.open_confirm_dialog(
+        if self.must_ask_to_paste(window_id, pane_id, &text) {
+            self.ask_to_paste(
                 confirm_window_id,
-                format!("Paste {lines} line(s) of text?"),
-                ConfirmAction::Paste {
-                    window_id,
-                    pane_id,
-                    text,
-                    then_enter,
-                },
+                window_id,
+                pane_id,
+                text,
+                then_enter,
+                None,
             );
             return;
         }
         self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter);
+    }
+
+    pub(in crate::app) fn must_ask_to_paste(
+        &self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: &str,
+    ) -> bool {
+        self.config.clipboard_paste_protection
+            && input::paste_is_unsafe(text, self.bracketed_paste(window_id, pane_id))
+    }
+
+    pub(in crate::app) fn ask_to_paste(
+        &mut self,
+        confirm_window_id: WindowId,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: String,
+        then_enter: bool,
+        armed_at: Option<Instant>,
+    ) {
+        let lines = text.lines().count().max(1);
+        self.open_confirm_dialog_armed(
+            confirm_window_id,
+            format!("Paste {lines} line(s) of text?"),
+            ConfirmAction::Paste {
+                window_id,
+                pane_id,
+                text,
+                then_enter,
+            },
+            armed_at,
+        );
     }
 
     pub(in crate::app) fn write_paste_text_to_pane(
@@ -346,27 +385,38 @@ impl App {
         text: &str,
         then_enter: bool,
     ) {
-        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
-        if let Some(mut bytes) = input::encode_paste(text, bracketed_paste) {
-            // The trailing Enter is appended after the paste encoding — outside
-            // the bracketed-paste wrapper, where a newline is inert data — so
-            // the pair travels in one queue element and is admitted or dropped
-            // atomically. Written separately, a backpressured input queue could
-            // drop the large paste yet admit the tiny Enter, executing whatever
-            // already sits on the prompt line. It is encoded under the target
-            // pane's Kitty flags: a report-all-keys client reads Enter as
-            // `CSI 13 u`, not a legacy CR. Skipped entirely when nothing was
-            // pasted, for the same run-the-stale-prompt-line reason.
-            if then_enter {
-                bytes.extend_from_slice(&input::encode_enter_key(
-                    self.pane_kitty_keyboard_flags(window_id, pane_id),
-                ));
-            }
-            self.take_tab_back(window_id);
-            self.mark_pane_paste_input(window_id, pane_id);
-            self.snap_pane_viewport_to_bottom(window_id, pane_id);
-            self.write_pane_pty_bytes(window_id, pane_id, bytes);
+        if let Some(bytes) = self.begin_paste(window_id, pane_id, text, then_enter) {
+            self.type_into_pane(window_id, pane_id, bytes);
         }
+    }
+
+    pub(in crate::app) fn begin_paste(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+        text: &str,
+        then_enter: bool,
+    ) -> Option<Vec<u8>> {
+        let bracketed_paste = self.bracketed_paste(window_id, pane_id);
+        let mut bytes = input::encode_paste(text, bracketed_paste)?;
+        // The trailing Enter is appended after the paste encoding — outside
+        // the bracketed-paste wrapper, where a newline is inert data — so
+        // the pair travels in one queue element and is admitted or dropped
+        // atomically. Written separately, a backpressured input queue could
+        // drop the large paste yet admit the tiny Enter, executing whatever
+        // already sits on the prompt line. It is encoded under the target
+        // pane's Kitty flags: a report-all-keys client reads Enter as
+        // `CSI 13 u`, not a legacy CR. Skipped entirely when nothing was
+        // pasted, for the same run-the-stale-prompt-line reason.
+        if then_enter {
+            bytes.extend_from_slice(&input::encode_enter_key(
+                self.pane_kitty_keyboard_flags(window_id, pane_id),
+            ));
+        }
+        self.take_tab_back(window_id);
+        self.mark_pane_paste_input(window_id, pane_id);
+        self.snap_pane_viewport_to_bottom(window_id, pane_id);
+        Some(bytes)
     }
 
     /// The target pane's active Kitty keyboard progressive-enhancement flags
@@ -649,7 +699,11 @@ impl App {
                 pane_id,
                 text,
                 then_enter,
-            } => self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter),
+            } => {
+                if !self.answer_about_sent_paths(window_id, pane_id, Some(&text)) {
+                    self.write_paste_text_to_pane(window_id, pane_id, &text, then_enter);
+                }
+            }
             ConfirmAction::ClipboardRead {
                 window_id,
                 pane_id,
@@ -755,7 +809,7 @@ fn application_copy_bytes(terminal: &noa_grid::Terminal) -> Option<Vec<u8>> {
 }
 
 /// How long an output-raised clipboard-read prompt ignores confirm keys.
-pub(super) const CLIPBOARD_READ_ARM_DELAY: Duration = Duration::from_millis(600);
+pub(in crate::app) const CLIPBOARD_READ_ARM_DELAY: Duration = Duration::from_millis(600);
 
 /// Whether a confirm key may answer a dialog armed at `armed_at`. Cancel keys
 /// are always honoured; only confirmation waits for the dialog to arm.

@@ -487,6 +487,14 @@ impl App {
     /// A failure message in the focused window (else any window), in the
     /// danger tone and announced (OVL-1).
     pub(super) fn show_error_toast(&mut self, text: String) {
+        self.show_toast(text, ToastKind::Error);
+    }
+
+    pub(super) fn show_notice_toast(&mut self, text: String) {
+        self.show_toast(text, ToastKind::Notice);
+    }
+
+    pub(super) fn show_toast(&mut self, text: String, kind: ToastKind) {
         let window_id = self
             .focused
             .filter(|id| self.windows.contains_key(id))
@@ -497,7 +505,7 @@ impl App {
         state.resize_overlay = Some(Toast {
             text,
             until: Instant::now() + NOTICE_TOAST_DURATION,
-            kind: ToastKind::Error,
+            kind,
         });
         state.window.request_redraw();
     }

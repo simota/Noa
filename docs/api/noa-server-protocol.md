@@ -53,7 +53,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 |---------|-------------|
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
-| `input` | sendText / statFile / readFile / storeFile; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
+| `input` | sendText / statFile / readFile / storeFile / setClipboardImage; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
 | `attach` | attach / detach / resizePane / takeAsks |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -317,14 +317,14 @@ A question about closing a pane, a tab, a window or the app that is open at the 
 
 ### Files of the host (capability `hostFilesV1`)
 
-Only a server that Noa started for one remote device has the capability. Elsewhere the three methods are unknown (`-32601`). They run on the thread of their connection: a slow disk holds up the later requests of that connection and no other.
+Only a server that Noa started for one remote device has the capability. Elsewhere the four methods are unknown (`-32601`). They run on the thread of their connection: a slow disk holds up the later requests of that connection and no other.
 
 #### noa.statFile (requires input)
 
 params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
 
 - `path` is the text in the pane's output. `~/` is the host's home, `/` starts an absolute path, and anything else is relative to the directory the pane last reported (OSC 7); without one the answer is `null`.
-- `path` in the result is absolute. Links are followed for `kind` and `size`.
+- `path` in the result is absolute, and without `.` and `..` unless a link on the way gives `..` another meaning. Links are followed for `kind` and `size`.
 - `kind` is `file`, `directory` or `other`.
 - `openRefused` is `true` when the host itself would not open it on a click: it would launch, or it is a Finder alias.
 
@@ -354,7 +354,16 @@ result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<id>/screen.png"}` f
 - A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
 - Unfinished files are removed when the connection ends. Noa never removes a finished one.
 
-`noa_ipc::Client` has `stat_file`, `read_whole_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
+#### noa.setClipboardImage (requires input; capability `clipboardImageV1`)
+
+params: `{"path":"/…/noa-remote-file-<id>/image.png"}` / result: `{}`
+
+- Puts the image on the host's general clipboard as a PNG, in place of what is there.
+- `path` is one that `noa.storeFile` answered on the same connection. Any other path, and a file that is no PNG, returns `-32602`.
+- A Noa on macOS has the capability. Elsewhere the clipboard takes no image, and the method returns `-32603`.
+- It waits for the UI of the host: `-32009` after 2 seconds, and the image may still get there.
+
+`noa_ipc::Client` has `stat_file`, `read_whole_file`, `store_file` and `set_clipboard_image`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
 
 ### Repository widgets (capability `repoWidgetsV1`)
 

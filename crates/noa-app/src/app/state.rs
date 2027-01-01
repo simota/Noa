@@ -680,6 +680,7 @@ pub(super) struct Toast {
 pub(super) enum ToastKind {
     Resize,
     Undo(noa_config::ConfigUndo),
+    Notice,
     /// Something failed (OVL-1): drawn in the danger tone behind a "⚠" and
     /// announced to VoiceOver, never as a neutral pill.
     Error,
@@ -691,7 +692,7 @@ impl ToastKind {
     pub(super) fn tone(&self) -> crate::macos_overlay::ToastTone {
         match self {
             ToastKind::Resize => crate::macos_overlay::ToastTone::Readout,
-            ToastKind::Undo(_) => crate::macos_overlay::ToastTone::Notice,
+            ToastKind::Undo(_) | ToastKind::Notice => crate::macos_overlay::ToastTone::Notice,
             ToastKind::Error => crate::macos_overlay::ToastTone::Error,
         }
     }
@@ -1403,6 +1404,7 @@ pub(super) struct Surface {
     /// `CursorMoved`/`ModifiersChanged` (`App::sync_hover_link`) and fed into
     /// `FrameSnapshot::hover_link` at redraw.
     pub(super) hover_link: Option<HoverLink>,
+    pub(super) host_links: super::host_links::HostLinks,
     /// The Session Overview mirror's read-only publish slot (Fix B, REQ-NF-6).
     pub(super) overview_snapshot: Arc<Mutex<Option<Arc<FrameSnapshot>>>>,
     /// Key of this pane's persisted scrollback snapshot, when
@@ -1607,6 +1609,7 @@ pub(super) struct RemoteSurfaceTransport {
     pub(super) card_seq: u64,
     pub(super) mirrored: Option<MirroredSize>,
     pub(super) panel: Option<crate::mirror_sync::HostPanel>,
+    pub(super) outbox: Option<Box<host_transfers::Outbox>>,
 }
 
 pub(super) struct MirroredSize {
@@ -1617,6 +1620,7 @@ pub(super) struct MirroredSize {
 impl RemoteSurfaceTransport {
     pub(super) fn detached(identity: crate::remote_attach::RemotePaneIdentity) -> Self {
         Self {
+            outbox: identity.is_device().then(Default::default),
             identity,
             state: Arc::new(Mutex::new(
                 crate::remote_attach::RemoteAttachState::Detached,
@@ -1810,6 +1814,7 @@ impl Surface {
             auto_approve_guards,
             rect,
             hover_link: None,
+            host_links: Default::default(),
             overview_snapshot,
             scrollback_key: None,
             record_rows: None,
@@ -1855,8 +1860,12 @@ impl Surface {
                 }
             }
             SurfaceTransport::Remote(remote) => {
+                self.host_links = Default::default();
                 if let Some(connection) = remote.connection.take() {
                     connection.shutdown_and_join();
+                }
+                if let Some(outbox) = &mut remote.outbox {
+                    outbox.stop();
                 }
             }
         }

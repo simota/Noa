@@ -3,6 +3,7 @@
 use crate::auto_approve::AutoApproveSignature;
 use crate::session_store::{SessionCardId, SessionDelta};
 use crate::{AppCommand, split_tree::PaneId};
+use noa_ipc::HostFile;
 use winit::event_loop::EventLoopProxy;
 use winit::window::WindowId;
 
@@ -187,7 +188,14 @@ pub enum UserEvent {
     HelperProgramFailed(String),
     RemoteHost(RemoteHostEvent),
     RemoteViewer(RemoteViewerEvent),
+    HostFile(HostFileEvent),
     MirrorHeard,
+    HostTransferEnded {
+        window_id: WindowId,
+        pane_id: PaneId,
+        transfer: u64,
+        outcome: Result<Vec<String>, String>,
+    },
     RemoteDevices(RemoteDevicesEvent),
 }
 
@@ -196,6 +204,35 @@ pub enum RemoteViewerEvent {
     Changed,
     ApprovalFailed(String),
     LinkFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostFileEvent {
+    Answered {
+        pane: PaneId,
+        written: WrittenPath,
+        file: Option<HostFile>,
+    },
+    FetchIsSlow {
+        pane: PaneId,
+        path: String,
+        notice: String,
+    },
+    FetchEnded {
+        pane: PaneId,
+        path: String,
+        problem: Option<String>,
+    },
+    NotOpened {
+        pane: PaneId,
+        problem: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WrittenPath {
+    pub cwd: Option<String>,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

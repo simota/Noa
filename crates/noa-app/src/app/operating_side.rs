@@ -2,7 +2,7 @@
 //! (`docs/specs/remote-control.md` §5.2, §6.2).
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::sync::Weak;
 

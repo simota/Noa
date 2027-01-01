@@ -704,6 +704,11 @@ impl App {
             } => self
                 .on_viewer_act(pane, &viewer, generation, act)
                 .map(|()| IpcActionReply::Ok),
+            IpcActionKind::SetClipboardImage { png } => self
+                .clipboard
+                .set_image(png)
+                .map(|()| IpcActionReply::Ok)
+                .map_err(|err| noa_ipc::IpcError::Internal(format!("{err:#}"))),
             IpcActionKind::ViewerLeft { pane, generation } => {
                 self.on_viewer_left(pane, generation);
                 Ok(IpcActionReply::Ok)

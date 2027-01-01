@@ -76,6 +76,8 @@ const REMOTE_INPUT_PENDING_BYTE_CAP: usize = 8 * 1024 * 1024;
 const REMOTE_INPUT_PENDING_MIN_CHARGE: usize = 1024;
 const ANSWER_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP / 8;
 const ANSWERS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY / 4;
+const WAITING_BYTES_ON_THE_WAY: usize = REMOTE_INPUT_PENDING_BYTE_CAP - ANSWER_BYTES_ON_THE_WAY;
+const WAITING_INPUTS_ON_THE_WAY: usize = COMMAND_CHANNEL_CAPACITY - ANSWERS_ON_THE_WAY;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemotePaneIdentity {
@@ -777,7 +779,7 @@ trait AttachTransport {
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
-    /// liveness. Only `run_connected`'s heartbeat calls this.
+    /// liveness. Only `run_connected` calls this.
     fn send_ping(&mut self) -> Result<(), TransportFailure>;
     /// Drains whether a `Pong` arrived since the last call. One-shot, mirrors
     /// [`noa_ipc::AttachClient::take_pong`].
@@ -940,6 +942,7 @@ struct BudgetedInput {
     bytes: Vec<u8>,
     pending_bytes: Arc<AtomicUsize>,
     charge: usize,
+    held_until_read: Option<Box<dyn Send>>,
 }
 
 impl BudgetedInput {
@@ -969,6 +972,7 @@ impl BudgetedInput {
             bytes,
             pending_bytes,
             charge,
+            held_until_read: None,
         })
     }
 }
@@ -1072,6 +1076,10 @@ impl<T> RemoteConnectionHandle<T> {
     const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub(crate) fn send_input(&self, bytes: Vec<u8>) -> bool {
+        self.send_input_holding(bytes, None)
+    }
+
+    pub(crate) fn send_input_holding(&self, bytes: Vec<u8>, held: Option<Box<dyn Send>>) -> bool {
         if bytes.is_empty() {
             return true;
         }
@@ -1082,7 +1090,8 @@ impl<T> RemoteConnectionHandle<T> {
         {
             return false;
         }
-        let Ok(bytes) = BudgetedInput::reserve(bytes, Arc::clone(&self.pending_input_bytes)) else {
+        let Ok(mut bytes) = BudgetedInput::reserve(bytes, Arc::clone(&self.pending_input_bytes))
+        else {
             // The pane's queued-but-unsent bytes already hit the cap: a slow
             // or stalled remote socket combined with repeated huge pastes
             // could otherwise pin unbounded memory. Same remedy as the
@@ -1096,6 +1105,7 @@ impl<T> RemoteConnectionHandle<T> {
             }
             return false;
         };
+        bytes.held_until_read = held;
         match self.command_tx.try_send(RemoteCommand::Input {
             generation,
             size: *self.desired_size.lock(),
@@ -1128,9 +1138,24 @@ impl<T> RemoteConnectionHandle<T> {
         }
     }
 
+    pub(crate) fn attached_as(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let takes_input = generation != DISCONNECTED_GENERATION
+            && self.state.lock().accepts_input()
+            && !self.shutdown.load(Ordering::Acquire);
+        takes_input.then_some(generation)
+    }
+
     pub(crate) fn takes_answer(&self, len: usize) -> bool {
         let pending = self.pending_input_bytes.load(Ordering::Acquire);
         pending + len <= REMOTE_INPUT_PENDING_BYTE_CAP && !self.command_tx.is_full()
+    }
+
+    pub(crate) fn has_room_for(&self, waiting: usize) -> bool {
+        let pending = self.pending_input_bytes.load(Ordering::Acquire);
+        let charge = waiting.max(REMOTE_INPUT_PENDING_MIN_CHARGE);
+        self.command_tx.len() < WAITING_INPUTS_ON_THE_WAY
+            && (pending == 0 || pending + charge <= WAITING_BYTES_ON_THE_WAY)
     }
 
     pub(crate) fn resize(&self, size: GridSize) -> bool {
@@ -1240,6 +1265,13 @@ impl<T> RemoteConnectionHandle<T> {
 }
 
 impl RemoteConnectionHandle {
+    pub(crate) fn device(&self) -> Option<(DeviceName, Arc<dyn DeviceLink>)> {
+        match &*self.credentials.lock() {
+            RemoteTarget::Address(_) => None,
+            RemoteTarget::Device { device, link, .. } => Some((device.clone(), Arc::clone(link))),
+        }
+    }
+
     pub(crate) fn manual_retry(&self, target: impl Into<RemoteTarget>) -> bool {
         if !matches!(self.state(), RemoteAttachState::Detached)
             || self.shutdown.load(Ordering::Acquire)
@@ -2159,6 +2191,8 @@ where
     let mut lacks_dropped_rows = false;
     let mut history_due: Option<Instant> = None;
     let mut size = SizeShown::of(terminal.lock().size);
+    let mut held_until_read = Vec::new();
+    let mut held_until_pong = None;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -2176,7 +2210,7 @@ where
         }
         for _ in 0..MAX_COMMANDS_PER_POLL {
             match command_rx.try_recv() {
-                Ok(command) => {
+                Ok(mut command) => {
                     if let RemoteCommand::Input {
                         generation: command_generation,
                         size,
@@ -2190,6 +2224,9 @@ where
                         }
                         applied_size = *size;
                     }
+                    if let RemoteCommand::Input { bytes, .. } = &mut command {
+                        held_until_read.extend(bytes.held_until_read.take());
+                    }
                     match service_connected_command(command, generation, pane_id, control, attach) {
                         CommandOutcome::Continue => {}
                         CommandOutcome::Disconnected => {
@@ -2201,6 +2238,12 @@ where
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return ConnectedOutcome::Shutdown,
             }
+        }
+        if held_until_pong.is_none() && !held_until_read.is_empty() {
+            if attach.send_ping().is_err() {
+                return outcome_of_refused_request(attach, shutdown);
+            }
+            held_until_pong = Some(std::mem::take(&mut held_until_read));
         }
         let latest_size = *desired_size.lock();
         if latest_size != applied_size {
@@ -2333,14 +2376,16 @@ where
                 let now = Instant::now();
                 if attach.take_pong() {
                     heartbeat.record_activity(now);
+                    held_until_pong = None;
                 } else {
                     match heartbeat.poll(now) {
-                        HeartbeatAction::Wait => {}
-                        HeartbeatAction::SendPing => {
+                        HeartbeatAction::SendPing if held_until_pong.is_none() => {
                             if attach.send_ping().is_err() {
                                 return outcome_of_refused_request(attach, shutdown);
                             }
+                            held_until_pong = Some(Vec::new());
                         }
+                        HeartbeatAction::Wait | HeartbeatAction::SendPing => {}
                         HeartbeatAction::TimedOut => return ConnectedOutcome::Disconnected,
                     }
                 }

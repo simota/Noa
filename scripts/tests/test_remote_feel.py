@@ -93,6 +93,19 @@ class RemoteFeel(unittest.TestCase):
         self.assertEqual(arrived, sent)
         self.assertGreaterEqual(took, line.one_way + len(sent) / line.bytes_per_second - feel.LATE_WAKE)
 
+    def test_a_lone_key_takes_the_whole_way_of_the_slow_line_also_after_a_rest(self):
+        line = object.__new__(feel.SlowLine)
+        near, source = socket.socketpair()
+        target, far = socket.socketpair()
+        with near, source, target, far:
+            feel.threading.Thread(target=line.carry, args=(source, target), daemon=True).start()
+            for key in (b"a", b"b"):
+                started = time.monotonic()
+                near.sendall(key)
+                self.assertEqual(far.recv(1), key)
+                self.assertGreaterEqual(time.monotonic() - started, line.one_way)
+                time.sleep(2 * feel.LATE_WAKE)
+
     def test_four_passages_of_the_slow_line_are_the_round_trip_of_the_spec(self):
         self.assertAlmostEqual(4 * feel.SlowLine.one_way, 0.030)
         self.assertEqual(feel.SlowLine.bytes_per_second * 8, 20_000_000)
@@ -148,7 +161,8 @@ class RemoteFeel(unittest.TestCase):
         code, said, written = self.run_main(parts=parts, load=4.0)
         self.assertEqual(code, 1)
         self.assertIn("echo: 1-minute load 4.0, 10 cores\n", said)
-        self.assertRegex(said, r"echo: office: nothing is shown +– +0 +4\.0–4\.0 +missed\n")
+        self.assertIn("  office: nothing is shown\n", said)
+        self.assertRegex(said, r"echo: broken off +– +0 +4\.0–4\.0 +missed\n")
         self.assertRegex(said, r"the larger +2\.00 ms +3 ms +4\.0–4\.0 +passed\n")
         self.assertEqual([part["part"] for part in written["parts"]], ["echo", "idle"])
         self.assertEqual(written["parts"][1]["runs"], {"all": [1.0, 2.0]})

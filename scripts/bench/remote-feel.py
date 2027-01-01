@@ -38,8 +38,10 @@ BYTES_PER_SECOND = 20_000_000 / 8
 PACKET = 4096
 LATE_WAKE = 0.005
 INTERRUPTS = 10
+KEYS_OVER_THE_SLOW_LINE = 5
 STOPS_WITHIN = 130.0
 FLOODS_FOR = 0.5
+TIMES_THE_FLOOD_REPEATS = 2000
 PANES = 20
 IDLE_FOR = 30
 SETTLES_FOR = 3
@@ -106,8 +108,9 @@ class SlowLine(smoke.LineToTheHub):
         free_at = 0.0
         with contextlib.suppress(OSError):
             while data := source.recv(PACKET):
-                free_at = max(free_at, time.monotonic() - LATE_WAKE) + len(data) / self.bytes_per_second
-                wire.put((free_at + self.one_way, data))
+                now, takes = time.monotonic(), len(data) / self.bytes_per_second
+                free_at = max(free_at, now - LATE_WAKE) + takes
+                wire.put((max(free_at, now + takes) + self.one_way, data))
                 time.sleep(max(0.0, free_at - time.monotonic()))
         wire.put((free_at + self.one_way, b""))
 
@@ -330,7 +333,7 @@ class Feel(smoke.Smoke):
         return times, [Check(f"echo: p95 added to {KEYS} keys", percentile(adds, 95), ECHO_ADDS_AT_MOST, "ms")]
 
     def flood(self, pane, seen_in):
-        pane.types(f"sh -c 'while :; do cat {self.flood_file}; done'")
+        pane.types(f"sh {self.flood_program}")
         seen_in.shows(FLOOD_LINE)
         time.sleep(FLOODS_FOR)
 
@@ -339,11 +342,16 @@ class Feel(smoke.Smoke):
         return (stopped["changed"] - stopped["since"]) * 1000
 
     def interrupt(self):
-        self.flood_file = self.world.path / "flood"
-        self.flood_file.write_text("".join(
+        lines, self.flood_program = self.world.path / "lines", self.world.path / "flood"
+        lines.write_text("".join(
             f"\x1b[3{number % 8}m{number:07} flood \x1b[0m{'of a long build log ' * 3}\n" for number in range(80_000)
         ))
+        self.flood_program.write_text(f"exec cat {f'{lines} ' * TIMES_THE_FLOOD_REPEATS}\n")
         office, home = self.office.half, self.home.half
+        keys = self.mirrored.ask("echoed", "echo", KEYS_OVER_THE_SLOW_LINE)["milliseconds"]
+        self.stop_from_the_viewer()
+        print(f"  a key and its echo over the slow line: {listed(keys)} ms")
+        smoke.check(min(keys) >= ROUND_TRIP * 1000, "the line is faster than it says")
         runs = {"began while mirrored": [], "began before": [], "host after ⌃C": [], "next one": []}
         for _ in range(INTERRUPTS):
             self.flood(self.mirrored, self.mirrored)
@@ -462,7 +470,7 @@ def measure(name, programs, deadline):
             runs, checks = part(feel)
     except (smoke.Failed, smoke.OutOfTime) as failure:
         print(f"  {failure}")
-        checks = [Check(f"{name}: {failure}"[:100], math.inf, 0, "")]
+        checks = [Check(f"{name}: broken off", math.inf, 0, "")]
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
     load_after = os.getloadavg()[0]

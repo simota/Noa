@@ -1205,6 +1205,31 @@ impl App {
             tile.last_render_at = Some(now);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn sync_toast_over_overview(&mut self) {
+        let host = self.overview_host();
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let Some(state) = host.and_then(|host| self.windows.get_mut(&host)) else {
+            return;
+        };
+        let theme = active_theme(&gpu.theme, &gpu.preview_theme);
+        let style = noa_render::OverlayStyle::from_theme(theme);
+        let colors = crate::macos_overlay::OverlayColors::from_style(
+            &style,
+            crate::chrome::overlay_danger(theme, &style),
+        );
+        let now = Instant::now();
+        let toast = state
+            .resize_overlay
+            .as_ref()
+            .filter(|toast| now < toast.until)
+            .map(|toast| (toast.text.as_str(), toast.kind.tone()));
+        crate::macos_overlay::sync_toast(&state.window, &mut state.native_overlays, toast, &colors);
+    }
+
     pub(in crate::app) fn redraw_overview(&mut self) {
         if self.overview_window.is_none() {
             return;
@@ -1212,6 +1237,8 @@ impl App {
         if !self.overview_visible || self.overview_window_occluded() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        self.sync_toast_over_overview();
 
         // v3 paging: every downstream consumer below works off the current
         // page's tile slice (≤ OVERVIEW_GRID_CAP, always live — no

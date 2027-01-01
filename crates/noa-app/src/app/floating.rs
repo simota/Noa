@@ -6,6 +6,7 @@
 //! as a pane. `WindowState::floats` holds its geometry; the split tree never
 //! names it.
 
+use super::mirror_windows::HostOrder;
 use super::*;
 use crate::commands::FloatAction;
 use crate::floating::{
@@ -879,6 +880,10 @@ impl App {
         }
     }
 
+    fn float_on_host(&mut self, window_id: WindowId, pane: PaneId, action: FloatAction) -> bool {
+        self.order_from_host(window_id, Some(pane), HostOrder::Float(action))
+    }
+
     /// REQ-001: a float on the tab's return pane.
     pub(super) fn new_float(&mut self, window_id: WindowId) {
         let Some(anchor_pane) = self
@@ -888,6 +893,9 @@ impl App {
         else {
             return;
         };
+        if self.float_on_host(window_id, anchor_pane, FloatAction::New) {
+            return;
+        }
         let full = self.windows.get(&window_id).is_some_and(|state| {
             state.floats.count_on(FloatAnchor::Pane(anchor_pane)) >= MAX_PER_ANCHOR
         });
@@ -1007,7 +1015,7 @@ impl App {
         id: PaneId,
         focus: HostFocus,
     ) {
-        if self.refuse_in_mirror(window_id) {
+        if self.float_on_host(window_id, id, FloatAction::ToggleCollapse) {
             return;
         }
         let Some(state) = self.windows.get_mut(&window_id) else {
@@ -1031,7 +1039,7 @@ impl App {
 
     /// REQ-010.
     pub(super) fn toggle_float_maximize(&mut self, window_id: WindowId, id: PaneId) {
-        if self.refuse_in_mirror(window_id) {
+        if self.float_on_host(window_id, id, FloatAction::ToggleMaximize) {
             return;
         }
         let Some(state) = self.windows.get_mut(&window_id) else {
@@ -1046,7 +1054,7 @@ impl App {
 
     /// REQ-006.
     pub(super) fn cycle_float_anchor(&mut self, window_id: WindowId, id: PaneId) {
-        if self.refuse_in_mirror(window_id) {
+        if self.float_on_host(window_id, id, FloatAction::CycleAnchor) {
             return;
         }
         if self.try_cycle_float_anchor(window_id, id).is_err() {

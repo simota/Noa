@@ -13,15 +13,15 @@ impl App {
         let Some(window_id) = self.focused else {
             return;
         };
-        if self.modal_ime_target(window_id).is_some() || self.refuse_in_mirror(window_id) {
+        if self.modal_ime_target(window_id).is_some() {
             return;
         }
         let Some(state) = self.windows.get(&window_id) else {
             return;
         };
-        let buffer = state
-            .title_override
-            .clone()
+        let buffer = self
+            .title_on_the_host(window_id)
+            .or_else(|| state.title_override.clone())
             .unwrap_or_else(|| state.title.clone());
         self.tab_title_prompt = Some(TabTitlePromptSession { window_id, buffer });
         state.window.request_redraw();
@@ -39,6 +39,10 @@ impl App {
                     return;
                 };
                 let title = session.buffer.trim().to_string();
+                if self.set_title_on_host(session.window_id, &title) {
+                    self.request_window_redraw(session.window_id);
+                    return;
+                }
                 if let Some(state) = self.windows.get_mut(&session.window_id) {
                     state.title_override = (!title.is_empty()).then_some(title);
                     state.window.request_redraw();

@@ -1,0 +1,595 @@
+use noa_ipc::layout::{FloatAction as HostFloatAction, PaneSide, SplitChild};
+use noa_ipc::{ApplyLayoutParams, WireId};
+
+use super::super::changes::Asked;
+use super::*;
+use crate::commands::FloatAction;
+use crate::mirror_sync::ApplyError;
+use crate::split_tree::{ChildSide, SplitRatio};
+
+type Sent = Arc<Mutex<Vec<(ApplyLayoutParams, Asked)>>>;
+
+struct Bench {
+    device: MirroredDevice,
+    desk: FakeDesk,
+    sent: Sent,
+}
+
+impl Bench {
+    fn showing(windows: Vec<WindowLayout>) -> Self {
+        Self::with(WindowChoice::All, windows)
+    }
+
+    fn with(choice: WindowChoice, windows: Vec<WindowLayout>) -> Self {
+        let sent = Sent::default();
+        let mut device = device(FakeLink::down(), FIRST, choice);
+        let orders = Arc::clone(&sent);
+        device.send_to_host = Some(Box::new(move |params, asked| {
+            orders.lock().push((params, asked));
+        }));
+        let mut desk = FakeDesk::default();
+        device.hear(replaced(FIRST, windows), &mut desk);
+        Self { device, desk, sent }
+    }
+
+    fn order(&mut self, from: HostPaneId, order: HostOrder) {
+        let (tab, _) = self.desk.find(from);
+        self.device.order(tab, from, order);
+    }
+
+    fn sent(&self) -> Vec<(ApplyLayoutParams, Asked)> {
+        std::mem::take(&mut *self.sent.lock())
+    }
+
+    fn only_sent(&self) -> ApplyLayoutParams {
+        let mut sent = self.sent();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0).0
+    }
+
+    fn hear(&mut self, windows: Vec<WindowLayout>) {
+        assert_eq!(self.device.hear(changed(windows), &mut self.desk), None);
+    }
+
+    fn answer(
+        &mut self,
+        asked: Asked,
+        result: Result<LayoutApplied, ApplyError>,
+    ) -> Option<String> {
+        self.device
+            .answered(Answer { asked, result }, &mut self.desk)
+    }
+
+    fn answer_with_pane(&mut self, pane: HostPaneId) {
+        let result = Ok(LayoutApplied {
+            pane_id: Some(pane.into()),
+            revision: 2,
+        });
+        assert_eq!(self.answer(Asked::Other, result), None);
+    }
+
+    fn drag_to(&mut self, ratio: f32) {
+        let (tab, _) = self.desk.find(1);
+        let path = Vec::new();
+        self.device.want_ratio(tab, SplitRatio { path, ratio });
+    }
+
+    fn sent_ratios(&self) -> Vec<(Option<u64>, f64)> {
+        self.sent()
+            .into_iter()
+            .map(|(params, asked)| match params.change {
+                LayoutChange::SetRatio { ratio, .. } => {
+                    assert_eq!(asked, RATIO);
+                    (params.expected_revision, ratio)
+                }
+                other => panic!("{other:?} is no ratio"),
+            })
+            .collect()
+    }
+}
+
+const RATIO: Asked = Asked::Ratio { tab: 10 };
+
+fn applied(revision: u64) -> Result<LayoutApplied, ApplyError> {
+    Ok(LayoutApplied {
+        pane_id: None,
+        revision,
+    })
+}
+
+fn split_at(ratio: f64, first: LayoutNode, second: LayoutNode) -> LayoutNode {
+    LayoutNode::Split {
+        first: Box::new(first),
+        orientation: HostSplit::Horizontal,
+        ratio,
+        second: Box::new(second),
+    }
+}
+
+fn two_panes(revision: u64, ratio: f64) -> Vec<WindowLayout> {
+    let root = split_at(ratio, pane(1), pane(2));
+    vec![window(1, revision, vec![tab(10, root)])]
+}
+
+#[test]
+fn every_host_command_names_the_pane_or_the_tab_it_was_given_in() {
+    let (from_pane_id, window_id) = (WireId(2), WireId(10));
+    let mut bench = Bench::showing(vec![
+        window(1, 7, vec![tab(10, split(pane(1), pane(2)))]),
+        window(3, 1, vec![tab(30, pane(5))]),
+    ]);
+    let split = |side| LayoutChange::Split { from_pane_id, side };
+    let float = |action| LayoutChange::Float {
+        pane_id: from_pane_id,
+        action,
+    };
+    for (order, change) in [
+        (HostOrder::NewTab, LayoutChange::NewTab { from_pane_id }),
+        (
+            HostOrder::NewWindow,
+            LayoutChange::NewWindow { from_pane_id },
+        ),
+        (HostOrder::Split(Direction::Left), split(PaneSide::Left)),
+        (HostOrder::Split(Direction::Right), split(PaneSide::Right)),
+        (HostOrder::Split(Direction::Up), split(PaneSide::Up)),
+        (HostOrder::Split(Direction::Down), split(PaneSide::Down)),
+        (
+            HostOrder::EqualizeSplits,
+            LayoutChange::Equalize { window_id },
+        ),
+        (
+            HostOrder::MoveTab(-2),
+            LayoutChange::MoveTab { window_id, by: -2 },
+        ),
+        (
+            HostOrder::MoveTabToNewWindow,
+            LayoutChange::MoveTabToNewWindow { window_id },
+        ),
+        (
+            HostOrder::SetTitle(Some("build".to_owned())),
+            LayoutChange::SetTitle {
+                window_id,
+                title: Some("build".to_owned()),
+            },
+        ),
+        (
+            HostOrder::SetTitle(None),
+            LayoutChange::SetTitle {
+                window_id,
+                title: None,
+            },
+        ),
+        (
+            HostOrder::ToggleAutoApprove,
+            LayoutChange::SetAutoApprove {
+                window_id,
+                on: true,
+            },
+        ),
+        (
+            HostOrder::Float(FloatAction::New),
+            float(HostFloatAction::New),
+        ),
+        (
+            HostOrder::Float(FloatAction::ToggleCollapse),
+            float(HostFloatAction::ToggleCollapse),
+        ),
+        (
+            HostOrder::Float(FloatAction::ToggleMaximize),
+            float(HostFloatAction::ToggleMaximize),
+        ),
+        (
+            HostOrder::Float(FloatAction::CycleAnchor),
+            float(HostFloatAction::CycleAnchor),
+        ),
+        (
+            HostOrder::MovePane {
+                target: 5,
+                edge: Direction::Up,
+            },
+            LayoutChange::MovePane {
+                pane_id: from_pane_id,
+                target_pane_id: 5.into(),
+                edge: PaneSide::Up,
+            },
+        ),
+    ] {
+        bench.order(2, order);
+        let sent = bench.only_sent();
+        assert_eq!(sent.window_group_id, WireId(1));
+        assert_eq!((sent.expected_revision, sent.change), (None, change));
+    }
+    assert_eq!(bench.desk.shown(), [[vec![1, 2]], [vec![5]]]);
+}
+
+#[test]
+fn auto_approve_follows_the_host_and_is_toggled_from_what_it_says() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab(10, pane(1))])]);
+    let (here, _) = bench.desk.find(1);
+    assert!(!bench.desk.auto_approves[&here]);
+    let mut approving = tab(10, pane(1));
+    approving.auto_approve = true;
+    bench.hear(vec![window(1, 2, vec![approving])]);
+    assert!(bench.desk.auto_approves[&here]);
+    bench.order(1, HostOrder::ToggleAutoApprove);
+    assert_eq!(
+        bench.only_sent().change,
+        LayoutChange::SetAutoApprove {
+            window_id: 10.into(),
+            on: false
+        }
+    );
+}
+
+#[test]
+fn the_pane_that_answers_a_command_gets_the_focus_and_no_other() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab(10, pane(1))])]);
+    bench.order(1, HostOrder::NewTab);
+    bench.hear(vec![window(1, 2, vec![tab(10, pane(1)), tab(11, pane(8))])]);
+    assert_eq!(bench.desk.focused_as_ordered, []);
+    bench.answer_with_pane(9);
+    assert_eq!(bench.desk.focused_as_ordered, []);
+    let three = || vec![tab(10, pane(1)), tab(11, pane(8)), tab(12, pane(9))];
+    bench.hear(vec![window(1, 3, three())]);
+    let answered = bench.desk.find(9);
+    assert_eq!(bench.desk.focused_as_ordered, [answered]);
+
+    bench.order(1, HostOrder::Split(Direction::Right));
+    let mut tabs = three();
+    tabs[0] = tab(10, split(pane(1), pane(7)));
+    bench.hear(vec![window(1, 4, tabs.clone())]);
+    assert_eq!(bench.desk.focused_as_ordered.len(), 1);
+    bench.answer_with_pane(7);
+    let split_off = bench.desk.find(7);
+    assert_eq!(bench.desk.focused_as_ordered, [answered, split_off]);
+
+    tabs.push(tab(13, pane(6)));
+    bench.hear(vec![window(1, 5, tabs)]);
+    assert_eq!(bench.desk.focused_as_ordered.len(), 2);
+}
+
+#[test]
+fn a_pane_that_arrives_after_the_device_was_away_takes_no_focus() {
+    let mut bench = Bench::showing(vec![window(1, 1, vec![tab(10, pane(1))])]);
+    bench.order(1, HostOrder::NewTab);
+    bench.answer_with_pane(9);
+    let reason = AwayReason::LinkDown;
+    bench
+        .device
+        .hear(MirrorEvent::Away { reason }, &mut bench.desk);
+    bench.hear(vec![window(1, 2, vec![tab(10, pane(1)), tab(11, pane(9))])]);
+    assert_eq!(bench.desk.focused_as_ordered, []);
+}
+
+#[test]
+fn only_a_person_who_is_still_at_the_device_is_taken_to_the_new_pane() {
+    let (home, studio): (DeviceName, DeviceName) =
+        ("home-mini".parse().unwrap(), "studio".parse().unwrap());
+    assert!(ordered_pane_takes_the_keyboard(Some(&home), false, &home));
+    assert!(!ordered_pane_takes_the_keyboard(Some(&home), true, &home));
+    assert!(!ordered_pane_takes_the_keyboard(
+        Some(&studio),
+        false,
+        &home
+    ));
+    assert!(!ordered_pane_takes_the_keyboard(None, false, &home));
+}
+
+#[test]
+fn a_window_that_a_command_makes_opens_even_if_one_window_was_chosen() {
+    let first = |revision, tabs| window(1, revision, tabs);
+    let both = || vec![tab(10, pane(1)), tab(11, pane(2))];
+    for answer_comes_first in [true, false] {
+        let mut bench = Bench::with(WindowChoice::One(1), vec![first(1, both())]);
+        bench.order(1, HostOrder::NewWindow);
+        bench.sent();
+        let made = || vec![window(4, 1, vec![tab(40, pane(9))])];
+        if answer_comes_first {
+            bench.answer_with_pane(9);
+            bench.hear(made());
+        } else {
+            bench.hear(made());
+            assert_eq!(bench.desk.shown(), [[vec![1], vec![2]]]);
+            bench.answer_with_pane(9);
+        }
+        assert_eq!(bench.desk.shown(), [vec![vec![1], vec![2]], vec![vec![9]]]);
+        assert_eq!(bench.desk.focused_as_ordered, [bench.desk.find(9)]);
+        bench.hear(vec![window(5, 1, vec![tab(50, pane(20))])]);
+        assert_eq!(bench.desk.shown().len(), 2);
+    }
+
+    let mut bench = Bench::with(WindowChoice::One(1), vec![first(1, both())]);
+    let terminal = bench.desk.surface(2).terminal.clone();
+    bench.order(2, HostOrder::MoveTabToNewWindow);
+    bench.hear(vec![
+        first(2, vec![tab(10, pane(1))]),
+        window(6, 1, vec![tab(11, pane(2))]),
+    ]);
+    assert_eq!(bench.desk.shown(), [[[1]], [[2]]]);
+    assert!(Arc::ptr_eq(&bench.desk.surface(2).terminal, &terminal));
+}
+
+#[test]
+fn a_drag_sends_one_ratio_at_a_time_at_most_every_50_ms_and_always_the_last() {
+    let mut bench = Bench::showing(two_panes(1, 0.5));
+    let start = Instant::now();
+    let after = |millis| start + Duration::from_millis(millis);
+    bench.drag_to(0.25);
+    assert_eq!(bench.device.send_due_ratio(start), None);
+    assert_eq!(bench.sent_ratios(), [(Some(1), 0.25)]);
+
+    bench.drag_to(0.375);
+    bench.drag_to(0.5);
+    bench.device.send_due_ratio(after(200));
+    assert_eq!(bench.sent_ratios(), [], "the first is not answered yet");
+    assert_eq!(bench.answer(RATIO, applied(2)), None);
+    bench.device.send_due_ratio(after(201));
+    assert_eq!(bench.sent_ratios(), [], "its layout is not here yet");
+    bench.hear(two_panes(2, 0.25));
+    assert_eq!(bench.device.send_due_ratio(after(202)), None);
+    assert_eq!(bench.sent_ratios(), [(Some(2), 0.5)]);
+
+    bench.hear(two_panes(3, 0.5));
+    assert_eq!(bench.answer(RATIO, applied(3)), None);
+    bench.drag_to(0.625);
+    bench.drag_to(0.75);
+    assert_eq!(bench.device.send_due_ratio(after(210)), Some(after(252)));
+    assert_eq!(bench.sent_ratios(), []);
+    assert_eq!(bench.device.send_due_ratio(after(252)), None);
+    assert_eq!(bench.sent_ratios(), [(Some(3), 0.75)]);
+    bench.hear(two_panes(4, 0.75));
+    bench.answer(RATIO, applied(4));
+    assert_eq!(bench.device.send_due_ratio(after(900)), None);
+    assert_eq!(bench.sent_ratios(), []);
+    assert_eq!(bench.desk.stopped_drags, []);
+}
+
+#[test]
+fn a_refused_or_stale_ratio_ends_the_drag_and_is_not_sent_again() {
+    for (error, next_revision) in [
+        (ApplyError::Stale { current: 4 }, 4),
+        (
+            ApplyError::Refused {
+                message: "no".to_owned(),
+            },
+            1,
+        ),
+        (ApplyError::Away, 1),
+    ] {
+        let mut bench = Bench::showing(two_panes(1, 0.5));
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        bench.drag_to(0.25);
+        bench.device.send_due_ratio(start);
+        bench.drag_to(0.375);
+        bench.sent();
+        assert!(bench.answer(RATIO, Err(error)).is_some());
+        assert_eq!(bench.desk.stopped_drags, [bench.desk.find(1).0]);
+        bench.hear(two_panes(4, 0.5));
+        assert_eq!(bench.device.send_due_ratio(later), None);
+        assert_eq!(bench.sent_ratios(), []);
+
+        bench.drag_to(0.625);
+        bench.device.send_due_ratio(later);
+        let (revision, ratio) = bench.sent_ratios()[0];
+        assert!(revision >= Some(next_revision));
+        assert_eq!(ratio, 0.625);
+    }
+}
+
+#[test]
+fn a_waiting_ratio_is_dropped_when_the_host_has_split_the_tab_otherwise() {
+    let mut bench = Bench::showing(two_panes(1, 0.5));
+    let start = Instant::now();
+    bench.drag_to(0.25);
+    bench.device.send_due_ratio(start);
+    bench.drag_to(0.375);
+    bench.sent();
+    let root = split(pane(3), split(pane(1), pane(2)));
+    bench.hear(vec![window(1, 3, vec![tab(10, root)])]);
+    bench.answer(RATIO, applied(2));
+    bench.device.send_due_ratio(start + Duration::from_secs(1));
+    assert_eq!(bench.sent_ratios(), []);
+}
+
+#[test]
+fn a_held_resize_key_steps_as_far_as_in_a_local_tab_whatever_is_under_way() {
+    let mut bench = Bench::showing(vec![window(
+        1,
+        1,
+        vec![tab(10, split(pane(1), split(pane(2), pane(3))))],
+    )]);
+    let start = Instant::now();
+    let (here, second) = bench.desk.find(2);
+    let (_, third) = bench.desk.find(3);
+    let mut local = bench.desk.tabs[&here].tree.clone();
+    let mut press = |bench: &mut Bench, pane, direction| {
+        bench.device.step_ratio(here, pane, direction);
+        resize_split(&mut local, pane, direction, SPLIT_RESIZE_STEP_PX);
+        match &local {
+            SplitTree::Split { second, .. } => match &**second {
+                SplitTree::Split { ratio, .. } => f64::from(*ratio),
+                SplitTree::Leaf { .. } => panic!("the second half is split"),
+            },
+            SplitTree::Leaf { .. } => panic!("the tab is split"),
+        }
+    };
+    for round in 0..3_u32 {
+        press(&mut bench, second, Direction::Right);
+        let expected = press(&mut bench, second, Direction::Right);
+        let now = start + Duration::from_secs(u64::from(round));
+        bench.device.send_due_ratio(now);
+        let sent = bench.only_sent();
+        let LayoutChange::SetRatio { path, ratio, .. } = sent.change else {
+            panic!("a step sets a ratio");
+        };
+        assert_eq!((path, ratio), (vec![SplitChild::Second], expected));
+        press(&mut bench, second, Direction::Right);
+        press(&mut bench, third, Direction::Left);
+        let revision = u64::from(round) + 2;
+        bench.answer(RATIO, applied(revision));
+        let root = split(pane(1), split_at(ratio, pane(2), pane(3)));
+        bench.hear(vec![window(1, revision, vec![tab(10, root)])]);
+    }
+    bench.device.send_due_ratio(start + Duration::from_secs(9));
+    bench.sent();
+    let (_, first) = bench.desk.find(1);
+    bench.device.step_ratio(here, first, Direction::Down);
+    bench.device.send_due_ratio(start + Duration::from_secs(10));
+    assert_eq!(bench.sent(), []);
+}
+
+#[test]
+fn the_last_ratio_of_each_divider_is_sent_when_two_are_dragged_in_turn() {
+    use ChildSide::Second;
+    let layout = |revision, outer, inner| {
+        let root = split_at(outer, pane(1), split_at(inner, pane(2), pane(3)));
+        vec![window(1, revision, vec![tab(10, root)])]
+    };
+    let mut bench = Bench::showing(layout(1, 0.5, 0.5));
+    let (here, _) = bench.desk.find(1);
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    let drag = |bench: &mut Bench, path: &[ChildSide], ratio| {
+        let path = path.to_vec();
+        bench.device.want_ratio(here, SplitRatio { path, ratio });
+    };
+    drag(&mut bench, &[], 0.25);
+    bench.device.send_due_ratio(start);
+    drag(&mut bench, &[], 0.375);
+    drag(&mut bench, &[Second], 0.625);
+    drag(&mut bench, &[Second], 0.75);
+    assert_eq!(bench.sent_ratios(), [(Some(1), 0.25)]);
+    bench.answer(RATIO, applied(2));
+    bench.hear(layout(2, 0.25, 0.5));
+    bench.device.send_due_ratio(after(1));
+    assert_eq!(bench.sent_ratios(), [(Some(2), 0.375)]);
+    bench.answer(RATIO, applied(3));
+    bench.hear(layout(3, 0.375, 0.5));
+    bench.device.send_due_ratio(after(2));
+    assert_eq!(bench.sent_ratios(), [(Some(3), 0.75)]);
+}
+
+#[test]
+fn a_person_reads_why_nothing_changed() {
+    let mut bench = Bench::showing(two_panes(1, 0.5));
+    let said = |bench: &mut Bench, error| bench.answer(Asked::Other, Err(error));
+    for (error, text) in [
+        (
+            ApplyError::Stale { current: 9 },
+            Some("The windows of home-mini changed meanwhile, so nothing was done. Try again."),
+        ),
+        (
+            ApplyError::Refused {
+                message: "the tab is\nfull".to_owned(),
+            },
+            Some("home-mini refused the change: the tab is full"),
+        ),
+        (
+            ApplyError::Away,
+            Some("home-mini is away. Nothing was changed."),
+        ),
+        (
+            ApplyError::Unknown,
+            Some("home-mini did not answer. The change may or may not have been made."),
+        ),
+        (ApplyError::Superseded, None),
+    ] {
+        assert_eq!(said(&mut bench, error).as_deref(), text);
+    }
+    let message = "x".repeat(5000);
+    let long = said(&mut bench, ApplyError::Refused { message }).unwrap();
+    assert!(long.len() < 250);
+    assert_eq!(bench.sent(), []);
+    assert_eq!(bench.desk.shown(), [[[1, 2]]]);
+}
+
+#[test]
+fn the_route_is_applied_before_any_command_runs_and_only_in_a_mirror() {
+    let source = include_str!("../../commands.rs");
+    let body = &source[source.find("fn handle_app_command(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let routed = body.find("self.route_in_mirror(command)").unwrap();
+    assert!(routed < body.find("        match command {").unwrap());
+    assert_eq!(source.matches("route_in_mirror(").count(), 1);
+
+    let source = include_str!("../changes.rs");
+    let in_function = |name: &str| {
+        let body = &source[source.find(name).expect(name)..];
+        &body[..body.find("\n    }\n").expect(name)]
+    };
+    let route = in_function("fn route_in_mirror(");
+    let is_local = route.find("self.mirror_device(window_id) else").unwrap();
+    assert!(is_local < route.find("command.mirror_route()").unwrap());
+    let order = in_function("fn order_from_host(");
+    let is_local = order.find("self.mirror_device(window_id).is_none()");
+    assert!(is_local.unwrap() < order.find("device.order(").unwrap());
+    let disabled = include_str!("../../commands.rs");
+    assert!(
+        disabled
+            .contains("!command.works_in_a_mirror() && self.mirror_device(window_id).is_some()")
+    );
+}
+
+#[test]
+fn a_split_ordered_over_the_connection_opens_and_gets_the_focus() {
+    let broadcaster = Broadcaster::new();
+    let machine = Arc::new_cyclic(|machine: &std::sync::Weak<Machine>| {
+        let (machine, broadcaster) = (machine.clone(), broadcaster.clone());
+        Machine {
+            windows: Mutex::new(vec![window(1, 1, vec![tab(10, pane(1))])]),
+            on_apply: Some(Box::new(move |change| match change {
+                LayoutChange::Split {
+                    from_pane_id: WireId(1),
+                    side: PaneSide::Right,
+                } => {
+                    let now = vec![window(1, 2, vec![tab(10, split(pane(1), pane(2)))])];
+                    machine.upgrade().unwrap().windows.lock().clone_from(&now);
+                    broadcaster.broadcast_layout(now, Vec::new());
+                    Ok(LayoutApplied {
+                        pane_id: Some(WireId(2)),
+                        revision: 2,
+                    })
+                }
+                other => Err(IpcError::InvalidParams(format!("{other:?}"))),
+            })),
+            ..Machine::default()
+        }
+    });
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        machine,
+        broadcaster,
+        "mw-order",
+        "token-a",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-a");
+    let mut session = Session::start(link.clone());
+    session.follow_until("the window", |desk| !desk.tabs.is_empty());
+    let (here, _) = session.desk.find(1);
+
+    session
+        .device
+        .order(here, 1, HostOrder::Split(Direction::Right));
+    session.follow_until("the new pane", |desk| !desk.focused_as_ordered.is_empty());
+    assert_eq!(session.desk.shown(), [[[1, 2]]]);
+    assert_eq!(session.desk.focused_as_ordered, [session.desk.find(2)]);
+    assert!(session.notices.is_empty(), "{:?}", session.notices);
+
+    session.device.order(here, 1, HostOrder::EqualizeSplits);
+    wait_until("the refusal", || {
+        session.follow_until("any news", |_| true);
+        !session.notices.is_empty()
+    });
+    assert!(session.notices[0].starts_with("home-mini refused the change: "));
+
+    link.go_down();
+    session.notices.clear();
+    wait_until("the loss", || {
+        session.device.order(here, 1, HostOrder::NewTab);
+        session.follow_until("any news", |_| true);
+        let away = "home-mini is away. Nothing was changed.";
+        session.notices.iter().any(|notice| notice == away)
+    });
+    assert_eq!(session.desk.shown(), [[[1, 2]]]);
+}

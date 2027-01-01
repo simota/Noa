@@ -3,12 +3,17 @@ use std::collections::BTreeSet;
 use noa_grid::SelectionPoint;
 use noa_ipc::backend::{GridResult, IpcBackend, PaneRef, TextResult, WindowRef};
 use noa_ipc::layout::{FloatLayout, SplitOrientation as HostSplit, TabLayout};
-use noa_ipc::{AttachOutputSender, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, IpcError};
+use noa_ipc::{
+    AttachOutputSender, Broadcaster, CAPABILITY_REMOTE_WINDOWS_V1, IpcError, LayoutApplied,
+    LayoutChange,
+};
 
 use super::*;
 use crate::mirror_sync::AwayReason;
 use crate::remote_attach::device_tests::{FakeLink, ForwardedServer, attach_over_ipc, wait_until};
 use crate::remote_attach::{RemoteAttachState, RemoteConnectionHandle};
+
+mod changes;
 
 const FIRST: &str = "first start";
 const SECOND: &str = "second start";
@@ -87,6 +92,9 @@ struct FakeDesk {
     attached: Vec<HostPaneId>,
     brought_to_front: Vec<Vec<WindowId>>,
     connects: bool,
+    focused_as_ordered: Vec<(WindowId, PaneId)>,
+    stopped_drags: Vec<WindowId>,
+    auto_approves: HashMap<WindowId, bool>,
 }
 
 fn placeholder() -> Surface {
@@ -256,6 +264,19 @@ impl Desk for FakeDesk {
     fn bring_to_front(&mut self, first_tabs: &[WindowId]) {
         self.brought_to_front.push(first_tabs.to_vec());
     }
+
+    fn follow_auto_approve(&mut self, tab: WindowId, on: bool) {
+        self.auto_approves.insert(tab, on);
+    }
+
+    fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId) {
+        assert!(self.tabs[&tab].surfaces.contains_key(&pane));
+        self.focused_as_ordered.push((tab, pane));
+    }
+
+    fn stop_divider_drag(&mut self, tab: WindowId) {
+        self.stopped_drags.push(tab);
+    }
 }
 
 impl FakeDesk {
@@ -344,7 +365,10 @@ struct Machine {
     attached: Mutex<Vec<PaneRef>>,
     sizes: Mutex<BTreeSet<(PaneRef, u16, u16)>>,
     closed: Mutex<Vec<PaneRef>>,
+    on_apply: Option<OnApply>,
 }
+
+type OnApply = Box<dyn Fn(LayoutChange) -> Result<LayoutApplied, IpcError> + Send + Sync>;
 
 impl IpcBackend for Machine {
     fn capabilities(&self) -> Vec<&'static str> {
@@ -353,6 +377,18 @@ impl IpcBackend for Machine {
 
     fn list_windows(&self) -> Result<Vec<WindowLayout>, IpcError> {
         Ok(self.windows.lock().clone())
+    }
+
+    fn apply_layout(
+        &self,
+        _: WindowRef,
+        _: Option<u64>,
+        change: LayoutChange,
+    ) -> Result<LayoutApplied, IpcError> {
+        match &self.on_apply {
+            Some(on_apply) => on_apply(change),
+            None => Err(IpcError::Unsupported("apply_layout")),
+        }
     }
 
     fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
@@ -425,7 +461,8 @@ impl IpcBackend for Machine {
 struct Session {
     device: MirroredDevice,
     desk: FakeDesk,
-    events: crossbeam_channel::Receiver<MirrorEvent>,
+    news: crossbeam_channel::Receiver<News>,
+    notices: Vec<String>,
 }
 
 impl Session {
@@ -435,25 +472,33 @@ impl Session {
             noa_ipc::server::server_instance_id(),
             WindowChoice::All,
         );
-        let (told, events) = crossbeam_channel::unbounded();
+        let (told, news) = crossbeam_channel::unbounded();
+        let answers = told.clone();
         let sync = MirrorSync::start(link, move |event| {
-            let _ = told.send(event);
+            let _ = told.send(News::Event(event));
         });
-        device._sync = Some(sync.unwrap());
+        device.send_to_host = Some(super::changes::orders_over(sync.unwrap(), move |answer| {
+            let _ = answers.send(News::Answer(answer));
+        }));
         Self {
             device,
             desk: FakeDesk {
                 connects: true,
                 ..FakeDesk::default()
             },
-            events,
+            news,
+            notices: Vec::new(),
         }
     }
 
     fn follow_until(&mut self, what: &str, holds: impl Fn(&FakeDesk) -> bool) {
         wait_until(what, || {
-            while let Ok(event) = self.events.try_recv() {
-                self.device.hear(event, &mut self.desk);
+            while let Ok(news) = self.news.try_recv() {
+                let notice = match news {
+                    News::Event(event) => self.device.hear(event, &mut self.desk),
+                    News::Answer(answer) => self.device.answered(answer, &mut self.desk),
+                };
+                self.notices.extend(notice);
             }
             holds(&self.desk)
         });
@@ -1055,74 +1100,116 @@ fn a_window_never_holds_tabs_of_two_machines() {
 }
 
 #[test]
-fn everything_that_rearranges_tabs_or_panes_is_refused_in_a_mirror() {
+fn nothing_rearranges_the_tabs_or_panes_of_a_mirror_here() {
+    const REFUSED: &str = "self.refuse_in_mirror(";
     let sources = [
         (
             include_str!("../split_ops.rs"),
-            &["fn split_pane(", "fn move_pane_to_tab_at("][..],
+            &[
+                ("fn split_pane(", REFUSED, "self.spawn_pane_surface("),
+                (
+                    "fn move_pane_to_tab_at(",
+                    "self.move_pane_on_host(",
+                    "cross_tab_move(",
+                ),
+            ][..],
         ),
         (
             include_str!("../pane_drag.rs"),
-            &["fn commit_pane_swap(", "fn commit_pane_move("],
+            &[
+                (
+                    "fn commit_pane_swap(",
+                    "self.move_pane_on_host(",
+                    "swap_pane_with_zoom(",
+                ),
+                (
+                    "fn commit_pane_move(",
+                    "self.move_pane_on_host(",
+                    "move_pane_with_zoom(",
+                ),
+            ],
         ),
         (
             include_str!("../lifecycle.rs"),
-            &["fn detach_pane_to_new_tab("],
+            &[(
+                "fn detach_pane_to_new_tab(",
+                REFUSED,
+                "self.spawn_tab_with_initial_pane_in_group(",
+            )],
         ),
         (
             include_str!("../floating.rs"),
             &[
-                "fn create_float(",
-                "fn toggle_float_collapse(",
-                "fn toggle_float_maximize(",
-                "fn cycle_float_anchor(",
-                "fn reveal_float(",
+                ("fn new_float(", "self.float_on_host(", "self.create_float("),
+                ("fn create_float(", REFUSED, "self.spawn_float_surface("),
+                (
+                    "fn toggle_float_collapse(",
+                    "self.float_on_host(",
+                    ".toggle_collapse(",
+                ),
+                (
+                    "fn toggle_float_maximize(",
+                    "self.float_on_host(",
+                    ".toggle_maximize(",
+                ),
+                (
+                    "fn cycle_float_anchor(",
+                    "self.float_on_host(",
+                    "self.try_cycle_float_anchor(",
+                ),
+                ("fn reveal_float(", REFUSED, ".toggle_collapse("),
             ],
         ),
         (
             include_str!("../input_ops/pointer.rs"),
-            &["fn start_split_drag_at_last_mouse_point("],
+            &[(
+                "fn drag_active_split(",
+                "self.want_ratio_on_host(",
+                "resize_split_to_drag_point(",
+            )],
         ),
         (
             include_str!("../sidebar/interaction.rs"),
             &[
-                "fn open_tab_from_sidebar(",
-                "fn rename_current_session(",
-                "fn start_sidebar_rename(",
+                (
+                    "fn open_tab_from_sidebar(",
+                    "self.route_in_mirror(AppCommand::NewTab)",
+                    "self.spawn_tab(",
+                ),
+                (
+                    "fn handle_sidebar_rename_key(",
+                    "self.set_title_on_host(",
+                    "SessionDelta::Rename",
+                ),
             ],
         ),
         (
             include_str!("../input_ops/tab_title.rs"),
-            &["fn open_tab_title_prompt("],
+            &[(
+                "fn handle_tab_title_prompt_key(",
+                "self.set_title_on_host(",
+                "state.title_override =",
+            )],
+        ),
+        (
+            include_str!("../applescript.rs"),
+            &[(
+                "fn script_set_name_override(",
+                "self.set_title_on_host(",
+                "state.title_override =",
+            )],
         ),
     ];
     for (source, functions) in sources {
-        for function in functions {
+        for (function, asks_the_host, changes_it_here) in functions {
             let body = &source[source.find(function).expect(function)..];
             let body = &body[..body.find("\n    }\n").expect(function)];
-            assert!(body.contains("self.refuse_in_mirror("), "{function}");
+            let at = |text: &str| {
+                body.find(text)
+                    .unwrap_or_else(|| panic!("{function} {text}"))
+            };
+            assert!(at(asks_the_host) < at(changes_it_here), "{function}");
         }
-    }
-    use crate::commands::FloatAction;
-    for command in [
-        AppCommand::NewTab,
-        AppCommand::NewSplitRight,
-        AppCommand::EqualizeSplits,
-        AppCommand::MoveTab(1),
-        AppCommand::MoveTabToNewWindow,
-        AppCommand::Float(FloatAction::New),
-    ] {
-        assert!(only_the_host_does(command), "{command:?}");
-    }
-    for command in [
-        AppCommand::CloseTab,
-        AppCommand::CloseWindow,
-        AppCommand::ToggleSplitZoom,
-        AppCommand::NextTab,
-        AppCommand::Copy,
-        AppCommand::Float(FloatAction::FocusNext),
-    ] {
-        assert!(!only_the_host_does(command), "{command:?}");
     }
 }
 

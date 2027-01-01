@@ -696,6 +696,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(not(target_os = "macos"))]
         let permission_panel_deadline: Option<Instant> = None;
         let held_remote_request_deadline = self.tick_held_remote_requests();
+        let mirror_divider_deadline = self.tick_mirror_dividers();
         let deadline = [
             blink_deadline,
             resize_throttle_deadline,
@@ -716,6 +717,7 @@ impl ApplicationHandler<UserEvent> for App {
             split_zoom_deadline,
             permission_panel_deadline,
             held_remote_request_deadline,
+            mirror_divider_deadline,
         ]
         .into_iter()
         .flatten()

@@ -1,5 +1,5 @@
-use crate::cell::{Cell, Hyperlink, Row};
-use crate::snapshot::{HistoryPage, ScrollbackSnapshot};
+use crate::cell::{Cell, Hyperlink, HyperlinkId, Row};
+use crate::snapshot::{HistoryPage, HistoryRows, ScrollbackSnapshot};
 use crate::terminal::HistoryPosition;
 use crate::{CopyDirection, CopyModeState, CopyMotion, Screen, SelectionPoint};
 use noa_vt::EraseDisplay;
@@ -1157,41 +1157,109 @@ fn a_page_of_blank_rows_stops_at_the_row_limit_and_holds_no_cells() {
     );
 }
 
-fn lone_row_page(cols: u16, line: &str) -> Row {
-    let host = Pane::with_output(cols, 1, format!("{line}\r\n").as_bytes());
-    let position = host.terminal.history_position();
-    let HistoryPage::Rows(rows) =
-        host.terminal
-            .history_page(position.space(), position.live_top(), 1)
-    else {
-        panic!("there is history");
+fn lone_row_page(row: &Row, hyperlinks: &[Hyperlink]) -> ScrollbackSnapshot {
+    let page = HistoryRows {
+        end: 1,
+        rows: vec![row.clone()],
+        cols: row.cells.len() as u16,
+        hyperlinks: hyperlinks.to_vec(),
+        max_bytes: 1,
     };
-    let encoded = rows.encode().unwrap();
-    let page = crate::snapshot::decode_within(&encoded.bytes, 64 * 1024).expect("it is small");
+    let encoded = page.encode().unwrap();
     assert!(encoded.bytes.len() <= 64 * 1024);
-    let [row] = &page.rows[..] else {
-        panic!("{} rows", page.rows.len());
+    let max_body = crate::snapshot::MAX_HISTORY_PAGE_BODY_BYTES as u64;
+    let page = crate::snapshot::decode_within(&encoded.bytes, max_body).expect("it is small");
+    assert_eq!(page.rows.len(), 1);
+    page
+}
+
+fn random_colour(random: &mut Random) -> Color {
+    let [r, g, b] = [(); 3].map(|()| random.below(256) as u8);
+    Color::Rgb(noa_core::Rgb::new(r, g, b))
+}
+
+fn a_row_of_links(uri_of: impl FnMut(usize) -> String) -> (Row, Vec<Hyperlink>) {
+    let links = (0..80).map(uri_of);
+    let links: Vec<_> = links.map(|uri| Hyperlink { uri, id: None }).collect();
+    let cell = |link: usize| Cell {
+        ch: 'a',
+        fg: Color::Palette(1),
+        attrs: CellAttrs::WIDE,
+        hyperlink: HyperlinkId::new(link),
+        ..Cell::default()
     };
-    row.clone()
+    (Row::from_cells((0..80).map(cell).collect(), false, false), links)
 }
 
 #[test]
-fn a_row_too_large_for_any_page_comes_without_its_links_or_as_characters() {
-    let mut links = "\x1b[31m界".to_owned();
-    for link in 0..78 {
-        let uri = "x".repeat(2000);
-        links.push_str(&format!("\x1b]8;;https://example.com/{link}/{uri}\x1b\\a"));
+fn a_lone_row_that_fits_a_page_when_it_is_compressed_comes_whole() {
+    let tail = "x".repeat(2000);
+    for count in [30, 31, 80] {
+        let (mut row, links) = a_row_of_links(|n| format!("https://example.com/{n}/{tail}"));
+        row.cells.truncate(count);
+        let page = lone_row_page(&row, &links);
+        assert_eq!(page.rows[0].cells, row.cells);
+        assert_eq!(page.hyperlinks, links[..count]);
     }
-    let row = lone_row_page(80, &links);
-    assert_eq!(text_of(&row).chars().filter(|ch| *ch == 'a').count(), 78);
-    assert!(row.cells[0].attrs.contains(CellAttrs::WIDE));
-    assert!(row.cells.iter().all(|cell| cell.hyperlink.is_none()));
-    assert!(row.cells.iter().all(|cell| cell.fg == Color::Palette(1)));
 
-    let colours: String = (0..4000)
-        .map(|n| format!("\x1b[38;2;{};{};7mb", n / 256, n % 256))
-        .collect();
-    let row = lone_row_page(4000, &colours);
-    assert_eq!(text_of(&row), "b".repeat(4000));
-    assert!(row.cells.iter().all(|cell| cell.fg == Color::Default));
+    let accented = |n: u32| {
+        let mut cell = Cell {
+            ch: 'e',
+            fg: Color::Rgb(noa_core::Rgb::new((n / 256) as u8, n as u8, 7)),
+            ..Cell::default()
+        };
+        cell.set_combining("\u{301}");
+        cell
+    };
+    let row = Row::from_cells((0..2200).map(accented).collect(), false, false);
+    assert_eq!(lone_row_page(&row, &[]).rows[0].cells, row.cells);
+}
+
+#[test]
+fn a_row_too_large_for_any_page_loses_links_then_colours_and_marks_last() {
+    let mut random = Random(0x5eed_2027_0101);
+    let (row, links) = a_row_of_links(|_| {
+        let digit = |()| char::from(b'0' + random.below(75) as u8);
+        [(); 3000].map(digit).iter().collect()
+    });
+    let page = lone_row_page(&row, &links);
+    assert_eq!(text_of(&page.rows[0]), "a".repeat(80));
+    assert!(page.hyperlinks.is_empty());
+    let cells = &page.rows[0].cells;
+    assert!(cells.iter().all(|cell| cell.hyperlink.is_none()));
+    assert!(cells.iter().all(|cell| cell.fg == Color::Palette(1)));
+    assert!(cells.iter().all(|cell| cell.attrs == CellAttrs::WIDE));
+
+    let layout = CellAttrs::WIDE | CellAttrs::WIDE_PAD;
+    let painted = |_| {
+        let mut cell = Cell {
+            ch: 'e',
+            fg: random_colour(&mut random),
+            bg: random_colour(&mut random),
+            underline_color: Some(random_colour(&mut random)),
+            attrs: CellAttrs::BOLD | layout,
+            ..Cell::default()
+        };
+        cell.set_combining("\u{301}");
+        cell
+    };
+    let row = Row::from_cells((0..9000).map(painted).collect(), true, false);
+    let page = lone_row_page(&row, &[]);
+    assert!(page.rows[0].wrapped);
+    assert_eq!(text_of(&page.rows[0]), "e\u{301}".repeat(9000));
+    let cells = &page.rows[0].cells;
+    assert!(cells.iter().all(|cell| cell.fg == Color::Default));
+    assert!(cells.iter().all(|cell| cell.attrs == layout));
+
+    let marked = |_| {
+        let mark = |()| char::from_u32(0x300 + random.below(0x70) as u32).unwrap();
+        let mut cell = Cell {
+            ch: 'e',
+            ..Cell::default()
+        };
+        cell.set_combining(&[(); 60].map(mark).iter().collect::<String>());
+        cell
+    };
+    let row = Row::from_cells((0..3000).map(marked).collect(), false, false);
+    assert_eq!(text_of(&lone_row_page(&row, &[]).rows[0]), "e".repeat(3000));
 }

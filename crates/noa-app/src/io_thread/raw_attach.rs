@@ -25,7 +25,11 @@ pub(super) trait RawAttachOutput: Send + Sync {
         0
     }
     fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool;
-    fn send_beside_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+    fn send_holding_the_program_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
         self.send_unless_repainted_since(repaints, bytes)
     }
     fn is_acknowledged(&self) -> bool {
@@ -48,9 +52,13 @@ impl RawAttachOutput for ServerAttachOutput {
         self.0.send_unless_repainted_since(repaints, bytes).is_ok()
     }
 
-    fn send_beside_a_picture_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+    fn send_holding_the_program_unless_repainted_since(
+        &self,
+        repaints: u64,
+        bytes: Vec<u8>,
+    ) -> bool {
         self.0
-            .send_beside_a_picture_unless_repainted_since(repaints, bytes)
+            .send_holding_the_program_unless_repainted_since(repaints, bytes)
             .is_ok()
     }
 
@@ -79,6 +87,7 @@ struct RawAttachState {
     newest_ended_generation: u64,
     active: Option<ActiveAttach>,
     bytes_of_an_unfinished_picture: Option<usize>,
+    was_inside_a_string: bool,
     read_ahead: Option<ReadAhead>,
 }
 
@@ -207,18 +216,22 @@ impl RawAttachTap {
     /// only after that lock is released.
     pub(super) fn sink(&self, terminal: &Terminal) -> Option<RawAttachSink> {
         let mut state = self.state.lock();
+        let is_inside_a_string = self.parser.is_inside_a_string();
+        let was_inside_a_string =
+            std::mem::replace(&mut state.was_inside_a_string, is_inside_a_string);
         let active = state.active.clone()?;
         let unfinished = terminal.bytes_of_an_unfinished_picture();
         let unfinished_before =
             std::mem::replace(&mut state.bytes_of_an_unfinished_picture, unfinished);
-        let holds_a_picture = self.parser.is_inside_a_string_that_can_carry_a_picture()
+        let holds_the_program = is_inside_a_string
+            || was_inside_a_string
             || terminal.stores_a_picture()
             || unfinished.is_some() && unfinished != unfinished_before;
         Some(RawAttachSink {
             generation: active.generation,
             repaints: active.output.repaints(),
             output: active.output,
-            holds_a_picture,
+            holds_the_program,
         })
     }
 
@@ -330,7 +343,7 @@ pub(super) struct RawAttachSink {
     generation: u64,
     repaints: u64,
     output: Arc<dyn RawAttachOutput>,
-    holds_a_picture: bool,
+    holds_the_program: bool,
 }
 
 impl RawAttachSink {
@@ -339,9 +352,9 @@ impl RawAttachSink {
             return;
         }
         let bytes = bytes.to_vec();
-        let is_taken = if self.holds_a_picture {
+        let is_taken = if self.holds_the_program {
             self.output
-                .send_beside_a_picture_unless_repainted_since(self.repaints, bytes)
+                .send_holding_the_program_unless_repainted_since(self.repaints, bytes)
         } else {
             self.output
                 .send_unless_repainted_since(self.repaints, bytes)

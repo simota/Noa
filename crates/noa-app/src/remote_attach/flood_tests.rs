@@ -35,7 +35,10 @@ struct Host {
 
 impl IpcBackend for Host {
     fn capabilities(&self) -> Vec<&'static str> {
-        vec![CAPABILITY_ATTACH_ACKNOWLEDGE]
+        vec![
+            CAPABILITY_ATTACH_ACKNOWLEDGE,
+            noa_ipc::CAPABILITY_PANE_ASKS_V1,
+        ]
     }
 
     fn list_panels(&self) -> Arc<Vec<noa_ipc::Panel>> {
@@ -121,6 +124,16 @@ impl IpcBackend for Host {
 
     fn detach_attach(&self, pane: PaneRef, generation: u64) -> Result<(), IpcError> {
         self.app.detach_attach(pane, generation)
+    }
+
+    fn take_asks(
+        &self,
+        _pane: PaneRef,
+        generation: u64,
+        _colors: noa_ipc::PaneColors,
+    ) -> Result<(), IpcError> {
+        self.attached
+            .apply_to_terminal(generation, |terminal| terminal.set_serves_clipboard(false))
     }
 
     fn resize_pane(
@@ -244,14 +257,15 @@ struct Viewer {
     handle: RemoteConnectionHandle,
     terminal: Arc<Mutex<Terminal>>,
     bells: Arc<AtomicUsize>,
+    clipboard_writes: Arc<Mutex<Vec<String>>>,
 }
 
 impl Viewer {
-    fn of(credentials: RemoteConnectionCredentials) -> Self {
+    fn of(pane: impl Into<ListedPane>) -> Self {
         let terminal = Arc::new(Mutex::new(Terminal::new(SIZE)));
-        let notifier = BellCounter::default();
+        let notifier = Recorder::default();
         let handle = spawn_connection_manager(
-            credentials,
+            pane,
             terminal.clone(),
             Arc::new(Mutex::new(RemoteAttachState::Detached)),
             IpcConnectionFactory,
@@ -265,7 +279,8 @@ impl Viewer {
         Self {
             handle,
             terminal,
-            bells: notifier.0,
+            bells: notifier.bells,
+            clipboard_writes: notifier.clipboard_writes,
         }
     }
 
@@ -289,13 +304,20 @@ impl Viewer {
 }
 
 #[derive(Clone, Default)]
-struct BellCounter(Arc<AtomicUsize>);
+struct Recorder {
+    bells: Arc<AtomicUsize>,
+    clipboard_writes: Arc<Mutex<Vec<String>>>,
+}
 
-impl ConnectionNotifier for BellCounter {
+impl ConnectionNotifier for Recorder {
     fn redraw(&self) {}
 
     fn bell(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.bells.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn asks(&self, asks: RemoteAsks) {
+        self.clipboard_writes.lock().extend(asks.clipboard_writes);
     }
 }
 
@@ -698,6 +720,41 @@ fn text_after_a_picture_that_was_broken_off_is_dropped() {
     viewer.leave();
 }
 
+#[test]
+fn a_copy_larger_than_a_viewer_may_owe_arrives_once_where_the_viewer_serves_the_clipboard() {
+    const REPEATS: usize = 64 * 1024;
+    let mut host = HostPane::start();
+    let pane = Arc::new(MirroredPane::new(None));
+    pane.set_colors(Arc::new(noa_ipc::PaneColors {
+        background: (0, 0, 0),
+        cursor: (1, 1, 1),
+        foreground: (2, 2, 2),
+        palette: Box::new([(3, 3, 3); noa_ipc::PALETTE_COLORS]),
+    }));
+    pane.set_operated_here(true);
+    let viewer = Viewer::of(ListedPane {
+        target: host.credentials().into(),
+        server_instance: None,
+        mirrored: Some((SIZE, pane.clone())),
+    });
+    wait_until("the viewer serves the clipboard", || pane.serves_asks());
+
+    let held = viewer.terminal.lock();
+    let copy = format!("\x1b]52;c;{}\x07", "YWJj".repeat(REPEATS));
+    host.program
+        .write_batch(&b""[..], copy.as_bytes().chunks(64 * 1024));
+    drop(held);
+    wait_until("the copy", || !viewer.clipboard_writes.lock().is_empty());
+    assert_eq!(host.host.repaints.load(Ordering::Acquire), 0);
+
+    repaint_with(&mut host, &viewer, "$ ");
+    let arrived = viewer.clipboard_writes.lock().clone();
+    assert!(arrived == ["abc".repeat(REPEATS)], "{}", arrived.len());
+    let at_the_host = host.terminal.lock().take_pending_clipboard_writes();
+    assert!(at_the_host.is_empty());
+    viewer.leave();
+}
+
 fn flood_while_the_viewer_reads(host: &mut HostPane, viewer: &Viewer) {
     let before = host.host.repaints.load(Ordering::Acquire);
     let held = viewer.terminal.lock();
@@ -930,7 +987,7 @@ fn applied_output_is_reported_every_32_kib_however_it_arrives() {
         &mut attach,
         &Arc::new(Mutex::new(Terminal::new(SIZE))),
         &mut noa_vt::Stream::new(),
-        &BellCounter::default(),
+        &Recorder::default(),
         &commands.1,
         &AtomicU64::new(1),
         &Mutex::new(()),
@@ -990,7 +1047,7 @@ fn a_history_on_its_way_when_a_repaint_is_announced_is_not_applied() {
                 woken,
                 fetched,
                 shown,
-                BellCounter::default(),
+                Recorder::default(),
             );
         }
     });
@@ -1012,7 +1069,7 @@ fn a_history_on_its_way_when_a_repaint_is_announced_is_not_applied() {
         },
         &shown,
         &mut noa_vt::Stream::new(),
-        &BellCounter::default(),
+        &Recorder::default(),
         &crossbeam_channel::bounded(1).1,
         &active,
         &guard,

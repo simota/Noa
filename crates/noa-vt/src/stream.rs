@@ -26,11 +26,11 @@ impl SharedParser {
             .pending_bytes()
     }
 
-    pub fn is_inside_a_string_that_can_carry_a_picture(&self) -> bool {
+    pub fn is_inside_a_string(&self) -> bool {
         self.0
             .lock()
             .expect("shared VT parser mutex poisoned")
-            .is_inside_a_string_that_can_carry_a_picture()
+            .is_inside_a_string()
     }
 }
 

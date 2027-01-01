@@ -209,10 +209,15 @@ impl Parser {
         Some(bytes)
     }
 
-    pub(crate) fn is_inside_a_string_that_can_carry_a_picture(&self) -> bool {
+    pub(crate) fn is_inside_a_string(&self) -> bool {
         matches!(
             self.state,
-            State::DcsPassthrough | State::DcsEscape | State::ApcString | State::ApcEscape
+            State::OscString
+                | State::DcsPassthrough
+                | State::DcsEscape
+                | State::ApcString
+                | State::ApcEscape
+                | State::SosPmApcString
         )
     }
 

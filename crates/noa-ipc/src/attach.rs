@@ -568,7 +568,7 @@ impl AttachOutputSender {
         )
     }
 
-    pub fn send_beside_a_picture_unless_repainted_since(
+    pub fn send_holding_the_program_unless_repainted_since(
         &self,
         repaints: u64,
         bytes: Vec<u8>,
@@ -624,15 +624,16 @@ impl AttachOutputSender {
             let queued = state.queued_bytes as u64;
             let mut may_wait = true;
             if let Some(acknowledged) = &mut state.acknowledged {
-                let is_in_the_last_seed =
-                    taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints);
+                if taken_in_after.is_some_and(|repaints| repaints != acknowledged.repaints) {
+                    return Ok(());
+                }
                 may_wait = beyond_the_limit == BeyondTheLimit::HoldsTheProgram;
                 let is_dropped = if may_wait {
                     acknowledged.is_behind
                 } else {
                     !acknowledged.admits(queued)
                 };
-                if is_in_the_last_seed || is_dropped {
+                if is_dropped {
                     return Ok(());
                 }
             }
@@ -1160,7 +1161,7 @@ mod tests {
         let (sender, receiver) = acknowledged_output_channel();
         let is_due = || receiver.repaint_due_in(Instant::now()).is_some();
         sender
-            .send_beside_a_picture_unless_repainted_since(0, vec![1])
+            .send_holding_the_program_unless_repainted_since(0, vec![1])
             .unwrap();
         assert_eq!(receiver.try_recv(), Ok(vec![1]));
         assert!(!is_due());
@@ -1193,6 +1194,19 @@ mod tests {
             .send_unless_repainted_since(sender.repaints(), vec![4])
             .unwrap();
         assert_eq!(receiver.try_recv(), Ok(vec![4]));
+    }
+
+    #[test]
+    fn output_that_a_large_seed_already_shows_asks_for_no_other_repaint() {
+        let (sender, receiver) = acknowledged_output_channel();
+        let before_the_seed = sender.repaints();
+        let seed_bytes = ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1;
+        sender.resume_after_seed(seed_bytes as usize).unwrap();
+        sender
+            .send_unless_repainted_since(before_the_seed, vec![1])
+            .unwrap();
+        assert!(receiver.acknowledge(seed_bytes));
+        assert_eq!(receiver.repaint_due_in(Instant::now()), None);
     }
 
     #[test]

@@ -84,6 +84,7 @@ mod event_loop;
 mod floating;
 mod font_cache;
 mod helpers;
+mod host_links;
 mod idle_ember;
 mod input_ops;
 mod text_worker;
@@ -563,6 +564,7 @@ pub struct App {
     remote_host: remote_host::RemoteHost,
     remote_layout: remote_layout::RemoteLayout,
     remote_viewer: remote_viewer::RemoteViewer,
+    host_file_opener: host_links::HostFileOpener,
     mirrors: mirror_windows::MirrorWindows,
     system_watch: Option<remote_host::SystemWatch>,
     /// The short reason the last `install_ipc_server_if_needed` bind attempt
@@ -935,6 +937,7 @@ impl App {
             events.clone(),
         );
         let remote_viewer = remote_viewer::RemoteViewer::new(events.clone());
+        let host_file_opener = host_links::HostFileOpener::new(events.clone());
         App {
             config_watcher: ConfigWatcher::new(config.config_default_files),
             // Corrected once the first window exists and can report
@@ -1063,6 +1066,7 @@ impl App {
             events,
             remote_host,
             remote_viewer,
+            host_file_opener,
             mirrors: Default::default(),
             system_watch: None,
             ipc_last_error: None,

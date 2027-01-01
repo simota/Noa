@@ -50,7 +50,7 @@ pub use modes::ModeState;
 pub use osc::{
     AgentBlock, AgentState, AgentStatus, Notification, Osc52Policy, ProgramResumeAction,
     ProgramResumeReport, ProgressCue, ProgressUpdate, ProgressValue, TerminalColors,
-    TerminalProgress, local_file_uri_path,
+    TerminalProgress, file_uri_path_on, local_file_uri_path,
 };
 pub use path::{PathMatch, detect_path_at_column};
 pub use screen::{KittyParent, KittyPlacement, Screen, VisibleKittyPlacement, kitty_image_size};

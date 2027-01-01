@@ -23,5 +23,6 @@ pub(in crate::app) use copy_mode::{
 pub(in crate::app) use ime::SentImeCursorAreas;
 pub(in crate::app) use overlays::ActiveOverlay;
 pub(crate) use pointer::resolve_hover_path_with;
+pub(in crate::app) use pointer::{PATH_PROBE_CACHE_CAP, PATH_PROBE_TTL, PathUnderPointer};
 pub(in crate::app) use search::chord_is_not_text;
 pub(crate) use terminal::ime_trace_enabled;

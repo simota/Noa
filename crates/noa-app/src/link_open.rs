@@ -21,12 +21,31 @@ pub enum LinkTarget {
         column: Option<u32>,
     },
     OnDevice(DeviceName, LoopbackUrl),
+    HostFile(HostFileLink),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostFileLink {
+    pub path: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
 }
 
 pub(crate) fn uri_target(uri: &str, mirrored_from: Option<DeviceName>) -> LinkTarget {
-    match (mirrored_from, LoopbackUrl::parse(uri)) {
-        (Some(device), Some(url)) => LinkTarget::OnDevice(device, url),
-        _ => LinkTarget::Uri(uri.to_owned()),
+    let Some(device) = mirrored_from else {
+        return LinkTarget::Uri(uri.to_owned());
+    };
+    if uri.starts_with("file://") {
+        let path = noa_grid::file_uri_path_on(uri, &device.to_string());
+        return LinkTarget::HostFile(HostFileLink {
+            path: path.unwrap_or_else(|| uri.to_owned()),
+            line: None,
+            column: None,
+        });
+    }
+    match LoopbackUrl::parse(uri) {
+        Some(url) => LinkTarget::OnDevice(device, url),
+        None => LinkTarget::Uri(uri.to_owned()),
     }
 }
 
@@ -283,7 +302,7 @@ fn launches_when_opened(path: &std::path::Path, metadata: &std::fs::Metadata) ->
     launchable_extension || (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn open_path_blocking(
+pub(crate) fn open_path_blocking(
     path: &std::path::Path,
     line: Option<u32>,
     column: Option<u32>,
@@ -543,6 +562,29 @@ mod tests {
                 server_instance: None,
             };
             assert_eq!(uri_target(uri, identity.device()), expected, "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn only_a_pane_of_a_device_opens_a_file_uri_on_its_host() {
+        let uri = "file://localhost/work/a%20b.txt";
+        assert_eq!(uri_target(uri, None), LinkTarget::Uri(uri.to_owned()));
+        let home: DeviceName = "home".parse().unwrap();
+        for (uri, path) in [
+            (uri, "/work/a b.txt"),
+            ("file:///work/a", "/work/a"),
+            ("file://home/work/a", "/work/a"),
+            ("file://mac-mini.local/a", "file://mac-mini.local/a"),
+        ] {
+            let link = HostFileLink {
+                path: path.to_owned(),
+                line: None,
+                column: None,
+            };
+            assert_eq!(
+                uri_target(uri, Some(home.clone())),
+                LinkTarget::HostFile(link)
+            );
         }
     }
 

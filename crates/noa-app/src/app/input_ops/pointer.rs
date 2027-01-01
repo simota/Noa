@@ -3,11 +3,11 @@ use super::super::*;
 /// How long a hover-path probe answer stays authoritative before a
 /// background revalidation is kicked off (files appear and vanish under a
 /// live shell).
-const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+pub(in crate::app) const PATH_PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
 /// Probe-cache size cap; completed entries are dropped wholesale when full
 /// (hover churn is tiny — this only guards unbounded growth over a long
 /// session), while in-flight entries always survive.
-const PATH_PROBE_CACHE_CAP: usize = 1024;
+pub(in crate::app) const PATH_PROBE_CACHE_CAP: usize = 1024;
 /// Global cap on concurrently outstanding probe workers. A wedged network
 /// volume holds its slot until the stat returns; once every slot is
 /// occupied, new probes are deferred (retried by later hover events) rather
@@ -396,7 +396,8 @@ impl App {
         // detect (let alone open) them as local files, even when a same-named
         // local file happens to exist.
         if surface.is_remote() {
-            return None;
+            drop(terminal);
+            return self.hover_host_path(window_id, pane_id);
         }
         // Path detection needs no more of the terminal than the line already
         // borrowed and `cwd` for relative-path resolution; drop the lock
@@ -632,7 +633,8 @@ impl App {
         // Same remote gate as `hover_link_target` — a remote pane's paths
         // are another host's files.
         if surface.is_remote() {
-            return None;
+            drop(terminal);
+            return surface.underlined_host_file().map(LinkTarget::HostFile);
         }
         let path_match = line
             .path_at(cell.x)
@@ -655,6 +657,26 @@ impl App {
                 line: path_match.line,
                 column: path_match.column,
             })
+    }
+}
+
+pub(in crate::app) struct PathUnderPointer {
+    pub(in crate::app) range: HoverLink,
+    pub(in crate::app) found: noa_grid::PathMatch,
+    pub(in crate::app) cwd: Option<String>,
+}
+
+impl Surface {
+    pub(in crate::app) fn path_under_pointer(&self) -> Option<PathUnderPointer> {
+        let cell = self.last_mouse_cell?;
+        let terminal = self.terminal.lock();
+        let line = terminal.active().visible_logical_line(cell.y)?;
+        let found = line.path_at(cell.x)?;
+        Some(PathUnderPointer {
+            range: path_hover_range(&line, &found),
+            found,
+            cwd: terminal.cwd.clone(),
+        })
     }
 }
 

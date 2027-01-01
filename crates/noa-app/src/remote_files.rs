@@ -50,8 +50,13 @@ impl RemoteFiles {
 impl HostFiles for RemoteFiles {
     fn stat(&mut self, pane: PaneRef, path: &str) -> Result<Option<HostFile>, IpcError> {
         let pane = self.shared.lock().resolve_attach_pane(pane)?;
-        let Some(path) = resolve_hover_path_with(path, pane.cwd().as_deref(), self.home.as_deref())
-        else {
+        let named = match path.strip_prefix("file://") {
+            Some(_) => noa_grid::local_file_uri_path(path),
+            None => Some(path.to_owned()),
+        };
+        let Some(path) = named.and_then(|path| {
+            resolve_hover_path_with(&path, pane.cwd().as_deref(), self.home.as_deref())
+        }) else {
             return Ok(None);
         };
         let Ok(metadata) = fs::metadata(&path) else {
@@ -212,7 +217,7 @@ impl Drop for UnfinishedFile {
     }
 }
 
-fn log_failure(path: &Path, removed: io::Result<()>) {
+pub(crate) fn log_failure(path: &Path, removed: io::Result<()>) {
     if let Err(err) = removed {
         log::warn!("remote files: cannot remove {}: {err}", path.display());
     }

@@ -152,6 +152,15 @@ fn a_path_is_resolved_as_a_click_at_the_host_resolves_it() {
     assert_eq!(stat("src/gone.rs"), None);
     assert_eq!(stat("src/main.rs/below"), None);
 
+    for uri in ["file://", "file://localhost"] {
+        assert_eq!(
+            stat(&format!("{uri}{}", relative.path)),
+            Some(relative.clone())
+        );
+    }
+    let of_another_host = format!("file://evil-remote-host{}", relative.path);
+    assert_eq!(stat(&of_another_host), None);
+
     pane.terminal.lock().cwd = None;
     assert_eq!(files.stat(pane.id, "src/main.rs").unwrap(), None);
     assert!(matches!(

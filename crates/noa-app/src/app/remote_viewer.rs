@@ -69,7 +69,7 @@ fn sentence(reason: &Reason) -> String {
     }
 }
 
-fn first_line(text: &str) -> String {
+pub(super) fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or_default();
     line.chars().filter(|char| !char.is_control()).collect()
 }
@@ -570,6 +570,16 @@ impl RemoteViewer {
 
     pub(super) fn problem(&self, name: &DeviceName) -> Option<String> {
         self.leases.get(name)?.upgrade()?.problem()
+    }
+
+    pub(super) fn access(&self, name: &DeviceName) -> Result<LinkAccess, String> {
+        let lease = self.leases.get(name).and_then(Weak::upgrade);
+        let lease = lease.ok_or_else(|| sentence(&Reason::NotConnected))?;
+        let link = lease.link.0.lock();
+        match &link.now {
+            LinkNow::Up(access) => Ok(access.clone()),
+            LinkNow::Down(reason) => Err(sentence(reason)),
+        }
     }
 
     pub(super) fn approve(&self, name: DeviceName, fingerprint: Fingerprint) {

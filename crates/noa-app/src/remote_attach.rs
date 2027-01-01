@@ -757,6 +757,9 @@ trait ControlTransport {
     fn size_after_resize(&self, sent: GridSize) -> GridSize {
         sent
     }
+    fn takes_a_new_size(&self) -> bool {
+        false
+    }
     fn take_asks(
         &mut self,
         _pane_id: u64,
@@ -1473,7 +1476,7 @@ where
     let credentials = Arc::new(Mutex::new(target));
     let (viewer_size, mirrored) = mirrored.unzip();
     if let Some(mirrored) = &mirrored {
-        mirrored.wake_on_new_colors(&sleeper);
+        mirrored.wake_on_news(&sleeper);
     }
     let desired_size = viewer_size.unwrap_or_else(|| terminal.lock().size);
     let desired_size = Arc::new(Mutex::new(desired_size));
@@ -2336,6 +2339,8 @@ where
     let mut history_due: Option<AfterCalm> = None;
     let mut repaint_for_history = RepaintForHistory::default();
     let mut size = SizeShown::of(terminal.lock().size);
+    let mut lacks_a_repaint_of_its_size = false;
+    let mut is_a_repaint_under_way = false;
     let mut held_until_read = Vec::new();
     let mut held_until_pong = None;
     loop {
@@ -2400,10 +2405,15 @@ where
         if let Err(failure) = control.tell_colors(pane_id) {
             return outcome_of_refused_resize(failure, attach, shutdown);
         }
-        let (here, is_at_the_bottom) = {
+        let (here, is_at_the_bottom, is_resized_by_the_host) = {
             let terminal = terminal.lock();
-            (terminal.size, terminal.viewport_offset() == 0)
+            let is_at_the_bottom = terminal.viewport_offset() == 0;
+            (terminal.size, is_at_the_bottom, control.takes_a_new_size())
         };
+        if is_resized_by_the_host {
+            lacks_a_repaint_of_its_size = true;
+            styled_history.follow(None);
+        }
         if let View::Kept { unapplied_bytes } = view
             && is_at_the_bottom
         {
@@ -2411,9 +2421,15 @@ where
                 return outcome_of_refused_request(attach, shutdown);
             }
             view = View::AwaitsARepaint;
+            lacks_a_repaint_of_its_size = false;
+            is_a_repaint_under_way = true;
         }
         lacks_dropped_rows = lacks_dropped_rows && !has_merged_history(scrollback, generation);
-        if size.has_changed_to(here) && lacks_dropped_rows && matches!(view, View::Follows) {
+        if size.has_changed_to(here)
+            && !is_resized_by_the_host
+            && lacks_dropped_rows
+            && matches!(view, View::Follows)
+        {
             if is_history_styled {
                 let now = Instant::now();
                 styled_history.follow(None);
@@ -2431,11 +2447,17 @@ where
             Some(Fate::Refused) => repaint_for_history.want(Instant::now()),
             None => {}
         }
-        if repaint_for_history.is_due(Instant::now())
+        if (lacks_a_repaint_of_its_size || repaint_for_history.is_due(Instant::now()))
+            && !is_a_repaint_under_way
             && is_at_the_bottom
             && matches!(view, View::Follows)
         {
-            repaint_for_history.is_on_its_way();
+            if std::mem::take(&mut lacks_a_repaint_of_its_size) {
+                repaint_for_history = RepaintForHistory::default();
+            } else {
+                repaint_for_history.is_on_its_way();
+            }
+            is_a_repaint_under_way = true;
             styled_history.follow(None);
             if attach.ask_for_a_repaint(0).is_err() {
                 return outcome_of_refused_request(attach, shutdown);
@@ -2452,6 +2474,7 @@ where
         match attach.received_output() {
             Ok(Some(AttachOutput::RepaintAnnounced)) => {
                 heartbeat.record_activity(Instant::now());
+                is_a_repaint_under_way = true;
                 let _guard = generation_guard.lock();
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
@@ -2471,6 +2494,7 @@ where
             })) => {
                 let now = Instant::now();
                 heartbeat.record_activity(now);
+                is_a_repaint_under_way = false;
                 let guard = generation_guard.lock();
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
@@ -2579,7 +2603,9 @@ where
         }
         if command_rx.is_empty() {
             let now = Instant::now();
-            let repaint_waits = repaint_for_history.is_due(now);
+            let history_waits = repaint_for_history.is_due(now);
+            let repaint_waits =
+                !is_a_repaint_under_way && (lacks_a_repaint_of_its_size || history_waits);
             let return_looked_for_at = (repaint_waits || matches!(view, View::Kept { .. }))
                 .then(|| now + LOOK_WHETHER_THE_READER_IS_BACK_EVERY);
             let due = [
@@ -2587,7 +2613,7 @@ where
                 redraw_deadline,
                 notifier.overview_due_at(),
                 history_due.map(AfterCalm::due_at),
-                repaint_for_history.due_at().filter(|_| !repaint_waits),
+                repaint_for_history.due_at().filter(|_| !history_waits),
                 return_looked_for_at,
             ];
             attach.rest(due.into_iter().flatten().min());

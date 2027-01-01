@@ -1345,12 +1345,12 @@ impl Card {
                 format!(
                     "Chrome、Chromium、Edge、Brave のどれかが必要です。\n探した場所: {}{}",
                     searched.join("、"),
-                    state
-                        .far_host
-                        .as_ref()
-                        .map_or_else(String::new, |host| format!(
-                            "\n{host} のブラウザの場所は、ここではまだ指定できません。"
-                        ))
+                    match &state.far_host {
+                        None => String::new(),
+                        Some(host) if host.noa.is_none() =>
+                            format!("\n{host} のブラウザの場所は、ここではまだ指定できません。"),
+                        Some(host) => format!("\n場所は {host} のパスで入力します。"),
+                    }
                 ),
                 [Some(("再試行", WayOn::Search)), None],
             )),
@@ -2032,7 +2032,10 @@ impl Preview {
             say(tree, widgets.cause, &card.cause);
             tree.set_hidden(widgets.cause, card.cause.is_empty());
             let searches = card.ways[0].is_some_and(|(_, way)| way == WayOn::Search);
-            tree.set_hidden(widgets.browser, !searches || state.far_host.is_some());
+            tree.set_hidden(
+                widgets.browser,
+                !searches || state.host_without_its_noa().is_some(),
+            );
             for (button, way) in widgets.ways.into_iter().zip(card.ways) {
                 tree.set_hidden(button, way.is_none());
                 if let Some((label, _)) = way {

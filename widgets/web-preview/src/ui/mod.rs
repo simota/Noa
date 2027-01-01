@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use noa_gpui_core::style::{
@@ -18,6 +18,9 @@ use noa_gpui_scene::{ImageId, Size};
 use noa_gpui_text::TextStore;
 use web_preview::error::{Error, ErrorCode, Result};
 use web_preview::frame::Rgba;
+use web_preview::host_noa::{
+    Cargo, Porter, PorterNews, dismissal_of_the_chooser, name_the_paths_of_the_host,
+};
 use web_preview::limits::{MAX_CONSOLE, MAX_NETWORK};
 use web_preview::link::{HostLink, LinkEvent};
 use web_preview::model::{
@@ -52,7 +55,8 @@ mod ways;
 use debug::DebugPanel;
 use feedback::FeedbackPanel;
 use panel::{
-    Action, Asked, BodyOnShow, Mode, Panel, Side as StillSide, UiState, reaches_the_panels_first,
+    Action, Asked, BodyOnShow, FarHost, Mode, Panel, Side as StillSide, UiState,
+    reaches_the_panels_first,
 };
 use preview::Preview;
 use steps::StepsPanel;
@@ -227,6 +231,8 @@ struct Pending {
     last_stored_change: u64,
     last_answered_prompt: u64,
     has_an_outdated_prompt_behind_changes: bool,
+    carried: HashMap<u64, Request>,
+    slow: Option<u64>,
 }
 
 impl Pending {
@@ -481,6 +487,7 @@ pub(crate) struct WebPreview {
     panels: Panels,
     state: UiState,
     link: Option<Box<dyn HostLink>>,
+    porter: Option<Porter>,
     pending: Pending,
     counters: Counters,
     notice: String,
@@ -545,17 +552,21 @@ impl WebPreview {
     }
 
     pub(crate) fn far(
-        host: String,
+        host: FarHost,
         link: Box<dyn HostLink>,
         can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let state = Self::unconnected(Some(host.clone()), can_show_pages, wake);
-        Self::build(&host, state, Some(link))
+        let name = host.name.clone();
+        let porter = host.noa.clone().map(|noa| Porter::start(noa, wake.clone()));
+        let state = Self::unconnected(Some(host), can_show_pages, wake);
+        let mut screen = Self::build(&name, state, Some(link));
+        screen.porter = porter;
+        screen
     }
 
     fn unconnected(
-        far_host: Option<String>,
+        far_host: Option<FarHost>,
         can_show_pages: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> UiState {
@@ -720,6 +731,7 @@ impl WebPreview {
             },
             state,
             link,
+            porter: None,
             pending: Pending::default(),
             counters: Counters::default(),
             notice: String::new(),
@@ -749,10 +761,10 @@ impl WebPreview {
         for panel in self.panels.each() {
             panel.sync(&mut self.tree, text, &self.state);
         }
-        let notice = if self.notice.is_empty() {
-            what_the_page_does(&self.state)
-        } else {
-            self.notice.clone()
+        let notice = match self.told_of_what_is_carried() {
+            Some(told) => told,
+            None if self.notice.is_empty() => what_the_page_does(&self.state),
+            None => self.notice.clone(),
         };
         self.read_the_body_on_show(text);
         let presence = presence(&self.state);
@@ -1150,7 +1162,7 @@ impl WebPreview {
     }
 
     fn turn_the_chooser_of_another_mac_away(&mut self) {
-        if self.state.far_host.is_none() {
+        if self.state.host_without_its_noa().is_none() {
             return;
         }
         if let Some((tab, FileChooser { id, .. })) = self.take_the_open_chooser() {
@@ -1388,6 +1400,60 @@ impl WebPreview {
     }
 
     fn perform(&mut self, action: Action) {
+        if let (Some(porter), Action::Request(request)) = (&self.porter, &action)
+            && let Some(cargo) = Cargo::of(request)
+        {
+            let id = porter.carry(cargo);
+            self.pending.carried.insert(id, request.clone());
+            return;
+        }
+        self.perform_at_once(action);
+    }
+
+    fn told_of_what_is_carried(&self) -> Option<String> {
+        let request = self.pending.carried.get(&self.pending.slow?)?;
+        let host = self.state.far_host.as_ref()?;
+        Some(match Cargo::of(request)? {
+            Cargo::Files(files) => {
+                format!("{host} へファイルを送っています（{} 件）", files.len())
+            }
+            Cargo::Browser(_) => format!("{host} でブラウザの場所を確かめています"),
+        })
+    }
+
+    fn hear_the_porter(&mut self) {
+        let news = self.porter.as_ref().map(Porter::poll);
+        for news in news.unwrap_or_default() {
+            match news {
+                PorterNews::IsSlow(id) => self.pending.slow = Some(id),
+                PorterNews::Done { id, paths } => self.on_carried(id, paths),
+            }
+        }
+    }
+
+    fn on_carried(&mut self, id: u64, paths: Result<Vec<PathBuf>>) {
+        let Some(mut request) = self.pending.carried.remove(&id) else {
+            return self.say("接続が切れたため、ページには何も渡していません".into());
+        };
+        match paths {
+            Ok(paths) => {
+                name_the_paths_of_the_host(&mut request, paths);
+                self.perform_at_once(Action::Request(request));
+            }
+            Err(error) => {
+                let failed = match Cargo::of(&request) {
+                    Some(Cargo::Browser(_)) => "ブラウザの場所を確かめられませんでした",
+                    _ => "ファイルをページに渡せませんでした",
+                };
+                if let Some(dismissal) = dismissal_of_the_chooser(&request) {
+                    self.perform_at_once(Action::Request(dismissal));
+                }
+                self.say(format!("{failed}: {error}"));
+            }
+        }
+    }
+
+    fn perform_at_once(&mut self, action: Action) {
         if action == Action::SetMode(self.state.mode) {
             return;
         }
@@ -1693,11 +1759,11 @@ impl Screen for WebPreview {
             Event::DragOver {
                 data: DragData::Files(_),
                 ..
-            } if self.state.far_host.is_some() => return,
+            } if self.state.host_without_its_noa().is_some() => return,
             Event::Drop {
                 data: DragData::Files(_),
                 ..
-            } if self.state.far_host.is_some() => {
+            } if self.state.host_without_its_noa().is_some() => {
                 self.say(NO_FILES_TO_ANOTHER_MAC.into());
                 return self.sync(text);
             }
@@ -1772,6 +1838,7 @@ impl Screen for WebPreview {
         if let Some(taken) = taken {
             self.perform(taken);
         }
+        self.hear_the_porter();
         self.turn_the_chooser_of_another_mac_away();
         self.wake_the_panels(text);
     }

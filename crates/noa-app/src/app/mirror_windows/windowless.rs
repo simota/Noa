@@ -8,6 +8,7 @@ use noa_config::RemoteHub;
 use noa_remote::viewer::Settings;
 use serde_json::{Value, json};
 
+use super::super::host_links::directory_on_host;
 use super::super::operating_side::OperatingSide;
 use super::super::remote_viewer::RemoteViewer;
 use super::changes::orders_over;
@@ -24,7 +25,12 @@ pub fn mirror_windows(
     orders: &Receiver<String>,
     tell: impl FnMut(Value),
 ) {
-    let events: EventSink = Arc::new(|_| true);
+    let events: EventSink = Arc::new(|event| {
+        if let UserEvent::HelperProgramFailed(problem) = event {
+            eprintln!("{problem}");
+        }
+        true
+    });
     let mut viewer = ViewerWithoutWindows {
         viewer: RemoteViewer::of(hub, settings, Arc::clone(&events)),
         this_device,
@@ -120,6 +126,12 @@ impl<T: FnMut(Value)> ViewerWithoutWindows<T> {
             "type" => {
                 let accepted = connection().send_input(format!("{text}\r").into_bytes());
                 (self.tell)(json!({ "event": "typed", "accepted": accepted }));
+            }
+            "web-preview" => {
+                let surface = self.desk.tabs[&tab].surfaces.get(&local);
+                let directory = directory_on_host(surface, &self.viewer);
+                let opened = self.viewer.open_web_preview(&name, directory);
+                opened.expect("a hub is configured");
             }
             "take-over" => {
                 let accepted = connection().take_over();

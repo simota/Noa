@@ -334,6 +334,7 @@ def places(tabs):
 class Device:
     def __init__(self, world, name, home=None):
         self.world, self.name = world, name
+        self.entrance = world.entrance
         self.home = world.path / (home or name)
         self.home.mkdir(mode=0o700)
         (self.home / ".ssh").mkdir(mode=0o700)
@@ -389,7 +390,7 @@ class Device:
     def start(self, role, *arguments, kind=Half):
         return kind(
             f"{self.home.name} ({role})",
-            [self.world.half, role, self.hub, str(self.world.entrance), *arguments],
+            [self.world.half, role, self.hub, str(self.entrance), *arguments],
             self.environment,
         )
 
@@ -1025,10 +1026,13 @@ class Smoke:
 
 def built_programs():
     names = ["Noa", "noa-hub", "remote-control"]
-    command = [
+    return built([
         "cargo", "build", "--locked", "-p", "noa", "-p", "noa-remote", "-p", "noa-app",
         "--bin", names[0], "--bin", names[1], "--example", names[2],
-    ]
+    ], names)
+
+
+def built(command, names):
     build = subprocess.Popen(
         [*command, "--message-format=json-render-diagnostics"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
@@ -1049,7 +1053,7 @@ def built_programs():
 
 
 def run(smoke):
-    for number, step in enumerate(Smoke.STEPS, 1):
+    for number, step in enumerate(smoke.STEPS, 1):
         name = step.__name__.replace("_", " ")
         started = time.monotonic()
         try:
@@ -1059,12 +1063,12 @@ def run(smoke):
         print(f"ok {number} {name} ({time.monotonic() - started:.1f} s): {evidence}", flush=True)
 
 
-def out_of_time(*_):
-    raise OutOfTime(f"the {TAKES_AT_MOST} s that a run may take are over")
-
-
-def main():
+def main(smoke_of=Smoke, world_of=None, build=None, at_most=None):
     started = time.monotonic()
+    at_most = at_most or TAKES_AT_MOST
+
+    def out_of_time(*_):
+        raise OutOfTime(f"the {at_most} s that a run may take are over")
     parser = argparse.ArgumentParser(description="The acceptance criteria of a remote connection, on one machine.")
     parser.add_argument("--json", action="store_true", help="write the measured times as a last line of JSON")
     options = parser.parse_args()
@@ -1073,12 +1077,12 @@ def main():
     path = world = None
     try:
         try:
-            signal.setitimer(signal.ITIMER_REAL, TAKES_AT_MOST)
-            programs = built_programs()
+            signal.setitimer(signal.ITIMER_REAL, at_most)
+            programs = (build or built_programs)()
             built = time.monotonic()
             path = Path(tempfile.mkdtemp(prefix="nrc-", dir="/tmp")).resolve()
-            world = World(path, programs)
-            smoke = Smoke(world)
+            world = (world_of or World)(path, programs)
+            smoke = smoke_of(world)
             run(smoke)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1091,8 +1095,8 @@ def main():
         if path and path.exists():
             shutil.rmtree(path)
     total = time.monotonic() - started
-    if total >= TAKES_AT_MOST:
-        print(f"FAIL the run took {total:.3f} s, and less than {TAKES_AT_MOST} s are allowed", flush=True)
+    if total >= at_most:
+        print(f"FAIL the run took {total:.3f} s, and less than {at_most} s are allowed", flush=True)
         return 1
     if options.json:
         print(json.dumps(smoke.times | {"buildSeconds": round(built - started, 1), "totalSeconds": round(total, 1)}))

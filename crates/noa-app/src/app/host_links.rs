@@ -26,7 +26,7 @@ use winit::window::WindowId;
 
 use super::App;
 use super::input_ops::{PATH_PROBE_CACHE_CAP, PATH_PROBE_TTL, hover_range, path_hover_range};
-use super::remote_viewer::first_line;
+use super::remote_viewer::{RemoteViewer, first_line};
 use super::state::{Surface, SurfaceTransport, ToastKind};
 use crate::events::{HostFileEvent, UserEvent, WrittenPath};
 use crate::ipc_bridge::EventSink;
@@ -54,6 +54,19 @@ pub(super) struct HostPane {
 }
 
 impl HostPane {
+    fn of(surface: &Surface, viewer: &RemoteViewer) -> Option<Self> {
+        let SurfaceTransport::Remote(remote) = &surface.transport else {
+            return None;
+        };
+        let device = remote.identity.device()?;
+        Some(Self {
+            pane_id: remote.identity.pane_id,
+            server_instance: remote.server_instance(),
+            access: viewer.access(&device),
+            device,
+        })
+    }
+
     fn directory(&self, listed: Option<PathBuf>) -> Result<PathBuf, String> {
         if let Some(listed) = listed {
             return Ok(listed);
@@ -70,6 +83,17 @@ impl HostPane {
             )),
         }
     }
+}
+
+pub(super) fn directory_on_host(
+    surface: Option<&Surface>,
+    viewer: &RemoteViewer,
+) -> impl FnOnce() -> Result<PathBuf, String> + Send + 'static {
+    let listed = surface
+        .and_then(Surface::host_panel)
+        .and_then(HostPanel::known_directory);
+    let host = surface.and_then(|surface| HostPane::of(surface, viewer));
+    move || host.ok_or("the pane is gone")?.directory(listed)
 }
 
 #[derive(Default)]
@@ -544,16 +568,7 @@ fn transfer_problem(error: FileTransferError) -> String {
 impl App {
     fn host_of_pane(&self, window_id: WindowId, pane_id: PaneId) -> Option<HostPane> {
         let surface = self.windows.get(&window_id)?.surfaces.get(&pane_id)?;
-        let SurfaceTransport::Remote(remote) = &surface.transport else {
-            return None;
-        };
-        let device = remote.identity.device()?;
-        Some(HostPane {
-            pane_id: remote.identity.pane_id,
-            server_instance: remote.server_instance(),
-            access: self.remote_viewer.access(&device),
-            device,
-        })
+        HostPane::of(surface, &self.remote_viewer)
     }
 
     pub(super) fn focused_directory_on_host(
@@ -562,11 +577,7 @@ impl App {
     ) -> impl FnOnce() -> Result<PathBuf, String> + Send + 'static {
         let state = self.windows.get(&window_id);
         let surface = state.and_then(|state| state.surfaces.get(&state.focused_pane));
-        let listed = surface
-            .and_then(Surface::host_panel)
-            .and_then(HostPanel::known_directory);
-        let host = state.and_then(|state| self.host_of_pane(window_id, state.focused_pane));
-        move || host.ok_or("the pane is gone")?.directory(listed)
+        directory_on_host(surface, &self.remote_viewer)
     }
 
     fn surface_mut(&mut self, window_id: WindowId, pane_id: PaneId) -> Option<&mut Surface> {

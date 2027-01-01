@@ -400,6 +400,7 @@ impl Server {
         let control_connections = Arc::<ControlConnections>::default();
         let control_connections_handle = control_connections.clone();
         let refusing_count = Arc::new(AtomicUsize::new(0));
+        let do_subscribers_rest = client_name.is_some();
         let attach_registry = broadcaster.attach_registry().for_server(client_name);
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -493,6 +494,7 @@ impl Server {
                                 per_ip_counts,
                                 ip_slot,
                                 attach_registry,
+                                do_subscribers_rest,
                             ) {
                                 log::debug!("noa-ipc: connection ended: {err}");
                             }
@@ -742,9 +744,17 @@ impl DeadlineStream {
     #[cfg(unix)]
     fn leave_waiting_to(&mut self, receiver: &AttachOutputReceiver) {
         if receiver.can_sleep() {
-            self.mode = StreamMode::ReadsWhatHasArrived;
+            self.never_wait_to_read();
         }
     }
+
+    #[cfg(unix)]
+    fn never_wait_to_read(&mut self) {
+        self.mode = StreamMode::ReadsWhatHasArrived;
+    }
+
+    #[cfg(not(unix))]
+    fn never_wait_to_read(&mut self) {}
 }
 
 impl io::Read for DeadlineStream {
@@ -761,6 +771,8 @@ impl io::Read for DeadlineStream {
             StreamMode::ReadsWhatHasArrived
                 if !crate::rest::has_something_to_read(self.park_handle()) =>
             {
+                #[cfg(test)]
+                self.returned_reads.fetch_add(1, Ordering::SeqCst);
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             StreamMode::AwaitingHello { .. } | StreamMode::Connected => {}
@@ -910,6 +922,7 @@ fn handle_connection(
     per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip_slot: Option<IpAddr>,
     attach_registry: AttachRegistry,
+    do_subscribers_rest: bool,
 ) -> io::Result<()> {
     let mut guard = ConnectionGuard {
         broadcaster: broadcaster.clone(),
@@ -1002,6 +1015,7 @@ fn handle_connection(
                 &shutdown,
                 connected_at,
                 hello_deadline,
+                do_subscribers_rest,
             );
             // Attach reservations and leases belong to the control session
             // that requested them. Once it ends — the client left, or a
@@ -1043,6 +1057,7 @@ fn run_connection_loop(
     shutdown: &Arc<AtomicBool>,
     connected_at: Instant,
     hello_deadline: Duration,
+    do_subscribers_rest: bool,
 ) -> io::Result<()> {
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -1092,6 +1107,9 @@ fn run_connection_loop(
                 if session.hello_done {
                     let is_subscribed = broadcaster.has_subscription(conn_id);
                     ws.get_mut().mark_hello_done(is_subscribed)?;
+                    if do_subscribers_rest && is_subscribed && queue.can_end_a_sleep() {
+                        ws.get_mut().never_wait_to_read();
+                    }
                 }
             }
             Ok(Message::Ping(payload)) => {
@@ -1105,7 +1123,11 @@ fn run_connection_loop(
             {
                 // Plain 50ms read-poll timeout (or a write timing out, R-4) —
                 // the hello-deadline check now lives at the top of the loop,
-                // so this arm only needs to keep polling.
+                // so this arm only needs to poll again or sleep.
+                #[cfg(unix)]
+                if matches!(ws.get_ref().mode, StreamMode::ReadsWhatHasArrived) {
+                    queue.sleep_until_a_push_or_input(ws.get_ref().park_handle());
+                }
                 continue;
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
@@ -3428,7 +3450,7 @@ mod tests {
 
     mod control_connections_at_rest {
         use super::*;
-        use crate::client::Client;
+        use crate::client::{Client, Notification};
 
         const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -3445,7 +3467,10 @@ mod tests {
             Client::connect(&url, "token", ScopeSet::parse_list("read")).unwrap()
         }
 
-        fn client_and_returned_reads(broadcaster: &Broadcaster) -> (Client, Arc<AtomicUsize>) {
+        fn client_and_returned_reads(
+            broadcaster: &Broadcaster,
+            do_subscribers_rest: bool,
+        ) -> (Client, Arc<AtomicUsize>) {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let broadcaster = broadcaster.clone();
@@ -3474,6 +3499,7 @@ mod tests {
                     &Arc::default(),
                     connected_at,
                     PATIENCE,
+                    do_subscribers_rest,
                 );
             });
             (connect(port), reads.recv().unwrap())
@@ -3482,8 +3508,9 @@ mod tests {
         #[test]
         fn one_without_a_subscription_does_not_return_from_its_read() {
             let broadcaster = Broadcaster::new();
-            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster);
-            let (mut subscribed, returned_to_subscribed) = client_and_returned_reads(&broadcaster);
+            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster, false);
+            let (mut subscribed, returned_to_subscribed) =
+                client_and_returned_reads(&broadcaster, false);
             subscribed.subscribe(&[EventKind::Layout], None).unwrap();
 
             for _ in 0..2 {
@@ -3497,8 +3524,59 @@ mod tests {
             }
         }
 
-        fn server() -> ServerHandle {
-            let config = ServerConfig {
+        #[cfg(unix)]
+        #[test]
+        fn a_notification_wakes_one_with_a_subscription_that_rests() {
+            const READS_OF_A_TURN: usize = 1;
+            let broadcaster = Broadcaster::new();
+            let (mut resting, returned_to_resting) = client_and_returned_reads(&broadcaster, true);
+            let (mut polling, returned_to_polling) = client_and_returned_reads(&broadcaster, false);
+            resting.subscribe(&[EventKind::Layout], None).unwrap();
+            polling.subscribe(&[EventKind::Output], None).unwrap();
+
+            for closed in 1..=3 {
+                let resting_before = returned_to_resting.load(Ordering::SeqCst);
+                let polling_before = returned_to_polling.load(Ordering::SeqCst);
+                wait_until("the poll of the other connection", || {
+                    returned_to_polling.load(Ordering::SeqCst) >= polling_before + 5
+                });
+                let turned = returned_to_resting.load(Ordering::SeqCst) - resting_before;
+                assert!(turned <= READS_OF_A_TURN, "{turned} reads at rest");
+
+                broadcaster.broadcast_layout(Vec::new(), vec![closed]);
+                let told = resting.next_notification(PATIENCE).unwrap();
+                assert!(
+                    matches!(
+                        &told,
+                        Some(Notification::Layout { removed_window_group_ids, .. })
+                            if *removed_window_group_ids == [closed]
+                    ),
+                    "{told:?}"
+                );
+                resting.list_panels().unwrap();
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn only_one_with_a_subscription_to_the_server_of_one_client_has_a_wake_pair() {
+            let local = server();
+            let of_one_client = server_of_one_client();
+            let connect_to = |server: &ServerHandle| [(); 3].map(|()| connect(server.port()));
+            let mut at_local = connect_to(&local);
+            let mut at_one_client = connect_to(&of_one_client);
+            for clients in [&mut at_local, &mut at_one_client] {
+                clients[0].subscribe(&[EventKind::Layout], None).unwrap();
+                for client in clients {
+                    client.list_panels().unwrap();
+                }
+            }
+            assert_eq!(local.broadcaster().wake_pairs(), 0);
+            assert_eq!(of_one_client.broadcaster().wake_pairs(), 1);
+        }
+
+        fn config() -> ServerConfig {
+            ServerConfig {
                 port: 0,
                 bind_addr: ServerConfig::DEFAULT_BIND_ADDR,
                 token: "token".to_string(),
@@ -3506,35 +3584,56 @@ mod tests {
                 hello_deadline: PATIENCE,
                 handshake_timeout: PATIENCE,
                 max_connections: 32,
+            }
+        }
+
+        fn server() -> ServerHandle {
+            Server::start(config(), Arc::new(NoopBackend), Broadcaster::new()).unwrap()
+        }
+
+        fn server_of_one_client() -> ServerHandle {
+            let (backend, broadcaster) = (Arc::new(NoopBackend), Broadcaster::new());
+            Server::start_for_client("office".into(), config(), backend, broadcaster).unwrap()
+        }
+
+        fn twenty_clients_half_of_them_subscribed(server: &ServerHandle) -> Vec<Client> {
+            let client = |number: usize| {
+                let mut client = connect(server.port());
+                if number.is_multiple_of(2) {
+                    client.subscribe(&[EventKind::Layout], None).unwrap();
+                }
+                client
             };
-            Server::start(config, Arc::new(NoopBackend), Broadcaster::new()).unwrap()
+            (0..20).map(client).collect()
         }
 
         #[test]
         fn twenty_of_them_end_before_the_grace_of_a_shutdown_begins() {
-            let server = server();
-            let _clients: Vec<_> = (0..20).map(|_| connect(server.port())).collect();
-            assert_eq!(server.control_connection_count(), 20);
+            for server in [server(), server_of_one_client()] {
+                let _clients = twenty_clients_half_of_them_subscribed(&server);
+                assert_eq!(server.control_connection_count(), 20);
 
-            server.end_control_connections();
-            wait_until("the end of every connection thread", || {
-                server.active_connection_count() == 0
-            });
-            assert_eq!(server.control_connection_count(), 0);
-            assert!(!server.accept_thread.as_ref().unwrap().is_finished());
+                server.end_control_connections();
+                wait_until("the end of every connection thread", || {
+                    server.active_connection_count() == 0
+                });
+                assert_eq!(server.control_connection_count(), 0);
+                assert!(!server.accept_thread.as_ref().unwrap().is_finished());
+            }
         }
 
         #[test]
         fn twenty_of_them_end_with_the_server() {
-            let server = server();
-            let _clients: Vec<_> = (0..20).map(|_| connect(server.port())).collect();
-            let connections = server.connection_count.clone();
-            assert_eq!(connections.load(Ordering::SeqCst), 20);
+            for server in [server(), server_of_one_client()] {
+                let _clients = twenty_clients_half_of_them_subscribed(&server);
+                let connections = server.connection_count.clone();
+                assert_eq!(connections.load(Ordering::SeqCst), 20);
 
-            drop(server);
-            wait_until("the end of every connection thread", || {
-                connections.load(Ordering::SeqCst) == 0
-            });
+                drop(server);
+                wait_until("the end of every connection thread", || {
+                    connections.load(Ordering::SeqCst) == 0
+                });
+            }
         }
 
         #[test]

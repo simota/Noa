@@ -11,7 +11,7 @@ use super::{
 };
 use crate::device::{DeviceName, PublicKey, UserName};
 use crate::ssh::{DeviceLink, HubLink};
-use crate::trust::{Access, ApprovedDevice, Role, TrustError, TrustStore};
+use crate::trust::{Access, ApprovedDevice, FileIdentity, Role, TrustError, TrustStore};
 
 pub(super) struct Board {
     pub(super) settings: Settings,
@@ -28,6 +28,7 @@ struct State {
     hub: Hub,
     devices: Vec<Known>,
     trusted: Result<Vec<ApprovedDevice>, String>,
+    trust_last_read: Option<FileIdentity>,
     links: HashMap<DeviceName, Slot>,
     notices: VecDeque<Notice>,
     changed: Arc<Condvar>,
@@ -115,8 +116,9 @@ impl State {
     }
 
     fn read_trust(&mut self, store: &TrustStore) -> Result<(), TrustError> {
-        let (trusted, result) = match store.list() {
-            Ok(listing) => (Ok(listing.hosts), Ok(())),
+        let (trusted, result) = match store.list_if_changed(&mut self.trust_last_read) {
+            Ok(None) => return Ok(()),
+            Ok(Some(listing)) => (Ok(listing.hosts), Ok(())),
             Err(error) => (Err(error.to_string()), Err(error)),
         };
         if trusted != self.trusted {
@@ -229,6 +231,7 @@ impl Board {
                 hub: Hub::Down(Reason::Connecting),
                 devices: Vec::new(),
                 trusted: Ok(Vec::new()),
+                trust_last_read: None,
                 links: HashMap::new(),
                 notices: VecDeque::new(),
                 changed: Arc::clone(&changed),
@@ -581,6 +584,7 @@ pub(super) mod tests {
     use super::*;
     use crate::ssh::testing::TempDir;
     use crate::ssh::{Client, DeviceKey, PrivateDir, Process};
+    use crate::trust::testing::{WAYS_TO_LOSE_AN_APPROVAL, approve, key, put_in_its_place};
 
     const LONG: Duration = Duration::from_secs(120);
 
@@ -617,12 +621,9 @@ pub(super) mod tests {
         }
 
         pub(in super::super) fn approve(&self, name: &str, last: char) {
+            let (name, key) = (device(name), key(last));
             let store = TrustStore::new(&self.temp.0);
-            let key = key(last);
-            if store.request(Role::Host, &device(name), &key).unwrap() != Access::Approved {
-                let shown = key.fingerprint();
-                store.approve(Role::Host, &device(name), &shown).unwrap();
-            }
+            approve(&store, Role::Host, &ApprovedDevice { name, key });
         }
 
         pub(in super::super) fn revoke(&self, name: &str, last: char) {
@@ -668,13 +669,6 @@ pub(super) mod tests {
 
     pub(in super::super) fn device(name: &str) -> DeviceName {
         name.parse().unwrap()
-    }
-
-    fn key(last: char) -> PublicKey {
-        let zeros = "A".repeat(42);
-        format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{zeros}{last}")
-            .parse()
-            .unwrap()
     }
 
     fn listed(devices: &[(&str, char, bool)]) -> Vec<Listed> {
@@ -726,6 +720,50 @@ pub(super) mod tests {
         let reason = fixture.reason("home").to_string();
         assert!(reason.contains("trust.json"), "{reason}");
         assert!(fixture.board.devices().is_err());
+    }
+
+    #[test]
+    fn the_look_after_an_unchanged_one_sees_what_became_of_the_approval() {
+        for (what, lose) in WAYS_TO_LOSE_AN_APPROVAL {
+            let fixture = Fixture::new();
+            let (name, key) = (device("home"), key('B'));
+            let home = ApprovedDevice { name, key };
+            let store = TrustStore::new(&fixture.temp.0);
+            let look = || {
+                fixture.board.read_trust();
+                fixture.board.state().approved_key(&home.name) == Some(&home.key)
+            };
+            assert!(!look());
+            let _ = store.request(Role::Host, &home.name, &home.key);
+            for _ in 0..2 {
+                assert!(!look());
+            }
+            approve(&store, Role::Host, &home);
+            let good = std::fs::read(fixture.temp.0.join("trust.json")).unwrap();
+            for _ in 0..2 {
+                assert!(look(), "before {what}");
+            }
+            lose(&store, Role::Host, &home);
+            for _ in 0..2 {
+                assert!(!look(), "{what}");
+                let is_damaged = what == "a damaged file";
+                assert_eq!(fixture.board.devices().is_err(), is_damaged, "{what}");
+            }
+            put_in_its_place(&store, &good);
+            assert!(look(), "after {what}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_file_leaves_the_answer_of_the_last_read() {
+        let fixture = Fixture::new();
+        fixture.approve("home", 'B');
+        fixture.board.read_trust();
+        fixture.told();
+        fixture.board.state().trusted = Ok(Vec::new());
+        fixture.board.read_trust();
+        assert_eq!(fixture.board.state().trusted, Ok(Vec::new()));
+        assert_eq!(fixture.told(), []);
     }
 
     #[test]

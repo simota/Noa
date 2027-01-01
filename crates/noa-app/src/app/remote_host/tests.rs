@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use noa_core::GridSize;
 use noa_grid::Terminal;
-use noa_ipc::{Client, IpcBackend, ServerHandle};
+use noa_ipc::{Client, EventKind, IpcBackend, ServerHandle};
 use noa_remote::device::PublicKey;
 use noa_remote::trust::Access;
 
@@ -831,6 +831,9 @@ fn the_connections_at_rest_of_a_revoked_device_are_cut_and_those_of_another_stay
     let mut revoked: Vec<_> = (0..20)
         .map(|_| connect(office.port, &office.token).unwrap())
         .collect();
+    for client in revoked.iter_mut().step_by(2) {
+        client.subscribe(&[EventKind::Layout], None).unwrap();
+    }
     let mut kept = connect(laptop.port, &laptop.token).unwrap();
     assert_eq!(sessions.broadcaster.connection_count(), 21);
 

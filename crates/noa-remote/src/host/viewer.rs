@@ -19,7 +19,7 @@ use crate::hub::{self, DialId};
 use crate::ssh::{
     ForceCommandEndingWithStdin, InnerSshd, Process, SshError, SshdSession, is_login,
 };
-use crate::trust::{ApprovedDevice, TrustStore};
+use crate::trust::{ApprovedDevice, FileIdentity, TrustStore};
 
 const SESSION_FILE: &str = "session.json";
 const SESSION_VERSION: u32 = 1;
@@ -97,8 +97,7 @@ impl Viewer {
         let watch = Watch {
             stopped,
             log,
-            trust: TrustStore::new(&settings.directory),
-            device,
+            approval: Approval::new(TrustStore::new(&settings.directory), device),
             signals,
         };
         let thread = thread::spawn(move || watch.run(serving));
@@ -162,8 +161,7 @@ impl Serving {
 struct Watch {
     stopped: Receiver<Infallible>,
     log: UnixStream,
-    trust: TrustStore,
-    device: ApprovedDevice,
+    approval: Approval,
     signals: Sender<Signal>,
 }
 
@@ -172,7 +170,7 @@ impl Watch {
         let id = thread::current().id();
         let mut unread = Some(Vec::new());
         let is_revoked = loop {
-            let is_revoked = !self.is_approved();
+            let is_revoked = !self.approval.stands();
             let ends = is_revoked || serving.has_ended();
             if self.finds_a_login(&mut unread) {
                 let _ = self.signals.send(Signal::ViewerLoggedIn(id));
@@ -210,11 +208,32 @@ impl Watch {
         }
         found
     }
+}
 
-    fn is_approved(&self) -> bool {
-        self.trust
-            .list()
-            .is_ok_and(|listing| listing.viewers.contains(&self.device))
+struct Approval {
+    store: TrustStore,
+    device: ApprovedDevice,
+    last_read: Option<FileIdentity>,
+    stood: bool,
+}
+
+impl Approval {
+    fn new(store: TrustStore, device: ApprovedDevice) -> Self {
+        Self {
+            store,
+            device,
+            last_read: None,
+            stood: false,
+        }
+    }
+
+    fn stands(&mut self) -> bool {
+        match self.store.list_if_changed(&mut self.last_read) {
+            Ok(Some(listing)) => self.stood = listing.viewers.contains(&self.device),
+            Ok(None) => {}
+            Err(_) => self.stood = false,
+        }
+        self.stood
     }
 }
 
@@ -224,5 +243,65 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let guard = self.0.take();
         let _ = catch_unwind(AssertUnwindSafe(|| drop(guard)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::testing::TempDir;
+    use crate::trust::Role;
+    use crate::trust::testing::{WAYS_TO_LOSE_AN_APPROVAL, approve, key, put_in_its_place};
+
+    fn office() -> ApprovedDevice {
+        ApprovedDevice {
+            name: "office".parse().unwrap(),
+            key: key('B'),
+        }
+    }
+
+    #[test]
+    fn the_look_after_an_unchanged_one_sees_what_became_of_the_approval() {
+        for (what, lose) in WAYS_TO_LOSE_AN_APPROVAL {
+            let temp = TempDir::new();
+            let store = TrustStore::new(&temp.0);
+            let mut approval = Approval::new(TrustStore::new(&temp.0), office());
+            approve(&store, Role::Viewer, &office());
+            let good = std::fs::read(temp.0.join("trust.json")).unwrap();
+            for _ in 0..2 {
+                assert!(approval.stands(), "before {what}");
+            }
+            lose(&store, Role::Viewer, &office());
+            for _ in 0..2 {
+                assert!(!approval.stands(), "{what}");
+            }
+            put_in_its_place(&store, &good);
+            assert!(approval.stands(), "after {what}");
+        }
+    }
+
+    #[test]
+    fn an_approval_is_seen_by_the_look_after_an_unchanged_one() {
+        let temp = TempDir::new();
+        let store = TrustStore::new(&temp.0);
+        let mut approval = Approval::new(TrustStore::new(&temp.0), office());
+        assert!(!approval.stands());
+        let _ = store.request(Role::Viewer, &office().name, &office().key);
+        for _ in 0..2 {
+            assert!(!approval.stands());
+        }
+        approve(&store, Role::Viewer, &office());
+        assert!(approval.stands());
+    }
+
+    #[test]
+    fn an_unchanged_file_leaves_the_answer_of_the_last_read() {
+        let temp = TempDir::new();
+        let store = TrustStore::new(&temp.0);
+        let mut approval = Approval::new(TrustStore::new(&temp.0), office());
+        approve(&store, Role::Viewer, &office());
+        assert!(approval.stands());
+        approval.stood = false;
+        assert!(!approval.stands());
     }
 }

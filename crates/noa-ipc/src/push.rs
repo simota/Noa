@@ -9,13 +9,19 @@
 
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::attach::AttachRegistry;
 use crate::error::IpcError;
 use crate::layout::{Visibility, WindowLayout};
 use crate::protocol::{EventKind, FieldMask, Panel, Row};
+#[cfg(unix)]
+use crate::rest::{Waker, Wakes, wake_pair};
 
 const DEFAULT_QUEUE_CAP: usize = 256;
 
@@ -134,6 +140,8 @@ impl QueueInner {
 pub struct PushQueue {
     inner: Mutex<QueueInner>,
     cap: usize,
+    #[cfg(unix)]
+    wake: OnceLock<Option<(Waker, Wakes)>>,
 }
 
 impl PushQueue {
@@ -145,11 +153,41 @@ impl PushQueue {
                 layout_dropped: false,
             }),
             cap,
+            #[cfg(unix)]
+            wake: OnceLock::new(),
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn can_end_a_sleep(&self) -> bool {
+        self.wake.get_or_init(|| wake_pair().ok()).is_some()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn can_end_a_sleep(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sleep_until_a_push_or_input(&self, socket: RawFd) {
+        if let Some(Some((_, wakes))) = self.wake.get() {
+            wakes.sleep(Some(socket), None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wake(&self) {
+        if let Some(Some((waker, _))) = self.wake.get() {
+            waker.wake();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn wake(&self) {}
+
     pub fn push(&self, mut item: QueuedNotification) {
         let mut guard = self.inner.lock();
+        let was_empty = guard.items.is_empty();
         guard.supersede_layouts(&mut item);
         if guard.items.len() >= self.cap {
             match guard.items.pop_front() {
@@ -158,6 +196,10 @@ impl PushQueue {
             }
         }
         guard.items.push_back(item);
+        drop(guard);
+        if was_empty {
+            self.wake();
+        }
     }
 
     /// Drains all queued notifications, tagging the most recent `Output` or
@@ -476,6 +518,13 @@ impl Broadcaster {
 
     pub fn has_layout_subscribers(&self) -> bool {
         self.has_subscribers(EventMask::LAYOUT)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wake_pairs(&self) -> usize {
+        let conns = self.conns.lock();
+        let has_a_pair = |entry: &&ConnEntry| matches!(entry.queue.wake.get(), Some(Some(_)));
+        conns.values().filter(has_a_pair).count()
     }
 
     fn has_subscribers(&self, events: EventMask) -> bool {

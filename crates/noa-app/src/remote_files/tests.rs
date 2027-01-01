@@ -334,6 +334,7 @@ fn only_stale_files_that_were_stored_here_are_removed_and_no_link_is_followed() 
         directory
     };
     let left_empty = own();
+    let mut directory_of = |name| store(&mut files, name).parent().unwrap().to_owned();
 
     let elsewhere = place.work("elsewhere");
     make_private_directory(&elsewhere);
@@ -345,18 +346,15 @@ fn only_stale_files_that_were_stored_here_are_removed_and_no_link_is_followed() 
     symlink(&precious, holds_a_link.join("link")).unwrap();
     let holds_a_directory = own();
     fs::create_dir(holds_a_directory.join("directory")).unwrap();
-    let holds_more = own();
-    write_private(&holds_more.join("one"), "");
+    let holds_more = directory_of("one");
     write_private(&holds_more.join("two"), "");
-    let holds_another_file = own();
-    fs::write(holds_another_file.join("file"), "").unwrap();
+    let holds_another_file = directory_of("file");
     fs::set_permissions(
         holds_another_file.join("file"),
         PermissionsExt::from_mode(0o644),
     )
     .unwrap();
-    let open_to_others = own();
-    write_private(&open_to_others.join("file"), "");
+    let open_to_others = directory_of("file");
     fs::set_permissions(&open_to_others, PermissionsExt::from_mode(0o755)).unwrap();
     let other_name = place.temporary().join("other");
     make_private_directory(&other_name);
@@ -405,6 +403,23 @@ fn a_directory_that_only_shares_the_prefix_is_kept() {
     store(&mut place.files(), "new");
     for file in kept {
         assert_eq!(fs::read(&file).unwrap(), b"precious", "{}", file.display());
+    }
+}
+
+#[test]
+fn a_stored_file_whose_directory_was_renamed_is_kept() {
+    let place = Place::new();
+    for prefix in ["backup-", "0", ""] {
+        let stored = store(&mut place.files(), "f");
+        make_stale(&stored);
+        let directory = stored.parent().unwrap();
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        let id = name.strip_prefix(DIRECTORY_PREFIX).unwrap();
+        let id = if prefix.is_empty() { &id[1..] } else { id };
+        let renamed = directory.with_file_name(format!("{DIRECTORY_PREFIX}{prefix}{id}"));
+        fs::rename(directory, &renamed).unwrap();
+        store(&mut place.files(), "new");
+        assert_eq!(fs::read(renamed.join("f")).unwrap(), b"content");
     }
 }
 
@@ -465,6 +480,69 @@ fn a_file_that_replaces_an_unfinished_one_is_kept_and_not_answered_as_stored() {
     let last = files.store(part(PartOf::Unfinished(id), 5, b" end", true));
     assert!(matches!(last, Err(IpcError::Internal(_))), "{last:?}");
     assert_eq!(fs::read(&path).unwrap(), b"precious");
+}
+
+#[test]
+fn a_file_that_replaces_a_stored_one_outlives_the_cleaning_however_old_it_is() {
+    for finish in [true, false] {
+        let place = Place::new();
+        let mut files = place.files();
+        let path = if finish {
+            store(&mut files, "f")
+        } else {
+            begin(&mut files, "f");
+            place.stored().pop().unwrap().join("f")
+        };
+        fs::rename(&path, place.work("moved")).unwrap();
+        write_private(&path, "precious");
+        make_stale(&path);
+        drop(files);
+        store(&mut place.files(), "new");
+        assert_eq!(fs::read(&path).unwrap(), b"precious");
+    }
+}
+
+#[test]
+fn a_file_that_changes_between_the_check_and_the_removal_is_kept_in_its_place() {
+    type Change = fn(&Path, &Path);
+    let changes: [Change; 3] = [
+        |path, moved| {
+            fs::rename(path, moved).unwrap();
+            write_private(path, "precious");
+        },
+        |path, moved| {
+            write_private(moved, "precious");
+            fs::rename(moved, path).unwrap();
+        },
+        |path, _| write_private(path, "precious"),
+    ];
+    for change in changes {
+        let place = Place::new();
+        let stored = store(&mut place.files(), "f");
+        make_stale(&stored);
+        let directory = stored.parent().unwrap();
+        let cleaned = StoreDirectory::open_unless_in_use(directory.to_owned());
+        let cleaned = cleaned.unwrap().unwrap();
+        let content = cleaned.stale_content(SystemTime::now()).unwrap().unwrap();
+        change(&stored, &place.work("other"));
+        assert!(cleaned.remove_with(&content).is_err());
+        assert_eq!(fs::read(&stored).unwrap(), b"precious");
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_file_left_by_a_noa_that_ended_in_the_transfer_is_removed_when_it_is_stale() {
+    let place = Place::new();
+    let mut files = place.files();
+    let id = begin(&mut files, "f");
+    let directory = place.stored().pop().unwrap();
+    let mut ended = files.unfinished.remove(&id).unwrap();
+    ended.finished = true;
+    drop(ended);
+    make_stale(&directory.join("f"));
+    store(&mut files, "new");
+    assert!(!directory.exists());
 }
 
 #[test]

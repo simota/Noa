@@ -329,13 +329,13 @@ params: `{"path":"/work/src/main.rs","offset":0,"maxBytes":65536}` / result: `{"
 | `data` | string | ✓ | base64 of at most 64 KiB (`-32005` above it) |
 | `last` | boolean | ✓ | whether this part completes the file |
 
-result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<random>/screen.png"}` for the last part.
+result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<id>/screen.png"}` for the last part.
 
 - A name that is empty, `.` or `..`, holds a slash or NUL, or is over 255 bytes returns `-32602`.
 - The file has mode 0600 in a directory of its own with mode 0700, in the temporary folder of the host's Noa.
 - A file is at most 64 MiB (`-32005`), and a connection has at most 4 unfinished files (`-32011`).
 - A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
-- Unfinished files are removed when the connection ends. A finished one is removed when another file is stored more than 48 hours after its last part.
+- Unfinished files are removed when the connection ends. A finished one is removed when another file is stored more than 48 hours after its last part. A file that was put in the place of either is kept.
 
 `noa_ipc::Client` has `stat_file`, `read_whole_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
 

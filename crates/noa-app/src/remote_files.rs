@@ -192,7 +192,14 @@ impl StoreDirectory {
         }
     }
 
-    fn stale_content(&self, now: SystemTime) -> io::Result<Option<Vec<CString>>> {
+    fn name_after(&mut self, file: &Metadata) -> io::Result<()> {
+        let named = self.path.with_file_name(name_recording(file));
+        fs::rename(&self.path, &named)?;
+        self.path = named;
+        Ok(())
+    }
+
+    fn stale_content(&self, now: SystemTime) -> io::Result<Option<Vec<(CString, Metadata)>>> {
         let names = fs::read_dir(&self.path)?
             .map(|entry| Ok(CString::new(entry?.file_name().into_vec())?))
             .collect::<io::Result<Vec<_>>>()?;
@@ -200,22 +207,22 @@ impl StoreDirectory {
         if !is_same_file(&fs::symlink_metadata(&self.path)?, &directory) {
             return Ok(None);
         }
-        let modified = match names.as_slice() {
-            [] => directory.modified()?,
-            [name] => {
-                let stored = self.open_file(name, libc::O_RDONLY | libc::O_NONBLOCK)?;
-                let stored = stored.metadata()?;
-                if !stored.is_file() || stored.mode() & 0o777 != FILE_MODE {
-                    return Ok(None);
-                }
-                stored.modified()?
-            }
-            _ => return Ok(None),
+        if names.len() > 1 {
+            return Ok(None);
+        }
+        let content = names
+            .into_iter()
+            .map(|name| self.metadata_of(&name).map(|found| (name, found)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let modified = match content.first() {
+            None => directory.modified()?,
+            Some((_, found)) if is_recorded_in(&self.path, found) => found.modified()?,
+            Some(_) => return Ok(None),
         };
         let is_stale = now
             .duration_since(modified)
             .is_ok_and(|age| age > TEMP_PNG_MAX_AGE);
-        Ok(is_stale.then_some(names))
+        Ok(is_stale.then_some(content))
     }
 
     fn open_file(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
@@ -230,15 +237,50 @@ impl StoreDirectory {
         Ok(unsafe { File::from_raw_fd(file) })
     }
 
-    fn remove_with(&self, content: &[CString]) -> io::Result<()> {
-        for name in content {
-            // SAFETY: the directory is open and `name` is a C string for the whole call.
-            if unsafe { libc::unlinkat(self.opened.as_raw_fd(), name.as_ptr(), 0) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
+    fn metadata_of(&self, name: &CStr) -> io::Result<Metadata> {
+        self.open_file(name, libc::O_RDONLY | libc::O_NONBLOCK)?
+            .metadata()
+    }
+
+    fn remove_with(&self, content: &[(CString, Metadata)]) -> io::Result<()> {
+        for (name, checked) in content {
+            self.remove_file(name, checked)?;
         }
         fs::remove_dir(&self.path)
     }
+
+    fn remove_file(&self, name: &CStr, checked: &Metadata) -> io::Result<()> {
+        let aside = CString::new(generated_name())?;
+        let directory = self.opened.as_raw_fd();
+        // SAFETY: the directory is open and both names are C strings for the whole call.
+        succeeded(unsafe { libc::renameat(directory, name.as_ptr(), directory, aside.as_ptr()) })?;
+        let is_checked = self
+            .metadata_of(&aside)
+            .is_ok_and(|found| is_unchanged(&found, checked));
+        if !is_checked {
+            // SAFETY: as above.
+            succeeded(unsafe {
+                libc::linkat(directory, aside.as_ptr(), directory, name.as_ptr(), 0)
+            })
+            .map_err(|err| {
+                io::Error::other(format!("it was replaced, kept as {aside:?}: {err}"))
+            })?;
+        }
+        // SAFETY: as above.
+        succeeded(unsafe { libc::unlinkat(directory, aside.as_ptr(), 0) })?;
+        if is_checked {
+            Ok(())
+        } else {
+            Err(io::Error::other("it was replaced"))
+        }
+    }
+}
+
+fn succeeded(result: libc::c_int) -> io::Result<()> {
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 struct UnfinishedFile {
@@ -258,14 +300,17 @@ impl UnfinishedFile {
         let file = directory
             .open_file(&name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
             .inspect_err(|_| log_failure(&directory.path, directory.remove_with(&[])))?;
-        Ok(Self {
-            path: directory.path.join(path_name),
+        let mut created = Self {
+            path: PathBuf::new(),
             directory,
             name,
             file,
             size: 0,
             finished: false,
-        })
+        };
+        created.directory.name_after(&created.file.metadata()?)?;
+        created.path = created.directory.path.join(path_name);
+        Ok(created)
     }
 
     fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<(), IpcError> {
@@ -303,10 +348,9 @@ impl UnfinishedFile {
     }
 
     fn remove(&self) -> io::Result<()> {
-        let flags = libc::O_RDONLY | libc::O_NONBLOCK;
-        let found = self.directory.open_file(&self.name, flags)?;
-        self.check_is(found.metadata()?)?;
-        self.directory.remove_with(std::slice::from_ref(&self.name))
+        self.check_is(self.directory.metadata_of(&self.name)?)?;
+        let written = self.file.metadata()?;
+        self.directory.remove_with(&[(self.name.clone(), written)])
     }
 }
 
@@ -356,6 +400,18 @@ fn generated_name() -> String {
     format!("{DIRECTORY_PREFIX}{:032x}", rand::random::<u128>())
 }
 
+fn name_recording(file: &Metadata) -> String {
+    let random = rand::random::<u64>();
+    format!("{DIRECTORY_PREFIX}{random:016x}{:016x}", file.ino())
+}
+
+fn is_recorded_in(directory: &Path, found: &Metadata) -> bool {
+    let recorded = format!("{:016x}", found.ino());
+    directory.to_string_lossy().ends_with(&recorded)
+        && found.is_file()
+        && found.mode() & 0o777 == FILE_MODE
+}
+
 fn is_generated_name(name: &OsStr) -> bool {
     name.to_str()
         .and_then(|name| name.strip_prefix(DIRECTORY_PREFIX))
@@ -375,6 +431,11 @@ fn is_private_directory(found: &Metadata) -> bool {
 
 fn is_same_file(one: &Metadata, other: &Metadata) -> bool {
     (one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+
+fn is_unchanged(found: &Metadata, checked: &Metadata) -> bool {
+    is_same_file(found, checked)
+        && (found.mtime(), found.mtime_nsec()) == (checked.mtime(), checked.mtime_nsec())
 }
 
 #[cfg(test)]

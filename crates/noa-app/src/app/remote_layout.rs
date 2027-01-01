@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noa_ipc::layout::{
-    FloatAction, FloatLayout, FloatState as WireFloatState, LayoutApplied, LayoutChange,
-    LayoutNode, PaneSide, SplitChild, SplitOrientation as WireOrientation, TabLayout, WindowLayout,
+    ClosingPane, ClosingPaneKind, FloatAction, FloatLayout, FloatState as WireFloatState,
+    LayoutApplied, LayoutChange, LayoutNode, PaneSide, SplitChild,
+    SplitOrientation as WireOrientation, TabLayout, WindowLayout,
 };
 use noa_ipc::{IpcError, WireId};
 
@@ -587,6 +588,60 @@ impl RemoteLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closes {
+    Pane(WindowId, PaneId),
+    Tab(WindowId),
+}
+
+impl Closes {
+    fn for_pane(window: WindowId, pane: PaneId, is_float: bool, splits: usize) -> Self {
+        if close_targets_pane(is_float, splits) {
+            Self::Pane(window, pane)
+        } else {
+            Self::Tab(window)
+        }
+    }
+}
+
+trait ClosingHost {
+    fn ordinary_tab_count(&self) -> usize;
+    fn panes_ending_with(&self, closes: Closes) -> Vec<ClosingPane>;
+}
+
+fn close_from_afar<H: ClosingHost>(
+    host: &mut H,
+    closes: Closes,
+    confirmed: Option<&[ClosingPane]>,
+    carry_out: impl FnOnce(&mut H),
+) -> Result<(), IpcError> {
+    if matches!(closes, Closes::Tab(_)) && host.ordinary_tab_count() <= 1 {
+        return Err(IpcError::LastPane);
+    }
+    let panes = host.panes_ending_with(closes);
+    let is_agreed = match confirmed {
+        Some(named) => panes.iter().all(|pane| is_named(pane, named)),
+        None => !panes.iter().any(|pane| pane.running),
+    };
+    if !is_agreed {
+        return Err(IpcError::ProgramsRunning { panes });
+    }
+    carry_out(host);
+    Ok(())
+}
+
+fn is_named(pane: &ClosingPane, named: &[ClosingPane]) -> bool {
+    let Some(known) = named.iter().find(|known| known.pane_id == pane.pane_id) else {
+        return false;
+    };
+    let is_another_program = pane
+        .program
+        .as_ref()
+        .zip(known.program.as_ref())
+        .is_some_and(|(now, named)| now != named);
+    !pane.running || (known.running && !is_another_program)
+}
+
 fn direction_of(side: PaneSide) -> Direction {
     match side {
         PaneSide::Left => Direction::Left,
@@ -774,8 +829,49 @@ impl App {
                     .ok_or_else(|| IpcError::Internal("failed to spawn a pane".to_string()))?;
                 return Ok(Some((window, created)));
             }
+            LayoutChange::ClosePane {
+                pane_id,
+                confirmed,
+                named,
+            } => {
+                let (window, pane) = self.pane_in_group(group, pane_id)?;
+                let state = self
+                    .windows
+                    .get(&window)
+                    .filter(|state| {
+                        let surface = state.surfaces.get(&pane);
+                        surface.is_some_and(|surface| !surface.is_remote())
+                    })
+                    .ok_or(IpcError::UnknownPane)?;
+                let closes =
+                    Closes::for_pane(window, pane, state.is_float(pane), state.pane_count());
+                self.close_remotely(event_loop, closes, confirmed.then_some(&named))?;
+            }
+            LayoutChange::CloseTab {
+                window_id,
+                confirmed,
+                named,
+            } => {
+                let closes = Closes::Tab(self.remote_layout.tab(group, window_id)?);
+                self.close_remotely(event_loop, closes, confirmed.then_some(&named))?;
+            }
         }
         Ok(None)
+    }
+
+    fn close_remotely(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        closes: Closes,
+        confirmed: Option<&Vec<ClosingPane>>,
+    ) -> Result<(), IpcError> {
+        let confirmed = confirmed.map(Vec::as_slice);
+        close_from_afar(self, closes, confirmed, |app| match closes {
+            Closes::Pane(window, pane) => app.close_pane(event_loop, window, pane),
+            Closes::Tab(window) => {
+                app.close_tab(event_loop, window, app.focus_when_closing(window));
+            }
+        })
     }
 
     fn pane_in_group(&self, group: u64, pane: WireId) -> Result<(WindowId, PaneId), IpcError> {
@@ -947,5 +1043,45 @@ impl App {
             }
         }
         Ok(None)
+    }
+}
+
+impl ClosingHost for App {
+    fn ordinary_tab_count(&self) -> usize {
+        self.window_order.len()
+    }
+
+    fn panes_ending_with(&self, closes: Closes) -> Vec<ClosingPane> {
+        let mut panes = match closes {
+            Closes::Pane(window, pane) => {
+                let mut panes = self.floats_closing_with_pane(window, pane);
+                panes.push((window, pane));
+                panes
+            }
+            Closes::Tab(window) => self.panes_closing_with_tab(window, floating::CloseScope::Tab),
+        };
+        panes.sort_unstable_by_key(|(_, pane)| pane.get());
+        panes
+            .into_iter()
+            .filter_map(|(window, pane)| {
+                let state = self.windows.get(&window)?;
+                let surface = state.surfaces.get(&pane)?;
+                let works_for_another = surface
+                    .orchestration
+                    .as_ref()
+                    .is_some_and(|orchestration| orchestration.parent.is_some());
+                let running = surface_has_running_program(surface);
+                Some(ClosingPane {
+                    kind: match (state.is_float(pane), works_for_another) {
+                        (false, _) => ClosingPaneKind::Split,
+                        (true, false) => ClosingPaneKind::Float,
+                        (true, true) => ClosingPaneKind::Worker,
+                    },
+                    pane_id: self.mint_ipc_pane(window, pane).into(),
+                    program: running.then(|| self.program_name(window, pane)).flatten(),
+                    running,
+                })
+            })
+            .collect()
     }
 }

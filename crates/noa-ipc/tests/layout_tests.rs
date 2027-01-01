@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use noa_ipc::layout::{
-    FloatAction, FloatLayout, FloatState, MAX_SPLIT_PATH_LEN, MAX_TAB_TITLE_BYTES, PaneSide,
-    SplitChild, SplitOrientation,
+    ClosingPane, ClosingPaneKind, FloatAction, FloatLayout, FloatState, MAX_SPLIT_PATH_LEN,
+    MAX_TAB_TITLE_BYTES, PaneSide, SplitChild, SplitOrientation,
 };
 use noa_ipc::protocol::UpdateSubscriptionParams;
 use noa_ipc::{
@@ -28,6 +28,10 @@ const UNSUPPORTED: i64 = -32018;
 const STALE_REVISION: i64 = -32021;
 const HOST_BUSY: i64 = -32022;
 const BUSY_WINDOW: u64 = 8;
+const LAST_PANE: i64 = -32023;
+const LAST_WINDOW: u64 = 9;
+const PROGRAMS_RUNNING: i64 = -32024;
+const RUNNING_WINDOW: u64 = 10;
 const SCOPE_DENIED: i64 = -32003;
 const INVALID_PARAMS: i64 = -32602;
 
@@ -108,6 +112,13 @@ impl IpcBackend for Backend {
         }
         if window_group == BUSY_WINDOW {
             return Err(IpcError::HostBusy);
+        }
+        if window_group == LAST_WINDOW {
+            return Err(IpcError::LastPane);
+        }
+        if window_group == RUNNING_WINDOW {
+            let panes = ending_panes();
+            return Err(IpcError::ProgramsRunning { panes });
         }
         let creates_pane = matches!(
             change,
@@ -827,6 +838,25 @@ fn every_change_reaches_the_backend_decoded() {
         split("right", PaneSide::Right),
         split("up", PaneSide::Up),
         split("down", PaneSide::Down),
+        (
+            json!({ "type": "closePane", "paneId": "11", "confirmed": false }),
+            LayoutChange::ClosePane {
+                pane_id: id(11),
+                confirmed: false,
+                named: vec![],
+            },
+            None,
+        ),
+        (
+            json!({ "type": "closeTab", "windowId": "10", "confirmed": true,
+                "named": ending_panes_on_the_wire() }),
+            LayoutChange::CloseTab {
+                window_id: id(10),
+                confirmed: true,
+                named: ending_panes(),
+            },
+            None,
+        ),
     ];
     let host = Host::start(true);
     let mut raw = host.raw(&["control", "input"]);
@@ -906,6 +936,68 @@ fn a_move_refused_for_something_open_at_the_host_has_its_own_error() {
     assert!(host.backend.applied.lock().unwrap().is_empty());
 }
 
+fn ending_panes() -> Vec<ClosingPane> {
+    let pane = |kind, id, program: Option<&str>, running| ClosingPane {
+        kind,
+        pane_id: WireId(id),
+        program: program.map(str::to_string),
+        running,
+    };
+    vec![
+        pane(ClosingPaneKind::Split, 11, Some("cargo"), true),
+        pane(ClosingPaneKind::Float, 14, None, true),
+        pane(ClosingPaneKind::Worker, 15, None, false),
+    ]
+}
+
+fn ending_panes_on_the_wire() -> Value {
+    json!([
+        { "kind": "split", "paneId": "11", "program": "cargo", "running": true },
+        { "kind": "float", "paneId": "14", "running": true },
+        { "kind": "worker", "paneId": "15", "running": false },
+    ])
+}
+
+#[test]
+fn a_refused_close_says_why_in_a_type_of_its_own() {
+    let host = Host::start(true);
+    let mut raw = host.raw(&["control", "input"]);
+    let change = json!({ "type": "closePane", "paneId": "11", "confirmed": false });
+    let mut close_in = |window: u64| {
+        let window = window.to_string();
+        raw.call(
+            "noa.layout.apply",
+            json!({ "windowGroupId": window, "change": change }),
+        )
+    };
+    assert_code(&close_in(LAST_WINDOW), LAST_PANE);
+    let running = close_in(RUNNING_WINDOW);
+    assert_code(&running, PROGRAMS_RUNNING);
+    assert_eq!(
+        running["error"]["data"],
+        json!({ "panes": ending_panes_on_the_wire() })
+    );
+
+    let mut client = host.client(&["control", "input"]);
+    let mut close_in = |window| {
+        client.apply_layout(&ApplyLayoutParams {
+            window_group_id: WireId(window),
+            expected_revision: None,
+            change: LayoutChange::ClosePane {
+                pane_id: WireId(11),
+                confirmed: false,
+                named: vec![],
+            },
+        })
+    };
+    assert!(matches!(close_in(LAST_WINDOW), Err(ClientError::LastPane)));
+    let Err(ClientError::ProgramsRunning { panes }) = close_in(RUNNING_WINDOW) else {
+        panic!("the running programs are named");
+    };
+    assert_eq!(panes, ending_panes());
+    assert!(host.backend.applied.lock().unwrap().is_empty());
+}
+
 #[test]
 fn both_methods_are_unsupported_without_the_capability() {
     let host = Host::start(false);
@@ -979,6 +1071,12 @@ fn malformed_changes_are_refused_before_the_backend() {
         json!({ "type": "newTab", "fromPaneId": { "id": 11 } }),
         json!({ "type": "newTab" }),
         json!({ "type": "explode", "windowId": "10" }),
+        json!({ "type": "closePane", "paneId": "11" }),
+        json!({ "type": "closePane", "confirmed": false }),
+        json!({ "type": "closeTab", "windowId": "10", "confirmed": "yes" }),
+        json!({ "type": "closeTab", "windowId": "10", "confirmed": true, "named": ["11"] }),
+        json!({ "type": "closeTab", "windowId": "10", "confirmed": true,
+            "named": [{ "kind": { "split": null }, "paneId": "11", "running": true }] }),
         json!({ "windowId": "10" }),
         json!(["equalize", "10"]),
         Value::Null,
@@ -1030,9 +1128,11 @@ fn the_client_refuses_a_malformed_change_without_sending_it() {
 }
 
 #[test]
-fn a_change_that_can_turn_auto_approval_on_needs_input_too() {
+fn a_change_that_can_turn_auto_approval_on_or_close_a_pane_needs_input_too() {
     let host = Host::start(true);
     let changes = [
+        json!({ "type": "closePane", "paneId": "11", "confirmed": false }),
+        json!({ "type": "closeTab", "windowId": "10", "confirmed": false }),
         json!({ "type": "movePane", "paneId": "11", "targetPaneId": "21", "edge": "up" }),
         json!({ "type": "moveTab", "windowId": "10", "by": 1 }),
         json!({ "type": "moveTabToNewWindow", "windowId": "10" }),

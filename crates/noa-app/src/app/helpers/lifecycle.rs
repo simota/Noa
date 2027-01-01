@@ -42,6 +42,18 @@ pub(crate) fn close_confirm_message(target: CloseConfirmTarget, running_programs
     }
 }
 
+pub(crate) fn close_pane_confirm_message(own_program: usize, float_programs: usize) -> String {
+    match (own_program, float_programs) {
+        (0, 0) => "Close this pane and its floating panes?".to_string(),
+        (_, 0) => close_confirm_message(CloseConfirmTarget::Pane, 1),
+        _ => close_confirm_plural(
+            own_program + float_programs,
+            "this pane and its floating panes",
+            "Close them?",
+        ),
+    }
+}
+
 pub(crate) fn close_confirm_plural(running_programs: usize, scope: &str, question: &str) -> String {
     if running_programs == 0 {
         return question.to_string();

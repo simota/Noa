@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use noa_ipc::layout::SplitChild;
 use noa_ipc::{
-    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ErrorCode, EventKind,
-    LayoutApplied, LayoutChange, Notification, Scope, ScopeSet, WindowLayout, WireId,
+    ApplyLayoutParams, CAPABILITY_REMOTE_WINDOWS_V1, Client, ClientError, ClosingPane, ErrorCode,
+    EventKind, LayoutApplied, LayoutChange, Notification, Scope, ScopeSet, WindowLayout, WireId,
 };
 use parking_lot::Mutex;
 
@@ -55,6 +55,8 @@ pub enum AwayReason {
 pub enum ApplyError {
     Stale { current: u64 },
     Refused { message: String },
+    LastPane,
+    ProgramsRunning { panes: Vec<ClosingPane> },
     Superseded,
     Away,
     Unknown,
@@ -174,8 +176,10 @@ impl Order {
             | LayoutChange::NewTab { .. }
             | LayoutChange::NewWindow { .. } => false,
             LayoutChange::Equalize { window_id }
-            | LayoutChange::MoveTabToNewWindow { window_id } => *window_id == tab,
-            LayoutChange::Float { pane_id, .. }
+            | LayoutChange::MoveTabToNewWindow { window_id }
+            | LayoutChange::CloseTab { window_id, .. } => *window_id == tab,
+            LayoutChange::ClosePane { pane_id, .. }
+            | LayoutChange::Float { pane_id, .. }
             | LayoutChange::Split {
                 from_pane_id: pane_id,
                 ..
@@ -493,6 +497,10 @@ fn send(client: &mut Client, order: Order) -> Result<bool, ClientError> {
         Ok(applied) => (Ok(applied), Ok(false)),
         Err(ClientError::StaleRevision { current }) => {
             (Err(ApplyError::Stale { current }), Ok(false))
+        }
+        Err(ClientError::LastPane) => (Err(ApplyError::LastPane), Ok(false)),
+        Err(ClientError::ProgramsRunning { panes }) => {
+            (Err(ApplyError::ProgramsRunning { panes }), Ok(false))
         }
         Err(ClientError::Rpc { code, .. }) if code == ErrorCode::OutcomeUnknown.code() => {
             (Err(ApplyError::Unknown), Ok(false))

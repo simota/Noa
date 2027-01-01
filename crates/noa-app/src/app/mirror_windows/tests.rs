@@ -430,7 +430,8 @@ impl IpcBackend for Machine {
 struct Session {
     device: MirroredDevice,
     desk: FakeDesk,
-    events: crossbeam_channel::Receiver<MirrorEvent>,
+    news: crossbeam_channel::Receiver<News>,
+    said: Vec<AfterAClose>,
 }
 
 impl Session {
@@ -440,26 +441,58 @@ impl Session {
             noa_ipc::server::server_instance_id(),
             WindowChoice::All,
         );
-        let (told, events) = crossbeam_channel::unbounded();
-        let sync = MirrorSync::start(link, move |event| {
-            let _ = told.send(event);
-        });
-        device._sync = Some(sync.unwrap());
+        let (told, news) = crossbeam_channel::unbounded();
+        let tell = move |news| {
+            let _ = told.send(news);
+        };
+        device.line = Some(Line::open(link, Arc::new(tell)).unwrap());
         Self {
             device,
             desk: FakeDesk {
                 connects: true,
                 ..FakeDesk::default()
             },
-            events,
+            news,
+            said: Vec::new(),
         }
+    }
+
+    fn hear_what_came(&mut self) {
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                News::Told(event) => {
+                    self.device.hear(event, &mut self.desk);
+                }
+                News::CloseAnswered { target, answer } => {
+                    let said = self
+                        .device
+                        .hear_close_answer(target, answer, &mut self.desk);
+                    self.said.extend(said);
+                }
+            }
+        }
+    }
+
+    fn next_said(&mut self) -> AfterAClose {
+        wait_until("what follows a close", || {
+            self.hear_what_came();
+            !self.said.is_empty()
+        });
+        self.said.remove(0)
+    }
+
+    fn follow_host(&mut self, host: &ServedHost) {
+        self.follow_until("the host is listed", |desk| !desk.tabs.is_empty());
+        assert_eq!(self.trees(), host.trees());
+    }
+
+    fn tab_of(&self, host_pane: HostPaneId) -> WindowId {
+        self.desk.find(host_pane).0
     }
 
     fn follow_until(&mut self, what: &str, holds: impl Fn(&FakeDesk) -> bool) {
         wait_until(what, || {
-            while let Ok(event) = self.events.try_recv() {
-                self.device.hear(event, &mut self.desk);
-            }
+            self.hear_what_came();
             holds(&self.desk)
         });
     }
@@ -468,7 +501,7 @@ impl Session {
         let mut shown = self.device.mirror.windows();
         let shown = shown.find(|shown| shown.window_group_id.0 == window);
         let (answer, answers) = crossbeam_channel::bounded(1);
-        self.device._sync.as_ref().unwrap().apply(
+        self.device.line.as_ref().unwrap().sync.apply(
             window,
             Some(shown.unwrap().revision),
             change,
@@ -573,7 +606,10 @@ fn a_pane_keeps_its_connection_scroll_position_and_selection_wherever_the_host_m
     let sizes = machine.sizes.lock().clone();
     assert!((1..=4).all(|pane| sizes.contains(&(pane, 100, 30))));
 
-    session.device.hide(&[1, 4], &mut session.desk);
+    let shown_in = session.tab_of(4);
+    session
+        .device
+        .end_display_of(&[shown_in], &mut session.desk);
     assert_eq!(session.desk.shown(), [[[2, 3]]]);
     assert!(machine.closed.lock().is_empty());
 }
@@ -952,14 +988,16 @@ fn a_person_opens_one_window_then_another_then_closes_and_opens_again() {
     assert_eq!(desk.shown(), [[vec![2, 3]], [vec![1]]]);
     assert_eq!(desk.brought_to_front.last().unwrap(), &[desk.find(1).0]);
 
-    device.hide(&[2], &mut desk);
-    assert_eq!(desk.shown(), [[vec![3]], [vec![1]]]);
+    let of_window_2 = desk.find(2).0;
+    device.end_display_of(&[of_window_2], &mut desk);
+    assert_eq!(desk.shown(), [[[1]]]);
     device.hear(
         changed(vec![window(2, 2, vec![tab(20, split(pane(3), pane(2)))])]),
         &mut desk,
     );
-    assert_eq!(desk.shown(), [[vec![3]], [vec![1]]]);
-    device.hide(&[3, 1], &mut desk);
+    assert_eq!(desk.shown(), [[[1]]]);
+    let of_window_1 = desk.find(1).0;
+    device.end_display_of(&[of_window_1], &mut desk);
     assert!(!device.shows_a_tab());
     assert!(desk.tabs.is_empty());
 
@@ -1248,4 +1286,350 @@ fn a_pane_that_is_away_keeps_its_last_picture_dimmed() {
     );
     assert_eq!(draw(RemoteAttachState::Detached), ('l', true, true));
     assert_eq!(draw(RemoteAttachState::Connected), ('l', false, true));
+}
+
+fn serve(host: &ServedHost, name: &str) -> (ForwardedServer, Arc<FakeLink>, Session) {
+    let server = ForwardedServer::start_as(
+        noa_ipc::server::server_instance_id(),
+        host.backend(),
+        host.broadcaster.clone(),
+        name,
+        "token-c",
+    );
+    let link = FakeLink::up(server.socket.to_str().unwrap(), "token-c");
+    let mut session = Session::start(link.clone());
+    session.desk.connects = false;
+    session.follow_host(host);
+    (server, link, session)
+}
+
+fn unconfirmed(target: CloseTarget) -> LayoutChange {
+    let (confirmed, named) = (false, Vec::new());
+    match target {
+        CloseTarget::Pane(pane) => LayoutChange::ClosePane {
+            pane_id: pane.into(),
+            confirmed,
+            named,
+        },
+        CloseTarget::Tab(tab) => LayoutChange::CloseTab {
+            window_id: tab.into(),
+            confirmed,
+            named,
+        },
+    }
+}
+
+#[test]
+fn a_pane_or_tab_closes_on_the_host_and_goes_when_its_layout_arrives() {
+    let host = ServedHost::with_two_windows();
+    let (_server, _link, mut session) = serve(&host, "mw-close");
+
+    session.device.close_pane(101);
+    session.device.close_pane(101);
+    assert_eq!(session.desk.shown(), [[[101, 102]], [[103, 104]]]);
+    session.follow_until("the pane is gone", |desk| {
+        desk.shown() == [[vec![102]], [vec![103, 104]]]
+    });
+    session.device.close_pane(102);
+    session.follow_until("the tab is gone", |desk| desk.shown() == [[[103, 104]]]);
+    assert_eq!(session.trees(), host.trees());
+    assert_eq!(
+        host.asked(),
+        [
+            unconfirmed(CloseTarget::Pane(101)),
+            unconfirmed(CloseTarget::Tab(10)),
+        ]
+    );
+    assert!(session.said.is_empty());
+    wait_until("nothing is closing", || {
+        session.hear_what_came();
+        session.device.closing.is_empty()
+    });
+}
+
+#[test]
+fn a_tab_closed_from_its_bar_goes_with_all_its_panes() {
+    let host = ServedHost::with_two_windows();
+    let (_server, _link, mut session) = serve(&host, "mw-tab");
+    session.device.close_tab(session.tab_of(104));
+    session.follow_until("the tab is gone", |desk| desk.shown() == [[[101, 102]]]);
+    assert_eq!(host.asked(), [unconfirmed(CloseTarget::Tab(20))]);
+}
+
+#[test]
+fn a_running_program_is_asked_about_here_and_closed_when_the_person_agrees() {
+    let host = ServedHost::with_two_windows();
+    host.run(101, "cargo");
+    host.run(103, "claude");
+    let (_server, _link, mut session) = serve(&host, "mw-ask");
+
+    session.device.close_pane(101);
+    let AfterAClose::Ask(text, question) = session.next_said() else {
+        panic!("the person is asked");
+    };
+    assert_eq!(
+        text,
+        "home-mini: A program is still running in this pane. Close it?"
+    );
+    assert_eq!(question.window_id, session.tab_of(101));
+    assert_eq!(session.desk.shown(), [[[101, 102]], [[103, 104]]]);
+    assert!(session.device.can_still_close(&question));
+    let named = question.named.clone();
+    assert_eq!(named[0].program.as_deref(), Some("cargo"));
+    session.device.close_as_agreed(question);
+    session.follow_until("the pane is gone", |desk| {
+        desk.shown() == [[vec![102]], [vec![103, 104]]]
+    });
+    let second_send = LayoutChange::ClosePane {
+        pane_id: WireId(101),
+        confirmed: true,
+        named,
+    };
+    assert_eq!(
+        host.asked(),
+        [unconfirmed(CloseTarget::Pane(101)), second_send]
+    );
+
+    session.device.close_tab(session.tab_of(103));
+    let AfterAClose::Ask(text, question) = session.next_said() else {
+        panic!("the person is asked");
+    };
+    assert_eq!(
+        text,
+        "home-mini: Stops claude. Close tab \u{201C}tab 20\u{201D}?"
+    );
+    host.run(104, "vim");
+    session.device.close_as_agreed(question);
+    let AfterAClose::Ask(text, question) = session.next_said() else {
+        panic!("the person is asked about both");
+    };
+    assert!(text.contains("claude and vim") || text.contains("vim and claude"));
+    session.device.close_as_agreed(question);
+    session.follow_until("the tab is gone", |desk| desk.shown() == [[[102]]]);
+}
+
+#[test]
+fn the_last_pane_of_the_device_stays_open_and_only_its_window_here_goes() {
+    let host = ServedHost::with_one_pane_in_each_of_two_windows();
+    let (_server, _link, mut session) = serve(&host, "mw-last");
+    session.device.close_pane(101);
+    session.follow_until("the pane is gone", |desk| desk.shown() == [[[102]]]);
+
+    session.device.close_pane(102);
+    let said = session.next_said();
+    assert_eq!(
+        said,
+        AfterAClose::Tell(
+            "The last pane of home-mini stays open there. Only its window here is closed."
+                .to_owned()
+        )
+    );
+    assert!(session.desk.tabs.is_empty());
+    assert!(session.device.is_over());
+    assert_eq!(host.trees().len(), 1);
+
+    session
+        .device
+        .open_again(&WindowChoice::All, &mut session.desk);
+    assert_eq!(session.desk.shown(), [[[102]]]);
+}
+
+#[test]
+fn a_window_or_all_of_noa_that_closes_here_sends_nothing() {
+    let host = ServedHost::with_two_windows();
+    host.run(101, "cargo");
+    let (_server, _link, mut session) = serve(&host, "mw-view");
+    let before = host.trees();
+    let shown_in = session.tab_of(101);
+    session
+        .device
+        .end_display_of(&[shown_in], &mut session.desk);
+    assert_eq!(session.desk.shown(), [[[103, 104]]]);
+    let Session { device, desk, .. } = session;
+    drop((device, desk));
+    assert!(host.asked().is_empty());
+    assert_eq!(host.trees(), before);
+}
+
+#[test]
+fn a_device_that_is_away_closes_nothing_now_or_later() {
+    let host = ServedHost::with_two_windows();
+    let (server, link, mut session) = serve(&host, "mw-off");
+    link.go_down();
+    wait_until("the loss", || {
+        session.device.close_pane(101);
+        session.hear_what_came();
+        !session.said.is_empty()
+    });
+    let asked_before_the_loss = host.asked().len();
+    session.said.clear();
+    session.device.close_tab(session.tab_of(103));
+    assert_eq!(
+        session.next_said(),
+        AfterAClose::Tell("home-mini is away. Nothing was closed.".to_owned())
+    );
+    link.come_up(&server.socket, "token-c");
+    let (answer, answers) = crossbeam_channel::unbounded();
+    wait_until("the device is back", || {
+        let answer = answer.clone();
+        let line = session.device.line.as_ref().unwrap();
+        let equalize = LayoutChange::Equalize {
+            window_id: WireId(20),
+        };
+        let reply = move |result| answer.send(result).unwrap();
+        line.sync.apply(2, None, equalize, Box::new(reply));
+        answers.recv_timeout(PATIENCE).unwrap() != Err(ApplyError::Away)
+    });
+    let asked = host.asked();
+    let after: Vec<_> = asked[asked_before_the_loss..]
+        .iter()
+        .filter(|change| !matches!(change, LayoutChange::Equalize { .. }))
+        .collect();
+    assert!(after.is_empty(), "{after:?}");
+}
+
+#[test]
+fn a_question_ends_with_its_pane_or_the_start_of_the_host_that_named_it() {
+    let (mut device, mut desk) = all_windows();
+    let listing = || vec![window(1, 1, vec![tab(10, split(pane(1), pane(2)))])];
+    device.hear(replaced(FIRST, listing()), &mut desk);
+    let running = ApplyError::ProgramsRunning { panes: Vec::new() };
+    let ask = |device: &mut MirroredDevice, desk: &mut FakeDesk| {
+        let target = CloseTarget::Pane(1);
+        match device.hear_close_answer(target, Err(running.clone()), desk) {
+            Some(AfterAClose::Ask(_, question)) => question,
+            other => panic!("{other:?} is no question"),
+        }
+    };
+    let question = ask(&mut device, &mut desk);
+    assert!(device.can_still_close(&question));
+    device.hear(replaced(SECOND, listing()), &mut desk);
+    assert!(!device.can_still_close(&question));
+
+    let question = ask(&mut device, &mut desk);
+    assert!(device.can_still_close(&question));
+    device.hear(
+        changed(vec![window(1, 2, vec![tab(10, pane(2))])]),
+        &mut desk,
+    );
+    assert!(!device.can_still_close(&question));
+}
+
+#[test]
+fn a_question_about_a_device_is_a_close_question_of_the_tab_it_is_shown_in() {
+    let question = CloseQuestion {
+        window_id: WindowId::from(1),
+        device: "home-mini".parse().unwrap(),
+        instance: FIRST.to_owned(),
+        target: CloseTarget::Pane(1),
+        named: Vec::new(),
+    };
+    assert!(ConfirmAction::CloseOnDevice { question }.asks_to_close());
+}
+
+#[test]
+fn native_tabs_asked_to_close_by_one_click_are_a_window() {
+    let [first, second, third] = [1, 2, 3].map(WindowId::from);
+    let now = Instant::now();
+    let mut closes = NativeCloses::default();
+    closes.add(first, now);
+    closes.add(second, now + NATIVE_TABS_OF_ONE_CLICK / 2);
+    assert!(
+        closes
+            .take_due(now + NATIVE_TABS_OF_ONE_CLICK / 2)
+            .is_empty()
+    );
+    let due = closes.due.unwrap();
+    assert_eq!(due, now + NATIVE_TABS_OF_ONE_CLICK);
+    assert_eq!(closes.take_due(due), [first, second]);
+    assert_eq!(closes.due, None);
+
+    let tabs = [first, second, third];
+    assert!(closes_the_whole_window(&tabs, &tabs));
+    assert!(closes_the_whole_window(&[first, second], &tabs));
+    assert!(closes_the_whole_window(&[first], &[first]));
+    assert!(!closes_the_whole_window(&[first], &tabs));
+}
+
+#[test]
+fn each_way_to_close_here_reaches_the_device_or_ends_only_the_display() {
+    let lifecycle = include_str!("../lifecycle.rs");
+    let ways = [
+        (
+            lifecycle,
+            "fn close_tab(",
+            "self.close_on_the_device(window_id, None)",
+        ),
+        (
+            lifecycle,
+            "fn close_pane(",
+            "self.close_on_the_device(window_id, Some(pane_id))",
+        ),
+        (
+            lifecycle,
+            "fn close_group(",
+            "self.end_display_of_mirror(event_loop, &tabs)",
+        ),
+        (lifecycle, "fn request_close_tab(", "self.close_tab("),
+        (lifecycle, "fn request_close_pane(", "self.close_pane("),
+        (
+            lifecycle,
+            "fn request_close_focused_pane_or_tab(",
+            "self.request_close_pane(",
+        ),
+        (
+            lifecycle,
+            "fn request_close_focused_pane_or_tab(",
+            "self.request_close_tab(",
+        ),
+        (
+            lifecycle,
+            "fn request_close_window_of(",
+            "self.close_group(",
+        ),
+        (
+            include_str!("../overview/interaction.rs"),
+            "fn close_tab_from_overview(",
+            "self.close_tab(",
+        ),
+        (
+            include_str!("../sidebar/tabs.rs"),
+            "fn press_tab_row(",
+            "self.request_close_tab(",
+        ),
+        (
+            include_str!("../sidebar/interaction.rs"),
+            "fn activate_card_menu_item(",
+            "self.request_close_pane(",
+        ),
+    ];
+    for (source, function, call) in ways {
+        let body = &source[source.find(function).expect(function)..];
+        let body = &body[..body.find("\n    }\n").expect(function)];
+        assert!(body.contains(call), "{function} {call}");
+    }
+    for (source, call) in [
+        (
+            include_str!("../floating.rs"),
+            "self.request_close_pane(event_loop, window_id, hit.id)",
+        ),
+        (
+            include_str!("../applescript.rs"),
+            "self.request_close_pane(event_loop, window_id, pane_id)",
+        ),
+        (
+            include_str!("../applescript.rs"),
+            "self.request_close_tab(event_loop, window_id)",
+        ),
+        (
+            include_str!("../event_loop.rs"),
+            "self.request_close_native_tab(event_loop, window_id)",
+        ),
+        (
+            include_str!("../commands.rs"),
+            "self.request_close_focused_pane_or_tab(event_loop, window_id)",
+        ),
+    ] {
+        assert!(source.contains(call), "{call}");
+    }
 }

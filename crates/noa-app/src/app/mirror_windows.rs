@@ -6,18 +6,18 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use noa_ipc::WindowLayout;
 use noa_ipc::layout::{FloatState as HostFloatState, LayoutNode};
+use noa_ipc::{ClosingPane, LayoutApplied, LayoutChange, WindowLayout};
 use noa_remote::device::DeviceName;
 
 use super::remote_viewer::DeviceLease;
 use super::*;
 use crate::floating::{FloatSet, FloatState, HostFloat};
 use crate::mirror::{
-    Changes, DeviceMirror, HostPaneId, HostTabId, HostWindowId, MirrorFloat, RefusedWindow, Step,
-    TabPanes,
+    Changes, ClosePlace, CloseTarget, DeviceMirror, HostPaneId, HostTabId, HostWindowId,
+    MirrorFloat, RefusedWindow, Step, TabPanes,
 };
-use crate::mirror_sync::{MirrorEvent, MirrorSync};
+use crate::mirror_sync::{ApplyError, MirrorEvent, MirrorSync};
 use crate::remote_attach::{
     DeviceLink, Holder, ListedPane, MirroredPane, RemoteAttachState, RemotePaneIdentity,
     RemotePlace, RemoteTarget, ShownState,
@@ -25,6 +25,8 @@ use crate::remote_attach::{
 
 const LARGEST_HOST_SIDE: u32 = 4096;
 const LARGEST_HOST_GRID: u32 = 1024 * 1024;
+const LONGEST_PROGRAM_NAME: usize = 32;
+const NATIVE_TABS_OF_ONE_CLICK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Operator {
@@ -167,6 +169,101 @@ struct TabHere {
     shape: TabShape,
 }
 
+enum News {
+    Told(MirrorEvent),
+    CloseAnswered {
+        target: CloseTarget,
+        answer: Result<LayoutApplied, ApplyError>,
+    },
+}
+
+type Tell = Arc<dyn Fn(News) + Send + Sync>;
+
+struct Line {
+    sync: MirrorSync,
+    tell: Tell,
+}
+
+impl Line {
+    fn open(link: Arc<dyn DeviceLink>, tell: Tell) -> std::io::Result<Self> {
+        let told = Arc::clone(&tell);
+        let sync = MirrorSync::start(link, move |event| told(News::Told(event)))?;
+        Ok(Self { sync, tell })
+    }
+
+    fn ask_to_close(
+        &self,
+        place: &ClosePlace,
+        expected_revision: Option<u64>,
+        agreed: Option<Vec<ClosingPane>>,
+    ) {
+        let confirmed = agreed.is_some();
+        let named = agreed.unwrap_or_default();
+        let change = match place.target {
+            CloseTarget::Pane(pane) => LayoutChange::ClosePane {
+                pane_id: pane.into(),
+                confirmed,
+                named,
+            },
+            CloseTarget::Tab(tab) => LayoutChange::CloseTab {
+                window_id: tab.into(),
+                confirmed,
+                named,
+            },
+        };
+        let (tell, target) = (Arc::clone(&self.tell), place.target);
+        let reply = move |answer| tell(News::CloseAnswered { target, answer });
+        self.sync
+            .apply(place.window, expected_revision, change, Box::new(reply));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CloseQuestion {
+    pub(super) window_id: WindowId,
+    device: DeviceName,
+    instance: String,
+    target: CloseTarget,
+    named: Vec<ClosingPane>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAClose {
+    Tell(String),
+    Ask(String, CloseQuestion),
+}
+
+fn close_question_text(
+    device: &DeviceName,
+    target: CloseTarget,
+    tab_title: &str,
+    ending: &[ClosingPane],
+) -> String {
+    let question = match target {
+        CloseTarget::Pane(closing) => {
+            let is_own = |pane: &&ClosingPane| pane.pane_id.0 == closing;
+            let running = ending.iter().filter(|pane| pane.running);
+            let (own, others): (Vec<_>, Vec<_>) = running.partition(is_own);
+            close_pane_confirm_message(own.len(), others.len())
+        }
+        CloseTarget::Tab(_) => {
+            let running = ending.iter().filter(|pane| pane.running);
+            let programs: Vec<Option<String>> = running
+                .map(|pane| pane.program.as_deref().map(shown_program))
+                .collect();
+            close_tab_confirm_message(tab_title, &programs)
+        }
+    };
+    format!("{device}: {question}")
+}
+
+fn shown_program(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(LONGEST_PROGRAM_NAME)
+        .collect()
+}
+
 struct TabShape {
     panes: TabPanes,
     title: String,
@@ -176,7 +273,7 @@ struct TabShape {
 pub(super) struct MirroredDevice {
     device: DeviceName,
     link: Arc<dyn DeviceLink>,
-    _sync: Option<MirrorSync>,
+    line: Option<Line>,
     run: u64,
     this_device: Option<DeviceName>,
     chosen: Chosen,
@@ -189,6 +286,7 @@ pub(super) struct MirroredDevice {
     windows: BTreeMap<HostWindowId, Vec<HostTabId>>,
     tabs: BTreeMap<HostTabId, TabHere>,
     tab_of_pane: HashMap<PaneId, WindowId>,
+    closing: BTreeSet<CloseTarget>,
 }
 
 impl MirroredDevice {
@@ -202,7 +300,7 @@ impl MirroredDevice {
         Self {
             device,
             link,
-            _sync: None,
+            line: None,
             run: 0,
             this_device,
             chosen: match choice {
@@ -218,6 +316,7 @@ impl MirroredDevice {
             windows: BTreeMap::new(),
             tabs: BTreeMap::new(),
             tab_of_pane: HashMap::new(),
+            closing: BTreeSet::new(),
         }
     }
 
@@ -229,10 +328,12 @@ impl MirroredDevice {
                 if self.instance != instance {
                     self.chosen = Chosen::All;
                     self.instance.clone_from(&instance);
+                    self.closing.clear();
                 }
                 self.not_chosen.clear();
                 let chosen = self.keep_the_chosen(windows);
                 let changes = self.mirror.replace(chosen, &instance);
+                self.forget_what_closed();
                 self.has_listing = true;
                 let refused = self.show(changes, desk);
                 if !std::mem::take(&mut self.answers_the_person) {
@@ -250,6 +351,7 @@ impl MirroredDevice {
                 }
                 let chosen = self.keep_the_chosen(windows);
                 let changes = self.mirror.receive(chosen, &removed);
+                self.forget_what_closed();
                 self.show(changes, desk);
                 None
             }
@@ -315,12 +417,116 @@ impl MirroredDevice {
             .collect()
     }
 
-    fn hide(&mut self, panes: &[HostPaneId], desk: &mut impl Desk) {
-        let steps = panes
-            .iter()
-            .flat_map(|pane| self.mirror.hide(*pane))
-            .collect();
+    fn host_tab(&self, tab: WindowId) -> Option<HostTabId> {
+        let mut tabs = self.tabs.iter();
+        tabs.find(|(_, here)| here.tab == tab).map(|(id, _)| *id)
+    }
+
+    fn end_display_of(&mut self, tabs: &[WindowId], desk: &mut impl Desk) {
+        for tab in tabs {
+            let place = self
+                .host_tab(*tab)
+                .and_then(|tab| self.mirror.place_of(CloseTarget::Tab(tab)));
+            if let Some(place) = place {
+                self.end_display(place.window, desk);
+            }
+        }
+    }
+
+    fn end_display(&mut self, window: HostWindowId, desk: &mut impl Desk) {
+        let steps = self.mirror.hide_window(window);
         self.apply(steps, desk);
+    }
+
+    fn close_pane(&mut self, pane: HostPaneId) {
+        if let Some(place) = self.mirror.target_of_closing(pane) {
+            let is_whole_tab = matches!(place.target, CloseTarget::Tab(_));
+            self.ask_to_close(&place, is_whole_tab.then_some(place.revision), None);
+        }
+    }
+
+    fn close_tab(&mut self, tab: WindowId) {
+        let place = self
+            .host_tab(tab)
+            .and_then(|tab| self.mirror.place_of(CloseTarget::Tab(tab)));
+        if let Some(place) = place {
+            self.ask_to_close(&place, None, None);
+        }
+    }
+
+    fn close_as_agreed(&mut self, question: CloseQuestion) {
+        if self.can_still_close(&question)
+            && let Some(place) = self.mirror.place_of(question.target)
+        {
+            self.ask_to_close(&place, None, Some(question.named));
+        }
+    }
+
+    fn can_still_close(&self, question: &CloseQuestion) -> bool {
+        self.instance == question.instance && self.mirror.place_of(question.target).is_some()
+    }
+
+    fn ask_to_close(
+        &mut self,
+        place: &ClosePlace,
+        expected_revision: Option<u64>,
+        agreed: Option<Vec<ClosingPane>>,
+    ) {
+        if let Some(line) = &self.line
+            && self.closing.insert(place.target)
+        {
+            line.ask_to_close(place, expected_revision, agreed);
+        }
+    }
+
+    fn forget_what_closed(&mut self) {
+        self.closing
+            .retain(|target| self.mirror.place_of(*target).is_some());
+    }
+
+    fn hear_close_answer(
+        &mut self,
+        target: CloseTarget,
+        answer: Result<LayoutApplied, ApplyError>,
+        desk: &mut impl Desk,
+    ) -> Option<AfterAClose> {
+        let refusal = answer.err()?;
+        self.closing.remove(&target);
+        let device = &self.device;
+        let notice = match refusal {
+            ApplyError::ProgramsRunning { panes } => {
+                let place = self.mirror.place_of(target)?;
+                let question = CloseQuestion {
+                    window_id: self.tabs.get(&place.tab)?.tab,
+                    device: device.clone(),
+                    instance: self.instance.clone(),
+                    target,
+                    named: panes,
+                };
+                let text = close_question_text(device, target, &place.tab_title, &question.named);
+                return Some(AfterAClose::Ask(text, question));
+            }
+            ApplyError::LastPane => {
+                let notice = format!(
+                    "The last pane of {device} stays open there. Only its window here is closed."
+                );
+                let place = self.mirror.place_of(target)?;
+                self.end_display(place.window, desk);
+                notice
+            }
+            ApplyError::Away => format!("{device} is away. Nothing was closed."),
+            ApplyError::Unknown => {
+                format!("{device} did not answer. What you closed may still close there.")
+            }
+            ApplyError::Stale { .. } | ApplyError::Superseded => {
+                format!("The windows of {device} changed. Close again if you still want to.")
+            }
+            ApplyError::Refused { message } => {
+                self.mirror.place_of(target)?;
+                format!("{device} did not close it: {message}")
+            }
+        };
+        Some(AfterAClose::Tell(notice))
     }
 
     fn shows_a_tab(&self) -> bool {
@@ -680,7 +886,32 @@ fn host_float(float: &MirrorFloat) -> HostFloat {
 struct Heard {
     device: DeviceName,
     run: u64,
-    event: MirrorEvent,
+    news: News,
+}
+
+#[derive(Default)]
+struct NativeCloses {
+    asked: Vec<WindowId>,
+    due: Option<Instant>,
+}
+
+impl NativeCloses {
+    fn add(&mut self, tab: WindowId, now: Instant) {
+        self.asked.push(tab);
+        self.due.get_or_insert(now + NATIVE_TABS_OF_ONE_CLICK);
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<WindowId> {
+        if self.due.is_none_or(|due| now < due) {
+            return Vec::new();
+        }
+        self.due = None;
+        std::mem::take(&mut self.asked)
+    }
+}
+
+fn closes_the_whole_window(asked: &[WindowId], tabs: &[WindowId]) -> bool {
+    tabs.len() == 1 || tabs.iter().filter(|tab| asked.contains(tab)).count() > 1
 }
 
 #[derive(Default)]
@@ -688,6 +919,7 @@ pub(super) struct MirrorWindows {
     devices: HashMap<DeviceName, MirroredDevice>,
     heard: Arc<Mutex<VecDeque<Heard>>>,
     runs: u64,
+    native_closes: NativeCloses,
 }
 
 impl MirrorWindows {
@@ -863,11 +1095,7 @@ impl Desk for AppDesk<'_> {
     }
 
     fn close_tab(&mut self, tab: WindowId) {
-        let focus = if self.app.focused == Some(tab) {
-            HostFocus::Follows
-        } else {
-            HostFocus::Stays
-        };
+        let focus = self.app.focus_when_closing(tab);
         self.app.close_tab(self.event_loop, tab, focus);
     }
 
@@ -967,17 +1195,17 @@ impl App {
         let run = self.mirrors.runs;
         let heard = Arc::clone(&self.mirrors.heard);
         let proxy = self.proxy.clone();
-        let started = MirrorSync::start(link, move |event| {
+        let tell = move |news| {
             heard.lock().push_back(Heard {
                 device: name.clone(),
                 run,
-                event,
+                news,
             });
             let _ = proxy.send_event(UserEvent::MirrorHeard);
-        });
-        match started {
-            Ok(sync) => {
-                device._sync = Some(sync);
+        };
+        match Line::open(link, Arc::new(tell)) {
+            Ok(line) => {
+                device.line = Some(line);
                 device.run = run;
                 self.mirrors.devices.insert(device.device.clone(), device);
             }
@@ -999,40 +1227,124 @@ impl App {
                 self.mirrors.keep_unless_over(device);
                 continue;
             }
-            let notice = device.hear(heard.event, &mut AppDesk::new(self, event_loop));
+            let desk = &mut AppDesk::new(self, event_loop);
+            let next = match heard.news {
+                News::Told(event) => device.hear(event, desk).map(AfterAClose::Tell),
+                News::CloseAnswered { target, answer } => {
+                    device.hear_close_answer(target, answer, desk)
+                }
+            };
             self.mirrors.keep_unless_over(device);
-            if let Some(notice) = notice {
-                self.show_error_toast(notice);
+            self.withdraw_a_close_question_that_is_over();
+            match next {
+                Some(AfterAClose::Tell(notice)) => self.show_error_toast(notice),
+                Some(AfterAClose::Ask(text, question)) => {
+                    self.ask_to_close_on_the_device(text, question)
+                }
+                None => {}
             }
         }
     }
 
-    pub(super) fn hide_in_mirror(
+    fn withdraw_a_close_question_that_is_over(&mut self) {
+        let devices = &self.mirrors.devices;
+        let over = self.confirm_dialog.take_if(|session| {
+            matches!(&session.action, ConfirmAction::CloseOnDevice { question }
+                if !devices
+                    .get(&question.device)
+                    .is_some_and(|device| device.can_still_close(question)))
+        });
+        if let Some(session) = over {
+            self.request_window_redraw(session.window_id);
+        }
+    }
+
+    pub(super) fn focus_when_closing(&self, tab: WindowId) -> HostFocus {
+        if self.focused == Some(tab) {
+            HostFocus::Follows
+        } else {
+            HostFocus::Stays
+        }
+    }
+
+    pub(super) fn close_on_the_device(
         &mut self,
-        event_loop: &ActiveEventLoop,
         window_id: WindowId,
         pane: Option<PaneId>,
     ) -> bool {
         let Some(name) = self.mirror_device(window_id).cloned() else {
             return false;
         };
-        let Some(mut device) = self.mirrors.devices.remove(&name) else {
+        let Some(device) = self.mirrors.devices.get_mut(&name) else {
             return false;
         };
-        let panes: Vec<HostPaneId> = self.windows.get(&window_id).map_or(Vec::new(), |state| {
-            state
-                .surfaces
-                .iter()
-                .filter(|(id, _)| pane.is_none_or(|pane| pane == **id))
-                .filter_map(|(_, surface)| match &surface.transport {
-                    SurfaceTransport::Remote(remote) => Some(remote.identity.pane_id),
-                    SurfaceTransport::Local(_) => None,
-                })
-                .collect()
-        });
-        device.hide(&panes, &mut AppDesk::new(self, event_loop));
+        let Some(pane) = pane else {
+            device.close_tab(window_id);
+            return true;
+        };
+        let surface = self
+            .windows
+            .get(&window_id)
+            .and_then(|state| state.surfaces.get(&pane));
+        if let Some(surface) = surface
+            && let SurfaceTransport::Remote(remote) = &surface.transport
+        {
+            device.close_pane(remote.identity.pane_id);
+        }
+        true
+    }
+
+    pub(super) fn close_on_the_device_as_agreed(&mut self, question: CloseQuestion) {
+        if let Some(device) = self.mirrors.devices.get_mut(&question.device) {
+            device.close_as_agreed(question);
+        }
+    }
+
+    pub(super) fn end_display_of_mirror(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        tabs: &[WindowId],
+    ) -> bool {
+        let name = tabs.iter().find_map(|tab| self.mirror_device(*tab));
+        let Some(mut device) = name
+            .cloned()
+            .and_then(|name| self.mirrors.devices.remove(&name))
+        else {
+            return false;
+        };
+        device.end_display_of(tabs, &mut AppDesk::new(self, event_loop));
         self.mirrors.keep_unless_over(device);
         true
+    }
+
+    pub(super) fn request_close_native_tab(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+    ) {
+        if self.mirror_device(window_id).is_some() {
+            self.mirrors.native_closes.add(window_id, Instant::now());
+        } else {
+            self.request_close_tab(event_loop, window_id);
+        }
+    }
+
+    pub(super) fn tick_native_mirror_closes(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<Instant> {
+        let mut asked = self.mirrors.native_closes.take_due(Instant::now());
+        while let Some(tab) = asked.pop() {
+            let tabs = self.group_tabs(tab);
+            asked.push(tab);
+            if closes_the_whole_window(&asked, &tabs) {
+                self.request_close_window_of(event_loop, tab);
+            } else {
+                self.request_close_tab(event_loop, tab);
+            }
+            asked.retain(|other| *other != tab && !tabs.contains(other));
+        }
+        self.mirrors.native_closes.due
     }
 
     fn attach_mirrored_pane(

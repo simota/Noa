@@ -1308,6 +1308,9 @@ pub(super) enum ConfirmAction {
     },
     /// Close one native tab/session, discarding every pane in it.
     CloseTab { window_id: WindowId },
+    CloseOnDevice {
+        question: mirror_windows::CloseQuestion,
+    },
     /// Close every tab in one logical window group.
     CloseWindow { group: WindowGroupId },
     /// Quit the app, discarding every live session.

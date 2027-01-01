@@ -668,6 +668,52 @@ fn a_change_is_answered_with_what_the_host_said() {
 }
 
 #[test]
+fn a_refused_close_is_answered_with_its_reason() {
+    let ending = vec![ClosingPane {
+        kind: noa_ipc::ClosingPaneKind::Split,
+        pane_id: WireId(10),
+        program: Some("cargo".to_owned()),
+        running: true,
+    }];
+    let named = ending.clone();
+    let host = Host::with(
+        "close",
+        Windows {
+            on_apply: Box::new(move |_, change| match change {
+                LayoutChange::ClosePane { .. } => Err(IpcError::LastPane),
+                _ => Err(IpcError::ProgramsRunning {
+                    panes: named.clone(),
+                }),
+            }),
+            ..Windows::default()
+        },
+    );
+    let link = host.link("close");
+    let (sync, events) = follow(&link);
+    next(&events);
+
+    let pane = LayoutChange::ClosePane {
+        pane_id: WireId(10),
+        confirmed: true,
+        named: ending.clone(),
+    };
+    let tab = LayoutChange::CloseTab {
+        window_id: WireId(1),
+        confirmed: false,
+        named: Vec::new(),
+    };
+    assert_eq!(
+        next(&apply(&sync, None, pane.clone())),
+        Err(ApplyError::LastPane)
+    );
+    assert_eq!(
+        next(&apply(&sync, None, tab.clone())),
+        Err(ApplyError::ProgramsRunning { panes: ending })
+    );
+    assert_eq!(host.windows.applied(), [pane, tab]);
+}
+
+#[test]
 fn a_change_without_an_answer_is_unknown_and_neither_it_nor_a_waiting_one_is_sent_later() {
     let (opens, silence) = gate();
     let host = Host::with(

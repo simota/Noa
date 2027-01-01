@@ -242,13 +242,46 @@ pub enum LayoutChange {
         #[serde(deserialize_with = "variant_name")]
         side: PaneSide,
     },
+    ClosePane {
+        pane_id: WireId,
+        confirmed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        named: Vec<ClosingPane>,
+    },
+    CloseTab {
+        window_id: WireId,
+        confirmed: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        named: Vec<ClosingPane>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosingPane {
+    #[serde(deserialize_with = "variant_name")]
+    pub kind: ClosingPaneKind,
+    pub pane_id: WireId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClosingPaneKind {
+    Split,
+    Float,
+    Worker,
 }
 
 impl LayoutChange {
-    pub(crate) fn can_turn_auto_approve_on(&self) -> bool {
+    pub(crate) fn needs_input(&self) -> bool {
         match self {
             Self::SetAutoApprove { on, .. } => *on,
-            Self::MovePane { .. }
+            Self::ClosePane { .. }
+            | Self::CloseTab { .. }
+            | Self::MovePane { .. }
             | Self::MoveTab { .. }
             | Self::MoveTabToNewWindow { .. }
             | Self::Float { .. } => true,

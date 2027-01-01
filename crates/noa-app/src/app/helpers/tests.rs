@@ -1340,6 +1340,26 @@ fn close_confirm_message_names_scope_and_count() {
 // OVW-2: closing a tab names the tab and what stops, consequences first so
 // a card cut at its right edge still shows them.
 #[test]
+fn close_pane_confirm_message_counts_what_goes_with_the_pane() {
+    for (own, floats, text) in [
+        (1, 0, "A program is still running in this pane. Close it?"),
+        (
+            0,
+            1,
+            "A program is still running in this pane and its floating panes. Close them?",
+        ),
+        (
+            1,
+            2,
+            "3 programs are still running in this pane and its floating panes. Close them?",
+        ),
+        (0, 0, "Close this pane and its floating panes?"),
+    ] {
+        assert_eq!(close_pane_confirm_message(own, floats), text);
+    }
+}
+
+#[test]
 fn close_tab_confirm_message_names_tab_and_programs_first() {
     let names = |list: &[&str]| list.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
     assert_eq!(

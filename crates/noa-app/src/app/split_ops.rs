@@ -55,6 +55,7 @@ fn confirm_action_references_pane(action: &ConfirmAction, pane_id: PaneId) -> bo
         ConfirmAction::AttachRemote { .. }
         | ConfirmAction::ClipboardWrite { .. }
         | ConfirmAction::CloseTab { .. }
+        | ConfirmAction::CloseOnDevice { .. }
         | ConfirmAction::CloseWindow { .. }
         | ConfirmAction::Quit
         | ConfirmAction::ReviewWindows { .. }

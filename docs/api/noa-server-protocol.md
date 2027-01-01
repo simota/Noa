@@ -53,7 +53,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 |---------|-------------|
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
-| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to |
+| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
 | `attach` | attach / detach / resizePane |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -259,12 +259,30 @@ params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","
 | `float` (also needs `input`) | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
 | `newTab` / `newWindow` | `fromPaneId` |
 | `split` | `fromPaneId`, `side` (`left` \| `right` \| `up` \| `down`) |
+| `closePane` (also needs `input`) | `paneId`, `confirmed` (boolean), `named` (optional, see below) |
+| `closeTab` (also needs `input`) | `windowId`, `confirmed` (boolean), `named` (optional, see below) |
 
 A change is carried out whatever the host has focused. One that does not touch the focused pane leaves the focus, the selected tab, the zoom and the key window of the host alone, so `float.focus-next` and `float.focus-previous` change nothing, and `float.toggle-focus` only collapses a float that covers its board. When the focused pane itself moves, the host's keyboard stays on it: its new tab is selected where its window needs that. When the change hides it, as collapsing a float does, the focus goes where the same local command sends it. No window is raised or activated, and a new or detached window opens behind the others; where the platform cannot focus a window without raising it (all but macOS), a focused pane that leaves its window leaves the keyboard there, on the pane the local command would choose.
 
 `movePane` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
 
 A question about closing a pane, a tab, a window or the app that is open at the host is withdrawn when `noa.layout.apply` carries out a change: nothing closes, and a passing message that takes no key tells the host. A refused change and every other method, `noa.newTab` and `noa.split` included, leave the question open.
+
+`closePane` and `closeTab` close as ⌘W does at the host, without a question there. `closePane` on the only split pane of a tab closes the tab. Right before it closes, the host checks in this order, and a refused close changes nothing:
+
+1. When no other tab would stay open at the host, it returns `-32023`, also with `confirmed`. The Quick Terminal and the Scratch Terminal do not count as open.
+2. With `"confirmed":false`, when a program still runs in a pane that would end, it returns `-32024`. `data.panes` lists every pane that would end: the panes themselves, the floats that close with them and the workers that end with those.
+3. With `"confirmed":true`, `named` is the `data.panes` the person agreed to. When a pane would end that `named` does not list, or a program that it does not name, it returns `-32024` again with the new list.
+
+```json
+{"panes":[
+  {"kind":"split","paneId":"11","running":true,"program":"cargo"},
+  {"kind":"float","paneId":"14","running":false},
+  {"kind":"worker","paneId":"15","running":true}
+]}
+```
+
+`kind` is `split`, `float` or `worker`. `program` is absent while nothing runs or the name is not known yet.
 
 `moveTab.by` counts every tab of the window at the host, also one that `noa.windows.list` leaves out.
 
@@ -480,6 +498,8 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32020` | widget instance or owner pane not found |
 | `-32021` | stale layout revision; `data.revision` is the window's current one |
 | `-32022` | busy: something is open at the host in a tab that `movePane` or `moveTabToNewWindow` concerns; nothing changed |
+| `-32023` | last pane: `closePane` or `closeTab` would leave no tab open at the host; nothing closed |
+| `-32024` | `closePane` or `closeTab` needs a confirmation; `data.panes` lists what would end, and nothing closed |
 
 WebSocket close codes: `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 

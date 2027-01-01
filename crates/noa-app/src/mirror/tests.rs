@@ -723,7 +723,7 @@ fn a_hidden_window_stays_hidden_until_it_closes_or_the_host_starts_again() {
 }
 
 #[test]
-fn a_close_names_the_tab_for_its_only_split_and_the_pane_for_any_other() {
+fn a_close_names_the_tab_for_a_split_that_is_all_it_shows_and_the_pane_for_any_other() {
     let only_a_float = TabLayout {
         root: None,
         ..tab_with_float(12, pane(6), 7)
@@ -741,6 +741,7 @@ fn a_close_names_the_tab_for_its_only_split_and_the_pane_for_any_other() {
                 tab(11, split(0.5, pane(3), pane(4))),
                 only_a_float,
                 beside_an_unlisted_pane,
+                tab(14, pane(9)),
             ],
         ),
     ]);
@@ -748,7 +749,8 @@ fn a_close_names_the_tab_for_its_only_split_and_the_pane_for_any_other() {
         let place = bench.mirror.target_of_closing(pane)?;
         Some((place.target, place.window, place.tab, place.revision))
     };
-    assert_eq!(closing(1), Some((CloseTarget::Tab(10), 1, 10, 4)));
+    assert_eq!(closing(1), Some((CloseTarget::Pane(1), 1, 10, 4)));
+    assert_eq!(closing(9), Some((CloseTarget::Tab(14), 2, 14, 9)));
     assert_eq!(closing(2), Some((CloseTarget::Pane(2), 1, 10, 4)));
     assert_eq!(closing(3), Some((CloseTarget::Pane(3), 2, 11, 9)));
     assert_eq!(closing(7), Some((CloseTarget::Pane(7), 2, 12, 9)));

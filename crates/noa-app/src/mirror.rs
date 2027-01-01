@@ -133,6 +133,7 @@ pub struct ClosePlace {
     pub tab: HostTabId,
     pub tab_title: String,
     pub revision: u64,
+    pub ends_its_tab: bool,
 }
 
 pub struct DeviceMirror {
@@ -210,12 +211,16 @@ impl DeviceMirror {
         let (window, tab) = self
             .placed_tabs(&places)
             .find(|(_, tab)| places.holds(tab, pane))?;
-        let target = if !tab.unlisted_splits && split_panes(&tab.root) == [pane] {
+        let ends_its_tab = !tab.unlisted_splits && split_panes(&tab.root) == [pane];
+        let target = if ends_its_tab && tab.floats.is_empty() {
             CloseTarget::Tab(tab.window_id.0)
         } else {
             CloseTarget::Pane(pane)
         };
-        Some(self.close_place(target, window, tab))
+        Some(ClosePlace {
+            ends_its_tab,
+            ..self.close_place(target, window, tab)
+        })
     }
 
     pub fn place_of(&self, target: CloseTarget) -> Option<ClosePlace> {
@@ -239,6 +244,7 @@ impl DeviceMirror {
             tab: tab.window_id.0,
             tab_title: tab.title.clone(),
             revision: self.windows[&window].layout.revision,
+            ends_its_tab: matches!(target, CloseTarget::Tab(_)),
         }
     }
 

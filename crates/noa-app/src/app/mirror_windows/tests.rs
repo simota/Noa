@@ -102,6 +102,7 @@ struct FakeDesk {
     focused_as_ordered: Vec<(WindowId, PaneId)>,
     stopped_drags: Vec<WindowId>,
     auto_approves: HashMap<WindowId, bool>,
+    person_is_in: Option<WindowId>,
 }
 
 fn placeholder() -> Surface {
@@ -279,6 +280,20 @@ impl Desk for FakeDesk {
     fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId) {
         assert!(self.tabs[&tab].surfaces.contains_key(&pane));
         self.focused_as_ordered.push((tab, pane));
+    }
+
+    fn focus_after_float(&mut self, tab: WindowId, float: PaneId, action: FloatAction) {
+        if self.person_is_in != Some(tab) {
+            return;
+        }
+        let tab = self.tabs.get_mut(&tab).unwrap();
+        let split_focus = if tab.floats.contains(tab.focused) {
+            tab.return_pane
+        } else {
+            tab.focused
+        };
+        let next = focus_after_float(action, float, &tab.floats, tab.focused, split_focus);
+        tab.focused = next.unwrap_or(tab.focused);
     }
 
     fn stop_divider_drag(&mut self, tab: WindowId) {

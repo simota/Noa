@@ -13,10 +13,12 @@ use noa_remote::device::DeviceName;
 
 pub(super) use self::changes::HostOrder;
 use self::changes::{
-    Answer, Asked, Dividers, OnTheWay, SendToHost, ordered_pane_takes_the_keyboard,
+    Answer, Asked, Dividers, OnTheWay, SendToHost, focus_after_float,
+    ordered_pane_takes_the_keyboard,
 };
 use super::remote_viewer::DeviceLease;
 use super::*;
+use crate::commands::FloatAction;
 use crate::floating::{FloatSet, FloatState, HostFloat};
 use crate::mirror::{
     Changes, ClosePlace, CloseTarget, DeviceMirror, HostPaneId, HostTabId, HostWindowId,
@@ -150,6 +152,7 @@ trait Desk {
     fn bring_to_front(&mut self, first_tabs: &[WindowId]);
     fn follow_auto_approve(&mut self, tab: WindowId, on: bool);
     fn focus_ordered_pane(&mut self, tab: WindowId, pane: PaneId);
+    fn focus_after_float(&mut self, tab: WindowId, float: PaneId, action: FloatAction);
     fn stop_divider_drag(&mut self, tab: WindowId);
 }
 
@@ -408,8 +411,7 @@ impl MirroredDevice {
 
     fn close_pane(&mut self, pane: HostPaneId) {
         if let Some(place) = self.mirror.target_of_closing(pane) {
-            let is_whole_tab = matches!(place.target, CloseTarget::Tab(_));
-            self.ask_to_close(&place, is_whole_tab.then_some(place.revision), None);
+            self.ask_to_close(&place, place.ends_its_tab.then_some(place.revision), None);
         }
     }
 
@@ -1138,6 +1140,19 @@ impl Desk for AppDesk<'_> {
             if focused != Some(tab) {
                 self.app.raise_tab_without_activating(tab);
             }
+        }
+    }
+
+    fn focus_after_float(&mut self, tab: WindowId, float: PaneId, action: FloatAction) {
+        if self.app.focused != Some(tab) || self.app.overlay_has_the_keyboard(tab) {
+            return;
+        }
+        let next = self.app.windows.get(&tab).and_then(|state| {
+            let (focused, split_focus) = (state.focused_pane, state.split_focus());
+            focus_after_float(action, float, &state.floats, focused, split_focus)
+        });
+        if let Some(next) = next {
+            self.app.focus_pane(tab, next);
         }
     }
 

@@ -350,25 +350,29 @@ impl MirroredDevice {
                 return said_of(&self.device, error).map(AfterAClose::Tell);
             }
         };
-        let Some(WireId(pane)) = applied.pane_id else {
-            if let Asked::Float {
+        let made = applied.pane_id.map(|WireId(pane)| pane);
+        let to_focus = match asked {
+            Asked::Float {
                 window,
                 float,
                 action,
                 ..
-            } = asked
-            {
-                self.on_the_way.to_focus.push(ToFocus::AfterFloat {
-                    window,
-                    revision: applied.revision,
-                    float,
-                    action,
-                });
-                self.focus_the_ordered_pane(desk);
-            }
+            } => Some(ToFocus::AfterFloat {
+                window,
+                revision: applied.revision,
+                float: made.unwrap_or(float),
+                action,
+            }),
+            _ => made.map(ToFocus::NewPane),
+        };
+        if made.is_some() {
+            self.on_the_way.to_focus.clear();
+        }
+        self.on_the_way.to_focus.extend(to_focus);
+        let Some(pane) = made else {
+            self.focus_the_ordered_pane(desk);
             return None;
         };
-        self.on_the_way.to_focus = vec![ToFocus::NewPane(pane)];
         if self.mirror.local_pane(pane).is_none() {
             self.on_the_way.panes.push(pane);
         }

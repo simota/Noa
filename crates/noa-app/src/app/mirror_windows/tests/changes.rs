@@ -287,8 +287,45 @@ fn every_float_command_leaves_the_focus_where_it_belongs() {
     });
     assert_eq!(bench.answer(made, result), None);
     bench.hear(floats_over_1(3, &[(2, Normal), (4, Normal)]));
-    assert_eq!(bench.desk.focused_as_ordered, [bench.desk.find(4)]);
-    assert_eq!(bench.focused_beside(1), 1, "the new float came last");
+    assert_eq!(bench.focused_beside(1), 4, "the new float came last");
+}
+
+#[test]
+fn a_new_float_takes_the_focus_only_from_a_person_who_is_still_in_its_tab() {
+    let layout = |revision, floats: &[(HostPaneId, HostFloatState)]| {
+        let tabs = vec![pane_1_under(floats), tab(20, pane(5))];
+        vec![window(1, revision, tabs)]
+    };
+    for (goes_to, focus_over_1) in [(None, 2), (Some(5), 1)] {
+        for answer_comes_first in [true, false] {
+            let mut bench = Bench::showing(layout(1, &[]));
+            bench.focus(1);
+            let asked = bench.order_float(1, FloatAction::New);
+            if let Some(pane) = goes_to {
+                bench.focus(pane);
+            }
+            let person_is_in = bench.desk.person_is_in;
+            let made = Ok(LayoutApplied {
+                pane_id: Some(2.into()),
+                revision: 2,
+            });
+            let shown = layout(2, &[(2, Normal)]);
+            if answer_comes_first {
+                assert_eq!(bench.answer(asked, made), None);
+                bench.hear(shown);
+            } else {
+                bench.hear(shown);
+                assert_eq!(bench.answer(asked, made), None);
+            }
+            assert_eq!(bench.focused_beside(1), focus_over_1, "{goes_to:?}");
+            assert_eq!(bench.desk.focused_as_ordered, [], "no tab is raised");
+            assert_eq!(bench.desk.person_is_in, person_is_in);
+
+            bench.focus(1);
+            bench.hear(layout(3, &[(2, Normal)]));
+            assert_eq!(bench.focused_beside(1), 1, "once only");
+        }
+    }
 }
 
 #[test]

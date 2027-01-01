@@ -93,7 +93,7 @@ fn node_panes(node: &LayoutNode) -> Vec<HostPaneId> {
 }
 
 fn all_panes(tab: &TabLayout) -> Vec<HostPaneId> {
-    let mut panes = node_panes(root(tab));
+    let mut panes: Vec<HostPaneId> = tab.root.iter().flat_map(node_panes).collect();
     panes.extend(tab.floats.iter().map(|float| float.pane_id.0));
     panes
 }
@@ -798,6 +798,57 @@ fn a_shown_float_outlasts_the_splits_that_the_host_opens_and_closes() {
 }
 
 #[test]
+fn panes_that_the_host_stops_listing_leave_their_space_until_it_lists_them_again() {
+    let listing = |revision, root, floats: &[HostPaneId]| {
+        let boards = TabLayout {
+            root,
+            floats: floats.iter().copied().map(float).collect(),
+            ..tab(10, pane(1))
+        };
+        window(1, revision, vec![boards, tab(11, pane(6))])
+    };
+    let whole = split(0.3, pane(1), split(0.6, pane(2), pane(3)));
+    let mut bench = Bench::showing(vec![listing(1, Some(whole.clone()), &[4, 5])]);
+    let locals = |bench: &Bench| [1, 2, 3, 4, 5].map(|pane| bench.mirror.local_pane(pane));
+    let [first, second, third, fourth, fifth] = locals(&bench);
+
+    for (listed, shown) in [
+        (
+            listing(2, Some(split(0.3, pane(1), pane(3))), &[4, 5]),
+            [first, None, third, fourth, fifth],
+        ),
+        (listing(3, None, &[5]), [None, None, None, None, fifth]),
+    ] {
+        bench.receive(vec![listed.clone()], &[]);
+        bench.assert_shows(&[listed], &[]);
+        assert_eq!(locals(&bench), shown);
+    }
+    assert_eq!(bench.local.trees()[&10], leaf(5));
+    assert_eq!(bench.mirror.divider_change(10, &[], 0.5), None);
+
+    let another_fills_the_tab = listing(4, None, &[4, 5]);
+    bench.receive(vec![another_fills_the_tab.clone()], &[]);
+    bench.assert_shows(&[another_fills_the_tab], &[]);
+    assert_eq!(bench.local.trees()[&10], leaf(4));
+    assert_eq!(bench.mirror.local_pane(5), fifth);
+
+    let without_the_tab = window(1, 5, vec![tab(11, pane(6))]);
+    bench.receive(vec![without_the_tab], &[]);
+    assert_eq!(bench.local.windows[&1], [11]);
+
+    let back = listing(6, Some(whole), &[4, 5]);
+    bench.receive(vec![back.clone()], &[]);
+    bench.assert_shows(&[back], &[]);
+    for (now, before) in locals(&bench)
+        .into_iter()
+        .zip([first, second, third, fourth, fifth])
+    {
+        assert!(now.is_some());
+        assert_ne!(now, before);
+    }
+}
+
+#[test]
 fn a_close_names_the_tab_for_a_split_that_is_all_it_shows_and_the_pane_for_any_other() {
     let only_a_float = TabLayout {
         root: None,
@@ -1179,6 +1230,7 @@ impl Dice {
 
 struct Host {
     windows: Vec<WindowLayout>,
+    unlisted: BTreeSet<HostPaneId>,
     next_id: u64,
     starts: u64,
 }
@@ -1187,6 +1239,7 @@ impl Host {
     fn new() -> Self {
         Self {
             windows: Vec::new(),
+            unlisted: BTreeSet::new(),
             next_id: 0,
             starts: 1,
         }
@@ -1198,6 +1251,7 @@ impl Host {
 
     fn restart(&mut self) {
         self.windows.clear();
+        self.unlisted.clear();
         self.next_id = 0;
         self.starts += 1;
     }
@@ -1207,8 +1261,72 @@ impl Host {
         self.next_id
     }
 
+    fn new_pane(&mut self, dice: &mut Dice) -> HostPaneId {
+        let pane = self.id();
+        if dice.one_in(6) {
+            self.unlisted.insert(pane);
+        }
+        pane
+    }
+
+    fn listed(&self) -> Vec<WindowLayout> {
+        self.windows
+            .iter()
+            .filter_map(|window| self.listed_window(window))
+            .collect()
+    }
+
+    fn listed_window(&self, window: &WindowLayout) -> Option<WindowLayout> {
+        let tabs: Vec<TabLayout> = window
+            .tabs
+            .iter()
+            .map(|tab| self.listed_tab(tab))
+            .filter(|tab| !all_panes(tab).is_empty())
+            .collect();
+        (!tabs.is_empty()).then(|| WindowLayout {
+            tabs,
+            ..window.clone()
+        })
+    }
+
+    fn listed_tab(&self, tab: &TabLayout) -> TabLayout {
+        let mut listed = tab.clone();
+        listed.root = self.listed_node(root(tab));
+        listed.unlisted_splits = node_panes(root(tab))
+            .iter()
+            .any(|pane| self.unlisted.contains(pane));
+        listed
+            .floats
+            .retain(|float| !self.unlisted.contains(&float.pane_id.0));
+        listed
+    }
+
+    fn listed_node(&self, node: &LayoutNode) -> Option<LayoutNode> {
+        match node {
+            LayoutNode::Pane { pane_id, .. } => {
+                (!self.unlisted.contains(&pane_id.0)).then(|| node.clone())
+            }
+            LayoutNode::Split {
+                first,
+                orientation,
+                ratio,
+                second,
+            } => match (self.listed_node(first), self.listed_node(second)) {
+                (Some(first), Some(second)) => Some(LayoutNode::Split {
+                    first: Box::new(first),
+                    orientation: *orientation,
+                    ratio: *ratio,
+                    second: Box::new(second),
+                }),
+                (first, second) => first.or(second),
+            },
+        }
+    }
+
     fn new_tab(&mut self, dice: &mut Dice) -> TabLayout {
-        let panes: Vec<HostPaneId> = (0..1 + dice.below(4)).map(|_| self.id()).collect();
+        let panes: Vec<HostPaneId> = (0..1 + dice.below(4))
+            .map(|_| self.new_pane(dice))
+            .collect();
         let id = self.id();
         tab(id, dice.tree(&panes))
     }
@@ -1268,7 +1386,7 @@ impl Host {
                 self.put_tab(tab, dice);
             }
             1 if panes < 30 => {
-                let pane = self.id();
+                let pane = self.new_pane(dice);
                 self.put_split_pane(pane, dice);
             }
             2 => {
@@ -1308,8 +1426,8 @@ impl Host {
                         self.put_split_pane(float.pane_id.0, dice);
                     }
                 } else {
-                    let float = dice.float(self.next_id + 1);
-                    self.next_id += 1;
+                    let pane = self.new_pane(dice);
+                    let float = dice.float(pane);
                     self.windows[window].tabs[index].floats.push(float);
                 }
             }
@@ -1431,6 +1549,7 @@ fn random_layouts_and_hidden_windows_leave_the_local_windows_equal_to_the_host()
     let mut host = Host::new();
     let mut hidden: BTreeSet<HostWindowId> = BTreeSet::new();
     let mut batches_with_a_hidden_window = 0;
+    let mut batches_with_a_float_filling_a_tab = 0;
     let mut bench = Bench {
         mirror: DeviceMirror::new(host.instance(), {
             let next = AtomicU64::new(FIRST_LOCAL);
@@ -1444,28 +1563,30 @@ fn random_layouts_and_hidden_windows_leave_the_local_windows_equal_to_the_host()
         match dice.below(10) {
             0..=4 => {
                 let before = host.windows.clone();
+                let listed_before = host.listed();
                 for _ in 0..1 + dice.below(5) {
                     host.change_something(&mut dice);
                 }
-                let changed = host.number_changes_since(&before);
-                let gone: Vec<HostWindowId> = before
+                let changed = host
+                    .number_changes_since(&before)
+                    .iter()
+                    .filter_map(|window| host.listed_window(window))
+                    .collect();
+                let listed = host.listed();
+                let gone: Vec<HostWindowId> = listed_before
                     .iter()
                     .map(|window| window.window_group_id.0)
-                    .filter(|id| {
-                        host.windows
-                            .iter()
-                            .all(|kept| kept.window_group_id.0 != *id)
-                    })
+                    .filter(|id| listed.iter().all(|kept| kept.window_group_id.0 != *id))
                     .collect();
                 if dice.one_in(4) {
-                    bench.replace(host.windows.clone(), &host.instance());
+                    bench.replace(listed.clone(), &host.instance());
                 } else {
                     bench.receive(changed, &gone);
                 }
-                let superseded: Vec<WindowLayout> = before
+                let superseded: Vec<WindowLayout> = listed_before
                     .into_iter()
                     .filter(|old| {
-                        host.windows.iter().any(|new| {
+                        listed.iter().any(|new| {
                             new.window_group_id == old.window_group_id
                                 && new.revision > old.revision
                         })
@@ -1491,29 +1612,42 @@ fn random_layouts_and_hidden_windows_leave_the_local_windows_equal_to_the_host()
                     hidden.clear();
                     host.change_something(&mut dice);
                 }
-                bench.replace(host.windows.clone(), &host.instance());
+                bench.replace(host.listed(), &host.instance());
             }
         }
 
+        let listed = host.listed();
         hidden.retain(|window| {
-            let mut open = host.windows.iter();
+            let mut open = listed.iter();
             open.any(|open| open.window_group_id.0 == *window)
         });
         batches_with_a_hidden_window += usize::from(!hidden.is_empty());
-        most_panes = most_panes.max(host.tabs().flat_map(all_panes).count());
-        assert_eq!(
-            bench.local.picture(),
-            picture_without(&host.windows, &hidden),
-            "batch {batch}"
+        let listed_tabs = || listed.iter().flat_map(|window| &window.tabs);
+        most_panes = most_panes.max(listed_tabs().flat_map(all_panes).count());
+        let picture = bench.local.picture();
+        assert_eq!(picture, picture_without(&listed, &hidden), "batch {batch}");
+        batches_with_a_float_filling_a_tab += usize::from(
+            picture
+                .values()
+                .flatten()
+                .any(|tab| tab.float_filling_the_tab.is_some()),
         );
+        let attached: BTreeSet<HostPaneId> = bench.local.attached.values().copied().collect();
+        let shown: BTreeSet<HostPaneId> = listed
+            .iter()
+            .filter(|window| !hidden.contains(&window.window_group_id.0))
+            .flat_map(|window| &window.tabs)
+            .flat_map(all_panes)
+            .collect();
+        assert_eq!(attached, shown, "batch {batch}");
         let mut held: Vec<WindowLayout> = bench.mirror.windows().cloned().collect();
-        let mut expected = host.windows.clone();
+        let mut expected = listed.clone();
         held.sort_by_key(|window| window.window_group_id.0);
         expected.sort_by_key(|window| window.window_group_id.0);
         assert_eq!(held, expected, "batch {batch}");
 
         let trees = bench.local.trees();
-        for tab in host.tabs() {
+        for tab in listed_tabs() {
             if let Some(tree) = trees.get(&tab.window_id.0) {
                 let shown = shown_in(tree);
                 assert_dividers_translate(&bench.mirror, tab, &shown, tree, &mut Vec::new());
@@ -1524,4 +1658,5 @@ fn random_layouts_and_hidden_windows_leave_the_local_windows_equal_to_the_host()
     assert!(most_panes >= 20, "{most_panes}");
     assert!(bench.local.kept_interim_places > 10);
     assert!(batches_with_a_hidden_window > 1_000);
+    assert!(batches_with_a_float_filling_a_tab > 100);
 }

@@ -84,8 +84,8 @@ Usage:
 UNTIL is (--until-selector S [--state present|visible|gone] | --until-url-path PATH)
 [--timeout-secs N].
 
-Every command takes --repo PATH, which defaults to the current directory. One
-worktree has one session, shared with the Web Preview window.
+Every command but bridge takes --repo PATH, which defaults to the current
+directory. One worktree has one session, shared with the Web Preview window.
 
 A session has up to 10 tabs in one browser: they share cookies and storage, and
 a page reaches the ones it opened. A page that opens a window gets a new tab,

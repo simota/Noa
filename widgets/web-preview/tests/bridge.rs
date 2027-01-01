@@ -12,6 +12,7 @@ use web_preview::paths;
 const CONTROL: &str = env!("CARGO_BIN_EXE_web-preview-control");
 const LONG: Duration = Duration::from_secs(60);
 const SEVERAL_MIB: usize = 6 * 1024 * 1024;
+const READER_PAUSE: Duration = Duration::from_secs(15);
 
 struct Place {
     directory: TempDir,
@@ -35,10 +36,19 @@ impl Place {
         UnixListener::bind(run.join(format!("{}.sock", paths::key_of(&self.repo)))).unwrap()
     }
 
+    fn isolated(&self, program: &str) -> Command {
+        let home = self.directory.path().join("home");
+        let mut command = Command::new(program);
+        command
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("HOME", home);
+        command
+    }
+
     fn bridge(&self, directory: &Path, state: &Path) -> Child {
         let mut argument = std::ffi::OsString::from("--dir=");
         argument.push(directory);
-        Command::new(CONTROL)
+        self.isolated(CONTROL)
             .arg("bridge")
             .arg(argument)
             .env("NOA_WEB_PREVIEW_RUNTIME_DIR", self.directory.path())
@@ -51,8 +61,12 @@ impl Place {
     }
 
     fn joined(&self) -> (Child, BufReader<ChildStdout>, UnixStream) {
+        self.joined_from(&self.repo)
+    }
+
+    fn joined_from(&self, directory: &Path) -> (Child, BufReader<ChildStdout>, UnixStream) {
         let listener = self.listen();
-        let mut bridge = self.bridge(&self.repo, &self.directory.path().join("state"));
+        let mut bridge = self.bridge(directory, &self.directory.path().join("state"));
         let (service, _) = listener.accept().unwrap();
         for limit in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
             limit(&service, Some(LONG)).unwrap();
@@ -135,22 +149,45 @@ fn the_process_ends_with_the_service_although_its_input_is_open() {
     drop(input);
 }
 
-fn fill(mut service: &UnixStream) {
+fn fill(mut service: &UnixStream, said: &[u8]) -> usize {
     service
         .set_write_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    while service.write_all(&[0; 64 * 1024]).is_ok() {}
+    let mut sent = 0;
+    while let Ok(written) = service.write(&said[sent..]) {
+        sent += written;
+    }
+    assert!(sent < said.len());
+    sent
 }
 
 #[test]
-fn the_process_ends_with_the_service_although_nobody_reads_its_output() {
+fn the_process_ends_with_its_input_although_nobody_read_what_an_ended_service_said() {
     let place = Place::new();
     let (mut bridge, output, service) = place.joined();
-    let input = bridge.stdin.take();
-    fill(&service);
+    fill(&service, &several_mib(3));
     drop(service);
+    assert!(bridge.try_wait().unwrap().is_none());
+    drop(bridge.stdin.take());
     assert!(ended(bridge).success());
-    drop((input, output));
+    drop(output);
+}
+
+#[test]
+fn a_reader_that_pauses_gets_all_that_the_service_said_before_it_ended() {
+    let place = Place::new();
+    let (mut bridge, mut output, service) = place.joined();
+    let input = bridge.stdin.take();
+    let said = several_mib(3);
+    let sent = fill(&service, &said);
+    drop(service);
+    thread::sleep(READER_PAUSE);
+    assert!(bridge.try_wait().unwrap().is_none());
+    let mut heard = Vec::new();
+    output.read_to_end(&mut heard).unwrap();
+    assert!(heard == said[..sent], "{} of {sent} bytes", heard.len());
+    assert!(ended(bridge).success());
+    drop(input);
 }
 
 #[test]
@@ -182,10 +219,28 @@ fn a_slow_reader_gets_all_that_the_service_said_before_it_ended() {
 fn the_process_ends_with_its_input_although_nobody_reads_its_output() {
     let place = Place::new();
     let (mut bridge, output, service) = place.joined();
-    fill(&service);
+    fill(&service, &several_mib(3));
     drop(bridge.stdin.take());
     assert!(ended(bridge).success());
     drop(output);
+}
+
+#[test]
+fn the_first_line_names_the_top_of_the_worktree() {
+    let place = Place::new();
+    let mut git = place.isolated("git");
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"GIT_") {
+            git.env_remove(name);
+        }
+    }
+    let made = git.args(["init", "--quiet"]).arg(&place.repo).status();
+    assert!(made.unwrap().success());
+    let nested = place.repo.join("日本語 site");
+    std::fs::create_dir(&nested).unwrap();
+    let (mut bridge, _output, _service) = place.joined_from(&nested);
+    drop(bridge.stdin.take());
+    assert!(ended(bridge).success());
 }
 
 #[test]

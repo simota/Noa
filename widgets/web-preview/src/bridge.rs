@@ -8,10 +8,9 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -24,8 +23,7 @@ const VERSION: u64 = 1;
 const MAX_GREETING: usize = 8 * 1024;
 const MAX_ERROR_CHARS: usize = 1_000;
 const BUFFER: usize = 16 * 1024;
-const LOOK_AT_THE_ENDS: Duration = Duration::from_secs(1);
-const UNREAD_LIMIT: Duration = Duration::from_secs(10);
+const LOOK_AT_THE_INPUT: Duration = Duration::from_secs(1);
 const DIRECTORY: &[u8] = b"--dir=";
 
 #[derive(Serialize)]
@@ -133,7 +131,7 @@ fn connected(arguments: &[OsString]) -> Result<(PathBuf, UnixStream)> {
 pub fn join(connected: Result<(PathBuf, UnixStream)>, input: File, mut output: File) -> ExitCode {
     let greeted = connected.and_then(|(identity, service)| {
         service
-            .set_write_timeout(Some(LOOK_AT_THE_ENDS))
+            .set_write_timeout(Some(LOOK_AT_THE_INPUT))
             .and_then(|()| write_greeting(&mut output, Some(&identity), None))
             .map_err(|error| unavailable(error.to_string()))?;
         Ok(service)
@@ -154,11 +152,9 @@ pub fn join(connected: Result<(PathBuf, UnixStream)>, input: File, mut output: F
 fn carry(input: File, output: File, service: UnixStream) {
     let service = Arc::new(service);
     let (ended, one_side_ended) = mpsc::channel();
-    let given = Arc::new(AtomicU64::new(0));
     let (from_the_service, service_ended) = (service.clone(), ended.clone());
-    let giving = given.clone();
     thread::spawn(move || {
-        give_out(&from_the_service, output, &giving);
+        give_out(&from_the_service, output);
         let _ = service_ended.send(());
     });
     let to_the_service = service.clone();
@@ -166,35 +162,8 @@ fn carry(input: File, output: File, service: UnixStream) {
         take_in(input, &to_the_service);
         let _ = ended.send(());
     });
-    wait_for_an_end(&one_side_ended, &service, &given);
+    let _ = one_side_ended.recv();
     let _ = service.shutdown(Shutdown::Both);
-}
-
-fn wait_for_an_end(one_side_ended: &Receiver<()>, service: &UnixStream, given: &AtomicU64) {
-    let mut reader = Reader {
-        given: 0,
-        since: Instant::now(),
-    };
-    while one_side_ended.recv_timeout(LOOK_AT_THE_ENDS) == Err(RecvTimeoutError::Timeout) {
-        let given = given.load(Ordering::Relaxed);
-        if reader.has_left(given, has_ended(service), Instant::now()) {
-            return;
-        }
-    }
-}
-
-struct Reader {
-    given: u64,
-    since: Instant,
-}
-
-impl Reader {
-    fn has_left(&mut self, given: u64, service_ended: bool, now: Instant) -> bool {
-        if !service_ended || given != self.given {
-            *self = Self { given, since: now };
-        }
-        now.duration_since(self.since) >= UNREAD_LIMIT
-    }
 }
 
 fn read_some(mut input: impl Read, buffer: &mut [u8]) -> Option<usize> {
@@ -208,13 +177,12 @@ fn read_some(mut input: impl Read, buffer: &mut [u8]) -> Option<usize> {
     }
 }
 
-fn give_out(service: &UnixStream, mut output: File, given: &AtomicU64) {
+fn give_out(service: &UnixStream, mut output: File) {
     let mut buffer = [0; BUFFER];
     while let Some(read) = read_some(service, &mut buffer) {
         if output.write_all(&buffer[..read]).is_err() {
             return;
         }
-        given.fetch_add(read as u64, Ordering::Relaxed);
     }
 }
 
@@ -256,13 +224,13 @@ fn hand_over(mut left: &[u8], mut service: &UnixStream, input: &File) -> Handed 
     Handed::Over
 }
 
-fn has_ended(side: &impl AsRawFd) -> bool {
+fn has_ended(input: &File) -> bool {
     let mut descriptor = libc::pollfd {
-        fd: side.as_raw_fd(),
+        fd: input.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll receives one descriptor that `side` keeps open.
+    // SAFETY: poll receives one descriptor that `input` keeps open.
     let answered = unsafe { libc::poll(&mut descriptor, 1, 0) };
     answered > 0 && descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
@@ -275,7 +243,7 @@ mod tests {
     use super::*;
     use crate::limits::MAX_HOST_JSON;
     use crate::model::{FrameMeta, ImageFormat};
-    use crate::testkit::{scratch, worktree};
+    use crate::testkit::scratch;
     use crate::wire::{self, ClientMessage, Event, ServerMessage};
 
     const LONG: Duration = Duration::from_secs(60);
@@ -302,7 +270,7 @@ mod tests {
                 end.set_write_timeout(Some(LONG)).unwrap();
             }
             let (ending, ended) = mpsc::channel();
-            held.set_write_timeout(Some(LOOK_AT_THE_ENDS)).unwrap();
+            held.set_write_timeout(Some(LOOK_AT_THE_INPUT)).unwrap();
             let bridge = thread::spawn(move || {
                 carry(file(taken), file(given), held);
                 ending.send(()).unwrap();
@@ -451,7 +419,7 @@ mod tests {
                 Err(error) => {
                     assert_eq!(error.kind(), ErrorKind::WouldBlock);
                     let since = untaken_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() > LOOK_AT_THE_ENDS / 4 {
+                    if since.elapsed() > LOOK_AT_THE_INPUT / 4 {
                         break;
                     }
                     thread::sleep(Duration::from_millis(5));
@@ -461,23 +429,6 @@ mod tests {
         assert!(ends.ended.try_recv().is_err());
         ends.input.shutdown(Shutdown::Both).unwrap();
         ends.ends();
-    }
-
-    #[test]
-    fn only_a_reader_that_takes_nothing_after_the_end_of_the_service_has_left() {
-        let start = Instant::now();
-        let mut reader = Reader {
-            given: 0,
-            since: start,
-        };
-        let almost = UNREAD_LIMIT - LOOK_AT_THE_ENDS;
-        let mut now = start;
-        for (given, service_ended) in [(1, false), (1, false), (1, true), (2, true), (3, true)] {
-            now += almost;
-            assert!(!reader.has_left(given, service_ended, now), "{given}");
-        }
-        assert!(!reader.has_left(3, true, now + almost));
-        assert!(reader.has_left(3, true, now + UNREAD_LIMIT));
     }
 
     fn first_line(connected: Result<(PathBuf, UnixStream)>) -> String {
@@ -490,20 +441,15 @@ mod tests {
     }
 
     #[test]
-    fn the_first_line_names_the_top_of_the_worktree() {
-        let repository = worktree();
-        let nested = repository.path().join("日本語 site");
-        std::fs::create_dir(&nested).unwrap();
-        let mut argument = OsString::from("--dir=");
-        argument.push(&nested);
-        let directory = directory_in(&[argument]).unwrap();
-        let identity = paths::identity_of(&directory).unwrap();
+    fn the_first_line_names_the_identity() {
+        let identity = directory_in(&["--dir=/日本語 site".into()]).unwrap();
         let (_service, held) = UnixStream::pair().unwrap();
         let line = first_line(Ok((identity, held)));
-        let top = repository.path().canonicalize().unwrap();
-        let expected = format!("{{\"version\":1,\"identity\":\"{}\"}}\n", top.display());
-        assert_eq!(line, expected);
-        assert_eq!(read_greeting(&mut line.as_bytes()), Ok(top));
+        assert_eq!(line, "{\"version\":1,\"identity\":\"/日本語 site\"}\n");
+        assert_eq!(
+            read_greeting(&mut line.as_bytes()),
+            Ok("/日本語 site".into())
+        );
     }
 
     #[test]

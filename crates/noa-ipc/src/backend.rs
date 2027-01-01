@@ -37,6 +37,16 @@ pub enum SpawnTarget {
     BoardTab { window: Option<WindowRef> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reseed {
+    Seed {
+        bytes: Vec<u8>,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalIsInsideASequenceNoSeedCarries,
+}
+
 #[derive(Clone, Debug)]
 pub struct TextResult {
     pub text: String,
@@ -144,6 +154,12 @@ pub trait IpcBackend: Send + Sync + 'static {
         _output: AttachOutputSender,
     ) -> Result<Vec<u8>, IpcError> {
         Err(IpcError::Unsupported("open_attach"))
+    }
+
+    /// Takes a fresh seed and calls [`AttachOutputSender::resume_after_seed`]
+    /// under one terminal lock acquisition, like [`Self::open_attach`].
+    fn reseed_attach(&self, _pane: PaneRef, _generation: u64) -> Result<Reseed, IpcError> {
+        Err(IpcError::Unsupported("reseed_attach"))
     }
 
     /// Delivers one raw binary client frame to the attached pane's PTY input

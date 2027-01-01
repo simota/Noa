@@ -788,6 +788,8 @@ pub struct AttachParams {
     pub pane_id: WireId,
     #[serde(default)]
     pub takeover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge: bool,
 }
 
 /// Connection information for one reserved raw attach channel. Deliberately
@@ -798,6 +800,22 @@ pub struct AttachParams {
 pub struct AttachResult {
     pub attach_token: String,
     pub attach_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachAcknowledgement {
+    #[serde(rename = "applied")]
+    pub applied_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachRepaint {
+    #[serde(rename = "repaint")]
+    pub seed_bytes: u64,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -859,6 +877,8 @@ pub const CAPABILITY_BOARD_TAB: &str = "boardTab";
 /// [`SERVER_CAPABILITIES`]: the backend adds it only once its timeline
 /// service started (`IpcBackend::capabilities`).
 pub const CAPABILITY_BOARD_TIMELINE_V1: &str = "boardTimelineV1";
+
+pub const CAPABILITY_ATTACH_ACKNOWLEDGE: &str = "attachAcknowledge";
 
 /// Every capability this server advertises in `noa.hello`.
 pub const SERVER_CAPABILITIES: &[&str] = &[CAPABILITY_BOARD_TAB];

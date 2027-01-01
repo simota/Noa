@@ -2,29 +2,44 @@
 //!
 //! This is intentionally separate from [`super::ipc_tap::IpcOutputTap`]:
 //! `noa.output` is a lossy, throttled row-diff notification, while an attach
-//! stream is byte-faithful and disconnects when backpressure cannot clear.
+//! stream is byte-faithful: it disconnects when backpressure cannot clear, or
+//! is repainted from a fresh seed when its viewer acknowledges output.
 
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use noa_grid::Terminal;
-use noa_ipc::AttachOutputSender;
+use noa_ipc::{AttachOutputSender, Reseed};
 use noa_pty::WriteGate;
 use noa_vt::SharedParser;
 
 use super::input_queue::{PtyInputQueue, QueueInputResult};
 
 pub(super) trait RawAttachOutput: Send + Sync {
-    fn send(&self, bytes: Vec<u8>) -> bool;
+    fn repaints(&self) -> u64 {
+        0
+    }
+    fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool;
+    fn resume_after_seed(&self, _seed_bytes: usize) -> bool {
+        false
+    }
     fn close(&self);
 }
 
 struct ServerAttachOutput(AttachOutputSender);
 
 impl RawAttachOutput for ServerAttachOutput {
-    fn send(&self, bytes: Vec<u8>) -> bool {
-        self.0.send(bytes).is_ok()
+    fn repaints(&self) -> u64 {
+        self.0.repaints()
+    }
+
+    fn send_unless_repainted_since(&self, repaints: u64, bytes: Vec<u8>) -> bool {
+        self.0.send_unless_repainted_since(repaints, bytes).is_ok()
+    }
+
+    fn resume_after_seed(&self, seed_bytes: usize) -> bool {
+        self.0.resume_after_seed(seed_bytes).is_ok()
     }
 
     fn close(&self) {
@@ -115,6 +130,27 @@ impl RawAttachTap {
         Ok(seed)
     }
 
+    pub(crate) fn reseed(&self, generation: u64, terminal: &Terminal) -> Result<Reseed, ()> {
+        let active = self.state.lock().active.clone();
+        let active = active
+            .filter(|active| active.generation == generation)
+            .ok_or(())?;
+        let Some(pending) = self.parser.pending_bytes() else {
+            return Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries);
+        };
+        let mut bytes = terminal.synthetic_seed();
+        bytes.extend_from_slice(title_sequence(&terminal.title).as_bytes());
+        bytes.extend_from_slice(&pending);
+        if !active.output.resume_after_seed(bytes.len()) {
+            return Err(());
+        }
+        Ok(Reseed::Seed {
+            bytes,
+            cols: terminal.size.cols,
+            rows: terminal.size.rows,
+        })
+    }
+
     pub(super) fn parser(&self) -> SharedParser {
         self.parser.clone()
     }
@@ -126,6 +162,7 @@ impl RawAttachTap {
         let active = self.state.lock().active.clone()?;
         Some(RawAttachSink {
             generation: active.generation,
+            repaints: active.output.repaints(),
             output: active.output,
         })
     }
@@ -228,8 +265,14 @@ impl RawAttachTap {
     }
 }
 
+fn title_sequence(title: &str) -> String {
+    let title = title.replace(char::is_control, "");
+    format!("\x1b]2;{title}\x1b\\")
+}
+
 pub(super) struct RawAttachSink {
     generation: u64,
+    repaints: u64,
     output: Arc<dyn RawAttachOutput>,
 }
 
@@ -238,7 +281,10 @@ impl RawAttachSink {
         if bytes.is_empty() {
             return;
         }
-        if !self.output.send(bytes.to_vec()) {
+        if !self
+            .output
+            .send_unless_repainted_since(self.repaints, bytes.to_vec())
+        {
             tap.detach(self.generation);
         }
     }

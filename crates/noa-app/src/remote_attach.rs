@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 use noa_core::GridSize;
 use noa_grid::Terminal;
+use noa_ipc::AttachOutput;
 use noa_remote::device::DeviceName;
 use parking_lot::Mutex;
 use winit::event_loop::EventLoopProxy;
@@ -27,7 +28,10 @@ use crate::split_tree::PaneId;
 mod device;
 #[cfg(test)]
 pub(crate) mod device_tests;
+#[cfg(test)]
+mod flood_tests;
 mod mirrored;
+mod reading_place;
 
 use device::{AttachOverRoute, AttachedInstanceOnly, RemoteRoute};
 pub(crate) use device::{
@@ -36,6 +40,7 @@ pub(crate) use device::{
 pub use mirrored::PanesHere;
 use mirrored::{AsMirrored, ReserveFailure};
 pub(crate) use mirrored::{Holder, MirroredPane};
+use reading_place::ReadingPlace;
 
 pub(crate) const MAX_RECONNECT_ATTEMPTS: u8 = 10;
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -48,6 +53,7 @@ const COMPLETION_CHANNEL_CAPACITY: usize = 2;
 const REMOTE_ATTACH_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const CLOSE_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 const SCROLLBACK_RETRY_DELAY: Duration = Duration::from_secs(1);
+const CALM_BEFORE_HISTORY: Duration = Duration::from_millis(500);
 const DISCONNECTED_GENERATION: u64 = 0;
 const MAX_COMMANDS_PER_POLL: usize = 64;
 /// How long an attach may go without any raw output before the heartbeat
@@ -674,6 +680,15 @@ trait AttachTransport {
     fn take_seed(&mut self) -> Vec<u8>;
     fn send_raw(&mut self, bytes: &[u8]) -> Result<(), TransportFailure>;
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure>;
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        Ok(self.poll_raw()?.map(AttachOutput::Live))
+    }
+    fn applied(&mut self, _bytes: usize) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure>;
     fn close(&mut self) -> Result<(), TransportFailure>;
     /// Sends a WebSocket-level `Ping` so an idle attach can be probed for
@@ -722,7 +737,8 @@ impl ControlTransport for noa_ipc::Client {
     }
 
     fn reserve_attach(&mut self, pane_id: u64) -> Result<Self::Reservation, TransportFailure> {
-        noa_ipc::Client::reserve_attach(self, pane_id).map_err(|_| TransportFailure)
+        self.reserve_attach_acknowledged_if_supported(pane_id, false)
+            .map_err(|_| TransportFailure)
     }
 
     fn reserve(
@@ -730,12 +746,8 @@ impl ControlTransport for noa_ipc::Client {
         pane_id: u64,
         takes_over: bool,
     ) -> Result<Self::Reservation, ReserveFailure> {
-        let reserved = if takes_over {
-            self.reserve_attach_takeover(pane_id)
-        } else {
-            noa_ipc::Client::reserve_attach(self, pane_id)
-        };
-        reserved.map_err(ReserveFailure::from)
+        self.reserve_attach_acknowledged_if_supported(pane_id, takes_over)
+            .map_err(ReserveFailure::from)
     }
 
     fn open_reserved_attach(
@@ -781,6 +793,18 @@ impl AttachTransport for noa_ipc::AttachClient {
 
     fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
         noa_ipc::AttachClient::poll_raw(self).map_err(AttachFailure::from)
+    }
+
+    fn poll_output(&mut self) -> Result<Option<AttachOutput>, AttachFailure> {
+        noa_ipc::AttachClient::poll_output(self).map_err(AttachFailure::from)
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::applied(self, bytes).map_err(|_| TransportFailure)
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        noa_ipc::AttachClient::acknowledge(self).map_err(|_| TransportFailure)
     }
 
     fn set_poll_timeout(&mut self, timeout: Duration) -> Result<(), TransportFailure> {
@@ -1574,6 +1598,7 @@ fn run_scrollback_worker<T, F, N>(
         }
 
         let target = credentials.lock().clone().into();
+        let screen_before_fetch = terminal.lock().screen_generation();
         let snapshot = match fetch_scrollback(&mut factory, &target) {
             Ok(snapshot) => snapshot,
             Err(ScrollbackFetchFailure::ReadScopeDenied) => {
@@ -1605,6 +1630,9 @@ fn run_scrollback_worker<T, F, N>(
         };
         let _guard = generation_guard.lock();
         if shutdown.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != requested {
+            continue;
+        }
+        if terminal.lock().screen_generation() != screen_before_fetch {
             continue;
         }
         let merged = merge_scrollback_snapshot(&terminal, &snapshot);
@@ -1904,6 +1932,10 @@ where
     let seed = attach.take_seed();
     let seed_size = control.size_after_resize(initial_size);
     feed_remote_seed(stream, terminal, &seed, seed_size, notifier);
+    if attach.applied(seed.len()).is_err() {
+        close_attached_connection(pane_id, &mut control, &mut attach);
+        return Err(EstablishFailure::Transport);
+    }
     Ok(EstablishedConnection {
         control,
         attach,
@@ -1948,6 +1980,8 @@ where
     let mut redraw_deadline: Option<Instant> = None;
     let mut last_redraw: Option<Instant> = None;
     let mut heartbeat = Heartbeat::new(Instant::now());
+    let mut history_due: Option<Instant> = None;
+    let mut reading_place: Option<ReadingPlace> = None;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return ConnectedOutcome::Shutdown;
@@ -1963,9 +1997,27 @@ where
             last_redraw = Some(Instant::now());
             notifier.redraw();
         }
+        if history_due.is_some_and(|due| Instant::now() >= due) {
+            history_due = None;
+            schedule_scrollback_backfill(
+                generation,
+                scrollback_requested_generation,
+                scrollback_wake_tx,
+            );
+        }
+        if reading_place.is_some()
+            && has_merged_history(scrollback, generation)
+            && let Some(place) = reading_place.take()
+        {
+            place.show_in(&mut terminal.lock());
+            notifier.redraw();
+        }
         for _ in 0..MAX_COMMANDS_PER_POLL {
             match command_rx.try_recv() {
                 Ok(command) => {
+                    if matches!(command, RemoteCommand::Input { .. }) {
+                        reading_place = None;
+                    }
                     if let RemoteCommand::Input {
                         generation: command_generation,
                         size,
@@ -1998,10 +2050,32 @@ where
             }
             applied_size = latest_size;
         }
-        match attach.poll_raw() {
-            Ok(Some(bytes)) => {
+        match attach.poll_output() {
+            Ok(Some(AttachOutput::Repaint { seed, cols, rows })) => {
+                let now = Instant::now();
+                heartbeat.record_activity(now);
+                {
+                    let _guard = generation_guard.lock();
+                    if active_generation.load(Ordering::Acquire) != generation {
+                        return ConnectedOutcome::Disconnected;
+                    }
+                    *scrollback.lock() = None;
+                    reading_place = ReadingPlace::of(&terminal.lock()).or(reading_place);
+                    *stream = noa_vt::Stream::new();
+                    let size = GridSize::new(cols, rows);
+                    feed_remote_seed(stream, terminal, &seed, size, notifier);
+                }
+                history_due = Some(now + CALM_BEFORE_HISTORY);
+                let is_synchronized = terminal.lock().modes.synchronized_output();
+                (_, redraw_deadline) = remote_redraw_decision(is_synchronized, None, now);
+                last_redraw = Some(now);
+                if attach.applied(seed.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
+            }
+            Ok(Some(AttachOutput::Live(bytes))) => {
                 heartbeat.record_activity(Instant::now());
-                let _guard = generation_guard.lock();
+                let guard = generation_guard.lock();
                 if active_generation.load(Ordering::Acquire) != generation {
                     return ConnectedOutcome::Disconnected;
                 }
@@ -2014,6 +2088,7 @@ where
                     );
                 }
                 retry_pending_scrollback_merge(terminal, generation, scrollback);
+                drop(guard);
                 let now = Instant::now();
                 let (paint_now, deadline) =
                     remote_redraw_decision(outcome.synchronized_output, last_redraw, now);
@@ -2022,8 +2097,14 @@ where
                     last_redraw = Some(now);
                     notifier.redraw();
                 }
+                if attach.applied(bytes.len()).is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
             }
             Ok(None) => {
+                if attach.acknowledge().is_err() {
+                    return outcome_of_refused_request(attach, shutdown);
+                }
                 let now = Instant::now();
                 if attach.take_pong() {
                     heartbeat.record_activity(now);
@@ -2043,6 +2124,13 @@ where
             Err(AttachFailure::Transport) => return ConnectedOutcome::Disconnected,
         }
     }
+}
+
+fn has_merged_history(scrollback: &Mutex<Option<CachedRemoteScrollback>>, generation: u64) -> bool {
+    let cached = scrollback.lock();
+    cached
+        .as_ref()
+        .is_some_and(|cached| cached.generation == generation && cached.merged)
 }
 
 fn outcome_of_refused_resize(

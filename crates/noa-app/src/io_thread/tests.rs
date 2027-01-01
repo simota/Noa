@@ -45,6 +45,58 @@ fn feed_terminal_raw(
     )
 }
 
+pub(crate) struct ProgramOutput {
+    terminal: Arc<Mutex<Terminal>>,
+    stream: noa_vt::Stream,
+    raw_attach: RawAttachTap,
+    last_overview_publish: Option<Instant>,
+    last_sidebar_publish: Option<Instant>,
+}
+
+impl ProgramOutput {
+    pub(crate) fn of(terminal: Arc<Mutex<Terminal>>, raw_attach: RawAttachTap) -> Self {
+        Self {
+            terminal,
+            stream: noa_vt::Stream::with_shared_parser(raw_attach.parser()),
+            raw_attach,
+            last_overview_publish: None,
+            last_sidebar_publish: None,
+        }
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        self.write_batch(bytes, std::iter::empty());
+    }
+
+    pub(crate) fn write_batch<T: AsRef<[u8]>>(
+        &mut self,
+        first: T,
+        rest: impl IntoIterator<Item = T>,
+    ) {
+        let auto_approve = AutoApprovePublish {
+            enabled: Arc::default(),
+            guards: Arc::default(),
+        };
+        feed_terminal_batch(
+            &self.terminal,
+            &mut self.stream,
+            first,
+            rest,
+            &test_overview_publish(),
+            &mut self.last_overview_publish,
+            &test_sidebar_publish(false),
+            &mut self.last_sidebar_publish,
+            &auto_approve,
+            &mut crate::auto_approve::AutoApproveState::default(),
+            false,
+            &mut None,
+            &mut IpcRowCache::default(),
+            &self.raw_attach,
+            None,
+        );
+    }
+}
+
 #[derive(Default)]
 struct RecordingRawOutput {
     chunks: Mutex<Vec<Vec<u8>>>,
@@ -52,7 +104,7 @@ struct RecordingRawOutput {
 }
 
 impl RawAttachOutput for RecordingRawOutput {
-    fn send(&self, bytes: Vec<u8>) -> bool {
+    fn send_unless_repainted_since(&self, _repaints: u64, bytes: Vec<u8>) -> bool {
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
@@ -152,7 +204,7 @@ struct BlockingRawOutput {
 }
 
 impl RawAttachOutput for BlockingRawOutput {
-    fn send(&self, _bytes: Vec<u8>) -> bool {
+    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
         self.entered.wait();
         self.release.wait();
         true
@@ -289,7 +341,7 @@ fn raw_attach_pane_shutdown_rejects_every_later_generation() {
 struct FailedRawOutput;
 
 impl RawAttachOutput for FailedRawOutput {
-    fn send(&self, _bytes: Vec<u8>) -> bool {
+    fn send_unless_repainted_since(&self, _repaints: u64, _bytes: Vec<u8>) -> bool {
         false
     }
 

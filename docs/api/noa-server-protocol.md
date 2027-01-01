@@ -163,12 +163,15 @@ The `control` scope is treated as authorized automation, so the pane closes imme
 |--------|----|------|------|
 | `paneId` | string | ✓ | the pane |
 | `takeover` | boolean | — | default `false`. `true` ends the pane's present lease and grants the caller a new one, in one step |
+| `acknowledge` | boolean | — | default `false`. `true` asks for a raw channel on which the client acknowledges output ([§6](#acknowledged-output-capability-attachacknowledge)). A server without the capability `attachAcknowledge` ignores it |
 
 result:
 
 ```json
 {"attachToken":"<opaque-one-time-token>","attachUrl":"ws://127.0.0.1:61771/attach"}
 ```
+
+`"acknowledge":true` is added when the request asked for it and the server honours it; without it the channel follows the rules for clients that do not acknowledge.
 
 Reserves a single raw attach lease for the pane and returns the fixed attach endpoint plus a short-lived, one-time correlation token. Only one reserved or active attach is allowed per pane; another request returns `-32007` without disturbing the existing lease. The error's `data` is `{"takeover":true}` when the server knows `takeover`, with `"holder":"office-mbp"` added when the owner is attached through a server that Noa started for one remote device. A server that sends no `data` cannot hand the pane over. The token is not embedded in the URL and must not be logged.
 
@@ -360,12 +363,25 @@ that cell without changing its width or cursor. These seed-only commands
 preserve cells created under different mode-2027 settings. Both client and
 server must use version 3; older versions are rejected during `noa.hello`.
 
-After the first-frame token handshake, every data message on `/attach` is binary and carries at most 64 KiB of application payload:
+After the first-frame token handshake, every data message on `/attach` is binary (but for the text frames of [acknowledged output](#acknowledged-output-capability-attachacknowledge)) and carries at most 64 KiB of application payload:
 
 - Server → client: a synthetic repaint VT seed split across as many messages as needed, one empty binary seed terminator, then lossless PTY output in order. The terminator is a boundary marker and contributes no VT bytes.
 - Client → server: raw terminal input bytes, split across as many messages as needed while preserving byte order. Arrow keys, control sequences, mouse reports, paste bytes, and escape timing are not converted to text or JSON.
 
-The seed reconstructs the visible grid and terminal modes; it intentionally excludes scrollback and the window title. Fetch scrollback independently with `noa.getText` (`source=scrollback`) or `noa.getGrid`, and use `Panel.name` for the title. The server buffers output behind the seed boundary and uses a dedicated byte-counted 1 MiB queue. If output remains backpressured for 2 seconds, the raw channel disconnects rather than dropping bytes. A client should re-run `noa.attach` and apply the new seed; it must not replay input queued for a previous attach generation.
+The seed reconstructs the visible grid and terminal modes; it intentionally excludes scrollback and the window title. Fetch scrollback independently with `noa.getText` (`source=scrollback`) or `noa.getGrid`, and use `Panel.name` for the title. For a client that does not acknowledge output, the server buffers output behind the seed boundary and uses a dedicated byte-counted 1 MiB queue. If output remains backpressured for 2 seconds, the raw channel disconnects rather than dropping bytes. A client should re-run `noa.attach` and apply the new seed; it must not replay input queued for a previous attach generation.
+
+### Acknowledged output (capability `attachAcknowledge`)
+
+A channel reserved with `acknowledge` never holds the program back. Two kinds of text frame are added; all raw bytes stay binary.
+
+- Client → server: `{"applied":<n>}`, the total of raw bytes that the client has applied to its terminal since the channel opened, seeds included, the empty seed terminator and text frames not. The client sends it at the latest when it has applied 32 KiB more, and when it has applied everything that has arrived. It may apply a seed as a whole and acknowledge it then.
+- Server → client: `{"repaint":<n>,"cols":<c>,"rows":<r>}`. The next `n` raw bytes, in binary messages of at most 64 KiB and without a terminator, are a fresh seed taken at `c` × `r` cells. Live output follows from exactly that point.
+
+Output goes out without waiting while no more than 256 KiB are queued or sent without an acknowledgement. Beyond that, new output is dropped for this client. Once the client has applied everything it was sent, the server sends a repaint, at most one per 50 ms, and this repeats while the program goes on. A repaint begins with RIS and carries the title, modes and task progress. What the dropped output asked for (bell, notifications, clipboard) is lost, and so is the client's history: fetch the scrollback again, best when no repaint has come for a while. The seed-only commands above count only inside a seed.
+
+An `applied` frame that is malformed, goes back, or claims more than was sent closes the WebSocket with code `1002` and the reason `invalid attach acknowledgement`. A client that owes an acknowledgement and gives no sign for 30 seconds is disconnected. Input is delivered in every one of these states.
+
+### Limits
 
 Client-to-PTY input is also bounded end to end: at most 8 MiB per pane may be
 pending across the attach, IO, and PTY-writer queues, with small messages
@@ -481,7 +497,7 @@ Changes to `agent.seq`, `process`, and `exit` are pushed in `noa.stateChanged` w
 | `-32021` | stale layout revision; `data.revision` is the window's current one |
 | `-32022` | busy: something is open at the host in a tab that `movePane` or `moveTabToNewWindow` concerns; nothing changed |
 
-WebSocket close codes: `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
+WebSocket close codes: `1002` (an invalid attach acknowledgement), `1008` (an `Origin` that is not allowed, an attach handshake failure, or an attach taken over by another client), `1009` (a frame or message over the size limit), `1013` (the connection limit).
 
 ## 10. Full session example
 
@@ -507,6 +523,6 @@ WebSocket close codes: `1008` (an `Origin` that is not allowed, an attach handsh
 - [ ] Handle omitted `fg`/`bg` and the conditional presence of `truncated`/`dropped`/`hasMore`
 - [ ] Redo hello on reconnect (subscriptions are lost per-connection)
 - [ ] Keep the attach token out of URLs, logs, error text, and persisted session state
-- [ ] Treat `/attach` as binary-only; re-attach and re-seed after any disconnect
+- [ ] Treat `/attach` as binary-only unless you asked for `acknowledge`; re-attach and re-seed after any disconnect
 - [ ] Do not buffer or replay user input across attach generations
 - [ ] Drain locally generated terminal replies without forwarding them to the remote attach channel

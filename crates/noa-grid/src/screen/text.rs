@@ -144,11 +144,7 @@ impl Screen {
 
     pub(crate) fn replace_history_before(&mut self, end: usize, rows: Vec<Row>) -> usize {
         let replaced = end - self.rows_evicted;
-        let inserted = rows.len();
-        let mut history = rows;
-        history.extend(self.scrollback.take_tail(self.scrollback.len() - replaced));
-        self.scrollback.clear();
-        let evicted = self.scrollback.prepend_rows(&history);
+        let inserted = self.scrollback.replace_rows_before(replaced, &rows);
 
         self.start_new_history_space();
         if [self.copy_mode_cursor, self.copy_mode_anchor]
@@ -165,11 +161,11 @@ impl Screen {
             p.anchor_abs_row >= end
         });
         self.note_scrollback_evictions(replaced);
-        self.shift_tracked_points_down_from(0, inserted);
+        self.shift_tracked_points_down_from(0, rows.len());
         for placement in &mut self.kitty_placements {
-            placement.anchor_abs_row += inserted;
+            placement.anchor_abs_row += rows.len();
         }
-        self.note_scrollback_evictions(evicted);
+        self.note_scrollback_evictions(rows.len() - inserted);
         self.scroll_shift = 0;
 
         let query = self.search.query().to_owned();
@@ -178,7 +174,7 @@ impl Screen {
         let anchor = self.search_anchor();
         self.search.set_query(query, matches, anchor);
 
-        inserted.saturating_sub(evicted)
+        inserted
     }
 
     fn plain_text_rows(text: &str, cols: u16) -> Vec<Row> {

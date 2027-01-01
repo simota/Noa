@@ -2108,6 +2108,46 @@ impl PagedScrollback {
         evicted
     }
 
+    pub(crate) fn replace_rows_before(&mut self, count: usize, rows: &[Row]) -> usize {
+        if count > 0 {
+            let kept = self.take_tail(self.total_rows - count);
+            self.clear();
+            self.pack_rows(&kept);
+        }
+
+        let mut older = PagedScrollback::new(self.limit_bytes);
+        older.limit_lines = self.limit_lines;
+        older.decompressed = self.decompressed.clone();
+        older.pack_rows(rows);
+        older.seal_open_page();
+
+        self.first_page_start += rows.len();
+        for end in &mut self.page_row_ends {
+            *end += rows.len();
+        }
+        let mut inserted = 0;
+        while let Some(slot) = older.pages.pop_back()
+            && self.total_bytes + slot.bytes <= self.limit_bytes
+            && self.total_rows < self.limit_lines
+        {
+            self.total_bytes += slot.bytes;
+            self.total_rows += slot.rows;
+            inserted += slot.rows;
+            self.page_row_ends.push_front(self.first_page_start);
+            self.first_page_start -= slot.rows;
+            self.pages.push_front(slot);
+        }
+        inserted
+    }
+
+    fn pack_rows(&mut self, rows: &[Row]) {
+        for row in rows {
+            let (delta, _) = self.ensure_page(row.cells.len() as u16).pack_row(row);
+            self.total_bytes += delta;
+            self.total_rows += 1;
+        }
+    }
+
     /// Pack one row that fell off the live grid and append it. Returns the
     /// number of rows discarded, either because scrollback is disabled or
     /// because whole pages were evicted to stay within the byte limit.
@@ -2775,6 +2815,11 @@ impl PagedScrollback {
 
     /// Start `page` as the open page, moving the current one into `pages`.
     fn push_page(&mut self, page: Page) {
+        self.seal_open_page();
+        self.open = Some(Arc::new(page));
+    }
+
+    fn seal_open_page(&mut self) {
         if let Some(open) = self.open.take() {
             let filled = Arc::try_unwrap(open).unwrap_or_else(|shared| Page::clone(&shared));
             let start = self
@@ -2786,7 +2831,6 @@ impl PagedScrollback {
             self.pages
                 .push_back(Arc::new(PageSlot::new(filled, self.decompressed.clone())));
         }
-        self.open = Some(Arc::new(page));
     }
 
     /// Whether a read decompressed a page since the last call: those pages
@@ -3384,6 +3428,33 @@ mod tests {
             scrollback.push_row(&text_row(&format!("again {i}"), 80));
         }
         assert_agrees(&mut scrollback);
+    }
+
+    #[test]
+    fn older_rows_go_in_front_only_within_both_limits() {
+        for (limit_bytes, limit_lines, older, expected) in [
+            (70_000, usize::MAX, 20, 0),
+            (90_000, usize::MAX, 20, 20),
+            (1 << 20, 110, 60, 4 + 110usize.div_ceil(4)),
+            (1 << 20, 100, 60, 0),
+        ] {
+            let mut scrollback = PagedScrollback::new(limit_bytes);
+            scrollback.set_limit_lines(limit_lines);
+            let row = text_row(&"x".repeat(80), 80);
+            for _ in 0..100 {
+                assert_eq!(scrollback.push_row(&row), 0);
+            }
+
+            let inserted = scrollback.replace_rows_before(0, &vec![row; older]);
+
+            assert_eq!(
+                inserted, expected,
+                "{limit_bytes} bytes, {limit_lines} lines"
+            );
+            assert_eq!(scrollback.len(), 100 + inserted);
+            assert!(scrollback.bytes() <= limit_bytes);
+            assert_eq!(scrollback.evict_to_limit(), 0);
+        }
     }
 
     #[test]

@@ -838,6 +838,93 @@ fn the_viewers_limit_drops_the_oldest_rows_first() {
     }
 }
 
+fn full_lines(name: &str, count: usize) -> Vec<u8> {
+    (0..count)
+        .map(|n| format!("\x1b[38;5;{}m{name}{n:0>79}\r\n", n % 256))
+        .collect::<String>()
+        .into_bytes()
+}
+
+#[test]
+fn a_full_history_makes_room_only_among_the_inserted_rows() {
+    type Limit = (fn(&mut Terminal), &'static str, usize);
+    let most_rows = |bytes: usize| (bytes + bytes / 4) / (80 * 8);
+    let limits: [Limit; 4] = [
+        (
+            |t| t.set_scrollback_limit_bytes(70_000),
+            "70,000 bytes",
+            most_rows(70_000),
+        ),
+        (
+            |t| t.set_scrollback_limit_bytes(90_000),
+            "90,000 bytes",
+            most_rows(90_000),
+        ),
+        (
+            |t| t.set_scrollback_limit_bytes(200_000),
+            "200,000 bytes",
+            most_rows(200_000),
+        ),
+        (
+            |t| t.set_scrollback_limit_lines(110),
+            "110 lines",
+            110 + 110 / 4,
+        ),
+    ];
+    let host = Pane::with_output(80, 1, &full_lines("H", 20));
+    for (set_limit, limit, most) in limits {
+        for replaced in [0, 1, 30] {
+            for newer in [1, 27, 80, 100, 103, 104, 130, 250] {
+                let context = format!("{limit}, {replaced} replaced, {newer} newer");
+                let mut viewer = Pane::new(80, 1);
+                set_limit(&mut viewer.terminal);
+                viewer.feed(&full_lines("R", replaced));
+                let position = viewer.terminal.history_position();
+                viewer.feed(&full_lines("L", newer));
+                let evicted = viewer.terminal.primary.rows_evicted();
+                let first_kept = position.live_top().saturating_sub(evicted);
+                let kept = viewer.history_texts().split_off(first_kept);
+                viewer.terminal.scroll_viewport_to_bottom();
+                viewer.terminal.scroll_viewport_up(kept.len());
+                viewer.terminal.set_selection(
+                    SelectionPoint::new(0, first_kept),
+                    SelectionPoint::new(79, first_kept),
+                );
+                assert_eq!(top_visible_text(&viewer), kept[0], "{context}");
+                let Fetched::Page(0, page) =
+                    fetch_page(&host, host.terminal.history_position().space(), 20, 1 << 20)
+                else {
+                    panic!("the host has one page");
+                };
+
+                let inserted = viewer
+                    .terminal
+                    .insert_history_before(position, vec![page])
+                    .expect("the space is the same");
+
+                let texts = viewer.history_texts();
+                assert!(texts.ends_with(&kept), "{context}");
+                if position.live_top() >= evicted {
+                    assert_eq!(texts.len(), inserted + kept.len(), "{context}");
+                    assert!(inserted == 20 || kept.len() + 20 > 109, "{context}");
+                }
+                assert_eq!(top_visible_text(&viewer), kept[0], "{context}");
+                assert_eq!(
+                    viewer.terminal.selected_text().as_ref(),
+                    Some(&kept[0]),
+                    "{context}"
+                );
+                assert!(texts.len() <= most.max(kept.len()), "{context}");
+
+                viewer.feed(&full_lines("N", 40));
+                let added = (0..40).map(|n| format!("N{n:0>79}"));
+                let all: Vec<String> = texts.into_iter().chain(added).collect();
+                assert!(all.ends_with(&viewer.history_texts()), "{context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn no_more_rows_are_taken_from_the_pages_than_the_viewer_may_keep() {
     type Limit = (fn(&mut Terminal), std::ops::RangeInclusive<usize>);

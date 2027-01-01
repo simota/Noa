@@ -29,13 +29,13 @@ pub const ATTACH_OUTPUT_CAPACITY_BYTES: usize = 1024 * 1024;
 /// drained; no accepted byte is silently dropped.
 pub const ATTACH_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 256 * 1024;
+pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 96 * 1024;
+
+pub const ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES: u64 = 32 * 1024;
 
 pub const ATTACH_ACKNOWLEDGE_EVERY_BYTES: u64 = 32 * 1024;
 
 pub const ATTACH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
-
-const SILENCE_OF_A_VIEWER_THAT_IS_GONE: Duration = Duration::from_secs(30);
 
 /// Payload bound for every raw attach Binary message. Keeping application
 /// chunks well below both peers' 256 KiB WebSocket frame cap makes large
@@ -43,7 +43,7 @@ const SILENCE_OF_A_VIEWER_THAT_IS_GONE: Duration = Duration::from_secs(30);
 pub(crate) const ATTACH_BINARY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Aggregate client-side seed cap. It covers the maximum valid two-screen
-/// grid (2 × `MAX_RESIZE_CELLS`) even when every cell carries full RGB/SGR
+/// grid (2 × `MAX_GRID_CELLS`) even when every cell carries full RGB/SGR
 /// state plus a full 64-codepoint combining tail — about 830 bytes of seed
 /// per cell, ~1.7 GiB in all — while still bounding a peer that never sends
 /// the seed terminator.
@@ -408,7 +408,6 @@ struct Acknowledged {
     is_behind: bool,
     repaints: u64,
     last_seed_at: Instant,
-    last_sign_at: Instant,
 }
 
 impl Acknowledged {
@@ -419,7 +418,6 @@ impl Acknowledged {
             is_behind: false,
             repaints: 0,
             last_seed_at: now,
-            last_sign_at: now,
         }
     }
 
@@ -432,14 +430,19 @@ impl Acknowledged {
         !self.is_behind
     }
 
-    fn give(&mut self, bytes: usize, now: Instant) {
+    fn give(&mut self, bytes: usize) {
         self.given_bytes += bytes as u64;
-        self.last_sign_at = now;
     }
 
-    fn give_seed(&mut self, bytes: usize, now: Instant) {
-        self.give(bytes, now);
-        self.last_seed_at = now;
+    fn give_seed(&mut self, bytes: usize) {
+        self.give(bytes);
+        self.last_seed_at = Instant::now();
+    }
+
+    fn resume_after_seed(&mut self, seed_bytes: usize) {
+        self.is_behind = false;
+        self.repaints += 1;
+        self.give_seed(seed_bytes);
     }
 }
 
@@ -542,9 +545,7 @@ impl AttachOutputSender {
             return Err(AttachOutputError::Closed);
         }
         if let Some(acknowledged) = &mut state.acknowledged {
-            acknowledged.is_behind = false;
-            acknowledged.repaints += 1;
-            acknowledged.give_seed(seed_bytes, Instant::now());
+            acknowledged.resume_after_seed(seed_bytes);
         }
         Ok(())
     }
@@ -657,7 +658,7 @@ impl AttachOutputReceiver {
         if let Some(bytes) = state.queue.pop_front() {
             state.queued_bytes -= bytes.len();
             if let Some(acknowledged) = &mut state.acknowledged {
-                acknowledged.give(bytes.len(), Instant::now());
+                acknowledged.give(bytes.len());
             }
             self.inner.writable.notify_all();
             return Ok(bytes);
@@ -671,7 +672,7 @@ impl AttachOutputReceiver {
 
     pub fn give_first_seed(&self, bytes: usize) {
         if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
-            acknowledged.give_seed(bytes, Instant::now());
+            acknowledged.give_seed(bytes);
         }
     }
 
@@ -685,15 +686,21 @@ impl AttachOutputReceiver {
             return false;
         }
         acknowledged.applied_bytes = applied_bytes;
-        acknowledged.last_sign_at = Instant::now();
         true
+    }
+
+    pub fn leave_behind(&self) {
+        if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
+            acknowledged.is_behind = true;
+        }
     }
 
     pub fn repaint_due_in(&self, now: Instant) -> Option<Duration> {
         let state = self.inner.state.lock();
         let acknowledged = state.acknowledged.as_ref()?;
-        let is_due =
-            acknowledged.is_behind && state.queue.is_empty() && acknowledged.unanswered() == 0;
+        let is_due = acknowledged.is_behind
+            && state.queue.is_empty()
+            && acknowledged.unanswered() <= ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
         is_due.then(|| {
             (acknowledged.last_seed_at + ATTACH_REPAINT_INTERVAL).saturating_duration_since(now)
         })
@@ -703,14 +710,6 @@ impl AttachOutputReceiver {
         if let Some(acknowledged) = &mut self.inner.state.lock().acknowledged {
             acknowledged.last_seed_at = Instant::now();
         }
-    }
-
-    pub fn is_abandoned(&self, now: Instant) -> bool {
-        let state = self.inner.state.lock();
-        state.acknowledged.as_ref().is_some_and(|it| {
-            it.unanswered() > 0
-                && now.saturating_duration_since(it.last_sign_at) > SILENCE_OF_A_VIEWER_THAT_IS_GONE
-        })
     }
 
     #[cfg(unix)]
@@ -1095,29 +1094,21 @@ mod tests {
     }
 
     #[test]
-    fn a_repaint_is_due_when_everything_is_applied_and_the_last_seed_is_old_enough() {
+    fn a_repaint_is_due_when_little_is_unapplied_and_the_last_seed_is_old_enough() {
         let (sender, receiver) = channel_left_behind();
         let now = Instant::now();
         assert_eq!(receiver.repaint_due_in(now), None);
-        assert!(receiver.acknowledge(ATTACH_UNACKNOWLEDGED_LIMIT_BYTES));
+        let little_is_left =
+            ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1 - ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES;
+        assert!(receiver.acknowledge(little_is_left - 1));
         assert_eq!(receiver.repaint_due_in(now), None);
-        assert!(receiver.acknowledge(ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1));
+        assert!(receiver.acknowledge(little_is_left));
         let wait = receiver.repaint_due_in(now).unwrap();
         assert!(wait <= ATTACH_REPAINT_INTERVAL);
         let later = now + ATTACH_REPAINT_INTERVAL;
         assert_eq!(receiver.repaint_due_in(later), Some(Duration::ZERO));
         sender.resume_after_seed(10).unwrap();
         assert_eq!(receiver.repaint_due_in(later), None);
-    }
-
-    #[test]
-    fn only_a_silent_viewer_that_owes_an_answer_is_gone() {
-        let (_sender, receiver) = channel_left_behind();
-        let later = Instant::now() + 2 * SILENCE_OF_A_VIEWER_THAT_IS_GONE;
-        assert!(!receiver.is_abandoned(Instant::now()));
-        assert!(receiver.is_abandoned(later));
-        assert!(receiver.acknowledge(ATTACH_UNACKNOWLEDGED_LIMIT_BYTES + 1));
-        assert!(!receiver.is_abandoned(later));
     }
 
     #[test]

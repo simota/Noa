@@ -2240,17 +2240,12 @@ fn output_within_the_limit_goes_out_without_any_acknowledgement() {
 }
 
 #[test]
-fn a_seed_waits_until_the_viewer_has_applied_everything_and_the_terminal_can_give_one() {
+fn a_seed_waits_until_little_is_unapplied_and_the_terminal_can_give_one() {
     let (backend, server) = start(ScopeSet::from_strings(["attach"]));
     let mut control = attach_client(&server);
     let mut viewer = RecordViewer::attach(&mut control);
     let written = leave_behind(&backend);
     backend.refusals_to_reseed.store(3, Ordering::SeqCst);
-    let sent = records_that_fit_without_an_acknowledgement() + 1;
-
-    viewer.apply_until(|viewer| viewer.shown_records == sent);
-    assert!(backend.reseeds.lock().unwrap().is_empty());
-    assert_eq!(backend.refusals_to_reseed.load(Ordering::SeqCst), 3);
 
     viewer.apply_until(|viewer| viewer.shown_records == written);
     assert_eq!(viewer.repaints, 1);
@@ -2282,6 +2277,7 @@ fn a_wrong_acknowledgement_ends_the_channel_as_a_protocol_error() {
     let wrong = [
         vec!["applied".to_string()],
         vec!["{}".to_string()],
+        vec!["[0]".to_string()],
         vec![json!({ "applied": -1 }).to_string()],
         vec![claims(seed + 1)],
         vec![claims(seed), claims(seed - 1)],
@@ -2300,6 +2296,28 @@ fn a_wrong_acknowledgement_ends_the_channel_as_a_protocol_error() {
         drop(raw);
         wait_for_detach(&backend, Instant::now() + PATIENCE);
     }
+}
+
+#[test]
+fn a_viewer_that_asks_for_it_gets_a_repaint_although_it_is_not_behind() {
+    let (backend, server) = start(ScopeSet::from_strings(["attach"]));
+    let mut control = attach_client(&server);
+    let mut viewer = RecordViewer::attach(&mut control);
+    backend.write_record();
+    viewer.apply_until(|viewer| viewer.shown_records == 1);
+
+    viewer.raw.ask_for_a_repaint().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    let repaint = loop {
+        assert!(Instant::now() < deadline, "no repaint came");
+        if let Some(output) = viewer.raw.poll_output().unwrap() {
+            break output;
+        }
+    };
+    let AttachOutput::Repaint { seed, .. } = repaint else {
+        panic!("{repaint:?}");
+    };
+    assert_eq!(seed, 1usize.to_le_bytes());
 }
 
 #[test]

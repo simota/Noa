@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::ControlFlow;
@@ -26,6 +27,8 @@ struct Host {
     size: Mutex<GridSize>,
     sizes_from_the_viewer: Mutex<Vec<GridSize>>,
     history_is_withheld: AtomicBool,
+    histories_given: AtomicUsize,
+    repaints: AtomicUsize,
 }
 
 impl IpcBackend for Host {
@@ -46,6 +49,7 @@ impl IpcBackend for Host {
         if self.history_is_withheld.load(Ordering::Acquire) {
             return Err(IpcError::NotReady("withheld".to_string()));
         }
+        self.histories_given.fetch_add(1, Ordering::AcqRel);
         self.app.get_text(pane, source, max_bytes)
     }
 
@@ -99,7 +103,9 @@ impl IpcBackend for Host {
     }
 
     fn reseed_attach(&self, pane: PaneRef, generation: u64) -> Result<Reseed, IpcError> {
-        self.app.reseed_attach(pane, generation)
+        let reseeded = self.app.reseed_attach(pane, generation)?;
+        self.repaints.fetch_add(1, Ordering::AcqRel);
+        Ok(reseeded)
     }
 
     fn write_attach(&self, pane: PaneRef, generation: u64, bytes: &[u8]) -> Result<(), IpcError> {
@@ -171,6 +177,8 @@ impl HostPane {
             size: Mutex::new(SIZE),
             sizes_from_the_viewer: Mutex::default(),
             history_is_withheld: AtomicBool::default(),
+            histories_given: AtomicUsize::default(),
+            repaints: AtomicUsize::default(),
         });
         let config = ServerConfig {
             port: 0,
@@ -248,8 +256,9 @@ impl Viewer {
         self.terminal.lock().primary.scrollback_len()
     }
 
-    fn top_row(&self) -> String {
-        row_text(&self.terminal.lock(), 0)
+    fn resize_as_the_window_does(&self, size: GridSize) {
+        self.terminal.lock().resize(size);
+        assert!(self.handle.resize(size));
     }
 
     fn leave(self) {
@@ -372,7 +381,7 @@ fn random_writes_slow_reads_and_resizes_end_with_the_screen_of_the_host() {
     let viewer = host.view();
     let mut resizes = 0;
     for _ in 0..ROUNDS {
-        match dice.below(4) {
+        match dice.below(5) {
             0 => {
                 let held = viewer.terminal.lock();
                 for _ in 0..1 + dice.below(4) {
@@ -397,6 +406,25 @@ fn random_writes_slow_reads_and_resizes_end_with_the_screen_of_the_host() {
                 wait_until("the resize reaches the host", || {
                     host.host.sizes_from_the_viewer.lock().last() == Some(&size)
                 });
+            }
+            2 => {
+                let size = GridSize::new(20 + dice.below(100) as u16, 5 + dice.below(40) as u16);
+                host.host.history_is_withheld.store(true, Ordering::Release);
+                let held = viewer.terminal.lock();
+                let output = dice.output(MORE_THAN_A_VIEWER_MAY_OWE);
+                dice.write_in_pieces(&mut host.program, &output);
+                drop(held);
+                if dice.below(2) == 0 {
+                    host.wait_until_seen_by(&viewer);
+                }
+                viewer.resize_as_the_window_does(size);
+                wait_until("the resize reaches the host", || {
+                    host.terminal.lock().size == size
+                });
+                host.wait_until_seen_by(&viewer);
+                host.host
+                    .history_is_withheld
+                    .store(false, Ordering::Release);
             }
             _ => {
                 let bytes = dice.below(3000);
@@ -435,25 +463,6 @@ fn wait_for_the_whole_history(host: &HostPane, viewer: &Viewer) {
 }
 
 #[test]
-fn a_repaint_fetches_the_history_again_and_returns_to_the_line_that_is_read() {
-    let mut host = HostPane::start();
-    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
-    viewer.terminal.lock().scroll_viewport_up(50);
-    let read = viewer.top_row();
-    assert!(read.starts_with("old "), "{read}");
-
-    let held = viewer.terminal.lock();
-    write_little_text_in_many_bytes(&mut host.program);
-    drop(held);
-
-    host.wait_until_seen_by(&viewer);
-    wait_for_the_whole_history(&host, &viewer);
-    wait_until("the return to the line", || viewer.top_row() == read);
-    assert_eq!(viewer.terminal.lock().viewport_offset(), 53);
-    viewer.leave();
-}
-
-#[test]
 fn typing_after_a_repaint_keeps_the_view_at_the_bottom() {
     let mut host = HostPane::start();
     let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
@@ -466,6 +475,7 @@ fn typing_after_a_repaint_keeps_the_view_at_the_bottom() {
     host.wait_until_seen_by(&viewer);
 
     assert!(viewer.handle.send_input(b"x".to_vec()));
+    viewer.terminal.lock().scroll_viewport_to_bottom();
     let typed = host.typed.recv_timeout(PATIENCE).unwrap();
     assert_eq!(typed.as_ref(), b"x");
     host.host
@@ -476,6 +486,174 @@ fn typing_after_a_repaint_keeps_the_view_at_the_bottom() {
     host.wait_until_seen_by(&viewer);
     assert_eq!(viewer.terminal.lock().viewport_offset(), 0);
     viewer.leave();
+}
+
+fn repaint_with(host: &mut HostPane, viewer: &Viewer, lines: &str) {
+    let before = host.host.repaints.load(Ordering::Acquire);
+    let held = viewer.terminal.lock();
+    write_little_text_in_many_bytes(&mut host.program);
+    host.program.write(lines.as_bytes());
+    drop(held);
+    host.wait_until_seen_by(viewer);
+    assert!(host.host.repaints.load(Ordering::Acquire) > before);
+}
+
+#[test]
+fn a_repaint_moves_no_line_that_is_read_and_the_history_comes_when_the_reading_ends() {
+    let mut host = HostPane::start();
+    host.program.write("the same\r\n".repeat(100).as_bytes());
+    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+    viewer.terminal.lock().scroll_viewport_up(190);
+    let screen = || {
+        let terminal = viewer.terminal.lock();
+        let rows = 0..terminal.size.rows;
+        rows.map(|y| row_text(&terminal, y)).collect::<Vec<_>>()
+    };
+    let read = screen();
+    assert!(read.iter().any(|row| row == "the same"), "{read:?}");
+    assert!(read.iter().any(|row| row == "old 3"), "{read:?}");
+
+    for time in 1..=5 {
+        repaint_with(&mut host, &viewer, "another line\r\n");
+        assert_eq!(screen(), read, "repaint {time}");
+    }
+    let fetched = host.host.histories_given.load(Ordering::Acquire);
+    let quiet_since = Instant::now();
+    wait_until(
+        "more than the calm after which a history is fetched",
+        || quiet_since.elapsed() > 2 * CALM_BEFORE_HISTORY,
+    );
+    assert_eq!(host.host.histories_given.load(Ordering::Acquire), fetched);
+    assert_eq!(screen(), read);
+
+    viewer.terminal.lock().scroll_viewport_to_bottom();
+    wait_for_the_whole_history(&host, &viewer);
+    let whole = host.terminal.lock().scrollback_text();
+    assert_eq!(viewer.terminal.lock().scrollback_text(), whole);
+    viewer.leave();
+}
+
+#[test]
+fn a_window_that_grows_before_the_history_is_back_shows_what_the_host_shows() {
+    let mut host = HostPane::start();
+    let viewer = a_viewer_with_the_history_of_200_lines(&mut host);
+    host.host.history_is_withheld.store(true, Ordering::Release);
+    repaint_with(&mut host, &viewer, "$ ");
+
+    for (cols, rows) in [(80, 30), (120, 30), (60, 40)] {
+        let size = GridSize::new(cols, rows);
+        viewer.resize_as_the_window_does(size);
+        wait_until("the resize reaches the host", || {
+            host.terminal.lock().size == size
+        });
+        host.wait_until_seen_by(&viewer);
+    }
+    viewer.leave();
+}
+
+#[test]
+fn a_repaint_that_cannot_get_the_size_of_the_view_is_asked_for_once() {
+    let [host, here] = [(80, 24), (80, 30)].map(|(cols, rows)| GridSize::new(cols, rows));
+    let mut size = SizeWithoutHistory::of(host);
+    assert!(!size.has_changed_to(host));
+    assert!(size.has_changed_to(here));
+    size.repainted(host, here);
+    assert!(size.has_changed_to(here));
+    size.repainted(host, here);
+    assert!(!size.has_changed_to(here));
+    size.repainted(here, here);
+    assert!(!size.has_changed_to(here));
+}
+
+#[derive(Default)]
+struct AppliedOutput {
+    frames: VecDeque<usize>,
+    unreported: usize,
+    reports: Vec<usize>,
+}
+
+impl AttachTransport for AppliedOutput {
+    fn take_seed(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn send_raw(&mut self, _bytes: &[u8]) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn poll_raw(&mut self) -> Result<Option<Vec<u8>>, AttachFailure> {
+        let frame = self.frames.pop_front().ok_or(AttachFailure::Transport)?;
+        Ok((frame > 0).then(|| vec![b'x'; frame]))
+    }
+
+    fn applied(&mut self, bytes: usize) -> Result<(), TransportFailure> {
+        self.unreported += bytes;
+        if self.unreported >= 32 * 1024 {
+            self.acknowledge()?;
+        }
+        Ok(())
+    }
+
+    fn bytes_until_acknowledgement(&self) -> usize {
+        32 * 1024 - self.unreported
+    }
+
+    fn acknowledge(&mut self) -> Result<(), TransportFailure> {
+        self.reports.push(std::mem::take(&mut self.unreported));
+        Ok(())
+    }
+
+    fn set_poll_timeout(&mut self, _timeout: Duration) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn send_ping(&mut self) -> Result<(), TransportFailure> {
+        Ok(())
+    }
+
+    fn take_pong(&mut self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn applied_output_is_reported_every_32_kib_however_it_arrives() {
+    const KIB: usize = 1024;
+    let host = HostPane::start();
+    let mut control = noa_ipc::Client::connect(
+        &format!("ws://127.0.0.1:{}", host.server.port()),
+        "token",
+        requested_scopes(),
+    )
+    .unwrap();
+    let mut attach = AppliedOutput {
+        frames: VecDeque::from([31 * KIB, 64 * KIB, 0]),
+        ..AppliedOutput::default()
+    };
+    let commands = crossbeam_channel::bounded(1);
+    run_connected(
+        host.pane,
+        1,
+        &mut control,
+        &mut attach,
+        &Arc::new(Mutex::new(Terminal::new(SIZE))),
+        &mut noa_vt::Stream::new(),
+        &BellCounter::default(),
+        &commands.1,
+        &AtomicU64::new(1),
+        &Mutex::new(()),
+        &AtomicBool::new(false),
+        &Arc::new(Mutex::new(None)),
+        &AtomicU64::new(DISCONNECTED_GENERATION),
+        &crossbeam_channel::bounded(1).0,
+        &Mutex::new(SIZE),
+        SIZE,
+    );
+    assert_eq!(attach.reports, [32 * KIB, 32 * KIB, 31 * KIB]);
 }
 
 struct Line {
@@ -592,7 +770,7 @@ fn an_interrupt_stops_a_flood_that_is_seen_over_a_slow_line() {
         command: Some(vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
-            "trap : INT; n=0; while :; do yes a line of a program that never stops to write what it does; n=$((n+1)); echo \"stopped $n\"; read line; done"
+            "trap : INT; n=0; while :; do yes \"a line of a program that never stops to write what it does to the screen .\"; n=$((n+1)); echo; echo \"stopped $n\"; read line; done"
                 .to_string(),
         ]),
         ..noa_pty::PtyConfig::default()

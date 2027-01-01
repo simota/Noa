@@ -32,7 +32,7 @@ use crate::protocol::{
     AttachAcknowledgement, AttachConflictData, AttachParams, AttachRepaint, AttachResult,
     CAPABILITY_ATTACH_ACKNOWLEDGE, EventKind, GetTextResult, HelloResult, LeaseLostData,
     ListPanelsResult, PaneIdResult, Panel, PanelField, SpawnConfig, SpawnParams, SplitDirection,
-    SplitPlacement, TextSource, UpdateSubscriptionParams, WireId,
+    SplitPlacement, TextSource, UpdateSubscriptionParams, WireId, is_grid_size, parse_attach_frame,
 };
 use crate::server::{ATTACH_HANDSHAKE_CLOSE_REASON, ATTACH_TAKEN_OVER_CLOSE_REASON};
 use crate::timeline;
@@ -1138,11 +1138,11 @@ impl AttachClient {
     }
 
     fn expect_repaint(&mut self, text: &str) -> Result<(), ClientError> {
-        let announced = serde_json::from_str(text)
-            .ok()
+        let announced = parse_attach_frame(text)
             .filter(|_| self.acknowledges && self.arriving_repaint.is_none())
             .filter(|repaint: &AttachRepaint| {
                 (1..=MAX_ATTACH_SEED_BYTES as u64).contains(&repaint.seed_bytes)
+                    && is_grid_size(repaint.cols, repaint.rows)
             });
         let Some(announced) = announced else {
             return Err(ClientError::Protocol(
@@ -1176,22 +1176,40 @@ impl AttachClient {
         }
     }
 
+    pub fn bytes_until_acknowledgement(&self) -> usize {
+        let unreported = self.applied_bytes - self.acknowledged_bytes;
+        ATTACH_ACKNOWLEDGE_EVERY_BYTES.saturating_sub(unreported) as usize
+    }
+
     pub fn applied(&mut self, bytes: usize) -> Result<(), ClientError> {
         self.applied_bytes += bytes as u64;
-        if self.applied_bytes - self.acknowledged_bytes >= ATTACH_ACKNOWLEDGE_EVERY_BYTES {
+        if self.bytes_until_acknowledgement() == 0 {
             self.acknowledge()?;
         }
         Ok(())
     }
 
     pub fn acknowledge(&mut self) -> Result<(), ClientError> {
-        if !self.acknowledges || self.applied_bytes == self.acknowledged_bytes {
+        if self.applied_bytes == self.acknowledged_bytes {
+            return Ok(());
+        }
+        self.send_acknowledgement(false)
+    }
+
+    pub fn ask_for_a_repaint(&mut self) -> Result<(), ClientError> {
+        self.send_acknowledgement(true)
+    }
+
+    fn send_acknowledgement(&mut self, asks_for_a_repaint: bool) -> Result<(), ClientError> {
+        if !self.acknowledges {
+            self.acknowledged_bytes = self.applied_bytes;
             return Ok(());
         }
         let acknowledgement = AttachAcknowledgement {
             applied_bytes: self.applied_bytes,
+            asks_for_a_repaint,
         };
-        let text = serde_json::to_string(&acknowledgement).expect("a number serializes");
+        let text = serde_json::to_string(&acknowledgement).expect("a number and a flag serialize");
         self.socket
             .send(Message::Text(text))
             .map_err(ClientError::transport)?;
@@ -2869,6 +2887,52 @@ mod tests {
         assert!(matches!(result, Err(ClientError::Transport(_))));
         assert!(started.elapsed() < Duration::from_secs(1));
         server.join().unwrap();
+    }
+
+    fn answer_to_an_announced_repaint(announced: &Value) -> Result<(), ClientError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reservation = AttachResult {
+            attach_url: format!("ws://{}/attach", listener.local_addr().unwrap()),
+            attach_token: "token".to_string(),
+            acknowledge: true,
+        };
+        let announced = Message::Text(announced.to_string());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.read().unwrap();
+            socket.send(Message::Binary(Vec::new())).unwrap();
+            socket.send(announced).unwrap();
+            socket.send(Message::Binary(vec![b' '; 4])).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let mut client = AttachClient::connect(1, &reservation).unwrap();
+        let answer = loop {
+            match client.poll_output() {
+                Ok(None) => {}
+                Ok(Some(_)) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        drop(client);
+        server.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_repaint_of_a_size_that_no_pane_may_have_is_refused() {
+        let repaint =
+            |cols: u16, rows: u16| serde_json::json!({ "repaint": 4, "cols": cols, "rows": rows });
+        for (cols, rows) in [(1, 1), (4096, 256), (256, 4096)] {
+            answer_to_an_announced_repaint(&repaint(cols, rows)).unwrap();
+        }
+        for (cols, rows) in [(0, 24), (80, 0), (4097, 1), (1, 4097), (4096, 257)] {
+            let answer = answer_to_an_announced_repaint(&repaint(cols, rows));
+            assert!(
+                matches!(answer, Err(ClientError::Protocol(_))),
+                "{cols} x {rows}: {answer:?}"
+            );
+        }
     }
 
     #[test]

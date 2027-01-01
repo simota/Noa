@@ -808,6 +808,12 @@ pub struct AttachResult {
 pub struct AttachAcknowledgement {
     #[serde(rename = "applied")]
     pub applied_bytes: u64,
+    #[serde(
+        rename = "repaint",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub asks_for_a_repaint: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,6 +822,23 @@ pub struct AttachRepaint {
     pub seed_bytes: u64,
     pub cols: u16,
     pub rows: u16,
+}
+
+pub(crate) fn parse_attach_frame<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    let is_an_object_and_not_an_array = text.trim_start().starts_with('{');
+    is_an_object_and_not_an_array
+        .then(|| serde_json::from_str(text).ok())
+        .flatten()
+}
+
+const MAX_GRID_AXIS: u16 = 4096;
+const MAX_GRID_CELLS: u32 = 1024 * 1024;
+
+pub(crate) fn is_grid_size(cols: u16, rows: u16) -> bool {
+    let axis = 1..=MAX_GRID_AXIS;
+    axis.contains(&cols)
+        && axis.contains(&rows)
+        && u32::from(cols) * u32::from(rows) <= MAX_GRID_CELLS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

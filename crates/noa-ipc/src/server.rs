@@ -67,9 +67,6 @@ pub(crate) const MAX_WS_FRAME_SIZE: usize = 256 * 1024;
 const MAX_WS_WRITE_BUFFER_SIZE: usize = crate::attach::ATTACH_OUTPUT_CAPACITY_BYTES;
 /// Leaves room for tungstenite's frame header inside its 1 MiB write buffer.
 const MAX_WS_TEXT_PAYLOAD_SIZE: usize = MAX_WS_WRITE_BUFFER_SIZE - 1024;
-const MAX_RESIZE_COLS: u16 = 4096;
-const MAX_RESIZE_ROWS: u16 = 4096;
-const MAX_RESIZE_CELLS: u32 = 1024 * 1024;
 
 /// Per-read/write idle bound during the WS handshake — the ceiling any one
 /// `DeadlineStream` read/write call is ever given, even when more of the
@@ -1318,15 +1315,17 @@ fn run_acknowledged_loop(
             return Ok(());
         }
         let now = Instant::now();
-        if receiver.is_abandoned(now) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         let repaint_due_in = receiver.repaint_due_in(now);
         if repaint_due_in == Some(Duration::ZERO) {
             match backend.reseed_attach(identity.pane, identity.generation) {
-                Ok(Reseed::Seed { bytes, cols, rows }) => {
-                    outgoing.push_repaint(&bytes, cols, rows);
-                }
+                Ok(Reseed::Seed { bytes, cols, rows }) => outgoing.push_repaint(
+                    AttachRepaint {
+                        seed_bytes: bytes.len() as u64,
+                        cols,
+                        rows,
+                    },
+                    &bytes,
+                ),
                 Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries) => receiver.postpone_repaint(),
                 Err(_) => return Ok(()),
             }
@@ -1358,17 +1357,21 @@ fn run_acknowledged_loop(
                 }
             }
             Ok(Message::Text(text)) => {
-                let applied_bytes = serde_json::from_str(&text)
-                    .ok()
-                    .map(|AttachAcknowledgement { applied_bytes }| applied_bytes)
-                    .filter(|applied_bytes| *applied_bytes <= outgoing.sent_bytes);
-                if !applied_bytes.is_some_and(|applied| receiver.acknowledge(applied)) {
+                outgoing.finish_writing(ws)?;
+                let valid = parse_attach_frame(&text).filter(|it: &AttachAcknowledgement| {
+                    it.applied_bytes <= outgoing.sent_bytes
+                        && receiver.acknowledge(it.applied_bytes)
+                });
+                let Some(acknowledgement) = valid else {
                     ws.get_mut().mark_attach_connected()?;
                     return close_and_drain(
                         ws,
                         CloseCode::Protocol,
                         ATTACH_ACKNOWLEDGEMENT_CLOSE_REASON,
                     );
+                };
+                if acknowledgement.asks_for_a_repaint {
+                    receiver.leave_behind();
                 }
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {}
@@ -1393,6 +1396,7 @@ enum Sending {
 #[derive(Default)]
 struct Outgoing {
     frames: VecDeque<Message>,
+    bytes_being_written: u64,
     sent_bytes: u64,
 }
 
@@ -1403,15 +1407,21 @@ impl Outgoing {
             .extend(chunks.map(|chunk| Message::Binary(chunk.to_vec())));
     }
 
-    fn push_repaint(&mut self, seed: &[u8], cols: u16, rows: u16) {
-        let announced = AttachRepaint {
-            seed_bytes: seed.len() as u64,
-            cols,
-            rows,
-        };
-        let announced = serde_json::to_string(&announced).expect("three numbers serialize");
+    fn push_repaint(&mut self, announced: AttachRepaint, seed: &[u8]) {
+        let announced = serde_json::to_string(&announced).expect("numbers serialize");
         self.frames.push_back(Message::Text(announced));
         self.push_binary(seed);
+    }
+
+    fn finish_writing(
+        &mut self,
+        ws: &mut tungstenite::WebSocket<DeadlineStream>,
+    ) -> io::Result<bool> {
+        let is_finished = is_written(ws.flush())?;
+        if is_finished {
+            self.sent_bytes += std::mem::take(&mut self.bytes_being_written);
+        }
+        Ok(is_finished)
     }
 
     fn send(
@@ -1421,7 +1431,7 @@ impl Outgoing {
     ) -> io::Result<Sending> {
         let sent_before = self.sent_bytes;
         loop {
-            if !is_written(ws.flush())? {
+            if !self.finish_writing(ws)? {
                 return Ok(Sending::SocketIsFull);
             }
             if self.sent_bytes - sent_before >= ATTACH_OUTPUT_BYTES_PER_POLL as u64 {
@@ -1439,7 +1449,7 @@ impl Outgoing {
             }
             if let Some(frame) = self.frames.pop_front() {
                 if let Message::Binary(bytes) = &frame {
-                    self.sent_bytes += bytes.len() as u64;
+                    self.bytes_being_written = bytes.len() as u64;
                 }
                 is_written(ws.write(frame))?;
             }
@@ -2456,14 +2466,7 @@ fn handle_resize_pane(
 ) -> Result<Value, RpcFail> {
     let p: ResizePaneParams =
         serde_json::from_value(params).map_err(|_| RpcFail::invalid_params())?;
-    if p.cols == 0
-        || p.rows == 0
-        || p.cols > MAX_RESIZE_COLS
-        || p.rows > MAX_RESIZE_ROWS
-        || u32::from(p.cols)
-            .checked_mul(u32::from(p.rows))
-            .is_none_or(|cells| cells > MAX_RESIZE_CELLS)
-    {
+    if !is_grid_size(p.cols, p.rows) {
         return Err(RpcFail::invalid_params());
     }
     let lease = session.attach_leases.get(&p.pane_id.0).ok_or_else(|| {
@@ -2963,6 +2966,37 @@ mod tests {
         let client = TcpStream::connect(addr).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    #[test]
+    fn only_frames_that_left_as_a_whole_count_as_sent() {
+        const FRAME_ON_THE_LINE: usize = ATTACH_BINARY_CHUNK_BYTES + 10;
+        let (mut viewer, server) = tcp_pair();
+        let stream = DeadlineStream::new_handshake(server, Duration::ZERO);
+        stream.never_wait_to_write().unwrap();
+        let mut ws = tungstenite::WebSocket::from_raw_socket(
+            DeadlineStream {
+                mode: StreamMode::Connected,
+                ..stream
+            },
+            tungstenite::protocol::Role::Server,
+            Some(connection_ws_config()),
+        );
+        let (_sender, receiver) = crate::attach::acknowledged_output_channel();
+        let mut outgoing = Outgoing::default();
+        outgoing.push_binary(&vec![0; 64 * 1024 * 1024]);
+        while !matches!(
+            outgoing.send(&mut ws, &receiver).unwrap(),
+            Sending::SocketIsFull
+        ) {}
+        drop(ws);
+
+        let mut arrived = Vec::new();
+        io::Read::read_to_end(&mut viewer, &mut arrived).unwrap();
+        assert_eq!(
+            outgoing.sent_bytes,
+            (arrived.len() / FRAME_ON_THE_LINE * ATTACH_BINARY_CHUNK_BYTES) as u64
+        );
     }
 
     // ---- R-2: DeadlineStream enforces an absolute handshake deadline ----

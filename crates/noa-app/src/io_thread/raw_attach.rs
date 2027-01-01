@@ -138,7 +138,7 @@ impl RawAttachTap {
         let Some(pending) = self.parser.pending_bytes() else {
             return Ok(Reseed::TerminalIsInsideASequenceNoSeedCarries);
         };
-        let mut bytes = terminal.synthetic_seed();
+        let mut bytes = terminal.compact_seed();
         bytes.extend_from_slice(title_sequence(&terminal.title).as_bytes());
         bytes.extend_from_slice(&pending);
         if !active.output.resume_after_seed(bytes.len()) {

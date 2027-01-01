@@ -131,7 +131,6 @@ impl Drop for Files {
 
 fn host_file(path: &str) -> HostFile {
     HostFile {
-        id: None,
         kind: HostFileKind::File,
         open_refused: path.ends_with(".sh"),
         path: format!("/work/{path}"),
@@ -311,19 +310,6 @@ fn a_stat_answers_what_the_host_found_or_nothing() {
 }
 
 #[test]
-fn the_identity_of_a_file_is_told_by_a_host_that_knows_it() {
-    let told = HostFile {
-        id: Some("1.2".to_owned()),
-        ..host_file("run.sh")
-    };
-    let wire = json!({
-        "id": "1.2", "kind": "file", "openRefused": true, "path": "/work/run.sh", "size": 12
-    });
-    assert_eq!(serde_json::to_value(&told).unwrap(), wire);
-    assert_eq!(serde_json::from_value::<HostFile>(wire).unwrap(), told);
-}
-
-#[test]
 fn a_file_of_one_mebibyte_goes_there_and_back_in_parts() {
     const LENGTH: usize = 1024 * 1024;
     let content = pattern(LENGTH);
@@ -351,21 +337,6 @@ fn a_file_of_one_mebibyte_goes_there_and_back_in_parts() {
     assert!(asked.iter().all(
         |asked| matches!(asked, Asked::Read { max_bytes, .. } if *max_bytes == MAX_FILE_PART_BYTES)
     ));
-}
-
-#[test]
-fn the_version_of_a_file_comes_without_its_content() {
-    let disk = Disk::holding([pattern(200_000)]);
-    let host = Host::start(Some(&disk));
-    let version = host.client(&["input"]).file_version("/f").unwrap();
-    assert_eq!((version.size, &version.modified[..]), (200_000, "1"));
-    assert_eq!(
-        disk.take_asked(),
-        [Asked::Read {
-            offset: 0,
-            max_bytes: 0
-        }]
-    );
 }
 
 #[test]
@@ -397,19 +368,6 @@ fn a_file_that_changes_while_it_is_read_is_read_again_once() {
     let host = Host::start(Some(&disk));
     let read = host.client(&["input"]).read_whole_file("/f", 1 << 20);
     assert!(matches!(read, Err(FileTransferError::Changing)), "{read:?}");
-}
-
-#[test]
-fn a_file_read_again_comes_with_the_version_that_was_read() {
-    let disk = Disk::holding([pattern(100_000), vec![1; 100_001]]);
-    let host = Host::start(Some(&disk));
-    let mut client = host.client(&["input"]);
-    let before = client.file_version("/f").unwrap();
-    let (version, read) = client.read_versioned_file("/f", 1 << 20).unwrap();
-    assert!(read == vec![1; 100_001]);
-    assert_eq!(version.size, 100_001);
-    assert_ne!(version, before);
-    assert_eq!(client.file_version("/f").unwrap(), version);
 }
 
 #[test]

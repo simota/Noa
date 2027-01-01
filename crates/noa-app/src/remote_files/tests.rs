@@ -192,31 +192,6 @@ fn a_file_has_one_path_however_it_is_written() {
 }
 
 #[test]
-fn two_names_of_one_file_have_one_identity_and_two_files_have_two() {
-    let place = Place::new();
-    let pane = place.pane();
-    fs::create_dir(place.work("src")).unwrap();
-    fs::write(place.work("src/f"), "same").unwrap();
-    fs::write(place.work("src/g"), "same").unwrap();
-    symlink(place.work("src"), place.work("link")).unwrap();
-    fs::hard_link(place.work("src/f"), place.work("hard")).unwrap();
-    let mut files = place.files_of(&pane);
-    let mut identity = |path: &str| files.stat(pane.id, path).unwrap().unwrap().id.unwrap();
-    let plain = identity("src/f");
-    for path in ["link/f", "hard"] {
-        assert_eq!(identity(path), plain, "{path}");
-    }
-    assert_ne!(identity("src/g"), plain);
-
-    let ignores_case = place.work("SRC").exists();
-    if !ignores_case {
-        fs::create_dir(place.work("SRC")).unwrap();
-        fs::write(place.work("SRC/F"), "same").unwrap();
-    }
-    assert_eq!(identity("SRC/F") == plain, ignores_case);
-}
-
-#[test]
 fn a_stat_says_what_a_click_at_the_host_would_refuse_to_open() {
     let place = Place::new();
     let pane = place.pane();

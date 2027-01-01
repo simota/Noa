@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -18,9 +18,7 @@ use std::time::{Duration, Instant};
 
 use noa_config::FileLinkEditor;
 use noa_ipc::files::FileName;
-use noa_ipc::{
-    Client, ClientError, FileTransferError, FileVersion, HostFile, HostFileKind, Scope, ScopeSet,
-};
+use noa_ipc::{Client, ClientError, FileTransferError, HostFile, HostFileKind, Scope, ScopeSet};
 use noa_remote::device::DeviceName;
 use noa_render::HoverLink;
 use parking_lot::Mutex;
@@ -99,36 +97,6 @@ impl Drop for Errand {
         state.has_ended = true;
         if let Some(socket) = state.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
-        }
-    }
-}
-
-type FileOnDevice = (DeviceName, String);
-
-#[derive(Default)]
-struct Claim {
-    all: Arc<Mutex<HashSet<FileOnDevice>>>,
-    files: Vec<FileOnDevice>,
-}
-
-impl Claim {
-    fn takes(&mut self, file: &FileOnDevice) -> bool {
-        if self.files.contains(file) {
-            return true;
-        }
-        let is_free = self.all.lock().insert(file.clone());
-        if is_free {
-            self.files.push(file.clone());
-        }
-        is_free
-    }
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        let mut all = self.all.lock();
-        for file in &self.files {
-            all.remove(file);
         }
     }
 }
@@ -358,19 +326,12 @@ type OpenFile = Arc<
     dyn Fn(&Path, Option<u32>, Option<u32>, FileLinkEditor) -> Result<(), String> + Send + Sync,
 >;
 
-struct Fetched {
-    version: FileVersion,
-    path: PathBuf,
-}
-
 #[derive(Clone)]
 pub(super) struct HostFileOpener {
     events: EventSink,
     temporary: PathBuf,
     notice_after: Duration,
     open: OpenFile,
-    fetched: Arc<Mutex<HashMap<FileOnDevice, Fetched>>>,
-    under_way: Arc<Mutex<HashSet<FileOnDevice>>>,
 }
 
 impl HostFileOpener {
@@ -380,8 +341,6 @@ impl HostFileOpener {
             temporary: std::env::temp_dir(),
             notice_after: NOTICE_AFTER,
             open: Arc::new(open_path_blocking),
-            fetched: Arc::default(),
-            under_way: Arc::default(),
         }
     }
 
@@ -395,15 +354,7 @@ impl HostFileOpener {
     ) {
         let confirmed = link.confirmed.as_ref();
         let path = confirmed.map_or(&link.path, |file| &file.path).clone();
-        let names = [&path[..], confirmed.map_or(&path[..], identity)];
-        let mut claim = Claim {
-            all: self.under_way.clone(),
-            files: Vec::new(),
-        };
-        let is_free = names
-            .iter()
-            .all(|name| claim.takes(&(host.device.clone(), (*name).to_owned())));
-        if links.fetches.contains_key(&path) || !is_free {
+        if links.fetches.contains_key(&path) {
             return;
         }
         let wire = Wire::default();
@@ -424,8 +375,8 @@ impl HostFileOpener {
 
         let opener = self.clone();
         std::thread::spawn(move || {
-            let fetched = opener.fetch(&host, &link, &wire, &mut claim);
-            drop((running, claim));
+            let fetched = opener.fetch(&host, &link, &wire);
+            drop(running);
             let is_wanted = !wire.has_ended();
             let (name, device) = (short_name(&path), &host.device);
             let notice = |why: &String| format!("{name} of {device} could not be opened: {why}");
@@ -435,7 +386,7 @@ impl HostFileOpener {
                 path,
                 problem,
             }));
-            let Ok(Some(local)) = fetched else {
+            let Ok(local) = fetched else {
                 return;
             };
             if is_wanted && let Err(why) = (opener.open)(&local, link.line, link.column, editor) {
@@ -448,21 +399,14 @@ impl HostFileOpener {
         });
     }
 
-    fn fetch(
-        &self,
-        host: &HostPane,
-        link: &HostFileLink,
-        wire: &Wire,
-        claim: &mut Claim,
-    ) -> Result<Option<PathBuf>, String> {
+    fn fetch(&self, host: &HostPane, link: &HostFileLink, wire: &Wire) -> Result<PathBuf, String> {
         let mut client = wire.connect(host)?;
         let file = client
             .stat_file(host.pane_id, &link.path)
             .map_err(client_problem)?
             .ok_or("it is not there")?;
-        let leads_elsewhere =
-            |it: &HostFile| it.path != file.path && identity(it) != identity(&file);
-        if link.confirmed.as_ref().is_some_and(leads_elsewhere) {
+        let confirmed = link.confirmed.as_ref();
+        if confirmed.is_some_and(|it| it.path != file.path) {
             return Err("its path now leads to another file, click it again".to_owned());
         }
         if let Some(refusal) = refusal(&file) {
@@ -472,51 +416,13 @@ impl HostFileOpener {
             .file_name()
             .and_then(|name| FileName::new(name.to_str()?))
             .ok_or("its name is not one of a file")?;
-        let key = (host.device.clone(), identity(&file).to_owned());
-        if !claim.takes(&key) {
-            return Ok(None);
-        }
-        let version = client.file_version(&file.path).map_err(client_problem)?;
-        let kept = self
-            .fetched
-            .lock()
-            .get(&key)
-            .and_then(|fetched| (fetched.version == version).then(|| fetched.path.clone()))
-            .filter(|kept| is_whole(kept, version.size));
-        let local = match kept {
-            Some(kept) if kept.ends_with(name.as_str()) => kept,
-            kept => {
-                let (version, stored) = match kept {
-                    Some(kept) => (
-                        version,
-                        keep(&self.temporary, &name, |path| {
-                            fs::copy(&kept, path).map(drop)
-                        }),
-                    ),
-                    None => {
-                        let (version, content) = client
-                            .read_versioned_file(&file.path, LARGEST_FILE)
-                            .map_err(transfer_problem)?;
-                        let stored = keep(&self.temporary, &name, |path| write_new(path, &content));
-                        (version, stored)
-                    }
-                };
-                let path = stored
-                    .map_err(|error| format!("it could not be stored on this Mac: {error}"))?;
-                let fetched = Fetched {
-                    version,
-                    path: path.clone(),
-                };
-                self.fetched.lock().insert(key, fetched);
-                path
-            }
-        };
-        openable_file_link(&local).map(Some)
+        let content = client
+            .read_whole_file(&file.path, LARGEST_FILE)
+            .map_err(transfer_problem)?;
+        let local = keep(&self.temporary, &name, &content)
+            .map_err(|error| format!("it could not be stored on this Mac: {error}"))?;
+        openable_file_link(&local)
     }
-}
-
-fn identity(file: &HostFile) -> &str {
-    file.id.as_deref().unwrap_or(&file.path)
 }
 
 fn refusal(file: &HostFile) -> Option<&'static str> {
@@ -531,8 +437,16 @@ fn refusal(file: &HostFile) -> Option<&'static str> {
     }
 }
 
-fn is_whole(path: &Path, size: u64) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() == size)
+fn keep(temporary: &Path, name: &FileName, content: &[u8]) -> io::Result<PathBuf> {
+    let directory = format!("{DIRECTORY_PREFIX}{:032x}", rand::random::<u128>());
+    let directory = std::path::absolute(temporary)?.join(directory);
+    DirBuilder::new().mode(DIRECTORY_MODE).create(&directory)?;
+    let path = directory.join(name.as_str());
+    write_new(&path, content).inspect_err(|_| {
+        log_failure(&path, fs::remove_file(&path));
+        log_failure(&directory, fs::remove_dir(&directory));
+    })?;
+    Ok(path)
 }
 
 fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -542,22 +456,6 @@ fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
         .mode(FILE_MODE)
         .open(path)?
         .write_all(content)
-}
-
-fn keep(
-    temporary: &Path,
-    name: &FileName,
-    fill: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    let directory = format!("{DIRECTORY_PREFIX}{:032x}", rand::random::<u128>());
-    let directory = std::path::absolute(temporary)?.join(directory);
-    DirBuilder::new().mode(DIRECTORY_MODE).create(&directory)?;
-    let path = directory.join(name.as_str());
-    fill(&path).inspect_err(|_| {
-        log_failure(&path, fs::remove_file(&path));
-        log_failure(&directory, fs::remove_dir(&directory));
-    })?;
-    Ok(path)
 }
 
 fn short_name(path: &str) -> String {

@@ -64,7 +64,6 @@ impl HostFiles for RemoteFiles {
         };
         let path = plainest_path(path, &metadata);
         Ok(Some(HostFile {
-            id: Some(format!("{}.{}", metadata.dev(), metadata.ino())),
             kind: kind_of(&metadata),
             open_refused: openable_file_link(&path).is_err(),
             path: path_text(path)?,

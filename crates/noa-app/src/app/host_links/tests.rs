@@ -34,7 +34,6 @@ struct OnHost {
     open_refused: bool,
     size: u64,
     content: Vec<u8>,
-    modified: String,
     unreadable: bool,
 }
 
@@ -45,7 +44,6 @@ impl OnHost {
             open_refused: false,
             size: content.len() as u64,
             content: content.to_vec(),
-            modified: "1".to_owned(),
             unreadable: false,
         }
     }
@@ -54,7 +52,6 @@ impl OnHost {
 #[derive(Default)]
 struct DiskState {
     files: HashMap<String, OnHost>,
-    other_names: HashMap<String, String>,
     asked: Vec<Asked>,
     directory: PathBuf,
     written_while_read: Option<OnHost>,
@@ -68,21 +65,9 @@ struct Disk {
     changed: Condvar,
 }
 
-impl DiskState {
-    fn id_of(&self, path: &str) -> String {
-        let id = self.other_names.get(path).map_or(path, String::as_str);
-        id.to_owned()
-    }
-}
-
 impl Disk {
     fn put(&self, path: &str, file: OnHost) {
         self.state.lock().files.insert(path.to_owned(), file);
-    }
-
-    fn names_too(&self, path: &str, other_name: &str) {
-        let names = &mut self.state.lock().other_names;
-        names.insert(other_name.to_owned(), path.to_owned());
     }
 
     fn set_stuck(&self, is_stuck: bool) {
@@ -135,9 +120,7 @@ impl HostFiles for Files {
         let state = self.0.take_question(Asked::Stat(pane, path.to_owned()));
         let path = without_detours(&state.directory.join(path));
         let path = path.into_os_string().into_string().unwrap();
-        let id = state.id_of(&path);
-        Ok(state.files.get(&id).map(|file| HostFile {
-            id: Some(id),
+        Ok(state.files.get(&path).map(|file| HostFile {
             kind: file.kind,
             open_refused: file.open_refused,
             size: file.size,
@@ -146,18 +129,13 @@ impl HostFiles for Files {
     }
 
     fn read(&mut self, path: &str, offset: u64, max_bytes: usize) -> Result<FilePart, IpcError> {
-        let asked = Asked::Read(path.to_owned());
-        let mut state = if max_bytes == 0 {
-            self.0.state.lock()
-        } else {
-            self.0.take_question(asked)
-        };
+        let mut state = self.0.take_question(Asked::Read(path.to_owned()));
         if offset > 0
             && let Some(written) = state.written_while_read.take()
         {
             state.files.insert(path.to_owned(), written);
         }
-        let file = &state.files[&state.id_of(path)];
+        let file = &state.files[path];
         if file.unreadable {
             let why = format!("cannot read {path}: Permission denied");
             return Err(IpcError::InvalidParams(why));
@@ -166,7 +144,7 @@ impl HostFiles for Files {
         let end = file.content.len().min(start + max_bytes);
         Ok(FilePart {
             bytes: file.content[start..end].to_vec(),
-            modified: file.modified.clone(),
+            modified: "1".to_owned(),
             size: file.content.len() as u64,
         })
     }
@@ -538,30 +516,17 @@ fn a_click_opens_a_private_read_only_copy_at_the_written_place() {
 }
 
 #[test]
-fn a_file_is_fetched_again_only_when_it_changed_or_its_copy_is_gone() {
+fn a_second_click_after_the_first_has_opened_opens_what_the_host_has_now() {
     let mut world = World::new(&["a/f"]);
-    world.opens(link("/work/a/f"));
+    assert!(world.underlines("a/f"));
+    world.clicks();
     let first = world.next_opened().path;
-    assert!(world.reads() > 0);
-
-    world.opens(link("a/f"));
-    assert_eq!(world.next_opened().path, first);
-    assert_eq!(world.reads(), 0);
-
-    let touched = |content: &[u8], modified: &str| OnHost {
-        modified: modified.to_owned(),
-        ..OnHost::of(content)
-    };
-    world.disk.put("/work/a/f", touched(b"new", "2"));
-    world.opens(link("/work/a/f"));
+    world.disk.put("/work/a/f", OnHost::of(b"new"));
+    world.clicks();
     let second = world.next_opened().path;
     assert_ne!(second, first);
     assert_eq!(fs::read(&second).unwrap(), b"new");
     assert_eq!(fs::read(&first).unwrap(), b"a/f");
-
-    fs::remove_file(&second).unwrap();
-    world.opens(link("/work/a/f"));
-    assert_eq!(fs::read(world.next_opened().path).unwrap(), b"new");
 }
 
 #[test]
@@ -726,12 +691,7 @@ fn a_fetch_that_arrives_after_the_mirror_ended_opens_nothing() {
     let mut world = World::new(&["a/f"]);
     let wire = Wire::default();
     drop(Errand(wire.clone()));
-    let fetched = world.opener.fetch(
-        &world.host,
-        &link("/work/a/f"),
-        &wire,
-        &mut Claim::default(),
-    );
+    let fetched = world.opener.fetch(&world.host, &link("/work/a/f"), &wire);
     assert_eq!(fetched, Err("the mirror has ended".to_owned()));
     world.surface.shutdown();
     world.opens_nothing_and_keeps_nothing();
@@ -849,125 +809,57 @@ fn a_link_that_is_not_hovered_is_not_clicked() {
 }
 
 #[test]
-fn one_file_is_fetched_once_for_two_panes_and_two_spellings() {
+fn a_fetch_is_told_by_its_pane_and_the_path_that_the_host_gives() {
     let mut world = World::new(&["a/f"]);
+    let read = Asked::Read("/work/a/f".to_owned());
     world.disk.set_holds_reads(true);
     assert!(world.underlines("a/f"));
     world.clicks();
-    world.disk.until_asked(&Asked::Read("/work/a/f".to_owned()));
+    world.disk.until_asked(&read);
+    world.disk.take_asked();
 
-    let other_pane = PaneId::alloc();
-    let mut other_links = HostLinks::default();
-    let click = world.link_to_click().unwrap();
-    for link in [click, link("/work/a/f"), link("./a/../a/f")] {
-        let (host, editor) = (world.host.clone(), FileLinkEditor::Code);
-        let opener = &world.opener;
-        opener.open(&mut other_links, other_pane, host, link, editor);
-    }
-    let end_of_the_other = HostFileEvent::FetchEnded {
-        pane: other_pane,
-        path: "./a/../a/f".to_owned(),
-        problem: None,
-    };
-    assert_eq!(
-        world.events.recv_timeout(DEADLINE).unwrap(),
-        end_of_the_other
-    );
-
-    world.disk.set_holds_reads(false);
-    let first = world.next_opened().path;
-    assert_eq!(world.reads(), 2);
-    world.opens(link("./a/f"));
-    assert_eq!(world.next_opened().path, first);
-    assert_eq!(world.reads(), 0);
-    assert!(world.opened.try_recv().is_err());
-    assert_eq!(fs::read_dir(&world.temporary.0).unwrap().count(), 1);
-}
-
-#[test]
-fn one_file_is_fetched_once_for_two_names_of_it() {
-    let mut world = World::new(&["src/f"]);
-    for other_name in ["/work/Src/f", "/work/src/F"] {
-        world.disk.names_too("/work/src/f", other_name);
-    }
-    assert!(world.underlines("src/f"));
-    let first_click = world.link_to_click().unwrap();
-    assert!(world.underlines("Src/f"));
-    let second_click = world.link_to_click().unwrap();
-    world.disk.set_holds_reads(true);
-    world.opens(first_click);
-    world
-        .disk
-        .until_asked(&Asked::Read("/work/src/f".to_owned()));
+    assert!(world.underlines("./a/f"));
+    world.clicks();
+    world.opens(link("/work/a/f"));
+    assert_eq!(world.surface.host_links.fetches.len(), 1);
 
     let mut other_links = HostLinks::default();
     let (pane, editor) = (PaneId::alloc(), FileLinkEditor::Code);
-    for link in [second_click.clone(), link("/work/Src/f")] {
-        let host = world.host.clone();
-        let opener = &world.opener;
-        opener.open(&mut other_links, pane, host, link, editor);
-    }
-    let end_of_the_other = HostFileEvent::FetchEnded {
-        pane,
-        path: "/work/Src/f".to_owned(),
-        problem: None,
-    };
-    let event = world.events.recv_timeout(DEADLINE).unwrap();
-    assert_eq!(event, end_of_the_other);
+    let (host, click) = (world.host.clone(), world.link_to_click().unwrap());
+    let opener = &world.opener;
+    opener.open(&mut other_links, pane, host, click, editor);
+    world.disk.until_asked(&read);
 
     world.disk.set_holds_reads(false);
-    let first = world.next_opened().path;
-    assert_eq!(world.reads(), 2);
-    world.opens(second_click);
-    assert_eq!(world.next_opened().path, first);
-    assert_eq!(fs::read_dir(&world.temporary.0).unwrap().count(), 1);
-
-    world.opens(link("/work/src/F"));
-    let renamed = world.next_opened().path;
-    assert_eq!(renamed.file_name().unwrap(), "F");
-    assert_eq!(fs::read(&renamed).unwrap(), b"src/f");
-    assert_eq!(mode(&renamed), 0o400);
-    assert_eq!(world.reads(), 0);
-    assert!(world.opened.try_recv().is_err());
-}
-
-#[test]
-fn a_directory_under_another_name_is_no_other_file() {
-    let mut world = World::new(&["src/f"]);
-    world.disk.names_too("/work/src/f", "/Work/src/f");
-    assert!(world.underlines("src/f"));
-    world.disk.state.lock().directory = "/Work".into();
-    world.clicks();
-    assert_eq!(fs::read(world.next_opened().path).unwrap(), b"src/f");
+    for _ in 0..2 {
+        let opened = world.opened.recv_timeout(DEADLINE).unwrap();
+        assert_eq!(fs::read(opened.path).unwrap(), b"a/f");
+    }
+    let stats = ["./a/f", "./a/f"].map(stat);
+    let asked = world.disk.take_asked();
+    let asked_stats = asked.iter().filter(|it| matches!(it, Asked::Stat(..)));
+    assert!(asked_stats.eq(&stats), "{asked:?}");
+    assert_eq!(fs::read_dir(&world.temporary.0).unwrap().count(), 2);
 }
 
 #[test]
 fn a_file_replaced_by_a_newer_one_since_the_hover_opens() {
     let mut world = World::new(&["src/f"]);
     assert!(world.underlines("src/f"));
-    world.disk.put("/work/src/newer", OnHost::of(b"newer"));
-    world.disk.names_too("/work/src/newer", "/work/src/f");
+    world.disk.put("/work/src/f", OnHost::of(b"newer"));
     world.clicks();
     assert_eq!(fs::read(world.next_opened().path).unwrap(), b"newer");
 }
 
 #[test]
-fn a_file_written_while_it_is_fetched_is_kept_as_what_was_read_last() {
+fn a_file_written_while_it_is_fetched_opens_as_what_was_read_last() {
     let mut world = World::new(&[]);
     let old = OnHost::of(&vec![1; MAX_FILE_PART_BYTES + 1]);
     let new = vec![2; MAX_FILE_PART_BYTES + 2];
     world.disk.put("/work/log", old);
-    world.disk.state.lock().written_while_read = Some(OnHost {
-        modified: "2".to_owned(),
-        ..OnHost::of(&new)
-    });
+    world.disk.state.lock().written_while_read = Some(OnHost::of(&new));
     world.opens(link("/work/log"));
-    let first = world.next_opened().path;
-    assert!(fs::read(&first).unwrap() == new);
-    assert!(world.reads() > 0);
-    world.opens(link("/work/log"));
-    assert_eq!(world.next_opened().path, first);
-    assert_eq!(world.reads(), 0);
+    assert!(fs::read(world.next_opened().path).unwrap() == new);
 }
 
 #[test]

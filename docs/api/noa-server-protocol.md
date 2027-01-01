@@ -318,11 +318,10 @@ Only a server that Noa started for one remote device has the capability. Elsewhe
 
 #### noa.statFile (requires input)
 
-params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"id":"16777232.696191037","kind":"file","openRefused":false,"path":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
+params: `{"paneId":"11","path":"src/main.rs"}` / result: `{"file":{"kind":"file","openRefused":false,"path":"/work/src/main.rs","size":1204}}`, or `{"file":null}` when there is nothing at the path.
 
 - `path` is the text in the pane's output. `~/` is the host's home, `/` starts an absolute path, and anything else is relative to the directory the pane last reported (OSC 7); without one the answer is `null`.
 - `path` in the result is absolute, and without `.` and `..` unless a link on the way gives `..` another meaning. Links are followed for `kind` and `size`.
-- `id` is the same for two paths of one file, whatever the case of the letters and the links on the way, and differs between two files. It is only for that comparison, and a file that is saved by replacing it gets another one. It is absent when the host does not tell it.
 - `kind` is `file`, `directory` or `other`.
 - `openRefused` is `true` when the host itself would not open it on a click: it would launch, or it is a Finder alias.
 
@@ -352,7 +351,7 @@ result: `{"fileId":"1"}`, or `{"path":"/…/noa-remote-file-<id>/screen.png"}` f
 - A part at another `offset`, one that takes the file over its limit and one that cannot be written end the file: it is removed, and its `fileId` is unknown (`-32602`).
 - Unfinished files are removed when the connection ends. Noa never removes a finished one.
 
-`noa_ipc::Client` has `stat_file`, `file_version`, `read_whole_file`, `read_versioned_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
+`noa_ipc::Client` has `stat_file`, `read_whole_file` and `store_file`. Each waits for the answer to a part before it sends the next. `read_whole_file` reads a file that changes meanwhile once more and then returns `FileTransferError::Changing`. `store_file` sends the last component of the name it is given.
 
 ### Repository widgets (capability `repoWidgetsV1`)
 

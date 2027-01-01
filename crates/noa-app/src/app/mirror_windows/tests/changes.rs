@@ -331,6 +331,22 @@ fn a_float_takes_the_focus_when_its_command_is_done_and_the_person_is_still_ther
 }
 
 #[test]
+fn a_host_that_cannot_swap_is_asked_nothing_else() {
+    let mut bench = Bench::showing(two_panes(1, 0.5));
+    bench.order(1, HostOrder::for_drop(2, PaneZone::Center));
+    let (_, asked) = bench.sent().remove(0);
+    let message = "invalid params: unknown variant `swapPanes`".to_owned();
+    assert_eq!(
+        bench.answer(asked, Err(ApplyError::Refused { message })),
+        Some(
+            "home-mini refused the change: invalid params: unknown variant `swapPanes`".to_owned()
+        )
+    );
+    assert_eq!(bench.sent(), []);
+    assert_eq!(bench.desk.shown(), [[[1, 2]]]);
+}
+
+#[test]
 fn every_host_command_names_the_pane_or_the_tab_it_was_given_in() {
     let (from_pane_id, window_id) = (WireId(2), WireId(10));
     let mut bench = Bench::showing(vec![
@@ -410,6 +426,13 @@ fn every_host_command_names_the_pane_or_the_tab_it_was_given_in() {
                 pane_id: from_pane_id,
                 target_pane_id: 5.into(),
                 edge: PaneSide::Up,
+            },
+        ),
+        (
+            HostOrder::SwapPanes { target: 1 },
+            LayoutChange::SwapPanes {
+                pane_id: from_pane_id,
+                target_pane_id: 1.into(),
             },
         ),
     ] {
@@ -729,6 +752,7 @@ fn a_later_change_of_the_splits_drops_the_ratio_that_still_waits() {
         (1, beside(2), vec![(20, 0.75)]),
         (1, beside(4), vec![]),
         (3, beside(2), vec![]),
+        (1, HostOrder::SwapPanes { target: 2 }, vec![(20, 0.75)]),
         (1, HostOrder::SetTitle(None), vec![(10, 0.375), (20, 0.75)]),
     ] {
         let mut bench = Bench::showing(layout(1, 0.5));
@@ -820,6 +844,7 @@ fn any_refused_change_drops_the_waiting_ratios_of_its_own_tab_only() {
         HostOrder::Split(Direction::Right),
         HostOrder::EqualizeSplits,
         beside_2,
+        HostOrder::SwapPanes { target: 2 },
     ] {
         let mut bench = Bench::showing(layout(1, 0.5));
         let start = Instant::now();

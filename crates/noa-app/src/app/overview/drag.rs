@@ -212,7 +212,7 @@ impl App {
                         source,
                         target,
                     } => {
-                        self.commit_pane_swap(window, source, target);
+                        self.commit_pane_swap(window, source, target, HostFocus::Follows);
                     }
                     OverviewDrop::Split {
                         window,

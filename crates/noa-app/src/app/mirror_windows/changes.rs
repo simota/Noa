@@ -25,6 +25,16 @@ pub(in crate::app) enum HostOrder {
     ToggleAutoApprove,
     Float(FloatAction),
     MovePane { target: HostPaneId, edge: Direction },
+    SwapPanes { target: HostPaneId },
+}
+
+impl HostOrder {
+    pub(super) const fn for_drop(target: HostPaneId, zone: PaneZone) -> Self {
+        match zone {
+            PaneZone::Center => Self::SwapPanes { target },
+            PaneZone::Edge(edge) => Self::MovePane { target, edge },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +229,13 @@ impl MirroredDevice {
                     pane_id: from_pane_id,
                     target_pane_id: target.into(),
                     edge: pane_side(edge),
+                }
+            }
+            HostOrder::SwapPanes { target } => {
+                self.dividers.forget(id);
+                LayoutChange::SwapPanes {
+                    pane_id: from_pane_id,
+                    target_pane_id: target.into(),
                 }
             }
         };
@@ -612,14 +629,14 @@ impl App {
         &mut self,
         (from, pane): (WindowId, PaneId),
         (to, target): (WindowId, PaneId),
-        edge: Direction,
+        zone: PaneZone,
     ) -> bool {
         if self.mirror_device(from) != self.mirror_device(to) {
             return self.refuse_in_mirror(from) || self.refuse_in_mirror(to);
         }
         match self.host_pane(to, target) {
             Some(target) => {
-                self.order_from_host(from, Some(pane), HostOrder::MovePane { target, edge })
+                self.order_from_host(from, Some(pane), HostOrder::for_drop(target, zone))
             }
             None => self.mirror_device(from).is_some(),
         }

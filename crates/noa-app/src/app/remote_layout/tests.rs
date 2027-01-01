@@ -1059,6 +1059,15 @@ impl HostState {
                 split_pane_in_direction(&mut to.root, target, moved, direction_of(edge));
                 Ok(None)
             }
+            LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
+            } => {
+                let (pane, target) = (listed_pane(pane_id.0), listed_pane(target_pane_id.0));
+                let tab = self.tab_of(pane).ok_or(IpcError::UnknownPane)?;
+                let is_swapped = split_tree::swap_pane(&mut tab.root, pane, target);
+                is_swapped.then_some(None).ok_or(IpcError::UnknownPane)
+            }
             _ => Err(IpcError::Unsupported("change")),
         }
     }
@@ -1611,4 +1620,14 @@ fn a_remote_close_takes_the_functions_of_a_local_one_and_asks_nothing_at_the_hos
     assert!(body.contains("app.close_pane(event_loop, window, pane, HostFocus::Stays)"));
     assert!(body.contains("app.close_tab(event_loop, window,"));
     assert!(!body.contains("request_close"));
+}
+
+#[test]
+fn a_remote_swap_waits_for_the_keyboard_of_the_host_as_a_move_does_and_leaves_its_focus() {
+    let source = include_str!("../remote_layout.rs");
+    let body = &source[source.find("fn swap_panes_remotely(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let busy = body.find("move_sessions(self, &[window], |app|").unwrap();
+    let swap = body.find("app.commit_pane_swap(window, pane, target, HostFocus::Stays)");
+    assert!(busy < swap.unwrap());
 }

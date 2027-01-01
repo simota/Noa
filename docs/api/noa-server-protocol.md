@@ -53,7 +53,7 @@ An upgrade request carrying an `Origin` header (every browser sends one) is clos
 |---------|-------------|
 | `read` | listPanels / windows.list / getText / getGrid / subscribe / unsubscribe |
 | `control` | focusPane / newTab / split / closePane / layout.apply |
-| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
+| `input` | sendText; also newTab / split when their `config` runs or types something, and turning auto approval on through newTab or layout.apply, and every `movePane`, `swapPanes`, `moveTab`, `moveTabToNewWindow` and `float` of layout.apply, since a pane or float follows the auto approval of the tab it comes to; and every `closePane` and `closeTab` of layout.apply |
 | `attach` | attach / detach / resizePane |
 
 `grantedScopes` = the intersection of hello's `scopes` (requested) and the server's `server-scopes` config. `control`/`input`/`attach` are granted only when explicitly allowed server-side. The default `server-scopes=read` never grants attach access. Methods on an ungranted scope return `-32003`.
@@ -244,7 +244,7 @@ params: `{}` / result: `{"windows":[WindowLayout]}`
 - `operatedBy` names the device that types into the tab. Absent means the host itself.
 - A node of `root` is a pane (`paneId`, `cols`, `rows`) or a split. `horizontal` puts `first` left of `second`, `vertical` puts it above; `ratio` is the share of `first`.
 - `x`, `y`, `w`, `h` are fractions of the tab's pane area. `state` is `normal`, `collapsed` or `maximized`; a maximized float has the place of what it fills, and a collapsed one the size it opens to. The rectangle is the one the host stores: the host draws a float no smaller than its minimum size, which these numbers do not include.
-- `floats` holds every float, also those `noa.listPanels` leaves out. Every pane listed here can be read and attached to; a pane that cannot be attached (one that mirrors another server) is left out, and a split with one side left is replaced by that side. A tab whose splits hold no such pane is listed with its `floats` and no `root`. `split` and `movePane` refuse a floating pane (`-32602`).
+- `floats` holds every float, also those `noa.listPanels` leaves out. Every pane listed here can be read and attached to; a pane that cannot be attached (one that mirrors another server) is left out, and a split with one side left is replaced by that side. A tab whose splits hold no such pane is listed with its `floats` and no `root`. `split`, `movePane` and `swapPanes` refuse a floating pane (`-32602`).
 
 #### noa.layout.apply (requires control)
 
@@ -257,6 +257,7 @@ params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","
 | `moveTab` (also needs `input`) | `windowId`, `by` (signed integer) |
 | `moveTabToNewWindow` (also needs `input`) | `windowId` |
 | `movePane` (also needs `input`) | `paneId`, `targetPaneId`, `edge` (`left` \| `right` \| `up` \| `down`) |
+| `swapPanes` (also needs `input`) | `paneId`, `targetPaneId` (another split pane of the same tab, else `-32602`) |
 | `setTitle` | `windowId`, `title` (at most 1024 bytes, or `null` to clear it; required) |
 | `setAutoApprove` | `windowId`, `on` (`true` also needs `input`) |
 | `float` (also needs `input`) | `paneId`, `action` (`float.new` \| `float.toggle-focus` \| `float.focus-next` \| `float.focus-previous` \| `float.toggle-collapse` \| `float.toggle-maximize` \| `float.cycle-anchor`) |
@@ -267,7 +268,9 @@ params: `{"windowGroupId":"1","expectedRevision":7,"change":{"type":"equalize","
 
 A change is carried out whatever the host has focused. One that does not touch the focused pane leaves the focus, the selected tab, the zoom and the key window of the host alone, so `float.focus-next` and `float.focus-previous` change nothing, and `float.toggle-focus` only collapses a float that covers its board. When the focused pane itself moves, the host's keyboard stays on it: its new tab is selected where its window needs that. When the change hides it, as collapsing a float does, the focus goes where the same local command sends it. No window is raised or activated, and a new or detached window opens behind the others; where the platform cannot focus a window without raising it (all but macOS), a focused pane that leaves its window leaves the keyboard there, on the pane the local command would choose.
 
-`movePane` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
+`swapPanes` exchanges the places of the two panes and keeps the splits and their ratios. A host that does not know it returns `-32602`.
+
+`movePane`, `swapPanes` and `moveTabToNewWindow` are the exception: they return `-32022` and change nothing while something other than a pane takes the keyboard at the host (a question, a prompt, a search, a rename, a menu, copy mode, the command palette, the settings, the Session Overview, an input method that composes text) in the tab the pane or tab leaves or the tab it goes to. A question about a window counts in each of its tabs, one about quitting in every tab, and a question, rename or picker that names a pane of another tab counts there too.
 
 A question about closing a pane, a tab, a window or the app that is open at the host is withdrawn when `noa.layout.apply` carries out a change: nothing closes, and a passing message that takes no key tells the host. A refused change and every other method, `noa.newTab` and `noa.split` included, leave the question open.
 

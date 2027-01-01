@@ -784,6 +784,10 @@ impl App {
                 let (from, to) = (pane_id, target_pane_id);
                 self.move_pane_remotely(event_loop, group, from, to, edge)?
             }
+            LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
+            } => self.swap_panes_remotely(group, pane_id, target_pane_id)?,
             LayoutChange::SetTitle { window_id, title } => {
                 let window = self.remote_layout.tab(group, window_id)?;
                 let title: String = title
@@ -965,6 +969,27 @@ impl App {
                 )
             };
             moved.then_some(()).ok_or_else(no_room_for_a_pane)
+        })
+    }
+
+    fn swap_panes_remotely(
+        &mut self,
+        group: u64,
+        pane: WireId,
+        target: WireId,
+    ) -> Result<(), IpcError> {
+        let (window, pane) = self.split_pane_in_group(group, pane)?;
+        let (target_window, target) = self.resolve_ipc_pane(target.0)?;
+        if window != target_window || pane == target {
+            return Err(IpcError::InvalidParams(
+                "only two panes of one tab can swap".to_string(),
+            ));
+        }
+        self.require_split_pane((target_window, target))?;
+        move_sessions(self, &[window], |app| {
+            app.commit_pane_swap(window, pane, target, HostFocus::Stays)
+                .then_some(())
+                .ok_or_else(|| IpcError::Internal("the panes could not swap".to_string()))
         })
     }
 

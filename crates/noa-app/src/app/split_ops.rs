@@ -342,7 +342,8 @@ impl App {
             DestPlacement::Insert(target, edge) => (target, edge),
             DestPlacement::Replace(target) => (target, Direction::Right),
         };
-        if self.move_pane_on_host((source_window, pane), (dest_window, target), edge) {
+        let zone = PaneZone::Edge(edge);
+        if self.move_pane_on_host((source_window, pane), (dest_window, target), zone) {
             return false;
         }
         if !self

@@ -220,6 +220,10 @@ pub enum LayoutChange {
         #[serde(deserialize_with = "variant_name")]
         edge: PaneSide,
     },
+    SwapPanes {
+        pane_id: WireId,
+        target_pane_id: WireId,
+    },
     SetTitle {
         window_id: WireId,
         #[serde(deserialize_with = "Option::deserialize")]
@@ -285,6 +289,7 @@ impl LayoutChange {
             Self::ClosePane { .. }
             | Self::CloseTab { .. }
             | Self::MovePane { .. }
+            | Self::SwapPanes { .. }
             | Self::MoveTab { .. }
             | Self::MoveTabToNewWindow { .. }
             | Self::Float { .. } => true,

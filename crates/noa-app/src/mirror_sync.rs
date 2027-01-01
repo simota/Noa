@@ -188,6 +188,10 @@ impl Order {
                 pane_id,
                 target_pane_id,
                 ..
+            }
+            | LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
             } => is_in_group(pane_id) || is_in_group(target_pane_id),
         }
     }

@@ -732,6 +732,65 @@ fn a_mirror_ends_up_with_the_windows_a_host_lists_and_changes() {
 }
 
 #[test]
+fn a_drop_in_the_middle_of_a_pane_swaps_and_leaves_the_split_and_its_ratio() {
+    let host = ServedHost::with_two_windows();
+    let (_server, _link, mut session) = serve(&host, "mw-swap");
+    let stacked_at = |first, second| {
+        let [first, second] = [first, second].map(|pane| SplitTree::leaf(PaneId::new(pane)));
+        SplitTree::split(SplitOrientation::Vertical, 0.75, first, second)
+    };
+    assert_eq!(session.trees()[1], (20, stacked_at(103, 104)));
+
+    let here = session.tab_of(103);
+    let dropped = HostOrder::for_drop(104, PaneZone::Center);
+    session.device.order(here, 103, dropped);
+    session.follow_until("the panes are swapped", |desk| {
+        desk.shown() == [[[101, 102]], [[104, 103]]]
+    });
+    assert_eq!(session.trees()[1], (20, stacked_at(104, 103)));
+    assert_eq!(session.trees(), host.trees());
+
+    let dropped = HostOrder::for_drop(104, PaneZone::Edge(Direction::Right));
+    session.device.order(here, 103, dropped);
+    session.follow_until("the pane is beside the other", |desk| {
+        desk.shown() == [[[101, 102]], [[104, 103]]]
+            && matches!(
+                desk.tab_of(103).tree,
+                SplitTree::Split {
+                    orientation: SplitOrientation::Horizontal,
+                    ..
+                }
+            )
+    });
+    let (pane_id, target_pane_id) = (WireId(103), WireId(104));
+    assert_eq!(
+        host.asked(),
+        [
+            LayoutChange::SwapPanes {
+                pane_id,
+                target_pane_id,
+            },
+            LayoutChange::MovePane {
+                pane_id,
+                target_pane_id,
+                edge: PaneSide::Right,
+            },
+        ]
+    );
+    assert!(session.notices.is_empty(), "{:?}", session.notices);
+
+    let source = include_str!("../pane_drag.rs");
+    for (function, zone) in [
+        ("fn commit_pane_swap(", "PaneZone::Center"),
+        ("fn commit_pane_move(", "PaneZone::Edge(direction)"),
+    ] {
+        let body = &source[source.find(function).expect(function)..];
+        let body = &body[..body.find("\n    }\n").expect(function)];
+        assert!(body.contains(zone), "{function} {zone}");
+    }
+}
+
+#[test]
 fn a_split_or_a_move_that_changes_the_width_keeps_the_selection_and_the_reading_place() {
     let (mut device, mut desk) = all_windows();
     let show = |revision, tabs| changed(vec![window(1, revision, tabs)]);

@@ -31,7 +31,7 @@ pub const ATTACH_OUTPUT_CAPACITY_BYTES: usize = 1024 * 1024;
 /// drained; no accepted byte is silently dropped.
 pub const ATTACH_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 96 * 1024;
+pub const ATTACH_UNACKNOWLEDGED_LIMIT_BYTES: u64 = 64 * 1024;
 
 pub const ATTACH_REPAINT_BELOW_UNACKNOWLEDGED_BYTES: u64 = 32 * 1024;
 
